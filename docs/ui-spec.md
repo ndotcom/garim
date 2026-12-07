@@ -35,7 +35,10 @@ behaviour are in section 10 and need ADRs.
 3. **Notice** (a strip in the window and the tray icon): a meeting app is using the normal camera.
 4. **Settings**: one screen, with **About** (the maker's note) behind
    its last row.
-5. **Help**: bundled pages, opened from the main window or the tray menu.
+5. **Help**: a screen of the main window with bundled pages, opened from
+   the main window or the tray menu; Garim opens no web address for it.
+   (Entered by the coordinator on 2026-12-08 under the maintainer's
+   delegation; wording to be reviewed by them.)
 
 There is no wizard, no popover, no separate dialog window, no apps list
 and no status dashboard. The one dialog there is, for a refused Quit
@@ -292,39 +295,92 @@ maintainer's word of 2026-12-02 to proceed; to be reviewed by them.
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
 
-### 4.1 First run: three focused screens in the same window
+### 4.1 First run: two focused screens and one sentence, in the same window
 
-Until setup is done the window shows a setup view instead of the controls.
-Each screen has, top to bottom: a three-segment progress bar, the step
-label ("1단계", "2단계", "3단계"), one headline, one sentence, one visual,
+Until setup is done the window shows a setup view in steps 1 and 2,
+instead of the preview and the controls; step 3 is one sentence in the
+preview's strip (see the rules below).
+Each screen of steps 1 and 2 has, top to bottom: a progress bar, the
+step label ("1단계", "2단계"), one headline, one sentence, one visual,
 and one full-width button at the bottom in the accent colour. It is not a
 separate wizard: the
-view is computed from facts at every launch (permission, driver, first
-connection), so there is nothing to resume, and the same view is the repair
-screen when permission or the driver goes missing later.
+view is computed at every launch from facts (camera permission, Garim
+Camera), so there is nothing to resume for steps 1 and 2; one value is
+stored for the end of step 3 (`guide = done`). The same view is the repair
+screen when Garim Camera goes missing later.
 
 The visual is an illustration only in step 1 (a bare face becoming a masked
-face). Steps 2 and 3 show the thing the user has to operate: the System
-Settings switch, and a meeting app's camera menu with Garim Camera ticked.
+face). Step 2 shows the thing the user has to operate: the System
+Settings switch.
 
 | Step | Headline and sentence (ko / en) | Action |
 | --- | --- | --- |
 | 1 | "이제 마스크를 직접 쓰지 않아도 돼요" · "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "No need to put on a mask yourself" · "Allow camera access and Garim puts a mask on your face on screen." | 시작하기 / Get started (then the OS camera prompt) |
-| 2 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual shows the version-specific Settings path and the switch. | 시스템 설정 열기 / Open System Settings |
-| 2 (Windows) | "Garim Camera를 설치해 주세요" · "Windows가 허용할지 물으면 '예'를 눌러 주세요." / "Install Garim Camera" · "When Windows asks for permission, choose Yes." | 설치 / Install |
-| 3 | "회의 앱에서 Garim Camera를 골라 주세요" · "Zoom이나 Meet의 카메라 설정에서 고르면 돼요." / "Choose Garim Camera in your meeting app" · "Pick it in the camera settings of Zoom or Meet." Live line: "회의 앱에서 고르기를 기다리고 있어요" | 나중에 하기 · 어디서 고르나요? / Later · Where do I choose? |
+| 2 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
+| 3 | No screen: one sentence in the preview's strip, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요" / "Choose Garim Camera in your meeting app's camera settings" (rules below) | the strip's close button |
 
-- Step 2 is absent on Linux with PipeWire, and on Windows when the
-  installer already registered the driver; the progress bar then has two
-  segments.
-- Step 3 completes by detection ("Zoom이 Garim Camera를 쓰고 있어요"), then
-  the window switches to the normal view. "나중에 하기" also goes to the
-  normal view; setup is still finished by the first detection.
-- On install success, silently: self-test, register what starts Garim on
-  demand (ADR-0012), bring
-  Garim to the front.
-- The macOS camera purpose string states the purpose only: "얼굴에 마스크를
-  씌우려면 카메라가 필요해요."
+The rules of the setup view (entered by the coordinator on 2026-12-08
+under the maintainer's delegation; wording to be reviewed by them):
+
+- Step 1: while step 1 is shown Garim opens no camera; 시작하기 starts
+  the preview's loop, and the system's prompt comes from that start.
+  Step 1 is shown only where camera access has not been asked yet; where
+  the system has no such question (Windows, Linux) or it was answered,
+  the view starts at the next step. On macOS "not asked yet" means that
+  camera access read undetermined before this process's first start
+  (macOS has one value for "never asked" and "asked, not answered"). A
+  Garim with no window (started by an application that reads Garim
+  Camera) starts its loop as always, whatever step the guide is at.
+- A refused camera permission keeps section 4's panel; the setup view
+  does not repeat it. Order: permission, then Garim Camera, then the
+  meeting app.
+- Step 2 on macOS follows the camera extension's state: not needed, not
+  requested, waiting for approval, approved, or failed with a closed
+  kind; further states are added as the macOS lane's design finds them
+  (for instance "completes after the Mac restarts"). If macOS needs
+  Garim restarted after the switch was turned on, the view says so and
+  offers Quit. 시스템 설정 열기 opens System Settings at the extension's
+  switch through a local settings address; it is one of the closed list
+  of addresses the app may open (ADR-0007), and no web address.
+- Step 2 is absent on Windows: the installer registers Garim Camera
+  (ADR-0009, ADR-0019, ADR-0021; section 10 item 6), and nothing in the
+  app installs it. If Garim Camera is missing later the view says to
+  install Garim again. Step 2 is absent on Linux with PipeWire too.
+  Without step 2 there is one screen and no progress bar.
+- Steps 1 and 2 are required and replace the preview and the controls;
+  the top bar keeps Settings and Close.
+- Step 3 is optional and replaces nothing. It is one sentence in the
+  preview's strip ("회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요" /
+  "Choose Garim Camera in your meeting app's camera settings"), with the
+  strip's close button. Closing puts it away until Garim is started
+  again; nothing is stored for that. The guide ends, stored as
+  `guide = done`, only when an application is seen reading Garim Camera;
+  one sighting is enough, an application that opens Garim Camera only
+  for a moment included. The sentence is shown on the resting row, and
+  on the face-covered and nobody rows when they have no sentence of
+  their own; never while starting, never on "Garim Camera missing",
+  never over a row's own sentence. It has no headline, no live line, no
+  button of its own, no progress bar, no step label and no picture. It
+  is the one strip sentence that is not about the picture (sections 3
+  and 8).
+- The stored value is a new key of the settings file; like every key
+  there it holds no application name, path or device id.
+- Known limits of 0.1.0: where the reader count is never known the
+  sentence is shown at every launch until it is closed; on Windows an
+  application that reads while Garim's window is hidden is not seen, so
+  the guide ends only with the window open.
+- In step 2 the loop is not held back: an application that reads Garim
+  Camera starts it as always.
+- "Where do I choose?" comes with Help: its page on choosing the camera
+  also says which camera to choose in a browser.
+- Nothing in the app installs Garim Camera, so the setup view runs no
+  self-test after an install and registers nothing; the self-test and
+  the registration of what starts Garim on demand (ADR-0012) belong to
+  the Windows installer and to the macOS lane's work.
+- The macOS camera purpose string is the one the host ships: "가림이 카메라
+  영상에서 얼굴을 찾아 가린 뒤 Garim Camera로 내보내요." (`i18n/ko/macos.ftl`).
+  An earlier draft, "얼굴에 마스크를 씌우려면 카메라가 필요해요.", is listed
+  beside it for the maintainer's wording pass.
 - Not in first run: welcome screen, preferences, notification permission,
   camera picker, per-app tabs, exam-software note (Help).
 
@@ -333,13 +389,17 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 | Situation | Text (ko) | Action |
 | --- | --- | --- |
 | macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 다시 열기 |
-| Windows: UAC cancelled | "설치가 취소됐어요. Windows가 물을 때 '예'를 눌러 주세요." | 다시 설치 |
-| No admin rights / managed device | "이 컴퓨터에서는 관리자만 설치할 수 있어요." | 관리자에게 보낼 안내문 복사 |
 | 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
-| Camera permission off | the sentences of section 4's permission panel, joined (three on macOS; one wording per system for one situation) | 카메라 설정 열기 |
+| Camera permission off | section 4's permission panel itself; the setup view does not repeat it | 카메라 설정 열기 |
 | No face for 3 s in preview | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
-| First window close after setup (once) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
+| First window close after setup (once) (not in 0.1.0: "once" would need a second stored key) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
+
+앱별 위치 보기 and 추가 설치 안내 open a page of Help. There is no row for a
+cancelled Windows prompt or a missing administrator right: on Windows the
+installer registers Garim Camera, and nothing in the app installs it
+(4.1). (Entered by the coordinator on 2026-12-08 under the maintainer's
+delegation; wording to be reviewed by them.)
 
 ### 4.3 One window design on every operating system
 
@@ -414,6 +474,10 @@ A screen in the same window, like Settings: back arrow and the title
 State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설정 · 도움말 ·
 가림 종료.
 
+도움말 is added with the Help screen. 가리는 방식 ▸ is not in 0.1.0.
+(Entered by the coordinator on 2026-12-08 under the maintainer's
+delegation; wording to be reviewed by them.)
+
 On Linux without a tray host, a one-time note says the app list opens
 Garim. Quit is refused while an application is known to be reading Garim
 Camera and Garim's loop is running or starting; when the count is not
@@ -442,6 +506,10 @@ operating-system notification needs a permission and can be switched off.
   never pushes the layout down (section 4).
 - The strip also has 닫기. When Garim Camera is not installed yet the
   strip reads "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
+- 바꾸는 방법 and 설치 계속하기 are not in 0.1.0: both depend on knowing
+  that a meeting app reads the normal camera, which 0.1.0 does not
+  report. (Entered by the coordinator on 2026-12-08 under the
+  maintainer's delegation; wording to be reviewed by them.)
 - With the window closed only the tray shows it; clicking the tray icon
   opens the window with the strip.
 - Closing the strip hides the sentence for that application until it
@@ -638,7 +706,8 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 
 ## 10. Behaviour requirements raised by the reviews (need ADRs)
 
-Items 1 to 5 and 8 are decided by ADR-0012; items 6 and 7 are open.
+Items 1 to 5 and 8 are decided by ADR-0012, item 6 on 2026-12-08; item 7
+is open.
 
 1. Garim Camera stays enumerable when Garim is not running and across
    reboots; the driver emits the "not running" frame.
@@ -648,8 +717,10 @@ Items 1 to 5 and 8 are decided by ADR-0012; items 6 and 7 are open.
 4. The normal-camera monitor watches every video device other than Garim
    Camera, including hot-plugged ones.
 5. Wake from sleep sends the neutral frame until the first processed frame.
-6. Windows: decide whether the installer registers the driver (removes the
-   in-app install step and a second UAC prompt).
+6. Windows: the installer registers Garim Camera (ADR-0009, ADR-0019,
+   ADR-0021); there is no in-app install step and no second UAC prompt.
+   (Decided by the coordinator on 2026-12-08 under the maintainer's
+   delegation; wording to be reviewed by them.)
 7. Linux: PipeWire works for Firefox only today; Zoom and Chrome need the
    v4l2loopback path, offered just in time.
 8. Register start at login only after Garim Camera is installed.
