@@ -297,8 +297,9 @@ banner that pushes the layout down.
 
 ### 4.1 First run: three focused screens in the same window
 
-Until setup is done the window shows a setup view instead of the preview
-and the controls; the top bar keeps Settings and Close.
+Until setup is done the window shows a setup view: in steps 1 and 2
+instead of the preview and the controls, in step 3 instead of the
+controls only (see the rules below).
 Each screen has, top to bottom: a three-segment progress bar, the step
 label ("1단계", "2단계", "3단계"), one headline, one sentence, one visual,
 and one full-width button at the bottom in the accent colour. It is not a
@@ -356,8 +357,15 @@ under the maintainer's delegation; wording to be reviewed by them):
   Done.
 - The stored yes/no is a new key of the settings file; like every key
   there it holds no application name, path or device id.
-- In steps 2 and 3 the loop is not held back: an application that reads
-  Garim Camera starts it as always.
+- Steps 1 and 2 are required and replace the preview and the controls;
+  the top bar keeps Settings and Close. Step 3 is optional: the preview,
+  its badge and its strip stay, and the step is drawn in place of the
+  three controls until the guide is finished; the window's demand for
+  the loop is as on the main screen. Step 3 has no drawn picture of a
+  meeting app's menu in 0.1.0; the user's own covered picture is above
+  it.
+- In step 2 the loop is not held back: an application that reads Garim
+  Camera starts it as always.
 - 어디서 고르나요? opens Help's page on choosing the camera; that page
   also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no
