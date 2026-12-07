@@ -25,9 +25,10 @@ use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 
-use crate::cover::{CoverPlan, CoverRegion, StandRequest};
+use crate::cover::{CoverPlan, CoverRegion, RegionDraw, Slot, StandRequest};
 use crate::error::{Recovery, Stage, StageError};
 use crate::frame::{Frame, FrameMut};
+use crate::pose::FacePose;
 use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput, WholeFrameFill};
 
 pub use sealed::{OutputFrame, Published};
@@ -115,8 +116,8 @@ pub(crate) fn ranges_overlap(a: Range<usize>, b: Range<usize>) -> bool {
 pub struct CoverInput<'a> {
     pub(crate) frame: Frame<'a>,
     pub(crate) plan: &'a CoverPlan,
-    /// What the cover reported, set by [`CoverInput::drew_solid_instead`]
-    /// and [`CoverInput::stood`]. A `Cell` makes the input `!Sync`; it lives
+    /// What the cover reported, set by [`CoverInput::drew_solid_instead`],
+    /// [`CoverInput::stood`] and [`CoverInput::blurred_instead_of_mask`]. A `Cell` makes the input `!Sync`; it lives
     /// on the output thread for one `cover` call.
     reported: Cell<Reported>,
 }
@@ -130,6 +131,21 @@ pub(crate) enum Drawn {
     SolidInstead,
     /// A kept frame sent again at the plan's stand request.
     Stood,
+    /// The plan, with at least one `Mask` region drawn as its blur.
+    BlurredInsteadOfMask,
+}
+
+/// What a sealed frame says beside its policy. At most one: a frame that
+/// stood is a kept picture, in which no mask of this frame was drawn or
+/// blurred.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Note {
+    /// The frame was drawn as planned, or is neutral.
+    Plain,
+    /// [`OutputFrame::stood`].
+    Stood,
+    /// [`OutputFrame::blurred_instead_of_mask`].
+    BlurredInsteadOfMask,
 }
 
 /// The reports one `cover` call made.
@@ -184,6 +200,37 @@ impl<'a> CoverInput<'a> {
     /// `Retry`). An `Err` from the same call wins over it.
     pub fn stood(&self) {
         self.report(Drawn::Stood);
+    }
+
+    /// Says that the cover drew at least one `Mask` region as its region's
+    /// blur instead of the mask (no pose for its slot, no shape, or the
+    /// mask refused). [`compose`] honours it only for a `Covered` or
+    /// `Holding` plan with at least one `Mask` region, drawn as planned, sealing the frame with the plan's
+    /// policy and [`OutputFrame::blurred_instead_of_mask`]; under any other
+    /// plan, or together with [`CoverInput::stood`] or
+    /// [`CoverInput::drew_solid_instead`] in the same call, it sends the
+    /// neutral frame with [`Fallback::CoverFailed`] (stage `Render`,
+    /// `Retry`). Calling it more than once is the same as once. An `Err`
+    /// from the same call wins over it.
+    pub fn blurred_instead_of_mask(&self) {
+        self.report(Drawn::BlurredInsteadOfMask);
+    }
+
+    /// The pose of `slot`'s trusted face, to place its mask: `Some` only
+    /// when the plan holds a pose for that slot and was made for this very
+    /// frame (its stamp equals the frame's: format, size, generation,
+    /// sequence and capture time). For a plan of an earlier frame, one
+    /// [`compose`] still accepts within [`PolicyConfig::max_plan_age`], it
+    /// is `None`: a pose is never used to draw another frame (ADR-0025,
+    /// section 2).
+    ///
+    /// A requirement on the cover, which `compose` cannot check: a cover
+    /// that gets `None` for a `Mask` region must blur that region (and call
+    /// [`CoverInput::blurred_instead_of_mask`]); it never draws a mask
+    /// there from a pose it kept or made up.
+    pub fn mask_pose(&self, slot: Slot) -> Option<FacePose> {
+        let this_frame = self.plan.stamp() == Some(self.frame.stamp());
+        self.plan.mask_pose(slot).filter(|_| this_frame)
     }
 
     /// The plan's request for the standing picture, if it carries one
@@ -288,6 +335,14 @@ pub trait Cover {
     /// [`compose`] cannot check this; each implementation's tests must
     /// (track A3).
     fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError>;
+
+    /// Forgets anything derived from a mask pose ([`CoverInput::mask_pose`])
+    /// that the cover keeps between calls. The output loop calls it for a
+    /// frame whose capture failed and with every neutral frame it sends on
+    /// its own, when `cover` is not called (ADR-0025, section 2). The
+    /// default does nothing, for a cover that keeps nothing of a pose.
+    /// Never fails; an implementation allocates nothing.
+    fn forget_mask_poses(&mut self) {}
 }
 
 /// Why [`compose`] sent the neutral frame.
@@ -400,20 +455,20 @@ pub fn compose<'a>(
             out.into_neutral(),
             PolicyOutput::Neutral,
             Some(reason),
-            false,
+            Note::Plain,
         );
     }
     let mut filled = out.into_neutral();
     let cover_input = CoverInput::new(input, plan);
     let drawn = filled.cover_with(|out| {
         cover.cover(&cover_input, out)?;
-        policy_drawn(plan.policy(), plan.stand().is_some(), cover_input.drawn()?)
+        policy_drawn(plan, cover_input.drawn()?)
     });
     match drawn {
-        Ok((policy, stood)) => sealed::from_filled(filled, policy, None, stood),
+        Ok((policy, note)) => sealed::from_filled(filled, policy, None, note),
         Err(error) => {
             let reason = Some(Fallback::CoverFailed(error));
-            sealed::from_filled(filled, PolicyOutput::Neutral, reason, false)
+            sealed::from_filled(filled, PolicyOutput::Neutral, reason, Note::Plain)
         }
     }
 }
@@ -425,26 +480,34 @@ const COVER_REPORT_REFUSED: StageError = StageError {
     recovery: Recovery::Retry,
 };
 
-/// The policy a frame the cover drew is sealed with, and whether it stood:
-/// the plan's as planned; the solid whole-frame cover for a freeze plan the
-/// cover could not honour; the plan's, standing, for a `Covered` or
-/// `Holding` plan that asked to stand; an error for any other report. The
-/// only relabelling is freeze to solid, so the one state machine still
-/// decides every frame; standing relabels nothing, it sets a flag.
-fn policy_drawn(
-    planned: PolicyOutput,
-    stand: bool,
-    drawn: Drawn,
-) -> Result<(PolicyOutput, bool), StageError> {
+/// The policy a frame the cover drew under `plan` is sealed with, and its
+/// note: the plan's as planned; the solid whole-frame cover for a freeze
+/// plan the cover could not honour; the plan's, standing, for a `Covered`
+/// or `Holding` plan that asked to stand; the plan's, with a mask blurred,
+/// for a `Covered` or `Holding` plan with a `Mask` region; an error for any
+/// other report. The only relabelling is freeze to solid, so the one state
+/// machine still decides every frame; a note relabels nothing.
+fn policy_drawn(plan: &CoverPlan, drawn: Drawn) -> Result<(PolicyOutput, Note), StageError> {
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     const SOLID: PolicyOutput =
         PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    let planned = plan.policy();
     let covering = matches!(planned, PolicyOutput::Covered | PolicyOutput::Holding);
+    let stand = plan.stand().is_some();
+    let masks = plan
+        .regions()
+        .iter()
+        .any(|r| matches!(r.draw(), RegionDraw::Mask(_)));
     match (drawn, planned) {
-        (Drawn::AsPlanned, _) => Ok((planned, false)),
-        (Drawn::SolidInstead, FREEZE) => Ok((SOLID, false)),
-        (Drawn::Stood, _) if covering && stand => Ok((planned, true)),
-        (Drawn::SolidInstead | Drawn::Stood, _) => Err(COVER_REPORT_REFUSED),
+        (Drawn::AsPlanned, _) => Ok((planned, Note::Plain)),
+        (Drawn::SolidInstead, FREEZE) => Ok((SOLID, Note::Plain)),
+        (Drawn::Stood, _) if covering && stand => Ok((planned, Note::Stood)),
+        (Drawn::BlurredInsteadOfMask, _) if covering && masks => {
+            Ok((planned, Note::BlurredInsteadOfMask))
+        }
+        (Drawn::SolidInstead | Drawn::Stood | Drawn::BlurredInsteadOfMask, _) => {
+            Err(COVER_REPORT_REFUSED)
+        }
     }
 }
 
@@ -463,6 +526,7 @@ mod tests {
         plane_geometry,
     };
     use crate::geometry::PixelRect;
+    use crate::pose::FacePose;
     use crate::signal::{FaceLostSetting, PolicyOutput, WholeFrameFill};
     use crate::test_support::{FakeCover, fake_plan, fake_plan_standing, fixed_generation};
     use crate::track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
@@ -1262,6 +1326,218 @@ mod tests {
         );
         // The neutral frame never stood.
         assert!(!OutputFrame::neutral(lend(&mut f.slot)).stood());
+    }
+
+    /// The marker cover, which says it blurred a mask (twice, as a cover
+    /// with two blurred masks does) and then reports what it lists.
+    #[derive(Clone, Copy)]
+    struct BlursAMask {
+        solid: bool,
+        stood: bool,
+    }
+
+    impl Cover for BlursAMask {
+        fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+            FakeCover::marker().cover(input, out)?;
+            input.blurred_instead_of_mask();
+            input.blurred_instead_of_mask();
+            if self.solid {
+                input.drew_solid_instead();
+            }
+            if self.stood {
+                input.stood();
+            }
+            Ok(())
+        }
+    }
+
+    const BLURRED: BlursAMask = BlursAMask {
+        solid: false,
+        stood: false,
+    };
+
+    /// What `compose` seals for a plan of `policy` with one `Mask` region,
+    /// with a stand request when `stand`, and `cover`: the policy, the
+    /// fallback, `stood()`, `blurred_instead_of_mask()`, and whether the
+    /// marker was kept (else the frame must be neutral).
+    fn sealed_blurred(
+        policy: PolicyOutput,
+        stand: bool,
+        cover: BlursAMask,
+    ) -> (PolicyOutput, Option<Fallback>, bool, bool, bool) {
+        sealed_blurred_over(masked_region(Slot::First), policy, stand, cover)
+    }
+
+    /// As `sealed_blurred`, with `region` as the plan's one region.
+    fn sealed_blurred_over(
+        region: CoverRegion,
+        policy: PolicyOutput,
+        stand: bool,
+        mut cover: BlursAMask,
+    ) -> (PolicyOutput, Option<Fallback>, bool, bool, bool) {
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let plan = if stand {
+            fake_plan_standing(frame.stamp(), policy, &[region], at(0))
+        } else {
+            fake_plan(frame.stamp(), policy, &[region])
+        };
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        let marked = !output.is_neutral();
+        if marked {
+            assert_marker(&output);
+        } else {
+            assert_neutral(&output);
+        }
+        let flags = (output.stood(), output.blurred_instead_of_mask());
+        (output.policy(), output.fallback(), flags.0, flags.1, marked)
+    }
+
+    fn masked_region(slot: Slot) -> CoverRegion {
+        let draw = crate::cover::RegionDraw::Mask(slot);
+        CoverRegion::new(rect(1, 1, 2, 2), None, None)
+            .unwrap()
+            .with_draw(draw)
+    }
+
+    #[test]
+    fn compose_seals_blurred_instead_of_mask() {
+        for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+            for stand in [false, true] {
+                let expected = (policy, None, false, true, true);
+                let got = sealed_blurred(policy, stand, BLURRED);
+                assert_eq!(got, expected, "{policy:?}, request {stand}");
+            }
+        }
+        // A frame drawn without the report, and the neutral frame, say no.
+        let quiet = sealed_standing(PolicyOutput::Covered, false, QUIET);
+        assert_eq!(quiet, (PolicyOutput::Covered, None, false, true));
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let plan = plan_for(&frame, PolicyOutput::Covered);
+        let mut quiet = QUIET;
+        let output = compose(frame, &plan, &config(), &mut quiet, lend(&mut f.slot));
+        assert!(!output.blurred_instead_of_mask());
+        assert!(!OutputFrame::neutral(lend(&mut f.slot)).blurred_instead_of_mask());
+    }
+
+    #[test]
+    fn compose_refuses_blurred_instead_of_mask_under_another_plan_or_with_another_report() {
+        let refused = (PolicyOutput::Neutral, Some(CLAIMED), false, false, false);
+        for policy in every_policy() {
+            if matches!(
+                policy,
+                PolicyOutput::Covered | PolicyOutput::Holding | PolicyOutput::Neutral
+            ) {
+                continue;
+            }
+            assert_eq!(
+                sealed_blurred(policy, false, BLURRED),
+                refused,
+                "{policy:?}"
+            );
+        }
+        let stood = BlursAMask {
+            solid: false,
+            stood: true,
+        };
+        let solid = BlursAMask {
+            solid: true,
+            stood: false,
+        };
+        for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+            assert_eq!(sealed_blurred(policy, true, stood), refused, "{policy:?}");
+            assert_eq!(sealed_blurred(policy, false, solid), refused, "{policy:?}");
+        }
+        assert_eq!(sealed_blurred(FREEZE, false, solid), refused);
+        // A covering plan with no `Mask` region has no mask to blur instead.
+        let plain = CoverRegion::new(rect(1, 1, 2, 2), None, None).unwrap();
+        let blur = plain.with_draw(crate::cover::RegionDraw::Blur);
+        for region in [plain, blur] {
+            for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+                let got = sealed_blurred_over(region, policy, false, BLURRED);
+                assert_eq!(got, refused, "{policy:?}, {region:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cover_forgets_nothing_by_default() {
+        let mut cover = FakeCover::marker();
+        cover.forget_mask_poses();
+        cover.forget_mask_poses();
+        assert_eq!(cover.calls(), 0);
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let plan = plan_for(&frame, PolicyOutput::Covered);
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        assert_eq!(output.policy(), PolicyOutput::Covered);
+        assert_marker(&output);
+    }
+
+    /// A pose whose every number is written out, so `Debug` output can be
+    /// searched for it.
+    fn pose() -> FacePose {
+        let about_z = [[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]];
+        FacePose::new(about_z, [12.5, 37.25, -61.75], 1.875).unwrap()
+    }
+
+    /// A `Covered` plan for `frame` with a `Mask` region and a pose for
+    /// `Slot::Second` only.
+    fn plan_with_a_pose(frame: &Frame<'_>) -> CoverPlan {
+        let region = masked_region(Slot::Second);
+        let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+        crate::test_support::set_mask_pose(&mut plan, Slot::Second, pose());
+        plan
+    }
+
+    #[test]
+    fn cover_input_gives_the_pose_for_its_own_frame_only() {
+        let f = Fixture::new();
+        let frame = f.input.frame(generation(), 5, at(50));
+        let plan = plan_with_a_pose(&frame);
+        let input = CoverInput::new(frame, &plan);
+        assert!(input.mask_pose(Slot::Second) == Some(pose()));
+        assert!(input.mask_pose(Slot::First).is_none());
+    }
+
+    #[test]
+    fn cover_input_gives_no_pose_for_another_frame() {
+        let mut f = Fixture::new();
+        let planned = f.input.frame(generation(), 5, at(50));
+        let plan = plan_with_a_pose(&planned);
+        // A later frame of the same generation within `max_plan_age`, which
+        // `compose` accepts: the late or next frame drawn under this plan.
+        let later = f.input.frame(generation(), 6, at(83));
+        assert!(refusal(&later, &plan, &config(), &f.slot.frame_mut()).is_none());
+        // The same sequence at another capture time.
+        let retimed = f.input.frame(generation(), 5, at(60));
+        // Another capture generation.
+        let other_generation = f.input.frame(fixed_generation(2), 5, at(50));
+        // Another size.
+        let small = picture(size(4, 4));
+        let resized = small.frame(generation(), 5, at(50));
+        for (case, frame) in [
+            ("later", later),
+            ("retimed", retimed),
+            ("other generation", other_generation),
+            ("resized", resized),
+        ] {
+            let input = CoverInput::new(frame, &plan);
+            assert!(input.mask_pose(Slot::Second).is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn cover_input_debug_prints_no_pose() {
+        let f = Fixture::new();
+        let frame = f.input.frame(generation(), 5, at(50));
+        let plan = plan_with_a_pose(&frame);
+        let input = CoverInput::new(frame, &plan);
+        let printed = format!("{input:?} {input:#?}");
+        for number in ["12.5", "37.25", "61.75", "1.875", "0.6", "0.8", "FacePose"] {
+            assert!(!printed.contains(number), "{number} in {printed}");
+        }
     }
 
     #[test]

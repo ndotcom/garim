@@ -393,6 +393,7 @@ impl CoverPolicy {
     /// from before the error; a plan never begun is neutral already.
     pub fn reset(&mut self, plan: &mut CoverPlan) {
         *self = CoverPolicy::new();
+        plan.clear_mask_poses();
         if let Some(stamp) = plan.stamp() {
             plan.begin(stamp, PolicyOutput::Neutral);
         }
@@ -432,6 +433,7 @@ impl CoverPolicy {
             run.started = None;
         }
         self.drop_hold();
+        plan.clear_mask_poses();
         if let Some(stamp) = plan.stamp() {
             plan.begin(stamp, PolicyOutput::Neutral);
         }

@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use super::{Fallback, OutputLoan, SlotId, WrongSlot};
+use super::{Fallback, Note, OutputLoan, SlotId, WrongSlot};
 use crate::frame::{FrameSize, NeutralFilled, PixelFormat};
 use crate::signal::PolicyOutput;
 
@@ -38,14 +38,19 @@ pub struct OutputFrame<'a> {
     frame: NeutralFilled<'a>,
     policy: PolicyOutput,
     fallback: Option<Fallback>,
-    stood: bool,
+    note: Note,
 }
 
 impl<'a> OutputFrame<'a> {
     /// The neutral frame in `out`: overwrites every byte, padding included.
     /// `policy()` is `Neutral` and `fallback()` is `None`.
     pub fn neutral(out: OutputLoan<'a>) -> OutputFrame<'a> {
-        from_filled(out.frame.into_neutral(), PolicyOutput::Neutral, None, false)
+        from_filled(
+            out.frame.into_neutral(),
+            PolicyOutput::Neutral,
+            None,
+            Note::Plain,
+        )
     }
 
     /// Pixel format.
@@ -84,7 +89,15 @@ impl<'a> OutputFrame<'a> {
     /// this capture's. `policy()` is then `Covered` or `Holding`; never true
     /// for a neutral frame.
     pub fn stood(&self) -> bool {
-        self.stood
+        self.note == Note::Stood
+    }
+
+    /// True when the cover drew at least one `Mask` region as its blur
+    /// instead of the mask ([`CoverInput::blurred_instead_of_mask`](crate::CoverInput::blurred_instead_of_mask)),
+    /// for the window's note. `policy()` is then `Covered` or `Holding`;
+    /// never true for a neutral frame or a frame that stood.
+    pub fn blurred_instead_of_mask(&self) -> bool {
+        self.note == Note::BlurredInsteadOfMask
     }
 
     /// Consumes the frame and returns the proof that it may be sent from the
@@ -95,12 +108,13 @@ impl<'a> OutputFrame<'a> {
         if slot != lent {
             return Err(WrongSlot);
         }
+        let stood = self.stood();
         Ok(Published {
             bytes: self.frame.into_bytes(),
             slot,
             policy: self.policy,
             fallback: self.fallback,
-            stood: self.stood,
+            stood,
         })
     }
 }
@@ -112,7 +126,8 @@ impl fmt::Debug for OutputFrame<'_> {
             .field("size", &self.frame.size())
             .field("policy", &self.policy)
             .field("fallback", &self.fallback)
-            .field("stood", &self.stood)
+            .field("stood", &self.stood())
+            .field("blurred_instead_of_mask", &self.blurred_instead_of_mask())
             .finish()
     }
 }
@@ -187,17 +202,17 @@ impl fmt::Debug for Published<'_> {
 }
 
 /// Wraps a view that was neutral-filled, and that a cover may have written
-/// over since, under `policy`, `fallback` and `stood`.
+/// over since, under `policy`, `fallback` and `note`.
 pub(super) fn from_filled<'a>(
     filled: NeutralFilled<'a>,
     policy: PolicyOutput,
     fallback: Option<Fallback>,
-    stood: bool,
+    note: Note,
 ) -> OutputFrame<'a> {
     OutputFrame {
         frame: filled,
         policy,
         fallback,
-        stood,
+        note,
     }
 }
