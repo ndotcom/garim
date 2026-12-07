@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A synthetic mask shape for this crate's allocation test and benchmarks,
-//! in place of the dental shape until its asset exists. Built only with the
-//! test-only `test-hooks` feature.
+//! in place of the dental shape (`MaskShape::dental()`) until the mask's
+//! rasteriser adds rows on the real mesh. Built only with the test-only
+//! `test-hooks` feature.
 
 use crate::MaskShape;
 use crate::mask_geometry::{HeadProxy, MaskMesh};

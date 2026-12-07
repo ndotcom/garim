@@ -382,8 +382,8 @@ fn face_at(translation: [f32; 3]) -> (garim_core::FacePose, MaskTestPoints) {
 
 /// `gate/mask_inside_two_faces`: the mask's trust test (`MaskShape::covers`)
 /// on two faces at 720p, both passing, with the synthetic bent grid of the
-/// dental mesh's size (`hooks::bent_grid_shape`) until the dental shape
-/// exists. The group is named after the gate it belongs to; `garim-vision`'s
+/// dental mesh's size (`hooks::bent_grid_shape`) until the mask's
+/// rasteriser adds rows on the real mesh. The group is named after the gate it belongs to; `garim-vision`'s
 /// bench has a group of the same name; criterion keeps the two apart by the
 /// function's name.
 fn gate(c: &mut Criterion) {

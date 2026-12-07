@@ -54,13 +54,6 @@ pub(crate) struct MaskMesh<'a> {
 
 impl<'a> MaskMesh<'a> {
     /// `None` when a triangle names a vertex that `positions` lacks.
-    #[cfg_attr(
-        not(any(test, feature = "test-hooks")),
-        expect(
-            dead_code,
-            reason = "first caller: `MaskShape::dental()`, with the dental asset"
-        )
-    )]
     pub(crate) fn new(positions: &'a [[f32; 3]], triangles: &'a [[u16; 3]]) -> Option<Self> {
         let in_range = triangles
             .iter()
@@ -85,13 +78,6 @@ impl HeadProxy {
     /// `None` unless every number is finite and every radius is positive:
     /// a zero or non-finite radius would turn the hiding of back faces off
     /// without a sign.
-    #[cfg_attr(
-        not(any(test, feature = "test-hooks")),
-        expect(
-            dead_code,
-            reason = "first caller: `MaskShape::dental()`, with the dental asset"
-        )
-    )]
     pub(crate) fn new(centre: [f32; 3], radii: [f32; 3]) -> Option<Self> {
         let valid =
             centre.iter().all(|v| v.is_finite()) && radii.iter().all(|&r| r.is_finite() && r > 0.0);

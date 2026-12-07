@@ -1573,6 +1573,7 @@ dependencies = [
  "garim-render",
  "insta",
  "proptest",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
 ]

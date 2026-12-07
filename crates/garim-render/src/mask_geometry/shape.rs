@@ -13,6 +13,7 @@
 use garim_core::{FacePose, FrameSize};
 
 use super::{Facing, HeadProxy, MaskMesh, PosedBuffers, Snapped, pose_mask};
+use crate::dental_mask;
 
 /// The most vertices a shape may have: the trust test's stack buffer.
 const GATE_VERTICES: usize = 4096;
@@ -42,16 +43,26 @@ pub struct MaskTestPoints {
 impl MaskShape {
     /// `None` when the mesh has more than 4,096 vertices or 8,192
     /// triangles, the trust test's stack buffers.
-    #[cfg_attr(
-        not(any(test, feature = "test-hooks")),
-        expect(
-            dead_code,
-            reason = "first caller: `MaskShape::dental()`, with the dental asset"
-        )
-    )]
     pub(crate) fn new(mesh: MaskMesh<'static>, proxy: HeadProxy) -> Option<MaskShape> {
         let fits = mesh.positions.len() <= GATE_VERTICES && mesh.triangles.len() <= GATE_TRIANGLES;
         fits.then_some(MaskShape { mesh, proxy })
+    }
+
+    /// The dental health mask (ADR-0025, section 1), from the asset compiled
+    /// into this crate: its mesh and the head proxy the measurement used.
+    /// No allocation and no file read.
+    ///
+    /// `None` only if the compiled asset fails its own checks (an index out
+    /// of range, a head proxy that is not finite or has a radius that is not
+    /// positive, a mesh above the caps), which this crate's tests exclude.
+    /// A caller treats `None` as "no mask": every face is blurred.
+    pub fn dental() -> Option<MaskShape> {
+        let mesh = MaskMesh::new(&dental_mask::POSITIONS, &dental_mask::TRIANGLES)?;
+        let proxy = HeadProxy::new(
+            dental_mask::HEAD_PROXY_CENTRE,
+            dental_mask::HEAD_PROXY_RADII,
+        )?;
+        MaskShape::new(mesh, proxy)
     }
 
     /// Whether the mask placed by `pose` in a frame of `size` draws ALL four

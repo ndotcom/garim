@@ -29,6 +29,8 @@ garim-render = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 proptest.workspace = true
 criterion.workspace = true
+# The hash pins of the health mask's asset (ADR-0025).
+sha2.workspace = true
 
 [[bench]]
 name = "cover"
