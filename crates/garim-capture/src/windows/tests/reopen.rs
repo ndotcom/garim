@@ -292,6 +292,23 @@ impl Owned {
         }
     }
 
+    /// The first error the receiver gets that is not a timeout: it waits on
+    /// the receiver itself, so it returns once the owner has posted an
+    /// error (the reset's timeout of a reopen is passed over).
+    fn next_error_but_timeout(&mut self) -> Option<StageError> {
+        let deadline = Instant::now() + 2 * BOUND;
+        loop {
+            let error = self.receiver.next_frame(BOUND).err();
+            if error != Some(timeout()) {
+                return error;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only timeouts reached the receiver"
+            );
+        }
+    }
+
     /// Waits until the owner has ended (its `closed` signal).
     fn wait_ended(&self) {
         self.camera()
@@ -1862,17 +1879,15 @@ fn device_gone_between_the_builds_is_not_found() {
     assert_eq!(opened.err(), Some(not_found()));
     assert_eq!(scripts.builds.load(SeqCst), 1);
     // At a reopen: the device is marked not listed, which the timeout hook
-    // reports after the reopen's own error.
+    // reports once the reopen's own error is taken. No listing check is
+    // sent, so only the look-up between the builds can mark it.
     let mut second = needs_scaling();
     second.then_list = Some(Ok(Vec::new()));
     let mut owned = open_owned(vec![scripted(), second], |_| {}, FLUSH_BOUND, false);
     owned.ask(ReopenCause::User);
-    owned.wait_within(BOUND, |steps| {
-        count(steps, Step::LookUp) == 2 && after(steps, Step::LookUp).contains(&Step::TakeReader)
-    });
+    assert_eq!(owned.next_error_but_timeout(), Some(not_found()));
+    assert_eq!(owned.next().err(), Some(not_found()));
     assert_eq!(owned.builds(), 2);
-    assert_eq!(owned.next().err(), Some(not_found()));
-    assert_eq!(owned.next().err(), Some(not_found()));
 }
 
 #[test]
