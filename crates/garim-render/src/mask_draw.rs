@@ -41,13 +41,9 @@
 //!   one too, the [`MaskSlot`] holds the posed and snapped vertices, the
 //!   camera-space positions (from which the pose could be recovered), the
 //!   turned normals and tangents, the cords and the set-up triangles until
-//!   it is next prepared or cleared. Clearing it on a new capture
-//!   generation and when the cover is told to forget poses comes with the
-//!   hand-off's render slice (ADR-0025).
-#![cfg_attr(
-    not(any(test, feature = "test-hooks")),
-    expect(dead_code, reason = "first caller: the frame cover's mask style (D5)")
-)]
+//!   it is next prepared or cleared ([`MaskSlot::clear`], which the frame
+//!   cover calls on a new capture generation and when it is told to forget
+//!   poses; ADR-0025).
 
 mod tone_table;
 
@@ -294,6 +290,33 @@ impl MaskSlot {
             cord_boxes: vec![None; asset.cords.len()].into_boxed_slice(),
             set_up: vec![SetUp::default(); asset.triangles].into_boxed_slice(),
         }
+    }
+
+    /// Writes every buffer back to the value `new` made it with, so nothing
+    /// derived from a pose stays. Allocates nothing.
+    pub(crate) fn clear(&mut self) {
+        self.vertices.fill(Snapped::default());
+        self.facing.fill(Facing::default());
+        self.normals.fill([0.0; 3]);
+        self.tangents.fill([0.0; 3]);
+        self.camera.fill([0.0; 3]);
+        self.cords.fill([0.0; 4]);
+        self.cord_boxes.fill(None);
+        self.set_up.fill(SetUp::default());
+    }
+
+    /// Whether every buffer this module can compare holds the value `new`
+    /// made it with. The snapped vertices and the set-up triangles have no
+    /// equality outside `mask_geometry`, so they are not compared.
+    #[cfg(test)]
+    pub(crate) fn is_clear(&self) -> bool {
+        let zero = |v: &[[f32; 3]]| v.iter().flatten().all(|c| c.to_bits() == 0);
+        self.facing.iter().all(|f| *f == Facing::default())
+            && zero(&self.normals)
+            && zero(&self.tangents)
+            && zero(&self.camera)
+            && self.cords.iter().flatten().all(|c| c.to_bits() == 0)
+            && self.cord_boxes.iter().all(Option::is_none)
     }
 }
 
