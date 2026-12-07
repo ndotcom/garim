@@ -16,6 +16,7 @@ use thiserror as _;
 
 mod artwork;
 mod blur;
+mod dental_mask;
 mod frame_cover;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;

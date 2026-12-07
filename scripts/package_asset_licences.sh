@@ -37,7 +37,8 @@ find assets -type f "${names[@]}" -exec sh -c '
   ' sh "$dest" {} +
 
 for f in assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE \
-  assets/covers/emoji/LICENSE-2.0.txt; do
+  assets/covers/emoji/LICENSE-2.0.txt assets/covers/health-mask/LICENSE \
+  assets/covers/health-mask/LICENSE-2.0.txt; do
   if [ ! -f "$f" ] || [ ! -f "$dest/$f" ]; then
     echo "$me: required licence file $f was not found under assets/ or not copied" >&2
     exit 1
