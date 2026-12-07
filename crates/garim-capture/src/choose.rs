@@ -99,13 +99,6 @@ pub(crate) fn choose_format(
 
 /// Whether the caller must make its system deliver, from the chosen mode, a
 /// picture that crops to the output.
-#[cfg_attr(
-    not(any(test, target_os = "macos")),
-    expect(
-        dead_code,
-        reason = "the Windows backend calls it from its part of #433"
-    )
-)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Scaling {
     /// The mode crops to the output as the conversion crops it.
@@ -139,13 +132,6 @@ const NTSC_FACTOR: f64 = 1000.0 / 1001.0;
 /// odd side (the conversion refuses it, and no system is asked to scale to
 /// it), or when no ranked format has a rate range with no NaN end. Any other
 /// error of `choose_format` is returned as it is.
-#[cfg_attr(
-    not(any(test, target_os = "macos")),
-    expect(
-        dead_code,
-        reason = "the Windows backend calls it from its part of #433"
-    )
-)]
 pub(crate) fn plan_format(
     formats: &[DeviceFormat],
     output: FrameSize,

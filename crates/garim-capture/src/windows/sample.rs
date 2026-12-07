@@ -36,10 +36,18 @@ fn other() -> StageError {
 /// not positive or shorter than a row, the size is odd, or the buffer is
 /// shorter than the picture. The buffer is never converted to a
 /// contiguous one (`ConvertToContiguousBuffer` may copy and allocate).
+///
+/// With `pitch_from_buffer_only`, a buffer without `IMF2DBuffer2` fails the
+/// same way instead of being read with the type's stride or the packed row:
+/// a picture the Source Reader's video processor scaled has a current type
+/// with no default stride, and its buffer's pitch is not its width (1282
+/// wide: 1344; measured on Windows 11 build 26300, ARM64, the software video
+/// processor, files as sources, where every such buffer had `IMF2DBuffer2`).
 pub(crate) fn with_picture<R>(
     _: Ready,
     sample: &IMFSample,
     layout: SampleLayout,
+    pitch_from_buffer_only: bool,
     use_picture: impl FnOnce(&SourcePicture<'_>) -> R,
 ) -> Result<R, StageError> {
     // SAFETY: `sample` is a live interface the caller holds.
@@ -48,7 +56,7 @@ pub(crate) fn with_picture<R>(
     }
     // SAFETY: as above; index 0 exists (counted above).
     let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(|_| other())?;
-    let locked = Locked::read(buffer, layout)?;
+    let locked = Locked::read(buffer, layout, pitch_from_buffer_only)?;
     let picture = picture_in(&locked, layout)?;
     Ok(use_picture(&picture))
 }
@@ -87,11 +95,18 @@ impl Locked {
     /// into a contiguous block (the same page), and `Lock2D` reports no
     /// length to bound a slice by. Every buffer Media Foundation itself
     /// makes on Windows 8 and later offers `IMF2DBuffer2`.
-    fn read(buffer: IMFMediaBuffer, layout: SampleLayout) -> Result<Locked, StageError> {
+    ///
+    /// With `pitch_from_buffer_only`, every buffer without `IMF2DBuffer2`
+    /// is refused (`with_picture`).
+    fn read(
+        buffer: IMFMediaBuffer,
+        layout: SampleLayout,
+        pitch_from_buffer_only: bool,
+    ) -> Result<Locked, StageError> {
         if let Ok(two_d) = buffer.cast::<IMF2DBuffer2>() {
             return Locked::two_d(two_d);
         }
-        if buffer.cast::<IMF2DBuffer>().is_ok() {
+        if pitch_from_buffer_only || buffer.cast::<IMF2DBuffer>().is_ok() {
             return Err(other());
         }
         Locked::whole(buffer, layout)
