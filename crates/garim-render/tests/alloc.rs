@@ -500,3 +500,132 @@ fn mask_shape_covers_allocates_nothing() {
         assert_eq!(counted, 0, "case {k}");
     }
 }
+
+/// A plan of `frame` with `Mask` regions by slot and their poses.
+fn masked_plan(
+    frame: garim_core::Frame<'_>,
+    faces: &[(PixelRect, Slot, FacePose)],
+    extra: &[CoverRegion],
+) -> CoverPlan {
+    let mut regions: Vec<CoverRegion> = faces
+        .iter()
+        .map(|(rect, slot, _)| region_drawn(*rect, None, None, RegionDraw::Mask(*slot)).unwrap())
+        .collect();
+    regions.extend_from_slice(extra);
+    let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &regions);
+    for (_, slot, pose) in faces {
+        garim_core::test_support::set_mask_pose(&mut plan, *slot, *pose);
+    }
+    plan
+}
+
+/// The health mask through `FrameCover::cover` with the hold: one and two
+/// masked faces on the dental shape, a new capture generation (which
+/// zeroes the slots), `forget_mask_poses` with the slots dirty, and the
+/// redraw after a mask that covers no pixel fully (`hooks::sliver_shape`).
+/// `with_mask` allocates its buffers once, when the cover is built.
+#[test]
+fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
+    use garim_core::Cover;
+    use garim_render::hooks::{sliver_shape, too_much_work_shape};
+    let size = FrameSize::new(320, 180).unwrap();
+    let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let time = CaptureTime::from_duration(Duration::ZERO);
+    let (first, second) = (
+        camera.frame(fixed_generation(1), 0, time),
+        camera.frame(fixed_generation(2), 1, time),
+    );
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let at = |x: f32, scale: f32, z: f32| FacePose::new(identity, [x, 0.0, z], scale).unwrap();
+    let (left, right) = (
+        PixelRect {
+            x: 60,
+            y: 30,
+            width: 110,
+            height: 120,
+        },
+        PixelRect {
+            x: 150,
+            y: 40,
+            width: 100,
+            height: 110,
+        },
+    );
+    let one = [(left, Slot::First, at(-4.0, 1.0, -40.0))];
+    let two = [one[0], (right, Slot::Second, at(4.0, 1.0, -44.0))];
+    let blur = [region_drawn(
+        PixelRect {
+            x: 250,
+            y: 10,
+            width: 60,
+            height: 60,
+        },
+        None,
+        None,
+        RegionDraw::Blur,
+    )
+    .unwrap()];
+    let plans = [
+        (first, masked_plan(first, &one, &[])),
+        (first, masked_plan(first, &two, &blur)),
+        (second, masked_plan(second, &two, &blur)),
+    ];
+    let hold = RenderSettings {
+        mask_hold: true,
+        ..settings(CoverStyle::Mask)
+    };
+    let mut cover = FrameCover::new(size, hold, artwork()).unwrap();
+    let built = allocations_in(|| {
+        cover = black_box(
+            FrameCover::new(size, hold, artwork())
+                .unwrap()
+                .with_mask(MaskShape::dental())
+                .unwrap(),
+        );
+    });
+    assert!(
+        built > 0,
+        "with_mask allocates its buffers when the cover is built"
+    );
+    for (k, (frame, plan)) in plans.iter().enumerate() {
+        let counted = allocations_in(|| {
+            run_cover(&mut cover, *frame, plan, out.frame_mut()).unwrap();
+            cover.forget_mask_poses();
+            cover.forget_mask_poses();
+        });
+        assert_eq!(counted, 0, "plan {k}");
+    }
+    let mut slivers = FrameCover::new(size, hold, artwork())
+        .unwrap()
+        .with_mask(sliver_shape())
+        .unwrap();
+    let empty_and_wide = [
+        (left, Slot::First, at(0.0, 1.0, -20.0)),
+        (right, Slot::Second, at(1.0, 400.0, -20.0)),
+    ];
+    let redraw = masked_plan(first, &empty_and_wide, &blur);
+    let counted = allocations_in(|| {
+        run_cover(&mut slivers, first, &redraw, out.frame_mut()).unwrap();
+        slivers.forget_mask_poses();
+    });
+    assert_eq!(counted, 0, "the redraw");
+    // Refused masks, each drawn as its region's blur: outside the frame
+    // and behind the camera on the dental shape, and the work cap on
+    // `hooks::too_much_work_shape`.
+    let outside = masked_plan(first, &[(left, Slot::First, at(500.0, 1.0, -40.0))], &[]);
+    let behind = masked_plan(first, &[(left, Slot::First, at(0.0, 1.0, 10.0))], &[]);
+    let mut too_much = FrameCover::new(size, hold, artwork())
+        .unwrap()
+        .with_mask(too_much_work_shape())
+        .unwrap();
+    let capped = masked_plan(first, &[(left, Slot::First, at(0.0, 1.0, -20.0))], &[]);
+    let counted = allocations_in(|| {
+        run_cover(&mut cover, first, &outside, out.frame_mut()).unwrap();
+        run_cover(&mut cover, first, &behind, out.frame_mut()).unwrap();
+        cover.forget_mask_poses();
+        run_cover(&mut too_much, first, &capped, out.frame_mut()).unwrap();
+        too_much.forget_mask_poses();
+    });
+    assert_eq!(counted, 0, "the refused masks");
+}

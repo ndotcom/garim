@@ -14,6 +14,9 @@ use garim_core::{
     WholeFrameFill,
 };
 
+mod masks;
+
+use crate::MaskShape;
 use crate::artwork::{self, CoverArtwork, Picture};
 use crate::blur::StrongBlur;
 use crate::kept::{Kept, KeptFrom};
@@ -21,6 +24,7 @@ use crate::mosaic;
 use crate::placement::Slots;
 use crate::region_blur::RegionBlur;
 use crate::settings::RenderSettings;
+use masks::{MaskDrawing, Masks};
 
 /// A layout or index that `CoverPlan` and the size guard rule out; this
 /// frame goes neutral and the next is tried.
@@ -113,10 +117,15 @@ impl Span {
 ///
 /// The health-mask style's hold ([`RenderSettings::mask_hold`] with
 /// [`CoverStyle::Mask`]; ADR-0004, amendment of 2026-12-05): each region is
-/// drawn by its [`RegionDraw`], every `Blur` and `Mask` region with the blur
-/// of one face (a `Mask` region is blurred until the mask drawing exists:
-/// no mask is computed for any track yet, and a `Mask` region without one
-/// is blurred). A cover built with the switch keeps the last frame it drew
+/// drawn by its [`RegionDraw`]: every region blur first (reading the camera
+/// frame only), then the masks far to near. A `Mask` region gets the mask
+/// of the shape given by [`FrameCover::with_mask`], placed by
+/// [`CoverInput::mask_pose`] for this very frame; with no pose, no shape,
+/// a mask the draw refuses, a second region of one slot, or a mask that
+/// covers no pixel fully (the frame is then drawn again without it, at
+/// most twice), the region gets its blur instead and the cover calls
+/// [`CoverInput::blurred_instead_of_mask`]. A masked face's region is not
+/// blurred under its mask. A cover built with the switch keeps the last frame it drew
 /// live from a `Covered` or `Holding` plan without a stand request, after
 /// the whole draw succeeded; for a plan with a request it sends that frame
 /// again instead of drawing ([`CoverInput::stood`]) when it is of this
@@ -149,6 +158,9 @@ pub struct FrameCover {
     /// the last frame was kept: no request stands until one is kept.
     drew_live_for_a_stand: bool,
     region_blur: RegionBlur,
+    /// The health mask's shape and buffers; `None` until
+    /// [`FrameCover::with_mask`] gives a shape.
+    masks: Option<MaskDrawing>,
 }
 
 impl FrameCover {
@@ -200,7 +212,22 @@ impl FrameCover {
             kept,
             drew_live_for_a_stand: false,
             region_blur: RegionBlur::new(width, rows).ok_or(FATAL)?,
+            masks: None,
         })
+    }
+
+    /// The shape `Mask` regions are drawn with under the health-mask
+    /// style's hold; allocates both mask slots and the strip now (about
+    /// 2.25 MB at 1280x720 for the dental shape: 0.72 MB a slot, 0.82 MB
+    /// the strip). `None`: every `Mask` region is blurred. `Err` (stage
+    /// `Render`, `Fatal`) only when the strip's size for the cover's frame
+    /// size overflows.
+    pub fn with_mask(mut self, shape: Option<MaskShape>) -> Result<FrameCover, StageError> {
+        self.masks = match shape {
+            Some(shape) => Some(MaskDrawing::new(shape, self.size).ok_or(FATAL)?),
+            None => None,
+        };
+        Ok(self)
     }
 
     /// Replaces the settings; the next frame drawn uses them. A new colour
@@ -289,12 +316,64 @@ impl FrameCover {
             input.stood();
             return Ok(true);
         }
+        if !hold_switch(self.settings) {
+            self.draw_regions(input, out, &Masks::NONE, false)?;
+            return Ok(false);
+        }
+        // Taken out for the draw, so that the prepared masks (borrowing its
+        // slots) and `self`'s other buffers can be used together; put back
+        // on every return, an `Err` included. A panic between the take and
+        // the put-back leaves the cover without masks: every later `Mask`
+        // region is blurred, which is safe (and the app rebuilds a cover
+        // after a panic).
+        let mut drawing = self.masks.take();
+        let drawn = self.draw_held(drawing.as_mut(), input, out);
+        self.masks = drawing;
+        if drawn? {
+            input.blurred_instead_of_mask();
+        }
+        Ok(false)
+    }
+
+    /// The hold's live draw: masks prepared, then the picture, the blurs
+    /// and the masks; a mask that covers no pixel fully is dropped and the
+    /// frame drawn again from the picture (at most twice: each pass drops
+    /// one). Returns whether a `Mask` region was drawn as its blur.
+    fn draw_held(
+        &mut self,
+        drawing: Option<&mut MaskDrawing>,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<bool, StageError> {
+        let Some(drawing) = drawing else {
+            self.draw_regions(input, out, &Masks::NONE, true)?;
+            return Ok(Masks::NONE.blurs_a_mask_region(input.regions()));
+        };
+        let (mut masks, strip) = drawing.prepare(input, self.size);
+        loop {
+            self.draw_regions(input, out, &masks, true)?;
+            if !masks.draw(strip, out)? {
+                return Ok(masks.blurs_a_mask_region(input.regions()));
+            }
+        }
+    }
+
+    /// The camera picture, then every region that is not drawn as a mask:
+    /// with the hold's switch (`by_choice`) a `Blur` or `Mask` region as its
+    /// blur, else the style's own cover.
+    fn draw_regions(
+        &mut self,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+        masks: &Masks<'_>,
+        by_choice: bool,
+    ) -> Result<(), StageError> {
         let frame = input.frame();
-        let by_choice = hold_switch(self.settings);
         copy_picture(&frame, out)?;
-        for region in input.regions() {
+        for (index, region) in input.regions().iter().enumerate() {
             let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
             match (by_choice, region.draw()) {
+                (true, draw) if masks.masks(index, draw) => {}
                 (true, RegionDraw::Blur | RegionDraw::Mask(_)) => {
                     let rect = region.rect();
                     let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
@@ -308,7 +387,7 @@ impl FrameCover {
                 }
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// The kept pixels a stand request of this plan may send, if any.
@@ -450,6 +529,11 @@ impl Cover for FrameCover {
             && out.size() == self.size
             && frame.format() == PixelFormat::Bgra8
             && out.format() == PixelFormat::Bgra8;
+        // Before the size check: a frame of a new generation zeroes the
+        // mask slots even when it is refused.
+        if let Some(drawing) = self.masks.as_mut() {
+            drawing.begin(frame.generation());
+        }
         if !fits {
             self.drew_live_for_a_stand = true;
             return Err(RESTART);
@@ -476,6 +560,14 @@ impl Cover for FrameCover {
             self.keep(input, &mut out);
         }
         Ok(())
+    }
+
+    /// Zeroes the mask slots when a mask was prepared since they were last
+    /// zeroed, whatever generation the cover last drew. No allocation.
+    fn forget_mask_poses(&mut self) {
+        if let Some(drawing) = self.masks.as_mut() {
+            drawing.forget();
+        }
     }
 }
 
@@ -561,6 +653,7 @@ pub(crate) fn fill(out: &mut FrameMut<'_>, span: Span, pixel: [u8; 4]) -> Result
 mod tests {
     use super::*;
     use crate::artwork::Artwork;
+    use crate::mask_draw::MaskSlot;
     use crate::settings::{Bgr, EmojiChoice, MosaicSize};
     use std::sync::Arc;
 
@@ -672,6 +765,191 @@ mod tests {
         assert!(cover(false).kept.is_none());
         let kept = cover(true).kept.unwrap();
         assert_eq!((kept.pixels.len(), kept.from), (8 * 6 * 4, None));
+    }
+
+    /// A cover of 160x90 with the hold and the dental shape.
+    fn dental_cover() -> FrameCover {
+        let picture = Arc::new(Artwork::new(1, vec![0; 4]).unwrap());
+        let artwork = CoverArtwork {
+            mask: Arc::clone(&picture),
+            emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+            whole_frame: None,
+        };
+        FrameCover::new(dental_size(), mask_hold(), artwork)
+            .unwrap()
+            .with_mask(MaskShape::dental())
+            .unwrap()
+    }
+
+    fn dental_size() -> FrameSize {
+        FrameSize::new(160, 90).unwrap()
+    }
+
+    fn face_area() -> PixelRect {
+        PixelRect {
+            x: 50,
+            y: 15,
+            width: 60,
+            height: 60,
+        }
+    }
+
+    /// A `Covered` plan for `frame` with one `Mask(First)` region and,
+    /// when `posed`, a frontal pose at 40 cm for it.
+    fn masked_plan(frame: Frame<'_>, posed: bool) -> garim_core::CoverPlan {
+        use garim_core::test_support::{fake_plan, region_drawn, set_mask_pose};
+        use garim_core::{FacePose, Slot};
+        let region = region_drawn(face_area(), None, None, RegionDraw::Mask(Slot::First)).unwrap();
+        let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+        if posed {
+            let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let pose = FacePose::new(identity, [0.0, 0.0, -40.0], 1.0).unwrap();
+            set_mask_pose(&mut plan, Slot::First, pose);
+        }
+        plan
+    }
+
+    /// Whether the slots and the strip hold nothing drawn from a pose.
+    fn slots_clear(cover: &FrameCover) -> bool {
+        let drawing = cover.masks.as_ref().unwrap();
+        drawing.slots.iter().all(MaskSlot::is_clear) && drawing.strip.is_clear()
+    }
+
+    /// Draws a masked frame of generation `generation` (it must draw a
+    /// mask: the slots are then not clear).
+    fn draw_a_mask(cover: &mut FrameCover, camera: &garim_core::FrameBuffer, generation: u64) {
+        use garim_core::test_support::{fixed_generation, run_cover};
+        let frame = camera.frame(
+            fixed_generation(generation),
+            0,
+            CaptureTime::from_duration(std::time::Duration::ZERO),
+        );
+        let mut out = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        run_cover(cover, frame, &masked_plan(frame, true), out.frame_mut()).unwrap();
+        let drawing = cover.masks.as_ref().unwrap();
+        assert!(
+            !drawing.slots.iter().all(MaskSlot::is_clear),
+            "no mask was prepared"
+        );
+        assert!(
+            !drawing.strip.is_clear(),
+            "no mask was drawn into the strip"
+        );
+    }
+
+    /// A mask drawn in generation A; a frame of generation B with no
+    /// `Mask` region (the strong blur): every slot is back to its default.
+    #[test]
+    fn a_new_generation_zeroes_the_mask_slots() {
+        use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+        let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        let mut cover = dental_cover();
+        draw_a_mask(&mut cover, &camera, 1);
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let same = camera.frame(fixed_generation(1), 1, time);
+        let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        let mut out = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        run_cover(
+            &mut cover,
+            same,
+            &fake_plan(same.stamp(), blur, &[]),
+            out.frame_mut(),
+        )
+        .unwrap();
+        assert!(!slots_clear(&cover), "zeroed within one generation");
+        let next = camera.frame(fixed_generation(2), 2, time);
+        run_cover(
+            &mut cover,
+            next,
+            &fake_plan(next.stamp(), blur, &[]),
+            out.frame_mut(),
+        )
+        .unwrap();
+        assert!(slots_clear(&cover), "the new generation left the slots");
+    }
+
+    /// After a draw, `forget_mask_poses` leaves every slot at its default.
+    #[test]
+    fn forget_mask_poses_zeroes_the_mask_slots() {
+        let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        let mut cover = dental_cover();
+        draw_a_mask(&mut cover, &camera, 1);
+        cover.forget_mask_poses();
+        assert!(slots_clear(&cover));
+    }
+
+    /// A new generation whose frames are all planned neutral never reaches
+    /// `cover`: the loop's `forget_mask_poses` zeroes the slots of the
+    /// last generation drawn, and again after a later draw of the same
+    /// generation.
+    #[test]
+    fn forget_mask_poses_zeroes_the_slots_after_a_generation_the_cover_never_drew() {
+        let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        let mut cover = dental_cover();
+        draw_a_mask(&mut cover, &camera, 1);
+        cover.forget_mask_poses();
+        assert!(slots_clear(&cover), "first forget");
+        draw_a_mask(&mut cover, &camera, 1);
+        cover.forget_mask_poses();
+        assert!(
+            slots_clear(&cover),
+            "forget after a second draw of the same generation"
+        );
+    }
+
+    /// The mandatory "model errors" case, from the draw's side: a strip of
+    /// another size makes `draw_prepared` err after the picture and blurs
+    /// are written; `compose` sends the neutral frame (`CoverFailed`) and
+    /// no camera byte.
+    #[test]
+    fn mask_draw_sends_neutral_frame_when_model_errors_or_times_out() {
+        use garim_core::test_support::fixed_generation;
+        use garim_core::{Fallback, OutputLoan, PolicyConfig, compose};
+        let mut camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        camera.frame_mut().plane_mut().0.fill(0x37);
+        let mut cover = dental_cover();
+        let other = FrameSize::new(161, 90).unwrap();
+        cover.masks.as_mut().unwrap().strip = crate::mask_draw::MaskStrip::new(other).unwrap();
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let frame = camera.frame(fixed_generation(1), 0, time);
+        let plan = masked_plan(frame, true);
+        let mut slot = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        let output = compose(
+            frame,
+            &plan,
+            &PolicyConfig::default(),
+            &mut cover,
+            OutputLoan::new(slot.frame_mut()),
+        );
+        assert_eq!(
+            output.fallback(),
+            Some(Fallback::CoverFailed(RETRY)),
+            "the draw's error must reach compose"
+        );
+        assert!(output.is_neutral());
+        assert!(!output.blurred_instead_of_mask());
+        let (bytes, _) = output.plane();
+        assert!(bytes.chunks(4).all(|px| px == [0x80, 0x80, 0x80, 0xFF]));
+        // The mask drawing was put back after the error: with a strip of
+        // the right size again, the next posed frame is drawn masked.
+        if let Some(drawing) = cover.masks.as_mut() {
+            drawing.strip = crate::mask_draw::MaskStrip::new(dental_size()).unwrap();
+        }
+        let next = camera.frame(fixed_generation(1), 1, time);
+        let plan = masked_plan(next, true);
+        let output = compose(
+            next,
+            &plan,
+            &PolicyConfig::default(),
+            &mut cover,
+            OutputLoan::new(slot.frame_mut()),
+        );
+        assert_eq!(output.fallback(), None);
+        assert!(
+            !output.blurred_instead_of_mask(),
+            "the cover lost its masks after the error"
+        );
+        assert!(!slots_clear(&cover), "no mask drawn after the error");
     }
 
     #[test]

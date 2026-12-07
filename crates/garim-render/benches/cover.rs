@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{
-    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover,
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover, set_mask_pose,
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
@@ -194,7 +194,7 @@ fn drawn_as(regions: &[CoverRegion], draw: RegionDraw) -> Vec<CoverRegion> {
 /// one face for a far (128x128), a typical (300x360) and a close
 /// (1100x700) face, and eight overlapping 600x600 regions, whose sources
 /// each reach most of the frame; then a live frame of one `Mask` region
-/// (blurred until the mask drawing exists) kept on every call, and the
+/// (blurred: this cover has no mask shape) kept on every call, and the
 /// stand on that kept frame.
 fn mask_hold(c: &mut Criterion) {
     let hold = RenderSettings {
@@ -495,5 +495,72 @@ fn gate(c: &mut Criterion) {
         });
 }
 
-criterion_group!(benches, covers, mask_hold, mask_draw, gate);
+/// `cover/720p_dental_mask_*`: `FrameCover` with the hold and the dental
+/// shape (`with_mask`), every step of a live frame (the picture copied,
+/// the masks prepared and drawn far to near, the frame kept), each face a
+/// `Mask` region with its pose, at the distances of the `mask_draw` dental
+/// rows. The two close faces stand 7 cm either side of the axis at 16 cm.
+fn mask_cover(c: &mut Criterion) {
+    let ahead = (0.0, 1.0);
+    let hold = RenderSettings {
+        mask_hold: true,
+        ..settings(CoverStyle::Mask, false)
+    };
+    let cases = [
+        (
+            "720p_dental_mask_1_face",
+            vec![(region(490, 180, 300, 360), [0.0, 0.0, -NEAR_CM])],
+        ),
+        (
+            "720p_dental_mask_2_faces",
+            vec![
+                (region(313, 180, 300, 360), [-TWO_APART_CM, 0.0, -NEAR_CM]),
+                (region(667, 180, 300, 360), [TWO_APART_CM, 0.0, -NEAR_CM]),
+            ],
+        ),
+        (
+            "720p_dental_mask_close_face",
+            vec![(region(90, 10, 1100, 700), [0.0, 0.0, -CLOSE_CM])],
+        ),
+        (
+            "720p_dental_mask_2_close_faces",
+            vec![
+                (region(0, 10, 700, 700), [-7.0, 0.0, -CLOSE_CM]),
+                (region(580, 10, 700, 700), [7.0, 0.0, -CLOSE_CM]),
+            ],
+        ),
+    ];
+    let camera = pattern(size());
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let mut group = c.benchmark_group("cover");
+    for (name, faces) in cases {
+        let slots = [Slot::First, Slot::Second];
+        let regions: Vec<CoverRegion> = faces
+            .iter()
+            .zip(slots)
+            .map(|((r, _), slot)| {
+                region_drawn(r.rect(), None, None, RegionDraw::Mask(slot)).unwrap()
+            })
+            .collect();
+        let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &regions);
+        for ((_, at), slot) in faces.iter().zip(slots) {
+            set_mask_pose(&mut plan, slot, mask_pose(ahead, *at));
+        }
+        let mut cover = FrameCover::new(size(), hold, artwork())
+            .unwrap()
+            .with_mask(MaskShape::dental())
+            .unwrap();
+        group.bench_function(name, |b| {
+            b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, covers, mask_hold, mask_draw, mask_cover, gate);
 criterion_main!(benches);

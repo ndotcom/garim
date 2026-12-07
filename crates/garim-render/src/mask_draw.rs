@@ -40,14 +40,12 @@
 //!   which every draw overwrites before reading: after a call, a refused
 //!   one too, the [`MaskSlot`] holds the posed and snapped vertices, the
 //!   camera-space positions (from which the pose could be recovered), the
-//!   turned normals and tangents, the cords and the set-up triangles until
-//!   it is next prepared or cleared. Clearing it on a new capture
-//!   generation and when the cover is told to forget poses comes with the
-//!   hand-off's render slice (ADR-0025).
-#![cfg_attr(
-    not(any(test, feature = "test-hooks")),
-    expect(dead_code, reason = "first caller: the frame cover's mask style (D5)")
-)]
+//!   turned normals and tangents, the cords and the set-up triangles, and
+//!   the [`MaskStrip`] holds each sub-sample's camera-space depth and
+//!   triangle of the last band drawn, until they are next written or
+//!   cleared ([`MaskSlot::clear`], [`MaskStrip::clear`], which the frame
+//!   cover calls on a new capture generation and when it is told to forget
+//!   poses; ADR-0025).
 
 mod tone_table;
 
@@ -295,6 +293,33 @@ impl MaskSlot {
             set_up: vec![SetUp::default(); asset.triangles].into_boxed_slice(),
         }
     }
+
+    /// Writes every buffer back to the value `new` made it with, so nothing
+    /// derived from a pose stays. Allocates nothing.
+    pub(crate) fn clear(&mut self) {
+        self.vertices.fill(Snapped::default());
+        self.facing.fill(Facing::default());
+        self.normals.fill([0.0; 3]);
+        self.tangents.fill([0.0; 3]);
+        self.camera.fill([0.0; 3]);
+        self.cords.fill([0.0; 4]);
+        self.cord_boxes.fill(None);
+        self.set_up.fill(SetUp::default());
+    }
+
+    /// Whether every buffer holds the value `new` made it with.
+    #[cfg(test)]
+    pub(crate) fn is_clear(&self) -> bool {
+        let zero = |v: &[[f32; 3]]| v.iter().flatten().all(|c| c.to_bits() == 0);
+        self.vertices.iter().all(Snapped::is_default)
+            && self.set_up.iter().all(SetUp::is_default)
+            && self.facing.iter().all(|f| *f == Facing::default())
+            && zero(&self.normals)
+            && zero(&self.tangents)
+            && zero(&self.camera)
+            && self.cords.iter().flatten().all(|c| c.to_bits() == 0)
+            && self.cord_boxes.iter().all(Option::is_none)
+    }
 }
 
 /// The samples of one strip, shared by every mask of a frame size.
@@ -304,6 +329,20 @@ pub(crate) struct MaskStrip {
 }
 
 impl MaskStrip {
+    /// Writes every sample back to [`Sample::NONE`], the value `new` made
+    /// it with, so no depth or triangle of a drawn mask stays. `size` is the
+    /// frame size the strip was built for, not drawn from a pose, and
+    /// stays. Allocates nothing.
+    pub(crate) fn clear(&mut self) {
+        self.samples.fill(Sample::NONE);
+    }
+
+    /// Whether every sample is [`Sample::NONE`], the value `new` made.
+    #[cfg(test)]
+    pub(crate) fn is_clear(&self) -> bool {
+        self.samples.iter().all(|s| s.is_none())
+    }
+
     /// `None` when the strip's size overflows.
     pub(crate) fn new(size: FrameSize) -> Option<Self> {
         let width = usize::try_from(size.width()).ok()?;

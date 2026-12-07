@@ -194,6 +194,63 @@ pub(crate) fn synthetic(detail: u16) -> Synthetic {
     s
 }
 
+/// A flat shape of front-facing `triangles` over `positions` (normals +z,
+/// tangents +x, occlusion 1, the synthetic strip's maps) with `cords` and
+/// [`synthetic_proxy`].
+fn flat_shape(
+    positions: Vec<[f32; 3]>,
+    triangles: Vec<[u16; 3]>,
+    cords: Vec<[[f32; 3]; CORD_POINTS]>,
+) -> Option<MaskShape> {
+    let n = positions.len();
+    Synthetic {
+        normals: vec![[0.0, 0.0, 1.0]; n],
+        tangents: vec![[1.0, 0.0, 0.0]; n],
+        map_coords: vec![[16.0, 8.0]; n],
+        occlusion: vec![1.0; n],
+        positions,
+        triangles,
+        cords,
+        ..synthetic(1)
+    }
+    .shape(true)
+}
+
+/// The quad from (x0, y0) to (x1, y1) at canonical depth `z` (cm),
+/// counter-clockwise from the front.
+fn flat_quad((x0, y0): (f32, f32), (x1, y1): (f32, f32), z: f32) -> [[f32; 3]; 4] {
+    [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+}
+
+/// For the cover's tests of a mask that draws no fully covered pixel: a
+/// quad 0.01 cm wide and 2 cm tall about the canonical origin, with one
+/// straight cord from (0.2, 0.5, 0) to (3, 0.5, 0) cm. At scale 1 and
+/// 20 cm it is about 0.04 pixels wide in a frame 90 pixels high, so no
+/// pixel holds all four sub-samples while edge pixels and the cord are
+/// drawn; at scale 400 it is about 15 pixels wide (and its cord, wider
+/// than the draw's bound, is not drawn).
+pub fn sliver_shape() -> Option<MaskShape> {
+    let positions = flat_quad((-0.005, -1.0), (0.005, 1.0), 0.0).to_vec();
+    let cord = std::array::from_fn(|n| {
+        let t = n as f32 / (CORD_POINTS - 1) as f32;
+        [0.2 + 2.8 * t, 0.5, 0.0]
+    });
+    flat_shape(positions, vec![[0, 1, 2], [0, 2, 3]], vec![cord])
+}
+
+/// For the cover's test of the work cap: six squares of 80 cm a side
+/// stacked 1 mm apart, no cords. At 20 cm each triangle's box is the whole
+/// of a 160x90 frame, twelve frames in all, past the cap of eight.
+pub fn too_much_work_shape() -> Option<MaskShape> {
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    for k in 0..6_u16 {
+        positions.extend(flat_quad((-40.0, -40.0), (40.0, 40.0), -0.1 * f32::from(k)));
+        triangles.extend([[0, 1, 2], [0, 2, 3]].map(|t| t.map(|i: u16| i + 4 * k)));
+    }
+    flat_shape(positions, triangles, Vec::new())
+}
+
 /// The mask's draw with its buffers, on the synthetic mask (4,096
 /// triangles) or the dental mask, for benchmarks and tests outside the
 /// crate.

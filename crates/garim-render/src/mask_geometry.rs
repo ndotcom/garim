@@ -109,6 +109,15 @@ pub(crate) struct Snapped {
     depth: f32,
 }
 
+impl Snapped {
+    /// Whether every field holds `Default`'s value (bit for bit), for the
+    /// tests that a cleared mask slot keeps nothing.
+    #[cfg(test)]
+    pub(crate) fn is_default(&self) -> bool {
+        self.x == 0 && self.y == 0 && self.depth.to_bits() == 0
+    }
+}
+
 /// Which side of a posed triangle faces the camera; `Degenerate` when its
 /// area on the grid is exactly zero (never drawn).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

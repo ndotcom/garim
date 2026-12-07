@@ -14,6 +14,7 @@ mod fills;
 mod freeze;
 mod goldens;
 mod hold;
+mod mask_drawn;
 mod mask_hold;
 mod mosaic;
 mod region_blur;
