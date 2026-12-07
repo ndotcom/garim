@@ -8,9 +8,26 @@ that weakens one needs an ADR and explicit user approval.
   `FaceNotFound`, `NoPerson`, `Neutral`.
 - `Covered`: every detected face is covered. Under the health-mask
   style (ADR-0004's amendment of 2026-12-05, approved that day) a found
-  face is covered by its mask (nose, mouth and chin; the eyes stay
-  visible by design), or by a blur over its region, or the picture
-  stands on a frame in which it was masked or blurred.
+  face is covered by its mask (nose and mouth, and the chin down to the
+  mask's lower edge, which may leave the chin's lower end uncovered; the
+  eyes are left uncovered, though the mask's upper edge can cover the
+  inner corners of the eyes, more often at a raised chin), or by a blur
+  over its region, or the
+  picture stands on a frame in which it was masked or blurred. One limit
+  of this style was accepted by the maintainer on 2026-12-08 ("멈춰도
+  괜찮아 얼마나 있다고"; ADR-0025): a mask kept on a turned face can
+  leave the nose uncovered. Such a frame is drawn so; it may stand for up
+  to 11 seconds when that face is the only masked one and 1 second
+  beside others, and under the face-lost setting "the last covered frame
+  held still" it can be the frame that is held, for up to 60 seconds. It
+  was found on two people with small camera faces, one of them enlarged
+  1.5 times by the capture, at read turns of 39 to 44 degrees and once
+  at 28.9; the 25 frames looked at are a lower bound; the turn bound
+  does not bound it, and only one such frame under 38 degrees was looked
+  at; that no mask starts on such a frame was measured on those
+  recordings, not shown in general; ten other recordings with larger
+  faces do not show it absent. It is not on purpose: "show as is" stays
+  the only setting under which a bare face is sent on purpose.
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
@@ -150,6 +167,11 @@ that weakens one needs an ADR and explicit user approval.
   when it was shown masked, when it was last tried and whether it was
   refused: bits and times, no geometry, cleared with every Neutral
   cause.
+- For each masked face a pose (a rotation, a translation and a scale)
+  travels with that frame's plan to the output thread; it is used only
+  to draw its own frame, cleared when the plan is reused or a capture
+  generation ends, overwritten when the plan is next built, and never
+  read for another frame, logged, written or compared (ADR-0025).
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
@@ -182,7 +204,8 @@ that weakens one needs an ADR and explicit user approval.
    `FaceNotFound` with the setting "show as is")? Can the held frame of
    "the last covered frame held still", or the standing picture of the
    health-mask style, ever be a frame that was not drawn
-   covered, or be older than its bound? Name the state transition.
+   covered (the limit ADR-0025
+   records for a mask kept on a turned face aside), or be older than its bound? Name the state transition.
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The host
    reading the ONNX Runtime library and the model from its own
