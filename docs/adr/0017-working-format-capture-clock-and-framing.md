@@ -176,12 +176,23 @@ right.** This settles the question the note above left open (issue #433).
   specification and Blink do ("MUST NOT be upscaled"): a browser can hand
   a smaller picture on; Garim's drivers cannot, so not enlarging means
   refusing the camera. (5) Bars: rejected above as (f).
-- *What it costs.* An enlarged face has more pixels and no more detail.
-  The mask-ready gate's floors are counted in the frame's pixels, and a
-  640x480 recording enlarged by 1.5 never met the gate's start test in
-  five runs: under the Mask style the faces of such a camera are mostly
-  blurred, which is the gate refusing what it cannot trust; the other
-  styles cover as usual. The camera most likely to reach this path offers 1920x1080 as
+- *What it costs.* An enlarged face has more pixels and no more detail,
+  and the mask-ready gate's size floors are counted in the frame's
+  pixels: enlarging lets a small face pass them. (Corrected on
+  2026-12-07, the day this was written: the sentence here said that
+  under the Mask style the faces of such a camera are mostly blurred,
+  on one 640x480 recording that never met the gate's start test when
+  enlarged by 1.5. That recording's face is about 43 pixels between the
+  eyes, far above the floors, so the floors do not explain it, and why
+  it never started is not known. Measured since, on three stretches of
+  one person's 854x480 webcam enlarged by 1.5: the faces are mostly
+  masked, not blurred, and on the smallest of them, about 16 pixels
+  between the eyes before enlarging, a deep turn of the head is read as
+  a moderate one and the mask is drawn short of the nose on 25 looked
+  frames; unenlarged, that face is refused in the same turn. So the
+  gate does not yet refuse what an enlarged small face makes
+  untrustworthy; this is to be settled before the Mask style's hold is
+  switched on, which it is not.) The other styles cover as usual. The camera most likely to reach this path offers 1920x1080 as
   Motion-JPEG at 30 and uncompressed only at a low rate; rate first
   then takes the Motion-JPEG mode, decoded and scaled by the system,
   which no camera at hand could show. The system's scaling was measured on
