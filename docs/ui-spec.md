@@ -297,16 +297,16 @@ banner that pushes the layout down.
 
 ### 4.1 First run: three focused screens in the same window
 
-Until setup is done the window shows a setup view: in steps 1 and 2
-instead of the preview and the controls, in step 3 instead of the
-controls only (see the rules below).
-Each screen has, top to bottom: a three-segment progress bar, the step
+Until setup is done the window shows a setup view in steps 1 and 2,
+instead of the preview and the controls; step 3 is a card in the main
+view (see the rules below).
+Each screen of steps 1 and 2 has, top to bottom: a three-segment progress bar, the step
 label ("1단계", "2단계", "3단계"), one headline, one sentence, one visual,
 and one full-width button at the bottom in the accent colour. It is not a
 separate wizard: the
 view is computed at every launch from facts (camera permission, Garim
-Camera) and from one stored yes/no ("the guide was finished"), so there
-is nothing to resume, and the same view is the repair
+Camera), so there is nothing to resume for steps 1 and 2; one value is
+stored for the end of step 3 (`guide = done`). The same view is the repair
 screen when Garim Camera goes missing later.
 
 The visual is an illustration only in step 1 (a bare face becoming a masked
@@ -317,7 +317,7 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 | --- | --- | --- |
 | 1 | "이제 마스크를 직접 쓰지 않아도 돼요" · "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "No need to put on a mask yourself" · "Allow camera access and Garim puts a mask on your face on screen." | 시작하기 / Get started (then the OS camera prompt) |
 | 2 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
-| 3 | "회의 앱에서 Garim Camera를 골라 주세요" · "Zoom이나 Meet의 카메라 설정에서 고르면 돼요." / "Choose Garim Camera in your meeting app" · "Pick it in the camera settings of Zoom or Meet." Live line: "회의 앱에서 고르기를 기다리고 있어요" | 나중에 하기 · 어디서 고르나요? / Later · Where do I choose? (where Garim cannot see readers: 완료 / Done, see below) |
+| 3 | "회의 앱에서 Garim Camera를 골라 주세요" · "Zoom이나 Meet의 카메라 설정에서 고르면 돼요." / "Choose Garim Camera in your meeting app" · "Pick it in the camera settings of Zoom or Meet." Live line: "회의 앱에서 고르기를 기다리고 있어요" | 나중에 하기 · 어디서 고르나요? / Later · Where do I choose? |
 
 The rules of the setup view (entered by the coordinator on 2026-12-08
 under the maintainer's delegation; wording to be reviewed by them):
@@ -348,22 +348,21 @@ under the maintainer's delegation; wording to be reviewed by them):
   install Garim again. Step 2 is absent on Linux with PipeWire too.
   Without step 2 the progress bar has two segments.
 - Step 3 ends when an application is seen reading Garim Camera, or when
-  the user presses 나중에 하기; either is remembered (one stored yes/no,
-  "the guide was finished") and step 3 is not shown again. The view then
-  switches to the normal view. While an application is seen reading, the
-  live line reads "회의 앱이 Garim Camera를 쓰고 있어요" (no application's
-  name is known on any system). Where Garim cannot see readers (Windows
-  and Linux today) the live line is absent and the button reads 완료 /
-  Done.
-- The stored yes/no is a new key of the settings file; like every key
+  the user presses 나중에 하기; either is remembered (one stored value,
+  `guide = done`), and the card is not shown again. One sighting is
+  enough, an application that opens Garim Camera only for a moment
+  included. While an application is seen reading, the live line reads
+  "회의 앱이 Garim Camera를 쓰고 있어요" (no application's name is known on
+  any system). The wording is the same on every system. In 0.1.0 there
+  is no way back to the card once it has ended.
+- The stored value is a new key of the settings file; like every key
   there it holds no application name, path or device id.
 - Steps 1 and 2 are required and replace the preview and the controls;
-  the top bar keeps Settings and Close. Step 3 is optional: the preview,
-  its badge and its strip stay, and the step is drawn in place of the
-  three controls until the guide is finished; the window's demand for
-  the loop is as on the main screen. Step 3 has no drawn picture of a
-  meeting app's menu in 0.1.0; the user's own covered picture is above
-  it.
+  the top bar keeps Settings and Close. Step 3 is optional and replaces
+  nothing: it is a card in the main view, with the preview and the
+  controls usable beside it, until the guide is finished. It has no
+  progress bar, no step label and no drawn picture, and it is not shown
+  while the row "Garim Camera missing" is.
 - In step 2 the loop is not held back: an application that reads Garim
   Camera starts it as always.
 - 어디서 고르나요? opens Help's page on choosing the camera; that page
