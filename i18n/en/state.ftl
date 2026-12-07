@@ -87,6 +87,8 @@ state-strip-cover-not-started = Couldn't start covering faces. The camera was no
 state-strip-camera-access-asking = Garim starts as soon as you allow camera access
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = The camera you chose can't be found. Connect it or choose another
+# draft (FR-1): not yet confirmed by the maintainer
+state-strip-guide = Choose Garim Camera in your meeting app's camera settings
 # draft (M6): not yet confirmed by the maintainer
 state-strip-close = Close
 

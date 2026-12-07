@@ -40,6 +40,9 @@
 //!   choice, hide or exit, and one warning (the error's kind, never the
 //!   path) is logged per run of failures. A camera chosen in Settings goes
 //!   the same way ([`Keeper::set_camera`], then the file's `camera` key).
+//!   The file's `guide` key goes its own way ([`GuideState`]): tried once
+//!   when a pass first sees an application read Garim Camera, then again
+//!   only at hide and exit while it is owed; the keeper is told nothing.
 //! - The keeper's list of cameras is read once per listing it made, and
 //!   asked for only when Settings is entered and on a failed start while
 //!   no listing was made, never on a timer. In a Settings pass the list is
@@ -69,7 +72,7 @@
 //!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -157,6 +160,10 @@ pub struct Parts {
     /// (`Source::has_whole_frame_picture`); every `UserSettings::pipeline`
     /// call is given it.
     pub whole_frame_picture: bool,
+    /// Whether the guide's sentence may still be shown
+    /// ([`crate::settings::load_guide`]); [`settings::Guide::Pending`] when
+    /// there is no save path.
+    pub guide: settings::Guide,
 }
 
 /// What the window asks of the system it runs on: which system it is, for
@@ -238,6 +245,7 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
                 parts.whole_frame_picture,
             );
             app.lock_watch = lock_watch;
+            app.guide = GuideState::from(parts.guide);
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             Ok(Box::new(app))
@@ -502,14 +510,105 @@ impl Saved {
             }
             Err(error) => {
                 if !self.failing {
-                    // The kind only: an error's text can carry the path.
-                    let kind = error.kind();
-                    tracing::warn!(?kind, "the settings could not be saved");
+                    warn_not_saved(&error, "choices");
                 }
                 self.failing = true;
             }
         }
     }
+}
+
+/// The guide's sentence for this run (ui-spec section 4.1): shown in the
+/// preview's strip until an application is first seen reading Garim
+/// Camera, which is written once to the settings file
+/// ([`settings::save_guide_done`]), or until the user closes it, which
+/// lasts for this run only and is written nowhere. Nothing about the
+/// application is kept or logged.
+#[derive(Default)]
+struct GuideState {
+    /// The file said so, or a reader was seen in this run.
+    done: bool,
+    /// The sentence was closed in this run.
+    closed: bool,
+    /// `done` was reached in this run and the file does not hold it yet.
+    owed: bool,
+    /// The last write failed: the next failure logs nothing.
+    failing: bool,
+}
+
+impl From<settings::Guide> for GuideState {
+    fn from(stored: settings::Guide) -> GuideState {
+        GuideState {
+            done: stored == settings::Guide::Done,
+            ..GuideState::default()
+        }
+    }
+}
+
+impl GuideState {
+    /// The sentence may be shown.
+    fn shown(&self) -> bool {
+        !self.done && !self.closed
+    }
+
+    /// The strip's close was pressed; ignored under a dialog, where nothing
+    /// is chosen (as in [`App::draw`]).
+    fn close(&mut self, dialog_open: bool) {
+        if !dialog_open {
+            self.closed = true;
+        }
+    }
+
+    /// A pass's facts read `readers`: on the first [`Readers::Reading`] of
+    /// the run the guide is done, and the write to `path` is tried once.
+    /// No other pass tries it; [`GuideState::flush`] does, at hide and exit.
+    fn seen(&mut self, readers: Readers, path: Option<&Path>) {
+        if self.done || readers != Readers::Reading {
+            return;
+        }
+        self.done = true;
+        self.owed = true;
+        self.write(path);
+    }
+
+    /// One more try of a write still owed; called where the settings' own
+    /// pending write is flushed (hiding and exit).
+    fn flush(&mut self, path: Option<&Path>) {
+        if self.owed {
+            self.write(path);
+        }
+    }
+
+    /// One write attempt, by [`Saved::write`]'s rule: with no path nothing
+    /// can be written in this run and nothing stays owed; a failure stays
+    /// owed and logs one warning (the error's kind, never the path) per run
+    /// of failures.
+    fn write(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
+            self.owed = false;
+            return;
+        };
+        match settings::save_guide_done(path) {
+            Ok(()) => {
+                self.owed = false;
+                self.failing = false;
+            }
+            Err(error) => {
+                if !self.failing {
+                    warn_not_saved(&error, "guide");
+                }
+                self.failing = true;
+            }
+        }
+    }
+}
+
+/// Logs that a write of the settings file failed: `what` says which write
+/// (`choices` or `guide`), and of the error only its kind, since its text
+/// can carry the path.
+fn warn_not_saved(error: &std::io::Error, what: &'static str) {
+    let kind = error.kind();
+    tracing::warn!(?kind, what, "the settings could not be saved");
 }
 
 /// The window's state on the user interface thread.
@@ -524,6 +623,9 @@ struct App {
     /// [`Desktop::open`].
     open: Box<dyn Fn(Address)>,
     saved: Saved,
+    /// The guide's sentence in the preview's strip; done until [`run`]
+    /// gives it what the settings file says.
+    guide: GuideState,
     pictures: EmojiPictures,
     /// `Some` exactly when a tray was built; closing then hides.
     tray: Option<TrayState>,
@@ -631,6 +733,7 @@ impl App {
             system,
             open,
             saved,
+            guide: GuideState::from(settings::Guide::Done),
             pictures: EmojiPictures::new(),
             tray,
             reader_starts_sent: None,
@@ -684,6 +787,7 @@ impl App {
     /// One full pass at `now`: the preview's pass, the window painted from
     /// its output, then what the user did. Returns the output painted.
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) -> PassOutput {
+        self.preview.set_guide(self.guide.shown());
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
         // show the group, read from this pass's view of the keeper.
@@ -694,7 +798,7 @@ impl App {
         let choices = (&self.saved.user, &mut self.pictures);
         let (bar, main, chosen) = paint(ui, self.system, &self.strings, &shown, choices);
         if main.strip_closed {
-            self.preview.close_strip();
+            self.take_strip_close();
         }
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -724,6 +828,18 @@ impl App {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
         shown
+    }
+
+    /// The strip's close button was pressed in this pass. The strip closed
+    /// is the one drawn: the guide's is put away for this run (not under a
+    /// dialog, as the strip's actions in [`App::draw`]), a notice's is
+    /// dismissed for its occurrence.
+    fn take_strip_close(&mut self) {
+        if self.preview.last_strip_is_guide() {
+            self.guide.close(self.dialog_open());
+        } else {
+            self.preview.close_strip();
+        }
     }
 
     /// The user chose `next` at `now`: the keeper has it in this pass, and
@@ -996,6 +1112,7 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
+        self.guide.flush(self.saved.path.as_deref());
     }
 
     /// Shows the window and brings it to the front. The order is
@@ -1127,6 +1244,7 @@ impl App {
     /// the loop sends. The presence is read after the refresh, so a tray
     /// that stopped being present in this pass allows no start after it.
     fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant) {
+        self.guide.seen(facts.readers, self.saved.path.as_deref());
         if facts.readers != Readers::Reading {
             self.refusal = None;
         }
@@ -1488,6 +1606,7 @@ impl eframe::App for App {
     /// leads to eframe's `save_and_destroy`). A pending choice is written.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.saved.flush();
+        self.guide.flush(self.saved.path.as_deref());
     }
 }
 

@@ -744,6 +744,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             save_path: None,
             fallback_theme: theme,
             whole_frame_picture: false,
+            guide: crate::settings::Guide::Done,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -830,6 +831,7 @@ fn covered_facts() -> Facts {
         chosen_camera_not_found: false,
         camera_outdated: false,
         mask_note: None,
+        guide: false,
     }
 }
 
@@ -7621,4 +7623,565 @@ fn the_settings_button_is_the_first_tab_stop_after_the_bar() {
         "the bar is not first: {order:?}"
     );
     assert_eq!(order.get(1), Some(&name), "{order:?}");
+}
+
+// The guide's sentence in the preview's strip.
+
+use crate::settings::{Guide, load_guide};
+use crate::view_model::GUIDE_STRIP_ID;
+
+/// `run`'s app with the guide pending, saving to `path`.
+fn guided(mut run: Reading, path: Option<std::path::PathBuf>) -> Reading {
+    run.app.saved = Saved::new(UserSettings::default(), CameraChoice::Automatic, path);
+    run.app.guide = GuideState::from(Guide::Pending);
+    assert!(run.app.guide.shown());
+    run
+}
+
+/// A shown window on a live loop nobody reads, with the guide pending and
+/// saving to `path`.
+fn guided_resting(path: Option<std::path::PathBuf>) -> Reading {
+    guided(reading_counted(settings(), ReaderCount::Known(0)), path)
+}
+
+/// Whether `tree` holds the guide's sentence.
+fn has_guide(app: &App, tree: &Tree) -> bool {
+    tree.texts().contains(&app.strings.label(GUIDE_STRIP_ID))
+}
+
+/// Drawn passes until one draws a tree that meets `until`; that tree.
+fn drawn_until(run: &mut Reading, until: impl Fn(&App, &Tree) -> bool) -> Tree {
+    for _ in 0..100 {
+        let tree = pass_of(&run.ctx, &mut run.app);
+        if until(&run.app, &tree) {
+            return tree;
+        }
+        assert!(run.app.keeper.wait_for_turn(GUARD));
+    }
+    panic!("no pass drew what was waited for");
+}
+
+/// Drawn passes until the badge reads 대기 중 (resting); that tree.
+fn drawn_resting(run: &mut Reading) -> Tree {
+    drawn_until(run, |app, tree| {
+        badge_of(tree) == Some(app.strings.label("state-badge-resting"))
+    })
+}
+
+/// Whether the first pass that reads resting draws the guide's sentence.
+fn guide_on_resting(run: &mut Reading) -> bool {
+    let tree = drawn_resting(run);
+    has_guide(&run.app, &tree)
+}
+
+/// The centre of the strip's close button in `tree`.
+fn close_button(app: &App, tree: &Tree) -> Pos2 {
+    let close = app.strings.label(STRIP_CLOSE_ID);
+    bounds(tree.named(&close).expect("no close button")).center()
+}
+
+/// The keys of the settings file at `path`, each with its text value.
+fn stored_keys(path: &Path) -> Vec<(String, Option<String>)> {
+    let table: toml::Table = fs::read_to_string(path)
+        .expect("the file")
+        .parse()
+        .expect("TOML");
+    table
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_str().map(str::to_owned)))
+        .collect()
+}
+
+fn only_guide_done() -> Vec<(String, Option<String>)> {
+    vec![("guide".to_owned(), Some("done".to_owned()))]
+}
+
+#[test]
+fn the_guide_sentence_is_drawn_on_a_resting_window_and_the_controls_stay() {
+    let mut run = guided_resting(None);
+    let tree = drawn_until(&mut run, has_guide);
+    let resting = run.app.strings.label("state-badge-resting");
+    assert_eq!(badge_of(&tree), Some(resting));
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    let mask = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioButton && node.label() == Some("Mask"));
+    assert!(mask.is_some(), "the controls went");
+}
+
+#[test]
+fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
+    let scratch = Scratch::new("guide-closed");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    let tree = drawn_until(&mut run, has_guide);
+    let at = close_button(&run.app, &tree);
+    // The pass that takes the click drew the strip before it; the next
+    // draws none.
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_guide(&run.app, &tree));
+    assert!(!guide_on_resting(&mut run));
+    // Hidden and shown again.
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    run.app.show_window(&run.ctx);
+    assert!(!guide_on_resting(&mut run));
+    // A round trip through Settings.
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    assert!(!guide_on_resting(&mut run));
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(!path.exists(), "the close was written");
+    // The next run on the same file shows it again.
+    run.app.guide = GuideState::from(load_guide(&path));
+    drawn_until(&mut run, has_guide);
+}
+
+/// The app's own state keeps the close from acting under a dialog: egui
+/// blocks a modal's underlay only from the pass after the one that opened
+/// it. The dialog is set by hand for the pass that releases the click,
+/// which runs `draw` alone so that nothing else closes it.
+#[test]
+fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
+    let mut run = guided_resting(None);
+    let tree = drawn_until(&mut run, has_guide);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let release = |run: &mut Reading, refused: bool| {
+        frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+            run.app.both(ui)
+        });
+        frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+        if refused {
+            run.app.refusal = Some(Refusal {
+                text: String::new(),
+                focus_pending: false,
+            });
+        }
+        frame(&run.ctx, vec![button(false)], |ui| {
+            run.app.draw(ui, now());
+        });
+        assert_eq!(run.app.refusal.is_some(), refused, "the premise");
+        run.app.refusal = None;
+    };
+    release(&mut run, true);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(has_guide(&run.app, &tree), "closed under the dialog");
+    // The control: the same click with no dialog closes it.
+    release(&mut run, false);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_guide(&run.app, &tree), "the click did not reach it");
+}
+
+#[test]
+fn a_reader_seen_ends_the_guide_and_writes_only_that_key() {
+    let scratch = Scratch::new("guide-done");
+    let path = scratch.file();
+    assert!(!path.exists());
+    let mut run = guided_resting(Some(path.clone()));
+    drawn_until(&mut run, has_guide);
+    run.readers(ReaderCount::Known(1));
+    // Every pass from the one whose facts read the reader carries none.
+    for _ in 0..5 {
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(!has_guide(&run.app, &tree));
+        assert!(run.app.keeper.wait_for_turn(GUARD));
+    }
+    assert!(run.app.guide.done && !run.app.guide.owed);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    run.readers(ReaderCount::Known(0));
+    assert!(!guide_on_resting(&mut run));
+    // A new run from that file never shows it.
+    assert_eq!(load_guide(&path), Guide::Done);
+    run.app.guide = GuideState::from(load_guide(&path));
+    assert!(!run.app.guide.shown());
+    assert!(!guide_on_resting(&mut run));
+}
+
+#[test]
+fn a_reader_seen_while_hidden_ends_the_guide() {
+    let scratch = Scratch::new("guide-hidden");
+    let path = scratch.file();
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    app.saved = Saved::new(
+        UserSettings::default(),
+        CameraChoice::Automatic,
+        Some(path.clone()),
+    );
+    app.guide = GuideState::from(Guide::Pending);
+    app.hidden = true;
+    logic(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(!app.guide.done, "ended before any reader");
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    for _ in 0..5 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(app.keeper.view().readers, ReaderCount::Known(1));
+    assert!(app.guide.done);
+    assert_eq!(stored_keys(&path), only_guide_done());
+}
+
+#[test]
+fn a_reader_seen_on_settings_ends_the_guide() {
+    let scratch = Scratch::new("guide-settings");
+    let path = scratch.file();
+    let ctx = themed();
+    // A source that reports its count with no loop: Settings asks for none.
+    let (mut app, count) = demanding_app();
+    app.saved = Saved::new(
+        UserSettings::default(),
+        CameraChoice::Automatic,
+        Some(path.clone()),
+    );
+    app.guide = GuideState::from(Guide::Pending);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    assert!(!app.guide.done, "ended before any reader");
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    let seen = app
+        .keeper
+        .wait_for_view(|view| view.readers == ReaderCount::Known(1), 100);
+    assert!(seen.is_some(), "the count was not seen");
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(app.guide.done);
+    assert_eq!(stored_keys(&path), only_guide_done());
+}
+
+#[test]
+fn a_reader_seen_after_the_close_still_writes_done() {
+    let scratch = Scratch::new("guide-closed-then-seen");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    let tree = drawn_until(&mut run, has_guide);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.guide.closed && !run.app.guide.done);
+    assert!(!path.exists());
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.done);
+    assert_eq!(stored_keys(&path), only_guide_done());
+}
+
+#[test]
+fn a_reader_seen_with_no_save_path_ends_the_guide_for_the_run() {
+    let mut run = guided_resting(None);
+    drawn_until(&mut run, has_guide);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.done && !run.app.guide.owed);
+    run.readers(ReaderCount::Known(0));
+    assert!(!guide_on_resting(&mut run));
+}
+
+/// The failure here is the unreadable file: `block` puts a directory at the
+/// settings path, and the guide's write refuses to replace a file it cannot
+/// read (`InvalidData`) before it tries to write.
+#[test]
+fn after_a_failed_guide_write_ten_seconds_of_passes_make_no_attempt_and_no_log() {
+    let scratch = Scratch::new("guide-failed");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    drawn_until(&mut run, has_guide);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    let warned = warnings_during(|| {
+        pass_of(&run.ctx, &mut run.app);
+    });
+    assert_eq!(warned, 1);
+    assert!(run.app.guide.done && run.app.guide.owed);
+    // Were anything tried now, it would succeed and leave a file.
+    unblock(&path);
+    let start = Instant::now();
+    let warned = warnings_during(|| {
+        for millis in (0..=10_000).step_by(100) {
+            let at = start + Duration::from_millis(millis);
+            logic_at(&run.ctx, &mut run.app, Some(true), at);
+        }
+        for _ in 0..5 {
+            pass_of(&run.ctx, &mut run.app);
+        }
+    });
+    assert_eq!(warned, 0);
+    assert!(!path.exists(), "tried again");
+    assert!(run.app.guide.owed);
+}
+
+/// The failure here is the unreadable file (`block`, as above); a write
+/// that cannot be made is
+/// `a_guide_write_that_cannot_be_made_is_tried_again_when_the_window_hides`.
+#[test]
+fn a_failed_guide_write_is_tried_again_when_the_window_hides() {
+    let scratch = Scratch::new("guide-retried");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    drawn_until(&mut run, has_guide);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.owed);
+    unblock(&path);
+    for _ in 0..5 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(!path.exists(), "tried before the hide");
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    assert!(!run.app.guide.owed);
+    // Nothing more is owed: the file is not written again.
+    fs::remove_file(&path).expect("the file");
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(!path.exists(), "written again at exit");
+}
+
+/// Sets the mode of the scratch directory `dir`.
+#[cfg(unix)]
+fn set_dir_mode(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("the mode");
+}
+
+/// The failure here is a write that cannot be made: the file's directory
+/// is read-only, so no temp file can be created there.
+#[cfg(unix)]
+#[test]
+fn a_guide_write_that_cannot_be_made_is_tried_again_when_the_window_hides() {
+    let scratch = Scratch::new("guide-read-only-dir");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    drawn_until(&mut run, has_guide);
+    set_dir_mode(&scratch.0, 0o555);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    let owed = run.app.guide.owed;
+    set_dir_mode(&scratch.0, 0o755);
+    assert!(owed, "the write was made");
+    for _ in 0..5 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(!path.exists(), "tried before the hide");
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    assert!(!run.app.guide.owed);
+    // Nothing more is owed: the file is not written again.
+    fs::remove_file(&path).expect("the file");
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(!path.exists(), "written again at exit");
+}
+
+/// A write still owed is tried at exit even when the window was never
+/// hidden.
+#[test]
+fn a_guide_write_owed_is_tried_at_exit_without_a_hide() {
+    let scratch = Scratch::new("guide-exit");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    drawn_until(&mut run, has_guide);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.owed);
+    unblock(&path);
+    assert!(!run.app.hidden);
+    eframe::App::on_exit(&mut run.app, None);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    assert!(!run.app.guide.owed);
+}
+
+/// While the write keeps failing, each hide tries it again, and only the
+/// first failure of the run is logged.
+#[test]
+fn hiding_twice_with_a_failing_guide_write_logs_once() {
+    let scratch = Scratch::new("guide-hide-twice");
+    let path = scratch.file();
+    let mut run = guided_resting(Some(path.clone()));
+    drawn_until(&mut run, has_guide);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    let warned = warnings_during(|| {
+        pass_of(&run.ctx, &mut run.app);
+    });
+    assert_eq!(warned, 1);
+    let warned = warnings_during(|| {
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden);
+        run.app.show_window(&run.ctx);
+        pass_of(&run.ctx, &mut run.app);
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden);
+        eframe::App::on_exit(&mut run.app, None);
+    });
+    assert_eq!(warned, 0);
+    assert!(path.is_dir(), "the file was written");
+    assert!(run.app.guide.owed);
+    unblock(&path);
+}
+
+#[test]
+fn an_unknown_count_all_run_keeps_the_guide_and_writes_nothing() {
+    let scratch = Scratch::new("guide-unknown");
+    let path = scratch.file();
+    let run = reading_source(settings(), ReaderCount::Unknown, false);
+    let mut run = guided(run, Some(path.clone()));
+    for _ in 0..10 {
+        pass_of(&run.ctx, &mut run.app);
+        assert!(run.app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(run.app.keeper.view().readers, ReaderCount::Unknown);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(run.app.guide.shown());
+    assert!(!path.exists());
+}
+
+#[test]
+fn ending_the_guide_sends_no_settings_to_the_keeper_and_changes_no_demand() {
+    let scratch = Scratch::new("guide-keeper");
+    let mut run = guided_resting(Some(scratch.file()));
+    drawn_until(&mut run, has_guide);
+    run.readers(ReaderCount::Known(1));
+    let before = run.app.keeper.view();
+    let wanted = run.app.wanted(Some(true));
+    let starts = run.app.reader_starts_sent;
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.done, "the premise");
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let after = run.app.keeper.view();
+    assert_eq!(after.generation, before.generation, "a new start");
+    assert_eq!(after.phase, crate::keeper::Phase::Running);
+    assert_eq!(run.app.wanted(Some(true)), wanted);
+    assert_eq!(run.app.reader_starts_sent, starts);
+    assert!(!run.app.saved.unsaved && run.app.saved.due.is_none());
+}
+
+/// Signals that report the shared count, and the session as another
+/// program's until `owner` is set.
+struct SessionSignals(Arc<Mutex<ReaderCount>>, Arc<AtomicBool>);
+
+impl LoopSignals for SessionSignals {
+    fn readers(&self) -> ReaderCount {
+        *self.0.lock().expect("the count")
+    }
+
+    fn session(&self) -> SessionState {
+        if self.1.load(Ordering::SeqCst) {
+            SessionState::Owner
+        } else {
+            SessionState::NotOwner
+        }
+    }
+
+    fn keeps_loop(&self) -> bool {
+        false
+    }
+}
+
+/// A [`ReadingSource`] whose loops report [`SessionSignals`].
+struct Fed(ReadingSource, Arc<AtomicBool>);
+
+impl LoopSource for Fed {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        let count = Arc::clone(&self.0.count);
+        started.signals = Arc::new(SessionSignals(count, Arc::clone(&self.1)));
+        Ok(started)
+    }
+}
+
+/// The notice strip (another program feeds Garim Camera) and the guide's
+/// never share a pass: the first needs a reader that may hold the picture.
+/// So the close is driven over two passes, the notice's first.
+#[test]
+fn closing_a_notice_strip_does_not_close_the_guide() {
+    let count = Arc::new(Mutex::new(ReaderCount::Unknown));
+    let owner = Arc::new(AtomicBool::new(false));
+    let source = Box::new(Fed(
+        ReadingSource {
+            count: Arc::clone(&count),
+            camera: CameraSlot::default(),
+            driver: DriverSlot::default(),
+            clock: Arc::new(AtomicU64::new(0)),
+            keep_unknown: false,
+            reopens: None,
+        },
+        Arc::clone(&owner),
+    ));
+    let mut app = App::new(
+        spawn(source, settings()),
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    let record = tray_on(&mut app);
+    let run = Reading {
+        app,
+        count,
+        camera: CameraSlot::default(),
+        driver: DriverSlot::default(),
+        clock: Arc::new(AtomicU64::new(0)),
+        record,
+        ctx: themed(),
+    };
+    let mut run = guided(run, None);
+    let notice = run.app.strings.label("state-strip-other-feeder");
+    let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
+    assert!(!has_guide(&run.app, &tree), "the premise");
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!tree.texts().contains(&notice), "the notice stayed");
+    assert!(!run.app.guide.closed);
+    // Nobody reads, and Garim feeds its camera again: the guide's turn.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    owner.store(true, Ordering::SeqCst);
+    drawn_until(&mut run, has_guide);
+}
+
+/// [`run`] hands the window the guide its parts carry, after `App::new`,
+/// and `main` fills the parts from the settings file's key, as it does the
+/// camera. Read by lines, so it holds for a checkout with either line
+/// ending; both are checked.
+#[test]
+fn the_guide_reaches_the_window_from_the_settings_file() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let made = body.find("letmutapp=App::new(").expect(body);
+        let given = body
+            .find("app.guide=GuideState::from(parts.guide);")
+            .expect(body);
+        assert!(made < given, "{body}");
+        let main = compact_outside_tests(&with(include_str!("../../main.rs")));
+        let start = main.find("fnopen_window(").expect("open_window");
+        let body = &main[start..];
+        let load = concat!(
+            "letguide=save_path.as_deref()",
+            ".map_or(settings::Guide::Pending,settings::load_guide);"
+        );
+        let loaded = body.find(load).expect(body);
+        let handed = body.find("save_path,guide,").expect(body);
+        assert!(loaded < handed, "{body}");
+    }
 }

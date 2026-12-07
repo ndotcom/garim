@@ -251,11 +251,12 @@ impl Trailing {
 }
 
 /// What the strip of `view` ends with: the close control when it may be
-/// closed, 다시 시도 or 카메라 선택 when the row offers it. The view model's
-/// other actions are not drawn on the strip (the panel draws its own).
+/// closed (a notice's, or the guide's sentence), 다시 시도 or 카메라 선택
+/// when the row offers it. The view model's other actions are not drawn on
+/// the strip (the panel draws its own).
 fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette) -> Trailing {
     match view.action {
-        _ if strip_can_close(view.row) => Trailing::Close,
+        _ if strip_can_close(view.row) || view.guide_strip() => Trailing::Close,
         Some(action @ (Action::TryAgain | Action::ChooseCamera)) => {
             let name = strings.label(action.label_id());
             let label = button_label(ui, &name, palette);
@@ -541,6 +542,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            guide: false,
         }
     }
 
@@ -703,23 +705,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_notice_strips_have_a_close_button() {
+    fn only_the_notice_and_guide_strips_have_a_close_button() {
         let strings = english();
         let close = strings.label(STRIP_CLOSE_ID);
         let mut closable = Vec::new();
+        let mut guides = 0;
         for view in one_view_per_row() {
             let tree = shown(&view, &strings);
             let button = tree.named(&close);
-            if strip_can_close(view.row) && view.strip().is_some() {
+            if (strip_can_close(view.row) || view.guide_strip()) && view.strip().is_some() {
                 let role = button.map(Node::role);
                 assert_eq!(role, Some(Role::Button), "{:?}", view.row);
                 closable.push(view.row);
+                guides += usize::from(view.guide_strip());
             } else {
                 assert!(button.is_none(), "{:?}", view.row);
             }
         }
         assert!(closable.contains(&Row::OtherFeeder), "{closable:?}");
         assert!(closable.contains(&Row::NormalCameraInUse), "{closable:?}");
+        assert!(guides > 0, "the guide's view was not visited");
     }
 
     #[test]
@@ -918,6 +923,7 @@ mod tests {
     fn no_strip_text_is_ever_cut() {
         // One context for every pass: building one loads the fonts.
         let ctx = themed();
+        let mut guides = 0;
         for (locale, system) in LOCALES
             .into_iter()
             .flat_map(|locale| SYSTEMS.map(|system| (locale, system)))
@@ -930,8 +936,10 @@ mod tests {
                 let tree = draw(&ctx, Vec::new(), &shown, &strings).0;
                 strip_fits(&tree, &view, &strings, &case);
                 panel_fits(&tree, &view, &strings, &case);
+                guides += usize::from(view.guide_strip());
             }
         }
+        assert!(guides > 0, "the guide's sentence was not measured");
     }
 
     /// The sentence shown while the system's camera-access prompt is up, on
