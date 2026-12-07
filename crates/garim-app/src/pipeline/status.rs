@@ -46,6 +46,14 @@ pub struct Status {
     /// policy's stand request (`Published::stood`), not its own capture.
     /// `false` before the first and for a neutral frame.
     pub published_stood: bool,
+    /// Whether the cover drew at least one `Mask` region of that frame as
+    /// its blur instead of the mask (`OutputFrame::blurred_instead_of_mask`).
+    /// Written by every composed frame the driver took: `false` before the
+    /// first, for a neutral frame and for a frame that stood. Unchanged by a
+    /// frame sent again, which is the same frame. So right after a send of a
+    /// new frame is counted (`sent` is that frame's number plus one) the
+    /// flag is that frame's.
+    pub published_mask_blurred: bool,
     /// The last capture error, cleared by the next frame.
     pub capture: Option<StageError>,
     /// The kind of the capture error that still stands: set by a capture
@@ -289,6 +297,7 @@ impl Status {
         published: None,
         fallback: None,
         published_stood: false,
+        published_mask_blurred: false,
         capture: None,
         capture_standing: None,
         inference: InferenceState::Unavailable,
@@ -311,7 +320,8 @@ impl Status {
 }
 
 /// One `tracing` event per state that changed between `before` and `after`
-/// (what was published, its fallback or whether it stood, the inference
+/// (what was published, its fallback, whether it stood or the cover blurred
+/// a `Mask` region of it, the inference
 /// state, the standing capture error, the loop's end); state names and
 /// counts only. Events
 /// fire only when one of these states changes, so a state that flips on
@@ -335,7 +345,14 @@ impl Status {
 /// threads may reach the log out of order, so compare counts by their
 /// size, not by line order.
 pub(super) fn log_change(before: &Status, after: &Status) {
-    let output = |status: &Status| (status.published, status.fallback, status.published_stood);
+    let output = |status: &Status| {
+        (
+            status.published,
+            status.fallback,
+            status.published_stood,
+            status.published_mask_blurred,
+        )
+    };
     if output(before) != output(after) {
         log_output_change(after);
     }
@@ -365,6 +382,7 @@ fn log_output_change(after: &Status) {
         fallback = ?after.fallback,
         neutral_cause = ?after.neutral_cause,
         stood = after.published_stood,
+        mask_blurred = after.published_mask_blurred,
         capture = ?after.capture,
         output = ?after.output,
         late = after.late,
@@ -477,6 +495,7 @@ mod tests {
             published: Some(PolicyOutput::Neutral),
             fallback: Some(Fallback::PlanTooOld),
             published_stood: true,
+            published_mask_blurred: true,
             capture: Some(TIMEOUT),
             output: Some(SEND_FAILED),
             late: 5,
@@ -489,7 +508,7 @@ mod tests {
             logged(&before, &after),
             [
                 "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
-                 neutral_cause=None stood=true \
+                 neutral_cause=None stood=true mask_blurred=true \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
@@ -498,30 +517,38 @@ mod tests {
         );
     }
 
-    /// A stand starting or ending changes nothing else that is logged and
-    /// still writes the output line. Whether a region was blurred is not a
+    /// The cover's report that it blurred a `Mask` region changes nothing
+    /// else that is logged and still writes the output line, as a stand
+    /// starting or ending does. A region the plan drew as a blur is not a
     /// field of the status, so it can make no line: two statuses equal in
     /// every logged field write none.
     #[test]
-    fn log_change_writes_one_line_for_published_stood_alone_and_none_for_blurred() {
+    fn log_change_writes_one_line_when_the_covers_blur_flag_changes_and_none_for_a_planned_blur() {
         let before = running();
-        let stood = Status {
-            published_stood: true,
-            capture_timeouts: 7,
-            ..before
-        };
-        let line = |stood: bool, capture_timeouts: u64| {
+        let line = |stood: bool, blurred: bool, capture_timeouts: u64| {
             format!(
                 "output changed published=Some(Covered) fallback=None neutral_cause=None \
-                 stood={stood} \
+                 stood={stood} mask_blurred={blurred} \
                  capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
                  output=Some(StageError {{ stage: Render, recovery: Restart }}) \
                  late=1 dropped_pairs=2 capture_timeouts={capture_timeouts} \
                  gaps=[1, 0, 0] late_ages=[0, 1, 0] late_sends=1 resent=1 sent_late=1"
             )
         };
-        assert_eq!(logged(&before, &stood), [line(true, 7)]);
-        assert_eq!(logged(&stood, &before), [line(false, 4)]);
+        let blurred = Status {
+            published_mask_blurred: true,
+            capture_timeouts: 7,
+            ..before
+        };
+        assert_eq!(logged(&before, &blurred), [line(false, true, 7)]);
+        assert_eq!(logged(&blurred, &before), [line(false, false, 4)]);
+        assert!(logged(&blurred, &blurred).is_empty());
+        let stood = Status {
+            published_stood: true,
+            capture_timeouts: 7,
+            ..before
+        };
+        assert_eq!(logged(&before, &stood), [line(true, false, 7)]);
         assert!(logged(&stood, &stood).is_empty());
     }
 

@@ -51,14 +51,19 @@ struct Seen {
     /// The picture is a kept frame the cover sent again at the plan's stand
     /// request (`Published::stood`); false for the neutral frame.
     stood: bool,
+    /// The cover drew a `Mask` region as its blur
+    /// (`OutputFrame::blurred_instead_of_mask`, read before the frame was
+    /// published); false for the neutral frame.
+    mask_blurred: bool,
 }
 
 impl Seen {
-    fn of(proof: &Published<'_>) -> Seen {
+    fn of(proof: &Published<'_>, mask_blurred: bool) -> Seen {
         Seen {
             policy: proof.policy(),
             fallback: proof.fallback(),
             stood: proof.stood(),
+            mask_blurred,
         }
     }
 }
@@ -68,11 +73,14 @@ impl Seen {
 /// and did not stand, the cover was built with the hold's effective switch
 /// on (`render`, the settings the cover was built for, never the pair's: a
 /// pair planned under the mask style and drawn after a change of style is
-/// drawn in the new style), and the plan draws a region `Blur`; read from
-/// the plan, which render obeys with the switch on, scanning the regions in
-/// place. Such a frame is [`MaskHint::Unavailable`] when the pair says the
-/// landmark stage was closed for it, else [`MaskHint::Blurred`]; any other
-/// frame is [`MaskHint::NoBlur`].
+/// drawn in the new style), and either the plan draws a region `Blur` (read
+/// from the plan, which render obeys with the switch on, scanning the
+/// regions in place) or the cover said it drew a `Mask` region as its blur
+/// (no pose, no shape, or the mask refused). Such a frame is
+/// [`MaskHint::Unavailable`] when the pair says the landmark stage was
+/// closed for it, else [`MaskHint::Blurred`]; any other frame is
+/// [`MaskHint::NoBlur`]. The cover's report is read only under the switch,
+/// so with the hold off the hint can never say a blur was drawn.
 fn mask_hint(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings) -> MaskHint {
     let drew_blur = matches!(
         frame.policy(),
@@ -80,11 +88,12 @@ fn mask_hint(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings) -> Ma
     ) && !frame.stood()
         && render.mask_hold
         && render.style == CoverStyle::Mask
-        && pair
+        && (pair
             .plan
             .regions()
             .iter()
-            .any(|region| region.draw() == RegionDraw::Blur);
+            .any(|region| region.draw() == RegionDraw::Blur)
+            || frame.blurred_instead_of_mask());
     match (drew_blur, pair.masks_unavailable) {
         (false, _) => MaskHint::NoBlur,
         (true, false) => MaskHint::Blurred,
@@ -340,6 +349,23 @@ where
                 }
                 Err(error)
             }
+        }
+    }
+}
+
+impl<C: Cover, F> Covers<C, F> {
+    /// Has the held cover forget what it keeps from mask poses
+    /// (`Cover::forget_mask_poses`), so that nothing derived from a pose
+    /// outlives a frame that leaves the loop neutral. Never builds a cover;
+    /// does nothing when none is held. Called outside the draw's `catch`:
+    /// the call never fails and allocates nothing by its contract, and it
+    /// touches only the cover's memory, so its order against the send does
+    /// not matter. Under an overload in which every frame turns too old
+    /// while drawn, the cover zeroes its dirty slots once per such frame, on
+    /// the path that already sends the neutral frame.
+    fn forget_mask_poses(&mut self) {
+        if let Some((_, cover)) = self.cover.as_mut() {
+            cover.forget_mask_poses();
         }
     }
 }
@@ -707,7 +733,16 @@ where
             capture,
         };
         match self.compose_and_send(context, pair, current.render, now, limit) {
-            Some(Ok((result, seen))) => self.note_sent(context, pair, taken, result, seen),
+            Some(Ok((result, seen))) => {
+                // A capture error, a neutral plan (a new generation's first
+                // frames among them) and a frame `compose` refused all come
+                // out neutral here; with nothing published the cover's last
+                // draw is not known either. Before the status counts it.
+                if seen.is_none_or(|seen| seen.policy == PolicyOutput::Neutral) {
+                    self.covers.forget_mask_poses();
+                }
+                self.note_sent(context, pair, taken, result, seen);
+            }
             Some(Err(error)) => {
                 context
                     .shared
@@ -754,8 +789,9 @@ where
                 if let Some(tap) = preview {
                     tap.offer(&frame, mask_hint(&frame, pair, render));
                 }
+                let mask_blurred = frame.blurred_instead_of_mask();
                 let proof = frame.publish(id).ok()?;
-                seen = Some(Seen::of(&proof));
+                seen = Some(Seen::of(&proof, mask_blurred));
                 Some(proof)
             });
             Ok((result, seen))
@@ -823,9 +859,11 @@ where
     }
 
     /// Sends the neutral frame, named `cause` in the status if the driver
-    /// takes it.
+    /// takes it, and has the cover forget its mask poses (before the status
+    /// counts the frame).
     fn send_neutral(&mut self, context: &Context, cause: NeutralCause) {
         self.held = None;
+        self.covers.forget_mask_poses();
         let now = (context.clock)();
         note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
         let mut seen = None;
@@ -837,7 +875,7 @@ where
                 tap.offer(&frame, MaskHint::NoBlur);
             }
             let proof = frame.publish(id).ok()?;
-            seen = Some(Seen::of(&proof));
+            seen = Some(Seen::of(&proof, false));
             Some(proof)
         });
         self.record(context, result, seen, false, Counts::default(), Some(cause));
@@ -877,6 +915,7 @@ where
             }
             match result {
                 Ok(SendOutcome::Sent) => {
+                    status.published_mask_blurred = seen.is_some_and(|seen| seen.mask_blurred);
                     if let Some(seen) = seen {
                         status.published = Some(seen.policy);
                         status.fallback = seen.fallback;
@@ -1470,7 +1509,8 @@ mod tests {
 
     /// A blur hint only when the settings the cover is built for (those
     /// current when drawn, not the pair's) have the mask style's hold on,
-    /// the frame did not stand, and a region was planned as a blur: then
+    /// the frame did not stand, and a region was planned as a blur or the
+    /// cover said it blurred a `Mask` region: then
     /// `Unavailable` when the pair says the landmark stage is closed, else
     /// `Blurred`. Every other case is the no-blur value whatever the flag.
     #[test]
@@ -1480,13 +1520,37 @@ mod tests {
         assert_mask_hints(true, MaskHint::Unavailable);
     }
 
+    /// Stands at the plan's stand request, as [`StandWhenAsked`]; otherwise
+    /// says it drew every `Mask` region as its blur (as the health-mask
+    /// cover does for a region with no pose), drawing nothing.
+    struct StandsOrBlursMasks;
+
+    impl Cover for StandsOrBlursMasks {
+        fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            if input.stand().is_some() {
+                input.stood();
+            } else if input
+                .regions()
+                .iter()
+                .any(|region| matches!(region.draw(), RegionDraw::Mask(_)))
+            {
+                input.blurred_instead_of_mask();
+            }
+            Ok(())
+        }
+    }
+
+    fn mask_region() -> RegionDraw {
+        RegionDraw::Mask(garim_core::Slot::First)
+    }
+
     /// The cases of the mask-hint test with pairs whose flag is `closed`;
     /// `blurred` is the hint of a frame drawn with a blur under the switch.
     fn assert_mask_hints(closed: bool, blurred: MaskHint) {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let (tap, mut reader) = wanted(size);
-        let mut output = started(&context, || StandWhenAsked, Some(tap));
+        let mut output = started(&context, || StandsOrBlursMasks, Some(tap));
         let mut frames = Frames::new(size);
         let mask = with_cover(CoverStyle::Mask, true);
         let blur_pair = |frames: &mut Frames, stand: bool| Pair {
@@ -1517,6 +1581,25 @@ mod tests {
         assert_eq!(facts(&mut reader), Some((true, NO_BLUR)), "a stood frame");
         send(&mut output, mask, &blur_pair(&mut frames, false));
         assert_eq!(facts(&mut reader), Some((false, blurred)));
+        // A plan with `Mask` regions only: the cover's own report alone
+        // gives the blur hint, and only under the switch.
+        let mask_pair = |frames: &mut Frames| Pair {
+            settings: mask,
+            masks_unavailable: closed,
+            ..pair_of(frames, mask_region(), false)
+        };
+        send(&mut output, mask, &mask_pair(&mut frames));
+        assert_eq!(facts(&mut reader), Some((false, blurred)), "the report");
+        send(&mut output, emoji, &mask_pair(&mut frames));
+        let emoji_hint = facts(&mut reader);
+        assert_eq!(
+            emoji_hint,
+            Some((false, NO_BLUR)),
+            "reported, another style"
+        );
+        send(&mut output, off, &mask_pair(&mut frames));
+        let off_hint = facts(&mut reader);
+        assert_eq!(off_hint, Some((false, NO_BLUR)), "reported, the hold off");
         output.send_neutral(&context, NeutralCause::NoPairInTime);
         let neutral = facts(&mut reader);
         assert_eq!(neutral, Some((false, NO_BLUR)), "the neutral frame");
@@ -1530,6 +1613,76 @@ mod tests {
         );
         let fell_back = facts(&mut reader);
         assert_eq!(fell_back, Some((false, NO_BLUR)), "a frame that fell back");
+    }
+
+    /// The status's flag follows the cover's report on each frame the
+    /// driver took: set by a frame whose `Mask` region the cover blurred,
+    /// cleared by the neutral frame sent after it and by a frame that stood.
+    #[test]
+    fn the_status_flag_clears_with_a_neutral_frame_or_a_stand() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || StandsOrBlursMasks, None);
+        let mut frames = Frames::new(size);
+        let flag = || status_of(&context).published_mask_blurred;
+        output.send_pair(&context, &pair_of(&mut frames, mask_region(), false));
+        assert!(flag(), "premise: the cover's report is published");
+        output.send_neutral(&context, NeutralCause::NoPairInTime);
+        assert!(!flag(), "the neutral frame");
+        output.send_pair(&context, &pair_of(&mut frames, mask_region(), false));
+        assert!(flag(), "premise: set again");
+        output.send_pair(&context, &pair_of(&mut frames, mask_region(), true));
+        assert!(status_of(&context).published_stood, "premise: it stood");
+        assert!(!flag(), "a frame that stood");
+    }
+
+    /// The loop's log: one "output changed" line each time the cover's
+    /// report changes from one sent frame to the next, none while it stays,
+    /// and none for a region the plan itself drew as a blur. Driven on this
+    /// thread, where the log of the status's writes is captured.
+    #[test]
+    fn a_mask_blurred_by_the_cover_is_logged_once_per_change() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || StandsOrBlursMasks, None);
+        let mut frames = Frames::new(size);
+        let draws = [
+            mask_region(),
+            mask_region(),
+            RegionDraw::Blur,
+            RegionDraw::Blur,
+            mask_region(),
+        ];
+        let text = crate::test_log::captured(|| {
+            for draw in draws {
+                output.send_pair(&context, &pair_of(&mut frames, draw, false));
+            }
+        });
+        let changes: Vec<bool> = text
+            .lines()
+            .filter(|line| line.contains("output changed"))
+            .map(|line| line.contains(" mask_blurred=true "))
+            .collect();
+        assert_eq!(changes, [true, false, true], "{text}");
+    }
+
+    /// A frame sent again is the same frame: its send is counted and the
+    /// flag stays what that frame's own send wrote (no line is logged for
+    /// it either).
+    #[test]
+    fn a_frame_sent_again_leaves_the_flag_as_it_was() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || StandsOrBlursMasks, None);
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &pair_of(&mut frames, mask_region(), false));
+        let before = status_of(&context);
+        assert!(before.published_mask_blurred, "premise: set");
+        assert!(output.refresh_tick(&context), "premise: sent again");
+        let after = status_of(&context);
+        assert_eq!(after.timing.resent, before.timing.resent + 1, "premise");
+        assert_eq!(after.sent, before.sent + 1, "premise: counted");
+        assert!(after.published_mask_blurred, "the resend changed the flag");
     }
 
     const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);

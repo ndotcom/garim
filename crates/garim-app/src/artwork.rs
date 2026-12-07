@@ -15,9 +15,10 @@
 
 use std::sync::Arc;
 
-use garim_core::{FrameSize, Recovery, Stage, StageError};
+use garim_core::{CoverStyle, FrameSize, Recovery, Stage, StageError};
 use garim_render::{
-    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, RenderSettings,
+    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
+    RenderSettings,
 };
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -204,10 +205,22 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// `cover/fit_1080p_picture_to_720p` (one run on a loaded Apple M-series
 /// laptop, 2026-12-02) and allocates 3.7 MB.
 ///
+/// A cover built while the hold's switch is on (`mask_hold` under the
+/// health-mask style, the condition under which the landmark stage runs)
+/// gets the dental mask's shape, whose slots and strip it allocates at
+/// build (about 2.25 MB at 1280x720), never per frame; any other cover gets
+/// none, so the product's default pays nothing for it. The loop builds a
+/// new cover whenever the render settings change, so turning the hold on
+/// builds one with the shape. Should the compiled shape fail its own checks
+/// (`MaskShape::dental` is `None`), every `Mask` region is blurred and
+/// reported; the gate, built from the same statics, then refuses every
+/// face anyway.
+///
 /// When `artwork` is an error (what [`load`] returned), or the fit fails
 /// (only for a size whose byte count overflows), every build fails with
 /// that error, so the loop sends the neutral frame. Otherwise a build
-/// fails only as [`FrameCover::new`] does.
+/// fails only as [`FrameCover::new`] and [`FrameCover::with_mask`] do
+/// (the latter, `Fatal`, only when the mask's buffers' size overflows).
 pub fn cover_factory(
     artwork: Result<BundledArtwork, StageError>,
     size: FrameSize,
@@ -222,7 +235,14 @@ pub fn cover_factory(
             ..artwork.covers
         })
     });
-    move |render| FrameCover::new(size, render, covers.clone()?)
+    move |render| {
+        let shape = if render.mask_hold && render.style == CoverStyle::Mask {
+            MaskShape::dental()
+        } else {
+            None
+        };
+        FrameCover::new(size, render, covers.clone()?)?.with_mask(shape)
+    }
 }
 
 #[cfg(test)]
@@ -231,8 +251,8 @@ mod tests {
 
     use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
     use garim_core::{
-        CaptureTime, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PolicyOutput,
-        WholeFrameFill,
+        CaptureTime, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PixelRect,
+        PolicyOutput, WholeFrameFill,
     };
     use garim_render::{Bgr, EmojiChoice, MosaicSize};
 
@@ -364,6 +384,101 @@ mod tests {
         let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
         run_cover(cover, frame, &plan, out.frame_mut()).unwrap();
         out.frame_mut().plane_mut().0.to_vec()
+    }
+
+    /// The camera colour of [`drawn_with_a_pose`]: neither the cover's fill
+    /// nor a grey of the mask artwork.
+    const CAMERA: [u8; 4] = [0x01, 0xFE, 0x01, 0xFF];
+
+    /// What `cover` (of 128x72) draws for a camera picture of [`CAMERA`]
+    /// under a `Covered` plan with one `Mask(First)` region over a frontal
+    /// generated face and the pose fitted to its points: the sealed frame's
+    /// policy, the cover's report that it blurred the mask, the output
+    /// pixels and the region.
+    fn drawn_with_a_pose(cover: &mut FrameCover) -> (PolicyOutput, bool, Vec<[u8; 4]>, PixelRect) {
+        use garim_core::test_support::{region_drawn, set_mask_pose};
+        use garim_core::{OutputLoan, RegionDraw, Slot, compose};
+        let size = FrameSize::new(128, 72).unwrap();
+        let spec = garim_vision::hooks::FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [64.0, 36.0],
+            eye_distance: 20.0,
+        };
+        let (points, track) = garim_vision::hooks::plausible_face(spec, size).unwrap();
+        let pose = garim_vision::face_pose(&points, size).unwrap();
+        let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        for pixel in camera.frame_mut().plane_mut().0.as_chunks_mut::<4>().0 {
+            *pixel = CAMERA;
+        }
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let frame = camera.frame(fixed_generation(1), 0, time);
+        let draw = RegionDraw::Mask(Slot::First);
+        let region = region_drawn(track.rect(), Some(track.id()), None, draw).unwrap();
+        let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+        set_mask_pose(&mut plan, Slot::First, pose);
+        let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let mut view = out.frame_mut();
+        let config = garim_core::PolicyConfig::default();
+        let sealed = compose(
+            frame,
+            &plan,
+            &config,
+            cover,
+            OutputLoan::new(view.reborrow()),
+        );
+        let (policy, blurred) = (sealed.policy(), sealed.blurred_instead_of_mask());
+        let pixels = view.plane_mut().0.as_chunks::<4>().0.to_vec();
+        (policy, blurred, pixels, track.rect())
+    }
+
+    /// The camera pixels left in `rect` of a 128-wide frame's `pixels`.
+    fn camera_pixels_in(pixels: &[[u8; 4]], rect: PixelRect) -> usize {
+        let (x0, y0) = (rect.x as usize, rect.y as usize);
+        (y0..y0 + rect.height as usize)
+            .flat_map(|y| (x0..x0 + rect.width as usize).map(move |x| y * 128 + x))
+            .filter(|&i| pixels[i] == CAMERA)
+            .count()
+    }
+
+    /// With the hold on under the health-mask style the factory's cover
+    /// draws the mask: the face is not blurred (no report) and the eyes
+    /// stay visible, so some camera pixels remain in the face's box.
+    #[test]
+    fn cover_factory_builds_a_cover_that_draws_masks() {
+        let size = FrameSize::new(128, 72).unwrap();
+        let mut make = cover_factory(load(), size);
+        let mut cover = make(RenderSettings {
+            mask_hold: true,
+            ..render(CoverStyle::Mask)
+        })
+        .unwrap();
+        let (policy, blurred, pixels, rect) = drawn_with_a_pose(&mut cover);
+        assert_eq!(policy, PolicyOutput::Covered);
+        assert!(!blurred, "the mask was blurred: the cover has no shape");
+        assert!(
+            camera_pixels_in(&pixels, rect) > 0,
+            "premise: a mask, not a fill"
+        );
+    }
+
+    /// With the hold off the factory's cover draws a `Mask` region (which
+    /// the policy never plans then) as the style's own cover: a fill and
+    /// the artwork over the whole region, nothing reported, not neutral.
+    #[test]
+    fn a_mask_region_under_a_cover_built_with_the_hold_off_is_drawn_as_the_styles_cover() {
+        let size = FrameSize::new(128, 72).unwrap();
+        let mut make = cover_factory(load(), size);
+        let mut cover = make(render(CoverStyle::Mask)).unwrap();
+        let (policy, blurred, pixels, rect) = drawn_with_a_pose(&mut cover);
+        assert_eq!(policy, PolicyOutput::Covered);
+        assert!(!blurred);
+        assert_eq!(
+            camera_pixels_in(&pixels, rect),
+            0,
+            "the region is not covered"
+        );
     }
 
     fn render(style: CoverStyle) -> RenderSettings {
