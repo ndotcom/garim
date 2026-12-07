@@ -503,6 +503,20 @@ mod tests {
     }
 
     #[test]
+    fn short_by_exactly_one_pixel_counts_as_padded() {
+        // Asked at 1280x720, the width would come up short by exactly one
+        // pixel: 1280 * (1440 * 1280 - 720 * 2558) / (1440 * 1280) = 1.
+        // Short by exactly one pixel counts as padded, so the next even
+        // height is asked. The boundary itself was not measured: 0.96 of a
+        // pixel short is not padded (1600x896 asked at 1284x720) and 1.25
+        // is (1364x768 asked at 1280x720).
+        assert_eq!(
+            covering_size(size(2558, 1440), size(1280, 720)),
+            Some(size(1280, 722))
+        );
+    }
+
+    #[test]
     fn covering_size_refuses_odd_sides() {
         let output = size(1280, 720);
         assert_eq!(covering_size(size(641, 480), output), None);
