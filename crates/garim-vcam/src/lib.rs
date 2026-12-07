@@ -103,10 +103,6 @@ pub use windows::system_reader_watch;
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use thiserror as _;
 use tracing as _;
-// Linked for the macOS lane's setup driver (`macos::setup`), which replaces
-// its placeholder and this line with the first use of the crate.
-#[cfg(target_os = "macos")]
-use objc2_system_extensions as _;
 
 /// Whether this process may be a host of the virtual camera at all.
 ///

@@ -1,42 +1,1400 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Placeholder for the macOS lane's driver (design: the host asks for the
-//! camera extension's activation); replaced whole by that lane's commit;
-//! nothing calls `system_driver_setup` yet.
+//! The macOS driver of [`crate::DriverSetup`] (ADR-0012, amendment "when
+//! the host asks for the camera extension"): it reads the camera
+//! extension's state at launch, asks for its activation on the update path
+//! or at the user's button, and folds the system's answers and the reader
+//! watch's "camera listed" into one value.
+//!
+//! Three layers. Pure functions decide (`fold`, `launch_decision`,
+//! `replacement_answer`, `failure_of`, the bundle check). A [`Machine`]
+//! reads no clock: time reaches it as timer events, and it judges every
+//! answer of the system by the id of the request it belongs to. A thin
+//! shell ([`Driver`]) runs the machine on one private serial dispatch queue
+//! and carries its effects out through the [`System`] seam, so no test
+//! submits anything to the system.
+//!
+//! Invariants: nothing is submitted to the system unless the process runs
+//! from an installed bundle in `/Applications` (not even the read); an
+//! activation is submitted at launch only after the read, and only when a
+//! switched-on copy exists; every read is bounded and every activation's
+//! first answer is capped, so the launch step always ends; the delegate
+//! never steps the machine inline; the wake is called once per change of
+//! the face, from the queue, with no lock held. Logs carry numbers and
+//! fixed text only: no version string, path, device name or id.
 
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use crate::setup::{DriverSetup, Wake};
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_foundation::{NSArray, NSError, NSString};
+use objc2_system_extensions::{
+    OSSystemExtensionErrorCode, OSSystemExtensionErrorDomain, OSSystemExtensionManager,
+    OSSystemExtensionProperties, OSSystemExtensionReplacementAction, OSSystemExtensionRequest,
+    OSSystemExtensionRequestDelegate, OSSystemExtensionRequestResult,
+};
 
-pub(crate) const LAUNCH_STEP_LIMIT: Duration = Duration::from_secs(11);
+use super::Supervisor;
+use crate::setup::{DriverSetup, SetupFailure, Wake};
 
-pub(crate) struct Driver;
+#[cfg(test)]
+mod tests;
+
+pub(super) const EXTENSION_ID: &str = "me.netwalk.garim.camera-extension";
+/// CMake's OUTPUT_NAME is the identifier (platform/macos/CMakeLists.txt).
+const EXTENSION_IN_BUNDLE: &str =
+    "Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension";
+/// DFG's PROPERTIES_TIMEOUT (system_extension.rs:21 at 2a250dae); DDG uses 10 s.
+pub(super) const READ_BOUND: Duration = Duration::from_secs(5);
+/// Garim's own number: no precedent bounds the request itself. Measured on
+/// macOS 26.6.2 (probe, 2026-12-08): the first answer came 38 ms (identical
+/// build) to 139 ms (a replacement) after the request; 5 s is 35 times the
+/// slowest. It bounds every activation's FIRST answer, the button's too.
+pub(super) const REQUEST_CAP: Duration = Duration::from_secs(5);
+/// Garim's own number, from the reader watch's cadence and the probe: three
+/// periods of the watch's 5 s backstop, so that with no listener event and a
+/// device listed but not yet alive at +5 s, two more looks come before it
+/// fires. Still above the measured 2.1 to 3.2 s from "completed" to listed
+/// after a replacement (same probe). STL's 10 s (DEVICE_APPEARS_WITHIN,
+/// mod.rs:55) is the nearest precedent.
+pub(super) const SETTLE: Duration = Duration::from_secs(15);
+/// The longest `wait_launch_step` waits: the read's bound plus the request's
+/// cap plus 1 s for the queue's latency.
+pub(crate) const LAUNCH_STEP_LIMIT: Duration =
+    Duration::from_secs(READ_BOUND.as_secs() + REQUEST_CAP.as_secs() + 1);
+
+/// The four bounds the machine and the shell use.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Bounds {
+    pub read: Duration,
+    pub cap: Duration,
+    pub settle: Duration,
+    pub wait: Duration,
+}
+
+impl Bounds {
+    pub(super) const PRODUCT: Bounds = Bounds {
+        read: READ_BOUND,
+        cap: REQUEST_CAP,
+        settle: SETTLE,
+        wait: LAUNCH_STEP_LIMIT,
+    };
+}
+
+// --- pure parts -----------------------------------------------------------
+
+/// One copy of the extension the system knows, as a read reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Entry {
+    pub enabled: bool,
+    pub awaiting: bool,
+    pub uninstalling: bool,
+}
+
+/// What the last read gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Read {
+    Pending,
+    Failed,
+    Entries(Vec<Entry>),
+}
+
+impl Read {
+    fn entries(&self) -> &[Entry] {
+        match self {
+            Read::Entries(entries) => entries,
+            Read::Pending | Read::Failed => &[],
+        }
+    }
+
+    /// A copy that is switched on and not being uninstalled is known.
+    fn switched_on(&self) -> bool {
+        self.entries().iter().any(|e| e.enabled && !e.uninstalling)
+    }
+}
+
+/// One answer of this run's request, as the machine judged it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Answer {
+    SaysNothing,
+    NeedsApproval,
+    AfterRestart,
+    Failed(SetupFailure),
+}
+
+pub(super) struct Inputs<'a> {
+    pub launch_ended: bool,
+    pub listed: Option<bool>,
+    pub answer: Option<Answer>,
+    pub read: &'a Read,
+    pub installed: bool,
+    pub settled: bool,
+}
+
+/// The value the guide draws; the first row that applies wins (design B).
+pub(super) fn fold(i: &Inputs<'_>) -> DriverSetup {
+    if !i.launch_ended || i.listed.is_none() {
+        return DriverSetup::Unknown;
+    }
+    match i.answer {
+        Some(Answer::NeedsApproval) => return DriverSetup::AwaitingApproval,
+        Some(Answer::AfterRestart) => return DriverSetup::AfterRestart,
+        Some(Answer::Failed(failure)) => return DriverSetup::Failed(failure),
+        Some(Answer::SaysNothing) | None => {}
+    }
+    if i.listed == Some(true) {
+        return DriverSetup::Approved;
+    }
+    if i.read.switched_on() {
+        return if i.settled {
+            DriverSetup::ApprovedNotVisible
+        } else {
+            DriverSetup::Unknown
+        };
+    }
+    if i.read.entries().iter().any(|e| !e.uninstalling) {
+        return DriverSetup::AwaitingApproval;
+    }
+    if !i.installed {
+        return DriverSetup::Failed(SetupFailure::NotInstalledBundle);
+    }
+    DriverSetup::NotRequested
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Launch {
+    Submit,
+    Skip(Skip),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Skip {
+    ReadFailed,
+    NoSwitchedOnCopy,
+}
+
+/// Whether the launch submits an activation. Reached only from an installed
+/// bundle (`Start{installed:false}` ends the step before any read).
+pub(super) fn launch_decision(read: &Read) -> Launch {
+    match read {
+        Read::Failed | Read::Pending => Launch::Skip(Skip::ReadFailed),
+        Read::Entries(_) if !read.switched_on() => Launch::Skip(Skip::NoSwitchedOnCopy),
+        Read::Entries(_) => Launch::Submit,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Replacement {
+    Replace,
+    Cancel,
+}
+
+/// (bundleVersion, bundleShortVersion) of the installed and the new copy:
+/// two builds of one version do not replace each other (plan, hard call 2).
+pub(super) fn replacement_answer(existing: (&str, &str), new: (&str, &str)) -> Replacement {
+    if existing == new {
+        Replacement::Cancel
+    } else {
+        Replacement::Replace
+    }
+}
+
+/// What the replacement callback does: the action it answers, whether it
+/// marks the cancel as our own (before answering, so the `requestCanceled`
+/// failure that follows reads it), and the fact it queues.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Judged {
+    pub action: Replacement,
+    pub mark_cancelled: bool,
+    pub fact: Option<Event>,
+}
+
+/// The replacement callback's whole decision, from its request's kind and
+/// id and the four version strings.
+pub(super) fn judge_replacement(
+    kind: Kind,
+    id: u64,
+    existing: (&str, &str),
+    new: (&str, &str),
+) -> Judged {
+    let replace = Judged {
+        action: Replacement::Replace,
+        mark_cancelled: false,
+        fact: None,
+    };
+    if kind != Kind::Activation {
+        tracing::debug!("a replacement question for a read was ignored");
+        return replace;
+    }
+    match replacement_answer(existing, new) {
+        Replacement::Replace => replace,
+        Replacement::Cancel => {
+            tracing::info!("kept the installed extension: same versions");
+            Judged {
+                action: Replacement::Cancel,
+                mark_cancelled: true,
+                fact: Some(Event::ReplacementCancelled { id }),
+            }
+        }
+    }
+}
+
+/// What a failed request means for the guide; `None` says nothing (our own
+/// cancel, or a request superseded by a later one, as PTP treats it).
+pub(super) fn failure_of(
+    code: isize,
+    sysext_domain: bool,
+    cancelled_by_us: bool,
+) -> Option<SetupFailure> {
+    type Code = OSSystemExtensionErrorCode;
+    if !sysext_domain {
+        return Some(SetupFailure::Other);
+    }
+    match OSSystemExtensionErrorCode(code) {
+        Code::MissingEntitlement
+        | Code::ExtensionNotFound
+        | Code::ExtensionMissingIdentifier
+        | Code::DuplicateExtensionIdentifer
+        | Code::UnknownExtensionCategory
+        | Code::CodeSignatureInvalid
+        | Code::ValidationFailed => Some(SetupFailure::InvalidBundle),
+        Code::UnsupportedParentBundleLocation => Some(SetupFailure::NotInstalledBundle),
+        Code::ForbiddenBySystemPolicy => Some(SetupFailure::BlockedByPolicy),
+        Code::RequestCanceled if cancelled_by_us => None,
+        Code::RequestSuperseded => None,
+        _ => Some(SetupFailure::Other),
+    }
+}
+
+/// The `.app` that holds `exe`, when `exe` is
+/// `/Applications/**/<X>.app/Contents/MacOS/<file>`. `~/Applications` is not
+/// counted: Apple asks for "one of the system's Applications directories"
+/// (hands-on row 6 may widen this).
+pub(super) fn bundle_of(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    let shaped = macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app"
+        && app.starts_with("/Applications");
+    shaped.then_some(app)
+}
+
+/// The extension's directory inside `bundle` exists.
+pub(super) fn extension_inside(bundle: &Path) -> bool {
+    bundle.join(EXTENSION_IN_BUNDLE).is_dir()
+}
+
+/// `current_exe`, canonicalised (a translocated app then lies outside
+/// `/Applications`), through `bundle_of` and `extension_inside`; any `io`
+/// error is `false`.
+pub(super) fn installed_bundle() -> bool {
+    std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .is_ok_and(|exe| bundle_of(&exe).is_some_and(extension_inside))
+}
+
+// --- the machine ------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// `Start` has not been stepped yet.
+    NotStarted,
+    Reading(u64),
+    Requesting(u64),
+    Ended,
+}
+
+/// The settle clock of one episode (the `u64`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+    Idle,
+    Running(u64),
+    Passed(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Read,
+    Activation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Finish {
+    Completed,
+    AfterReboot,
+    Unknown(isize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Timer {
+    ReadBound(u64),
+    Cap(u64),
+    Settle(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Event {
+    Start {
+        installed: bool,
+    },
+    // Plain facts from the delegate, each with the id of its request.
+    Found {
+        id: u64,
+        entries: Vec<Entry>,
+    },
+    Failed {
+        id: u64,
+        code: isize,
+        sysext_domain: bool,
+        cancelled_by_us: bool,
+    },
+    Finished {
+        id: u64,
+        result: Finish,
+    },
+    NeedsApproval {
+        id: u64,
+    },
+    ReplacementCancelled {
+        id: u64,
+    },
+    // From the shell.
+    NotSubmitted {
+        id: u64,
+    },
+    Timer(Timer),
+    Listed(bool),
+    Request,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    SubmitRead(u64),
+    SubmitActivation(u64),
+    Release(u64),
+    After(Timer, Duration),
+    LaunchEnded,
+}
+
+/// Why a read gave no entries.
+#[derive(Clone, Copy, Debug)]
+enum ReadFailure {
+    Failed { code: isize, sysext: bool },
+    NotSubmitted,
+    NoAnswer,
+}
+
+/// The machine. One case stays unbounded by design: an episode whose
+/// re-reads all fail stays `Unknown` for the run, with at most one read
+/// per look of the watch.
+pub(super) struct Machine {
+    bounds: Bounds,
+    installed: bool,
+    phase: Phase,
+    read: Read,
+    answer: Option<Answer>,
+    listed: Option<bool>,
+    settle: Settle,
+    episode: u64,
+    /// Whether the settle pair held after the last event.
+    pair: bool,
+    reread: bool,
+    /// The episode of the last read submitted during it that answered
+    /// `Found` with a switched-on usable entry.
+    fresh_for: Option<u64>,
+    next_id: u64,
+    /// (id, episode current at its submission)
+    read_alive: Option<(u64, u64)>,
+    request_alive: Option<u64>,
+    /// The alive request has answered something.
+    request_answered: bool,
+    /// The last read failed; only a change is logged above `debug`.
+    read_failing: bool,
+}
+
+impl Machine {
+    pub(super) fn new(bounds: Bounds) -> Machine {
+        Machine {
+            bounds,
+            installed: false,
+            phase: Phase::NotStarted,
+            read: Read::Pending,
+            answer: None,
+            listed: None,
+            settle: Settle::Idle,
+            episode: 0,
+            pair: false,
+            reread: false,
+            fresh_for: None,
+            next_id: 0,
+            read_alive: None,
+            request_alive: None,
+            request_answered: false,
+            read_failing: false,
+        }
+    }
+
+    /// The value and "camera listed".
+    pub(super) fn face(&self) -> (DriverSetup, Option<bool>) {
+        let value = fold(&Inputs {
+            launch_ended: self.phase == Phase::Ended,
+            listed: self.listed,
+            answer: self.answer,
+            read: &self.read,
+            installed: self.installed,
+            settled: self.settle == Settle::Passed(self.episode)
+                && self.fresh_for == Some(self.episode),
+        });
+        (value, self.listed)
+    }
+
+    /// Applies one event; not a hot path.
+    pub(super) fn step(&mut self, event: Event) -> Vec<Effect> {
+        let mut out = Vec::new();
+        let unlisted_look = event == Event::Listed(false);
+        self.apply(event, &mut out);
+        self.settle_episode(unlisted_look, &mut out);
+        if self.reread && self.read_alive.is_none() && self.installed {
+            self.reread = false;
+            self.submit_read(&mut out);
+        }
+        out
+    }
+
+    fn apply(&mut self, event: Event, out: &mut Vec<Effect>) {
+        match event {
+            Event::Start { installed } => self.start(installed, out),
+            Event::Timer(timer) => self.timer(timer, out),
+            Event::Listed(listed) => {
+                if self.listed == Some(true) && !listed {
+                    self.reread = true;
+                }
+                self.listed = Some(listed);
+            }
+            Event::Request => {
+                if self.phase == Phase::Ended && self.request_alive.is_none() {
+                    self.submit_activation(out);
+                }
+            }
+            Event::Refresh => {
+                if self.read_alive.is_none() {
+                    self.submit_read(out);
+                }
+            }
+            answer => self.answer(answer, out),
+        }
+    }
+
+    /// A fact the delegate or the shell reported about one request: applied
+    /// only for the alive id of its kind.
+    fn answer(&mut self, event: Event, out: &mut Vec<Effect>) {
+        match event {
+            Event::Found { id, entries } if self.is_read(id) => {
+                self.read_answered(id, Some(entries), out);
+            }
+            Event::Failed {
+                id,
+                code,
+                sysext_domain,
+                ..
+            } if self.is_read(id) => {
+                let why = ReadFailure::Failed {
+                    code,
+                    sysext: sysext_domain,
+                };
+                self.read_failed(id, why, out);
+            }
+            Event::NotSubmitted { id } if self.is_read(id) => {
+                self.read_failed(id, ReadFailure::NotSubmitted, out);
+            }
+            event @ (Event::Failed { id, .. }
+            | Event::Finished { id, .. }
+            | Event::NeedsApproval { id }
+            | Event::ReplacementCancelled { id }
+            | Event::NotSubmitted { id })
+                if self.request_alive == Some(id) =>
+            {
+                self.request_answered_with(id, &event, out);
+            }
+            _ => tracing::debug!("an answer of a request that is not alive was ignored"),
+        }
+    }
+
+    fn start(&mut self, installed: bool, out: &mut Vec<Effect>) {
+        if self.phase != Phase::NotStarted {
+            return;
+        }
+        self.installed = installed;
+        if !installed {
+            tracing::info!("not an installed bundle: nothing is submitted to the system");
+            self.read = Read::Failed;
+            self.end_launch(out);
+            return;
+        }
+        if let Some(id) = self.submit_read(out) {
+            self.phase = Phase::Reading(id);
+        }
+    }
+
+    fn is_read(&self, id: u64) -> bool {
+        self.read_alive.is_some_and(|(alive, _)| alive == id)
+    }
+
+    /// Logs a failed read at its level only on a change (the launch read's,
+    /// or the first after a success); repeats, as a guide refreshing against
+    /// a failing system makes them every few seconds, go to `debug`.
+    fn read_failed(&mut self, id: u64, why: ReadFailure, out: &mut Vec<Effect>) {
+        let at_launch = self.phase == Phase::Reading(id);
+        let repeat = self.read_failing && !at_launch;
+        self.read_failing = true;
+        match why {
+            _ if repeat => tracing::debug!(?why, "the extension read failed again"),
+            ReadFailure::Failed { code, sysext } if at_launch => {
+                tracing::warn!(code, sysext, "the extension read failed");
+            }
+            ReadFailure::Failed { code, sysext } => {
+                tracing::info!(code, sysext, "the extension read failed");
+            }
+            ReadFailure::NotSubmitted => {
+                tracing::warn!("the extension read could not be submitted");
+            }
+            ReadFailure::NoAnswer => {
+                tracing::warn!("the extension read gave no answer within its bound");
+            }
+        }
+        self.read_answered(id, None, out);
+    }
+
+    /// The alive read answered (`Some` entries) or failed, was not
+    /// submitted, or ran out of time (`None`). Never sets `reread`.
+    fn read_answered(&mut self, id: u64, found: Option<Vec<Entry>>, out: &mut Vec<Effect>) {
+        let submitted_in = self.read_alive.map(|(_, episode)| episode);
+        self.read_alive = None;
+        out.push(Effect::Release(id));
+        let at_launch = self.phase == Phase::Reading(id);
+        match found {
+            Some(entries) => {
+                let enabled = entries.iter().filter(|e| e.enabled).count();
+                let awaiting = entries.iter().filter(|e| e.awaiting).count();
+                let uninstalling = entries.iter().filter(|e| e.uninstalling).count();
+                tracing::debug!(
+                    enabled,
+                    awaiting,
+                    uninstalling,
+                    "the extension read answered"
+                );
+                if self.read_failing {
+                    tracing::info!("the extension read answers again");
+                }
+                self.read_failing = false;
+                self.read = Read::Entries(entries);
+                let in_episode = matches!(self.settle,
+                    Settle::Running(e) | Settle::Passed(e) if e == self.episode);
+                if in_episode && submitted_in == Some(self.episode) && self.read.switched_on() {
+                    self.fresh_for = Some(self.episode);
+                }
+            }
+            None if at_launch => self.read = Read::Failed,
+            None => {}
+        }
+        if at_launch {
+            self.decide(out);
+        }
+    }
+
+    fn decide(&mut self, out: &mut Vec<Effect>) {
+        match launch_decision(&self.read) {
+            Launch::Submit => {
+                if let Some(id) = self.submit_activation(out) {
+                    self.phase = Phase::Requesting(id);
+                }
+            }
+            Launch::Skip(Skip::ReadFailed) => {
+                tracing::info!("the launch submits no activation: the read failed");
+                self.end_launch(out);
+            }
+            Launch::Skip(Skip::NoSwitchedOnCopy) => {
+                tracing::info!("the launch submits no activation: no copy is switched on");
+                self.end_launch(out);
+            }
+        }
+    }
+
+    /// Judges an answer of the alive activation (design B's table). The
+    /// latest answer replaces any earlier one.
+    fn request_answered_with(&mut self, id: u64, event: &Event, out: &mut Vec<Effect>) {
+        let (answer, last) = match *event {
+            Event::NeedsApproval { .. } => (Answer::NeedsApproval, false),
+            Event::ReplacementCancelled { .. } => (Answer::SaysNothing, false),
+            Event::Finished { result, .. } => (finished(result), true),
+            Event::Failed {
+                code,
+                sysext_domain,
+                cancelled_by_us,
+                ..
+            } => {
+                let failure = failure_of(code, sysext_domain, cancelled_by_us);
+                if failure_log(failure) == tracing::Level::WARN {
+                    tracing::warn!(
+                        code,
+                        sysext = sysext_domain,
+                        "the activation request failed"
+                    );
+                } else {
+                    tracing::debug!(code, "the activation request ended without a failure");
+                }
+                (failure.map_or(Answer::SaysNothing, Answer::Failed), true)
+            }
+            _ => {
+                tracing::warn!("the activation request could not be submitted");
+                (Answer::Failed(SetupFailure::Other), true)
+            }
+        };
+        self.request_answered = true;
+        self.answer = Some(answer);
+        if self.phase == Phase::Requesting(id) {
+            self.end_launch(out);
+        }
+        if last {
+            self.request_alive = None;
+            out.push(Effect::Release(id));
+        }
+        self.reread = true;
+    }
+
+    fn timer(&mut self, timer: Timer, out: &mut Vec<Effect>) {
+        match timer {
+            Timer::Cap(id) if self.request_alive == Some(id) && !self.request_answered => {
+                tracing::warn!("the activation request gave no answer within its cap");
+                self.request_alive = None;
+                out.push(Effect::Release(id));
+                self.answer = Some(Answer::Failed(SetupFailure::Other));
+                self.reread = true;
+                if self.phase == Phase::Requesting(id) {
+                    self.end_launch(out);
+                }
+            }
+            Timer::ReadBound(id) if self.is_read(id) => {
+                self.read_failed(id, ReadFailure::NoAnswer, out);
+            }
+            Timer::Settle(episode) if self.settle == Settle::Running(episode) => {
+                self.settle = Settle::Passed(episode);
+            }
+            Timer::ReadBound(_) | Timer::Cap(_) | Timer::Settle(_) => {}
+        }
+    }
+
+    /// The settle episode: the pair is "a switched-on usable entry is
+    /// known and the camera is not listed".
+    fn settle_episode(&mut self, unlisted_look: bool, out: &mut Vec<Effect>) {
+        let pair = self.read.switched_on() && self.listed == Some(false);
+        match (self.pair, pair) {
+            (false, true) => {
+                self.episode += 1;
+                self.settle = Settle::Running(self.episode);
+                out.push(Effect::After(
+                    Timer::Settle(self.episode),
+                    self.bounds.settle,
+                ));
+            }
+            (true, true) => {
+                // At most one read per look of the watch.
+                if unlisted_look
+                    && self.fresh_for != Some(self.episode)
+                    && self.read_alive.is_none()
+                {
+                    self.reread = true;
+                }
+            }
+            (true, false) => self.settle = Settle::Idle,
+            (false, false) => {}
+        }
+        self.pair = pair;
+    }
+
+    fn end_launch(&mut self, out: &mut Vec<Effect>) {
+        self.phase = Phase::Ended;
+        out.push(Effect::LaunchEnded);
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Every read is bounded. Nothing is submitted outside an installed
+    /// bundle.
+    fn submit_read(&mut self, out: &mut Vec<Effect>) -> Option<u64> {
+        if !self.installed {
+            return None;
+        }
+        let id = self.next_id();
+        self.read_alive = Some((id, self.episode));
+        out.push(Effect::SubmitRead(id));
+        out.push(Effect::After(Timer::ReadBound(id), self.bounds.read));
+        Some(id)
+    }
+
+    /// Every activation's first answer is capped. Nothing is submitted
+    /// outside an installed bundle.
+    fn submit_activation(&mut self, out: &mut Vec<Effect>) -> Option<u64> {
+        if !self.installed {
+            return None;
+        }
+        let id = self.next_id();
+        self.request_alive = Some(id);
+        self.request_answered = false;
+        out.push(Effect::SubmitActivation(id));
+        out.push(Effect::After(Timer::Cap(id), self.bounds.cap));
+        Some(id)
+    }
+}
+
+/// The level of an activation's failure line: a failure warns; our own
+/// cancel and a superseded request (`failure_of` gives `None`) are ordinary
+/// ends, at every launch with System Extension developer mode on, so they
+/// stay at `debug`.
+fn failure_log(failure: Option<SetupFailure>) -> tracing::Level {
+    if failure.is_some() {
+        tracing::Level::WARN
+    } else {
+        tracing::Level::DEBUG
+    }
+}
+
+fn finished(result: Finish) -> Answer {
+    match result {
+        Finish::Completed => Answer::SaysNothing,
+        Finish::AfterReboot => Answer::AfterRestart,
+        Finish::Unknown(raw) => {
+            tracing::warn!(
+                raw,
+                "the activation request finished with an unknown result"
+            );
+            Answer::Failed(SetupFailure::Other)
+        }
+    }
+}
+
+// --- the shell --------------------------------------------------------------
+
+/// Taken even when poisoned, as `reader_watch.rs` does: a panic that held
+/// the lock leaves state to read, not a lock that can never be taken again.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `work` on `queue` after `delay`; `false` when it could not be
+/// scheduled. A field of [`Shared`] so that one test can make it fail:
+/// `DispatchTime::try_from` in dispatch2 0.3.1 (`time.rs:43-52`) accepts
+/// even `Duration::MAX` (its seconds wrap to -1 as `i64`).
+type Schedule = fn(&DispatchQueue, Duration, Box<dyn FnOnce() + Send>) -> bool;
+
+fn dispatch_after(queue: &DispatchQueue, delay: Duration, work: Box<dyn FnOnce() + Send>) -> bool {
+    DispatchTime::try_from(delay).is_ok_and(|when| queue.after(when, work).is_ok())
+}
+
+/// The macOS driver behind [`crate::DriverSetupHandle`].
+pub(crate) struct Driver {
+    shared: Arc<Shared>,
+}
+
+pub(super) struct Shared {
+    queue: DispatchRetained<DispatchQueue>,
+    system: Box<dyn System>,
+    bounds: Bounds,
+    schedule: Schedule,
+    /// Touched on `queue` only; the mutex gives `Sync`.
+    machine: Mutex<Machine>,
+    /// At most one read and one activation.
+    in_flight: Mutex<Vec<InFlight>>,
+    /// The face, encoded; written on `queue` only.
+    value: AtomicU8,
+    listed: AtomicU8,
+    wake: Mutex<Option<Wake>>,
+    ended: Mutex<bool>,
+    ended_changed: Condvar,
+    /// What `handle` received, for the tests.
+    #[cfg(test)]
+    seen: Mutex<Vec<Event>>,
+}
+
+/// The system's two operations; a seam so that no test submits anything.
+/// Each returns at once; answers come back as `Event`s, on `queue`. `None`
+/// means nothing was submitted.
+pub(super) trait System: Send + Sync {
+    fn submit_read(&self, queue: &DispatchQueue, reply: Reply) -> Option<InFlight>;
+    fn submit_activation(&self, queue: &DispatchQueue, reply: Reply) -> Option<InFlight>;
+}
+
+/// What a request's delegate needs to report one fact back.
+pub(super) struct Reply {
+    shared: Weak<Shared>,
+    id: u64,
+    kind: Kind,
+    /// Set by the replacement callback just before it answers "cancel", so
+    /// the `requestCanceled` failure that follows is known as our own.
+    cancelled: AtomicBool,
+}
+
+impl Reply {
+    pub(super) fn new(shared: Weak<Shared>, id: u64, kind: Kind) -> Reply {
+        Reply {
+            shared,
+            id,
+            kind,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+}
+
+/// A submitted request, kept alive until the machine releases its id. The
+/// system holds the delegate weakly, so this is what keeps it.
+pub(super) struct InFlight {
+    id: u64,
+    /// `None` only for a test's system, which makes no request.
+    _request: Option<Retained<OSSystemExtensionRequest>>,
+    _delegate: Retained<Delegate>,
+}
+
+// SAFETY: `OSSystemExtensionRequest` is not `Send` only because the
+// bindings do not mark it so. Garim calls methods on a request only on the
+// setup queue, before `submitRequest`; after that it is only retained and
+// released, which is atomic for an `NSObject`. Every `InFlight` is reached
+// through `Shared::in_flight`'s mutex. `Retained<Delegate>` is `Send` by
+// its ivars.
+unsafe impl Send for InFlight {}
+
+impl InFlight {
+    pub(super) fn new(
+        id: u64,
+        request: Option<Retained<OSSystemExtensionRequest>>,
+        delegate: Retained<Delegate>,
+    ) -> InFlight {
+        InFlight {
+            id,
+            _request: request,
+            _delegate: delegate,
+        }
+    }
+}
 
 impl Driver {
+    /// The product's driver: the system's requests, the product's bounds and
+    /// the real bundle check. Queues the launch step and returns at once.
     pub(crate) fn system() -> Driver {
-        Driver
+        Driver::new(Box::new(Apple), Bounds::PRODUCT, installed_bundle)
+    }
+
+    /// Tests pass a fake `System`, their own bounds and `|| true` or
+    /// `|| false`. The bundle check runs on the queue, not the caller's
+    /// thread.
+    pub(super) fn new(system: Box<dyn System>, bounds: Bounds, installed: fn() -> bool) -> Driver {
+        Driver::with_schedule(system, bounds, installed, dispatch_after)
+    }
+
+    fn with_schedule(
+        system: Box<dyn System>,
+        bounds: Bounds,
+        installed: fn() -> bool,
+        schedule: Schedule,
+    ) -> Driver {
+        let shared = Arc::new(Shared {
+            queue: DispatchQueue::new("me.netwalk.garim.vcam.setup", None),
+            system,
+            bounds,
+            schedule,
+            machine: Mutex::new(Machine::new(bounds)),
+            in_flight: Mutex::new(Vec::new()),
+            value: AtomicU8::new(encode(DriverSetup::Unknown)),
+            listed: AtomicU8::new(encode_listed(None)),
+            wake: Mutex::new(None),
+            ended: Mutex::new(false),
+            ended_changed: Condvar::new(),
+            #[cfg(test)]
+            seen: Mutex::new(Vec::new()),
+        });
+        let start = Arc::clone(&shared);
+        shared.queue.exec_async(move || {
+            start.handle(Event::Start {
+                installed: installed(),
+            });
+        });
+        Driver { shared }
     }
 
     pub(crate) fn state(&self) -> DriverSetup {
-        DriverSetup::Unknown
+        decode(self.shared.value.load(Ordering::Acquire))
     }
 
     pub(crate) fn camera_listed(&self) -> Option<bool> {
-        None
+        decode_listed(self.shared.listed.load(Ordering::Acquire))
     }
 
-    pub(crate) fn request(&self) {}
+    pub(crate) fn request(&self) {
+        self.shared.post(Event::Request);
+    }
 
-    pub(crate) fn refresh(&self) {}
+    pub(crate) fn refresh(&self) {
+        self.shared.post(Event::Refresh);
+    }
 
-    pub(crate) fn set_wake(&self, _wake: Wake) {}
+    pub(crate) fn set_wake(&self, wake: Wake) {
+        *lock(&self.shared.wake) = Some(wake);
+    }
 
     pub(crate) fn launch_step_ended(&self) -> bool {
-        true
+        *lock(&self.shared.ended)
     }
 
     pub(crate) fn wait_launch_step(&self) -> bool {
-        true
+        let shared = &self.shared;
+        let ended = lock(&shared.ended);
+        let (ended, _) = shared
+            .ended_changed
+            .wait_timeout_while(ended, shared.bounds.wait, |ended| !*ended)
+            .unwrap_or_else(PoisonError::into_inner);
+        *ended
     }
 
-    pub(crate) fn follow(&self, _watch: &crate::macos::Supervisor) {}
+    /// Takes "camera listed" from the watch after each of its looks. The
+    /// hook holds the driver weakly and only queues the fact.
+    pub(crate) fn follow(&self, watch: &Supervisor) {
+        let weak = Arc::downgrade(&self.shared);
+        watch.on_look(Box::new(move |present| {
+            if let Some(shared) = weak.upgrade() {
+                shared.post(Event::Listed(present));
+            }
+        }));
+    }
+}
+
+impl Shared {
+    /// Steps `event` in a block of its own on `queue`.
+    fn post(self: &Arc<Shared>, event: Event) {
+        let shared = Arc::clone(self);
+        self.queue.exec_async(move || shared.handle(event));
+    }
+
+    /// Runs on `queue` only. Steps `event` and every event its effects
+    /// raise at once, then publishes the face; no lock is held while the
+    /// effects run or the wake is called.
+    fn handle(self: &Arc<Shared>, event: Event) {
+        autoreleasepool(|_| {
+            // A dispatch block may not unwind (dispatch2 runs it through an
+            // `extern "C"` function), and the wake, a `System` or the
+            // machine could panic. After a caught panic the driver stays as
+            // it is: the face atomics keep their last stored value, the
+            // machine whatever the step left (its lock is taken through the
+            // poison), and the effects not yet carried out are dropped.
+            if catch_unwind(AssertUnwindSafe(|| self.handle_unguarded(event))).is_err() {
+                tracing::error!("the setup driver's step panicked");
+            }
+        });
+    }
+
+    fn handle_unguarded(self: &Arc<Shared>, event: Event) {
+        #[cfg(test)]
+        lock(&self.seen).push(event.clone());
+        let mut pending = VecDeque::from([event]);
+        let mut face = None;
+        while let Some(event) = pending.pop_front() {
+            let effects = {
+                let mut machine = lock(&self.machine);
+                let effects = machine.step(event);
+                face = Some(machine.face());
+                effects
+            };
+            for effect in effects {
+                self.carry_out(effect, &mut pending);
+            }
+        }
+        if let Some(face) = face {
+            self.publish(face);
+        }
+    }
+
+    fn carry_out(self: &Arc<Shared>, effect: Effect, pending: &mut VecDeque<Event>) {
+        match effect {
+            Effect::SubmitRead(id) | Effect::SubmitActivation(id) => {
+                let kind = if matches!(effect, Effect::SubmitRead(_)) {
+                    Kind::Read
+                } else {
+                    Kind::Activation
+                };
+                let reply = Reply::new(Arc::downgrade(self), id, kind);
+                let submitted = match kind {
+                    Kind::Read => self.system.submit_read(&self.queue, reply),
+                    Kind::Activation => self.system.submit_activation(&self.queue, reply),
+                };
+                match submitted {
+                    Some(in_flight) => lock(&self.in_flight).push(in_flight),
+                    None => pending.push_back(Event::NotSubmitted { id }),
+                }
+            }
+            Effect::Release(id) => {
+                // Dropped after the lock is released.
+                let released = {
+                    let mut in_flight = lock(&self.in_flight);
+                    let at = in_flight.iter().position(|f| f.id == id);
+                    at.map(|at| in_flight.swap_remove(at))
+                };
+                drop(released);
+            }
+            Effect::After(timer, delay) => {
+                let weak = Arc::downgrade(self);
+                let fire = Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.handle(Event::Timer(timer));
+                    }
+                });
+                if !(self.schedule)(&self.queue, delay, fire) {
+                    // A bound that cannot be scheduled ends at once, not never.
+                    tracing::warn!("a setup timer could not be scheduled");
+                    pending.push_back(Event::Timer(timer));
+                }
+            }
+            Effect::LaunchEnded => {
+                *lock(&self.ended) = true;
+                self.ended_changed.notify_all();
+            }
+        }
+    }
+
+    fn publish(&self, (value, listed): (DriverSetup, Option<bool>)) {
+        let value_changed = self.value.swap(encode(value), Ordering::AcqRel) != encode(value);
+        let listed_changed =
+            self.listed.swap(encode_listed(listed), Ordering::AcqRel) != encode_listed(listed);
+        if value_changed || listed_changed {
+            let wake = lock(&self.wake).clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
+}
+
+fn encode(value: DriverSetup) -> u8 {
+    match value {
+        DriverSetup::NotApplicable => 0,
+        DriverSetup::Unknown => 1,
+        DriverSetup::NotRequested => 2,
+        DriverSetup::AwaitingApproval => 3,
+        DriverSetup::Approved => 4,
+        DriverSetup::ApprovedNotVisible => 5,
+        DriverSetup::AfterRestart => 6,
+        DriverSetup::Failed(SetupFailure::NotInstalledBundle) => 7,
+        DriverSetup::Failed(SetupFailure::BlockedByPolicy) => 8,
+        DriverSetup::Failed(SetupFailure::InvalidBundle) => 9,
+        DriverSetup::Failed(SetupFailure::Other) => 10,
+    }
+}
+
+fn decode(value: u8) -> DriverSetup {
+    match value {
+        0 => DriverSetup::NotApplicable,
+        2 => DriverSetup::NotRequested,
+        3 => DriverSetup::AwaitingApproval,
+        4 => DriverSetup::Approved,
+        5 => DriverSetup::ApprovedNotVisible,
+        6 => DriverSetup::AfterRestart,
+        7 => DriverSetup::Failed(SetupFailure::NotInstalledBundle),
+        8 => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
+        9 => DriverSetup::Failed(SetupFailure::InvalidBundle),
+        10 => DriverSetup::Failed(SetupFailure::Other),
+        _ => DriverSetup::Unknown,
+    }
+}
+
+fn encode_listed(listed: Option<bool>) -> u8 {
+    match listed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+fn decode_listed(listed: u8) -> Option<bool> {
+    match listed {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+// --- the system -------------------------------------------------------------
+
+/// The product's [`System`]: System Extensions' requests on the setup queue.
+/// No test constructs it.
+struct Apple;
+
+impl System for Apple {
+    fn submit_read(&self, queue: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        let identifier = NSString::from_str(EXTENSION_ID);
+        // SAFETY: the identifier is a valid `NSString`; the queue is the
+        // setup queue, which `Shared` retains for longer than any request.
+        let request = unsafe {
+            OSSystemExtensionRequest::propertiesRequestForExtension_queue(&identifier, queue)
+        };
+        Some(submit(request, reply))
+    }
+
+    fn submit_activation(&self, queue: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        let identifier = NSString::from_str(EXTENSION_ID);
+        // SAFETY: as for the read: a valid identifier, and the setup queue,
+        // retained by `Shared` for longer than any request.
+        let request = unsafe {
+            OSSystemExtensionRequest::activationRequestForExtension_queue(&identifier, queue)
+        };
+        Some(submit(request, reply))
+    }
+}
+
+/// Sets `request`'s delegate and submits it. Runs on the setup queue, inside
+/// `handle`'s autorelease pool; the delegate's methods run on that same
+/// serial queue, so none can run before the `InFlight` is stored.
+fn submit(request: Retained<OSSystemExtensionRequest>, reply: Reply) -> InFlight {
+    let id = reply.id;
+    let delegate = Delegate::new(reply);
+    // SAFETY: the property is weak; the delegate is retained by the
+    // returned `InFlight` until the machine releases its id, and after that
+    // the system finds the weak delegate nil and delivers nothing.
+    unsafe { request.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+    // SAFETY: `sharedManager` has no precondition.
+    let manager = unsafe { OSSystemExtensionManager::sharedManager() };
+    // SAFETY: the request is fully configured, and its delegate is set and
+    // retained.
+    unsafe { manager.submitRequest(&request) };
+    InFlight::new(id, Some(request), delegate)
+}
+
+// --- the delegate -----------------------------------------------------------
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirement; the class adds no
+    // `Drop`; its ivar (`Reply`: a `Weak<Shared>`, a `u64`, a `Kind` and an
+    // `AtomicBool`) is `Send + Sync`, so the class and `Retained<Delegate>`
+    // are too.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AllocAnyThread]
+    #[name = "GarimSetupRequestDelegate"]
+    #[ivars = Reply]
+    pub(super) struct Delegate;
+
+    // SAFETY: `NSObjectProtocol` has no requirement beyond `NSObject`'s.
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    // SAFETY: the five methods of `OSSystemExtensionRequest.h`, with the
+    // Rust types of the crate's `OSSystemExtensionRequestDelegate` trait
+    // (objc2-system-extensions 0.3.2, generated from that header).
+    // `define_class!` does not compare them (objc2 0.6.5,
+    // `__macro_helpers/define_class.rs:376-380`); the
+    // coercions below the class make the compiler do it.
+    unsafe impl OSSystemExtensionRequestDelegate for Delegate {
+        #[unsafe(method(request:actionForReplacingExtension:withExtension:))]
+        fn replacing(
+            &self,
+            _request: &OSSystemExtensionRequest,
+            existing: &OSSystemExtensionProperties,
+            ext: &OSSystemExtensionProperties,
+        ) -> OSSystemExtensionReplacementAction {
+            guarded(OSSystemExtensionReplacementAction::Replace, || {
+                self.replacement(existing, ext)
+            })
+        }
+
+        #[unsafe(method(requestNeedsUserApproval:))]
+        fn needs_approval(&self, _request: &OSSystemExtensionRequest) {
+            guarded((), || {
+                let id = self.ivars().id;
+                self.tell(Kind::Activation, Event::NeedsApproval { id });
+            });
+        }
+
+        #[unsafe(method(request:didFinishWithResult:))]
+        fn finished(
+            &self,
+            _request: &OSSystemExtensionRequest,
+            result: OSSystemExtensionRequestResult,
+        ) {
+            guarded((), || {
+                let result = match result {
+                    OSSystemExtensionRequestResult::Completed => Finish::Completed,
+                    OSSystemExtensionRequestResult::WillCompleteAfterReboot => Finish::AfterReboot,
+                    other => Finish::Unknown(other.0),
+                };
+                let id = self.ivars().id;
+                self.tell(Kind::Activation, Event::Finished { id, result });
+            });
+        }
+
+        #[unsafe(method(request:didFailWithError:))]
+        fn failed(&self, _request: &OSSystemExtensionRequest, error: &NSError) {
+            guarded((), || {
+                let reply = self.ivars();
+                // SAFETY: the extern static is set when the framework loads,
+                // and the framework is linked.
+                let domain = unsafe { OSSystemExtensionErrorDomain };
+                let fact = Event::Failed {
+                    id: reply.id,
+                    code: error.code(),
+                    sysext_domain: error.domain().isEqualToString(domain),
+                    cancelled_by_us: reply.cancelled.load(Ordering::Acquire),
+                };
+                self.post(fact);
+            });
+        }
+
+        #[unsafe(method(request:foundProperties:))]
+        fn found(
+            &self,
+            _request: &OSSystemExtensionRequest,
+            properties: &NSArray<OSSystemExtensionProperties>,
+        ) {
+            guarded((), || {
+                let entries = properties.iter().map(|p| entry_of(&p)).collect();
+                let id = self.ivars().id;
+                self.tell(Kind::Read, Event::Found { id, entries });
+            });
+        }
+    }
+);
+
+/// The delegate methods' Rust types, each coerced to the type of the
+/// crate's trait method it stands for: a method whose types drift from the
+/// header's does not compile.
+// `define_class!` emits each method as an `extern "C-unwind"` function
+// that also takes the selector; the trait's are Rust functions without it.
+// These helpers line both up argument by argument, so each method's types
+// must equal the trait method's for the crate to compile.
+const fn same_1<A>(_: extern "C-unwind" fn(&Delegate, Sel, A), _: unsafe fn(&Delegate, A)) {}
+const fn same_2<A, B>(
+    _: extern "C-unwind" fn(&Delegate, Sel, A, B),
+    _: unsafe fn(&Delegate, A, B),
+) {
+}
+const fn same_3<A, B, C, R>(
+    _: extern "C-unwind" fn(&Delegate, Sel, A, B, C) -> R,
+    _: unsafe fn(&Delegate, A, B, C) -> R,
+) {
+}
+
+const _: () = {
+    same_3(
+        Delegate::replacing,
+        <Delegate as OSSystemExtensionRequestDelegate>::request_actionForReplacingExtension_withExtension,
+    );
+    same_1(
+        Delegate::needs_approval,
+        <Delegate as OSSystemExtensionRequestDelegate>::requestNeedsUserApproval,
+    );
+    same_2(
+        Delegate::finished,
+        <Delegate as OSSystemExtensionRequestDelegate>::request_didFinishWithResult,
+    );
+    same_2(
+        Delegate::failed,
+        <Delegate as OSSystemExtensionRequestDelegate>::request_didFailWithError,
+    );
+    same_2(
+        Delegate::found,
+        <Delegate as OSSystemExtensionRequestDelegate>::request_foundProperties,
+    );
+};
+
+impl Delegate {
+    pub(super) fn new(reply: Reply) -> Retained<Delegate> {
+        let allocated = Delegate::alloc().set_ivars(reply);
+        // SAFETY: the ivars are set before `NSObject`'s designated
+        // initialiser runs, which `define_class!` requires.
+        unsafe { msg_send![super(allocated), init] }
+    }
+
+    /// The replacement callback must answer now: it reads the four version
+    /// strings, lets `judge_replacement` decide, marks our own cancel before
+    /// answering, and only queues the fact.
+    fn replacement(
+        &self,
+        existing: &OSSystemExtensionProperties,
+        new: &OSSystemExtensionProperties,
+    ) -> OSSystemExtensionReplacementAction {
+        let reply = self.ivars();
+        // SAFETY: the objects come from the system for the duration of the
+        // callback and are read only inside it.
+        let versions = unsafe {
+            [
+                existing.bundleVersion().to_string(),
+                existing.bundleShortVersion().to_string(),
+                new.bundleVersion().to_string(),
+                new.bundleShortVersion().to_string(),
+            ]
+        };
+        let [existing_version, existing_short, new_version, new_short] = &versions;
+        let judged = judge_replacement(
+            reply.kind,
+            reply.id,
+            (existing_version, existing_short),
+            (new_version, new_short),
+        );
+        if judged.mark_cancelled {
+            reply.cancelled.store(true, Ordering::Release);
+        }
+        if let Some(fact) = judged.fact {
+            self.post(fact);
+        }
+        match judged.action {
+            Replacement::Replace => OSSystemExtensionReplacementAction::Replace,
+            Replacement::Cancel => OSSystemExtensionReplacementAction::Cancel,
+        }
+    }
+
+    /// Queues `fact` when it can belong to this delegate's request.
+    fn tell(&self, kind: Kind, fact: Event) {
+        if self.ivars().kind == kind {
+            self.post(fact);
+        } else {
+            tracing::debug!("a fact that cannot belong to its request was dropped");
+        }
+    }
+
+    /// Queues `fact` in a block of its own: no delegate method steps the
+    /// machine inline, so no request is submitted inside another's callback.
+    fn post(&self, fact: Event) {
+        if let Some(shared) = self.ivars().shared.upgrade() {
+            shared.post(fact);
+        }
+    }
+}
+
+/// Runs a delegate body inside an autorelease pool, and stops a panic at the
+/// Objective-C boundary: it is logged with fixed text, and `fallback` is
+/// answered.
+fn guarded<R>(fallback: R, body: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| {
+        catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+            tracing::error!("a setup delegate method panicked");
+            fallback
+        })
+    })
+}
+
+fn entry_of(properties: &OSSystemExtensionProperties) -> Entry {
+    // SAFETY: the object comes from the system for the duration of the
+    // callback and is read only inside it.
+    unsafe {
+        Entry {
+            enabled: properties.isEnabled(),
+            awaiting: properties.isAwaitingUserApproval(),
+            uninstalling: properties.isUninstalling(),
+        }
+    }
 }
