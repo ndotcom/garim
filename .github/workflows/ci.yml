@@ -618,6 +618,10 @@ jobs:
       - name: toolchain check
         id: toolchain
         run: scripts/check_toolchain.ps1
+      # The tests of package.ps1 and installer_messages.ps1 (stage list,
+      # fluent reader, names); they need no Visual Studio and exit 1 on a FAIL.
+      - name: installer script tests
+        run: scripts/tests/installer_scripts.tests.ps1
       - name: arm builds skipped
         if: steps.toolchain.outputs.arm64x != 'true'
         run: |
