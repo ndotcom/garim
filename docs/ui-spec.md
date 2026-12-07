@@ -75,7 +75,7 @@ The tray decides in this order; the first match wins.
 | --- | --- | --- | --- |
 | 1 | A bare face is sent, was the last thing sent, or is shown in the window ("show as is") | Camera | The bare-face warning first |
 | 2 | A meeting app reads the normal camera | Camera | That row's sentence |
-| 3 | Camera permission off, or Garim Camera missing | Mask with dot | That row's sentence |
+| 3 | Camera permission not decided yet or off, or Garim Camera missing | Mask with dot | That row's sentence |
 | 4 | No loop runs and nothing asks for one (window hidden, no reader known), whatever earlier start error other than camera permission was kept | Hollow mask | 쉬는 중 / Resting |
 | 5 | A loop runs and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
 | 6 | Starting, preparing, resting | Hollow mask | That row's sentence |
@@ -322,8 +322,12 @@ Settings switch.
 The rules of the setup view (entered by the coordinator on 2026-12-08
 under the maintainer's delegation; wording to be reviewed by them):
 
-- Step 1: while step 1 is shown Garim opens no camera; 시작하기 starts
-  the preview's loop, and the system's prompt comes from that start.
+- Step 1: while step 1 is shown Garim opens no camera; 시작하기 asks
+  the system for camera access (the system's prompt follows); no loop
+  starts and no camera opens until the setup view has left. A refused
+  access leaves the setup view for the main view, whose permission
+  panel says what to do. On macOS, until step 2 is built, step 1 is
+  shown without the progress bar and the step label.
   Step 1 is shown only where camera access has not been asked yet; where
   the system has no such question (Windows, Linux) or it was answered,
   the view starts at the next step. On macOS "not asked yet" means that
@@ -379,9 +383,12 @@ under the maintainer's delegation; wording to be reviewed by them):
   Camera starts the loop as always.
 - In 0.1.0 step 1 shows the mask glyph large in place of the
   illustration, and step 2 shows the path to the switch in words (fixed
-  sentences per macOS version) in place of a drawn picture. While the
-  extension's state is still being read the window shows no setup view
-  and holds the "Garim Camera missing" row back as "starting".
+  sentences per macOS version) in place of a drawn picture. Until the
+  extension's first answer exists (tens of milliseconds) the window
+  shows no setup view; after that an unsettled state keeps the main
+  view, with the "Garim Camera missing" row held back as "starting", so
+  a moment in which the camera is not listed never takes a working
+  preview away.
 - "Where do I choose?" comes with Help: its page on choosing the camera
   also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no
