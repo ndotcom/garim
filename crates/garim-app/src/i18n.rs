@@ -986,6 +986,32 @@ mod tests {
         }
     }
 
+    /// The Windows installer's sentences, read only when the installer is
+    /// built (`platform/windows/scripts/installer_messages.ps1`, which also
+    /// refuses anything but one-line messages); the app never shows them,
+    /// so they are in no bundle the app loads and are held here alone.
+    const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
+    const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
+    const INSTALLER_IDS: [&str; 7] = [
+        "installer-in-use",
+        "installer-downgrade",
+        "installer-wrong-directory",
+        "installer-directory-not-safe",
+        "installer-registration-failed",
+        "installer-settings-left",
+        "installer-finished-open-from-start",
+    ];
+
+    #[test]
+    fn the_installer_files_parse_and_define_the_same_ids() {
+        for (tag, source) in [("en", EN_INSTALLER), ("ko", KO_INSTALLER)] {
+            if let Err((_, errors)) = FluentResource::try_new(source.to_owned()) {
+                panic!("{tag}: {errors:?}");
+            }
+            assert_eq!(ids_in(source), BTreeSet::from(INSTALLER_IDS), "{tag}");
+        }
+    }
+
     #[test]
     fn the_limited_rights_line_carries_its_draft_marks() {
         assert!(marked_draft(EN_START, "start-limited-rights"), "en");
