@@ -112,6 +112,10 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `mask_draw/720p_close_face` (same bench) | Same, frontal at 8.6 cm: about 250,000 pixels | not set | 19.099, 19.110, 19.201 ms: 19.1 ms (before: 21.6 ms) | same runs | not measured |
 | `mask_draw/720p_turned_60` (same bench) | Same as the near face, turned 60 degrees about the vertical axis | not set | 4.7581, 4.7676, 4.7719 ms: 4.77 ms (before: 5.18 ms) | same runs | not measured |
 | `mask_draw/720p_close_face_no_cords` (same bench) | Same as the close face, without the cords | not set | 18.6 ms (one run, after the change below the near-face row; same run: close face with cords 19.3 ms, so the cords take about 0.74 ms, 4 %; near face 4.24 ms, without cords 3.87 ms) | 2.96 3.77 4.00 at its start, 2.79 3.54 3.89 at its end, 2026-12-07 | not measured |
+| `mask_draw/720p_near_face_dental` (same bench) | The prepare and draw (`hooks::MaskBench::dental`) on the dental mask (`MaskShape::dental()`: 2,415 vertices, 4,624 triangles, its maps and four cords), frontal at 36.5 cm: 38,000 fully covered pixels or so (35 cm: 41,422; 38 cm: 34,489), over the 1280x720 pattern | not set | 5.27 ms (one run under load; to be re-measured idle); criterion's `time:` line 5.2163 / 5.2718 / 5.3329 ms. Same run, the synthetic rows: near face 4.28 ms, two near faces 8.80 ms, close face 19.9 ms, turned 60 4.94 ms, near face without cords 4.05 ms, close face without cords 50.2 ms (44.6 to 56.0: disturbed by the load) | Not idle: other sessions and another worker's build kept the 1-minute load near 6 to 7 (6.09 7.13 7.36 at the start, 5.84 7.24 7.43 at the end), 2026-12-07, the merge of `origin/main` (`c87140d`) into #452's branch, uncommitted; to be re-measured idle | not measured |
+| `mask_draw/720p_two_near_faces_dental` (same bench) | Same, two near faces at x = -11 and 11 cm | not set | 11.2 ms (same run, under load; to be re-measured idle); `time:` 10.991 / 11.176 / 11.426 ms | same run | not measured |
+| `mask_draw/720p_close_face_dental` (same bench) | Same, frontal at 16 cm: 244,648 fully covered pixels | not set | 33.6 ms (same run, under load; to be re-measured idle); `time:` 32.118 / 33.608 / 35.243 ms | same run | not measured |
+| `mask_draw/720p_turned_60_dental` (same bench) | Same as the near face, turned 60 degrees about the vertical axis | not set | 6.35 ms (same run, under load; to be re-measured idle); `time:` 6.1910 / 6.3537 / 6.5221 ms | same run | not measured |
 | `preview/offer_1280x720_wanted` (`garim-app`, `cargo bench -p garim-app --bench preview`) | `PreviewTap::offer` of a covered 1280x720 BGRA output frame, reader wanting pictures; runs inside `send_with`, so it adds to the time the transport's slot is lent. `preview/offer_1280x720_not_wanted`: 2.05 ns | not set (provisional) | 0.194 ms on the development Mac (Apple M1, above), under heavy load; provisional | 21.79 20.80 13.68 / 15.30 19.08 14.31, 2026-12-01 | not measured |
 | `output/bgra_to_yuyv_1280x720` (`garim-vcam`, `cargo bench -p garim-vcam --bench yuyv`) | `yuyv::convert` (reached through `garim_vcam::fake::convert`) of one synthetic 1280x720 BGRA frame to YUYV, BT.601 limited range, rounded to nearest as ADR-0017 fixes; the Linux virtual camera's writer runs it once per frame (ADR-0022) | not set | `median.point_estimate` not recorded; criterion's `time:` line read 633 / 640 / 647 µs (its low / middle / high estimates) on the development Mac (Apple M1, above), under load (other work running); about 2% of a 33.3 ms frame period. Measured by the Linux lane | not recorded, 2026-12-02 | not measured |
 | `landmarks/crop_256` (`garim-vision`, `cargo bench -p garim-vision --bench landmarks`) | The landmark crop alone (`garim_vision::hooks::landmark_crop`): a crop of 420 x 420 px turned by 0.2 rad, sampled from a gradient BGRA 1280x720 frame into the model's 256 x 256 RGB input (bilinear, border replicated, rounded to 8 bits); once per landmark call, at most two a frame | not set; proposed to the maintainer with the landmark model's budget | 0.699 ms (one run, default options, on the development Mac above: Apple M1, `MacBookAir10,1`, macOS 26.6.2), under load (other jobs running); criterion's `time:` line 694.51 / 700.85 / 708.69 µs. An earlier run the same day, before each sample looked its two rows up once instead of four times: 0.907 ms, at a load of 7.82 6.49 6.07 / 6.85 6.51 6.11, so part of the difference is the load | 2.31 4.87 6.04 / 2.93 4.81 5.98, 2026-12-05, base commit `5608142` with the landmark change uncommitted | not measured |
@@ -121,6 +125,7 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `gate/five_point_error` (`garim-vision`, `cargo bench -p garim-vision --bench gate`) | `five_point_error` on one plausible face (`hooks::plausible_face`: the synthetic frontal landmarks turned by yaw 25, pitch -10, roll 5 degrees, 50 px between the eyes, 1280x720) and its own detection: two eight-point means, three points, two eye distances, five distances; once per face with landmarks per frame | not set | 40.7 ns (one run, default options, on the development Mac above: Apple M1, `MacBookAir10,1`, macOS 26.6.2), under load (other sessions' jobs running); criterion's `time:` line 40.374 / 40.698 / 41.032 ns (the earlier run, of the box-height form, under a load of about 19: 79.3 ns; the two loads differ too much to read a change of the code from them) | 13.39 7.51 6.50 / 10.08 7.19 6.41, 2026-12-06, base commit `3ef36c5` with the gate's measures uncommitted | not measured |
 | `gate/yaw_against_ray` (same bench) | `yaw_against_ray` on the pose `face_pose` fits to the same face (fitted once outside the measurement; `pose/face_pose` measures the fit) | not set | 14.2 ns (same run); criterion's `time:` line 14.106 / 14.218 / 14.347 ns (the earlier run: 18.7 ns) | same run | not measured |
 | `gate/mask_ready` (same bench) | `mask_ready` on the same face and its own detection (ready to start): the detector's score, the pose's eye distance, the two eye distances, the five-point error, one `face_pose` and the yaw against the ray, compared with the gate's bounds; once per face with landmarks per frame. Nearly all of it is the `face_pose` inside (`pose/face_pose`: 7.98 µs on another face) | not set | 8.40 µs (one run, default options, on the development Mac above: Apple M1, `MacBookAir10,1`, macOS 26.6.2), under load (other sessions' jobs running); criterion's `time:` line 8.3996 / 8.4569 / 8.5403 µs. Same run: `gate/five_point_error` 40.7 ns, `gate/yaw_against_ray` 14.2 ns (no change reported against the earlier run) | 3.75 3.29 3.05 / 3.25 3.22 3.04, 2026-12-06, base commit `fc5e2d3` with the gate uncommitted | not measured |
+| `gate/mask_inside_two_faces` (`garim-render`, `cargo bench -p garim-render --bench cover -- gate/`) | `MaskShape::covers`, the mask's trust test (ADR-0025 section 4), on two faces at 1280x720, both passing: the dental shape (`MaskShape::dental()`, 2,415 vertices, 4,624 triangles, its head proxy) at 60 cm, 15 cm either side of the axis, unturned, asked at MediaPipe's canonical nose tip and mouth corners; each call poses the mesh into its stack buffers and asks three points. Once per face put to the mask-ready gate. To be measured again idle (ADR-0025 section 8) | not set | 156 µs for the two (one run, default options, on the development Mac above), under load; criterion's `time:` line 154.24 / 155.77 / 157.31 µs. The earlier figure, 95.0 µs, was on a synthetic bent grid of the same counts, also under load | Not idle: other sessions and another worker's build kept the 1-minute load near 6 to 7 (6.09 7.13 7.36 at the start, 5.84 7.24 7.43 at the end), 2026-12-07, the merge of `origin/main` (`c87140d`) into #452's branch, uncommitted; to be re-measured idle | not measured |
 
 The capture rows come from three runs of the same code on 2026-11-30, each
 read from `median.point_estimate`, with the load before / after:
@@ -185,6 +190,7 @@ section 9, read from criterion's `time:` line): NV12 0.25 ms and UYVY/YUY2
 | `landmarks/*` | `GARIM_ONNXRUNTIME_TEST_LIBRARY=<path to libonnxruntime> ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1 cargo bench -p garim-vision --bench landmarks` |
 | `pose/face_pose` | `cargo bench -p garim-vision --bench pose` (no ONNX Runtime needed) |
 | `gate/*` | `cargo bench -p garim-vision --bench gate` (no ONNX Runtime needed) |
+| `gate/mask_inside_two_faces` | `cargo bench -p garim-render --bench cover -- gate/` (garim-render's `gate` group) |
 | `policy_update/*`, `compose/*` | `cargo bench -p garim-core --bench policy` |
 | `cover/*` | `cargo bench -p garim-render --bench cover` |
 | `mask_draw/*` | `cargo bench -p garim-render --features test-hooks --bench cover -- mask_draw` |
@@ -201,3 +207,30 @@ done
 Criterion stores `track_update/max_faces` under
 `target/criterion/track_update_max_faces/`. Record the machine, the load
 averages before and after, the date and the commit with every new figure.
+
+## A camera mode scaled by the system (macOS; measured by hand, not a bench row)
+
+ADR-0017's amendment of 2026-12-07 lets the macOS backend ask the system to
+scale a camera mode that does not crop to the output. No criterion bench can
+measure it (it needs a camera), so this is a measurement with real cameras,
+kept here because the amendment asked for a number: the backend's example
+tool opening a camera for 301 frames, three interleaved runs per case, process
+CPU by `/usr/bin/time -l` (it includes listing, opening and closing the
+device), on the development Mac on 2026-12-07 with no other build running.
+
+| Case | Device mode | Process CPU per frame (median) | Median interval |
+| --- | --- | --- | --- |
+| built-in camera, 1280x720 (as before) | 1280x720 | 7.11 ms | 33.33 ms |
+| USB camera, 1280x720 (as before) | 1280x720 | 8.80 ms | 33.01 ms |
+| built-in, output 960x540, scaled by the system | 1280x720 | 7.51 ms | 33.35 ms |
+| USB, output 960x540, cropped as before | 960x720 | 8.34 ms | 32.98 ms |
+| USB, output 1024x768, scaled from 1920x1080 with another aspect | 1920x1080 | 9.77 ms | 33.06 ms |
+| built-in, output 1280x960, enlarged | 1280x720 | 8.17 ms | 33.33 ms |
+
+Every run delivered its frames at the camera's rate with no refused buffer.
+The differences lie inside the run-to-run spread (the built-in 1280x720 runs
+alone span 4.09 to 7.48 ms): the scaled path keeps the rate and costs at
+most a few percent of a frame interval; three runs cannot rank the paths
+more finely. The camera daemons' own CPU did not change with scaling. No
+budget is set. Not measured: Motion-JPEG modes, 4K modes, the GPU's share,
+macOS 14 and 15, the Windows route.

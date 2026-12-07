@@ -23,12 +23,12 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverPlan, CoverPolicy, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting,
-    FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot,
-    TrackId, WholeFrameFill,
+    FacePose, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput,
+    RegionDraw, Slot, TrackId, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
-    RenderSettings,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
+    MaskTestPoints, MosaicSize, RenderSettings,
 };
 
 thread_local! {
@@ -421,33 +421,82 @@ fn mask_hold_allocates_nothing() {
 
 #[test]
 fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
-    // Prepare and draw, one and two masks, turned and partly outside, and
-    // a frame of another size refused; all through `hooks::MaskBench`.
+    // Prepare and draw, one and two masks, turned, and a frame of another
+    // size refused; all through `hooks::MaskBench`, on the synthetic mask
+    // and on the dental mask, each at poses that put it in the frame.
+    use garim_render::hooks::MaskBench;
     let size = FrameSize::new(320, 180).unwrap();
-    let mut bench = garim_render::hooks::MaskBench::new(size).unwrap();
     let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
     let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
-    let frontal = garim_core::FacePose::new(
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        [0.0, 0.0, -20.0],
-        1.0,
-    )
-    .unwrap();
-    let turned = garim_core::FacePose::new(
-        [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]],
-        [9.0, 1.0, -25.0],
-        1.0,
-    )
-    .unwrap();
-    let counted = allocations_in(|| {
-        assert!(bench.draw(&[frontal], &mut out.frame_mut()).unwrap() > 0);
-        assert!(
-            bench
-                .draw(&[turned, frontal], &mut out.frame_mut())
-                .unwrap()
-                > 0
-        );
-        assert!(bench.draw(&[frontal], &mut small.frame_mut()).is_err());
-    });
-    assert_eq!(counted, 0);
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let yawed = [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]];
+    let cases = [
+        (
+            MaskBench::new(size).unwrap(),
+            [0.0, 0.0, -20.0],
+            [9.0, 1.0, -25.0],
+        ),
+        (
+            MaskBench::dental(size).unwrap(),
+            [0.0, 0.0, -50.0],
+            [12.0, 1.0, -60.0],
+        ),
+    ];
+    for (k, (mut bench, ahead, aside)) in cases.into_iter().enumerate() {
+        let frontal = FacePose::new(identity, ahead, 1.0).unwrap();
+        let turned = FacePose::new(yawed, aside, 1.0).unwrap();
+        let counted = allocations_in(|| {
+            assert!(bench.draw(&[frontal], &mut out.frame_mut()).unwrap() > 0);
+            assert!(
+                bench
+                    .draw(&[turned, frontal], &mut out.frame_mut())
+                    .unwrap()
+                    > 0
+            );
+            assert!(bench.draw(&[frontal], &mut small.frame_mut()).is_err());
+        });
+        assert_eq!(counted, 0, "case {k}");
+    }
+}
+
+/// `MaskShape::covers`, the mask's trust test, on the dental shape: a pass
+/// (MediaPipe's canonical nose tip and mouth corners, projected), a point
+/// outside, a non-finite point, a pose behind the camera and a frame too
+/// wide. Fails if any of them allocates.
+#[test]
+fn mask_shape_covers_allocates_nothing() {
+    let shape = MaskShape::dental().unwrap();
+    let hd = FrameSize::new(1280, 720).unwrap();
+    let wide = FrameSize::new((1 << 22) + 1, 720).unwrap();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pose = FacePose::new(identity, [0.0, 0.0, -50.0], 1.0).unwrap();
+    let behind = FacePose::new(identity, [0.0, 0.0, 10.0], 1.0).unwrap();
+    let at = |p: [f32; 3]| {
+        let placed = [p[0], p[1], p[2] - 50.0];
+        let q = garim_core::project(placed, hd).unwrap();
+        [q.x(), q.y()]
+    };
+    let points = |nose_tip| MaskTestPoints {
+        nose_tip,
+        mouth_right: at([-2.456_206, -4.342_621, 4.283_884]),
+        mouth_left: at([2.456_206, -4.342_621, 4.283_884]),
+    };
+    let nose = at([0.0, -1.126_865, 7.475_604]);
+    assert!(
+        shape.covers(&pose, hd, &points(nose)),
+        "the control must pass"
+    );
+    let cases = [
+        (&pose, hd, points(nose)),
+        (&pose, hd, points([10.0, 10.0])),
+        (&pose, hd, points([f32::NAN, 350.0])),
+        (&behind, hd, points(nose)),
+        (&pose, wide, points(nose)),
+    ];
+    for (k, (pose, size, points)) in cases.iter().enumerate() {
+        let counted = allocations_in(|| {
+            black_box(shape.covers(pose, *size, points));
+        });
+        assert_eq!(counted, 0, "case {k}");
+    }
 }

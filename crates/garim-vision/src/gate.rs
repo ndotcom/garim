@@ -25,14 +25,24 @@
 //!   mouth corners are guessed by both models, which raises the error.
 //! - A still face whose smaller eye distance lies between 16 and 17.94 px
 //!   keeps a mask it has and never starts one.
-//! - It does not test whether the nose and mouth lie inside the mask's
-//!   outline and the eyes outside: that test is added later (ADR-0004's
-//!   amendment).
+//! - A face whose pose reads beyond 38.44 degrees starts no mask and beyond
+//!   45 keeps none; of the frames masked under turn bounds of 55 / 48.44
+//!   between 38 and 55 degrees of read yaw, about half lose the mask.
+//! - A deeply turned face whose pose reads under the keep bound passes.
+//! - It does not test whether the nose and mouth lie under the mask: that
+//!   trust test is `garim-render`'s `MaskShape::covers` (ADR-0025 section
+//!   4), for `garim-app`'s product gate to compose with this one. It asks
+//!   whether the detector's nose point and two mouth-corner points of this
+//!   frame each lie in a pixel that the mask, placed by the pose fitted to
+//!   the landmarks, covers fully. Neither gate checks the eyes (the
+//!   maintainer, 2026-12-07); what the trust test does not see is listed on
+//!   `MaskShape::covers`.
 //!
-//! What the five-point measure does not see (ADR-0004's amendment, until
-//! ADR-0025 exists). Synthetic misplacements of the landmarks against the
+//! What the five-point measure does not see (ADR-0004's amendment;
+//! ADR-0025 does not restate it). Synthetic misplacements of the landmarks against the
 //! detector's points on good frames of the in-sample study, and the share
-//! of those frames the stand-in still accepts, frontal / turned:
+//! of those frames the stand-in still accepts, frontal / turned (measured
+//! with the turn bounds of 55 / 48.44):
 //!
 //! | Misplacement | Still accepted, frontal / turned |
 //! | --- | --- |
@@ -83,10 +93,10 @@ pub struct Readiness {
 /// of at least 0.6; a pose (`face_pose` succeeds, which needs 12 px
 /// between the eye corners); the smaller of the detector's and the
 /// landmarks' eye distances at least 16 px (the size floor); the
-/// five-point error at most 0.4845; the yaw against the ray at most 55
+/// five-point error at most 0.4845; the yaw against the ray at most 45
 /// degrees either way. `ready_to_start` needs `ready` and, stricter: the
 /// pose's eye distance at least 13.5 px, the smaller eye distance at least
-/// 17.94 px, the error at most 0.283 and the yaw at most 48.44 degrees.
+/// 17.94 px, the error at most 0.283 and the yaw at most 38.44 degrees.
 ///
 /// A measure that cannot be had, or is not finite, fails its term: every
 /// comparison is written `matches!(m, Some(v) if v.is_finite() && ...)`.
@@ -157,18 +167,20 @@ fn at_most(measure: Option<f32>, bound: f32) -> bool {
     matches!(measure, Some(v) if v.is_finite() && v <= bound)
 }
 
-// The bounds. Each came from one of the rules of slice S5's measurement
-// (issue #406; summarised in ADR-0004's amendment), named (a) to (g)
-// below, applied to the product's own measures on the in-sample clips. The
-// values of 2026-12-06 are to be recorded in ADR-0004's amendment ("Decided
-// on 2026-12-05"), until the mask's own ADR exists. No bound was chosen by
-// eye.
+// The bounds. `FM_KEEP`, `FM_START`, `N_START` and the step between the two
+// turn bounds come from the rules of slice S5's measurement (issue #406;
+// summarised in ADR-0004's amendment), named (a) to (g) below, applied to
+// the product's own measures on the in-sample clips. Each other bound's doc
+// says where it came from. The two turn bounds are set where the pose
+// could no longer be trusted on recorded faces. The values are to be
+// recorded in ADR-0025; until it exists they are in ADR-0004's amendment.
 
 /// The detector's score a face needs (part of the gate's base from the
 /// first form of the rules; not refitted by them).
 pub(crate) const SCORE_MIN: f32 = 0.6;
 /// Keep: the largest five-point error. Rule (a): the smallest error among
-/// refused frames turned no more than `YAW_KEEP`, less the largest per-size
+/// refused frames turned no more than 55 degrees (the turn bound of that
+/// measurement), less the largest per-size
 /// 95th percentile of the error's frame-to-frame change on still faces at
 /// or above the size floor (pooled over each size's runs). Decided by a
 /// three-quarter face in motion whose nose and mouth ran ahead of the
@@ -179,17 +191,38 @@ pub(crate) const FM_KEEP: f32 = 0.4845;
 /// size floor. Decided by a still run of a photographed face held to the
 /// camera, downscaled to 20 px between the eyes.
 pub(crate) const FM_START: f32 = 0.283;
-/// Keep: the largest turn against the ray, in degrees. Rule (b) iterated
-/// with (a) gave 54.61 (an unsure frame turned 61.07 degrees, less the
-/// turn noise of 6.46); the rule's clamp to [55, 65] raised it to 55, so
-/// this value is the clamp's, not the data's.
-pub(crate) const YAW_KEEP: f32 = 55.0;
-/// Start: the largest turn against the ray, in degrees. Rule (d)'s
-/// fallback: `YAW_KEEP` less the largest frame-to-frame change of the yaw
-/// among the slowest fifth of frame pairs turned beyond 45 degrees (no
-/// still turned stretch existed). Decided by one such pair of a turning
-/// face.
-pub(crate) const YAW_START: f32 = 48.44;
+/// Keep: the largest turn against the ray that the pose READS, in degrees.
+/// The reading is not the head's true turn: on six turntable recordings
+/// the pose read about 4 to 10 degrees above a time-based turn at 40 to 55
+/// degrees, and up to 12 on small faces, so a mask is kept to about 36 to
+/// 41 degrees of true turn there;
+/// on one small webcam face the pose read a deep turn as a moderate one
+/// before its reading collapsed.
+///
+/// Why 45: on two recorded people the mask was drawn short of the nose on
+/// faces the pose read mostly between 39 and 55 degrees, and with this
+/// bound (and
+/// `YAW_START`) no such frame was shown in replays of both through the
+/// whole pipeline at three detector delays. 45 is the smallest accepted
+/// yaw of the stretch where the first such frame was found (45.48),
+/// rounded down; the yaw's own frame-to-frame noise is several degrees.
+///
+/// What it costs: on ten recordings of people turning slowly towards
+/// profile, of the 785 frames masked between 38 and 55 degrees of read yaw
+/// under turn bounds of 55 / 48.44, 372 stay masked, and a face that stays
+/// turned past the bound is blurred. What it leaves: some frames the pose
+/// reads at 39 to 44 degrees on those two people have the nose uncovered by
+/// the mask and are still kept if a mask is carried into them; such a frame
+/// is then drawn so and may stand; and one such frame at a read yaw of
+/// 28.9, which no turn bound reaches.
+pub(crate) const YAW_KEEP: f32 = 45.0;
+/// Start: the largest turn against the ray that the pose reads, in
+/// degrees. Rule (d)'s fallback: `YAW_KEEP` less 6.56, the largest
+/// frame-to-frame change of the yaw among the slowest fifth of frame pairs
+/// turned beyond 45 degrees (no still turned stretch existed), measured
+/// there and not again at this bound. On the turntable recordings a mask
+/// can start to about 32 to 35 degrees of true turn.
+pub(crate) const YAW_START: f32 = 38.44;
 /// Start: the pose's eye-corner distance, in pixels. Not measured by the
 /// rules: the start size of the cover policy's design and ADR-0004
 /// (rule 20), kept beside the size floor. While the floor on the smaller

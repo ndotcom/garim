@@ -20,19 +20,15 @@
 //!   query's per-sample state lives on the stack.
 //! - Pixels follow the landmarks' convention: pixel k's centre is at k, so
 //!   a rasteriser samples at k (plus [`SUBSAMPLES`]), not at k + 0.5.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "callers: the mask's draw (`mask_draw`, reached by D5) and the mask-ready gate's inside test"
-    )
-)]
 
 use garim_core::{CAMERA_TAN_HALF_FOV, FacePose, FrameSize, PixelPoint, project};
 
 pub(crate) mod raster;
+mod shape;
 #[cfg(test)]
 mod tests;
+
+pub use shape::{MaskShape, MaskTestPoints};
 
 /// The sub-samples of a pixel, in 1/256 pixel from the pixel's CENTRE: the
 /// 4x rotated grid (Vulkan's standard locations (6,2), (14,6), (2,10),
@@ -392,6 +388,10 @@ impl<'m, 'b> PosedMask<'m, 'b> {
     /// How many of `pixel`'s sub-samples the mask is drawn at
     /// (0..=SUBSAMPLES.len()); 0 for a pixel outside the frame. The
     /// rasteriser's alpha is this over SUBSAMPLES.len().
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first caller: the mask's rasteriser (D5)")
+    )]
     pub(crate) fn coverage(&self, pixel: PixelPoint) -> u8 {
         if !self.in_frame(pixel) {
             return 0;
@@ -471,6 +471,10 @@ impl<'m, 'b> PosedMask<'m, 'b> {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first caller: the mask's rasteriser (D5)")
+    )]
     fn in_frame(&self, pixel: PixelPoint) -> bool {
         let (x, y) = (i64::from(pixel.x), i64::from(pixel.y));
         (0..i64::from(self.size.width())).contains(&x)

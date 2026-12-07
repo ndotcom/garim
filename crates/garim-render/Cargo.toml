@@ -10,9 +10,10 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The mask's draw on a synthetic mask for this crate's tests, benchmarks
-# and allocation test (`garim_render::hooks`). Only `[dev-dependencies]` may
-# enable it; CI and a convention test in garim-core check.
+# The mask's draw on a synthetic mask and on the dental mask for this
+# crate's tests, benchmarks and allocation test (`garim_render::hooks`).
+# Only `[dev-dependencies]` may enable it; CI and a convention test in
+# garim-core check.
 test-hooks = []
 
 [dependencies]
@@ -30,6 +31,8 @@ garim-render = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 proptest.workspace = true
 criterion.workspace = true
+# The hash pins of the health mask's asset (ADR-0025).
+sha2.workspace = true
 
 [[bench]]
 name = "cover"

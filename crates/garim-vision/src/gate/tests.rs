@@ -758,8 +758,9 @@ fn ready_but_not_ready_to_start_between_the_keep_and_start_bounds_of_the_error()
     assert_eq!(error(FM_START.next_up()), KEEP_ONLY, "just above");
 }
 
-/// Through the measures: a plausible face turned past 55 degrees is not
+/// Through the measures: a plausible face turned past the keep bound is not
 /// fitted closely enough by `face_pose` to place it on either side.
+/// Written in terms of the constant: it holds for any value of it.
 #[test]
 fn not_ready_beyond_the_yaw() {
     let yaw = |y| {
@@ -798,11 +799,11 @@ fn not_ready_for_a_plausible_face_turned_beyond_the_keep_bound() {
     }
 }
 
-/// Turned by 57 degrees either way: it reads between the start and keep
-/// bounds (measured 51 to 52 degrees), so it keeps a mask and starts none.
+/// Turned by 47 degrees either way: it reads between the start and keep
+/// bounds (measured 41.90 and -41.75), so it keeps a mask and starts none.
 #[test]
 fn ready_but_not_ready_to_start_for_a_plausible_face_turned_between_the_bounds() {
-    for yaw in [57.0_f32, -57.0] {
+    for yaw in [47.0_f32, -47.0] {
         let (points, face) = turned_face(yaw);
         let read = gate_yaw(&points);
         let between = read.is_some_and(|v| v.abs() > YAW_START && v.abs() <= YAW_KEEP);
@@ -830,6 +831,8 @@ fn turned_face(yaw: f32) -> ([MeshPoint; MESH_POINTS], FaceTrack) {
     plausible_face(spec, size()).unwrap()
 }
 
+/// Written in terms of the constants (but for 42.0, between the values the
+/// turn bounds have): it holds for any value of them.
 #[test]
 fn ready_but_not_ready_to_start_between_the_keep_and_start_bounds_of_the_yaw() {
     let yaw = |y| {
@@ -841,7 +844,42 @@ fn ready_but_not_ready_to_start_between_the_keep_and_start_bounds_of_the_yaw() {
     for sign in [1.0_f32, -1.0] {
         assert_eq!(yaw(sign * YAW_START), READY, "at the start bound, {sign}");
         assert_eq!(yaw(sign * YAW_START.next_up()), KEEP_ONLY, "beyond, {sign}");
-        assert_eq!(yaw(sign * 52.0), KEEP_ONLY);
+        assert_eq!(yaw(sign * 42.0), KEEP_ONLY);
+    }
+}
+
+/// The turn bounds by their values. 38.44 and 45.0 as `f32` literals are
+/// the constants exactly; 38.45 and 45.01 lie above them by more than one
+/// `f32` step.
+#[test]
+fn the_turn_bounds_are_45_and_38_44() {
+    let yaw = |y| {
+        verdict(Measures {
+            yaw: Some(y),
+            ..INSIDE
+        })
+    };
+    for sign in [1.0_f32, -1.0] {
+        assert_eq!(yaw(sign * 38.44), READY, "38.44, {sign}");
+        assert_eq!(yaw(sign * 38.45), KEEP_ONLY, "38.45, {sign}");
+        assert_eq!(yaw(sign * 45.0), KEEP_ONLY, "45.0, {sign}");
+        assert_eq!(yaw(sign * 45.01), NOT_READY, "45.01, {sign}");
+    }
+    assert_eq!(yaw(0.0), READY);
+}
+
+/// Read yaws at which the mask stopped short of the nose on a recording.
+#[test]
+fn read_yaws_at_which_the_mask_stopped_short_of_the_nose_are_refused() {
+    let yaw = |y| {
+        verdict(Measures {
+            yaw: Some(y),
+            ..INSIDE
+        })
+    };
+    for sign in [1.0_f32, -1.0] {
+        assert_eq!(yaw(sign * 47.5), NOT_READY, "47.5, {sign}");
+        assert_eq!(yaw(sign * 50.3), NOT_READY, "50.3, {sign}");
     }
 }
 

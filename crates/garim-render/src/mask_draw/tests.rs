@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Tests of the mask's draw on synthetic masks only: hand-built quads and
+//! Tests of the mask's draw on synthetic masks (hand-built quads and
 //! triangles placed exactly on pixels, and the synthetic strip of
-//! `hooks.rs`. No mesh or map of the real mask is used.
+//! `hooks.rs`) and, for coverage and the work cap, on the dental mask
+//! (`MaskShape::dental()`).
 
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use garim_core::{CaptureTime, Frame, FrameBuffer, PixelPoint};
 use proptest::prelude::*;
 
 use super::*;
+use crate::MaskTestPoints;
 use crate::frame_cover::Span;
 use crate::hooks::{synthetic, synthetic_proxy};
 use crate::mask_geometry::raster::Sample;
@@ -19,6 +21,10 @@ const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.
 /// The depth (cm) at which the hand-built masks are drawn.
 const DEPTH: f64 = 20.0;
 const BACKGROUND: [u8; 4] = [40, 60, 80, 0xFF];
+/// The dental bench rows' distances (cm), as `benches/cover.rs` names them.
+const BENCH_NEAR_CM: f32 = 36.5;
+const BENCH_CLOSE_CM: f32 = 16.0;
+const BENCH_APART_CM: f32 = 11.0;
 
 fn size(width: u32, height: u32) -> FrameSize {
     FrameSize::new(width, height).unwrap()
@@ -185,7 +191,7 @@ fn draw_one(
     let size = out.size();
     let mut slot = MaskSlot::new(asset);
     let mut strip = MaskStrip::new(size).unwrap();
-    let prepared = prepare_mask(asset, proxy, pose, size, &mut slot)?;
+    let prepared = prepare(asset, proxy, pose, size, &mut slot)?;
     Ok(draw_prepared(&prepared, &mut strip, &mut out.frame_mut()).unwrap())
 }
 
@@ -252,7 +258,7 @@ fn a_whole_pixel_square_has_coverage_four_inside_and_zero_outside() {
     let hand = quad(frame, (9.5, 9.5), (19.5, 19.5), 0.0, true);
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     for y in 0..48 {
         for x in 0..64 {
@@ -272,7 +278,7 @@ fn a_vertical_edge_through_pixel_centres_gives_coverage_two() {
     let hand = quad(frame, (10.0, 9.5), (20.5, 19.5), 0.0, true);
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     for y in 10..20 {
         assert_eq!(coverage[y * 64 + 10], 2, "row {y}");
@@ -296,7 +302,7 @@ fn a_sample_on_an_edge_follows_the_top_left_rule_in_the_raster() {
     );
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     for y in 10..20 {
         assert_eq!(coverage[y * 64 + 10], 2, "left, row {y}");
@@ -316,7 +322,7 @@ fn a_shared_edge_has_no_seam_and_no_double_blend() {
     let opaque = draw_one(&asset, &far_proxy(), &ahead(), &mut out).unwrap();
     assert_eq!(opaque, 400);
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     assert!(coverage.iter().all(|&c| c == 0 || c == 4));
     // Along the diagonal the colour is that of its neighbours off it.
@@ -339,10 +345,10 @@ fn a_triangle_across_strip_boundaries_equals_one_pass() {
     let proxy = synthetic_proxy().unwrap();
     let turned = pose(yaw(0.5), [0.5, -0.3, -12.0], 1.0);
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &proxy, &turned, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &turned, frame, &mut slot).unwrap();
     let mut bare_slot = MaskSlot::new(&asset);
     let bare = data.asset_with_cords(&[]).unwrap();
-    let without = prepare_mask(&bare, &proxy, &turned, frame, &mut bare_slot).unwrap();
+    let without = prepare(&bare, &proxy, &turned, frame, &mut bare_slot).unwrap();
     assert!(
         prepared.area.height() > without.area.height()
             || prepared.area.width() > without.area.width()
@@ -378,7 +384,7 @@ fn a_mask_wholly_outside_the_frame_is_refused_by_prepare() {
     let hand = quad(frame, (70.5, 9.5), (90.5, 19.5), 0.0, true);
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let refused = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
+    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
     assert_eq!(refused, Some(MaskRefused::Outside));
 }
 
@@ -417,7 +423,7 @@ fn work_above_the_cap_is_refused_by_prepare() {
     let too_much = stacked_quads(frame, 5);
     let asset = too_much.asset();
     let mut slot = MaskSlot::new(&asset);
-    let refused = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
+    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
     assert_eq!(refused, Some(MaskRefused::TooMuchWork));
     let mut out = uniform(frame, BACKGROUND);
     let before = bytes(&mut out);
@@ -429,7 +435,7 @@ fn work_above_the_cap_is_refused_by_prepare() {
     let enough = stacked_quads(frame, 3);
     let asset = enough.asset();
     let mut slot = MaskSlot::new(&asset);
-    assert!(prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).is_ok());
+    assert!(prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).is_ok());
 }
 
 fn yaw(radians: f64) -> [[f32; 3]; 3] {
@@ -460,7 +466,7 @@ fn an_ordinary_close_or_turned_face_is_not_refused_by_the_work_cap() {
             let mut distance = 60.0_f32;
             while distance > 0.5 {
                 let p = pose(yaw(degrees.to_radians()), [0.0, 0.0, -distance], 1.0);
-                match prepare_mask(&asset, &proxy, &p, frame, &mut slot) {
+                match prepare(&asset, &proxy, &p, frame, &mut slot) {
                     Err(MaskRefused::TooMuchWork) => {
                         panic!("refused at {distance} cm, {degrees} degrees")
                     }
@@ -503,7 +509,7 @@ fn degenerate_and_zero_area_triangles_draw_nothing() {
     let line = Hand::new(hand.positions[4..].to_vec(), vec![[0, 1, 2], [0, 3, 3]]);
     let asset = line.asset();
     let mut slot = MaskSlot::new(&asset);
-    let refused = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
+    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
     assert_eq!(refused, Some(MaskRefused::NotPosed));
 }
 
@@ -567,7 +573,7 @@ fn the_shading_sample_is_the_centre_when_drawn_else_the_first_drawn_sub_sample()
     hand.triangles = vec![[0, 1, 2], [0, 2, 3]];
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
     let (first, second) = ([0, 2, 1], [0, 3, 2]);
     let centre = [
         Sample::of(1, 20.0),
@@ -725,7 +731,7 @@ fn the_level_does_not_depend_on_the_camera_picture() {
     draw_one(&asset, &proxy, &p, &mut dark).unwrap();
     draw_one(&asset, &proxy, &p, &mut bright).unwrap();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare_mask(&asset, &proxy, &p, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     let full = coverage.iter().filter(|&&c| c == 4).count();
     assert!(full > 500, "{full}");
@@ -900,12 +906,12 @@ fn a_failed_draw_leaves_nothing_the_next_frame_reads() {
     let mut wrong = uniform(size(95, 64), BACKGROUND);
     let mut used = uniform(frame, BACKGROUND);
     {
-        let prepared = prepare_mask(&asset, &proxy, &first, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, &first, frame, &mut slot).unwrap();
         draw_prepared(&prepared, &mut strip, &mut used.frame_mut()).unwrap();
         assert!(draw_prepared(&prepared, &mut strip, &mut wrong.frame_mut()).is_err());
     }
     let mut again = pattern(frame);
-    let prepared = prepare_mask(&asset, &proxy, &second, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &second, frame, &mut slot).unwrap();
     draw_prepared(&prepared, &mut strip, &mut again.frame_mut()).unwrap();
     let mut fresh = pattern(frame);
     draw_one(&asset, &proxy, &second, &mut fresh).unwrap();
@@ -925,7 +931,7 @@ fn a_non_finite_or_near_plane_pose_is_refused_by_prepare() {
         pose(IDENTITY, [1e30, 0.0, -20.0], 1.0),
         pose(IDENTITY, [0.0, 0.0, -20.0], 1e38),
     ] {
-        let result = prepare_mask(&asset, &proxy, &refused, frame, &mut slot).err();
+        let result = prepare(&asset, &proxy, &refused, frame, &mut slot).err();
         assert_eq!(result, Some(MaskRefused::NotPosed));
     }
 }
@@ -939,7 +945,7 @@ fn a_frame_that_does_not_match_the_scratch_is_refused() {
     let p = pose(IDENTITY, [0.0, 0.0, -14.0], 1.0);
     let mut slot = MaskSlot::new(&asset);
     let mut strip = MaskStrip::new(frame).unwrap();
-    let prepared = prepare_mask(&asset, &proxy, &p, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
     for other in [size(96, 65), size(97, 64)] {
         let mut out = uniform(other, BACKGROUND);
         let before = bytes(&mut out);
@@ -959,7 +965,7 @@ fn a_strip_of_another_size_is_refused_before_any_write() {
     let p = pose(IDENTITY, [0.0, 0.0, -14.0], 1.0);
     let mut slot = MaskSlot::new(&asset);
     let mut strip = MaskStrip::new(size(64, 64)).unwrap();
-    let prepared = prepare_mask(&asset, &proxy, &p, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
     let mut out = uniform(frame, BACKGROUND);
     let before = bytes(&mut out);
     let result = draw_prepared(&prepared, &mut strip, &mut out.frame_mut());
@@ -978,7 +984,9 @@ struct Face<'a> {
 
 /// The order D5 will follow: every face's mask is prepared first; the
 /// faces refused or without a pose get the region's blur, all of them
-/// before any mask; then the masks are drawn from far to near.
+/// before any mask; then the masks are drawn from far to near, measured as
+/// D5 measures it, by the face's region (the smaller area first, the
+/// earlier face first on equal areas), never by the pose.
 fn cover_faces(
     camera: &Frame<'_>,
     out: &mut FrameMut<'_>,
@@ -994,16 +1002,17 @@ fn cover_faces(
         let accepted = face
             .pose
             .as_ref()
-            .and_then(|p| prepare_mask(&face.asset, proxy, p, frame, slot).ok());
+            .and_then(|p| prepare(&face.asset, proxy, p, frame, slot).ok());
         match accepted {
-            Some(mask) => prepared.push((mask, &face.asset)),
+            Some(mask) => prepared.push((mask, face.span.width() * face.span.height())),
             None => {
                 let longer = face.span.width().max(face.span.height());
                 blur.draw(camera, out, face.span, longer)?;
             }
         }
     }
-    prepared.sort_by(|a, b| b.0.depth().total_cmp(&a.0.depth()));
+    // Stable: equal areas keep the faces' order.
+    prepared.sort_by_key(|(_, area)| *area);
     for (mask, _) in &prepared {
         draw_prepared(mask, &mut strip, out)?;
     }
@@ -1083,15 +1092,16 @@ fn two_overlapping_masks_draw_far_then_near() {
     let near = levelled(quad(frame, (9.5, 9.5), (29.5, 29.5), 0.0, true), 1.0);
     let far = levelled(quad(frame, (19.5, 19.5), (39.5, 39.5), 0.0, true), 0.5);
     // At 15 and 25 cm the quads cover about columns and rows 2..29 and
-    // 22..38. The near face is listed first; it still ends on top.
+    // 22..38, the regions given. The near face is listed first; its larger
+    // region still puts it on top.
     let faces = [
         Face {
-            span: span(0, 0, 64, 48),
+            span: span(2, 2, 30, 30),
             pose: Some(pose(IDENTITY, [0.0, 0.0, -15.0], 1.0)),
             asset: near.asset(),
         },
         Face {
-            span: span(0, 0, 64, 48),
+            span: span(22, 22, 39, 39),
             pose: Some(pose(IDENTITY, [0.0, 0.0, -25.0], 1.0)),
             asset: far.asset(),
         },
@@ -1176,7 +1186,7 @@ fn the_draw_path_equals_the_query_on_a_fixed_pose_sweep() {
     let mut nearest = None;
     while distance > 0.5 {
         let p = pose(IDENTITY, [0.0, 0.0, -distance], 1.0);
-        if prepare_mask(&asset, &proxy, &p, frame, &mut slot).is_err() {
+        if prepare(&asset, &proxy, &p, frame, &mut slot).is_err() {
             break;
         }
         nearest = Some(p);
@@ -1186,7 +1196,7 @@ fn the_draw_path_equals_the_query_on_a_fixed_pose_sweep() {
     assert_eq!(poses.len(), 30);
     let mut outside = [false; 2];
     for (k, p) in poses.iter().enumerate() {
-        let prepared = prepare_mask(&asset, &proxy, p, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, p, frame, &mut slot).unwrap();
         let area = prepared.area;
         outside[0] |= area.x0 == 0 && area.x1 < 48;
         outside[1] |= area.y1 == 32 && area.y0 > 0;
@@ -1204,6 +1214,128 @@ fn the_draw_path_equals_the_query_on_a_fixed_pose_sweep() {
         }
     }
     assert_eq!(outside, [true, true]);
+}
+
+/// The dental mask's poses for the real-mesh test: frontal, turned to
+/// 65 degrees either way, turned and pitched, half outside to the left and
+/// below, and the nearest frontal pose the geometry accepts in `frame`.
+fn dental_sweep(shape: &MaskShape, frame: FrameSize) -> Vec<FacePose> {
+    let mut poses = vec![
+        random_pose(0.0, 0.0, 0.0, 0.0, -30.0, 1.0),
+        random_pose(-65.0, 0.0, 0.0, 0.0, -30.0, 1.0),
+        random_pose(65.0, 0.0, 0.0, 0.0, -30.0, 1.0),
+        random_pose(30.0, 25.0, 1.0, -1.0, -25.0, 1.0),
+        random_pose(10.0, 0.0, -16.0, -12.0, -30.0, 1.0),
+    ];
+    let mut slot = MaskSlot::new(shape.draw());
+    let mut distance = 40.0_f32;
+    let mut nearest = None;
+    while distance > 0.5 {
+        let p = pose(IDENTITY, [0.0, 0.0, -distance], 1.0);
+        if prepare_mask(shape, &p, frame, &mut slot).is_err() {
+            break;
+        }
+        nearest = Some(p);
+        distance *= 0.97;
+    }
+    poses.push(nearest.unwrap());
+    poses
+}
+
+#[test]
+fn the_dental_mask_is_drawn_opaque_exactly_where_the_trust_test_says() {
+    // The real mesh through the product's entry (`prepare_mask` on
+    // `MaskShape::dental()`, the value `MaskShape::covers` reads), 48x32,
+    // zero tolerance. At every pixel full coverage equals `opaque_at`, the
+    // trust test's rule (all four sub-samples); the raster's coverage
+    // equals the point query's at every seventh pixel (the query walks all
+    // 4,624 triangles per sample, too slow for every pixel in a debug
+    // build); and at every 29th pixel `covers` itself, asked with that
+    // pixel as all three points, agrees.
+    let frame = size(48, 32);
+    let shape = MaskShape::dental().unwrap();
+    let mut slot = MaskSlot::new(shape.draw());
+    let centres: Vec<[f32; 2]> = (0..48 * 32)
+        .map(|i| [(i % 48) as f32, (i / 48) as f32])
+        .collect();
+    let mut outside = [false; 2];
+    let mut opaque_seen = 0;
+    for (k, p) in dental_sweep(&shape, frame).iter().enumerate() {
+        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let area = prepared.area;
+        outside[0] |= area.x0 == 0 && area.x1 < 48;
+        outside[1] |= area.y1 == 32 && area.y0 > 0;
+        let asked = |x: usize, y: usize| (x + 48 * y).is_multiple_of(7);
+        let raster = raster_coverage(&prepared);
+        let query = query_coverage_where(&prepared, asked);
+        for (i, (r, q)) in raster.iter().zip(&query).enumerate() {
+            if asked(i % 48, i / 48) {
+                assert_eq!(r, q, "pose {k}, pixel {i}");
+            }
+        }
+        let mut opaque = vec![false; centres.len()];
+        prepared.mask.opaque_at(&centres, &mut opaque);
+        for (i, (c, o)) in raster.iter().zip(&opaque).enumerate() {
+            assert_eq!(*c == 4, *o, "pose {k}, pixel {i}");
+            if i % 29 == 0 {
+                let points = MaskTestPoints {
+                    nose_tip: centres[i],
+                    mouth_right: centres[i],
+                    mouth_left: centres[i],
+                };
+                assert_eq!(shape.covers(p, frame, &points), *o, "pose {k}, pixel {i}");
+            }
+        }
+        opaque_seen += opaque.iter().filter(|&&o| o).count();
+    }
+    assert_eq!(outside, [true, true]);
+    assert!(opaque_seen > 500, "{opaque_seen}");
+}
+
+#[test]
+fn the_dental_mask_at_ordinary_and_bench_poses_is_not_refused_by_the_work_cap() {
+    // From 60 cm to the nearest pose the geometry accepts, frontal and
+    // turned to 65 degrees, at 1280x720 and 640x480; and the poses of the
+    // `mask_draw/720p_*_dental` bench rows (benches/cover.rs).
+    let shape = MaskShape::dental().unwrap();
+    let mut slot = MaskSlot::new(shape.draw());
+    let mut accepted = 0;
+    for frame in [size(1280, 720), size(640, 480)] {
+        for degrees in [-65.0_f64, -30.0, 0.0, 30.0, 65.0] {
+            let mut distance = 60.0_f32;
+            while distance > 0.5 {
+                let p = pose(yaw(degrees.to_radians()), [0.0, 0.0, -distance], 1.0);
+                match prepare_mask(&shape, &p, frame, &mut slot) {
+                    Err(MaskRefused::TooMuchWork) => {
+                        panic!("refused at {distance} cm, {degrees} degrees")
+                    }
+                    Ok(_) => accepted += 1,
+                    Err(_) => {}
+                }
+                distance *= 0.9;
+            }
+        }
+    }
+    assert!(accepted > 150, "{accepted}");
+    let turned_60 = [
+        [0.5, 0.0, 0.866_025_4],
+        [0.0, 1.0, 0.0],
+        [-0.866_025_4, 0.0, 0.5],
+    ];
+    let bench = [
+        (IDENTITY, [0.0, 0.0, -BENCH_NEAR_CM]),
+        (IDENTITY, [-BENCH_APART_CM, 0.0, -BENCH_NEAR_CM]),
+        (IDENTITY, [BENCH_APART_CM, 0.0, -BENCH_NEAR_CM]),
+        (IDENTITY, [0.0, 0.0, -BENCH_CLOSE_CM]),
+        (turned_60, [0.0, 0.0, -BENCH_NEAR_CM]),
+    ];
+    for (rotation, translation) in bench {
+        let p = pose(rotation, translation, 1.0);
+        assert!(
+            prepare_mask(&shape, &p, size(1280, 720), &mut slot).is_ok(),
+            "{translation:?}"
+        );
+    }
 }
 
 #[test]
@@ -1225,7 +1357,7 @@ fn a_draw_writes_nothing_in_row_padding() {
         pose(yaw(0.4), [6.0, 1.0, -12.0], 1.0),
         pose(yaw(-0.6), [-6.0, -1.0, -10.0], 1.0),
     ] {
-        let prepared = prepare_mask(&asset, &proxy, &p, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
         drawn += draw_prepared(&prepared, &mut strip, &mut out.frame_mut()).unwrap();
     }
     assert!(drawn > 500, "{drawn}");
@@ -1325,7 +1457,7 @@ fn drawn_mask_matches_the_emulation_on_synthetic_poses() {
         draw_one(&asset, &proxy, p, &mut out).unwrap();
         let drawn = bytes(&mut out);
         let mut slot = MaskSlot::new(&asset);
-        let prepared = prepare_mask(&asset, &proxy, p, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, p, frame, &mut slot).unwrap();
         let coverage = raster_coverage(&prepared);
         let flags: Vec<u8> = expected.chunks(4).map(|px| px[3]).collect();
         let mut compared = 0;
@@ -1408,7 +1540,7 @@ proptest! {
         ];
         let mut slots = [MaskSlot::new(&asset), MaskSlot::new(&asset)];
         for (p, slot) in poses.iter().zip(slots.iter_mut()) {
-            let Ok(prepared) = prepare_mask(&asset, &proxy, p, frame, slot) else {
+            let Ok(prepared) = prepare(&asset, &proxy, p, frame, slot) else {
                 continue;
             };
             let raster = raster_coverage(&prepared);
@@ -1452,7 +1584,7 @@ proptest! {
         let before = bytes(&mut out);
         if draw_one(&asset, &proxy, &p, &mut out).is_ok() {
             let mut slot = MaskSlot::new(&asset);
-            let prepared = prepare_mask(&asset, &proxy, &p, frame, &mut slot).unwrap();
+            let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
             let coverage = raster_coverage(&prepared);
             let after = bytes(&mut out);
             for (i, c) in coverage.iter().enumerate() {
@@ -1496,8 +1628,8 @@ proptest! {
         let asset = data.asset_with_cords(&[]).unwrap();
         let (mut slot, mut more_slot) = (MaskSlot::new(&asset), MaskSlot::new(&more));
         let (Ok(before), Ok(after)) = (
-            prepare_mask(&asset, &proxy, &p, frame, &mut slot),
-            prepare_mask(&more, &proxy, &p, frame, &mut more_slot),
+            prepare(&asset, &proxy, &p, frame, &mut slot),
+            prepare(&more, &proxy, &p, frame, &mut more_slot),
         ) else {
             return Ok(());
         };

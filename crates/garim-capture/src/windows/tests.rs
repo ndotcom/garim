@@ -19,20 +19,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
-use ::windows::Win32::Foundation::{E_FAIL, S_OK};
+use ::windows::Win32::Foundation::{E_FAIL, HWND, S_OK};
 use ::windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReaderCallback,
-    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-    MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN,
-    MF_E_VIDEO_DEVICE_LOCKED, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
-    MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-    MF_SOURCE_READER_FLAG, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READERF_STREAMTICK, MF_VERSION,
-    MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
+    IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFSourceReaderCallback, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
+    MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_E_VIDEO_DEVICE_LOCKED,
+    MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PAN_SCAN_APERTURE, MF_MT_SAMPLE_SIZE,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FLAG,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+    MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateVideoRendererActivate, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
+    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoFormat_H264, MFVideoFormat_MJPG, MFVideoFormat_NV12,
+    MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
 };
 use ::windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
@@ -52,17 +57,18 @@ use super::callback::{
 };
 use super::clock::{capture_now, nanos};
 use super::owner::{
-    Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND, Owner, Parts,
-    Seams, Seen, Step, Trace, choose, close, decoded_copy, decoding_holds, device_of, devices_with,
-    formats_with, is_the_decoding_asked, is_the_type_set, listed, native_type_of, serve,
-    serve_until_closed, start,
+    Built, Checked, Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND,
+    Owner, Parts, ScaledMode, Seams, Seen, Step, Trace, chain_has_processor, checked_plan, choose,
+    close, decoded_copy, decoding_holds, device_of, devices_with, formats_with,
+    is_the_decoding_asked, is_the_type_set, listed, native_type_of, reader_attributes, scaled_copy,
+    scaling_holds, serve, serve_until_closed, start, whole_frame_apertures,
 };
 use super::reopen::{Counts, Reopen};
 use super::sample::{test_seams as sample_seams, with_picture};
-use super::types::{Packing, SampleLayout, matrix_of, range_of, sample_layout};
+use super::types::{Packing, SampleLayout, matrix_of, native_matrix, range_of, sample_layout};
 use super::{MediaFoundationCamera, camera_diagnostics, open_with};
 use crate::capture::{ActiveFormat, CaptureRequest, Device, DeviceId};
-use crate::choose::media_foundation::{NativeType, Subtype};
+use crate::choose::media_foundation::{NativeType, Plan, Subtype};
 use crate::convert::{ColourRange, Matrix, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, PooledFrame, TimeoutHook, hand_off, output_for};
 use crate::open_guard::OpenGuard;
@@ -322,7 +328,7 @@ fn assert_unlocked(buffer: &IMFMediaBuffer) {
 
 fn reads(mf: &MediaFoundationForTest, sample: &IMFSample, layout: SampleLayout) -> bool {
     let packing = layout.packing;
-    with_picture(mf.ready, sample, layout, |picture| {
+    with_picture(mf.ready, sample, layout, false, |picture| {
         holds_the_picture(picture, packing)
     })
     .is_ok_and(|held| held)
@@ -377,7 +383,7 @@ fn a_short_buffer_is_skipped() {
         let bytes = picture_bytes(packing, row_bytes(packing));
         let buffer = memory_buffer(&bytes, bytes.len() - 1);
         let sample = sample_of(&[&buffer]);
-        let read = with_picture(mf.ready, &sample, layout(packing, None), |_| ());
+        let read = with_picture(mf.ready, &sample, layout(packing, None), false, |_| ());
         assert!(read.is_err(), "{packing:?}");
         assert_unlocked(&buffer);
     }
@@ -392,7 +398,13 @@ fn a_zero_a_negative_or_a_short_stride_is_skipped() {
         let buffer = whole(packing, row);
         let sample = sample_of(&[&buffer]);
         for stride in [0, -row_i32, row_i32 - 2] {
-            let read = with_picture(mf.ready, &sample, layout(packing, Some(stride)), |_| ());
+            let read = with_picture(
+                mf.ready,
+                &sample,
+                layout(packing, Some(stride)),
+                false,
+                |_| (),
+            );
             assert!(read.is_err(), "{packing:?} stride {stride}");
             assert_unlocked(&buffer);
         }
@@ -414,7 +426,7 @@ fn an_odd_size_is_skipped() {
             ..layout(packing, None)
         };
         assert!(
-            with_picture(mf.ready, &sample, layout, |_| ()).is_err(),
+            with_picture(mf.ready, &sample, layout, false, |_| ()).is_err(),
             "{odd:?}"
         );
         assert_unlocked(&buffer);
@@ -427,7 +439,13 @@ fn two_buffers_in_one_sample_are_skipped() {
     let first = whole(Packing::Nv12, WIDTH as usize);
     let second = whole(Packing::Nv12, WIDTH as usize);
     let sample = sample_of(&[&first, &second]);
-    let read = with_picture(mf.ready, &sample, layout(Packing::Nv12, None), |_| ());
+    let read = with_picture(
+        mf.ready,
+        &sample,
+        layout(Packing::Nv12, None),
+        false,
+        |_| (),
+    );
     assert!(read.is_err());
     assert_unlocked(&first);
 }
@@ -440,7 +458,13 @@ fn a_bottom_up_2d_buffer_is_skipped() {
     let (buffer, pitch) = two_d_buffer(Packing::Yuy2, true);
     assert!(pitch < 0, "MFCreate2DMediaBuffer gave pitch {pitch}");
     let sample = sample_of(&[&buffer]);
-    let read = with_picture(mf.ready, &sample, layout(Packing::Yuy2, None), |_| ());
+    let read = with_picture(
+        mf.ready,
+        &sample,
+        layout(Packing::Yuy2, None),
+        false,
+        |_| (),
+    );
     assert!(read.is_err());
     assert_unlocked(&buffer);
 }
@@ -454,7 +478,7 @@ fn a_2d_buffer_smaller_than_the_layout_is_skipped() {
         size: size(WIDTH, 2 * HEIGHT),
         ..layout(Packing::Nv12, None)
     };
-    assert!(with_picture(mf.ready, &sample, taller, |_| ()).is_err());
+    assert!(with_picture(mf.ready, &sample, taller, false, |_| ()).is_err());
     assert_unlocked(&buffer);
 }
 
@@ -472,7 +496,7 @@ fn the_picture_carries_the_range_and_matrix_of_the_type() {
             matrix,
             ..layout(Packing::Nv12, None)
         };
-        let carried = with_picture(mf.ready, &sample, stated, |p| (p.range, p.matrix));
+        let carried = with_picture(mf.ready, &sample, stated, false, |p| (p.range, p.matrix));
         assert_eq!(carried.ok(), Some((range, matrix)));
     }
 }
@@ -1734,6 +1758,7 @@ fn configured() -> Configured {
             min_fps: 30.0,
             max_fps: 30.0,
         },
+        scaled: false,
     }
 }
 
@@ -2121,6 +2146,636 @@ fn a_decoded_copy_keeps_the_native_type_but_the_subtype() {
     assert!(is_the_decoding_asked(&native, MFVideoFormat_YUY2, &copy));
 }
 
+// --- the scaled types ------------------------------------------------------------
+
+const APERTURES: [GUID; 3] = [
+    MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_GEOMETRIC_APERTURE,
+    MF_MT_PAN_SCAN_APERTURE,
+];
+
+/// The width and height, or numerator and denominator, of a packed
+/// `UINT64` attribute.
+fn packed(media_type: &IMFMediaType, key: &GUID) -> Option<(u32, u32)> {
+    // SAFETY: a live media type.
+    let value = unsafe { media_type.GetUINT64(key) }.ok()?;
+    Some((
+        u32::try_from(value >> 32).unwrap(),
+        (value & 0xFFFF_FFFF) as u32,
+    ))
+}
+
+fn nominal_range(media_type: &IMFMediaType) -> Option<i32> {
+    // SAFETY: a live media type.
+    let value = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok()?;
+    Some(value.cast_signed())
+}
+
+fn with_range(media_type: &IMFMediaType, range: i32) {
+    // SAFETY: a live media type; the range is a UINT32.
+    unsafe {
+        media_type
+            .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, range.cast_unsigned())
+            .unwrap();
+    }
+}
+
+/// An `MFVideoArea` as its 16 bytes: `MFOffset` x and y (`fract`, then
+/// `value`), then the area's `cx` and `cy`, little-endian.
+fn area_bytes(offset: (i16, i16), fraction: (u16, u16), area: (i32, i32)) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend(fraction.0.to_le_bytes());
+    bytes.extend(offset.0.to_le_bytes());
+    bytes.extend(fraction.1.to_le_bytes());
+    bytes.extend(offset.1.to_le_bytes());
+    bytes.extend(area.0.to_le_bytes());
+    bytes.extend(area.1.to_le_bytes());
+    bytes
+}
+
+fn with_blob(media_type: &IMFMediaType, key: &GUID, bytes: &[u8]) {
+    // SAFETY: a live media type; the blob is copied.
+    unsafe { media_type.SetBlob(key, bytes).unwrap() };
+}
+
+fn has_item(attributes: &IMFAttributes, key: &GUID) -> bool {
+    // SAFETY: a live store; the key is a static GUID.
+    unsafe { attributes.GetItemType(key) }.is_ok()
+}
+
+/// A native type as a camera lists it, with a stride, a sample size and
+/// all three apertures over the whole frame.
+fn camera_type(subtype: GUID) -> IMFMediaType {
+    let native = video_type(subtype, (640, 480), Some((30, 1)));
+    // SAFETY: a live media type; both are UINT32 attributes.
+    unsafe {
+        native.SetUINT32(&MF_MT_DEFAULT_STRIDE, 1280).unwrap();
+        native.SetUINT32(&MF_MT_SAMPLE_SIZE, 614_400).unwrap();
+    }
+    for key in &APERTURES {
+        with_blob(&native, key, &area_bytes((0, 0), (0, 0), (640, 480)));
+    }
+    native
+}
+
+#[test]
+fn scaled_copy_asks_nv12_at_the_covering_size_with_limited_range() {
+    let mf = MediaFoundationForTest::start();
+    for subtype in [MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoFormat_MJPG] {
+        let native = camera_type(subtype);
+        let asked = scaled_copy(mf.ready, &native, size(1280, 960)).unwrap();
+        // SAFETY: a live media type.
+        let asked_subtype = unsafe { asked.GetGUID(&MF_MT_SUBTYPE) }.unwrap();
+        assert_eq!(asked_subtype, MFVideoFormat_NV12, "{subtype:?}");
+        assert_eq!(packed(&asked, &MF_MT_FRAME_SIZE), Some((1280, 960)));
+        assert_eq!(packed(&asked, &MF_MT_FRAME_RATE), Some((30, 1)));
+        assert_eq!(nominal_range(&asked), Some(MFNominalRange_16_235.0));
+        for gone in [MF_MT_DEFAULT_STRIDE, MF_MT_SAMPLE_SIZE]
+            .iter()
+            .chain(&APERTURES)
+        {
+            assert!(!has_item(&asked, gone), "{subtype:?} {gone:?}");
+        }
+        // The native type itself is left as it was.
+        assert_eq!(packed(&native, &MF_MT_FRAME_SIZE), Some((640, 480)));
+    }
+}
+
+/// The current type the reader answers when it scales as asked.
+fn scaled_current() -> IMFMediaType {
+    let current = video_type(MFVideoFormat_NV12, (1280, 960), Some((30, 1)));
+    with_range(&current, MFNominalRange_16_235.0);
+    current
+}
+
+fn yuy2_native() -> IMFMediaType {
+    video_type(MFVideoFormat_YUY2, (640, 480), Some((30, 1)))
+}
+
+#[test]
+fn scaling_holds_for_the_type_asked() {
+    let _mf = MediaFoundationForTest::start();
+    let ask = size(1280, 960);
+    assert!(scaling_holds(
+        &yuy2_native(),
+        ask,
+        &scaled_current(),
+        &yuy2_native()
+    ));
+}
+
+#[test]
+fn scaling_refuses_another_size() {
+    let _mf = MediaFoundationForTest::start();
+    let current = video_type(MFVideoFormat_NV12, (1280, 720), Some((30, 1)));
+    with_range(&current, MFNominalRange_16_235.0);
+    let ask = size(1280, 960);
+    assert!(!scaling_holds(
+        &yuy2_native(),
+        ask,
+        &current,
+        &yuy2_native()
+    ));
+}
+
+#[test]
+fn scaling_refuses_another_subtype() {
+    let _mf = MediaFoundationForTest::start();
+    let current = video_type(MFVideoFormat_YUY2, (1280, 960), Some((30, 1)));
+    with_range(&current, MFNominalRange_16_235.0);
+    let ask = size(1280, 960);
+    assert!(!scaling_holds(
+        &yuy2_native(),
+        ask,
+        &current,
+        &yuy2_native()
+    ));
+}
+
+#[test]
+fn scaling_refuses_another_rate() {
+    let _mf = MediaFoundationForTest::start();
+    let current = video_type(MFVideoFormat_NV12, (1280, 960), Some((15, 1)));
+    with_range(&current, MFNominalRange_16_235.0);
+    let ask = size(1280, 960);
+    assert!(!scaling_holds(
+        &yuy2_native(),
+        ask,
+        &current,
+        &yuy2_native()
+    ));
+}
+
+#[test]
+fn scaling_refuses_a_missing_range() {
+    let _mf = MediaFoundationForTest::start();
+    let current = video_type(MFVideoFormat_NV12, (1280, 960), Some((30, 1)));
+    let ask = size(1280, 960);
+    assert!(!scaling_holds(
+        &yuy2_native(),
+        ask,
+        &current,
+        &yuy2_native()
+    ));
+}
+
+#[test]
+fn scaling_refuses_a_full_range() {
+    let _mf = MediaFoundationForTest::start();
+    let current = video_type(MFVideoFormat_NV12, (1280, 960), Some((30, 1)));
+    with_range(&current, MFNominalRange_0_255.0);
+    let ask = size(1280, 960);
+    assert!(!scaling_holds(
+        &yuy2_native(),
+        ask,
+        &current,
+        &yuy2_native()
+    ));
+}
+
+#[test]
+fn scaling_refuses_another_native_type_in_use() {
+    let _mf = MediaFoundationForTest::start();
+    let ask = size(1280, 960);
+    for in_use in [
+        video_type(MFVideoFormat_YUY2, (640, 480), Some((15, 1))),
+        video_type(MFVideoFormat_YUY2, (1280, 720), Some((30, 1))),
+        video_type(MFVideoFormat_NV12, (640, 480), Some((30, 1))),
+    ] {
+        assert!(!scaling_holds(
+            &yuy2_native(),
+            ask,
+            &scaled_current(),
+            &in_use
+        ));
+    }
+}
+
+#[test]
+fn whole_frame_apertures_accepts_none_and_full_frame() {
+    let _mf = MediaFoundationForTest::start();
+    assert!(whole_frame_apertures(&yuy2_native()));
+    assert!(whole_frame_apertures(&camera_type(MFVideoFormat_YUY2)));
+}
+
+#[test]
+fn whole_frame_apertures_refuses_a_smaller_area() {
+    let _mf = MediaFoundationForTest::start();
+    for key in &APERTURES {
+        let native = yuy2_native();
+        with_blob(&native, key, &area_bytes((0, 0), (0, 0), (640, 472)));
+        assert!(!whole_frame_apertures(&native), "{key:?}");
+    }
+}
+
+#[test]
+fn whole_frame_apertures_refuses_a_negative_area() {
+    let _mf = MediaFoundationForTest::start();
+    let native = yuy2_native();
+    let bytes = area_bytes((0, 0), (0, 0), (-640, 480));
+    with_blob(&native, &MF_MT_GEOMETRIC_APERTURE, &bytes);
+    assert!(!whole_frame_apertures(&native));
+}
+
+#[test]
+fn whole_frame_apertures_refuses_an_offset() {
+    let _mf = MediaFoundationForTest::start();
+    for (offset, fraction) in [((2, 0), (0, 0)), ((0, 2), (0, 0)), ((0, 0), (0, 1))] {
+        let native = yuy2_native();
+        let bytes = area_bytes(offset, fraction, (640, 480));
+        with_blob(&native, &MF_MT_GEOMETRIC_APERTURE, &bytes);
+        assert!(!whole_frame_apertures(&native), "{offset:?} {fraction:?}");
+    }
+}
+
+#[test]
+fn whole_frame_apertures_refuses_a_blob_of_another_length() {
+    let _mf = MediaFoundationForTest::start();
+    let whole = area_bytes((0, 0), (0, 0), (640, 480));
+    let mut longer = whole.clone();
+    longer.extend([0, 0, 0, 0]);
+    for bytes in [&whole[..15], &longer[..]] {
+        let native = yuy2_native();
+        with_blob(&native, &MF_MT_MINIMUM_DISPLAY_APERTURE, bytes);
+        assert!(!whole_frame_apertures(&native), "{}", bytes.len());
+    }
+    // An aperture that is not a blob at all.
+    let native = yuy2_native();
+    // SAFETY: a live media type.
+    unsafe { native.SetUINT32(&MF_MT_PAN_SCAN_APERTURE, 0).unwrap() };
+    assert!(!whole_frame_apertures(&native));
+}
+
+#[test]
+fn native_matrix_is_stated_or_follows_the_mode_s_height() {
+    // A 480-line mode is BT.601 though its scaled picture has 960 lines.
+    assert_eq!(native_matrix(None, 480), Matrix::Bt601);
+    assert_eq!(native_matrix(None, 1080), Matrix::Bt709);
+    let bt601 = Some(MFVideoTransferMatrix_BT601.0.cast_unsigned());
+    assert_eq!(native_matrix(bt601, 1080), Matrix::Bt601);
+    assert_eq!(native_matrix(None, 576), Matrix::Bt601);
+    assert_eq!(native_matrix(None, 578), Matrix::Bt709);
+}
+
+/// The standing proof that a camera that opens today gets today's reader:
+/// one item, the callback, and no advanced processing.
+#[test]
+fn reader_attributes_without_the_processor_hold_only_the_callback() {
+    let mf = MediaFoundationForTest::start();
+    let rig = bare_rig(mf.ready, Packing::Nv12);
+    let attributes = reader_attributes(mf.ready, &rig.callback, false).unwrap();
+    // SAFETY: a live store.
+    assert_eq!(unsafe { attributes.GetCount() }.unwrap(), 1);
+    assert!(has_item(&attributes, &MF_SOURCE_READER_ASYNC_CALLBACK));
+    let advanced = &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING;
+    assert!(!has_item(&attributes, advanced));
+}
+
+#[test]
+fn reader_attributes_with_the_processor_add_the_advanced_key() {
+    let mf = MediaFoundationForTest::start();
+    let rig = bare_rig(mf.ready, Packing::Nv12);
+    let attributes = reader_attributes(mf.ready, &rig.callback, true).unwrap();
+    // SAFETY: a live store.
+    assert_eq!(unsafe { attributes.GetCount() }.unwrap(), 2);
+    assert!(has_item(&attributes, &MF_SOURCE_READER_ASYNC_CALLBACK));
+    let advanced = &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING;
+    // SAFETY: a live store.
+    assert_eq!(unsafe { attributes.GetUINT32(advanced) }.unwrap(), 1);
+}
+
+// --- the plan against the reader ------------------------------------------------
+
+/// Two native types: 640x480 and 1920x1080, both NV12 at 30 fps.
+fn two_modes() -> [NativeType; 2] {
+    [(640, 480), (1920, 1080)].map(|(width, height)| NativeType {
+        subtype: Subtype::Nv12,
+        size: size(width, height),
+        rate: (30, 1),
+    })
+}
+
+fn mode_of(native: NativeType, ask: FrameSize) -> ScaledMode {
+    ScaledMode { native, ask }
+}
+
+#[test]
+fn plan_native_without_a_scaled_reader_is_native() {
+    let types = two_modes();
+    assert_eq!(
+        checked_plan(Plan::Native(1), &types, None),
+        Ok(Checked::Native(1))
+    );
+}
+
+#[test]
+fn plan_native_with_a_scaled_reader_is_format_not_offered() {
+    let types = two_modes();
+    let mode = mode_of(types[0], size(1280, 960));
+    let checked = checked_plan(Plan::Native(1), &types, Some(mode));
+    assert_eq!(checked, Err(not_offered()));
+}
+
+#[test]
+fn plan_scaled_without_a_scaled_reader_needs_scaling() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 0,
+        ask: size(1280, 960),
+    };
+    let mode = mode_of(types[0], size(1280, 960));
+    assert_eq!(
+        checked_plan(plan, &types, None),
+        Ok(Checked::NeedsScaling(mode))
+    );
+}
+
+#[test]
+fn plan_scaled_to_the_same_mode_is_scaled() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 0,
+        ask: size(1280, 960),
+    };
+    let mode = mode_of(types[0], size(1280, 960));
+    assert_eq!(
+        checked_plan(plan, &types, Some(mode)),
+        Ok(Checked::Scaled(0))
+    );
+}
+
+#[test]
+fn plan_scaled_to_another_mode_with_a_scaled_reader_is_format_not_offered() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 1,
+        ask: size(1280, 720),
+    };
+    let mode = mode_of(types[0], size(1280, 720));
+    assert_eq!(checked_plan(plan, &types, Some(mode)), Err(not_offered()));
+}
+
+#[test]
+fn plan_scaled_to_another_ask_is_format_not_offered() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 0,
+        ask: size(1280, 960),
+    };
+    let mode = mode_of(types[0], size(1282, 962));
+    assert_eq!(checked_plan(plan, &types, Some(mode)), Err(not_offered()));
+}
+
+#[test]
+fn chain_has_processor_only_with_a_processor() {
+    let (decoder, processor) = (MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_PROCESSOR);
+    assert!(!chain_has_processor(&[]));
+    assert!(!chain_has_processor(&[decoder]));
+    assert!(chain_has_processor(&[decoder, processor]));
+    assert!(chain_has_processor(&[processor]));
+}
+
+// --- the frame path under scaling ------------------------------------------------
+
+/// A sample whose one buffer is an NV12 2D buffer of `width` x `height`
+/// (its bytes are whatever Media Foundation gives it).
+fn two_d_sample(width: u32, height: u32) -> IMFSample {
+    // SAFETY: the caller started Media Foundation.
+    let buffer = unsafe { MFCreate2DMediaBuffer(width, height, fourcc(Packing::Nv12), false) };
+    sample_of(&[&buffer.unwrap()])
+}
+
+#[test]
+fn plain_buffer_is_refused_when_the_pitch_must_come_from_the_buffer() {
+    let mf = MediaFoundationForTest::start();
+    let buffer = whole(Packing::Nv12, WIDTH as usize);
+    let read = with_picture(
+        mf.ready,
+        &sample_of(&[&buffer]),
+        layout(Packing::Nv12, None),
+        true,
+        |_| (),
+    );
+    assert!(read.is_err());
+    assert_unlocked(&buffer);
+    let (two_d, _) = two_d_buffer(Packing::Nv12, false);
+    let sample = sample_of(&[&two_d]);
+    let read = with_picture(mf.ready, &sample, layout(Packing::Nv12, None), true, |p| {
+        holds_the_picture(p, Packing::Nv12)
+    });
+    assert_eq!(read, Ok(true));
+}
+
+#[test]
+fn plain_buffer_is_read_as_today_otherwise() {
+    let mf = MediaFoundationForTest::start();
+    let buffer = whole(Packing::Nv12, WIDTH as usize);
+    assert!(reads(
+        &mf,
+        &sample_of(&[&buffer]),
+        layout(Packing::Nv12, None)
+    ));
+}
+
+/// What a scaled session is configured with: `layout`, read as asked.
+fn scaled_configured_with(layout: SampleLayout) -> Configured {
+    Configured {
+        layout,
+        scaled: true,
+        ..configured()
+    }
+}
+
+/// A rig configured as a scaled session of `layout`, its reader reporting
+/// `current` after a type change.
+fn scaled_rig(ready: Ready, layout: SampleLayout, current: Option<SampleLayout>) -> Rig {
+    let rig = rig(ready, layout.packing, current);
+    rig.shared.set_configured(scaled_configured_with(layout));
+    rig
+}
+
+fn not_offered() -> StageError {
+    StageError::capture(CaptureErrorKind::FormatNotOffered)
+}
+
+fn nv12_34x6() -> SampleLayout {
+    layout(Packing::Nv12, None)
+}
+
+#[test]
+fn unreadable_first_sample_under_scaling_loses_the_session() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), None);
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(not_offered()));
+    assert_eq!(rig.requests.load(SeqCst), 0);
+    assert!(rig.session.stopped());
+    assert_eq!(
+        rig.shared.lost_kind(),
+        Some(CaptureErrorKind::FormatNotOffered)
+    );
+    // The timeout hook keeps reporting it.
+    assert_eq!(next(&mut rig).err(), Some(not_offered()));
+}
+
+/// A stream tick is not a sample read: an unreadable sample after it is
+/// still the session's first.
+#[test]
+fn first_unreadable_sample_after_a_stream_tick_under_scaling_loses_the_session() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), None);
+    let tick = has(MF_SOURCE_READERF_STREAMTICK);
+    deliver(&rig, S_OK, tick, Some(&two_d_sample(WIDTH, HEIGHT)));
+    deliver(&rig, S_OK, tick, None);
+    assert_eq!(rig.requests.load(SeqCst), 2);
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(not_offered()));
+    assert_eq!(rig.requests.load(SeqCst), 2);
+    assert_eq!(
+        rig.shared.lost_kind(),
+        Some(CaptureErrorKind::FormatNotOffered)
+    );
+}
+
+#[test]
+fn unreadable_later_sample_under_scaling_is_skipped() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), None);
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert!(next(&mut rig).is_ok());
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(timeout()));
+    assert_eq!(rig.shared.skipped.load(SeqCst), 1);
+    assert_eq!(rig.requests.load(SeqCst), 2);
+    assert_eq!(rig.shared.lost_kind(), None);
+}
+
+#[test]
+fn unreadable_first_sample_without_scaling_is_skipped_as_today() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = rig(mf.ready, Packing::Nv12, None);
+    let bytes = picture_bytes(Packing::Nv12, WIDTH as usize);
+    let short = sample_of(&[&memory_buffer(&bytes, bytes.len() - 1)]);
+    deliver(&rig, S_OK, 0, Some(&short));
+    assert_eq!(next(&mut rig).err(), Some(timeout()));
+    assert_eq!(rig.shared.skipped.load(SeqCst), 1);
+    assert_eq!(rig.requests.load(SeqCst), 1);
+    assert_eq!(rig.shared.lost_kind(), None);
+}
+
+#[test]
+fn first_sample_check_runs_again_after_a_reopen() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), None);
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert!(next(&mut rig).is_ok());
+    rig.shared.advance(&rig.counts);
+    assert_eq!(next(&mut rig).err(), Some(timeout()));
+    let (callback, session) = session_callback(&rig.shared);
+    rig.shared
+        .put_reader(session.number(), Requester::Scripted(Script::default()));
+    deliver_to(&callback, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(not_offered()));
+    assert!(session.stopped());
+    assert_eq!(
+        rig.shared.lost_kind(),
+        Some(CaptureErrorKind::FormatNotOffered)
+    );
+}
+
+#[test]
+fn native_type_change_under_scaling_keeps_the_session() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), Some(nv12_34x6()));
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert!(next(&mut rig).is_ok());
+    let changed = has(MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
+    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert!(next(&mut rig).is_ok());
+    // A second change in the same session is followed the same way.
+    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert!(next(&mut rig).is_ok());
+    assert_eq!(rig.requests.load(SeqCst), 3);
+    assert!(!rig.session.stopped());
+    assert_eq!(rig.shared.lost_kind(), None);
+}
+
+#[test]
+fn type_change_under_scaling_keeps_the_configured_range_and_matrix() {
+    let mf = MediaFoundationForTest::start();
+    let configured = SampleLayout {
+        matrix: Some(Matrix::Bt601),
+        ..nv12_34x6()
+    };
+    let relabelled = SampleLayout {
+        range: ColourRange::Full,
+        matrix: Some(Matrix::Bt709),
+        ..nv12_34x6()
+    };
+    for flag in [
+        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+        MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+    ] {
+        let rig = scaled_rig(mf.ready, configured, Some(relabelled));
+        deliver(&rig, S_OK, has(flag), Some(&two_d_sample(WIDTH, HEIGHT)));
+        assert_eq!(rig.shared.last_layout(), Some(configured), "{flag:?}");
+    }
+}
+
+#[test]
+fn current_type_change_without_scaling_is_followed_as_today() {
+    let mf = MediaFoundationForTest::start();
+    let relabelled = SampleLayout {
+        range: ColourRange::Full,
+        matrix: Some(Matrix::Bt709),
+        ..nv12_34x6()
+    };
+    let rig = rig(mf.ready, Packing::Nv12, Some(relabelled));
+    rig.shared.set_layout(SampleLayout {
+        matrix: Some(Matrix::Bt601),
+        ..nv12_34x6()
+    });
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver(&rig, S_OK, changed, Some(&nv12_sample()));
+    assert_eq!(rig.shared.last_layout(), Some(relabelled));
+}
+
+#[test]
+fn native_type_change_under_scaling_to_another_size_is_read_by_the_new_size() {
+    let mf = MediaFoundationForTest::start();
+    let taller = SampleLayout {
+        size: size(WIDTH, HEIGHT + 2),
+        ..nv12_34x6()
+    };
+    let changed = has(MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
+    // A new size that crops to the output: read by it from the change on.
+    let mut rig = scaled_rig(mf.ready, taller, Some(nv12_34x6()));
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT + 2)));
+    assert!(next(&mut rig).is_ok());
+    // Read by the old, taller layout, the shorter buffer is skipped.
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert_eq!(next(&mut rig).err(), Some(timeout()));
+    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert!(next(&mut rig).is_ok());
+    assert_eq!(
+        rig.shared.last_layout().map(|l| l.size),
+        Some(size(WIDTH, HEIGHT))
+    );
+    // A new size that does not crop: the hand-off refuses it, the session
+    // goes on.
+    let shorter = SampleLayout {
+        size: size(WIDTH, HEIGHT - 2),
+        ..nv12_34x6()
+    };
+    let mut rig = scaled_rig(mf.ready, taller, Some(shorter));
+    deliver(&rig, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT + 2)));
+    assert!(next(&mut rig).is_ok());
+    deliver(&rig, S_OK, changed, Some(&two_d_sample(WIDTH, HEIGHT - 2)));
+    assert_eq!(next(&mut rig).err(), Some(not_offered()));
+    assert_eq!(rig.shared.lost_kind(), None);
+    assert_eq!(rig.requests.load(SeqCst), 2);
+}
+
 // --- close after a failed flush, an unplug, listing bounds, drop ----------------
 
 /// After the stream was lost no read is outstanding: a reader that then
@@ -2472,7 +3127,7 @@ enum Flush {
 struct Scripted {
     flush: Flush,
     /// What the builder returns.
-    result: Result<Configured, StageError>,
+    result: Result<Built, StageError>,
     /// `ReadSample` fails.
     refuse_request: bool,
     /// The reader goes into the slot even when `result` is an error.
@@ -2486,19 +3141,39 @@ struct Scripted {
     /// The layout the reader reports for its current type after a type
     /// change; `None` reads as a type that cannot be read.
     current: Option<SampleLayout>,
+    /// What the listing answers from the end of this build on (a device
+    /// gone, or a listing that fails, between two builds of one open).
+    then_list: Option<Result<Vec<String>, ()>>,
+    /// The builder sets the camera's drop flag at the end of this build.
+    close_after: bool,
+    /// The builder records an activation object in the parts (one that
+    /// activates nothing), so its shut-down is noted.
+    activation: bool,
 }
 
 fn scripted() -> Scripted {
     Scripted {
         flush: Flush::Comes,
-        result: Ok(configured()),
+        result: Ok(Built::Ready(configured())),
         refuse_request: false,
         put_on_error: false,
         stall: None,
         panic: false,
         requests: Arc::new(AtomicUsize::new(0)),
         current: None,
+        then_list: None,
+        close_after: false,
+        activation: false,
     }
+}
+
+/// An activation object that is never activated: the video renderer's,
+/// made on the calling thread, which has Media Foundation started.
+fn inert_activation() -> IMFActivate {
+    // SAFETY: Media Foundation is started on the owner thread that builds;
+    // a null window is allowed until the object is activated, which it
+    // never is.
+    unsafe { MFCreateVideoRendererActivate(HWND::default()) }.unwrap()
 }
 
 /// What the tests see of scripted seams.
@@ -2513,6 +3188,11 @@ struct Scripts {
     /// Set by a test: the next listing signals the first and waits on the
     /// second before it answers.
     pause: Arc<Mutex<Option<ListingPause>>>,
+    /// For each build, the mode it was asked to scale (`Fresh::scaled`).
+    scaled: Arc<Mutex<Vec<Option<ScaledMode>>>>,
+    /// For each listing, whether the reader slot was empty when it began
+    /// (true before the first build).
+    slot_empty: Arc<Mutex<Vec<bool>>>,
 }
 
 type ListingPause = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -2554,8 +3234,19 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
     let builds = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&builds);
     let mut queue = std::collections::VecDeque::from(scripts);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asked_now = Arc::clone(&asked);
+    let at_listing = Arc::new(Mutex::new(Vec::new()));
+    let at_listing_now = Arc::clone(&at_listing);
+    let known = Arc::new(OnceLock::<Arc<Shared>>::new());
+    let known_now = Arc::clone(&known);
+    let listing_after = Arc::clone(&listing);
     let seams = Seams {
         listing: Box::new(move |_: Ready| {
+            let empty = known_now
+                .get()
+                .is_none_or(|shared| shared.reader.lock().unwrap().is_none());
+            at_listing_now.lock().unwrap().push(empty);
             let held = paused.lock().unwrap().take();
             if let Some((entered, go)) = held {
                 let _ = entered.send(());
@@ -2574,6 +3265,8 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
         }),
         build: Box::new(move |parts, fresh| {
             counted.fetch_add(1, SeqCst);
+            let _ = known.set(Arc::clone(&parts.shared));
+            asked_now.lock().unwrap().push(fresh.scaled);
             let Some(script) = queue.pop_front() else {
                 return Err(other());
             };
@@ -2583,9 +3276,20 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
                 let _ = stall.recv();
             }
             assert!(!script.panic, "planted in the builder");
-            if script.result.is_ok() || script.put_on_error {
+            // A build that needs scaling leaves nothing in the slot, as
+            // the product's does.
+            if matches!(script.result, Ok(Built::Ready(_))) || script.put_on_error {
                 let reader = scripted_reader(&script, session);
                 parts.shared.put_reader(fresh.session, reader);
+            }
+            if let Some(listing) = script.then_list {
+                *listing_after.lock().unwrap() = listing;
+            }
+            if script.activation {
+                parts.activation = Some(inert_activation());
+            }
+            if script.close_after {
+                fresh.closed.store(true, SeqCst);
             }
             script.result
         }),
@@ -2596,6 +3300,8 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
         builds,
         listing,
         pause,
+        scaled: asked,
+        slot_empty: at_listing,
     };
     (seams, scripts)
 }

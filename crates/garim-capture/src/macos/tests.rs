@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use objc2_av_foundation::{
     AVCaptureSession, AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification,
     AVCaptureSessionWasInterruptedNotification, AVCaptureVideoDataOutput, AVFoundationErrorDomain,
 };
+use objc2_av_foundation::{AVVideoScalingModeKey, AVVideoScalingModeResizeAspectFill};
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
     CMSampleBuffer, CMSampleTimingInfo, CMVideoFormatDescription,
@@ -36,14 +37,15 @@ use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreateWithBytes,
     CVPixelBufferCreateWithPlanarBytes, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
-    kCVImageBufferYCbCrMatrixKey, kCVReturnSuccess,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVReturnSuccess,
 };
 use objc2_foundation::{
-    NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNotificationName, NSString,
-    NSUnderlyingErrorKey,
+    NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber,
+    NSString, NSUnderlyingErrorKey,
 };
 
-use super::choose::kind_for_code;
+use super::choose::{Scaled, kind_for_code};
 use super::delegate::{
     LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
 };
@@ -51,7 +53,7 @@ use super::reopen::Found;
 use super::session::{
     SessionParts, check_silence, codes_of, error_codes, new_hand_off, observe, set_delegate,
 };
-use super::{AvFoundation, open_error};
+use super::{AvFoundation, open_error, video_settings};
 use crate::capture::{Capture, CaptureRequest, DeviceId, ReopenCause};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
@@ -925,6 +927,213 @@ fn frame_path_does_not_allocate() {
         let counted = allocations_in(|| (0..50).for_each(|_| frame()));
         assert_eq!(counted, 0, "{code:?}");
     }
+}
+
+// --- system scaling: the settings and the size of what arrives -------------
+
+/// The system asked for 1280x720 from a 1920x1080 mode: two unequal,
+/// non-square sizes, so a swapped field shows.
+fn scaled_from_1080p() -> Option<Scaled> {
+    Some(Scaled {
+        deliver: size(1280, 720),
+        from: size(1920, 1080),
+    })
+}
+
+fn value_of(settings: &NSDictionary<NSString, AnyObject>, key: &NSString) -> Retained<AnyObject> {
+    settings
+        .objectForKey(key)
+        .expect("the key is in the settings")
+}
+
+fn number_of(settings: &NSDictionary<NSString, AnyObject>, key: &NSString) -> u32 {
+    value_of(settings, key)
+        .downcast::<NSNumber>()
+        .expect("a number")
+        .unsignedIntValue()
+}
+
+#[test]
+fn scaled_settings_hold_exactly_the_four_keys() {
+    let settings = video_settings(*b"420v", scaled_from_1080p()).unwrap();
+    assert_eq!(settings.count(), 4);
+    // SAFETY: CoreVideo's and AVFoundation's constant strings.
+    let (code, width, height, mode, fill) = unsafe {
+        (
+            kCVPixelBufferPixelFormatTypeKey.as_ref(),
+            kCVPixelBufferWidthKey.as_ref(),
+            kCVPixelBufferHeightKey.as_ref(),
+            AVVideoScalingModeKey.unwrap(),
+            AVVideoScalingModeResizeAspectFill.unwrap(),
+        )
+    };
+    assert_eq!(number_of(&settings, code), u32::from_be_bytes(*b"420v"));
+    assert_eq!(number_of(&settings, width), 1280);
+    assert_eq!(number_of(&settings, height), 720);
+    let mode = value_of(&settings, mode)
+        .downcast::<NSString>()
+        .expect("a string");
+    assert_eq!(&*mode, fill);
+}
+
+#[test]
+fn unscaled_settings_hold_only_the_pixel_format() {
+    let settings = video_settings(*b"yuvs", None).unwrap();
+    assert_eq!(settings.count(), 1);
+    // SAFETY: CoreVideo's constant string.
+    let code = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
+    assert_eq!(number_of(&settings, code), u32::from_be_bytes(*b"yuvs"));
+}
+
+/// A `Shared` of `consumers` receivers of 64x36 frames whose system was
+/// asked for 64x36 from a 96x54 mode, with the publisher's count of
+/// frames handed over.
+fn scaled_shared(consumers: u8) -> (Arc<Shared>, Vec<FrameReceiver>, Arc<AtomicU64>) {
+    let (publisher, receivers) =
+        hand_off(size(64, 36), NonZeroU8::new(consumers).unwrap(), None).unwrap();
+    let published = publisher.published();
+    let shared = Shared::new(publisher, no_device);
+    shared.set_asked_size(Some(Scaled {
+        deliver: size(64, 36),
+        from: size(96, 54),
+    }));
+    (Arc::new(shared), receivers, published)
+}
+
+/// A `420v` buffer of bars at `source`.
+fn nv12_at(source: FrameSize) -> TestBuffer {
+    let picture = bars(Layout::Nv12, source, ColourRange::Limited);
+    planar_buffer(&picture.picture(), *b"420v", None)
+}
+
+fn not_offered() -> StageError {
+    StageError::capture(CaptureErrorKind::FormatNotOffered)
+}
+
+/// A guard: the refusal is the hand-off's and passes without the change.
+#[test]
+fn a_wrong_sized_buffer_under_scaling_fails_every_receiver_and_publishes_nothing() {
+    let (shared, mut receivers, published) = scaled_shared(2);
+    let wrong = nv12_at(size(96, 54));
+    on_pixel_buffer(&shared, &wrong.buffer, at(1));
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(not_offered()));
+    }
+    assert_eq!(published.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn the_wrong_size_warning_comes_once_per_change_of_size() {
+    let (shared, _receivers, _) = scaled_shared(1);
+    let large = nv12_at(size(96, 54));
+    let small = nv12_at(size(32, 24));
+    let ((), warnings) = count_warnings(|| {
+        for buffer in [&large, &large, &small, &large] {
+            on_pixel_buffer(&shared, &buffer.buffer, at(1));
+        }
+    });
+    assert_eq!(warnings, 3);
+}
+
+#[test]
+fn a_new_start_warns_again_about_the_same_wrong_size() {
+    let (shared, _receivers, _) = scaled_shared(1);
+    let wrong = nv12_at(size(96, 54));
+    let ((), warnings) = count_warnings(|| {
+        on_pixel_buffer(&shared, &wrong.buffer, at(1));
+        shared.set_asked_size(Some(Scaled {
+            deliver: size(64, 36),
+            from: size(96, 54),
+        }));
+        on_pixel_buffer(&shared, &wrong.buffer, at(2));
+    });
+    assert_eq!(warnings, 2);
+}
+
+/// The publish half is a guard (the hand-off crops a size that fits and
+/// starts a generation on a change of size, with or without this change);
+/// the warning half is this change's.
+#[test]
+fn a_croppable_wrong_size_under_scaling_is_published_cropped_and_warned() {
+    let (shared, mut receivers, published) = scaled_shared(1);
+    let taller = nv12_at(size(64, 48));
+    let ((), warnings) = count_warnings(|| on_pixel_buffer(&shared, &taller.buffer, at(1)));
+    assert_eq!(warnings, 1);
+    assert_eq!(published.load(Ordering::Relaxed), 1);
+    let first = receivers[0].next_frame(Duration::ZERO).unwrap();
+    assert_eq!(first.frame().size(), size(64, 36));
+    let first = first.stamp();
+    let right = nv12_at(size(64, 36));
+    on_pixel_buffer(&shared, &right.buffer, at(2));
+    let second = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    assert_ne!(second.generation(), first.generation());
+}
+
+#[test]
+fn clearing_the_asked_size_stops_the_size_warning() {
+    let (shared, mut receivers, _) = scaled_shared(1);
+    shared.set_asked_size(None);
+    let wrong = nv12_at(size(96, 54));
+    let ((), warnings) = count_warnings(|| on_pixel_buffer(&shared, &wrong.buffer, at(1)));
+    assert_eq!(warnings, 0);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_offered())
+    );
+}
+
+#[test]
+fn a_refused_buffer_allocates_nothing_after_the_first() {
+    let (shared, _receivers, _) = scaled_shared(1);
+    let wrong = nv12_at(size(96, 54));
+    on_pixel_buffer(&shared, &wrong.buffer, at(1));
+    let counted = allocations_in(|| on_pixel_buffer(&shared, &wrong.buffer, at(2)));
+    assert_eq!(counted, 0);
+}
+
+/// A guard: a buffer at the asked size takes today's path.
+#[test]
+fn a_right_sized_buffer_under_scaling_publishes_and_warns_nothing() {
+    let (shared, mut receivers, published) = scaled_shared(2);
+    let right = nv12_at(size(64, 36));
+    let ((), warnings) = count_warnings(|| on_pixel_buffer(&shared, &right.buffer, at(1)));
+    assert_eq!(warnings, 0);
+    for next in take_all(&mut receivers) {
+        assert!(next.is_ok());
+    }
+    assert_eq!(published.load(Ordering::Relaxed), 1);
+}
+
+/// A guard: with nothing asked of the system, the refusal is today's and
+/// no size warning is logged.
+#[test]
+fn a_wrong_sized_buffer_without_scaling_is_refused_without_the_size_warning() {
+    let (shared, mut receivers) = new_shared(size(64, 36), 2);
+    let wrong = nv12_at(size(96, 54));
+    let ((), warnings) = count_warnings(|| on_pixel_buffer(&shared, &wrong.buffer, at(1)));
+    assert_eq!(warnings, 0);
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(not_offered()));
+    }
+}
+
+/// Rust allocations only, as in `frame_path_does_not_allocate`. A guard:
+/// it passes on the frame path without the size check too, and pins that
+/// the check adds no allocation.
+#[test]
+fn a_scaled_frame_path_does_not_allocate() {
+    let (shared, mut receivers, _) = scaled_shared(2);
+    let right = nv12_at(size(64, 36));
+    let sample = sample_of(&right.buffer);
+    let mut frame = || {
+        on_sample(&shared, &sample);
+        for receiver in &mut receivers {
+            assert!(receiver.next_frame(Duration::ZERO).is_ok());
+        }
+    };
+    frame();
+    let counted = allocations_in(|| (0..50).for_each(|_| frame()));
+    assert_eq!(counted, 0);
 }
 
 mod arrival;

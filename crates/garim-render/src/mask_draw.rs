@@ -12,6 +12,8 @@
 //! are prepared before either is drawn, so whether a face is blurred is
 //! decided before any mask is drawn; the caller draws all region blurs
 //! first (they read the camera frame), then the masks from far to near.
+//! Nothing here orders masks: the caller does, from its plan, never from
+//! the pose.
 //!
 //! The look is that of Garim's own prototype renderer, whose frames were
 //! judged: the constants below are the project's own tuning, the colour a
@@ -52,7 +54,7 @@ use crate::mask_geometry::raster::{
     Hit, PixelBox, SAMPLES_PER_PIXEL, Sample, SetUp, on_the_grid, placed,
 };
 use crate::mask_geometry::{
-    Facing, HeadProxy, MaskMesh, PosedBuffers, PosedMask, Snapped, pose_mask,
+    Facing, HeadProxy, MaskMesh, MaskShape, PosedBuffers, PosedMask, Snapped, pose_mask,
 };
 use tone_table::{TONE, X_MAX};
 
@@ -111,9 +113,16 @@ const _: () = assert!(
 const CORD_LEVEL: f32 = 0.9 * (AMBIENT * 1.1 + DIFFUSE * 0.6);
 
 /// The mask's maps, row-major, `width` x `height` texels: detail (normal
-/// x, normal y, fold occlusion, spare), the self-shadow horizon in four
-/// directions (+x, -x, +y, -y of the tangent frame) and the albedo, which
-/// decodes linearly into `albedo_range`.
+/// x, normal y, fold occlusion, a fourth channel the draw does not read),
+/// the self-shadow horizon in four directions (+x, -x, +y, -y of the
+/// tangent frame) and the albedo, which decodes linearly into
+/// `albedo_range`.
+///
+/// The normal map's x and y decode as `v / 255 * 2 - 1`, so the dental
+/// asset's written zero, 128 (`dental_mask::maps`), reads as +0.0039, half
+/// a step: the prototype renderer whose frames were judged decodes the
+/// same way, so that half step is part of the judged look; decoding
+/// `(v - 128) / 127` instead would be a change of look, measured first.
 #[derive(Clone, Copy)]
 pub(crate) struct MaskMaps<'a> {
     width: usize,
@@ -180,6 +189,11 @@ pub(crate) struct VertexData<'a> {
 }
 
 impl<'a> MaskAsset<'a> {
+    /// The mesh: what the trust test (`MaskShape::covers`) poses.
+    pub(crate) fn mesh(&self) -> MaskMesh<'a> {
+        self.mesh
+    }
+
     /// `None` when a triangle names a missing vertex, a per-vertex slice
     /// is not one entry per position, a number is not finite, a normal's
     /// or tangent's component exceeds `VECTOR_MAX` in magnitude (any
@@ -318,20 +332,24 @@ pub(crate) struct Prepared<'m, 'b> {
     size: FrameSize,
     area: PixelBox,
     scale: f32,
-    depth: f32,
 }
 
-impl Prepared<'_, '_> {
-    /// The pose's distance along the camera's axis (cm): masks are drawn
-    /// in decreasing order of it (far to near).
-    pub(crate) fn depth(&self) -> f32 {
-        self.depth
-    }
+/// Poses `shape`'s mask by `pose` for a frame of `size` into `slot` (built
+/// for `shape.draw()`) and decides whether it can be drawn. Writes no
+/// pixel. The mesh and head proxy are those `MaskShape::covers` reads, so
+/// the drawn mask's coverage is the trust test's.
+pub(crate) fn prepare_mask<'b>(
+    shape: &MaskShape,
+    pose: &FacePose,
+    size: FrameSize,
+    slot: &'b mut MaskSlot,
+) -> Result<Prepared<'static, 'b>, MaskRefused> {
+    prepare(shape.draw(), shape.proxy(), pose, size, slot)
 }
 
-/// Poses `asset` by `pose` for a frame of `size` into `slot` and decides
-/// whether it can be drawn. Writes no pixel.
-pub(crate) fn prepare_mask<'m, 'b>(
+/// [`prepare_mask`] on an asset and proxy given apart: for the tests' hand
+/// built masks; the product goes through a `MaskShape`.
+fn prepare<'m, 'b>(
     asset: &MaskAsset<'m>,
     proxy: &HeadProxy,
     pose: &FacePose,
@@ -374,7 +392,6 @@ pub(crate) fn prepare_mask<'m, 'b>(
         size,
         area,
         scale: pose.scale(),
-        depth: -pose.translation_cm()[2],
     })
 }
 

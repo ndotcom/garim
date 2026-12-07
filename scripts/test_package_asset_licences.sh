@@ -13,12 +13,13 @@ ROOT="$(cd "$HERE/.." && pwd)"
 # An explicit template, because macOS mktemp ignores TMPDIR without one.
 T=$(mktemp -d "${TMPDIR:-/tmp}/package-asset-licences.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-REQUIRED="assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE assets/covers/emoji/LICENSE-2.0.txt"
+REQUIRED="assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE assets/covers/emoji/LICENSE-2.0.txt
+  assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt"
 passed=0
 failed=0
 
 fail() { failed=$((failed + 1)); echo "FAIL $1"; sed 's/^/    /' "$T/out"; }
-# tree <dir>: copies of the three required files at their repository paths.
+# tree <dir>: copies of the required files at their repository paths.
 tree() {
   local f
   for f in $REQUIRED; do mkdir -p "$1/$(dirname "$f")"; cp "$ROOT/$f" "$1/$f"; done
@@ -36,11 +37,11 @@ landed() {
 }
 
 d="$T/c1"; tree "$d"; run "$d" "$T/o1"
-if [ "$got" -ne 0 ]; then fail "1 the three files: want exit 0, got $got"
-else landed "1 the three files land at their paths" "$T/o1" $REQUIRED; fi
+if [ "$got" -ne 0 ]; then fail "1 the required files: want exit 0, got $got"
+else landed "1 the required files land at their paths" "$T/o1" $REQUIRED; fi
 
 for f in $REQUIRED; do
-  d="$T/c2-$(basename "$f")"; tree "$d"; rm "$d/$f"; run "$d" "$d.out"
+  d="$T/c2-$(echo "$f" | tr / -)"; tree "$d"; rm "$d/$f"; run "$d" "$d.out"
   if [ "$got" -eq 0 ]; then fail "2 $f left out: want non-zero exit, got 0"
   elif ! grep -qF -- "$f" "$T/out"; then fail "2 $f left out: output does not name it"
   else passed=$((passed + 1)); echo "PASS 2 $f left out fails and names it"; fi

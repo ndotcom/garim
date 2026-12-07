@@ -84,6 +84,129 @@ accepting, on 2026-11-30.
 
 **Note (2026-12-06; not an amendment): the scaling above is not built.** What exists crops and never scales: a camera mode is used only when one side equals the output's (1280x720) and the other is at least as long, and is cropped centred; a camera that offers no such mode (640x480 alone, or 1920x1080 alone) is refused with `FormatNotOffered`, and the window says its picture format cannot be used. The sentence about a 4:3 camera losing a quarter of its height holds for a 4:3 mode 1280 pixels wide and for no other. Whether to scale in the backend as written here, to run the pipeline at other sizes, or to keep refusing is open (issue #433); until it is decided, this paragraph's "scaled once" and "Left to A6" describe an intention, and the code is what the product does.
 
+**Amendment (2026-12-07; accepted by the coordinator under the maintainer's
+delegation of 2026-12-02, to be reviewed by them): a camera mode of another
+size is scaled to the output's, by the system where the system does it
+right.** This settles the question the note above left open (issue #433).
+
+- *Decided.* A camera is not refused for the size of its modes. A mode
+  that needs no scaling is preferred as before, and a camera that works
+  today keeps the mode it has. Otherwise a mode is scaled to 1280x720
+  with the proportions kept and the picture cropped to fill, centred
+  (option (e), unchanged).
+- *Which mode, among those that need scaling.* The frame rate comes
+  first. A mode's rate is counted as its best rate, but only up to the
+  asked rate, and a mode reaches the asked rate when its best rate is at
+  least that rate (its NTSC counterpart counts: 29.97 for 30). The mode
+  with the higher counted rate is taken; among equals, one that covers
+  the output before one that must be enlarged; among covering modes the
+  one that keeps more of the picture after the crop. A smaller mode is
+  enlarged when no mode that covers the output reaches the asked rate.
+  The mode then runs at the asked rate when it offers it (or at its
+  NTSC counterpart), else at its lowest rate above it, else at its
+  highest. So a camera that offers
+  1920x1080 only at 5 frames a second and 640x480 at 30 runs at
+  640x480, enlarged; one that offers 1920x1080 only at 60 runs it at
+  60. Why rate first: a picture at five frames a second fails its user
+  in front of others more surely than a soft one; neither uncovers a
+  face. This differs in one point from the choice among modes that need
+  no scaling, which stays as it is: there a mode must offer the asked
+  rate itself (as Chromium on macOS asks among exact sizes,
+  `FindBestCaptureFormat` in `video_capture_device_avfoundation.mm`); here a
+  faster mode counts as reaching it (as libwebrtc prefers a rate at or
+  above the request, `device_info_impl.cc`, and Firefox adds no penalty
+  above the ideal, `MediaTrackConstraints.h`); that precedent holds for
+  faster modes only. Counting 29.97 as reaching 30 has no precedent as
+  an equality: projects that test a match keep the two apart (FFmpeg's
+  `avfoundation.m`, Chromium on macOS, OBS's `OBSAVCapture.m`,
+  GStreamer's `avfvideosrc.m`), and projects that rank by distance take
+  29.97 for 30 at a negligible cost (Chromium on Windows, OBS's
+  `win-dshow.cpp`, Blink). With the rate as the first key any distance
+  would put 640x480 at 30 before 1920x1080 at 29.97, so to reach the
+  distance-ranking projects' outcome that pair, and only it (a factor
+  of 1000/1001: 29.9 does not reach 30), counts as equal; the mode
+  still runs at 29.97. No outside project ranks
+  the rate before the size among modes that do not match: libwebrtc,
+  Firefox and Chromium on Windows (`capability_list_win.cc`) rank the
+  size first; rate first is Garim's own choice for the reason given.
+  Blink's constraint code and Firefox would take 1440x1080 before
+  1920x1080 for a plain 1280x720 request (an aspect term only when the
+  page asks for one); Garim takes 1920x1080, because it always crops to
+  16:9.
+- *Who scales.* On macOS the system: the capture output is asked for the
+  output's width and height with the scaling mode "resize, aspect fill".
+  Measured on 2026-12-07 on macOS 26.6.2 with two cameras: from every
+  mode tried (1920x1080, 16:9 and 4:3 modes down to 640x360) the buffers
+  arrived at 1280x720, cropped to fill, in every pixel code the backend
+  reads, at the camera's rate; without the scaling-mode key, or with
+  "fit", the size is silently ignored whenever it would enlarge or change
+  the proportions, while the settings read back still name it. So
+  each delivered buffer is checked against the output's size, and a
+  camera that ignores the request has every buffer refused: the output
+  stays neutral and the window names the cause, as with every capture
+  error (no such camera has been seen). Apple's headers state limits on
+  enlarging and on changing the proportions for iOS only and are silent
+  for macOS: the behaviour rests on Chromium shipping it and on the
+  measurement. On Windows the Source Reader's video processor (the
+  attribute `MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING`) resizes,
+  but into the asked size it fits the picture with bars, which (f)
+  rejects; so the reader is asked for the camera mode's own proportions
+  at a size that covers the output, and the existing centred crop takes
+  1280x720 from it. Measured on 2026-12-07 in the Windows guest on
+  synthetic files, not on a camera: accepted from every size tried,
+  enlarging included, with no bars; after the processor the buffer's own
+  pitch is not its width, and the range of the samples is as asked only
+  when the processor knows the input's range, so the range is asked for
+  and read back, never assumed; a camera's own types are untested until
+  one is attached to the guest. On Linux nothing changes while Linux is paused: a
+  mode that cannot be cropped is still refused.
+- *Considered.* (1) Keep refusing: no comparable project refuses a camera
+  for its size (libwebrtc crops centred and scales,
+  `api/video/i420_buffer.cc`; Chromium on macOS asks the system for
+  aspect fill, `media/capture/video/apple/video_capture_device_avfoundation.mm`).
+  They disagree on what to do instead: OBS, FFmpeg and GStreamer accept
+  only a size the camera lists, and WebRTC takes the nearest listed mode
+  and scales it itself.
+  (2) Run the pipeline at the camera's size: the three virtual-camera
+  drivers are fixed at 1280x720 (ADR-0011, ADR-0021, ADR-0022), so a
+  scale would still be needed before the output. (3) Garim's own scaler
+  on every system: more code and more work on the capture thread than
+  the system's own route where that route is verified; kept for a system
+  that has none or does it wrong. (4) Never enlarge, as the W3C capture
+  specification and Blink do ("MUST NOT be upscaled"): a browser can hand
+  a smaller picture on; Garim's drivers cannot, so not enlarging means
+  refusing the camera. (5) Bars: rejected above as (f).
+- *What it costs.* An enlarged face has more pixels and no more detail,
+  and the mask-ready gate's size floors are counted in the frame's
+  pixels: enlarging lets a small face pass them. (Corrected on
+  2026-12-07, the day this was written: the sentence here said that
+  under the Mask style the faces of such a camera are mostly blurred,
+  on one 640x480 recording that never met the gate's start test when
+  enlarged by 1.5. That recording's face is about 43 pixels between the
+  eyes, far above the floors, so the floors do not explain it, and why
+  it never started is not known. Measured since, on three stretches of
+  one person's 854x480 webcam enlarged by 1.5: the faces are mostly
+  masked, not blurred, and on the smallest of them, about 16 pixels
+  between the eyes before enlarging, a deep turn of the head is read as
+  a moderate one and the mask is drawn short of the nose on 25 looked
+  frames; unenlarged, that face is refused in the same turn. So the
+  gate does not yet refuse what an enlarged small face makes
+  untrustworthy; this is to be settled before the Mask style's hold is
+  switched on, which it is not.) The other styles cover as usual. The camera most likely to reach this path offers 1920x1080 as
+  Motion-JPEG at 30 and uncompressed only at a low rate; rate first
+  then takes the Motion-JPEG mode, decoded and scaled by the system,
+  which no camera at hand could show. The system's scaling was measured on
+  macOS 26.6.2 only, and Garim runs from macOS 14: on an earlier system
+  that ignored the request every buffer would be refused, and no frame
+  sent as it is. Motion-JPEG modes and a 4:3 mode taller than
+  720 lines were not available to measure. The system's cost on macOS
+  was not separable from the probe's own in the measurement; the backend
+  is measured with the request set before it merges, and the number goes
+  into `BUDGETS.md`.
+- *Unchanged.* A picture that arrives in a size the capture cannot use is
+  an error of the capture (`FormatNotOffered`), never a frame sent as it
+  is. No dependency is added.
+
 **Amendment (2026-12-02, accepted by the maintainer): `garim-capture`
 exposes the capture clock and names the default device.** The sentence
 "Any crate that needs 'now' reads that clock itself, in its platform

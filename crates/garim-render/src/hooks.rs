@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The mask's draw on a synthetic mask, for this crate's benchmarks,
-//! allocation test and golden images. Built only with the test-only
-//! `test-hooks` feature.
+//! The mask's draw on a synthetic mask and on the dental mask
+//! (`MaskShape::dental()`), for this crate's benchmarks, allocation test
+//! and golden images. Built only with the test-only `test-hooks` feature.
 //!
 //! The synthetic mask is no drawing of a face: a strip of 12 x 6 cm bent
 //! about both axes, whose right end folds back behind itself (so back
@@ -12,6 +12,7 @@
 
 use garim_core::{FacePose, FrameMut, FrameSize, StageError};
 
+use crate::MaskShape;
 use crate::mask_draw::{
     CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, prepare_mask,
 };
@@ -64,6 +65,19 @@ impl Synthetic {
             occlusion: &self.occlusion,
         };
         MaskAsset::new(&self.positions, &self.triangles, vertices, cords, maps)
+    }
+
+    /// The mask as a shape with [`synthetic_proxy`], with its cords or
+    /// without. The data are leaked, as a shape holds `'static` slices like
+    /// the compiled asset's: call it once per test or benchmark.
+    pub(crate) fn shape(self, cords: bool) -> Option<MaskShape> {
+        let data: &'static Synthetic = Box::leak(Box::new(self));
+        let asset = if cords {
+            data.asset()
+        } else {
+            data.asset_with_cords(&[])
+        };
+        MaskShape::new(asset?, synthetic_proxy()?)
     }
 }
 
@@ -181,68 +195,59 @@ pub(crate) fn synthetic(detail: u16) -> Synthetic {
 }
 
 /// The mask's draw with its buffers, on the synthetic mask (4,096
-/// triangles), for benchmarks and tests outside the crate.
+/// triangles) or the dental mask, for benchmarks and tests outside the
+/// crate.
 pub struct MaskBench {
-    data: Synthetic,
-    proxy: HeadProxy,
+    shape: MaskShape,
     slots: [MaskSlot; 2],
     strip: MaskStrip,
-    cords: bool,
 }
 
 impl MaskBench {
-    /// Every buffer for frames of `frame`; `None` when a buffer's size
-    /// overflows.
+    /// Every buffer for frames of `frame`, on the synthetic mask; `None`
+    /// when a buffer's size overflows.
     pub fn new(frame: FrameSize) -> Option<MaskBench> {
-        let data = synthetic(4);
-        let asset = data.asset()?;
-        let slots = [MaskSlot::new(&asset), MaskSlot::new(&asset)];
-        Some(MaskBench {
-            proxy: synthetic_proxy()?,
-            strip: MaskStrip::new(frame)?,
-            slots,
-            data,
-            cords: true,
-        })
+        MaskBench::with_shape(synthetic(4).shape(true)?, frame)
     }
 
     /// The same without the ear cords, to measure their share.
     pub fn without_cords(frame: FrameSize) -> Option<MaskBench> {
-        let bench = MaskBench::new(frame)?;
+        MaskBench::with_shape(synthetic(4).shape(false)?, frame)
+    }
+
+    /// The same on the dental mask (`MaskShape::dental()`), cords
+    /// included.
+    pub fn dental(frame: FrameSize) -> Option<MaskBench> {
+        MaskBench::with_shape(MaskShape::dental()?, frame)
+    }
+
+    fn with_shape(shape: MaskShape, frame: FrameSize) -> Option<MaskBench> {
+        let slots = [MaskSlot::new(shape.draw()), MaskSlot::new(shape.draw())];
         Some(MaskBench {
-            cords: false,
-            ..bench
+            strip: MaskStrip::new(frame)?,
+            slots,
+            shape,
         })
     }
 
     /// A bench helper, not the product's loop: prepares the masks of the
-    /// first two of `poses`, then draws those accepted from far to near
-    /// into `out`, which holds the picture they are drawn over. Returns the
-    /// pixels drawn fully covered. A refused mask is skipped, without the
-    /// region's blur the product draws in its place. `Err` as the draw
-    /// returns it: a frame of another size or format than `new`'s.
+    /// first two of `poses`, then draws those accepted in the order given
+    /// (a caller lists them far to near; the product orders them from its
+    /// plan, never from the pose) into `out`, which holds the picture they
+    /// are drawn over. Returns the pixels drawn fully covered. A refused
+    /// mask is skipped, without the region's blur the product draws in its
+    /// place. `Err` as the draw returns it: a frame of another size or
+    /// format than `new`'s.
     pub fn draw(&mut self, poses: &[FacePose], out: &mut FrameMut<'_>) -> Result<u32, StageError> {
-        let asset = if self.cords {
-            self.data.asset()
-        } else {
-            self.data.asset_with_cords(&[])
-        };
-        let Some(asset) = asset else {
-            return Ok(0);
-        };
         let size = out.size();
         let [first, second] = &mut self.slots;
         let mut prepared = [first, second]
             .into_iter()
             .zip(poses)
-            .map(|(slot, pose)| prepare_mask(&asset, &self.proxy, pose, size, slot).ok());
-        let (a, b) = (prepared.next().flatten(), prepared.next().flatten());
-        let (far, near) = match (a, b) {
-            (Some(a), Some(b)) if b.depth() > a.depth() => (Some(b), Some(a)),
-            (a, b) => (a, b),
-        };
+            .map(|(slot, pose)| prepare_mask(&self.shape, pose, size, slot).ok());
+        let masks = [prepared.next().flatten(), prepared.next().flatten()];
         let mut opaque = 0;
-        for mask in [far, near].iter().flatten() {
+        for mask in masks.iter().flatten() {
             opaque += draw_prepared(mask, &mut self.strip, out)?;
         }
         Ok(opaque)

@@ -21,6 +21,7 @@ use garim_vision::CropSource;
 
 use crate::args::{Clock, Options};
 use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
+use crate::export::{ExportResult, WriterEnd};
 use crate::fault::{Fault, FaultPlan, FaultReport, Injected};
 use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
 use crate::plan::{Calls, Compose, Crops, Draw, Joined, RowFacts, Verdicts, join};
@@ -673,8 +674,85 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
     if options.faults.given() {
         out.push_str(FAULT_CAVEATS);
     }
+    if let Some(ask) = &options.export {
+        export_header(out, ask.max_frames);
+    }
     out.push_str(CAVEATS);
     cause_column_lines(out);
+}
+
+/// The bytes of one exported file: one BGRA frame at the pipeline's size.
+const EXPORT_FILE_BYTES: u128 = crate::FRAME_BYTES as u128;
+
+/// What the export writes and what its files can hold; never the directory.
+/// The byte count is computed in `u128`, so no limit overflows it.
+pub(crate) fn export_header(out: &mut String, max_frames: u64) {
+    let bytes = u128::from(max_frames) * EXPORT_FILE_BYTES;
+    let _ = writeln!(
+        out,
+        "# export: sends numbered below {max_frames} are written as raw BGRA {}x{} files named by send \
+         number into the directory given: at most {max_frames} files, {bytes} bytes; a frame sent again \
+         is a send and a file",
+        crate::args::WIDTH,
+        crate::args::HEIGHT
+    );
+    out.push_str(
+        "# export: a file can hold the camera picture unchanged where the policy sent it (nobody in \
+         view, or \"show as is\"); the row's policy column tells which. Remove the directory when \
+         the work is done\n\
+         # export: the directory was found empty with no .git entry at it or above; keeping it \
+         outside a git work tree the tool cannot see is the user's\n\
+         # export: fixed positions of this tool's own marks in every file: corner tags at x 0..2 \
+         and 1277..1279 of rows 0 and 719; the call mark at x 3..5 of row 0\n",
+    );
+}
+
+/// Said wherever the writer stopped on an error or a panic: the first
+/// failure ends all writing and nothing is removed, so the file it was
+/// writing may be short.
+fn partial_words(export: &ExportResult) -> String {
+    if export.end == WriterEnd::Drained {
+        return String::new();
+    }
+    format!(
+        "; this run leaves at most one partial file, the highest-numbered one it wrote: a file \
+         shorter than {EXPORT_FILE_BYTES} bytes is not a frame"
+    )
+}
+
+/// The export's counts, which add up to the rows. "Written" is what the
+/// system took: nothing is synced, so a later failure of the disk is not
+/// seen here.
+pub(crate) fn export_totals(out: &mut String, export: &ExportResult, rows: u64) {
+    let _ = writeln!(
+        out,
+        "# export: {} written (handed to the system, not synced), {} not written, {} past the limit{}",
+        export.written,
+        export.not_written(rows),
+        export.past_limit,
+        partial_words(export)
+    );
+}
+
+/// The verdict, with a partial export as its first reason, so a partial
+/// export is never taken for a whole one; another reason the run is not
+/// valid is named after it.
+pub(crate) fn verdict_line(export: Option<&ExportResult>, rows: u64, verdict: String) -> String {
+    let Some((export, cause)) = export.and_then(|export| Some((export, export.cause(rows)?)))
+    else {
+        return verdict;
+    };
+    let mut line = format!(
+        "# NOT VALID: export: {cause}; {} written, {} not written{}",
+        export.written,
+        export.not_written(rows),
+        partial_words(export)
+    );
+    if let Some(other) = verdict.strip_prefix("# NOT VALID: ") {
+        line.push_str("; also not valid: ");
+        line.push_str(other);
+    }
+    line
 }
 
 /// What the run does not measure exactly, and what it disturbs.
@@ -974,6 +1052,8 @@ pub(crate) struct Totals<'a> {
     pub(crate) verdicts: &'a Verdicts,
     /// The run's start on the capture clock.
     pub(crate) t0: CaptureTime,
+    /// What the export did; `None` without `--export-dir`.
+    pub(crate) export: Option<ExportResult>,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -1025,24 +1105,25 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     if let Some(note) = gate_note(run.rows, &run.counts) {
         let _ = writeln!(out, "{note}");
     }
+    let rows = run.rows.len() as u64;
+    if let Some(export) = &run.export {
+        export_totals(out, export, rows);
+    }
     // The last line before the verdict, where a reader looks first.
     let _ = writeln!(
         out,
         "{}",
         load_check(run.feed.late_mean(), run.feed.late_max, &run.frames)
     );
-    let _ = writeln!(
-        out,
-        "{}",
-        verdict(
-            run.rows,
-            run.status.sent,
-            &run.counts,
-            &run.feed,
-            &run.calls,
-            &run.frames
-        )
+    let verdict = verdict(
+        run.rows,
+        run.status.sent,
+        &run.counts,
+        &run.feed,
+        &run.calls,
+        &run.frames,
     );
+    let _ = writeln!(out, "{}", verdict_line(run.export.as_ref(), rows, verdict));
 }
 
 fn feed_totals(out: &mut String, feed: &Feed) {
@@ -2331,7 +2412,11 @@ pub(crate) mod tests {
     }
 
     fn header_of(delays: Delays, end_wait: Duration, faults: FaultPlan) -> String {
-        let options = crate::args::Options {
+        header_for(&header_options(delays, faults), end_wait)
+    }
+
+    fn header_options(delays: Delays, faults: FaultPlan) -> Options {
+        crate::args::Options {
             library: "/lib/onnxruntime.dylib".into(),
             model: "/models/yunet.onnx".into(),
             landmarks: "/models/landmarks.onnx".into(),
@@ -2344,12 +2429,16 @@ pub(crate) mod tests {
             frames: false,
             delays,
             faults,
-        };
+            export: None,
+        }
+    }
+
+    fn header_for(options: &Options, end_wait: Duration) -> String {
         let mut text = String::new();
         header(
             &mut text,
             &Header {
-                options: &options,
+                options,
                 frames: 12,
                 limits: crate::LIMITS,
                 end_wait,
@@ -2997,5 +3086,150 @@ pub(crate) mod tests {
 
     fn field(line: &str, index: usize) -> &str {
         line.split('\t').nth(index).unwrap()
+    }
+
+    fn exported(written: u64, past_limit: u64, end: WriterEnd) -> ExportResult {
+        ExportResult {
+            written,
+            past_limit,
+            full: 0,
+            lost: 0,
+            end,
+        }
+    }
+
+    const PARTIAL: &str = "this run leaves at most one partial file, the highest-numbered one it \
+                           wrote: a file shorter than 3686400 bytes is not a frame";
+
+    #[test]
+    fn without_the_flag_the_report_has_no_export_line() {
+        let text = header_text();
+        assert!(!text.contains("export"), "{text}");
+        let verdict = "# NOT VALID: no frame was delivered".to_owned();
+        assert_eq!(verdict_line(None, 3, verdict.clone()), verdict);
+        assert_eq!(verdict_line(None, 3, "# valid".to_owned()), "# valid");
+    }
+
+    #[test]
+    fn the_header_gives_the_limit_in_bytes_and_the_mark_positions() {
+        let mut text = String::new();
+        export_header(&mut text, 400);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "# export: sends numbered below 400 are written as raw BGRA 1280x720 files named by send \
+                 number into the directory given: at most 400 files, 1474560000 bytes; a frame sent again \
+                 is a send and a file",
+                "# export: a file can hold the camera picture unchanged where the policy sent it (nobody in \
+                 view, or \"show as is\"); the row's policy column tells which. Remove the directory when \
+                 the work is done",
+                "# export: the directory was found empty with no .git entry at it or above; keeping it \
+                 outside a git work tree the tool cannot see is the user's",
+                "# export: fixed positions of this tool's own marks in every file: corner tags at x 0..2 \
+                 and 1277..1279 of rows 0 and 719; the call mark at x 3..5 of row 0",
+            ]
+        );
+        // The byte count is computed wide: the largest limit does not
+        // overflow.
+        let mut text = String::new();
+        export_header(&mut text, u64::MAX);
+        let bytes = u128::from(u64::MAX) * 3_686_400;
+        assert!(text.contains(&format!(", {bytes} bytes;")), "{text}");
+    }
+
+    #[test]
+    fn the_totals_add_up_to_the_rows() {
+        let mut text = String::new();
+        export_totals(&mut text, &exported(5, 3, WriterEnd::Drained), 10);
+        assert_eq!(
+            text,
+            "# export: 5 written (handed to the system, not synced), 2 not written, 3 past the limit\n"
+        );
+        let mut text = String::new();
+        let failed = exported(5, 0, WriterEnd::Failed(std::io::ErrorKind::StorageFull));
+        export_totals(&mut text, &failed, 10);
+        assert_eq!(
+            text,
+            format!(
+                "# export: 5 written (handed to the system, not synced), 5 not written, 0 past the limit; \
+                 {PARTIAL}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_partial_export_is_the_first_reason_of_the_verdict_with_its_cause_and_counts() {
+        let failed = exported(3, 0, WriterEnd::Failed(std::io::ErrorKind::StorageFull));
+        assert_eq!(
+            verdict_line(Some(&failed), 10, "# valid".to_owned()),
+            format!(
+                "# NOT VALID: export: a write failed (no storage space); 3 written, 7 not written; \
+                 {PARTIAL}"
+            )
+        );
+        let full = ExportResult {
+            full: 2,
+            ..exported(8, 0, WriterEnd::Drained)
+        };
+        assert_eq!(
+            verdict_line(Some(&full), 10, "# valid".to_owned()),
+            "# NOT VALID: export: 2 frames found the queue full; 8 written, 2 not written"
+        );
+    }
+
+    #[test]
+    fn a_partial_export_and_another_invalidity_are_both_named() {
+        let panicked = exported(1, 0, WriterEnd::Panicked);
+        let other = "# NOT VALID: 2 records were overwritten before they were read".to_owned();
+        assert_eq!(
+            verdict_line(Some(&panicked), 4, other),
+            format!(
+                "# NOT VALID: export: the writer panicked; 1 written, 3 not written; {PARTIAL}; \
+                 also not valid: 2 records were overwritten before they were read"
+            )
+        );
+    }
+
+    #[test]
+    fn sends_past_the_limit_leave_the_run_valid() {
+        let export = exported(4, 6, WriterEnd::Drained);
+        assert_eq!(export.cause(10), None);
+        assert_eq!(
+            verdict_line(Some(&export), 10, "# valid".to_owned()),
+            "# valid"
+        );
+        let other = "# NOT VALID: no frame was delivered".to_owned();
+        assert_eq!(verdict_line(Some(&export), 10, other.clone()), other);
+    }
+
+    #[test]
+    fn no_export_line_holds_a_path_separator_or_the_directory() {
+        let mut options = header_options(Delays::default(), FaultPlan::default());
+        options.export = Some(crate::args::ExportAsk {
+            dir: "/clips/person-name/out".to_owned(),
+            max_frames: 400,
+        });
+        let header = header_for(&options, crate::LIMITS.output_limit);
+        let header: Vec<&str> = header
+            .lines()
+            .filter(|line| line.starts_with("# export"))
+            .collect();
+        assert_eq!(header.len(), 4);
+        let failed = exported(
+            3,
+            0,
+            WriterEnd::Failed(std::io::ErrorKind::PermissionDenied),
+        );
+        let mut totals = String::new();
+        export_totals(&mut totals, &failed, 10);
+        let verdict = verdict_line(Some(&failed), 10, "# valid".to_owned());
+        for line in header
+            .into_iter()
+            .chain([totals.as_str(), verdict.as_str()])
+        {
+            assert!(!line.contains('/') && !line.contains('\\'), "{line}");
+            assert!(!line.contains("person-name"), "{line}");
+        }
     }
 }

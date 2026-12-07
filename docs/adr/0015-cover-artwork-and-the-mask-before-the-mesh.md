@@ -8,6 +8,9 @@ informed: [contributors]
 
 # Garim draws its mask, takes its emoji from Noto, and places both from the face box until the mesh exists
 
+> Superseded for the Mask style by ADR-0025 (2026-12-07): the mask is a
+> 3D mesh placed by the head's pose. The emoji covers are unchanged.
+
 ## Context and Problem Statement
 
 Track A3 starts with an ADR on two things: where mask and emoji artwork

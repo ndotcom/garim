@@ -95,9 +95,10 @@ fn mask_drawn_partly_outside() {
 fn mask_drawn_two_faces() {
     golden(
         "mask_drawn_two_faces",
+        // Far to near, the order `MaskBench::draw` draws in.
         &[
-            turned(0.0, [-3.0, 0.0, -14.0]),
             turned(-20.0, [4.0, -1.0, -22.0]),
+            turned(0.0, [-3.0, 0.0, -14.0]),
         ],
     );
 }

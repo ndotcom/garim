@@ -143,3 +143,20 @@ pub(crate) fn matrix_of(value: Option<u32>) -> Option<Matrix> {
         None
     }
 }
+
+/// The matrix a picture the Source Reader's video processor scaled is read
+/// by: the one the camera's mode states (`stated`, its native type's
+/// `MF_MT_YUV_MATRIX`), else BT.709 when the mode has more than 576 lines
+/// and BT.601 otherwise.
+// The height rule is `convert.rs`'s (`yuv_matrix`, private there), applied
+// to the mode's height and not to the scaled picture's: the processor was
+// measured to leave chroma untouched, no matrix conversion (Windows 11
+// build 26300, ARM64, the software video processor, files as sources), so
+// a 480-line mode scaled to 960 lines still carries BT.601 chroma.
+pub(crate) fn native_matrix(stated: Option<u32>, native_height: u32) -> Matrix {
+    matrix_of(stated).unwrap_or(if native_height > 576 {
+        Matrix::Bt709
+    } else {
+        Matrix::Bt601
+    })
+}
