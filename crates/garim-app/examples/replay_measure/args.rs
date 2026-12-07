@@ -77,7 +77,7 @@ impl fmt::Debug for ExportAsk {
 /// Every word that starts with `--export` and is not one of the two flags
 /// gets this, with nothing of the word echoed: such a word is most likely a
 /// flag glued to its directory (`--export-dir=/home/...`).
-const EXPORT_UNKNOWN: &str = "an option starting with --export is not known: the flags are \
+pub(crate) const EXPORT_UNKNOWN: &str = "an option starting with --export is not known: the flags are \
                               --export-dir <directory> and --export-max-frames <n>, each with \
                               its value as the next argument";
 

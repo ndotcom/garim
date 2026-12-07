@@ -289,16 +289,20 @@ pub(crate) struct ExportResult {
 
 impl ExportResult {
     /// The rows neither written nor past the limit, so that written, not
-    /// written and past the limit add up to the rows.
+    /// written and past the limit add up to the rows. Saturates for the
+    /// printed count; counts that exceed the rows are named by [`cause`].
+    ///
+    /// [`cause`]: ExportResult::cause
     pub(crate) fn not_written(&self, rows: u64) -> u64 {
         rows.saturating_sub(self.past_limit)
             .saturating_sub(self.written)
     }
 
     /// `None` when nothing is missing and the writer drained; else the first
-    /// of these that holds, in fixed words. The last cannot happen by the
-    /// design (an offer that was queued is written unless the writer
-    /// failed); it is printed rather than hidden if it does.
+    /// of these that holds, in fixed words. The last two cannot happen by
+    /// the design (an offer that was queued is written unless the writer
+    /// failed, and each row is counted once); they are printed rather than
+    /// hidden if they do.
     pub(crate) fn cause(&self, rows: u64) -> Option<String> {
         match self.end {
             WriterEnd::Panicked => return Some("the writer panicked".to_owned()),
@@ -311,7 +315,13 @@ impl ExportResult {
         if self.lost > 0 {
             return Some(format!("{} records were lost before the read", self.lost));
         }
-        (self.not_written(rows) > 0).then(|| "frames were not written".to_owned())
+        let Some(not_written) = rows
+            .checked_sub(self.past_limit)
+            .and_then(|rows| rows.checked_sub(self.written))
+        else {
+            return Some("the counts do not add up".to_owned());
+        };
+        (not_written > 0).then(|| "frames were not written".to_owned())
     }
 }
 
@@ -433,10 +443,12 @@ pub(crate) mod tests {
         let path = deep();
         let (result, probed) = walk_with_git_at(&path, None);
         assert_eq!(result, Ok(()));
-        assert_eq!(probed.first(), Some(&path.join(".git")));
+        // Paths under the temporary directory are compared, never printed:
+        // a failure's log must not hold them.
+        assert!(probed.first() == Some(&path.join(".git")));
         let last = probed.last().unwrap();
         // The last probe is `<root>/.git`: its parent is the root.
-        assert_eq!(last.parent().and_then(Path::parent), None);
+        assert!(last.parent().and_then(Path::parent).is_none());
         assert_eq!(probed.len(), path.ancestors().count());
     }
 
@@ -446,8 +458,8 @@ pub(crate) mod tests {
         let missing = scratch.text(&["missing"]);
         for (git_dir, work_tree) in [(true, false), (false, true), (true, true)] {
             assert_eq!(
-                checked_dir(&missing, git_dir, work_tree),
-                Err(Refusal::GitEnvironment)
+                checked_dir(&missing, git_dir, work_tree).err(),
+                Some(Refusal::GitEnvironment)
             );
         }
     }
@@ -456,7 +468,10 @@ pub(crate) mod tests {
     fn a_directory_that_does_not_exist_is_refused() {
         let scratch = Scratch::new();
         let missing = scratch.text(&["missing"]);
-        assert_eq!(checked_dir(&missing, false, false), Err(Refusal::Missing));
+        assert_eq!(
+            checked_dir(&missing, false, false).err(),
+            Some(Refusal::Missing)
+        );
     }
 
     #[test]
@@ -465,8 +480,8 @@ pub(crate) mod tests {
         fs::write(scratch.path().join("plain"), b"x").unwrap();
         let file = scratch.text(&["plain"]);
         assert_eq!(
-            checked_dir(&file, false, false),
-            Err(Refusal::NotADirectory)
+            checked_dir(&file, false, false).err(),
+            Some(Refusal::NotADirectory)
         );
     }
 
@@ -475,7 +490,10 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         fs::write(scratch.path().join(".x"), b"x").unwrap();
         let dir = scratch.text(&[]);
-        assert_eq!(checked_dir(&dir, false, false), Err(Refusal::NotEmpty));
+        assert_eq!(
+            checked_dir(&dir, false, false).err(),
+            Some(Refusal::NotEmpty)
+        );
     }
 
     #[test]
@@ -485,7 +503,8 @@ pub(crate) mod tests {
         fs::create_dir(scratch.path().join("plain")).unwrap();
         let dotted = scratch.text(&["x", "..", "plain"]);
         let canonical = fs::canonicalize(scratch.path().join("plain")).unwrap();
-        assert_eq!(resolved(&dotted), Ok(canonical));
+        // Compared, never printed: a failure's log must not hold the path.
+        assert!(resolved(&dotted) == Ok(canonical));
     }
 
     #[test]
@@ -494,11 +513,17 @@ pub(crate) mod tests {
         fs::create_dir_all(scratch.path().join("repo").join(".git")).unwrap();
         fs::create_dir(scratch.path().join("repo").join("out")).unwrap();
         let out = scratch.text(&["repo", "out"]);
-        assert_eq!(checked_dir(&out, false, false), Err(Refusal::WorkTree));
+        assert_eq!(
+            checked_dir(&out, false, false).err(),
+            Some(Refusal::WorkTree)
+        );
         // The dotted form: the reason comes through the whole wiring, on
         // the resolved path.
         let dotted = scratch.text(&["repo", ".", "out", "..", "out"]);
-        assert_eq!(checked_dir(&dotted, false, false), Err(Refusal::WorkTree));
+        assert_eq!(
+            checked_dir(&dotted, false, false).err(),
+            Some(Refusal::WorkTree)
+        );
     }
 
     #[test]
@@ -691,5 +716,14 @@ pub(crate) mod tests {
         export.lost = 0;
         assert_eq!(export.cause(9).as_deref(), Some("frames were not written"));
         assert_eq!(export.cause(1), None);
+        // More written than the rows can hold is named, not hidden.
+        assert_eq!(
+            result(5, 0, WriterEnd::Drained).cause(3).as_deref(),
+            Some("the counts do not add up")
+        );
+        assert_eq!(
+            result(1, 3, WriterEnd::Drained).cause(3).as_deref(),
+            Some("the counts do not add up")
+        );
     }
 }

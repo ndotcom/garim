@@ -1510,8 +1510,12 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
 fn export_dir(given: &str) -> Result<PathBuf, Failure> {
     let git_dir_set = std::env::var_os("GIT_DIR").is_some();
     let git_work_tree_set = std::env::var_os("GIT_WORK_TREE").is_some();
-    export::checked_dir(given, git_dir_set, git_work_tree_set)
-        .map_err(|refusal| Failure::Usage(format!("--export-dir: {}", refusal.words())))
+    export::checked_dir(given, git_dir_set, git_work_tree_set).map_err(export_refusal)
+}
+
+/// A refused export directory as a usage failure: fixed words only.
+fn export_refusal(refusal: export::Refusal) -> Failure {
+    Failure::Usage(format!("--export-dir: {}", refusal.words()))
 }
 
 /// The arguments after the program name; one that is not UTF-8 is refused.
@@ -3723,14 +3727,19 @@ mod tests {
         assert_eq!(text.lines().last(), Some("# valid"));
     }
 
-    /// What a refused run printed: its report text and its output.
-    fn refused_run(words: &[String]) -> (u8, String) {
-        let mut out = Vec::new();
-        let failure = run(words, &mut out).err().unwrap();
+    /// What a failure prints, with its exit status, and `out` after it.
+    fn failure_text(failure: &Failure, out: Vec<u8>) -> (u8, String) {
         let mut text = Vec::new();
         failure.report(&mut text).unwrap();
         text.extend(out);
         (failure.exit_status(), String::from_utf8(text).unwrap())
+    }
+
+    /// What a refused run printed: its report text and its output.
+    fn refused_run(words: &[String]) -> (u8, String) {
+        let mut out = Vec::new();
+        let failure = run(words, &mut out).err().unwrap();
+        failure_text(&failure, out)
     }
 
     #[test]
@@ -3739,19 +3748,33 @@ mod tests {
         std::fs::write(scratch.path().join("plain"), b"x").unwrap();
         std::fs::create_dir(scratch.path().join("full")).unwrap();
         std::fs::write(scratch.path().join("full").join(".x"), b"x").unwrap();
+        // A failure's log never holds the scratch's path: it is redacted.
+        let redacted = |text: &str| text.replace(&scratch.name(), "<scratch>");
+        // The directory cases go through the check with the git variables
+        // given as unset, so the test reads no environment, and through the
+        // same text builder as `run`.
+        for (parts, reason) in [
+            (["missing"].as_slice(), "the directory does not exist"),
+            (&["plain"], "the path is not a directory"),
+            (
+                &["full"],
+                "the directory is not empty (hidden entries count)",
+            ),
+        ] {
+            let checked = export::checked_dir(&scratch.text(parts), false, false);
+            let failure = checked.err().map(export_refusal).unwrap();
+            let (status, text) = failure_text(&failure, Vec::new());
+            assert_eq!(status, 2, "{}", redacted(&text));
+            let expected = format!("replay_measure: --export-dir: {reason}\n");
+            assert!(text.starts_with(&expected), "{}", redacted(&text));
+            assert!(!text.contains(&scratch.name()), "{}", redacted(&text));
+        }
+        // These two fail in `parse_args`, before any environment read.
         let base =
             "--onnxruntime /ort --model y.onnx --landmarks l.onnx --size 1280x720 --fps 30 a";
         let base: Vec<String> = base.split_whitespace().map(str::to_owned).collect();
         let with = |extra: &[String]| [base.clone(), extra.to_vec()].concat();
         let flag = |name: &str| name.to_owned();
-        let cases = [["missing"].as_slice(), &["plain"], &["full"]].map(|parts| {
-            with(&[
-                flag("--export-dir"),
-                scratch.text(parts),
-                flag("--export-max-frames"),
-                flag("3"),
-            ])
-        });
         let glued = with(&[
             format!("--export-dir={}", scratch.text(&["missing"])),
             flag("--export-max-frames"),
@@ -3763,11 +3786,67 @@ mod tests {
             flag("--export-max-frames"),
             scratch.text(&[]),
         ]);
-        for words in cases.into_iter().chain([glued, swapped]) {
+        for (words, reason) in [
+            (glued, args::EXPORT_UNKNOWN),
+            (
+                swapped,
+                "--export-max-frames must be a whole number of at least 1",
+            ),
+        ] {
             let (status, text) = refused_run(&words);
-            assert_eq!(status, 2, "{text}");
-            assert!(!text.contains(&scratch.name()), "{text}");
+            assert_eq!(status, 2, "{}", redacted(&text));
+            let expected = format!("replay_measure: {reason}\n");
+            assert!(text.starts_with(&expected), "{}", redacted(&text));
+            assert!(!text.contains(&scratch.name()), "{}", redacted(&text));
         }
+    }
+
+    #[test]
+    fn the_report_with_the_export_puts_its_totals_before_the_load_check_and_its_reason_first() {
+        let options = Options {
+            export: Some(args::ExportAsk {
+                dir: "unused".to_owned(),
+                max_frames: 2,
+            }),
+            ..options(false)
+        };
+        // The fixture has one row, send 0, below the limit: it found the
+        // queue full, so nothing was written and nothing is past the limit.
+        let mut measured = measured();
+        measured.export = export_result(
+            Some(Finished {
+                written: 0,
+                end: WriterEnd::Drained,
+            }),
+            ExportSeen {
+                past_limit: 0,
+                full: 1,
+                lost: 0,
+            },
+        );
+        let text = report(&options, 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len();
+        assert_eq!(
+            lines[n - 3],
+            "# export: 0 written (handed to the system, not synced), 1 not written, 0 past the limit"
+        );
+        assert!(lines[n - 2].starts_with("# load check: "), "{text}");
+        assert!(
+            lines[n - 1].starts_with(
+                "# NOT VALID: export: 1 frames found the queue full; 0 written, 1 not written"
+            ),
+            "{text}"
+        );
+        // The header is every `#` line before the first row.
+        let header: Vec<&str> = lines
+            .iter()
+            .copied()
+            .take_while(|line| line.starts_with('#'))
+            .filter(|line| line.starts_with("# export: "))
+            .collect();
+        assert_eq!(header.len(), 4, "{text}");
+        assert!(header[0].starts_with("# export: sends numbered below 2 are written"));
     }
 
     #[test]
