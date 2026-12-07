@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Whether this system's camera driver is set up for Garim Camera, and the
+//! user's one step to set it up where the system has one: on macOS the
+//! activation of the camera extension the app carries (ADR-0012). Other
+//! systems report a missing driver through `SessionState` as before; here
+//! they answer `NotApplicable`.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// What the setup guide draws. `Copy`; read with [`DriverSetupHandle::state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverSetup {
+    /// Windows, Linux and others: this step does not exist there. Not "ready":
+    /// those systems report a missing driver through `SessionState`.
+    NotApplicable,
+    /// macOS: not known yet. Lasts until the launch step has ended (at most
+    /// the read's 5 s plus the request's cap) AND the reader watch has looked
+    /// once; also during each episode in which a switched-on copy is seen
+    /// unlisted, until its settle time has passed and a read made during it
+    /// has confirmed the copy. Drawn as "checking".
+    Unknown,
+    /// The system knows no usable copy, and the camera is not listed.
+    NotRequested,
+    /// The system knows a copy that is not switched on (never approved, or
+    /// switched off by the user), or this run's request waits for the user's
+    /// approval: the user's step is in System Settings.
+    AwaitingApproval,
+    /// Garim Camera's device is listed in this process.
+    Approved,
+    /// A copy is switched on, but this process cannot see the camera after
+    /// the settle time: Garim must be restarted.
+    ApprovedNotVisible,
+    /// This run's request was answered "completes after a restart of the
+    /// Mac". Not rebuilt by a later process (that one reads `AwaitingApproval`).
+    AfterRestart,
+    /// This run's request failed or gave no answer within its cap, or no
+    /// request can succeed from here.
+    Failed(SetupFailure),
+}
+
+/// Why setting up failed. The system's error number is logged; no text of
+/// the system's reaches this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupFailure {
+    /// Garim does not run from an installed bundle in `/Applications`.
+    NotInstalledBundle,
+    /// The system's policy (an administrator's profile) forbids it.
+    BlockedByPolicy,
+    /// The bundle or its extension is broken: entitlement, signature,
+    /// identifier, validation.
+    InvalidBundle,
+    /// Anything else, including an error from another domain and a request
+    /// the system did not answer within its cap.
+    Other,
+}
+
+/// Asked for a repaint after a change of [`DriverSetupHandle::state`] or
+/// [`DriverSetupHandle::camera_listed`]. Runs on any thread with no lock of
+/// the handle held; it must only ask for a repaint.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// The process's one driver setup, from [`system_driver_setup`]. Cheap to
+/// clone (one `Arc`); `Send + Sync`, because the window's thread reads it
+/// while the keeper's thread waits on it and the system's queue writes it.
+#[derive(Clone)]
+pub struct DriverSetupHandle {
+    inner: Arc<Inner>,
+}
+
+const _: () = {
+    const fn shared<T: Send + Sync + Clone>() {}
+    shared::<DriverSetupHandle>();
+};
+
+enum Inner {
+    #[cfg(not(target_os = "macos"))]
+    NotApplicable,
+    #[cfg(target_os = "macos")]
+    System(crate::macos::setup::Driver),
+    #[cfg(any(test, feature = "fake"))]
+    Fake(FakeState),
+}
+
+static SETUP: OnceLock<DriverSetupHandle> = OnceLock::new();
+
+/// This process's driver setup, for a start WITH a window. The first call
+/// makes it and, on macOS, starts the launch step; every later call returns
+/// the same handle, so no second driver can read or submit. A start without
+/// a window must not call it: at launch it may replace an extension that a
+/// meeting app is reading.
+///
+/// On macOS it returns at once, having queued the launch step on a private
+/// queue. From an installed bundle in `/Applications` the step is one read
+/// of the extension's state (never prompts), bounded at 5 s; then, only when
+/// the system already has a switched-on copy, one activation request (the
+/// update path), whose first answer, or its 5 s cap, ends the step. Outside
+/// an installed bundle nothing is ever submitted to the system, not even the
+/// read, and the step ends at once. Elsewhere: `NotApplicable`; no thread
+/// and no queue; one allocation, the handle's; its step has already ended.
+pub fn system_driver_setup() -> DriverSetupHandle {
+    SETUP
+        .get_or_init(|| DriverSetupHandle {
+            inner: Arc::new(system_inner()),
+        })
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn system_inner() -> Inner {
+    Inner::System(crate::macos::setup::Driver::system())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_inner() -> Inner {
+    Inner::NotApplicable
+}
+
+impl DriverSetupHandle {
+    /// The folded value. Any thread; one atomic load; never blocks or prompts.
+    pub fn state(&self) -> DriverSetup {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => DriverSetup::NotApplicable,
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.state(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => fake.face().0,
+        }
+    }
+
+    /// Whether Garim Camera's device was listed and alive at the reader
+    /// watch's last look in this process (a look whose system call failed
+    /// also reads `Some(false)`). `None` until the watch has looked once,
+    /// and always `None` where the system has no such step. One load.
+    pub fn camera_listed(&self) -> Option<bool> {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => None,
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.camera_listed(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => fake.face().1,
+        }
+    }
+
+    /// The user's button: one activation request. Returns at once. Does
+    /// nothing while a request is in flight, before the launch step has
+    /// ended, outside an installed bundle, and where the step does not exist.
+    /// A request with no answer of any kind within 5 s is given up:
+    /// `Failed(Other)`, and the button works again.
+    pub fn request(&self) {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => {}
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.request(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => FakeState::count(&fake.requests),
+        }
+    }
+
+    /// A new read of the extension's state, bounded at 5 s. Never prompts and
+    /// never submits an activation; does nothing while a read is in flight,
+    /// outside an installed bundle, and where the step does not exist.
+    /// Meanwhile the value keeps its last state. The guide calls it while it
+    /// is shown.
+    pub fn refresh(&self) {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => {}
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.refresh(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => FakeState::count(&fake.refreshes),
+        }
+    }
+
+    /// Replaces the repaint hook ([`Wake`]). Until it is set, changes wake
+    /// nobody.
+    pub fn set_wake(&self, wake: Wake) {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => drop(wake),
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.set_wake(wake),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => *fake.lock().wake_mut() = Some(wake),
+        }
+    }
+
+    /// Whether the launch step has ended. Any thread; a short lock; never waits.
+    pub fn launch_step_ended(&self) -> bool {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => true,
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.launch_step_ended(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => fake.lock().ended,
+        }
+    }
+
+    /// Waits until the launch step has ended, at most [`LAUNCH_STEP_LIMIT`].
+    /// Returns whether it ended. For the keeper's thread only (a start may
+    /// block, `LoopSource::start`); never call it from the window's thread.
+    /// Returns at once where the step does not exist.
+    pub fn wait_launch_step(&self) -> bool {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => true,
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.wait_launch_step(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => {
+                FakeState::count(&fake.waits);
+                fake.lock().ended
+            }
+        }
+    }
+
+    /// Takes "camera listed" from `watch`, the process's reader watch, after
+    /// each of its looks. Call it once, with the watch made after the step
+    /// has ended. A watch that is not this system's (a fake) and systems
+    /// without the step: nothing.
+    pub fn follow_watch(&self, watch: &crate::ReaderWatch) {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => {}
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => {
+                if let Some(supervisor) = watch.supervisor() {
+                    driver.follow(supervisor);
+                }
+            }
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => FakeState::count(&fake.follows),
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = watch;
+    }
+}
+
+/// The longest [`DriverSetupHandle::wait_launch_step`] waits: the read's
+/// bound plus the request's cap plus 1 s for the queue's latency.
+#[cfg(target_os = "macos")]
+pub const LAUNCH_STEP_LIMIT: Duration = crate::macos::setup::LAUNCH_STEP_LIMIT;
+
+/// The longest [`DriverSetupHandle::wait_launch_step`] waits: the read's
+/// bound plus the request's cap plus 1 s for the queue's latency.
+#[cfg(not(target_os = "macos"))]
+pub const LAUNCH_STEP_LIMIT: Duration = Duration::ZERO;
+
+#[cfg(any(test, feature = "fake"))]
+use fake::FakeState;
+#[cfg(any(test, feature = "fake"))]
+pub use fake::{FakeDriverSetup, fake_driver_setup};
+
+#[cfg(any(test, feature = "fake"))]
+mod fake {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use super::{DriverSetup, DriverSetupHandle, Inner, Wake};
+
+    /// The fake's state, behind the handle's `Arc`.
+    pub(super) struct FakeState {
+        face: Mutex<Face>,
+        pub(super) requests: AtomicUsize,
+        pub(super) refreshes: AtomicUsize,
+        pub(super) follows: AtomicUsize,
+        pub(super) waits: AtomicUsize,
+    }
+
+    pub(super) struct Face {
+        state: DriverSetup,
+        listed: Option<bool>,
+        pub(super) ended: bool,
+        wake: Option<Wake>,
+    }
+
+    impl Face {
+        pub(super) fn wake_mut(&mut self) -> &mut Option<Wake> {
+            &mut self.wake
+        }
+    }
+
+    impl FakeState {
+        pub(super) fn lock(&self) -> MutexGuard<'_, Face> {
+            self.face.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(super) fn face(&self) -> (DriverSetup, Option<bool>) {
+            let face = self.lock();
+            (face.state, face.listed)
+        }
+
+        pub(super) fn count(counter: &AtomicUsize) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A handle and its control, for tests: `wait_launch_step` NEVER blocks and
+    /// answers whether the test has ended the step, so a step that never ends is
+    /// seen as having reached its bound at once.
+    pub fn fake_driver_setup() -> (DriverSetupHandle, FakeDriverSetup) {
+        let inner = Arc::new(Inner::Fake(FakeState {
+            face: Mutex::new(Face {
+                state: DriverSetup::Unknown,
+                listed: None,
+                ended: false,
+                wake: None,
+            }),
+            requests: AtomicUsize::new(0),
+            refreshes: AtomicUsize::new(0),
+            follows: AtomicUsize::new(0),
+            waits: AtomicUsize::new(0),
+        }));
+        let control = FakeDriverSetup {
+            inner: Arc::clone(&inner),
+        };
+        (DriverSetupHandle { inner }, control)
+    }
+
+    /// The control of a handle from [`fake_driver_setup`]: what the handle
+    /// answers, and how often it was called. Usable from any thread.
+    pub struct FakeDriverSetup {
+        inner: Arc<Inner>,
+    }
+
+    impl FakeDriverSetup {
+        fn fake(&self) -> Option<&FakeState> {
+            match *self.inner {
+                Inner::Fake(ref fake) => Some(fake),
+                // Never reached: only `fake_driver_setup` makes a control.
+                _ => None,
+            }
+        }
+
+        /// Ends the launch step: from now on `launch_step_ended` and
+        /// `wait_launch_step` answer `true`.
+        pub fn end_step(&self) {
+            if let Some(fake) = self.fake() {
+                fake.lock().ended = true;
+            }
+        }
+
+        /// What `state` and `camera_listed` answer from now on; then calls
+        /// the wake set with `set_wake`, if any, with no lock held.
+        pub fn set(&self, state: DriverSetup, listed: Option<bool>) {
+            let Some(fake) = self.fake() else { return };
+            let wake = {
+                let mut face = fake.lock();
+                face.state = state;
+                face.listed = listed;
+                face.wake.clone()
+            };
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+
+        /// How often `request` was called.
+        pub fn requests(&self) -> usize {
+            self.read(|f| &f.requests)
+        }
+
+        /// How often `refresh` was called.
+        pub fn refreshes(&self) -> usize {
+            self.read(|f| &f.refreshes)
+        }
+
+        /// How often `follow_watch` was called.
+        pub fn follows(&self) -> usize {
+            self.read(|f| &f.follows)
+        }
+
+        /// How often `wait_launch_step` was called.
+        pub fn waits(&self) -> usize {
+            self.read(|f| &f.waits)
+        }
+
+        fn read(&self, counter: fn(&FakeState) -> &AtomicUsize) -> usize {
+            self.fake()
+                .map_or(0, |fake| counter(fake).load(Ordering::Relaxed))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_systems_answer_not_applicable_and_request_does_nothing() {
+        let setup = system_driver_setup();
+        setup.request();
+        setup.refresh();
+        assert_eq!(setup.state(), DriverSetup::NotApplicable);
+        assert_eq!(setup.camera_listed(), None);
+        assert!(setup.launch_step_ended());
+        assert!(setup.wait_launch_step());
+        assert_eq!(LAUNCH_STEP_LIMIT, Duration::ZERO);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn system_driver_setup_gives_one_handle_per_process() {
+        let first = system_driver_setup();
+        let second = system_driver_setup();
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+    }
+
+    #[test]
+    fn the_fake_ends_its_step_only_when_told() {
+        let (setup, control) = fake_driver_setup();
+        assert!(!setup.launch_step_ended());
+        assert!(!setup.wait_launch_step());
+        control.end_step();
+        assert!(setup.launch_step_ended());
+        assert!(setup.wait_launch_step());
+        assert_eq!(control.waits(), 2);
+    }
+
+    #[test]
+    fn the_fake_answers_what_it_is_set_to_counts_its_calls_and_wakes() {
+        let (setup, control) = fake_driver_setup();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        setup.set_wake(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert_eq!(setup.state(), DriverSetup::Unknown);
+        assert_eq!(setup.camera_listed(), None);
+        control.set(DriverSetup::Approved, Some(true));
+        assert_eq!(setup.state(), DriverSetup::Approved);
+        assert_eq!(setup.camera_listed(), Some(true));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        setup.request();
+        setup.refresh();
+        setup.refresh();
+        let (watch, _readers) = crate::fake::reader_watch();
+        setup.follow_watch(&watch);
+        assert_eq!(
+            (control.requests(), control.refreshes(), control.follows()),
+            (1, 2, 1)
+        );
+    }
+}

@@ -36,13 +36,14 @@ mod linux;
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
-    reason = "FFI glue to Core Media I/O, Core Media and Core Video, ADR-0011"
+    reason = "FFI glue to Core Media I/O, Core Media and Core Video, System Extensions, ADR-0011"
 )]
 mod macos;
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux", windows))))]
 mod no_driver;
 mod reader_count;
 mod reader_watch;
+mod setup;
 mod start;
 mod taken;
 mod usage;
@@ -83,6 +84,9 @@ pub use no_driver::system_camera;
 pub use reader_watch::ReaderWatch;
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use reader_watch::system_reader_watch;
+pub use setup::{
+    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, SetupFailure, Wake, system_driver_setup,
+};
 pub use start::STARTED_BY_CAMERA_ARGUMENT;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 #[cfg(windows)]
@@ -99,6 +103,10 @@ pub use windows::system_reader_watch;
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use thiserror as _;
 use tracing as _;
+// Linked for the macOS lane's setup driver (`macos::setup`), which replaces
+// its placeholder and this line with the first use of the crate.
+#[cfg(target_os = "macos")]
+use objc2_system_extensions as _;
 
 /// Whether this process may be a host of the virtual camera at all.
 ///
