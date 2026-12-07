@@ -26,8 +26,48 @@
 //! crops are kept for the current frame only: the detector wrapper clears
 //! them when it is given the next frame, and they are cleared again before
 //! the tables are handed to the report. No pixel, no
-//! landmark, no point and no box is printed, no path is printed, and no
-//! file is written; a track is a per-run counter, not an identity.
+//! landmark, no point and no box is printed, no path is printed in the
+//! report, and no file is written unless `--export-dir` is given: then the
+//! frames sent, numbered below the limit, and nothing else, are written
+//! there; a track is a per-run counter, not an identity.
+//!
+//! Export (`export.rs`): `--export-dir <directory> --export-max-frames <n>`,
+//! both or neither, writes the bytes of each send numbered below `<n>`, as
+//! the fake camera recorded them, into `<directory>/<send as six
+//! digits>.bgra` (raw BGRA, 1280x720, 3686400 bytes; wider numbers print
+//! wider), and nothing else. Before the pipeline starts the directory must
+//! exist, be empty (hidden entries count: a directory opened in Finder
+//! holds `.DS_Store`) and lie outside any git work tree: the tool refuses a
+//! `.git` entry at the directory or above and a set `GIT_DIR` or
+//! `GIT_WORK_TREE` (both set inside git hooks, so a run from a hook is
+//! refused); keeping it outside a work tree the tool cannot see (a
+//! repository elsewhere by configuration, a bare repository) is the
+//! user's, and a symlink inside a repository that points outside resolves
+//! outside and is accepted, though tools that follow links would copy the
+//! pictures. Not defended: the directory swapped for a link, or filled by
+//! another program, after the check (a file is still created new, never
+//! overwritten); a path given as a bare word (the flag forgotten) is a
+//! frame path, and a path given as the value of another flag is echoed by
+//! that flag's error. On Windows a drive where the path cannot be resolved
+//! is refused as unreadable. Only those who can open the directory can
+//! reach the files: name a directory only you can open, a new empty
+//! directory under the system's temporary directory (`mktemp -d`; on
+//! Windows a new folder under %TEMP%) on a local disk, not a synced folder
+//! (iCloud, Dropbox), a network share or a backed-up folder, and remove it
+//! when the work is done. Files can hold the camera picture unchanged
+//! (nobody in view, or "show as is"). One writer thread writes; the reader
+//! moves each sent frame's bytes to it through a queue of `EXPORT_QUEUE`
+//! frames and never waits: a frame that finds it full is not written. The
+//! first error ends all writing and nothing is removed, so this run leaves
+//! at most one partial file, the highest-numbered one it wrote (a file
+//! shorter than 3686400 bytes is not a frame). Nothing is synced: on a
+//! network share or a failing disk an error can come after the write
+//! returned and is then not seen. A directory is a whole export only
+//! together with its report: a verdict that is valid and totals that say
+//! 0 not written; a directory without such a report (a crash, Ctrl-C) is
+//! to be deleted, whatever its files look like. An export failure makes
+//! the run not valid with exit status 0: a script reads the verdict line,
+//! not the status.
 //!
 //! With `--frames`, a frame section follows the rows (`frames.rs`): one
 //! line per clip frame from `--start-at`, each starting with `f` and a
@@ -216,6 +256,7 @@
 
 mod args;
 mod delay;
+mod export;
 mod fault;
 mod frames;
 mod plan;
@@ -223,6 +264,7 @@ mod rows;
 mod stands;
 mod tag;
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Write};
 use std::num::NonZeroU8;
@@ -247,11 +289,12 @@ use garim_core::{
     CaptureTime, Cover, CoverInput, FaceLostSetting, FaceTrack, Frame, FrameMut, FrameSize,
     MESH_POINTS, MeshPoint, PixelFormat, PolicyConfig, Recovery, StageError,
 };
-use garim_vcam::fake::{FakeCamera as VirtualCamera, SentObserver};
+use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
 use garim_vision::{Detection, DetectionRule, LandmarkCrop};
 
 use args::{HEIGHT, Options, WIDTH};
 use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
+use export::{ExportResult, ExportSeen, Exporter, Finished, Offered, Writer, WriterEnd};
 use fault::{Fault, FaultPlan, FaultReport, Faults};
 use frames::{FrameCounts, FrameFacts};
 use plan::{Calls, Composes, Crops, DetectTable, Detected, Detects, Runs, Verdicts};
@@ -268,7 +311,22 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--detect-error-at <frames>] [--detect-panic-at <frames>]
          [--landmark-error-at <frames>] [--landmark-panic-at <frames>]
          [--cover-error-at <frames>]
+         [--export-dir <empty directory> --export-max-frames <n>]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
+--export-dir writes each send numbered below --export-max-frames, as sent,
+into <directory>/<send as six digits>.bgra (raw BGRA, 1280x720). The
+directory must exist, be empty and lie outside any git work tree: the tool
+refuses a .git entry at the directory or above and a set GIT_DIR or
+GIT_WORK_TREE; keeping it outside a work tree the tool cannot see (a
+repository elsewhere by configuration, a bare repository) is yours. Only
+those who can open the directory can reach the files: name a directory
+only you can open, a new empty directory under the system's temporary
+directory (mktemp -d; on Windows a new folder under %TEMP%) on a local
+disk, not a synced folder, a network share or a backed-up folder, and
+remove it when the work is done. A directory is a whole export only
+together with its report: a verdict that is valid and totals that say 0
+not written; a directory without such a report is to be deleted, whatever
+its files look like. A script reads the verdict line, not the exit status.
 <frames> is a comma-separated list of clip frame numbers, each once, from
 --start-at to the clip's end; an entry of --detect-error-at or
 --landmark-error-at may be <frame>:restart (default <frame>:retry). A
@@ -965,7 +1023,8 @@ fn record_delivery(
 
 /// Reads each sent frame's record from the fake camera's ring while the
 /// run goes on, keeping the small fields and the bytes of the four corner
-/// tags and the mark, and dropping the picture at once.
+/// tags and the mark, and dropping the picture at once, or handing it to
+/// the export's writer.
 struct Reader {
     observer: SentObserver,
     status: StatusHandle,
@@ -973,6 +1032,9 @@ struct Reader {
     /// Set once `Pipeline::stop` returned: nothing is sent after it.
     stopped: Arc<AtomicBool>,
     capacity: usize,
+    /// The export's queue, with `--export-dir` only. Dropped with the
+    /// reader, which closes the queue and lets the writer finish.
+    export: Option<Exporter>,
 }
 
 /// What the reader hands back.
@@ -982,6 +1044,22 @@ struct Readings {
     stopped_by: Option<StageError>,
     /// Status copies taken beyond one per row ([`copy_for_row`]).
     cause_waits: u64,
+    /// What became of the offers to the export; all zero without it.
+    export: ExportSeen,
+}
+
+/// Counts one send's offer to the export: `outcome` is `None` when the ring
+/// lost the record before the read, and `past_limit` then tells whether the
+/// send would have been written at all. A queued offer is counted by the
+/// writer, and a closed one is found by subtraction (`not_written`).
+fn count_offer(seen: &mut ExportSeen, outcome: Option<Offered>, past_limit: bool) {
+    match outcome {
+        Some(Offered::PastLimit) => seen.past_limit += 1,
+        Some(Offered::Full) => seen.full += 1,
+        Some(Offered::Queued | Offered::Closed) => {}
+        None if past_limit => seen.past_limit += 1,
+        None => seen.lost += 1,
+    }
 }
 
 /// How many more status copies the reader takes for one row while the copy
@@ -1021,6 +1099,7 @@ impl Reader {
             copies: Copies::default(),
             stopped_by: None,
             cause_waits: 0,
+            export: ExportSeen::default(),
         };
         let mut n = 0;
         loop {
@@ -1036,7 +1115,14 @@ impl Reader {
             let seen_at = since(self.t0);
             let (status, extra) = copy_for_row(n, || self.status.status(), CAUSE_TRIES);
             readings.cause_waits += extra;
-            let record = self.take(n, seen_at, cause_for(n, &status), &mut readings.copies);
+            let cause = cause_for(n, &status);
+            let record = self.take(
+                n,
+                seen_at,
+                cause,
+                &mut readings.copies,
+                &mut readings.export,
+            );
             readings.records.push(record);
             readings.stopped_by = keep_fatal(readings.stopped_by, status.inference, status.output);
             n += 1;
@@ -1044,30 +1130,44 @@ impl Reader {
     }
 
     /// Send `n`, or `None` when the ring overwrote it before this read.
-    /// The copy `record` makes is timed: it holds the lock the output
-    /// thread sends under, so its length is this tool's disturbance.
+    /// With the export, the sent bytes are then moved to its queue: the
+    /// copy `record` made, not a second one, after the row's fields and
+    /// tags were taken.
     fn take(
         &self,
         n: u64,
         seen_at: Duration,
         cause: Option<NeutralCause>,
         copies: &mut Copies,
+        export: &mut ExportSeen,
     ) -> Record {
+        let sent = self.sent(n, copies);
+        let read = sent.as_ref().map(|(resent, sent)| Read {
+            seen_at,
+            resent: *resent,
+            policy: sent.policy,
+            fallback: sent.fallback,
+            tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
+            cause,
+        });
+        if let Some(exporter) = &self.export {
+            let outcome = sent.map(|(_, sent)| exporter.offer(n, sent.bytes));
+            count_offer(export, outcome, exporter.past_limit(n));
+        }
+        read
+    }
+
+    /// Send `n` and whether it was sent again, or `None` when the ring
+    /// overwrote it. The copy `record` makes is timed: it holds the lock the
+    /// output thread sends under, so its length is this tool's disturbance.
+    fn sent(&self, n: u64, copies: &mut Copies) -> Option<(bool, Sent)> {
         let resent = self.observer.was_resent(n)?;
         let began = Instant::now();
         let sent = self.observer.record(n);
         let took = began.elapsed();
         copies.sum += took;
         copies.max = copies.max.max(took);
-        let sent = sent?;
-        Some(Read {
-            seen_at,
-            resent,
-            policy: sent.policy,
-            fallback: sent.fallback,
-            tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
-            cause,
-        })
+        Some((resent, sent?))
     }
 }
 
@@ -1276,6 +1376,8 @@ struct Measured {
     faults: FaultReport,
     /// The run's start on the capture clock, for a stand request's time.
     t0: CaptureTime,
+    /// What the export did; `None` without `--export-dir`.
+    export: Option<ExportResult>,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -1371,6 +1473,7 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             delivered: &measured.delivered,
             verdicts: &measured.verdicts,
             t0: measured.t0,
+            export: measured.export,
         },
     );
     text
@@ -1378,6 +1481,11 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
 
 fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let options = args::parse_args(args).map_err(Failure::Usage)?;
+    let export_dir = options
+        .export
+        .as_ref()
+        .map(|ask| export_dir(&ask.dir))
+        .transpose()?;
     let (paths, times) = args::paths_and_times(&options)?;
     let (detector, landmarks) = sources(&options);
     check_models(&detector, &landmarks)?;
@@ -1387,7 +1495,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
         .map(|time| time.saturating_sub(start))
         .collect();
     let frames = paths.len();
-    let measured = measure(&options, paths, offsets)?;
+    let measured = measure(&options, paths, offsets, export_dir)?;
     out.write_all(report(&options, frames, &measured).as_bytes())?;
     match measured.readings.stopped_by {
         Some(error) => Err(Failure::Stopped(error)),
@@ -1395,13 +1503,36 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     }
 }
 
+/// The directory `--export-dir` names, checked before the pipeline starts
+/// and before any file exists, resolved. The git variables are read only
+/// here, only with the flag, and only as set or not: their values are
+/// neither kept nor printed. A refusal prints fixed words, never the path.
+fn export_dir(given: &str) -> Result<PathBuf, Failure> {
+    let git_dir_set = std::env::var_os("GIT_DIR").is_some();
+    let git_work_tree_set = std::env::var_os("GIT_WORK_TREE").is_some();
+    export::checked_dir(given, git_dir_set, git_work_tree_set).map_err(export_refusal)
+}
+
+/// A refused export directory as a usage failure: fixed words only.
+fn export_refusal(refusal: export::Refusal) -> Failure {
+    Failure::Usage(format!("--export-dir: {}", refusal.words()))
+}
+
 /// The arguments after the program name; one that is not UTF-8 is refused.
 fn arguments() -> Result<Vec<String>, Failure> {
-    std::env::args_os()
-        .skip(1)
-        .map(|word| {
-            word.into_string()
-                .map_err(|word| Failure::Usage(format!("an argument is not UTF-8: {word:?}")))
+    utf8_words(std::env::args_os().skip(1).map(OsString::into_string))
+}
+
+/// The words, each UTF-8. One that is not is named by its position from 1,
+/// never echoed: it may be a path.
+fn utf8_words(
+    words: impl IntoIterator<Item = Result<String, OsString>>,
+) -> Result<Vec<String>, Failure> {
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(at, word)| {
+            word.map_err(|_| Failure::Usage(format!("argument {} is not UTF-8", at + 1)))
         })
         .collect()
 }
@@ -1424,14 +1555,80 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs the replay and ends it in an order that leaves no send outside the
-/// rows: the feeder's last frame and its margin, the pipeline's stop
-/// (nothing is sent after it returns), the reader's drain, and only then
-/// the capture camera's drop.
+/// Appended to a failure once the export's writer had started, when the
+/// directory may hold files: a first file can be partial with none counted
+/// written. No path: the user named the directory.
+const UNFINISHED: &str =
+    "; the export directory may hold files of a run that did not finish: delete it";
+
+/// `failure`, with [`UNFINISHED`] appended to a set-up failure when the
+/// writer wrote a file or stopped on an error or a panic.
+fn unfinished(failure: Failure, finished: Option<&Finished>) -> Failure {
+    let may_hold = finished.is_some_and(|f| f.written > 0 || f.end != WriterEnd::Drained);
+    match failure {
+        Failure::Setup(reason) if may_hold => Failure::Setup(format!("{reason}{UNFINISHED}")),
+        failure => failure,
+    }
+}
+
+/// The export's queue and writer over the resolved directory, or neither
+/// without `--export-dir`; nothing is created by this.
+fn start_export(
+    export: Option<(PathBuf, u64)>,
+) -> Result<(Option<Exporter>, Option<Writer>), Failure> {
+    let Some((dir, max_frames)) = export else {
+        return Ok((None, None));
+    };
+    let (exporter, writer) = export::start(dir, max_frames).map_err(|error| {
+        Failure::Setup(format!(
+            "cannot start the replay-export thread ({})",
+            error.kind()
+        ))
+    })?;
+    Ok((Some(exporter), Some(writer)))
+}
+
+/// What the report says of the export, from the writer and the reader.
+fn export_result(finished: Option<Finished>, seen: ExportSeen) -> Option<ExportResult> {
+    let finished = finished?;
+    Some(ExportResult {
+        written: finished.written,
+        past_limit: seen.past_limit,
+        full: seen.full,
+        lost: seen.lost,
+        end: finished.end,
+    })
+}
+
+/// Runs the replay with the export's writer started first and finished on
+/// every way out, so no error returns while it may still write, and a
+/// failed run says when the directory may hold files.
 fn measure(
     options: &Options,
     paths: Vec<String>,
     offsets: Vec<Duration>,
+    export_dir: Option<PathBuf>,
+) -> Result<Measured, Failure> {
+    let max_frames = options.export.as_ref().map(|ask| ask.max_frames);
+    let (exporter, writer) = start_export(export_dir.zip(max_frames))?;
+    // Every way out of the replay has dropped the exporter, so the queue is
+    // closed and the writer ends once it has written what was queued.
+    let replayed = replay(options, paths, offsets, exporter);
+    let finished = writer.map(Writer::finish);
+    let mut measured = replayed.map_err(|failure| unfinished(failure, finished.as_ref()))?;
+    measured.export = export_result(finished, measured.readings.export);
+    Ok(measured)
+}
+
+/// Runs the replay and ends it in an order that leaves no send outside the
+/// rows: the feeder's last frame and its margin, the pipeline's stop
+/// (nothing is sent after it returns), the reader's drain, and only then
+/// the capture camera's drop.
+fn replay(
+    options: &Options,
+    paths: Vec<String>,
+    offsets: Vec<Duration>,
+    export: Option<Exporter>,
 ) -> Result<Measured, Failure> {
     let artwork = artwork::load().map_err(|error| {
         Failure::Setup(format!(
@@ -1460,7 +1657,9 @@ fn measure(
         t0,
         stopped: Arc::clone(&stopped),
         capacity,
+        export,
     };
+    // A closure that cannot start is dropped, and the exporter in it.
     let reader = spawn("replay-reader", move || reader.run())?;
     let feeder = Feeder {
         camera: started.camera,
@@ -1472,14 +1671,18 @@ fn measure(
         end_wait: end_wait(&LIMITS, &options.delays),
         status: status.clone(),
     };
-    let fed = join(spawn("replay-feeder", move || feeder.run())?, "feeder")?;
+    // No return until the reader is joined: a reader left running would
+    // keep the export's queue open, and the writer's finish would wait on
+    // it for ever.
+    let fed =
+        spawn("replay-feeder", move || feeder.run()).and_then(|feeder| join(feeder, "feeder"));
     started.pipeline.stop();
     stopped.store(true, Ordering::SeqCst);
-    let readings = join(reader, "reader")?;
+    let readings = join(reader, "reader");
     Ok(collect(
         &recorders,
-        fed,
-        readings,
+        fed?,
+        readings?,
         &status,
         &started.observer,
         started.face_lost,
@@ -1539,6 +1742,7 @@ fn collect(
         slept,
         faults,
         t0,
+        export: None,
     }
 }
 
@@ -3017,6 +3221,7 @@ mod tests {
             frames,
             delays: Delays::default(),
             faults: FaultPlan::default(),
+            export: None,
         }
     }
 
@@ -3088,6 +3293,7 @@ mod tests {
                 copies: Copies::default(),
                 stopped_by: None,
                 cause_waits: 0,
+                export: ExportSeen::default(),
             },
             delivered: vec![1, 33_000_001, 0],
             feed: rows::Feed {
@@ -3115,6 +3321,7 @@ mod tests {
             slept: SleptByStage::default(),
             faults: FaultReport::default(),
             t0: CaptureTime::from_duration(Duration::ZERO),
+            export: None,
         }
     }
 
@@ -3511,5 +3718,198 @@ mod tests {
         assert_eq!(newer, Some(output));
         let both = keep_fatal(Some(detect), InferenceState::Failed(pose), Some(output));
         assert_eq!(both, Some(pose));
+    }
+
+    #[test]
+    fn the_report_without_the_export_flag_has_no_export_line() {
+        let text = report(&options(false), 3, &measured());
+        assert!(!text.contains("export"), "{text}");
+        assert_eq!(text.lines().last(), Some("# valid"));
+    }
+
+    /// What a failure prints, with its exit status, and `out` after it.
+    fn failure_text(failure: &Failure, out: Vec<u8>) -> (u8, String) {
+        let mut text = Vec::new();
+        failure.report(&mut text).unwrap();
+        text.extend(out);
+        (failure.exit_status(), String::from_utf8(text).unwrap())
+    }
+
+    /// What a refused run printed: its report text and its output.
+    fn refused_run(words: &[String]) -> (u8, String) {
+        let mut out = Vec::new();
+        let failure = run(words, &mut out).err().unwrap();
+        failure_text(&failure, out)
+    }
+
+    #[test]
+    fn an_export_dir_refusal_never_prints_the_directory() {
+        let scratch = crate::export::tests::Scratch::new();
+        std::fs::write(scratch.path().join("plain"), b"x").unwrap();
+        std::fs::create_dir(scratch.path().join("full")).unwrap();
+        std::fs::write(scratch.path().join("full").join(".x"), b"x").unwrap();
+        // A failure's log never holds the scratch's path: it is redacted.
+        let redacted = |text: &str| text.replace(&scratch.name(), "<scratch>");
+        // The directory cases go through the check with the git variables
+        // given as unset, so the test reads no environment, and through the
+        // same text builder as `run`.
+        for (parts, reason) in [
+            (["missing"].as_slice(), "the directory does not exist"),
+            (&["plain"], "the path is not a directory"),
+            (
+                &["full"],
+                "the directory is not empty (hidden entries count)",
+            ),
+        ] {
+            let checked = export::checked_dir(&scratch.text(parts), false, false);
+            let failure = checked.err().map(export_refusal).unwrap();
+            let (status, text) = failure_text(&failure, Vec::new());
+            assert_eq!(status, 2, "{}", redacted(&text));
+            let expected = format!("replay_measure: --export-dir: {reason}\n");
+            assert!(text.starts_with(&expected), "{}", redacted(&text));
+            assert!(!text.contains(&scratch.name()), "{}", redacted(&text));
+        }
+        // These two fail in `parse_args`, before any environment read.
+        let base =
+            "--onnxruntime /ort --model y.onnx --landmarks l.onnx --size 1280x720 --fps 30 a";
+        let base: Vec<String> = base.split_whitespace().map(str::to_owned).collect();
+        let with = |extra: &[String]| [base.clone(), extra.to_vec()].concat();
+        let flag = |name: &str| name.to_owned();
+        let glued = with(&[
+            format!("--export-dir={}", scratch.text(&["missing"])),
+            flag("--export-max-frames"),
+            flag("3"),
+        ]);
+        let swapped = with(&[
+            flag("--export-dir"),
+            flag("3"),
+            flag("--export-max-frames"),
+            scratch.text(&[]),
+        ]);
+        for (words, reason) in [
+            (glued, args::EXPORT_UNKNOWN),
+            (
+                swapped,
+                "--export-max-frames must be a whole number of at least 1",
+            ),
+        ] {
+            let (status, text) = refused_run(&words);
+            assert_eq!(status, 2, "{}", redacted(&text));
+            let expected = format!("replay_measure: {reason}\n");
+            assert!(text.starts_with(&expected), "{}", redacted(&text));
+            assert!(!text.contains(&scratch.name()), "{}", redacted(&text));
+        }
+    }
+
+    #[test]
+    fn the_report_with_the_export_puts_its_totals_before_the_load_check_and_its_reason_first() {
+        let options = Options {
+            export: Some(args::ExportAsk {
+                dir: "unused".to_owned(),
+                max_frames: 2,
+            }),
+            ..options(false)
+        };
+        // The fixture has one row, send 0, below the limit: it found the
+        // queue full, so nothing was written and nothing is past the limit.
+        let mut measured = measured();
+        measured.export = export_result(
+            Some(Finished {
+                written: 0,
+                end: WriterEnd::Drained,
+            }),
+            ExportSeen {
+                past_limit: 0,
+                full: 1,
+                lost: 0,
+            },
+        );
+        let text = report(&options, 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len();
+        assert_eq!(
+            lines[n - 3],
+            "# export: 0 written (handed to the system, not synced), 1 not written, 0 past the limit"
+        );
+        assert!(lines[n - 2].starts_with("# load check: "), "{text}");
+        assert!(
+            lines[n - 1].starts_with(
+                "# NOT VALID: export: 1 frames found the queue full; 0 written, 1 not written"
+            ),
+            "{text}"
+        );
+        // The header is every `#` line before the first row.
+        let header: Vec<&str> = lines
+            .iter()
+            .copied()
+            .take_while(|line| line.starts_with('#'))
+            .filter(|line| line.starts_with("# export: "))
+            .collect();
+        assert_eq!(header.len(), 4, "{text}");
+        assert!(header[0].starts_with("# export: sends numbered below 2 are written"));
+    }
+
+    #[test]
+    fn a_non_utf8_argument_is_not_echoed() {
+        let words = vec![
+            Ok("a".to_owned()),
+            Err(std::ffi::OsString::from("person-name")),
+        ];
+        let failure = utf8_words(words).err().unwrap();
+        let mut text = Vec::new();
+        failure.report(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.starts_with("replay_measure: argument 2 is not UTF-8\n"),
+            "{text}"
+        );
+        assert!(!text.contains("person-name"), "{text}");
+        let words = utf8_words(vec![Ok("a".to_owned()), Ok("b".to_owned())]);
+        assert_eq!(words.ok(), Some(vec!["a".to_owned(), "b".to_owned()]));
+    }
+
+    #[test]
+    fn the_reader_counts_lost_records_and_sends_past_the_limit() {
+        let mut seen = ExportSeen::default();
+        count_offer(&mut seen, Some(Offered::Queued), false);
+        count_offer(&mut seen, Some(Offered::Closed), false);
+        count_offer(&mut seen, Some(Offered::Full), false);
+        count_offer(&mut seen, Some(Offered::PastLimit), true);
+        // A record the ring lost: below the limit it is lost, at or past
+        // the limit it would not have been written anyway.
+        count_offer(&mut seen, None, false);
+        count_offer(&mut seen, None, true);
+        assert_eq!(
+            seen,
+            ExportSeen {
+                past_limit: 2,
+                full: 1,
+                lost: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unfinished_run_says_the_directory_may_hold_files() {
+        let text = |finished: Option<Finished>| {
+            let failure = Failure::Setup("the reader thread panicked".to_owned());
+            match unfinished(failure, finished.as_ref()) {
+                Failure::Setup(text) => text,
+                _ => panic!("not a set-up failure"),
+            }
+        };
+        let finished = |written, end| Some(Finished { written, end });
+        let bare = "the reader thread panicked";
+        assert_eq!(text(None), bare);
+        assert_eq!(text(finished(0, WriterEnd::Drained)), bare);
+        let warned = format!("{bare}{UNFINISHED}");
+        for (written, end) in [
+            (1, WriterEnd::Drained),
+            (0, WriterEnd::Failed(io::ErrorKind::StorageFull)),
+            (0, WriterEnd::Panicked),
+        ] {
+            assert_eq!(text(finished(written, end)), warned);
+        }
+        assert!(!UNFINISHED.contains('/'));
     }
 }
