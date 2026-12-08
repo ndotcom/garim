@@ -217,11 +217,18 @@ jobs:
       # step built (garim-app's tests run CARGO_BIN_EXE_garim-app) must
       # import none, and the fetched onnxruntime.dll, which does, is the
       # control that the check can see one. The script's tests run first.
+      # Before them, every pwsh step of ci.yml and release.yml is parsed, so
+      # a script that cannot parse (release.yml's first runs at release
+      # time) fails here on every pull request.
       - name: the host imports no Visual C++ runtime
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
+          ./scripts/check_pwsh_blocks_parse.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           ./scripts/test_check_no_vc_runtime.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not $env:GARIM_ONNXRUNTIME_TEST_LIBRARY) { throw 'GARIM_ONNXRUNTIME_TEST_LIBRARY is not set: the control cannot run' }
           if ($LASTEXITCODE -ne 0) { exit 1 }
           ./scripts/check_no_vc_runtime.ps1 target\debug\garim-app.exe -MustImport $env:GARIM_ONNXRUNTIME_TEST_LIBRARY
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -428,7 +435,7 @@ jobs:
           # switches, so only main's own set_var can have set them (the loader
           # refuses otherwise, garim_vision::runtime).
           $hostExe = 'target\debug\garim-app.exe'
-          if (-not (Test-Path $hostExe)) { throw "no $hostExe: the nextest step was expected to build it" }
+          if (-not (Test-Path $hostExe)) { throw "no ${hostExe}: the nextest step was expected to build it" }
           $hostRun = Measure-Trace 'host' {
             pwsh -NoProfile -NonInteractive -Command {
               Remove-Item Env:ORT_DISABLE_TELEMETRY, Env:ORT_RUNNING_UNIT_TESTS -ErrorAction SilentlyContinue
