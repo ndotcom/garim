@@ -3,9 +3,11 @@
 `garim-source.webp` is the app icon as the project's maintainer
 contributed it on 2026-12-08 (1932 x 1932, RGBA WebP, SHA-256
 2ea6987edcf3267fafdbbbf3cce70696b8af1d5e5e80f7ffc48cec0a3fd4ce6f).
-The maintainer made it in 2026 with OpenAI's image generation in
-ChatGPT and then retouched it by hand (blemishes removed). It is a
-generated image with human retouching, not a hand-drawn one.
+The maintainer made it in November 2026 with OpenAI's image generation
+in ChatGPT, on a personal ChatGPT Pro account. Its blemishes were then
+removed and it was saved at a higher resolution; the tool used for that
+is to be stated before this file is merged. It is a generated image,
+not a hand-drawn one.
 
 The maintainer contributes it to Garim under the project's licence,
 GPL-3.0-or-later. OpenAI's Terms of Use (effective 2026-01-01) assign
