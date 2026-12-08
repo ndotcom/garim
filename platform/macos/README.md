@@ -56,8 +56,10 @@ the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
 model in `Contents/Resources/models/face_landmarks_detector`, the licence files
 and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
-`Contents/Library/SystemExtensions`. It is assembled unsigned. The host
-bundle is what a release installs at `/Applications/Garim.app` (see
+`Contents/Library/SystemExtensions`. The bundle's icon is
+`Contents/Resources/Garim.icns`, the app icon (`assets/icon/`, see its
+`SOURCES.md`), named by `CFBundleIconFile`. It is assembled unsigned. The
+host bundle is what a release installs at `/Applications/Garim.app` (see
 "Release"). The tool bundle of `scripts/build.sh` is a development tool
 that shares the host bundle's identifier and the extension's identifier,
 so the two are never both installed for use. The target is not part of

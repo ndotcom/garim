@@ -155,9 +155,10 @@ extension_literal=$(tr -d '\r' <"$scripts/../CMakeLists.txt" |
 plutil -insert NSSystemExtensionUsageDescription -string "$extension_literal" "$extension_src/Contents/Info.plist"
 host_plist=$tmp/parts/Info.plist
 write_plist "$host_plist" me.netwalk.garim Garim 1
-# The host's two keys of HostApp/Info.plist.in that the extension does not carry.
+# The host's three keys of HostApp/Info.plist.in that the extension does not carry.
 plutil -insert LSApplicationCategoryType -string public.app-category.video "$host_plist"
 plutil -insert NSHumanReadableCopyright -string 'Fixture copyright line.' "$host_plist"
+plutil -insert CFBundleIconFile -string Garim "$host_plist"
 runtime_dir=$tmp/parts/runtime
 mkdir -p "$runtime_dir"
 cp "$bin/runtime" "$runtime_dir/libonnxruntime.dylib"
@@ -180,6 +181,8 @@ done
 printf '<html><body><p>%s</p></body></html>\n' "$page_mark" >"$good/Contents/Resources/licenses/THIRD_PARTY_LICENSES.html"
 printf '%s v0.0.1\n' "$repository_url" >"$good/Contents/Resources/licenses/SOURCE.txt"
 cp -R "$extension_src" "$good/Contents/Library/SystemExtensions/"
+# A stand-in for the app icon; the check reads only that it is there and not empty.
+echo 'fixture icon' >"$good/Contents/Resources/Garim.icns"
 # The extension's usage text, as bundle-host.sh sets it, and a fluent
 # directory holding it for check-bundle.sh --i18n.
 extension_text='Fixture extension text.'
@@ -1090,6 +1093,35 @@ else
     verdict "the_repository_url_is_the_workspaces_when_it_names_one (Cargo.toml names none)" 0
 fi
 
+# names_the_icon <plist template>: whether a line <key>CFBundleIconFile</key>
+# is followed by a line <string>Garim</string>, read by lines without their
+# carriage return and the indentation.
+names_the_icon() {
+    local line key=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        line=${line#"${line%%[![:space:]]*}"}
+        if ((key)); then
+            [[ $line == '<string>Garim</string>' ]] && return 0
+            key=0
+        fi
+        [[ $line != '<key>CFBundleIconFile</key>' ]] || key=1
+    done <"$1"
+    return 1
+}
+# The fixture writes its own plist, so the real template is read here (LF and
+# CRLF), and a copy without the key must be refused.
+host_template=$the_repository/platform/macos/HostApp/Info.plist.in
+sed $'s/$/\r/' "$host_template" >"$tmp/Info-crlf.plist.in"
+grep -v CFBundleIconFile "$host_template" >"$tmp/Info-without-icon.plist.in"
+status=0
+out=""
+for template in "$host_template" "$tmp/Info-crlf.plist.in"; do
+    names_the_icon "$template" || { status=999; out+="$template does not name the icon Garim"$'\n'; }
+done
+! names_the_icon "$tmp/Info-without-icon.plist.in" || { status=999; out+="a template without the key passed"$'\n'; }
+verdict the_plist_template_names_the_icon 0
+
 fresh a_missing_health_mask_licence_fails
 rm "$(licenses_of)/assets/covers/health-mask/LICENSE"
 run_check
@@ -1123,6 +1155,22 @@ plutil -replace LSApplicationCategoryType -string public.app-category.utilities 
 run_check
 verdict a_category_other_than_video_fails 1 \
     'check-bundle: plist: LSApplicationCategoryType is not public.app-category.video'
+
+fresh a_missing_icon_fails
+rm "$app/Contents/Resources/Garim.icns"
+run_check
+verdict "a_missing_icon_fails (absent)" 1 'check-bundle: layout: Contents/Resources/Garim.icns is missing or empty'
+: >"$app/Contents/Resources/Garim.icns"
+run_check
+verdict "a_missing_icon_fails (empty)" 1 'check-bundle: layout: Contents/Resources/Garim.icns is missing or empty'
+
+fresh an_icon_key_other_than_garim_fails
+plutil -replace CFBundleIconFile -string Garim.icns "$app/Contents/Info.plist"
+run_check
+verdict "an_icon_key_other_than_garim_fails (another value)" 1 'check-bundle: plist: CFBundleIconFile is not Garim'
+plutil -remove CFBundleIconFile "$app/Contents/Info.plist"
+run_check
+verdict "an_icon_key_other_than_garim_fails (missing)" 1 'check-bundle: plist: CFBundleIconFile is not Garim'
 
 # A pin: stapling a bundle writes its ticket to Contents/CodeResources, and
 # no layout rule may refuse that file.
@@ -1230,6 +1278,11 @@ for model in yunet face_landmarks_detector; do
     cmp -s "$repository/models/$model/MODEL_CARD.md" "$with_page/models/$model/MODEL_CARD.md" || status=999
 done
 verdict bundle_host_copies_the_model_cards 0
+
+status=0
+out=""
+cmp -s "$repository/assets/icon/Garim.icns" "$tmp/with-page/HostBundle/Garim.app/Contents/Resources/Garim.icns" || status=999
+verdict bundle_host_copies_the_icon 0
 
 mkdir -p "$tmp/parts/a-directory"
 : >"$tmp/parts/empty.html"

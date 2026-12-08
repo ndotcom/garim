@@ -381,9 +381,11 @@ impl Pipeline {
     /// camera frame given apart from `limits.capture_timeout`, which stays
     /// the bound in capture time of the gap rule and the back-offs, the
     /// pause after a capture error, and the start check. For tests that
-    /// must meet no capture timeout they did not publish themselves; the
-    /// product starts its loops through [`Pipeline::start`]. Fails as
-    /// `start` does; `frame_wait` itself is not checked.
+    /// must meet no capture timeout they did not publish themselves, and
+    /// for the replay tool's lockstep mode, which hands frames over only
+    /// as fast as the loop finishes them; the product starts its loops
+    /// through [`Pipeline::start`]. Fails as `start` does; `frame_wait`
+    /// itself is not checked.
     #[doc(hidden)]
     #[expect(
         clippy::too_many_arguments,

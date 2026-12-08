@@ -91,6 +91,10 @@ write_plist "$contents/Info.plist" me.netwalk.garim Garim
 plutil -insert LSApplicationCategoryType -string public.app-category.video "$contents/Info.plist"
 plutil -insert NSHumanReadableCopyright -string 'Fixture copyright line.' "$contents/Info.plist"
 plutil -insert NSCameraUsageDescription -string 'Fixture camera text.' "$contents/Info.plist"
+# The app icon the check requires: named by CFBundleIconFile, not empty.
+plutil -insert CFBundleIconFile -string Garim "$contents/Info.plist"
+mkdir -p "$contents/Resources"
+echo 'not an icon: a fixture for release-test.sh' >"$contents/Resources/Garim.icns"
 write_plist "$ext/Contents/Info.plist" "$extension_name" "$extension_name"
 plutil -insert NSSystemExtensionUsageDescription -string 'Fixture extension text.' "$ext/Contents/Info.plist"
 cp "$bin/main" "$contents/MacOS/Garim"
