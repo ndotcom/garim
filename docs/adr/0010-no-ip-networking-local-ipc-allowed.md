@@ -315,8 +315,21 @@ ADR says.
 The Windows setup program (ADR-0027) may make ONE kind of request:
 
 - to Microsoft's documented address for the C++ runtime of the machine's
-  architecture (`https://aka.ms/vc14/vc_redist.x64.exe` or `.arm64.exe`,
-  which redirect within Microsoft's hosts), and to nothing else;
+  architecture (`https://aka.ms/vc14/vc_redist.x64.exe` or `.arm64.exe`).
+  What that one request causes on the wire, as the maintainer approved
+  it on 2026-12-08 ("응 승인"): Setup sends one HTTPS request to the
+  address shown and follows Microsoft's redirect; Windows' proxy settings
+  apply, which may include looking up a proxy script on the local
+  network; certificate checks may contact the certificate issuers'
+  servers; Microsoft's installer and Windows' own protections act as for
+  any download. Measured on the Windows 11 ARM64 guest (build 26300,
+  2026-12-08, three runs with proxy auto-detection on, off, and with warm
+  caches, packets matched to the Setup process): Setup contacted `aka.ms`
+  (two redirects) and `download.visualstudio.microsoft.com`, both on port
+  443, and nothing else; no proxy-script look-up and no revocation host
+  were seen there (that network answers no proxy auto-discovery, and the
+  revocation cache could not be cleared), so the sentence is the upper
+  bound and that list the observed case;
 - only when Setup's runtime check has failed;
 - only after the user pressed the button that says so, with the address
   visible and a sentence that the software is Microsoft's under Microsoft's
@@ -325,11 +338,26 @@ The Windows setup program (ADR-0027) may make ONE kind of request:
 - sending nothing but the request itself (no identifier, no machine or user
   data; the engine's user-agent string names Setup, and is made generic if
   the engine allows);
-- the downloaded file is run (elevated, quietly) only when its Authenticode
-  signature verifies with Microsoft as the signer; otherwise it is deleted
-  and nothing is run;
-- any failure (offline, a proxy, a bad signature, a non-zero exit) falls
-  back to the sentence and the address, and changes nothing.
+- the downloaded file is run (elevated, with Microsoft's `/passive`: its
+  own progress window, asking nothing) only when it is Microsoft's
+  redistributable by four tests together: the Authenticode policy passes
+  with no network retrieval; the chain ends in Microsoft's 2011
+  application root (Windows' Microsoft-root chain policy with its
+  application-root flag); the signer's name is exactly "Microsoft
+  Corporation"; and the file's version resource says it is the Visual C++
+  redistributable, at least as new as the runtime Garim needs. Measured
+  on the guest: the first test alone also passes files of other signers;
+  the second, without its flag, rejects the real package. No issuer's
+  name is pinned (a shipped installer cannot be updated). The file is
+  never verified or run where it was downloaded (Setup's temporary
+  directory lies under the user's own Temp): it is copied into a fresh
+  directory only administrators can write and verified and run there
+  (ADR-0027). Otherwise nothing is run;
+- any failure (offline, a proxy, a file that is not Microsoft's, a
+  non-zero exit) falls back to the sentence and the address. Setup
+  installs nothing of Garim's then; what Microsoft's installer did, it
+  did (it writes its own log, and an exit that asks for a restart has
+  already changed the system).
 
 Garim conveys nothing of Microsoft's by this: the user's machine fetches
 Microsoft's package from Microsoft, as when the user does it by hand.

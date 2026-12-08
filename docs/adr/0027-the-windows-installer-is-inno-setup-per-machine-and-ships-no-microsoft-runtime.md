@@ -77,9 +77,27 @@ signing. What the installer does:
   amendment (never in a silent run; any failure falls back to the
   sentence). The host itself links the C runtime statically (#499), so
   only that one library needs the installed runtime.
-- **Setup starts no program**: an elevated Setup cannot reliably start one
-  as the signed-in user. A Start-menu entry; the last page says to open
-  Garim from there.
+- **Setup starts no program of Garim's**: an elevated Setup cannot
+  reliably start one as the signed-in user. A Start-menu entry; the last
+  page says to open Garim from there. Setup runs `regsvr32`, and, only
+  after the user's press on the page for it, Microsoft's runtime installer
+  (ADR-0010's amendment). For that it creates `C:\Program Files\Garim
+  Setup <16 random hex digits>` (only administrators write there; checked
+  by the same rules as Program Files), copies the downloaded file into it
+  through an open, checked handle (a regular disk file, one hard link, at
+  most 64 MB, the size read), verifies and runs it there, and removes the
+  directory before it goes on or gives up. A Setup that is KILLED in
+  between leaves that directory (Microsoft's package, readable and not
+  changeable by users); no later Setup sweeps it, and the README says to
+  remove it by hand. Inno Setup's own run directory `is-<random>.tmp` is
+  likewise never swept by a later Setup (`jrsoftware/issrc` at
+  `is-6_7_1`, `Projects/Src/SetupLdrAndSetup.InstFunc.pas` L176, read by
+  the Windows lane); the difference: Inno's lies in the user's Temp, which
+  Windows' clean-up clears, and this one in Program Files. What this
+  claims and no more: the file Setup RUNS was verified where the
+  signed-in user cannot write; it does not claim that an elevated Setup
+  is safe against every program of the same user (Inno Setup itself
+  starts from the user's Temp).
 - **In use: refuse, name, never close.** Setup and the uninstaller probe
   the host and each filter with an open for write that shares everything,
   the probe Chromium's installer uses (`chromium/chromium`,
@@ -123,7 +141,14 @@ signing. What the installer does:
   command is `/SILENT` without `/SUPPRESSMSGBOXES`; a box there would
   hang a deployment tool). The
   refusal sentence, names included, is written by the engine into a log
-  the caller asked for.
+  the caller asked for. Garim names at most three programs and says "and
+  others", cuts a name at 60 characters and leaves services out, where
+  Inno Setup's own list (`Setup.WizardForm.pas` L2084-2091) and Git for
+  Windows' page show every holder, uncut, services included: one line of
+  sentence holds three; a name is another program's text; "close its
+  windows" does not fit a service, and on ARM64 Windows lists its
+  translation service beside every x86 holder
+  (`platform/windows/installer/README.md`).
 - **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
   `runtime-missing`, `downgrade`, `in-use`, `close-applications`) in a log the caller asked for;
   1 on the wrong machine; 4 or 5 for a failure while installing. No log
