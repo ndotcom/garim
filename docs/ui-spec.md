@@ -35,8 +35,12 @@ behaviour are in section 10 and need ADRs.
 3. **Notice** (a strip in the window and the tray icon): a meeting app is using the normal camera.
 4. **Settings**: one screen, with **About** (the maker's note) behind
    its last row.
-5. **Help**: a screen of the main window with bundled pages, opened from
-   the main window or the tray menu; Garim opens no web address for it.
+5. **Help**: a screen of the main window, opened from the main window or
+   the tray menu; Garim opens no web address for it. In 0.1.0 it is ONE
+   page of headed sections (about eight short answers; each section can
+   be addressed, so that a button elsewhere may later open Help at a
+   section; none does in 0.1.0); there is no list of pages and no
+   keyboard shortcut for it.
    (Entered by the coordinator on 2026-12-08 under the maintainer's
    delegation; wording to be reviewed by them.)
 
@@ -375,7 +379,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   absent on Linux with PipeWire too.
   Without step 2 there is one screen and no progress bar.
 - Steps 1 and 2 are required and replace the preview and the controls;
-  the top bar keeps Settings and Close.
+  the top bar keeps Settings, Help and Close (the person stuck at a
+  step is the one who needs Help; Back returns to the step, as from
+  Settings).
 - Step 3 is optional and replaces nothing. It is one sentence in the
   preview's strip ("회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요" /
   "Choose Garim Camera in your meeting app's camera settings"), with the
@@ -457,8 +463,8 @@ under the maintainer's delegation; wording to be reviewed by them):
   steps 1 and 2 while the system has the driver step and Garim Camera
   is not listed.
   (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
-- "Where do I choose?" comes with Help: its page on choosing the camera
-  also says which camera to choose in a browser.
+- "Where do I choose?" comes with Help: its section on choosing the
+  camera also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no
   self-test after an install and registers nothing; the self-test and
   the registration of what starts Garim on demand (ADR-0012) belong to
@@ -475,13 +481,13 @@ under the maintainer's delegation; wording to be reviewed by them):
 | Situation | Text (ko) | Action |
 | --- | --- | --- |
 | macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 열기 |
-| 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
+| 30 s after install, nothing connected (not in 0.1.0: the guide strip of step 3 already says to choose Garim Camera, Help's section on a missing Garim Camera holds this sentence, and a timed row needs its own design: when "after install" starts, what "nothing connected" means while no app is open; entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
 | Camera permission off | section 4's permission panel itself; the setup view does not repeat it | 카메라 설정 열기 |
 | No face for 3 s in preview (not in 0.1.0: the row's own strip already explains the picture; entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
 | First window close after setup (once) (not in 0.1.0: "once" would need a second stored key) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
 
-앱별 위치 보기 and 추가 설치 안내 open a page of Help. There is no row for a
+앱별 위치 보기 and 추가 설치 안내 open Help at a section (not in 0.1.0, with their rows). There is no row for a
 cancelled Windows prompt or a missing administrator right: on Windows the
 installer registers Garim Camera, and nothing in the app installs it
 (4.1). (Entered by the coordinator on 2026-12-08 under the maintainer's
