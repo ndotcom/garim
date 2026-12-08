@@ -55,7 +55,7 @@ the real releases page; a replayed old one can hide an update. Linux shows the a
 사이트를 묻는지를 알 수 있어요." (English: "Pressing this asks GitHub once whether a newer version
 exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and
 the network's name service can see which site is asked.") Results: "최신 버전이에요" ("You have the latest
-version"), "새 버전 <x.y.z>이 나왔어요" ("Version <x.y.z> is available") with "릴리스 페이지 열기"
+version"), "새 버전이 나왔어요: <x.y.z> (<date>)" ("A new version is available: <x.y.z> (<date>)") with "릴리스 페이지 열기"
 ("Open the releases page"), "확인하지 못했어요" ("Could not check"). (All wording to be reviewed by
 the maintainer.) Every attempt passes one function, `may_check(trigger) -> bool`, true only for a press.
 
