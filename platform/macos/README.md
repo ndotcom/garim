@@ -51,7 +51,8 @@ Beside the tool bundle above, the CMake target `GarimHostBundle` assembles
 the host's bundle in ADR-0019's layout: the cargo-built host as
 `Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
 the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
-model in `Contents/Resources/models/face_landmarks_detector`, the licence files in
+model in `Contents/Resources/models/face_landmarks_detector`, the licence files
+and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
 `Contents/Library/SystemExtensions`. It is assembled unsigned, and it is
 not what is installed today; that is still `build/Release/Garim.app`. The
@@ -81,6 +82,62 @@ input's path and SHA-256. `check-bundle.sh` prints one
 line per violation and exits 1. A fresh build directory is configured by
 `scripts/build.sh` first, which sets the deployment target; the `cmake`
 line above only adds the two paths. The plist carries no window keys yet.
+
+Two inputs of a release are not made by this build, and a development
+bundle may go without them: the licence page `THIRD_PARTY_LICENSES.html`
+(rendered by `cargo about` from `about.hbs`), given as
+`-DGARIM_THIRD_PARTY_LICENCES=<file>`, and the line of
+`Contents/Resources/licenses/SOURCE.txt`, given as
+`-DGARIM_SOURCE="<repository URL> <tag or full commit id>"`, which names where
+Garim's own source for this build is (GPL-3.0 section 6): the tag
+`v<version>` for a release, the full commit id for a build without a tag.
+The source of the bundled ONNX Runtime library is a separate matter; its
+licence files travel in `Contents/Resources/licenses/onnxruntime/`.
+`GARIM_SOURCE` reaches `bundle-host.sh` through Xcode's script phase, which
+expands `$(...)`, so the value is a URL and a tag or commit id, nothing
+else. `check-bundle.sh` checks both files when they are there and, with
+`--release`, fails when either is missing: the page must hold the sentence
+`about.hbs` writes and `</html>`, and not the template's `{{#each` (a
+template not rendered);
+`SOURCE.txt` must be exactly one line, with its newline, naming
+`https://github.com/ndotcom/garim` and `v` followed by the bundle's
+`CFBundleShortVersionString`. Without `--release` a full commit id is
+accepted in place of the tag.
+
+The plist files the app under `public.app-category.video`
+(`LSApplicationCategoryType`, Apple's
+[documentation](https://developer.apple.com/documentation/bundleresources/information-property-list/lsapplicationcategorytype)).
+VLC sets that value
+([`share/Info.plist.in` L39-40](https://github.com/videolan/vlc/blob/eb7f7c5513569e3a41cd0e6ee8e0d4dc3e98cf9b/share/Info.plist.in#L39-L40))
+and so does IINA
+([`iina.xcodeproj/project.pbxproj` L2914](https://github.com/iina/iina/blob/4b7494c1104e2abaecc3957fe38a0a0661b719af/iina.xcodeproj/project.pbxproj#L2914));
+OBS sets no category at
+[d6101e1a8a38447f10eddc434c30f347ea827452](https://github.com/obsproject/obs-studio/tree/d6101e1a8a38447f10eddc434c30f347ea827452)
+(none in `frontend/cmake/macos/Info.plist.in`, `frontend/cmake/os-macos.cmake`
+or `cmake/macos/*.cmake`).
+
+It carries the line `Copyright © 2026 the Garim contributors. GPL-3.0-or-later.`
+(`NSHumanReadableCopyright`, Apple's
+[documentation](https://developer.apple.com/documentation/bundleresources/information-property-list/nshumanreadablecopyright)).
+The year is fixed text, because a release is a tagged, reproducible input
+and a year taken from the build's clock would make the same tag give
+different bundles (VLC and OBS generate theirs at build time); it is
+updated by hand in `HostApp/Info.plist.in` with the first release of a
+year. Comparable apps word theirs as "Copyright © 2017-2026
+Collider LI, et al. Released under GPLv3." (IINA,
+[`iina.xcodeproj/project.pbxproj` L2915](https://github.com/iina/iina/blob/4b7494c1104e2abaecc3957fe38a0a0661b719af/iina.xcodeproj/project.pbxproj#L2915),
+on three lines), "Copyright (c) @COPYRIGHT_YEARS@ VLC authors and VideoLAN"
+(VLC,
+[`share/Info.plist.in` L67](https://github.com/videolan/vlc/blob/eb7f7c5513569e3a41cd0e6ee8e0d4dc3e98cf9b/share/Info.plist.in#L67)),
+"(c) 2012-${CURRENT_YEAR} Lain Bailey" (OBS,
+[`cmake/macos/helpers.cmake` L68](https://github.com/obsproject/obs-studio/blob/d6101e1a8a38447f10eddc434c30f347ea827452/cmake/macos/helpers.cmake#L68)),
+"Copyright © 2019-2026 Ryan Hanson. All rights reserved." (Rectangle,
+[`Rectangle/Info.plist` L39](https://github.com/rxhanson/Rectangle/blob/99bfa5487867cea10961594d59a051359b0cc195/Rectangle/Info.plist#L39))
+and "Copyright (c) 2020 Objective-See. All rights reserved." (LuLu,
+[`LuLu/App/Info.plist` L28](https://github.com/objective-see/LuLu/blob/e6ebfb9a26bd7bf64e2eda4eeccbd0d0da871025/LuLu/App/Info.plist#L28)).
+Garim's line follows IINA's form (the © sign, the holders, then the
+licence) with a single year, and names its holders as VLC does, as the
+project's authors rather than one person or company.
 
 The bundle's plist declares macOS 14.0 (`GARIM_HOST_MINIMUM_SYSTEM_VERSION`
 in `CMakeLists.txt`), set apart from the deployment target the Swift code

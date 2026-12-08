@@ -4,7 +4,10 @@
 <!-- The host bundle's plist (ADR-0019), filled by CMake's configure_file.
      The camera usage description is not in this template:
      scripts/bundle-host.sh sets it from i18n/<language>/macos.ftl when the
-     bundle is assembled. -->
+     bundle is assembled. LSApplicationCategoryType and
+     NSHumanReadableCopyright are fixed texts in every language: a category
+     identifier and a legal line (its year is updated by hand for a later
+     year's release). -->
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
@@ -23,9 +26,13 @@
     <string>@GARIM_MARKETING_VERSION@</string>
     <key>CFBundleVersion</key>
     <string>@GARIM_BUILD_NUMBER@</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.video</string>
     <key>LSMinimumSystemVersion</key>
     <string>@GARIM_HOST_MINIMUM_SYSTEM_VERSION@</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 the Garim contributors. GPL-3.0-or-later.</string>
 </dict>
 </plist>

@@ -83,6 +83,20 @@ set_target_properties(Garim PROPERTIES
 # built.
 set(GARIM_HOST_EXECUTABLE "" CACHE FILEPATH "the cargo-built host (garim-app) for GarimHostBundle")
 set(GARIM_ONNXRUNTIME_DIR "" CACHE PATH "a directory with libonnxruntime.dylib, LICENSE and ThirdPartyNotices.txt")
+# A release's two inputs that are not built here: the licence page made from
+# about.hbs, and the SOURCE.txt line "<repository URL> <tag or full commit
+# id>". Both may stay empty for a development bundle; check-bundle.sh
+# --release requires them. Each is passed only when set, because
+# bundle-host.sh refuses an empty value.
+set(GARIM_THIRD_PARTY_LICENCES "" CACHE FILEPATH "THIRD_PARTY_LICENSES.html for GarimHostBundle (check-bundle.sh --release requires it)")
+set(GARIM_SOURCE "" CACHE STRING "the SOURCE.txt line of GarimHostBundle: <repository URL> <tag or full commit id>")
+set(_garim_release_inputs "")
+if(NOT GARIM_THIRD_PARTY_LICENCES STREQUAL "")
+  list(APPEND _garim_release_inputs --third-party-licences "${GARIM_THIRD_PARTY_LICENCES}")
+endif()
+if(NOT GARIM_SOURCE STREQUAL "")
+  list(APPEND _garim_release_inputs --source "${GARIM_SOURCE}")
+endif()
 # The host bundle holds the ONNX Runtime library, built for macOS 14.0;
 # Garim's own Swift code is compiled for the deployment target, which may be
 # lower.
@@ -94,6 +108,7 @@ add_custom_target(GarimHostBundle
           --runtime-dir "${GARIM_ONNXRUNTIME_DIR}"
           --extension "$<TARGET_BUNDLE_DIR:CameraExtension>"
           --plist "${CMAKE_BINARY_DIR}/HostApp/Info.plist"
+          ${_garim_release_inputs}
           --out "${CMAKE_BINARY_DIR}/HostBundle"
   VERBATIM)
 add_dependencies(GarimHostBundle CameraExtension)
