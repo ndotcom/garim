@@ -49,3 +49,7 @@ installer-runtime-busy = 다른 설치가 진행 중이었거나 Microsoft 설�
 installer-runtime-failed = 런타임을 내려받거나 설치하지 못했어요. 위 주소에서 직접 설치한 뒤에 설치를 눌러 주세요.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-runtime-still-missing = 아직 런타임이 설치되지 않았어요. 위의 버튼을 누르거나 위 주소에서 직접 설치한 뒤에 설치를 눌러 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-still-missing-manual = 아직 런타임이 설치되지 않았어요. 위 주소에서 직접 설치한 뒤에 설치를 눌러 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-missing-page = 가림을 쓰려면 Microsoft Visual C++ 런타임이 필요해요. Microsoft가 만든 무료 구성 요소인데, 이 컴퓨터에는 아직 없거나 오래된 버전이 있어요. 컴퓨터마다 한 번만 설치하면 돼요.

@@ -387,13 +387,13 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_twenty_two_messages_each' {
+Test-Case 'the_real_fluent_files_produce_twenty_four_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
         $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 22 $own.Count "$language messages"
+        Assert-Equal 24 $own.Count "$language messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
             Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
         }
@@ -717,7 +717,7 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
     foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs',
-        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly') {
+        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
     Assert-True ($testLines -ge 7) "the probe, record, own-session, tmp, run-directory and outcome lines are found ($testLines lines)"
@@ -875,10 +875,14 @@ Test-Case 'the_signature_rule_holds_its_four_parts' {
             'WTD_CACHE_ONLY_URL_RETRIEVAL = $1000;', 'WTD_REVOKE_NONE = 0;', 'WTD_UI_NONE = 2;',
             'Data.ProviderFlags := WTD_CACHE_ONLY_URL_RETRIEVAL;', 'Data.RevocationChecks := WTD_REVOKE_NONE;',
             'CERT_CHAIN_POLICY_MICROSOFT_ROOT = 7;', 'MicrosoftApplicationRoot = $00020000;', 'Para.Flags := MicrosoftApplicationRoot;',
-            "MicrosoftSigner = 'Microsoft Corporation';", 'if Name <> MicrosoftSigner then',
+            "MicrosoftSigner = 'Microsoft Corporation';", 'if Name <> ExpectedSignerName then',
             "ProductNamePrefix = 'Microsoft Visual C++ ';")) {
         Assert-True (@($lines | Where-Object { $_.Trim() -ceq $needed }).Count -eq 1) "garim.iss lacks: $needed"
     }
+    # In a release build the expected signer is Microsoft's name.
+    $expected = Get-IssFunction $lines 'function ExpectedSignerName: String;'
+    $assignments = @($expected | Where-Object { $_ -match ':=' })
+    Assert-True ($assignments[0] -ceq 'Result := MicrosoftSigner;') "ExpectedSignerName starts from MicrosoftSigner: $($assignments[0])"
     $identity = Get-IssFunction $lines 'function IsTheRedistributable(const Path: String): Boolean;'
     foreach ($needed in @("if Copy(Name, 1, Length(ProductNamePrefix)) <> ProductNamePrefix then",
             "else if Pos(Lowercase(' Redistributable (' + RuntimeArchName + ')'), Lowercase(Name)) = 0 then",
@@ -926,21 +930,47 @@ Test-Case 'the_press_always_leaves_the_page_usable' {
     Assert-Equal 'finally|RuntimeBusy := False;|ApplyRuntimePageState;|end;|end;' ($press[($press.Count - 5)..($press.Count - 1)] -join '|') 'the body ends with the finally'
     Assert-Equal 1 @($press | Where-Object { $_ -eq 'finally' }).Count 'one finally'
     Assert-True (@($press | Where-Object { $_ -ceq 'if not RunCopyVerified then begin' }).Count -eq 1) 'a second press reuses a verified copy'
+    # A press after the runtime has appeared makes no request.
+    $installed = [Array]::IndexOf($press, 'if RuntimeIsInstalled then begin')
+    $download = @(for ($i = 0; $i -lt $press.Count; $i++) { if ($press[$i] -match '\bDownloadRuntime\b') { $i } })
+    Assert-True ($installed -gt 0 -and $download.Count -eq 1 -and $installed -lt $download[0]) 'the press checks the runtime before it downloads'
     $next = Get-IssFunction $lines 'function NextButtonClick(CurPageID: Integer): Boolean;'
     $busy = [Array]::IndexOf($next, 'if RuntimeBusy then begin')
     $page = [Array]::IndexOf($next, 'if (RuntimePage = nil) or (CurPageID <> RuntimePage.ID) then')
     Assert-True ($page -gt 0 -and $busy -eq $page + 2) 'Next on the page tests RuntimeBusy before anything else'
     $deinitialize = Get-IssFunction $lines 'procedure DeinitializeSetup;'
-    Assert-True ($deinitialize -contains 'RemoveRunDir;') 'DeinitializeSetup removes the run directory'
+    Assert-True ($deinitialize -contains 'RemoveRunDirAtEnd;') 'DeinitializeSetup removes the run directory'
+    # A failed removal is not forgotten: RunDir is cleared only on success.
+    $remove = Get-IssFunction $lines 'procedure RemoveRunDir;'
+    Assert-Equal 'if DelTree(RunDir, True, True, True) then|RunDir := ''''' `
+        (@($remove | Where-Object { $_ -match 'DelTree|RunDir :=' }) -join '|') 'RemoveRunDir forgets only a removed directory'
+    Assert-True ($remove[2] -ceq 'RunCopyVerified := False;') 'every removal clears the verified flag first'
+    $atEnd = Get-IssFunction $lines 'procedure RemoveRunDirAtEnd;'
+    foreach ($needed in 'DelayDeleteFile(RunDirFile, 13);', 'RestartReplace(RunDirFile, '''');', 'RestartReplace(RunDir, '''');') {
+        Assert-True ($atEnd -ccontains $needed) "RemoveRunDirAtEnd lacks: $needed"
+    }
+    # Install pressed with the runtime missing: the button while it works,
+    # the address alone after a failed press.
+    $choice = @($next | Where-Object { $_ -match 'RuntimeButtonEnabled|CustomMessage' })
+    Assert-Equal 'if RuntimeButtonEnabled then|SetRuntimeStatus(CustomMessage(''RuntimeStillMissing''))|SetRuntimeStatus(CustomMessage(''RuntimeStillMissingManual''));' `
+        ($choice -join '|') 'the sentence follows the button'
+    $page = Get-IssFunction $lines 'procedure CreateRuntimePage;'
+    Assert-True ($page -ccontains 'Sentence := NewPageLabel(0, CustomMessage(''RuntimeMissingPage''));') 'the page opens with its own sentence'
     Assert-True ($next -contains 'RemoveRunDir') 'Next leaving the page removes the run directory'
 }
 
 Test-Case 'the_runtime_page_is_offered_only_in_a_window' {
     $lines = Get-IssLines
     $wizard = Get-IssFunction $lines 'procedure InitializeWizard;'
-    Assert-Equal 'CreateRuntimeControls;|if WizardSilent then|Exit;|Refusal(Token, True);|if Token = ''runtime-missing'' then|CreateRuntimePage;' `
-        (@($wizard | Where-Object { $_ -notmatch '^(begin|end;|var|Token: String;|procedure )' }) -join '|') 'InitializeWizard'
+    Assert-Equal 'if WizardSilent then|Exit;|if RuntimePageWanted then|CreateRuntimePage;|end;' `
+        ($wizard[($wizard.Count - 5)..($wizard.Count - 1)] -join '|') 'InitializeWizard ends with the silent short-cut, then the page'
+    # Offered only when the runtime is the one reason among the refusals
+    # that do not wait.
+    $wanted = Get-IssFunction $lines 'function RuntimePageWanted: Boolean;'
+    Assert-Equal 'Refusal(Token, True);|Result := (Token = ''runtime-missing'') and not IsDowngrade(Installed);' `
+        (@($wanted | Where-Object { $_ -match '^(Refusal|Result)' }) -join '|') 'RuntimePageWanted'
     Assert-Equal 'InitializeWizard' ((Get-FunctionsWith $lines '\bCreateRuntimePage;') -join ',') 'the page is made only there'
+    Assert-True (@($lines | Where-Object { $_.Trim() -ceq 'if IsDowngrade(Installed) then begin' }).Count -eq 1) 'Refusal asks the same downgrade check'
     Assert-True (@($lines | Where-Object { $_.Trim() -ceq 'Result := Refusal(RefusalToken, False);' }).Count -eq 1) 'PrepareToInstall checks everything, loudly'
 }
 
@@ -981,6 +1011,27 @@ Test-Case 'no_code_line_begins_with_a_bracket' {
     Assert-True ($code -gt 0) 'a [Code] section'
     for ($i = $code + 1; $i -lt $lines.Count; $i++) {
         Assert-True ($lines[$i] -notmatch '^\s*\[') "garim.iss:$($i + 1) begins with [: $($lines[$i])"
+    }
+}
+
+Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
+    # The names are joined here so that this file does not hold them.
+    $fetchers = @(('Invoke-' + 'WebRequest'), ('Invoke-' + 'RestMethod'), ('Start-' + 'BitsTransfer'), ('cu' + 'rl'), ('Web' + 'Client'))
+    # The loopback listener; the two permalinks, named for comparison; a
+    # reserved name that never resolves (RFC 2606), given to package.ps1 as
+    # the source address; and the usage text's placeholder.
+    $allowed = @('https://aka.ms/vc14/vc_redist.x64.exe', 'https://aka.ms/vc14/vc_redist.arm64.exe', 'https://example.invalid/garim', 'https://...')
+    foreach ($name in 'installer.tests.ps1', 'installer_scripts.tests.ps1', 'listener.ps1') {
+        $lines = Read-SourceLines (Join-Path $PSScriptRoot $name)
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            foreach ($word in $fetchers) {
+                Assert-True ($lines[$i] -notmatch "(?i)\b$([regex]::Escape($word))\b") "${name}:$($i + 1) holds ${word}: $($lines[$i])"
+            }
+            foreach ($address in [regex]::Matches($lines[$i], '(?i)\bhttps?://[^''"\s<>]*')) {
+                $ok = $address.Value.StartsWith('http://127.0.0.1:') -or $allowed -contains $address.Value
+                Assert-True $ok "${name}:$($i + 1) holds the address $($address.Value)"
+            }
+        }
     }
 }
 
@@ -1051,7 +1102,8 @@ Test-Case 'every_custom_message_the_script_reads_is_generated' {
     }
     foreach ($name in 'InUseGarim', 'InUseNamed', 'InUseNamedMore', 'InUseOtherAccount', 'InUseGeneric', 'RuntimeMissing',
         'RuntimeDownloadButton', 'RuntimeDownloadNote', 'RuntimeDownloading', 'RuntimeInstalling', 'RuntimeDone',
-        'RuntimeDoneRestart', 'RuntimeInstallerBusy', 'RuntimeFailed', 'RuntimeStillMissing') {
+        'RuntimeDoneRestart', 'RuntimeInstallerBusy', 'RuntimeFailed', 'RuntimeStillMissing', 'RuntimeStillMissingManual',
+        'RuntimeMissingPage') {
         Assert-True ($used -contains $name) "garim.iss does not read $name"
     }
 }

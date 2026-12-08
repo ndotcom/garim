@@ -17,8 +17,9 @@
 ;                     Manager reports, point the runtime's download at an
 ;                     address of their own, stand in for the exit code of
 ;                     Microsoft's installer, run the rule for Microsoft's
-;                     package on a file of their choice, and adds log lines
-;                     of their own
+;                     package on a file of their choice, compare the
+;                     signer's name with another (never the root), and
+;                     adds log lines of their own
 ; and names the output with ISCC's /F.
 ;
 ; What it does: installs into C:\Program Files\Garim and nowhere else,
@@ -1288,6 +1289,13 @@ begin
   end;
 end;
 
+// Whether a higher version of Garim is installed; Installed is its version.
+function IsDowngrade(var Installed: String): Boolean;
+begin
+  Result := RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Installed) and
+    VersionIsHigher(Installed, '{#AppVersion}');
+end;
+
 // The sentence and token of the first reason to install nothing, or ''.
 // Each is logged as "garim-refusal: <token>" with details that name no
 // user or path; only in-use names programs, those of the user's own
@@ -1342,8 +1350,7 @@ begin
   end;
   if Quiet then
     Exit;
-  if RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Installed) and
-     VersionIsHigher(Installed, '{#AppVersion}') then begin
+  if IsDowngrade(Installed) then begin
     Token := 'downgrade';
     Log('garim-refusal: downgrade (installed ' + Installed + ', this is {#AppVersion})');
     Result := CustomMessage('Downgrade');
@@ -1358,6 +1365,19 @@ begin
     Result := HolderSentence(Holders);
     Log('garim-holders: ' + Holders);
   end;
+end;
+
+// Whether the runtime page is to be offered, a silent run aside: the
+// runtime is the only reason to refuse among close-applications, dir, acl,
+// runtime-missing and downgrade (a machine that will be refused anyway is
+// not first sent to install Microsoft's runtime). The in-use probe, which
+// waits, is not asked: what holds a file can change before the install.
+function RuntimePageWanted: Boolean;
+var
+  Token, Installed: String;
+begin
+  Refusal(Token, True);
+  Result := (Token = 'runtime-missing') and not IsDowngrade(Installed);
 end;
 
 // --- The address ---
@@ -1412,13 +1432,50 @@ end;
 // directory is never swept by a later Setup (it is named "is-" and a
 // random part, SetupLdrAndSetup.InstFunc.pas L176 at tag is-6_7_1, and
 // nothing in its source enumerates one left behind).
+// When the removal fails (a program holds the file open: users may read
+// it), RunDir is kept, so that the next call, at the latest the one in
+// DeinitializeSetup, tries again.
 procedure RemoveRunDir;
 begin
   RunCopyVerified := False;
   if RunDir = '' then
     Exit;
-  if not DelTree(RunDir, True, True, True) then
-    Log('garim-runtime-copy: the run directory could not be removed');
+  if DelTree(RunDir, True, True, True) then
+    RunDir := ''
+  else
+    Log('garim-runtime-copy: the run directory could not be removed yet');
+end;
+
+// The last removal, when Setup ends: RemoveRunDir; if the file is still
+// held, a few delayed tries of the file (DelayDeleteFile, 250 ms apart,
+// SetupLdrAndSetup.InstFunc.pas L251-266 at tag is-6_7_1), then the
+// directory again; if it still stands, the file and then the directory are
+// marked for deletion at the next restart. That is how Inno Setup's own
+// uninstaller handles a file in use (Setup.UninstallLog.pas L625-642 and
+// L273-283: RestartReplace with an empty second name, which becomes
+// MoveFileEx with no new name and MOVEFILE_DELAY_UNTIL_REBOOT,
+// Setup.RedirFunc.pas L414-417 and Setup.InstFunc.pas L228-248; then the
+// directory the same way). Microsoft, "MoveFileExW": "If lpExistingFileName
+// refers to a directory, the system removes the directory at restart only
+// if the directory is empty"; the file is registered first. This needs an
+// administrator, which Setup is.
+procedure RemoveRunDirAtEnd;
+begin
+  RemoveRunDir;
+  if RunDir = '' then
+    Exit;
+  DelayDeleteFile(RunDirFile, 13);
+  RemoveRunDir;
+  if RunDir = '' then
+    Exit;
+  try
+    if FileExists(RunDirFile) then
+      RestartReplace(RunDirFile, '');
+    RestartReplace(RunDir, '');
+    Log('garim-runtime-copy: the run directory is removed at the next restart');
+  except
+    Log('garim-runtime-copy: the run directory could not be removed or marked for removal');
+  end;
   RunDir := '';
 end;
 
@@ -1432,6 +1489,13 @@ function MakeRunDir: String;
 var
   Path: String;
 begin
+  // One run directory at a time: one that could not be removed yet is
+  // tried again, and kept track of, rather than forgotten.
+  RemoveRunDir;
+  if RunDir <> '' then begin
+    Result := 'an earlier run directory could not be removed yet';
+    Exit;
+  end;
   Path := ExpandConstant('{commonpf64}') + '\' + RunDirPrefix +
     Format('%.4x%.4x%.4x%.4x', [Random($10000), Random($10000), Random($10000), Random($10000)]);
   if not CreateDirectoryW(Path, 0) then begin
@@ -1571,6 +1635,24 @@ end;
 
 // --- Microsoft's runtime package: is it Microsoft's redistributable? ---
 
+// The display name the signer must have: Microsoft Corporation.
+function ExpectedSignerName: String;
+#ifdef TestHooks
+var
+  Hooked: String;
+#endif
+begin
+  Result := MicrosoftSigner;
+#ifdef TestHooks
+  // Test builds only: ExpectedSigner replaces the name, so that a test can
+  // see a file refused for its signer's name. It cannot make a file pass
+  // that does not chain to Microsoft's 2011 application root: the chain
+  // test runs first and is not hooked.
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ExpectedSigner', Hooked) then
+    Result := Hooked;
+#endif
+end;
+
 // Why the verified signer of the state is not Microsoft's, or '': the
 // signer's chain ends in Microsoft's 2011 application root, and the
 // signer's display name is exactly Microsoft Corporation. Both read from
@@ -1615,7 +1697,7 @@ begin
   else
     Name := '';
   // The signer's name is another party's text: compared, never logged.
-  if Name <> MicrosoftSigner then
+  if Name <> ExpectedSignerName then
     Result := 'not-microsoft (the signer is not Microsoft Corporation)'
   else
     Result := '';
@@ -1784,6 +1866,15 @@ end;
 // there; Setup.DownloadFileFunc.pas raises on an HTTP status outside 2xx,
 // L245-249, and on a size that does not match, L476-479). The file lands
 // in {tmp}. Called only from the runtime page's button.
+// What the engine sends: for each file added to the page one GET, with
+// the redirects it follows (Setup.DownloadFileFunc.pas L155-180, the GET
+// at L173); no size or date request (those, HEAD at L537, are made only by
+// DownloadTemporaryFileSize and DownloadTemporaryFileDate, which this
+// script does not call). The user agent is the constant "Inno Setup
+// 6.7.1" (L117-121, Shared.Struct.pas L19-20), which a script cannot
+// change. An Authorization header is added only for a user name and
+// password (L164-170), which Add with an address that holds none never
+// gives; this script adds no header.
 function DownloadRuntime: Boolean;
 begin
   Result := False;
@@ -1930,17 +2021,24 @@ begin
     try
       RuntimeBusy := True;
       RuntimeButtonEnabled := False;
-      if not RunCopyVerified then begin
-        SetRuntimeStatus(CustomMessage('RuntimeDownloading'));
-        // Inno Setup compiles "and" to stop at the first False
-        // (Compiler.ScriptCompiler.pas L478 at tag is-6_7_1).
-        if DownloadRuntime and CopyIntoRunDir(ExpandConstant('{tmp}') + '\' + RuntimeFileName) then
-          RunCopyVerified := RuntimeIsMicrosofts(RunDirFile);
+      // A runtime installed meanwhile (by hand, or by another program)
+      // needs no request.
+      if RuntimeIsInstalled then begin
+        RemoveRunDir;
+        RuntimeStatus := CustomMessage('RuntimeDone');
+      end else begin
+        if not RunCopyVerified then begin
+          SetRuntimeStatus(CustomMessage('RuntimeDownloading'));
+          // Inno Setup compiles "and" to stop at the first False
+          // (Compiler.ScriptCompiler.pas L478 at tag is-6_7_1).
+          if DownloadRuntime and CopyIntoRunDir(ExpandConstant('{tmp}') + '\' + RuntimeFileName) then
+            RunCopyVerified := RuntimeIsMicrosofts(RunDirFile);
+        end;
+        if RunCopyVerified then
+          InstallVerifiedRuntime
+        else
+          RuntimeFailed;
       end;
-      if RunCopyVerified then
-        InstallVerifiedRuntime
-      else
-        RuntimeFailed;
     except
       Log('garim-runtime-install: stopped by an error in the script');
       RuntimeFailed;
@@ -1974,7 +2072,7 @@ var
 begin
   RuntimePage := CreateCustomPage(wpWelcome, SetupMessage(msgWizardPreparing), '');
   DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), '', nil);
-  Sentence := NewPageLabel(0, CustomMessage('RuntimeMissing'));
+  Sentence := NewPageLabel(0, CustomMessage('RuntimeMissingPage'));
   Address := NewAddressEdit(RuntimePage.Surface);
   Address.Top := Sentence.Top + Sentence.Height + ScaleY(8);
   Address.Width := RuntimePage.SurfaceWidth;
@@ -2037,20 +2135,23 @@ begin
 #endif
 end;
 
-// The runtime page is offered once, decided here: only in a run with a
-// window, and only when the first reason to refuse would be
-// runtime-missing (a directory that will be refused is not first sent to
-// install Microsoft's runtime). PrepareToInstall asks again in every run,
-// so no run installs Garim without the runtime.
+// The runtime page is offered once, decided here (RuntimePageWanted), only
+// in a run with a window. PrepareToInstall asks again in every run, so no
+// run installs Garim without the runtime.
 procedure InitializeWizard;
-var
-  Token: String;
 begin
   CreateRuntimeControls;
+#ifdef TestHooks
+  // Test builds only: what the decision is, also in a silent run, which
+  // never shows the page, so the tests can see it.
+  if RuntimePageWanted then
+    Log('garim-test-runtime-page: offered')
+  else
+    Log('garim-test-runtime-page: not-offered');
+#endif
   if WizardSilent then
     Exit;
-  Refusal(Token, True);
-  if Token = 'runtime-missing' then
+  if RuntimePageWanted then
     CreateRuntimePage;
 end;
 
@@ -2069,7 +2170,12 @@ begin
   if RuntimeIsInstalled then
     RemoveRunDir
   else begin
-    SetRuntimeStatus(CustomMessage('RuntimeStillMissing'));
+    // While the button can be pressed it is offered; after a failed press
+    // only the address is.
+    if RuntimeButtonEnabled then
+      SetRuntimeStatus(CustomMessage('RuntimeStillMissing'))
+    else
+      SetRuntimeStatus(CustomMessage('RuntimeStillMissingManual'));
     Result := False;
   end;
 end;
@@ -2183,7 +2289,7 @@ end;
 procedure DeinitializeSetup;
 begin
   // Also after Cancel or the close box.
-  RemoveRunDir;
+  RemoveRunDirAtEnd;
   if CopyStarted and not UninstallKeyAtStart and not RegKeyExists(HKLM64, UninstallKey) then begin
     RemoveOwnCameraKeys(HKLM32, '32-bit');
     RemoveOwnCameraKeys(HKLM64, '64-bit');

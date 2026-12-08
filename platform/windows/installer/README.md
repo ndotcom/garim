@@ -28,10 +28,12 @@ each test removes every trace of Garim first), from an elevated shell:
    at the repository's root.
 3. Run the three lines above, with `-OutDir <dir>` and `-OnnxRuntime <dir>`
    (or `GARIM_INSTALLER_ORT_DIR`); the other paths default to where the
-   builds put their output. By hand, `-Only RuntimeOnRunner` only prints
-   the Microsoft C++ runtime's registry keys: installing Microsoft's package
-   or planting a key, which nothing undoes, happens only on a CI runner. A
-   machine without the runtime needs Microsoft's package installed first.
+   builds put their output. `-Only RuntimeOnRunner` prints the Microsoft
+   C++ runtime's registry keys and fails when the machine's architecture
+   has no key of 14.40 or later
+   (`HKLM\SOFTWARE\[Wow6432Node\]Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>`):
+   the tests need a machine, or a runner image, with Microsoft's C++
+   runtime installed. No test installs it, and no test downloads anything.
 
 ## Running Setup without a window
 
@@ -84,18 +86,21 @@ directory, the registration and the uninstall entry stay.
 
 ## Microsoft's C++ runtime: the button
 
-When Microsoft's Visual C++ runtime is missing or too old, a Setup run with
-a window whose first reason to refuse would be `runtime-missing` shows a
-page of its own before anything is installed: the sentence that the
-runtime is missing, Microsoft's address
+When Microsoft's Visual C++ runtime is missing or too old, and nothing
+else would refuse the run (a command line that asks to close programs, a
+given directory, a directory with foreign rules, a newer Garim installed),
+a Setup run with a window shows a page of its own before anything is
+installed: the sentence that the runtime is missing, Microsoft's address
 (`https://aka.ms/vc14/vc_redist.x64.exe` or `.arm64.exe`, as text), a
 button "Download and install" with a sentence that this is Microsoft's
 software under Microsoft's terms, and a status line. The page's Install
 button goes on only when the runtime check passes; until then it says to
-use the button or the address. A run that would be refused for another
-reason first (`close-applications`, `dir`, `acl`) is not offered the
-button. `PrepareToInstall` checks everything again in every run, so no run
-installs Garim without the runtime.
+use the button or the address, or, after a failed press, the address
+alone. A press after the runtime has appeared (installed by hand while
+the page was open) says so and downloads nothing. Whether a program holds
+Garim's files is not asked before the page: that refusal can still come
+at the install. `PrepareToInstall` checks everything again in every run,
+so no run installs Garim without the runtime.
 
 **A silent run never downloads.** `/SILENT` and `/VERYSILENT` never show
 the page and refuse with `runtime-missing` (exit 7) as before. Install
@@ -110,15 +115,25 @@ checks may contact the certificate issuers' servers; Microsoft's
 installer and Windows' own protections act as for any download."
 Measured on Windows 11 ARM64 (build 26300): `aka.ms` (two redirects) and
 `download.visualstudio.microsoft.com`, both on port 443, and nothing else.
-The request carries nothing of the user's; Inno Setup's user agent names
-Inno Setup. The download runs on Inno Setup's own download page, whose
-Stop button ends it. Checking the signature contacts nothing.
+Inno Setup sends one GET for the address and follows its redirects; it
+asks for no size or date first. The request carries nothing of the
+user's: the user agent is Inno Setup's constant `Inno Setup 6.7.1`, which
+a script cannot change, and the script adds no header and no credentials.
+The download runs on Inno Setup's own download page, whose Stop button
+ends it. The downloaded file stays in Setup's own temporary directory
+until Setup ends; a Setup that is killed leaves it there, in Inno Setup's
+`is-*.tmp` directory in the user's Temp. The signature check is asked to
+make no network contact (no revocation check, and retrieval from the
+local cache only, the two settings Microsoft documents for that); that
+it makes none was not measured with an emptied cache.
 
 **What is run, and from where.** The file is never checked or run where
 it was downloaded (Setup's temporary directory lies in the user's own
 Temp). Setup opens it once, sharing reading only, and refuses it unless it
 is a regular file on a disk with one link, no larger than 64 MB, at the
-path it was downloaded to; then it creates
+path it was downloaded to (a Temp on a drive made with `subst` gives
+another path, so the copy is refused there and the page falls back to the
+address); then it creates
 `C:\Program Files\Garim Setup <16 random hex digits>`, checks that
 directory as it checks `C:\Program Files\Garim`, and copies the file into
 it through that one open handle. Only administrators can write there. The
@@ -153,14 +168,16 @@ Setup is safe against every program of the same user (Inno Setup itself
 starts from the user's Temp).
 
 **After Microsoft's installer** (its exit codes are Windows Installer's)
-Setup checks the runtime again, and goes on only if that check passes:
+Setup checks the runtime again, and goes on only if that check passes,
+whatever the code: a failure code with the runtime present goes on (with
+Install), and a success code without it does not.
 
 | Exit code | The page says |
 | --- | --- |
 | 0, or 1638 (another version is already installed) | The runtime is installed; press Install. |
 | 3010 (a restart is needed), 1641 | The same, and restart Windows before you open Garim. Setup restarts nothing. |
 | 1618 (another installation is running), 1602 (Microsoft's window was closed) | Wait and press the button again: the same verified copy is run again, with no second download. |
-| any other, or the runtime check still fails | The automatic way did not work: install the runtime from the address, then press Install. The button stays off. |
+| any other, or the runtime check fails after any code | The automatic way did not work: install the runtime from the address, then press Install. The button stays off. Install still goes on if the runtime is there by then. |
 
 Any failure (offline, a proxy, a file that is not Microsoft's, a non-zero
 exit) leaves the page as it was, with the address and a line saying so.
@@ -172,10 +189,17 @@ Windows' Installed apps removes it.
 **The run directory.** It is removed when Microsoft's installer has
 finished (kept only after 1618 or 1602, for the next press), when the
 page is left, and when Setup ends, Cancel and the close box included. A
-Setup that is killed in between leaves it:
+removal that fails (another program holds the file open: users may read
+it) is tried again, at the latest when Setup ends; then Setup tries
+deleting the file a few more times over about three seconds, and if the
+file is still held it marks the file and the directory for deletion at
+the next restart of Windows (as Inno Setup's uninstaller does with a file
+in use) and logs that. So the directory stays only when Setup is killed,
+or when another program holds the file open as Setup ends (then until the
+next restart, or until it is removed by hand):
 `C:\Program Files\Garim Setup ` followed by 16 hex digits, holding
 Microsoft's package, readable and not changeable by users. No later Setup
-and no uninstaller removes it (Inno Setup's own run directory in the
+and no uninstaller looks for it (Inno Setup's own run directory in the
 user's Temp is not swept by a later Setup either; that one Windows'
 clean-up can clear, this one it cannot). Remove it by hand, from an
 elevated prompt, when no Setup is running:
@@ -193,23 +217,34 @@ page, and the hosted runners cannot drive an elevated Setup's window. CI
 runs the test build with its `VerifyOnly` value, which makes Setup copy a
 file into a run directory and apply the same four tests to it, then end
 without starting it: an unsigned program and Inno Setup's compiler
-(another publisher) are refused, a Microsoft redistributable already on
+(another publisher) are refused; a Microsoft redistributable already on
 the runner (under `C:\ProgramData\Package Cache`) is accepted when one is
-there, and a file signed as "Microsoft Corporation" under a test root is
-refused for its root. That last test adds the test root to the machine's
-trusted roots and removes it again, and runs only on a CI runner
-(`GITHUB_ACTIONS` is `true`), never by hand. CI also checks the run
-directory's rules, `{tmp}`'s rules (the user may read and execute,
-nothing more), the page's answer to each exit code (the test build's
-`RuntimeInstallerExitCode` stands in for Microsoft's installer), and that
-a silent run with the download pointed at a local listener never connects.
+there, is refused for its signer's name when the test build's
+`ExpectedSigner` value names someone else (that value changes only the
+name compared, never the root), and one of another architecture is
+refused; a hard link, an empty file, a file over 64 MB and a symbolic
+link are refused before any run directory is made; and a file signed as
+"Microsoft Corporation" under a test root is refused for its root. That
+last test adds the test root to the machine's trusted roots and removes
+it again (a failed removal fails it), and runs only on a runner GitHub
+hosts (`GITHUB_ACTIONS` is `true` and `RUNNER_ENVIRONMENT` is
+`github-hosted`), which is discarded after the job; never by hand, never on
+a self-hosted runner. CI also checks the run directory's rules, `{tmp}`'s
+rules (the user may read and execute, nothing more), the page's answer
+to each exit code (the test build's `RuntimeInstallerExitCode` stands in
+for Microsoft's installer), when the page would be offered (the runtime
+missing alone: yes; with a newer Garim installed or a refused directory:
+no), and that a run with `/VERYSILENT` or `/SILENT` and the download
+pointed at a local listener never connects.
 Run by hand on a test machine without the runtime, before a release: the
 press, the download, Microsoft's installer, Setup going on; offline; a
 standard user elevating with an administrator's credentials; Install and
 the close box dead while Microsoft's installer runs; a second press after
 1602 and after 1618; a failed press leaving the page usable; a planted or
 hard-linked file at the download path refused and the run directory gone
-afterwards; the run directory's rules under an elevation through the UAC
+afterwards; the run directory's file held open by another program as
+Setup ends, then gone after a restart; the run directory's rules under an
+elevation through the UAC
 prompt; whether a fresh Windows holds "Microsoft Root Certificate
 Authority 2011" in its root store.
 

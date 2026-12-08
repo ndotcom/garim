@@ -64,6 +64,8 @@ $InstallerMessageNames = [ordered]@{
     'installer-runtime-busy'             = 'RuntimeInstallerBusy'
     'installer-runtime-failed'           = 'RuntimeFailed'
     'installer-runtime-still-missing'    = 'RuntimeStillMissing'
+    'installer-runtime-still-missing-manual' = 'RuntimeStillMissingManual'
+    'installer-runtime-missing-page'     = 'RuntimeMissingPage'
 }
 
 $PreprocessorKeys = @('installer-registration-failed')

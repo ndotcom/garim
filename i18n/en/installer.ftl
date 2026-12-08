@@ -50,3 +50,7 @@ installer-runtime-busy = Another installation was running, or Microsoft's instal
 installer-runtime-failed = The runtime could not be downloaded or installed. Install it yourself from the address above, then press Install.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-runtime-still-missing = The runtime is not installed yet. Use the button above, or install it yourself from the address above, then press Install.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-still-missing-manual = The runtime is not installed yet. Install it yourself from the address above, then press Install.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-missing-page = Garim needs the Microsoft Visual C++ runtime, a free component made by Microsoft that this computer does not have yet, or has an older version of. It is installed once per computer.
