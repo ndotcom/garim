@@ -93,6 +93,7 @@ mod tests {
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
+    use crate::window::setup_view::SETUP_IDS;
     use std::collections::BTreeSet;
 
     const WEIGHTS: [Weight; 3] = [Weight::Regular, Weight::Medium, Weight::Bold];
@@ -207,14 +208,21 @@ mod tests {
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
     /// line, every string of the window's frame, of its controls, of
-    /// Settings and of About, the two Settings messages that take a
-    /// camera's name (`Strings::with_camera_name`, with an ASCII name and a
-    /// Korean one), and every tray string (the refused Quit's as
+    /// Settings, of About and of the setup view, the two Settings messages
+    /// that take a camera's name (`Strings::with_camera_name`, with an
+    /// ASCII name and a Korean one), and every tray string (the refused Quit's as
     /// `Strings::quit_refused` formats it, with the name `Zoom` and without
     /// a name).
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
-        let plain = [START_IDS, WINDOW_IDS, CONTROLS_IDS, SETTINGS_IDS, ABOUT_IDS];
+        let plain = [
+            START_IDS,
+            WINDOW_IDS,
+            CONTROLS_IDS,
+            SETTINGS_IDS,
+            ABOUT_IDS,
+            SETUP_IDS,
+        ];
         for ids in plain {
             texts.extend(ids.iter().map(|id| (*id, strings.label(id))));
         }
@@ -277,6 +285,7 @@ mod tests {
             .chain(SETTINGS_IDS)
             .chain(SETTINGS_NAME_IDS)
             .chain(ABOUT_IDS)
+            .chain(SETUP_IDS)
             .copied()
             .collect();
         let locales = [Locale::En, Locale::Ko, Locale::Pseudo];
