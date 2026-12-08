@@ -54,6 +54,7 @@ Exit codes:
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
 | 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
+| 2 | In a run with a window, the user left the runtime page (below) with Cancel, before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -115,6 +116,13 @@ checks may contact the certificate issuers' servers; Microsoft's
 installer and Windows' own protections act as for any download."
 Measured on Windows 11 ARM64 (build 26300): `aka.ms` (two redirects) and
 `download.visualstudio.microsoft.com`, both on port 443, and nothing else.
+On the same machine, on 2026-12-08, the button of a release Setup was
+pressed by hand: the press through to Setup going on; Microsoft's window
+cancelled (exit 1602) and a second press; a blocked download; and a close
+sent to Setup's window while Microsoft's installer ran, which did nothing
+and was not acted on later. Setup's process contacted `aka.ms` and
+`download.visualstudio.microsoft.com` on port 443 and nothing else, and
+nothing at the second press.
 Inno Setup sends one GET for the address and follows its redirects; it
 asks for no size or date first. The request carries nothing of the
 user's: the user agent is Inno Setup's constant `Inno Setup 6.7.1`, which
@@ -187,10 +195,14 @@ already changed the system. The uninstaller leaves Microsoft's runtime;
 Windows' Installed apps removes it.
 
 **The run directory.** It is removed when Microsoft's installer has
-finished (kept only after 1618 or 1602, for the next press), when the
-page is left, and when Setup ends, Cancel and the close box included. A
-removal that fails (another program holds the file open: users may read
-it) is tried again, at the latest when Setup ends; then Setup tries
+ended (kept only after 1618 or 1602, for the next press); if the file is
+still held at that moment, as it was for a moment after the installer's
+exit in two runs of four on Windows 11 ARM64, a moment later (Setup tries
+again for about a second), and otherwise at the latest when Setup goes
+on or ends, Cancel and the close box included. A removal that succeeds
+after one that failed logs `garim-runtime-copy: the run directory is
+removed`. A removal that fails (another program holds the file open:
+users may read it) is tried again, at the latest when Setup ends; then Setup tries
 deleting the file a few more times over about three seconds, and if the
 file is still held it marks the file and the directory for deletion at
 the next restart of Windows (as Inno Setup's uninstaller does with a file
@@ -364,9 +376,10 @@ and exits with 1.
 - A machine whose Microsoft C++ runtime wrote no registry key (installed by a
   means other than Microsoft's package) is refused until Microsoft's package
   is installed.
-- On Windows on ARM the `arm64` runtime key is required; whether Microsoft's
-  x64 package alone writes it has not been seen, so such a machine is told to
-  install the ARM64 package.
+- On Windows on ARM the `arm64` runtime key is required. A key does not
+  prove that its own architecture's package is installed: on Windows 11
+  ARM64 build 26300 (one machine, 2026-12-08) Microsoft's x64 package had
+  written the `arm64` key, and the Arm64 package writes the `x64` key too.
 - A first install that fails removes Garim Camera's registration from a
   registry view only when it names this installation's filter; a
   registration naming another file (one a developer made with

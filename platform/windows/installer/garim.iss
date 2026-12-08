@@ -330,6 +330,9 @@ var
   // the copy in it passed every test of the rule.
   RunDir: String;
   RunCopyVerified: Boolean;
+  // A removal of RunDir has failed and none has succeeded since, so the
+  // log says when one does.
+  RunDirRemovalFailed: Boolean;
 
 // Setup is a 32-bit program, so pointers are Cardinal.
 function GetNamedSecurityInfoW(ObjectName: String; ObjectType: Integer; SecurityInfo: Cardinal;
@@ -1440,10 +1443,30 @@ begin
   RunCopyVerified := False;
   if RunDir = '' then
     Exit;
-  if DelTree(RunDir, True, True, True) then
-    RunDir := ''
-  else
+  if DelTree(RunDir, True, True, True) then begin
+    RunDir := '';
+    if RunDirRemovalFailed then
+      Log('garim-runtime-copy: the run directory is removed');
+    RunDirRemovalFailed := False;
+  end else begin
     Log('garim-runtime-copy: the run directory could not be removed yet');
+    RunDirRemovalFailed := True;
+  end;
+end;
+
+// The removal right after Microsoft's installer has ended: something
+// (Microsoft's bundle finishing, a scanner) can hold the file for moments
+// after the exit (seen on Windows 11 ARM64 in two runs of four), so a held
+// file gets about a second (DelayDeleteFile: four tries, 250 ms apart,
+// SetupLdrAndSetup.InstFunc.pas L251-266 at tag is-6_7_1) before the later
+// removals (Next, the end of Setup) are left to it.
+procedure RemoveRunDirAfterInstaller;
+begin
+  RemoveRunDir;
+  if RunDir = '' then
+    Exit;
+  DelayDeleteFile(RunDirFile, 4);
+  RemoveRunDir;
 end;
 
 // The last removal, when Setup ends: RemoveRunDir; if the file is still
@@ -2001,10 +2024,11 @@ begin
   if Outcome = 'again' then begin
     RuntimeButtonEnabled := True;
     RuntimeStatus := CustomMessage('RuntimeInstallerBusy');
-  end else if Outcome = 'failed' then
-    RuntimeFailed
-  else begin
-    RemoveRunDir;
+  end else if Outcome = 'failed' then begin
+    RemoveRunDirAfterInstaller;
+    RuntimeFailed;
+  end else begin
+    RemoveRunDirAfterInstaller;
     if Outcome = 'done-restart' then
       RuntimeStatus := CustomMessage('RuntimeDoneRestart')
     else

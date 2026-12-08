@@ -951,9 +951,19 @@ Test-Case 'the_press_always_leaves_the_page_usable' {
     Assert-True ($deinitialize -contains 'RemoveRunDirAtEnd;') 'DeinitializeSetup removes the run directory'
     # A failed removal is not forgotten: RunDir is cleared only on success.
     $remove = Get-IssFunction $lines 'procedure RemoveRunDir;'
-    Assert-Equal 'if DelTree(RunDir, True, True, True) then|RunDir := ''''' `
+    Assert-Equal 'if DelTree(RunDir, True, True, True) then begin|RunDir := '''';' `
         (@($remove | Where-Object { $_ -match 'DelTree|RunDir :=' }) -join '|') 'RemoveRunDir forgets only a removed directory'
     Assert-True ($remove[2] -ceq 'RunCopyVerified := False;') 'every removal clears the verified flag first'
+    # A removal that succeeds after a failed one says so, so a log never
+    # ends on a failure for a directory that is gone.
+    Assert-True ($remove -ccontains "Log('garim-runtime-copy: the run directory is removed');") 'a later removal is logged'
+    # Right after Microsoft's installer: a second chance of about a second.
+    $after = Get-IssFunction $lines 'procedure RemoveRunDirAfterInstaller;'
+    Assert-Equal 'RemoveRunDir;|DelayDeleteFile(RunDirFile, 4);|RemoveRunDir;' `
+        (@($after | Where-Object { $_ -match '^(RemoveRunDir|DelayDeleteFile)' }) -join '|') 'RemoveRunDirAfterInstaller'
+    $installs = Get-IssFunction $lines 'procedure InstallVerifiedRuntime;'
+    Assert-Equal 2 @($installs | Where-Object { $_ -ceq 'RemoveRunDirAfterInstaller;' }).Count 'both endings after the installer get the second chance'
+    Assert-Equal 0 @($installs | Where-Object { $_ -ceq 'RemoveRunDir;' }).Count 'no plain removal right after the installer'
     $atEnd = Get-IssFunction $lines 'procedure RemoveRunDirAtEnd;'
     foreach ($needed in 'DelayDeleteFile(RunDirFile, 13);', 'RestartReplace(RunDirFile, '''');', 'RestartReplace(RunDir, '''');') {
         Assert-True ($atEnd -ccontains $needed) "RemoveRunDirAtEnd lacks: $needed"
