@@ -11597,6 +11597,100 @@ fn the_region_shows_its_ring_only_for_keyboard_focus() {
     );
 }
 
+/// A press and release of `pressed` with `modifiers`, in one pass.
+fn key_with(pressed: Key, modifiers: egui::Modifiers) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|down| Event::Key {
+            key: pressed,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers,
+        })
+        .collect()
+}
+
+/// Help in the pseudo-locale on Windows with its region focused by Tab;
+/// the first heading's top there.
+fn help_focused() -> (egui::Context, App, f32) {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let title = app.strings.label(help_view::TITLE_ID);
+    tab_to(&ctx, &mut app, &title);
+    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    (ctx, app, top)
+}
+
+#[test]
+fn a_modified_arrow_does_not_scroll_help() {
+    let (ctx, mut app, top) = help_focused();
+    for modifiers in [egui::Modifiers::SHIFT, CMD] {
+        let tree = key_then_settle(&ctx, &mut app, key_with(Key::ArrowDown, modifiers));
+        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{modifiers:?}");
+    }
+}
+
+#[test]
+fn left_and_right_keep_the_focus_on_the_help_region() {
+    let (ctx, mut app, top) = help_focused();
+    let title = app.strings.label(help_view::TITLE_ID);
+    for pressed in [Key::ArrowLeft, Key::ArrowRight] {
+        let tree = key_then_settle(&ctx, &mut app, key(pressed));
+        assert_eq!(focused_name(&tree), Some(title.clone()), "{pressed:?}");
+        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{pressed:?}");
+    }
+}
+
+/// Each paragraph's node lies inside the region's node, as the headings'.
+#[test]
+fn the_help_region_contains_its_paragraphs() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let tree = pass_of(&ctx, &mut app);
+    let (region, _) = help_region(&tree, &app);
+    let parent_of = |child: NodeId| {
+        tree.ids
+            .iter()
+            .zip(&tree.nodes)
+            .find(|(_, node)| node.children().contains(&child))
+            .map(|(id, _)| *id)
+    };
+    for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+        let text = app.strings.label(id);
+        let at = tree.nodes.iter().position(|node| shows(node, &text));
+        let mut at = tree.ids[at.unwrap_or_else(|| panic!("no {id}"))];
+        let mut reached = false;
+        while let Some(parent) = parent_of(at) {
+            if parent == region {
+                reached = true;
+                break;
+            }
+            at = parent;
+        }
+        assert!(reached, "{id} is not inside the region");
+    }
+}
+
+/// With the region focused, the refused Quit's dialog opens and settles;
+/// Page Down then scrolls nothing behind it.
+#[test]
+fn keys_under_the_refusal_do_not_scroll_help() {
+    let mut run = reading();
+    run.app.strings = Strings::for_system(Locale::Pseudo, run.app.system);
+    run.app.set_screen(&run.ctx, Screen::Help);
+    pass_of(&run.ctx, &mut run.app);
+    let title = run.app.strings.label(help_view::TITLE_ID);
+    tab_to(&run.ctx, &mut run.app, &title);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    let top = help_heading(&tree, &run.app, 0).top();
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    for _ in 0..2 {
+        let tree = key_then_settle(&run.ctx, &mut run.app, key(Key::PageDown));
+        assert_eq!(help_heading(&tree, &run.app, 0).top(), top);
+    }
+}
+
 #[test]
 fn tab_from_the_help_region_returns_to_the_bar() {
     for system in SYSTEMS {

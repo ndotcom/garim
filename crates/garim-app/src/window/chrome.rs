@@ -424,24 +424,25 @@ fn gear(painter: &Painter, centre: Pos2, stroke: Stroke) {
 }
 
 /// The Help mark, an own drawing: a question mark in a circle of radius
-/// 8, inside the 18-pt box. The round button with a question mark is the
+/// 7, inside the 18-pt box (a stroked circle at the gear's outer radius of
+/// 8 looks heavier than the gear). The round button with a question mark is the
 /// help button's look Apple's AppKit documents
 /// (`NSButton.BezelStyle.helpButton`), which people know opens help. The
-/// mark is a hook (an arc of radius 2.5 from its left end over the top and
+/// mark is a hook (an arc of radius 2.2 from its left end over the top and
 /// round to the lower right) running into a short stem, and a dot below.
 fn question(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    painter.circle_stroke(centre, 8.0, stroke);
-    let hook_centre = centre + vec2(0.0, -2.0);
+    painter.circle_stroke(centre, 7.0, stroke);
+    let hook_centre = centre + vec2(0.0, -1.75);
     let (from, to) = (std::f32::consts::PI, 2.25 * std::f32::consts::PI);
     let mut path: Vec<Pos2> = (0..=8_u8)
         .map(|step| {
             let angle = from + (to - from) * f32::from(step) / 8.0;
-            hook_centre + 2.5 * vec2(angle.cos(), angle.sin())
+            hook_centre + 2.2 * vec2(angle.cos(), angle.sin())
         })
         .collect();
-    path.push(centre + vec2(0.0, 1.5));
+    path.push(centre + vec2(0.0, 1.3));
     painter.line(path, stroke);
-    painter.circle_filled(centre + vec2(0.0, 4.25), 1.0, stroke.color);
+    painter.circle_filled(centre + vec2(0.0, 3.7), 0.9, stroke.color);
 }
 
 /// The back arrow, an own drawing: a 14-pt shaft pointing to the leading

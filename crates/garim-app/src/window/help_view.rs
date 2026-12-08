@@ -29,8 +29,10 @@ use crate::window::about_view::{ROW, header, padded, text};
 use crate::window::group::{focus_ring, keyboard_mark, pointer_acted_in};
 use crate::window::settings_view::warning_strip;
 
-/// One step of an arrow key, in points: Chromium's step for an arrow
-/// press (`kPixelsPerLineStep`), about two lines of the page's text.
+/// One line step, in points: Chromium's `kPixelsPerLineStep`
+/// (`cc/input/scroll_utils.h`). The page step, the visible height less the
+/// same 40, follows the overlap of that file's `CalculatePageStep`, so a
+/// reader keeps their place across a page.
 const LINE: f32 = 40.0;
 
 /// A scroll to an end: more than any page can be tall, finite so that no
@@ -189,6 +191,7 @@ impl Scroll {
     /// content down, towards the top of the page) when `visible` points of
     /// the page show.
     fn delta(self, visible: f32) -> f32 {
+        // At least a line, so a very short area still moves.
         let page = (visible - LINE).max(LINE);
         self.lines * LINE + self.pages * page + self.end * TO_AN_END
     }

@@ -1383,12 +1383,12 @@ mod tests {
         ),
         (
             "help-grey-1",
-            "Garim Camera가 내보낼 화면이 아직 없으면 회색 화면이 나가요.",
-            "When Garim Camera has no picture to send yet, it sends a grey one.",
+            "가림이 보낼 수 있는 화면이 없으면 Garim Camera로 회색 화면이 나가요.",
+            "When Garim has no picture it can send, Garim Camera sends a grey one.",
         ),
         (
             "help-grey-2",
-            "가림이 켜져 있는지 확인하고, 가림 창을 열어서 화면에 적힌 상태를 확인해 주세요.",
+            "가림이 실행 중인지 보고, 가림 창을 열어 지금 상태를 확인해 주세요.",
             "Check that Garim is running, then open its window and read the state it shows.",
         ),
         (
@@ -1434,7 +1434,7 @@ mod tests {
         ("help-stop-title", "영상을 끄려면", "Stopping video"),
         (
             "help-stop-1",
-            "회의 앱의 비디오 끄기 버튼을 써 주세요.",
+            "회의 앱에 있는 비디오 끄기 버튼을 눌러 주세요.",
             "Use the meeting app's own stop-video button.",
         ),
         (
@@ -1444,7 +1444,7 @@ mod tests {
         ),
         (
             "help-exam-1",
-            "시험 감독 프로그램은 가상 카메라를 받아들이지 않을 수 있고, 가상 카메라를 쓰는 것을 규정 위반으로 볼 수도 있어요. 가림은 그런 프로그램에서 동작한다고 약속하지 않아요.",
+            "시험 감독 프로그램은 가상 카메라를 받아들이지 않을 수 있고, 가상 카메라를 쓰는 것을 규정 위반으로 볼 수도 있어요. 그런 프로그램에서 가림이 동작한다고 보장하지는 않아요.",
             "Exam and proctoring software may refuse virtual cameras, and may treat using one as breaking its rules. Garim does not promise to work with such software.",
         ),
     ];

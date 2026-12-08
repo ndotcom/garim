@@ -19,7 +19,7 @@ help-missing-1 = Quit the meeting app completely and open it again.
 # draft (help): not yet confirmed by the maintainer
 help-grey-title = Others see only a grey picture
 # draft (help): not yet confirmed by the maintainer
-help-grey-1 = When Garim Camera has no picture to send yet, it sends a grey one.
+help-grey-1 = When Garim has no picture it can send, Garim Camera sends a grey one.
 # draft (help): not yet confirmed by the maintainer
 help-grey-2 = Check that Garim is running, then open its window and read the state it shows.
 # draft (help): not yet confirmed by the maintainer
