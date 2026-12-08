@@ -22,7 +22,7 @@ use proptest::prelude::*;
 
 use super::{
     EYE_START, FM_KEEP, FM_START, LEFT_EYE, MOUTH_LEFT, MOUTH_RIGHT, Measures, N_FLOOR, N_START,
-    NOSE_TIP, RIGHT_EYE, Readiness, SCORE_MIN, YAW_KEEP, YAW_START, eye_distances,
+    NOSE_TIP, RIGHT_EYE, Readiness, SCORE_MIN, SCORE_START, YAW_KEEP, YAW_START, eye_distances,
     five_point_error, mask_ready, verdict, yaw_against_ray,
 };
 use crate::face_pose;
@@ -693,12 +693,19 @@ fn not_ready_without_a_detection() {
 }
 
 #[test]
-fn not_ready_below_the_score() {
+fn the_score_has_a_keep_and_a_start_bound() {
     let (points, face) = face_of_sixty();
     let at = |score| ready_of(&points, &retracked(&face, score, face.observation()));
-    assert_eq!(at(SCORE_MIN), READY, "at the score");
-    assert_eq!(at(SCORE_MIN.next_down()), NOT_READY, "just below");
+    assert_eq!(at(SCORE_START), READY, "at the start score");
+    assert_eq!(at(SCORE_START.next_down()), KEEP_ONLY, "just below it");
+    assert_eq!(at(SCORE_MIN), KEEP_ONLY, "at the keep score");
+    assert_eq!(at(SCORE_MIN.next_down()), NOT_READY, "just below it");
     assert_eq!(at(0.0), NOT_READY);
+}
+
+#[test]
+fn start_score_is_above_keep_score() {
+    const { assert!(SCORE_START > SCORE_MIN) };
 }
 
 /// A non-finite depth on a point the five-point error does not read
@@ -866,6 +873,12 @@ fn the_turn_bounds_are_45_and_38_44() {
         assert_eq!(yaw(sign * 45.01), NOT_READY, "45.01, {sign}");
     }
     assert_eq!(yaw(0.0), READY);
+}
+
+/// The start score by its value, ADR-0004's amendment of 2026-12-08.
+#[test]
+fn the_start_score_is_0_84() {
+    assert_eq!(SCORE_START.to_bits(), 0.84_f32.to_bits());
 }
 
 /// Read yaws at which the mask stopped short of the nose on a recording.
@@ -1122,6 +1135,29 @@ proptest! {
     ) {
         let r = verdict(Measures { score, pose_eye_distance, smaller_eye_distance, error, yaw });
         prop_assert!(!r.ready_to_start || r.ready);
+    }
+
+    /// A higher score never makes the verdict worse. `inside` puts the
+    /// other measures inside every start bound, so the score decides.
+    #[test]
+    fn a_higher_score_is_never_worse(
+        scores in (0.0_f32..1.0, 0.0_f32..1.0),
+        inside in any::<bool>(),
+        pose_eye_distance in any_measure(),
+        smaller_eye_distance in any_measure(),
+        error in any_measure(),
+        yaw in any_measure(),
+    ) {
+        let (a, b) = (scores.0.min(scores.1), scores.0.max(scores.1));
+        let rest = if inside {
+            INSIDE
+        } else {
+            Measures { score: None, pose_eye_distance, smaller_eye_distance, error, yaw }
+        };
+        let low = verdict(Measures { score: Some(a), ..rest });
+        let high = verdict(Measures { score: Some(b), ..rest });
+        prop_assert!(!low.ready || high.ready, "{a} {b}");
+        prop_assert!(!low.ready_to_start || high.ready_to_start, "{a} {b}");
     }
 }
 
