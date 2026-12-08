@@ -1040,7 +1040,7 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 7] = [
+    const INSTALLER_IDS: [&str; 8] = [
         "installer-in-use",
         "installer-downgrade",
         "installer-wrong-directory",
@@ -1048,6 +1048,7 @@ mod tests {
         "installer-registration-failed",
         "installer-settings-left",
         "installer-finished-open-from-start",
+        "installer-runtime-missing",
     ];
 
     #[test]
