@@ -954,6 +954,10 @@ pub(crate) fn verdict(
     calls: &Calls,
     frames: &FrameCounts,
 ) -> String {
+    // First: the rows of a lockstep run that ended early are not the clip's.
+    if let Some(end) = feed.lockstep_end {
+        return format!("# NOT VALID: {}", end.words());
+    }
     let lost = rows.iter().filter(|row| row.kind == Kind::Lost).count();
     if lost > 0 {
         return format!("# NOT VALID: {lost} records were overwritten before they were read");
@@ -1051,6 +1055,9 @@ pub(crate) struct Feed {
     /// The pipeline's capture timeouts as read once after the delivery
     /// loop, before the end wait; `None` when no frame was delivered.
     pub(crate) timeouts_at_last_delivery: Option<u64>,
+    /// Why a lockstep run ended before its last frame; always `None` in a
+    /// paced run.
+    pub(crate) lockstep_end: Option<crate::lockstep::LockstepEnd>,
 }
 
 impl Feed {
@@ -2540,6 +2547,7 @@ pub(crate) mod tests {
             delays,
             faults,
             export: None,
+            mode: crate::args::Mode::Paced,
         }
     }
 

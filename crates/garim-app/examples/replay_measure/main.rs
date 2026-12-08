@@ -245,6 +245,23 @@
 //! frame; a clip whose timestamps do not start at 0 is fine. Clips of real
 //! people stay outside the repository and are passed by path.
 //!
+//! Lockstep (`lockstep.rs`, `--lockstep`): the pipeline is started with a
+//! clock the tool drives, the lockstep limits (the product's capture
+//! timeout, an output limit of one hour) and a long wait for a frame, so
+//! no real-time timer of the loop fires between two frames. Each frame is
+//! stamped with an hour plus its recorded offset, the clock set to the same
+//! value before the delivery, and the next frame is delivered only once the
+//! reader has finished the row of this one, or a wrapper of the detector,
+//! the landmarker, the gate or the cover saw a panic (each finishes the
+//! frame without a row). A panic anywhere else on the inference thread (the
+//! tracker, the policy, the follower) finishes nothing and shows as a stall
+//! at the guard. Every wait is bounded by a 60 s guard; a stall, or a frame
+//! the capture pool dropped, ends the run as not valid with exit status 5.
+//! The run ends by asking the pipeline to stop, closing the capture and
+//! stopping it. Rows' times are on the tool's clock; lateness and the load
+//! check print `-` or "not applicable". The paced mode starts through
+//! `Pipeline::start` as before, and its report does not change.
+//!
 //! The caller exports `ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1`
 //! (`.cargo/config.toml` sets them for `cargo run`); this tool sets no
 //! environment variable, and the runtime refuses to load without them.
@@ -252,13 +269,15 @@
 //! Exit status: 0 done; 1 standard output could not be written; 2 usage or
 //! set-up (arguments, a frame list, the times, a frame file, the runtime,
 //! a model, the artwork or the pipeline's start); 5 a stage stopped the run
-//! (a fatal error of the inference or the output side seen during it).
+//! (a fatal error of the inference or the output side seen during it, or a
+//! lockstep run that stalled or lost a frame).
 
 mod args;
 mod delay;
 mod export;
 mod fault;
 mod frames;
+mod lockstep;
 mod plan;
 mod rows;
 mod stands;
@@ -292,11 +311,14 @@ use garim_core::{
 use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
 use garim_vision::{Detection, DetectionRule, LandmarkCrop};
 
-use args::{HEIGHT, Options, WIDTH};
+use args::{HEIGHT, Mode, Options, WIDTH};
 use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
 use export::{ExportResult, ExportSeen, Exporter, Finished, Offered, Writer, WriterEnd};
 use fault::{Fault, FaultPlan, FaultReport, Faults};
 use frames::{FrameCounts, FrameFacts};
+use garim_app::pipeline::Clock;
+use garim_render::RenderSettings;
+use lockstep::{OnPanic, Signals};
 use plan::{Calls, Composes, Crops, DetectTable, Detected, Detects, Runs, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
 
@@ -311,8 +333,18 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--detect-error-at <frames>] [--detect-panic-at <frames>]
          [--landmark-error-at <frames>] [--landmark-panic-at <frames>]
          [--cover-error-at <frames>]
-         [--export-dir <empty directory> --export-max-frames <n>]
+         [--export-dir <empty directory> --export-max-frames <n>] [--lockstep]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
+--lockstep stamps each frame with its recorded time on a clock the tool
+drives and delivers the next one only once the row of the one before was
+read: it measures the rule on every frame, what the product decides on a
+machine that never falls behind, whatever the machine's load. It cannot
+measure late or dropped pairs, frames sent again, the output limit's and
+the hold bound's frames, the tail after the last frame, capture timeouts
+for gaps in the clip, frames per second or the load check. A paced run
+(without the flag) measures what a given machine does. A lockstep run that
+waits 60 s for a frame prints lockstep stalled at clip frame <n> on
+standard error, is not valid and exits with status 5.
 --export-dir writes each send numbered below --export-max-frames, as sent,
 into <directory>/<send as six digits>.bgra (raw BGRA, 1280x720). The
 directory must exist, be empty and lie outside any git work tree: the tool
@@ -451,6 +483,8 @@ enum Failure {
     Usage(String),
     Setup(String),
     Stopped(StageError),
+    /// A lockstep run ended before its last frame (a stall or a drop).
+    Lockstep(lockstep::LockstepEnd),
 }
 
 impl From<io::Error> for Failure {
@@ -464,7 +498,7 @@ impl Failure {
         match self {
             Failure::Output(_) => 1,
             Failure::Usage(_) | Failure::Setup(_) => 2,
-            Failure::Stopped(_) => 5,
+            Failure::Stopped(_) | Failure::Lockstep(_) => 5,
         }
     }
 
@@ -478,6 +512,7 @@ impl Failure {
                 "replay_measure: a stage stopped the run: {}",
                 error_words(*error)
             ),
+            Failure::Lockstep(end) => writeln!(err, "replay_measure: {}", end.words()),
         }
     }
 }
@@ -546,6 +581,7 @@ struct ReplayGate {
     verdicts: Arc<Mutex<Verdicts>>,
     current: Current,
     product: MaskReady,
+    signals: Arc<Signals>,
 }
 
 impl MaskGate for ReplayGate {
@@ -555,6 +591,10 @@ impl MaskGate for ReplayGate {
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
     ) -> Readiness {
+        let _panic = OnPanic {
+            signals: &self.signals,
+            count: |counts| &mut counts.gate_panics,
+        };
         // The product's answer first, then `mask_ready`'s, then every
         // count: a panic in either leaves the counts as they were.
         let readiness = self.product.readiness(track, points, size);
@@ -592,6 +632,9 @@ struct Seen {
     /// The gate's table, which also keeps the current frame's landmark
     /// runs for the gate to pair with.
     verdicts: Arc<Mutex<Verdicts>>,
+    /// Bumped when a call panics, so a lockstep feeder does not wait for
+    /// a row that never comes.
+    signals: Arc<Signals>,
 }
 
 /// The real detector, storing the clip index of each frame it is given for
@@ -608,6 +651,10 @@ struct SeeingDetector<D> {
 
 impl<D: Detect> Detect for SeeingDetector<D> {
     fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+        let _panic = OnPanic {
+            signals: &self.seen.signals,
+            count: |counts| &mut counts.inference_panics,
+        };
         let read = plan::index_of(frame);
         let index = read.map_or(u32::MAX, u32::from);
         self.seen.current.store(index, Ordering::Relaxed);
@@ -674,6 +721,7 @@ struct ComposeLog {
     table: Mutex<Composes>,
     faults: Arc<Faults>,
     refusal_failed: AtomicU64,
+    signals: Arc<Signals>,
 }
 
 /// The real cover, recording each call's plan and writing the call's
@@ -689,6 +737,12 @@ struct MarkingCover<C> {
 
 impl<C: Cover> Cover for MarkingCover<C> {
     fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+        // A clone, since `refused` borrows the whole wrapper.
+        let log = Arc::clone(&self.log);
+        let _panic = OnPanic {
+            signals: &log.signals,
+            count: |counts| &mut counts.cover_panics,
+        };
         // Bumped before the inner call, so a call that panics is counted
         // begun and never returned.
         let sequence = self.log.entered.fetch_add(1, Ordering::Relaxed);
@@ -779,6 +833,10 @@ impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
         crop: LandmarkCrop,
         out: &mut [MeshPoint; MESH_POINTS],
     ) -> Result<f32, StageError> {
+        let _panic = OnPanic {
+            signals: &self.seen.signals,
+            count: |counts| &mut counts.inference_panics,
+        };
         let counters = &self.seen.counters;
         bump(&counters.landmark_entered, true);
         // Only the inference thread writes the run count, so a load and a
@@ -936,11 +994,34 @@ fn read_frame(path: &str, pixels: &mut Vec<u8>) -> Result<(), ()> {
     args::check_frame_length(pixels.len() as u64).map_err(drop)
 }
 
+/// Reads clip frame `index`'s pixels into a reused buffer.
+type ReadFrame = Box<dyn FnMut(usize, &mut Vec<u8>) -> Result<(), ()> + Send>;
+
+/// The clip's frames: how many, and how each is read (the frame files, or
+/// a test's frames).
+struct Clip {
+    frames: usize,
+    read: ReadFrame,
+}
+
+impl Clip {
+    /// The frame files at `paths`, each read when it is delivered.
+    fn of_paths(paths: Vec<String>) -> Clip {
+        Clip {
+            frames: paths.len(),
+            read: Box::new(move |index, pixels| {
+                let path = paths.get(index).ok_or(())?;
+                read_frame(path, pixels)
+            }),
+        }
+    }
+}
+
 /// Delivers the replayed part of the clip at its times on the capture
 /// clock, from `t0`.
 struct Feeder {
     camera: CaptureCamera,
-    paths: Vec<String>,
+    clip: Clip,
     start_at: usize,
     /// Each replayed frame's time after the start frame's.
     offsets: Vec<Duration>,
@@ -957,15 +1038,28 @@ struct Feeder {
 /// each clip frame's delivery time (nanoseconds since `t0` + 1, 0 never
 /// delivered), its measures, and the targets it delivered against.
 struct Fed {
-    camera: CaptureCamera,
+    /// `None` once [`Fed::close_camera`] dropped it.
+    camera: Option<CaptureCamera>,
+    /// The capture pool's drops, read when the camera was closed.
+    pool_dropped: u64,
     delivered: Vec<u64>,
     feed: Feed,
     offsets: Vec<Duration>,
 }
 
+impl Fed {
+    /// Reads the capture pool's drops and drops the capture camera, which
+    /// closes the feed and wakes the loop's wait for a frame.
+    fn close_camera(&mut self) {
+        if let Some(camera) = self.camera.take() {
+            self.pool_dropped = camera.dropped_frames();
+        }
+    }
+}
+
 impl Feeder {
     fn run(mut self) -> Fed {
-        let mut delivered = vec![0; self.paths.len()];
+        let mut delivered = vec![0; self.clip.frames];
         let mut feed = Feed::default();
         let mut pixels = Vec::with_capacity(FRAME_BYTES);
         let period = self.period();
@@ -975,10 +1069,7 @@ impl Feeder {
             feed.skipped += skipped as u64;
             next = chosen + 1;
             let index = self.start_at + chosen;
-            let readable = self
-                .paths
-                .get(index)
-                .is_some_and(|path| read_frame(path, &mut pixels).is_ok());
+            let readable = (self.clip.read)(index, &mut pixels).is_ok();
             match u16::try_from(index) {
                 Ok(tag) if readable => {
                     tag::write_tags(&mut pixels, WIDTH as usize, HEIGHT as usize, tag);
@@ -998,7 +1089,8 @@ impl Feeder {
             (feed.delivered > 0).then(|| self.status.status().capture_timeouts);
         thread::sleep(self.end_wait);
         Fed {
-            camera: self.camera,
+            camera: Some(self.camera),
+            pool_dropped: 0,
             delivered,
             feed,
             offsets: self.offsets,
@@ -1056,6 +1148,11 @@ struct Reader {
     observer: SentObserver,
     status: StatusHandle,
     t0: CaptureTime,
+    /// The clock a row's time is read from: the capture clock, or a
+    /// lockstep run's own.
+    now: Clock,
+    /// Told of every finished row: what a lockstep feeder waits for.
+    signals: Arc<Signals>,
     /// Set once `Pipeline::stop` returned: nothing is sent after it.
     stopped: Arc<AtomicBool>,
     capacity: usize,
@@ -1150,7 +1247,9 @@ impl Reader {
             // The time first, so the wait for the status never delays a
             // row's time; the status before the frame, whose copy is long
             // enough for a next send to replace the cause.
-            let seen_at = since(self.t0);
+            let seen_at = (self.now)()
+                .checked_duration_since(self.t0)
+                .unwrap_or_default();
             let (status, extra) = copy_for_row(n, || self.status.status(), CAUSE_TRIES);
             readings.cause_waits += extra;
             let cause = cause_for(n, &status);
@@ -1164,6 +1263,9 @@ impl Reader {
             readings.records.push(record);
             readings.stopped_by = keep_fatal(readings.stopped_by, status.inference, status.output);
             n += 1;
+            // After the row is whole, so a lockstep feeder's next frame
+            // cannot move the status the row was read from.
+            self.signals.bump(|counts| &mut counts.rows_read);
         }
     }
 
@@ -1223,18 +1325,21 @@ struct Recorders {
     landmark_delay: Delayer,
     cover_delay: Delayer,
     faults: Arc<Faults>,
+    /// What the reader and the wrappers tell a lockstep feeder.
+    signals: Arc<Signals>,
 }
 
 impl Recorders {
     /// Room for `composes` cover calls, and the verdicts and detect
     /// outcomes of `frames` clip frames; each stage's delay of `delays`,
-    /// slept through `pause`; the fault tables of `plan`.
+    /// slept through `pause`; the fault tables of `plan`; `signals` bumped
+    /// by the wrappers.
     fn sized(
         frames: usize,
         composes: usize,
-        delays: Delays,
-        pause: Pause,
+        (delays, pause): (Delays, Pause),
         plan: &FaultPlan,
+        signals: Arc<Signals>,
     ) -> Recorders {
         let delayer = |delay, stage| {
             let slept = Arc::new(Slept::default());
@@ -1248,6 +1353,7 @@ impl Recorders {
                 table: Mutex::new(Composes::with_capacity(composes)),
                 faults: Arc::clone(&faults),
                 refusal_failed: AtomicU64::new(0),
+                signals: Arc::clone(&signals),
             }),
             verdicts: Arc::new(Mutex::new(Verdicts::with_frames(frames))),
             current: Arc::new(AtomicU32::new(u32::MAX)),
@@ -1257,6 +1363,7 @@ impl Recorders {
             landmark_delay: delayer(delays.landmarks, delay::Stage::Landmarks),
             cover_delay: delayer(delays.cover, delay::Stage::Cover),
             faults,
+            signals,
         }
     }
 
@@ -1269,6 +1376,7 @@ impl Recorders {
             counters: Arc::clone(&self.counters),
             faults: Arc::clone(&self.faults),
             verdicts: Arc::clone(&self.verdicts),
+            signals: Arc::clone(&self.signals),
         }
     }
 
@@ -1304,16 +1412,19 @@ struct Started {
     face_lost: FaceLostSetting,
 }
 
-/// Opens the fake capture and the fake virtual camera and starts the
-/// pipeline with the real models and cover, each behind its wrapper.
-fn start(
-    options: &Options,
-    artwork: BundledArtwork,
-    recorders: &Recorders,
-) -> Result<Started, Failure> {
-    let size = options.size;
-    let (detector, landmarks) = sources(options);
-    let settings = settings(options.face_lost, &artwork);
+/// The stages' factories inside the tool's wrappers: the real models and
+/// cover in a run, scripted ones in the tool's tests.
+struct Stages<FD, FL, FC> {
+    detector: FD,
+    landmarker: FL,
+    cover: FC,
+}
+
+/// The fake capture with its one receiver, and the fake virtual camera
+/// with the ring the reader reads.
+fn open_cameras(
+    size: FrameSize,
+) -> Result<(CaptureCamera, garim_capture::FrameReceiver, VirtualCamera), Failure> {
     let capture = FakeCapture::new();
     let (camera, receivers) = open_fake(&capture, size, NonZeroU8::MIN).map_err(|error| {
         Failure::Setup(format!(
@@ -1328,40 +1439,89 @@ fn start(
     let virtual_camera = VirtualCamera::new(size)
         .map_err(|_| Failure::Setup("the fake virtual camera could not be made".to_owned()))?
         .with_ring(RING);
+    Ok((camera, receiver, virtual_camera))
+}
+
+/// Opens the fake capture and the fake virtual camera and starts the
+/// pipeline with `stages`, each behind its wrapper, and the product's gate.
+/// Paced (`lockstep` is `None`): through `Pipeline::start`, with the
+/// product's limits and the capture clock. Lockstep: with the clock the
+/// feeder drives, [`lockstep::lockstep_limits`], and the long wait for a
+/// frame, so that no real-time timer of the loop fires between frames.
+fn start<D, L, C>(
+    size: FrameSize,
+    settings: Settings,
+    stages: Stages<
+        impl FnMut() -> Result<D, StageError> + Send + 'static,
+        impl FnMut() -> Result<L, StageError> + Send + 'static,
+        impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+    >,
+    recorders: &Recorders,
+    lockstep: Option<Clock>,
+) -> Result<Started, Failure>
+where
+    D: Detect + 'static,
+    L: Landmarks + 'static,
+    C: Cover + 'static,
+{
+    let (camera, receiver, virtual_camera) = open_cameras(size)?;
     let observer = virtual_camera.observer();
     let gate = ReplayGate {
         counters: Arc::clone(&recorders.counters),
         verdicts: Arc::clone(&recorders.verdicts),
         current: Arc::clone(&recorders.current),
         product: MaskReady::dental(),
+        signals: Arc::clone(&recorders.signals),
     };
-    let pipeline = Pipeline::start(
-        receiver,
-        size,
-        move || Ok(virtual_camera),
-        seeing(
-            yunet_factory(detector),
-            recorders.seen(),
-            recorders.detect_delay.clone(),
+    let make_camera = move || Ok(virtual_camera);
+    let detector = seeing(
+        stages.detector,
+        recorders.seen(),
+        recorders.detect_delay.clone(),
+    );
+    let landmarker = counted(
+        stages.landmarker,
+        recorders.seen(),
+        recorders.landmark_delay.clone(),
+    );
+    let cover = marking(
+        stages.cover,
+        Arc::clone(&recorders.log),
+        recorders.cover_delay.clone(),
+    );
+    let policy = PolicyConfig::default();
+    let started = match lockstep {
+        None => Pipeline::start(
+            receiver,
+            size,
+            make_camera,
+            detector,
+            landmarker,
+            gate,
+            cover,
+            settings,
+            LIMITS,
+            policy,
+            Arc::new(capture_now),
+            Preview::On,
         ),
-        counted(
-            landmark_factory(landmarks),
-            recorders.seen(),
-            recorders.landmark_delay.clone(),
+        Some(clock) => Pipeline::start_with_frame_wait(
+            receiver,
+            size,
+            make_camera,
+            detector,
+            landmarker,
+            gate,
+            cover,
+            settings,
+            lockstep::lockstep_limits(),
+            policy,
+            clock,
+            Preview::On,
+            lockstep::LOCKSTEP_FRAME_WAIT,
         ),
-        gate,
-        marking(
-            artwork::cover_factory(Ok(artwork), size),
-            Arc::clone(&recorders.log),
-            recorders.cover_delay.clone(),
-        ),
-        settings,
-        LIMITS,
-        PolicyConfig::default(),
-        Arc::new(capture_now),
-        Preview::On,
-    )
-    .map_err(|error| {
+    };
+    let pipeline = started.map_err(|error| {
         Failure::Setup(format!(
             "the pipeline did not start ({})",
             error_words(error)
@@ -1463,13 +1623,29 @@ fn timeout_lines(text: &mut String, records: &[Record]) {
 /// The header, the rows, the frame section with `--frames`, and the
 /// totals, as one text written after the run.
 fn report(options: &Options, frames: usize, measured: &Measured) -> String {
+    let text = paced_report(options, frames, measured);
+    match options.mode {
+        Mode::Paced => text,
+        Mode::Lockstep => {
+            let gaps = lockstep::clip_gaps(&measured.targets, LIMITS.capture_timeout);
+            lockstep::lockstep_report(&text, gaps)
+        }
+    }
+}
+
+/// [`report`] as a paced run prints it; a lockstep run's report is made
+/// from it.
+fn paced_report(options: &Options, frames: usize, measured: &Measured) -> String {
     let mut text = String::new();
     rows::header(
         &mut text,
         &Header {
             options,
             frames,
-            limits: LIMITS,
+            limits: match options.mode {
+                Mode::Paced => LIMITS,
+                Mode::Lockstep => lockstep::lockstep_limits(),
+            },
             end_wait: end_wait(&LIMITS, &options.delays),
             face_lost: measured.face_lost,
             debug: cfg!(debug_assertions),
@@ -1537,6 +1713,9 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let frames = paths.len();
     let measured = measure(&options, paths, offsets, export_dir)?;
     out.write_all(report(&options, frames, &measured).as_bytes())?;
+    if let Some(end) = measured.feed.lockstep_end {
+        return Err(Failure::Lockstep(end));
+    }
     match measured.readings.stopped_by {
         Some(error) => Err(Failure::Stopped(error)),
         None => Ok(()),
@@ -1660,10 +1839,7 @@ fn measure(
     Ok(measured)
 }
 
-/// Runs the replay and ends it in an order that leaves no send outside the
-/// rows: the feeder's last frame and its margin, the pipeline's stop
-/// (nothing is sent after it returns), the reader's drain, and only then
-/// the capture camera's drop.
+/// Runs the replay of the clip at `paths` with the real stages.
 fn replay(
     options: &Options,
     paths: Vec<String>,
@@ -1676,47 +1852,129 @@ fn replay(
             error_words(error)
         ))
     })?;
+    let (detector, landmarks) = sources(options);
+    let replay = Replay {
+        settings: settings(options.face_lost, &artwork),
+        clip: Clip::of_paths(paths),
+        offsets,
+        // The real detector, landmarker and cover, as the product builds
+        // them.
+        stages: Stages {
+            detector: yunet_factory(detector),
+            landmarker: landmark_factory(landmarks),
+            cover: artwork::cover_factory(Ok(artwork), options.size),
+        },
+        signals: Arc::default(),
+        guard: lockstep::GUARD,
+    };
+    replay_with(options, replay, export)
+}
+
+/// What one replay runs: the clip and each replayed frame's time after the
+/// start frame's, the stages, the settings, and what a lockstep feeder
+/// waits on and for how long per frame.
+struct Replay<FD, FL, FC> {
+    clip: Clip,
+    offsets: Vec<Duration>,
+    stages: Stages<FD, FL, FC>,
+    settings: Settings,
+    signals: Arc<Signals>,
+    guard: Duration,
+}
+
+/// Runs the replay and ends it in an order that leaves no send outside the
+/// rows. Paced: the feeder's last frame and its margin, the pipeline's
+/// stop (nothing is sent after it returns), the reader's drain, and only
+/// then the capture camera's drop. Lockstep: the last frame's row, the
+/// stop asked (what the loop reads afterwards is handed to nobody), the
+/// capture camera's drop (which wakes the loop's wait), the stop, the
+/// reader's drain.
+fn replay_with<D, L, C>(
+    options: &Options,
+    replay: Replay<
+        impl FnMut() -> Result<D, StageError> + Send + 'static,
+        impl FnMut() -> Result<L, StageError> + Send + 'static,
+        impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+    >,
+    export: Option<Exporter>,
+) -> Result<Measured, Failure>
+where
+    D: Detect + 'static,
+    L: Landmarks + 'static,
+    C: Cover + 'static,
+{
     // Sends outnumber frames only by the neutral and repeated ones; each
     // cover call is at most one send.
-    let capacity = offsets.len() * 2 + 64;
+    let capacity = replay.offsets.len() * 2 + 64;
     let pause: Pause = Arc::new(delay::sleep_and_time);
     let recorders = Recorders::sized(
-        paths.len(),
+        replay.clip.frames,
         capacity,
-        options.delays,
-        pause,
+        (options.delays, pause),
         &options.faults,
+        Arc::clone(&replay.signals),
     );
-    let started = start(options, artwork, &recorders)?;
+    // Set to the base before the start: the output thread reads the clock
+    // for its start-up frame.
+    let nanos = (options.mode == Mode::Lockstep)
+        .then(|| Arc::new(AtomicU64::new(lockstep::nanos_of(lockstep::LOCKSTEP_BASE))));
+    let clock = nanos.as_ref().map(lockstep::clock_of);
+    let started = start(
+        options.size,
+        replay.settings,
+        replay.stages,
+        &recorders,
+        clock.clone(),
+    )?;
     let status = started.pipeline.status_handle();
-    let t0 = capture_now();
+    let (t0, now): (CaptureTime, Clock) = match clock {
+        Some(clock) => (CaptureTime::from_duration(lockstep::LOCKSTEP_BASE), clock),
+        None => (capture_now(), Arc::new(capture_now)),
+    };
     let stopped = Arc::new(AtomicBool::new(false));
     let reader = Reader {
         observer: started.observer.clone(),
         status: status.clone(),
         t0,
+        now,
+        signals: Arc::clone(&replay.signals),
         stopped: Arc::clone(&stopped),
         capacity,
         export,
     };
     // A closure that cannot start is dropped, and the exporter in it.
     let reader = spawn("replay-reader", move || reader.run())?;
-    let feeder = Feeder {
-        camera: started.camera,
-        paths,
-        start_at: options.start_at,
-        offsets,
-        size: options.size,
-        t0,
-        end_wait: end_wait(&LIMITS, &options.delays),
-        status: status.clone(),
-    };
     // No return until the reader is joined: a reader left running would
     // keep the export's queue open, and the writer's finish would wait on
     // it for ever.
-    let fed =
-        spawn("replay-feeder", move || feeder.run()).and_then(|feeder| join(feeder, "feeder"));
-    started.pipeline.stop();
+    let fed = match nanos {
+        None => feed_paced(
+            options,
+            started.pipeline,
+            started.camera,
+            replay.clip,
+            replay.offsets,
+            t0,
+        ),
+        Some(nanos) => {
+            let feeder = lockstep::LockstepFeeder {
+                camera: started.camera,
+                clip: replay.clip,
+                start_at: options.start_at,
+                offsets: replay.offsets,
+                size: options.size,
+                clock: nanos,
+                guard: replay.guard,
+                signals: Arc::clone(&replay.signals),
+                status: status.clone(),
+            };
+            Ok(end_lockstep(
+                started.pipeline,
+                feeder.run(),
+                &replay.signals,
+            ))
+        }
+    };
     stopped.store(true, Ordering::SeqCst);
     let readings = join(reader, "reader");
     Ok(collect(
@@ -1730,25 +1988,65 @@ fn replay(
     ))
 }
 
+/// The paced feeder on its own thread, then the pipeline's stop; the
+/// capture camera stays open until [`collect`].
+fn feed_paced(
+    options: &Options,
+    pipeline: Pipeline,
+    camera: CaptureCamera,
+    clip: Clip,
+    offsets: Vec<Duration>,
+    t0: CaptureTime,
+) -> Result<Fed, Failure> {
+    let feeder = Feeder {
+        camera,
+        clip,
+        start_at: options.start_at,
+        offsets,
+        size: options.size,
+        t0,
+        end_wait: end_wait(&LIMITS, &options.delays),
+        status: pipeline.status_handle(),
+    };
+    let fed =
+        spawn("replay-feeder", move || feeder.run()).and_then(|feeder| join(feeder, "feeder"));
+    pipeline.stop();
+    fed
+}
+
+/// Ends a lockstep run: a stall's flag first (it releases a stage that
+/// waits on it), the stop asked, the capture camera dropped (which wakes
+/// the loop's wait for a frame), then the stop.
+fn end_lockstep(pipeline: Pipeline, mut fed: Fed, signals: &Signals) -> Fed {
+    if fed.feed.lockstep_end.is_some() {
+        signals.stall();
+    }
+    pipeline.request_stop();
+    fed.close_camera();
+    pipeline.stop();
+    fed
+}
+
 /// What the run left, once the pipeline has stopped and the reader has
-/// drained: the capture camera is dropped only here, after the last send.
+/// drained: the capture camera of a paced run is dropped only here, after
+/// the last send.
 fn collect(
     recorders: &Recorders,
-    fed: Fed,
+    mut fed: Fed,
     mut readings: Readings,
     status: &StatusHandle,
     observer: &SentObserver,
     face_lost: FaceLostSetting,
     t0: CaptureTime,
 ) -> Measured {
+    fed.close_camera();
     let Fed {
-        camera,
+        pool_dropped,
         delivered,
         feed,
         offsets,
+        ..
     } = fed;
-    let pool_dropped = camera.dropped_frames();
-    drop(camera);
     // A fatal error that came after the last row the reader read is in the
     // final status only; one copy serves both the verdict and the totals.
     let last = status.status();
@@ -1811,7 +2109,8 @@ mod tests {
     /// Recorders with the faults of `plan` and no delay asked.
     fn faulted_recorders(frames: usize, composes: usize, plan: &FaultPlan) -> Recorders {
         let never: Pause = Arc::new(|_| panic!("no delay was asked"));
-        Recorders::sized(frames, composes, Delays::default(), never, plan)
+        let signals = Arc::default();
+        Recorders::sized(frames, composes, (Delays::default(), never), plan, signals)
     }
 
     /// A frame of `width` x `height` carrying `index` in its corner tags.
@@ -2468,6 +2767,7 @@ mod tests {
             verdicts: Arc::clone(&recorders.verdicts),
             current: Arc::clone(&recorders.current),
             product: MaskReady::dental(),
+            signals: Arc::clone(&recorders.signals),
         };
         (detector, landmarker, gate)
     }
@@ -3409,6 +3709,7 @@ mod tests {
             delays: Delays::default(),
             faults: FaultPlan::default(),
             export: None,
+            mode: args::Mode::Paced,
         }
     }
 
