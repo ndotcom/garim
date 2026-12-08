@@ -1984,7 +1984,8 @@ function Invoke-FullRun {
         $rows = @(
             @(0, $true, 'done'), @(3010, $true, 'done-restart'), @(1641, $true, 'done-restart'), @(1638, $true, 'done'),
             @(1618, $false, 'again'), @(1602, $false, 'again'), @(1638, $false, 'failed'), @(1603, $false, 'failed'),
-            @(0, $false, 'failed'), @(1618, $true, 'done'), @(1602, $true, 'done'), @(1603, $true, 'done'))
+            @(0, $false, 'failed'), @(1618, $true, 'done'), @(1602, $true, 'done'), @(1603, $true, 'done'),
+            @(3010, $false, 'failed'), @(1641, $false, 'failed'))
         foreach ($row in $rows) {
             Remove-Key '32' $TestRuntimePrefix
             Remove-Key '64' $TestRuntimePrefix

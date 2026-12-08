@@ -166,7 +166,13 @@ from the address. Setup then starts the copy as
 `vc_redist.exe /install /passive /norestart` in that directory:
 Microsoft's own progress window, asking nothing, never restarting. While
 it runs, the page's Install and Cancel buttons are disabled and the
-window's close box does nothing. What Microsoft's installer does next (it
+window's close box does nothing (measured: a close sent then did nothing
+and was not acted on later). For up to about three seconds after
+Microsoft's installer has ended, while Setup retries the removal of the
+run directory, Setup does not read its window's messages; a click on
+Cancel or the close box in that time may be acted on once the page is
+usable again, with Inno Setup's own question whether to exit (not
+measured). What Microsoft's installer does next (it
 copies itself under `C:\Windows\Temp` and runs from there) is
 Microsoft's program acting.
 
@@ -223,8 +229,11 @@ elevated prompt, when no Setup is running:
 `garim-runtime-copy: ok | failed (...)`, `garim-runtime-signature: ok |
 invalid (...) | not-microsoft (...)`, `garim-runtime-identity: ok |
 not-the-redistributable (...)`, `garim-runtime-install: exit <n>`. They
-name no user, path or address. Inno Setup's own lines for the download
-name the address and the temporary path.
+name no user, path or address: Garim's own lines for the button carry
+fixed text, codes and versions. In a run started with `/LOG`, Inno Setup's
+own lines name the address and the download's path under its temporary
+directory, which lies in the user's Temp and so holds the user's name, as
+its "Created temporary directory" line does in every logged run.
 
 **Tests.** No CI test presses the button: a silent run never shows the
 page, and the hosted runners cannot drive an elevated Setup's window. CI
