@@ -131,6 +131,20 @@ pub(crate) fn corner_radius(system: System) -> f32 {
     }
 }
 
+/// The corners of a block under the bar that reaches the window's bottom:
+/// its two bottom corners rounded as the window's, its top corners square.
+/// Such a block must not paint the corners the window's rounded base
+/// leaves clear ([`frame`]). Never fails.
+pub(crate) fn block_corners(system: System) -> CornerRadius {
+    let r = corner_radius(system) as u8;
+    CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: r,
+        se: r,
+    }
+}
+
 /// Which top bar to draw.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bar<'a> {
