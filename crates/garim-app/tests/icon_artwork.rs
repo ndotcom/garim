@@ -717,13 +717,15 @@ fn a_changed_byte_a_missing_file_or_a_missing_row_is_caught() {
 /// with every run of whitespace, line ends included, as one space, so a
 /// phrase broken across lines (LF or CRLF) is found.
 fn sources_faults(text: &str) -> Vec<String> {
-    const REQUIRED: [&str; 7] = [
+    const REQUIRED: [&str; 9] = [
         "OpenAI",
         "generated image",
         "not a hand-drawn one",
         "We hereby assign to you all our right, title, and interest, if any, in and to Output.",
         "https://openai.com/policies/terms-of-use/",
         "effective 2026-01-01",
+        "We do not claim any ownership rights to your Content.",
+        "https://www.adobe.com/legal/terms.html",
         "to the extent that the file is subject to copyright",
     ];
     const FORBIDDEN: [&str; 7] = [
@@ -770,5 +772,5 @@ fn the_sources_check_catches_a_hand_drawing_claim_and_a_copyright_line() {
     assert_eq!(sources_faults(&copyright), ["a line starts with Copyright"]);
     let sign = format!("{text}\n© 2026 someone\n");
     assert_eq!(sources_faults(&sign), ["says \"©\""]);
-    assert_eq!(sources_faults("A picture.").len(), 7);
+    assert_eq!(sources_faults("A picture.").len(), 9);
 }

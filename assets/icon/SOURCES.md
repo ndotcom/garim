@@ -5,9 +5,10 @@ contributed it on 2026-12-08 (1932 x 1932, RGBA WebP, SHA-256
 2ea6987edcf3267fafdbbbf3cce70696b8af1d5e5e80f7ffc48cec0a3fd4ce6f).
 The maintainer made it in November 2026 with OpenAI's image generation
 in ChatGPT, on a personal ChatGPT Pro account. Its blemishes were then
-removed and it was saved at a higher resolution; the tool used for that
-is to be stated before this file is merged. It is a generated image,
-not a hand-drawn one.
+removed with a saved assistant skill that no longer exists (which tool
+or model it used is not recorded), and it was enlarged in Adobe
+Photoshop (which function is not recorded). It is a generated image,
+cleaned up and enlarged with software, not a hand-drawn one.
 
 The maintainer contributes it to Garim under the project's licence,
 GPL-3.0-or-later. OpenAI's Terms of Use (effective 2026-01-01) assign
@@ -26,6 +27,19 @@ SynthID watermark, which derived files may keep.
 The sentence of the terms, in full: "We hereby assign to you all our
 right, title, and interest, if any, in and to Output." (OpenAI, Terms
 of Use, effective 2026-01-01, https://openai.com/policies/terms-of-use/)
+
+The terms of the tool behind the blemish removal could not be read, as
+it is not recorded; the maintainer chose to proceed without it
+(2026-12-08). Adobe's terms on what Photoshop produces: "We do not claim
+any ownership rights to your Content." (Adobe General Terms of Use,
+section 4.2, effective 2025-10-03, https://www.adobe.com/legal/terms.html),
+and for its generative features: "The Input and Output are your Content
+(and are not Content Files or Sample Files) and all provisions governing
+Content in the Terms apply to the Input and Output." (Adobe Generative AI
+Product Specific Terms, section 1, effective 2026-04-23,
+https://www.adobe.com/go/adobe-gen-ai-addl-terms). Nothing found in
+these, or in Adobe's Software Product Specific Terms (2024-06-18), sets
+a condition on distributing the output.
 
 ## Derived files
 
