@@ -99,7 +99,19 @@ signing. What the installer does:
   written files passed on the first. One known false refusal: a reader
   that shares read and delete but not write. Holders are named through
   Restart Manager (read only, never `RmShutdown`); a program of another
-  session is never named, shown or logged. A refusal offers no retry
+  session is never named, shown or logged, and nobody is named when Setup
+  itself runs in session 0 (started as SYSTEM by a management tool or a
+  scheduled task: that session also holds other accounts' processes).
+  Setup refuses a command line with `/CLOSEAPPLICATIONS` or
+  `/FORCECLOSEAPPLICATIONS` before anything else (token
+  `close-applications`): the engine lets those switches override the
+  script's `CloseApplications=no` (`jrsoftware/issrc` at `is-6_7_1`,
+  `Projects/Src/Setup.MainFunc.pas` L3701-3703: `if InitCloseApplications
+  or ((shCloseApplications in SetupHeader.Options) and not
+  InitNoCloseApplications)`), and would then run its own Restart Manager
+  step after Garim's checks, log every holder's name of any session and,
+  in a silent run, shut the programs down (`Setup.WizardForm.pas`
+  L2655-2668). A refusal offers no retry
   inside the run: the page shows the sentence and Cancel, and Setup is
   run again (exit 7 in an interactive run too). A refused uninstall exits
   1, which is also the engine's code for "No" at its confirmation, and
@@ -109,7 +121,7 @@ signing. What the installer does:
   refusal sentence, names included, is written by the engine into a log
   the caller asked for.
 - **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
-  `runtime-missing`, `downgrade`, `in-use`) in a log the caller asked for;
+  `runtime-missing`, `downgrade`, `in-use`, `close-applications`) in a log the caller asked for;
   1 on the wrong machine; 4 or 5 for a failure while installing. No log
   unless asked. A silent run is `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
   /LOG="<path>"`. The uninstaller's exit codes are the engine's, and it
