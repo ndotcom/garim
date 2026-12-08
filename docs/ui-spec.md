@@ -753,12 +753,18 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   the user sees where they are sent before leaving Garim; it hands the
   constant `https://github.com/ndotcom/garim/releases/latest` to the
   browser and nothing taken from the file (on Linux the address is plain
-  text, as for the other rows). A result is shown only during the visit
-  to About in which it was asked; no "last checked" time is kept or
-  shown. While no update key is compiled in, none of this is drawn.
-  Precedents for the transient result and the checking line: Sparkle,
-  WinSparkle, KeePassXC (read by the UI lane for its design); they
-  differ on the last control (WinSparkle a button, KeePassXC an inline
+  text, as for the other rows). A result is shown only during a visit
+  to About in which the check was asked or was seen running; an answer
+  that arrived while the user was elsewhere is not shown on return, and
+  a check still running is shown as running (a dialog over About does
+  not end the visit; leaving About or hiding the window does). No "last
+  checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
+  Precedents (read by the UI lane for its design): the checking line
+  and the transient result with no last-checked time: Sparkle,
+  WinSparkle, KeePassXC and VS Code; the disabled trigger while a check
+  runs: VS Code (the other three show a Cancel button, which Garim does
+  not have: the check has one 30-second budget). They differ on the
+  last control (WinSparkle a button, KeePassXC an inline
   link, neither showing the address); Garim shows the address, as its
   other outside rows do. (Wording to be reviewed by the maintainer.)
 - The note is the maker's own words: translators keep its plain,
