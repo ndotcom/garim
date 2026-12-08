@@ -1035,3 +1035,37 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+/// The quoted strings of the first `targets = [ … ]` list in `lines`, which
+/// may span several lines; empty when there is none.
+fn target_triples(lines: &[String]) -> std::collections::BTreeSet<String> {
+    let Some(start) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("targets = ["))
+    else {
+        return std::collections::BTreeSet::new();
+    };
+    let mut triples = std::collections::BTreeSet::new();
+    for line in &lines[start..] {
+        let code = line.split_once('#').map_or(line.as_str(), |(code, _)| code);
+        triples.extend(code.split('"').skip(1).step_by(2).map(str::to_owned));
+        if code.contains(']') {
+            break;
+        }
+    }
+    triples
+}
+
+/// cargo-about resolves every target's dependencies unless `about.toml`
+/// names the targets, and would then list (and refuse) crates Garim never
+/// builds, such as `webpki-root-certs` that `rustls-platform-verifier` pulls
+/// for wasm32 only. The licence page and `cargo deny` look at the same
+/// targets.
+#[test]
+fn about_and_deny_resolve_the_same_targets() -> Result<(), Box<dyn std::error::Error>> {
+    let deny = target_triples(&repo_lines("deny.toml")?);
+    let about = target_triples(&repo_lines("about.toml")?);
+    assert!(!deny.is_empty(), "deny.toml names no targets");
+    assert_eq!(about, deny, "about.toml's targets differ from deny.toml's");
+    Ok(())
+}
