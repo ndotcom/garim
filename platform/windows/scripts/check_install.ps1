@@ -21,7 +21,7 @@
 #   and every directory under it can be listed, is no reparse point, has
 #   an allowed owner, no access rule of its own but deny entries, and grants
 #   no one but administrators more than read and execute; Program Files
-#   itself grants no more either.
+#   itself grants no more either and has an allowed owner.
 # Absent: none of those exists.
 # Unchanged: the first call writes -Snapshot (the files under the
 #   directory with size and SHA-256, the directory's security descriptor,
@@ -162,20 +162,29 @@ function Get-DaclProblem([string]$Sddl, [int]$DaclAt, [bool]$Inheritance) {
 # or TrustedInstaller, and Get-DaclProblem with the inheritance rule.
 # Written separately from Setup's Pascal, so the two check each other.
 function Get-AclProblem([string]$Sddl) {
+    $problem = Get-OwnerProblem $Sddl
+    if ($problem) { return $problem }
+    return Get-DaclProblem $Sddl $Sddl.IndexOf('D:') $true
+}
+
+# Why the owner is not Administrators, SYSTEM or TrustedInstaller (any
+# other owner could rewrite the DACL), or why there is no DACL part; ''
+# otherwise.
+function Get-OwnerProblem([string]$Sddl) {
     if ($Sddl -notmatch '^O:([^:]+?)(?:G:|D:|S:|$)') { return "no owner in '$Sddl'" }
     $owner = $Matches[1]
     if (@('BA', 'SY', $TrustedInstallerSid) -cnotcontains $owner) { return "owner $owner" }
-    $daclAt = $Sddl.IndexOf('D:')
-    if ($daclAt -lt 0) { return 'no DACL part' }
-    return Get-DaclProblem $Sddl $daclAt $true
+    if ($Sddl.IndexOf('D:') -lt 0) { return 'no DACL part' }
+    return ''
 }
 
-# The rule for Program Files itself (garim.iss, ProgramFilesProblem): only
-# what its entries grant, whatever their flags; its DACL is protected.
+# The rule for Program Files itself (garim.iss, ProgramFilesProblem): the
+# owner as for Garim's directories, then only what its entries grant,
+# whatever their flags; its DACL is protected.
 function Get-ProgramFilesProblem([string]$Sddl) {
-    $daclAt = $Sddl.IndexOf('D:')
-    if ($daclAt -lt 0) { return 'no DACL part' }
-    return Get-DaclProblem $Sddl $daclAt $false
+    $problem = Get-OwnerProblem $Sddl
+    if ($problem) { return $problem }
+    return Get-DaclProblem $Sddl $Sddl.IndexOf('D:') $false
 }
 
 # Why a directory and every directory under it would not pass Setup's

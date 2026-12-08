@@ -552,6 +552,11 @@ Test-Case 'an_inherited_grant_beyond_read_and_execute_fails' {
     foreach ($rights in '0x1200a9', '0x1200A9', 'GXGR', 'GRGX', 'FRFX', 'FXFR', 'GR', 'GX', 'FR', 'FX') {
         Assert-Equal '' (Get-AclProblem "O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;$rights;;;BU)") "Users with $rights"
     }
+    # Read and execute with more appended, the same number written another
+    # way, no rights at all, and a registry right: none is on the list.
+    foreach ($rights in 'FRFXWD', 'GRGXGW', '0x001200a9', '', 'KR') {
+        Assert-True ((Get-AclProblem "O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;$rights;;;BU)") -match 'grants BU more') "Users with '$rights'"
+    }
 }
 
 Test-Case 'program_files_may_grant_only_read_and_execute' {
@@ -562,6 +567,25 @@ Test-Case 'program_files_may_grant_only_read_and_execute' {
     Assert-Equal '' (Get-ProgramFilesProblem $programFiles) 'Program Files as Windows makes it (protected, its own entries)'
     Assert-True ((Get-ProgramFilesProblem ($programFiles + '(A;OICI;0x1301bf;;;BU)')) -match 'grants BU more') 'Users modify'
     Assert-True ((Get-ProgramFilesProblem 'O:BAD:NO_ACCESS_CONTROL') -match 'NO_ACCESS_CONTROL') 'no DACL'
+    Assert-True ((Get-ProgramFilesProblem 'O:S-1-5-21-1-2-3-1001D:PAI(A;;0x1200a9;;;BU)(A;;FA;;;BA)') -match '^owner') 'owned by a user'
+}
+
+Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
+    # Every line of garim.iss that names SOFTWARE\GarimTest lies between
+    # `#ifdef TestHooks` and its `#endif`, so a release build reads none.
+    $lines = Read-SourceLines $issPath
+    $inHooks = $false
+    $named = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i].Trim()
+        if ($line -eq '#ifdef TestHooks') { $inHooks = $true; continue }
+        if ($inHooks -and $line -match '^#endif') { $inHooks = $false; continue }
+        if ($line.Contains('GarimTest')) {
+            $named++
+            Assert-True $inHooks "garim.iss:$($i + 1) names GarimTest outside #ifdef TestHooks: $line"
+        }
+    }
+    Assert-True ($named -ge 2) "the runtime and the Program Files hooks are found ($named lines)"
 }
 
 Test-Case 'a_directory_without_a_usable_dacl_fails' {

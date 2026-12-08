@@ -753,10 +753,56 @@ function Invoke-FullRun {
         New-Item -ItemType Directory -Path $filters -Force | Out-Null
         & icacls.exe $filters /grant '*S-1-5-32-545:(OI)(CI)F' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls /grant on filters failed ($LASTEXITCODE)" }
-        Set-DirectoryDacl $InstallDir 'D:AI(D;;0x1;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)'
+        $listable = 'D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)'
+        Set-DirectoryDacl $InstallDir ($listable -replace '^D:AI', 'D:AI(D;;0x1;;;BA)')
         $run = Invoke-Setup $release.Setup
         Assert-Refused 'acl' $run
         Assert-LogHas $run.Log 'cannot be listed'
+        # Nothing was written, proved without listing through check_install:
+        # with the deny entry gone, the tree is exactly what the test made,
+        # and the registration, the uninstall entry and the Start-menu entry
+        # are still absent.
+        Set-DirectoryDacl $InstallDir $listable
+        $tree = @(Get-ChildItem -LiteralPath $InstallDir -Recurse -Force | ForEach-Object { $_.FullName.Substring($InstallDir.Length + 1) })
+        if (($tree -join '|') -ne 'filters') { throw "the directory now holds: $($tree -join ', ')" }
+        foreach ($view in '32', '64') {
+            if ($null -ne (Get-ServerValue $view) -or (Test-CategoryEntry $view)) { throw "the $view-bit view has a registration" }
+            $base = Open-View $view
+            try { $uninstall = $base.OpenSubKey($UninstallKey) } finally { $base.Dispose() }
+            if ($uninstall) { $uninstall.Dispose(); throw "the $view-bit view has an uninstall entry" }
+        }
+        if (Test-Path -LiteralPath $StartMenuEntry) { throw 'a Start-menu entry was made' }
+    }
+
+    # Program Files itself is never changed: the test build reads the rules
+    # of a stand-in directory the test made instead (the TestHooks value
+    # ProgramFilesPath), given Program Files' own DACL and then one change.
+    $standIn = Join-Path $OutDir 'program files stand-in'
+    $programFilesSddl = (Get-Acl -LiteralPath (Split-Path -Parent $InstallDir)).Sddl
+    $programFilesDacl = $programFilesSddl.Substring($programFilesSddl.IndexOf('D:'))
+    $standInCases = [ordered]@{
+        'a_program_files_with_a_write_grant_is_refused' = @('grant', 'Program Files: an entry grants BU more than read and execute')
+        'a_program_files_owned_by_users_is_refused'     = @('owner', 'Program Files: the owner is not Administrators, SYSTEM or TrustedInstaller')
+    }
+    foreach ($name in $standInCases.Keys) {
+        $case = $standInCases[$name]
+        Invoke-Test $name {
+            if (Test-Path -LiteralPath $standIn) { Remove-Item -LiteralPath $standIn -Recurse -Force }
+            New-Item -ItemType Directory -Path $standIn | Out-Null
+            if ($case[0] -eq 'grant') {
+                Set-DirectoryDacl $standIn ($programFilesDacl + '(A;OICI;0x1301bf;;;BU)')
+            } else {
+                Set-DirectoryDacl $standIn $programFilesDacl
+                & icacls.exe $standIn /setowner '*S-1-5-32-545' | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed ($LASTEXITCODE)" }
+            }
+            Say "  the stand-in's descriptor: $((Get-Acl -LiteralPath $standIn).Sddl)"
+            Set-Value '64' 'SOFTWARE\GarimTest' 'ProgramFilesPath' $standIn 'String'
+            $run = Invoke-Setup $test.Setup
+            Assert-Refused 'acl' $run
+            Assert-LogHas $run.Log ([regex]::Escape($case[1]))
+            Assert-State Absent
+        }
     }
 
     Invoke-Test 'an_ordinary_existing_directory_is_accepted' {

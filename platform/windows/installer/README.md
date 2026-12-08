@@ -51,7 +51,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed, or is a junction or a link; or Program Files itself grants others more than read and execute), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -116,9 +116,13 @@ uninstalling.
   files and registration are still in place, and that then fails, removes
   that registration: it names this installation's filter. Running Setup
   again restores it.
-- The directory check does not see a directory whose name ends in a space
-  or a dot (one made with a `\\?\` path): Windows' path normalisation hides
-  it from the calls Setup uses. Setup writes nothing into such a directory.
+- A directory under `C:\Program Files\Garim` whose name ends in a space or
+  a dot (one made with a `\\?\` path), or whose path is longer than
+  `MAX_PATH`, is refused: Setup lists it but cannot read it, since Windows'
+  path normalisation hides such a name from ordinary calls and Inno Setup's
+  Setup does not declare itself long-path aware (its manifests,
+  `SetupLdrAndSetup.XPTheme-*.manifest` in Inno Setup 6.7.1's source, carry
+  no `longPathAware`). Remove that directory and run Setup again.
 - Setup's check (Pascal, in `garim.iss`) is exercised only by the tests that
   run Setup on a machine; `scripts/check_install.ps1`'s check, written
   separately to the same rule, is also tested on synthetic descriptors.
@@ -126,7 +130,8 @@ uninstalling.
   owner or access rules someone other than an administrator could have set,
   or that grants anyone but administrators more than read and execute, or
   that cannot be listed, is refused, not repaired; so is a Program Files
-  directory that grants more than read and execute to others: see
+  directory that grants more than read and execute to others or is owned
+  by anyone but Administrators, SYSTEM or TrustedInstaller: see
   [ADR-0027](../../../docs/adr/0027-the-windows-installer-is-inno-setup-per-machine-and-ships-no-microsoft-runtime.md).
 - The owner rule (Administrators, SYSTEM or TrustedInstaller) was measured
   against the Windows policy "System objects: Default owner for objects

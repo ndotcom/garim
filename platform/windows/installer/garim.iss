@@ -12,7 +12,8 @@
 ;   RuntimeMinMinor   the Microsoft C++ runtime version onnxruntime.dll needs
 ;   MessagesFile      the sentences, generated from i18n/*/installer.ftl
 ;   TestHooks         (test builds only) lets the tests redirect the runtime
-;                     check to keys they plant
+;                     check to keys they plant and the Program Files check to
+;                     a directory they made
 ; and names the output with ISCC's /F.
 ;
 ; What it does: installs into C:\Program Files\Garim and nowhere else,
@@ -414,9 +415,12 @@ end;
 // TrustedInstaller, and DaclProblem with the inheritance rule. A directory
 // made the ordinary way under Program Files, or left by a killed Setup,
 // passes. scripts\check_install.ps1's Get-AclProblem applies the same rule.
-function AclProblem(const Sddl: String): String;
+// Why the owner of an SDDL text with owner and DACL (and no group, as
+// SecurityDescriptorText reads it) is not Administrators, SYSTEM or
+// TrustedInstaller, or ''; any other owner could rewrite the DACL. Sets
+// DaclAt to the position of D:.
+function OwnerProblem(const Sddl: String; var DaclAt: Integer): String;
 var
-  DaclAt: Integer;
   Owner: String;
 begin
   Result := '';
@@ -430,28 +434,55 @@ begin
     Exit;
   end;
   Owner := Copy(Sddl, 3, DaclAt - 3);
-  if (Owner <> 'BA') and (Owner <> 'SY') and (Owner <> TrustedInstallerSid) then begin
+  if (Owner <> 'BA') and (Owner <> 'SY') and (Owner <> TrustedInstallerSid) then
     Result := 'the owner is not Administrators, SYSTEM or TrustedInstaller';
-    Exit;
-  end;
-  Result := DaclProblem(Sddl, DaclAt, True);
+end;
+
+function AclProblem(const Sddl: String): String;
+var
+  DaclAt: Integer;
+begin
+  Result := OwnerProblem(Sddl, DaclAt);
+  if Result = '' then
+    Result := DaclProblem(Sddl, DaclAt, True);
+end;
+
+// The Program Files directory whose rules the check reads.
+function ProgramFilesDir: String;
+#ifdef TestHooks
+var
+  Hooked: String;
+#endif
+begin
+  Result := ExpandConstant('{commonpf64}');
+#ifdef TestHooks
+  // Test builds only: the tests point the check at a directory they made,
+  // so that the machine's own Program Files is never changed.
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ProgramFilesPath', Hooked) then
+    Result := Hooked;
+#endif
 end;
 
 // Program Files itself: what it grants is what every directory made in it
 // inherits, so a grant beyond read and execute there would let the first
-// install succeed and refuse every later one. Refused from the first.
+// install succeed and refuse every later one. Refused from the first. Its
+// owner is held to the same rule as Garim's directories (an owner can
+// rewrite the DACL); its DACL is protected and its entries are its own, so
+// only what they grant is read.
 function ProgramFilesProblem: String;
 var
   Sddl: String;
   Error: Cardinal;
+  DaclAt: Integer;
 begin
-  Error := SecurityDescriptorText(ExpandConstant('{commonpf64}'), Sddl);
+  Error := SecurityDescriptorText(ProgramFilesDir, Sddl);
   if Error <> 0 then
     Result := 'the security descriptor could not be read, error ' + IntToStr(Error)
-  else if Pos('D:', Sddl) = 0 then
-    Result := 'no DACL part in the security descriptor'
-  else
-    Result := DaclProblem(Sddl, Pos('D:', Sddl), False);
+  else begin
+    Result := OwnerProblem(Sddl, DaclAt);
+    if Result = '' then
+      Result := DaclProblem(Sddl, DaclAt, False);
+  end;
   if Result <> '' then
     Result := 'Program Files: ' + Result;
 end;
@@ -505,6 +536,14 @@ begin
     repeat
       if ((FindRec.Attributes and DirectoryAttribute) <> 0) and (FindRec.Name <> '.') and
          (FindRec.Name <> '..') then begin
+        // Listed, so it exists: attributes that cannot be read (a name
+        // ending in a dot or a space, made with a \\?\ path; a path longer
+        // than Setup, which does not declare itself long-path aware, can
+        // open) hide it from the check, so it is refused, not skipped.
+        if GetFileAttributesW(Path + '\' + FindRec.Name) = INVALID_FILE_ATTRIBUTES then begin
+          Result := 'a directory under Garim: its attributes cannot be read';
+          Exit;
+        end;
         Result := TreeProblem(Path + '\' + FindRec.Name, 'a directory under Garim');
         if Result <> '' then
           Exit;
