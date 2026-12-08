@@ -587,6 +587,17 @@ Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
     }
 }
 
+Test-Case 'no_code_line_begins_with_a_bracket' {
+    # Inno Setup reads any line whose first non-blank character is [ as a
+    # section tag, in [Code] too.
+    $lines = Read-SourceLines $issPath
+    $code = [Array]::IndexOf($lines, '[Code]')
+    Assert-True ($code -gt 0) 'a [Code] section'
+    for ($i = $code + 1; $i -lt $lines.Count; $i++) {
+        Assert-True ($lines[$i] -notmatch '^\s*\[') "garim.iss:$($i + 1) begins with [: $($lines[$i])"
+    }
+}
+
 Test-Case 'the_address_control_is_created_in_one_place' {
     $lines = Get-IssLines
     $creations = @($lines | Where-Object { $_ -match '\.Create\(' })

@@ -407,8 +407,10 @@ begin
   end;
   Qualifies32 := RuntimeQualifies(HKLM32, RuntimeKey, Found32);
   Qualifies64 := RuntimeQualifies(HKLM64, RuntimeKey, Found64);
-  Log(Format('garim-runtime: %s required; 32-bit view %s, 64-bit view %s',
-    [IntToStr(RuntimeMinMajor) + '.' + IntToStr(RuntimeMinMinor), Found32, Found64]));
+  // No continuation line may begin with an opening bracket: Inno Setup
+  // reads such a line as a section tag, in [Code] too.
+  Log('garim-runtime: ' + IntToStr(RuntimeMinMajor) + '.' + IntToStr(RuntimeMinMinor) +
+    ' required; 32-bit view ' + Found32 + ', 64-bit view ' + Found64);
   if not Qualifies32 and not Qualifies64 then begin
     Token := 'runtime-missing';
     Log('garim-refusal: runtime-missing');
@@ -490,26 +492,41 @@ begin
   ShowRuntimeAddress((CurPageID = wpPreparing) and (RefusalToken = 'runtime-missing'));
 end;
 
+// One registry view's registration against what was wanted: whether the
+// class's server value is the wanted file (match), another (other) or
+// missing (none), and whether the category entry exists. The path found is
+// never returned: a developer's registration can name a user's directory.
+function ViewRegistration(RootKey: Integer; const Want: String; var Matched: Boolean): String;
+var
+  Server: String;
+  Category: Boolean;
+begin
+  Category := RegKeyExists(RootKey, CategoryEntry);
+  if not RegQueryStringValue(RootKey, ClassKey + '\InprocServer32', '', Server) then
+    Result := 'none'
+  else if CompareText(Server, Want) = 0 then
+    Result := 'match'
+  else
+    Result := 'other';
+  Matched := (Result = 'match') and Category;
+  if Category then
+    Result := 'server ' + Result + ', category entry present'
+  else
+    Result := 'server ' + Result + ', category entry missing';
+end;
+
 // For CreateUninstallRegKey: Setup evaluates it after the filters were
 // registered and before the installation can no longer be rolled back, so
 // a registration that reported success and wrote nothing fails the install.
 function RegistrationReadBack: Boolean;
 var
-  Server32, Server64, Want32, Want64: String;
-  Category32, Category64: Boolean;
+  View32, View64: String;
+  Matched32, Matched64: Boolean;
 begin
-  Want32 := ExpandConstant('{app}\filters\garim-camera-x86.dll');
-  Want64 := ExpandConstant('{app}\filters\') + NativeFilter;
-  if not RegQueryStringValue(HKLM32, ClassKey + '\InprocServer32', '', Server32) then
-    Server32 := '(none)';
-  if not RegQueryStringValue(HKLM64, ClassKey + '\InprocServer32', '', Server64) then
-    Server64 := '(none)';
-  Category32 := RegKeyExists(HKLM32, CategoryEntry);
-  Category64 := RegKeyExists(HKLM64, CategoryEntry);
-  if (CompareText(Server32, Want32) <> 0) or (CompareText(Server64, Want64) <> 0) or
-     not Category32 or not Category64 then begin
-    Log(Format('garim-readback: 32-bit view %s, category entry %d; 64-bit view %s, category entry %d',
-      [Server32, Ord(Category32), Server64, Ord(Category64)]));
+  View32 := ViewRegistration(HKLM32, ExpandConstant('{app}\filters\garim-camera-x86.dll'), Matched32);
+  View64 := ViewRegistration(HKLM64, ExpandConstant('{app}\filters\') + NativeFilter, Matched64);
+  if not Matched32 or not Matched64 then begin
+    Log('garim-readback: 32-bit view ' + View32 + '; 64-bit view ' + View64);
     RaiseException('garim-readback: Garim Camera was not registered as expected');
   end;
   Result := True;
@@ -522,8 +539,11 @@ begin
 end;
 
 // A first install that reached the copy and did not finish leaves no
-// camera registered: Inno Setup's rollback does not delete keys a filter
-// wrote itself. An upgrade and a refused run touch no key.
+// camera registered. Inno Setup's rollback unregisters the filters it
+// registered (regsvr32 /u); this removal makes sure no key is left when
+// that unregistration could not run or did not remove everything (a filter
+// that no longer loads, for example). An upgrade and a refused run touch no
+// key.
 procedure DeinitializeSetup;
 begin
   if CopyStarted and not UninstallKeyAtStart and not RegKeyExists(HKLM64, UninstallKey) then begin
