@@ -1069,3 +1069,235 @@ fn about_and_deny_resolve_the_same_targets() -> Result<(), Box<dyn std::error::E
     assert_eq!(about, deny, "about.toml's targets differ from deny.toml's");
     Ok(())
 }
+
+/// The `.rs` files under `crates/<dir>`, as paths relative to `crates/`
+/// with `/` separators, each with its text.
+fn crate_sources(dir: &str) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    rust_files(&crates.join(dir), &[], &mut files)?;
+    let mut sources = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&crates)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        sources.push((relative, std::fs::read_to_string(&file)?));
+    }
+    Ok(sources)
+}
+
+/// The update check's crates (ADR-0026).
+const UPDATER_CRATES: [&str; 3] = ["ureq", "rustls", "minisign-verify"];
+
+/// The crates of [`UPDATER_CRATES`] (and `toml`) that a manifest's text
+/// names as a dependency key: a line, comments aside, that starts with the
+/// name followed by ` `, `=` or `.`. CRLF reads as LF.
+fn named_crates(manifest: &str) -> Vec<&'static str> {
+    let text = manifest.replace("\r\n", "\n");
+    let names = UPDATER_CRATES.iter().chain(&["toml"]);
+    names
+        .filter(|name| {
+            text.lines().any(|line| {
+                let code = line.split('#').next().unwrap_or_default().trim_start();
+                code.strip_prefix(**name)
+                    .is_some_and(|rest| rest.starts_with([' ', '=', '.']))
+            })
+        })
+        .copied()
+        .collect()
+}
+
+/// Only the root manifest and `garim-app`'s name the updater's crates; the
+/// fuzz crate may name `minisign-verify` (and `toml`), which its
+/// `update_manifest` target needs (ADR-0026).
+#[test]
+fn only_garim_app_and_the_fuzz_crate_name_the_updaters_crates()
+-> Result<(), Box<dyn std::error::Error>> {
+    for text in ["ureq = \"3\"\n", "ureq.workspace = true\r\n"] {
+        assert_eq!(named_crates(text), ["ureq"], "{text:?}");
+    }
+    assert!(named_crates("ureqx = \"1\"\n# ureq = \"3\"\ntomlx = 1\n").is_empty());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut manifests = vec![root.join("fuzz/Cargo.toml")];
+    for entry in std::fs::read_dir(root.join("crates"))? {
+        let manifest = entry?.path().join("Cargo.toml");
+        if manifest.exists() && !manifest.ends_with("crates/garim-app/Cargo.toml") {
+            manifests.push(manifest);
+        }
+    }
+    for manifest in manifests {
+        let fuzz = manifest.ends_with("fuzz/Cargo.toml");
+        let found: Vec<&str> = named_crates(&std::fs::read_to_string(&manifest)?)
+            .into_iter()
+            .filter(|name| *name != "toml" && !(fuzz && *name == "minisign-verify"))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "{} names the updater's crates: {found:?}",
+            manifest.display()
+        );
+    }
+    Ok(())
+}
+
+/// The product lines of `garim-app`'s `text` at `path` (relative to
+/// `crates/`) that name the HTTP client or TLS where they may not: only
+/// `updater/fetch.rs` and the updater's tests may; `updater/mod.rs` and
+/// `updater/redirect.rs` may name `ureq::http::Uri` and nothing else of it.
+fn http_client_violations(path: &str, text: &str) -> Vec<String> {
+    let free = path == "garim-app/src/updater/fetch.rs"
+        || path.starts_with("garim-app/src/updater/tests/");
+    let uri_only = [
+        "garim-app/src/updater/mod.rs",
+        "garim-app/src/updater/redirect.rs",
+    ]
+    .contains(&path);
+    if free {
+        return Vec::new();
+    }
+    product_lines(text)
+        .into_iter()
+        .filter(|line| {
+            let line = if uri_only {
+                line.replace("ureq::http::Uri", "")
+            } else {
+                line.clone()
+            };
+            line.contains("ureq") || line.contains("rustls")
+        })
+        .map(|line| format!("{path}: {line}"))
+        .collect()
+}
+
+/// No file of `garim-app` but the updater's fetch names `ureq` or `rustls`
+/// (ADR-0026, "One module"), and the fetch sets no proxy.
+#[test]
+fn only_the_updaters_fetch_names_the_http_client() -> Result<(), Box<dyn std::error::Error>> {
+    for (path, line, caught) in [
+        ("garim-app/src/start.rs", "let a = ureq::agent();", true),
+        ("garim-app/src/updater/mod.rs", "use ureq::Agent;", true),
+        (
+            "garim-app/src/updater/mod.rs",
+            "use ureq::http::Uri;",
+            false,
+        ),
+        (
+            "garim-app/src/updater/redirect.rs",
+            "rustls::crypto::ring::default_provider();",
+            true,
+        ),
+        ("garim-app/src/updater/fetch.rs", "use ureq::Agent;", false),
+        (
+            "garim-app/src/updater/tests/wire.rs",
+            "use ureq::Agent;",
+            false,
+        ),
+        (
+            "garim-app/src/start.rs",
+            "// ureq is named in a comment",
+            false,
+        ),
+    ] {
+        for text in [format!("{line}\n"), format!("{line}\r\n")] {
+            assert_eq!(
+                !http_client_violations(path, &text).is_empty(),
+                caught,
+                "{path}: {text:?}"
+            );
+        }
+    }
+    let mut found = Vec::new();
+    let mut fetch = None;
+    for (path, text) in crate_sources("garim-app")? {
+        found.extend(http_client_violations(&path, &text));
+        if path == "garim-app/src/updater/fetch.rs" {
+            fetch = Some(text);
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "the HTTP client named outside the fetch: {found:?}"
+    );
+    assert!(
+        fetch.is_some_and(|text| text.contains(".proxy(None)")),
+        "updater/fetch.rs does not set `.proxy(None)`"
+    );
+    Ok(())
+}
+
+/// Whether a file at `path` (relative to `crates/`) names a call that
+/// starts an update check outside the updater.
+fn starts_a_check_outside_the_updater(path: &str, text: &str) -> bool {
+    !path.starts_with("garim-app/src/updater/")
+        && product_lines(text)
+            .iter()
+            .any(|line| line.contains("UpdateHandle::check(") || line.contains(".check(Trigger"))
+}
+
+/// Nothing outside `updater` starts a check yet: the one caller, the
+/// About page's button, comes with the UI lane's change (ADR-0026).
+#[test]
+fn nothing_outside_the_updater_starts_a_check() -> Result<(), Box<dyn std::error::Error>> {
+    for text in [
+        "handle.check(Trigger::Press);\n",
+        "UpdateHandle::check(&h, t);\r\n",
+    ] {
+        assert!(starts_a_check_outside_the_updater(
+            "garim-app/src/window/about.rs",
+            text
+        ));
+        assert!(!starts_a_check_outside_the_updater(
+            "garim-app/src/updater/mod.rs",
+            text
+        ));
+    }
+    let found: Vec<String> = crate_sources("garim-app")?
+        .into_iter()
+        .filter(|(path, text)| starts_a_check_outside_the_updater(path, text))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        found.is_empty(),
+        "a check started outside the updater: {found:?}"
+    );
+    Ok(())
+}
+
+/// Where `parse_verified(` is named in product code, as `path: line`.
+fn parse_verified_namings(sources: &[(String, String)]) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| !path.starts_with("garim-app/src/updater/tests/"))
+        .flat_map(|(path, text)| {
+            product_lines(text)
+                .into_iter()
+                .filter(|line| line.contains("parse_verified("))
+                .map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// Unverified bytes are never parsed by a product path: `parse_verified`
+/// is named, outside the tests and the fuzz target, only where it is
+/// defined and by `read`, which verifies first (ADR-0026, the reader).
+#[test]
+fn only_read_hands_bytes_to_the_parser() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = "garim-app/src/updater/manifest.rs";
+    let expected = [
+        format!("{manifest}: parse_verified(verify(body, keys)?, running)"),
+        format!(
+            "{manifest}: pub(crate) fn parse_verified(manifest: &[u8], running: &str) -> Result<Verdict, ReadError> {{"
+        ),
+    ];
+    let planted = vec![(
+        "garim-app/src/updater/mod.rs".to_owned(),
+        "let v = manifest::parse_verified(&reply.body, running);\r\n".to_owned(),
+    )];
+    assert_eq!(parse_verified_namings(&planted).len(), 1);
+    assert_eq!(
+        parse_verified_namings(&crate_sources("garim-app")?),
+        expected
+    );
+    Ok(())
+}
