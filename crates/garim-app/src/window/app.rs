@@ -1726,9 +1726,20 @@ impl App {
             return;
         };
         let ok = self.strings.label("tray-quit-refused-ok");
-        let response = Modal::new(Id::unique("garim-quit-refused")).show(ctx, |ui| {
+        // The dialog shows a sentence and no title, so a screen reader is
+        // given a short name that is not drawn and the sentence as the
+        // description, as WAI-ARIA's alert dialog pattern names a dialog
+        // without a visible label (`aria-label`) and describes it by its
+        // message.
+        let id = Id::unique("garim-quit-refused");
+        let name = self.strings.label("tray-quit-refused-name");
+        let area = Modal::default_area(id).accessible_name(name);
+        let response = Modal::new(id).area(area).show(ctx, |ui| {
             ui.set_max_width(DIALOG_WIDTH);
-            ui.label(refusal.text.as_str());
+            let sentence = refusal.text.as_str();
+            ui.ctx()
+                .accesskit_node_builder(id, |node| node.set_description(sentence));
+            ui.label(sentence);
             ui.add_space(space::X3);
             let button = ui.button(ok);
             // egui only measures a newly shown area on its first pass, so
@@ -1791,8 +1802,14 @@ impl App {
             return;
         };
         let strings = &self.strings;
-        let response = Modal::new(Id::unique("garim-confirm-as-is"))
-            .show(ctx, |ui| confirm_body(ui, strings, confirm, now));
+        // Named by its visible title and described by its sentence, as
+        // WAI-ARIA's modal dialog pattern labels a dialog by its title.
+        let id = Id::unique("garim-confirm-as-is");
+        let title = strings.label(settings_view::CONFIRM_TITLE_ID);
+        let area = Modal::default_area(id).accessible_name(title.as_str());
+        let response = Modal::new(id).area(area).show(ctx, |ui| {
+            confirm_body(ui, (id, title), strings, confirm, now)
+        });
         // Arrows move nothing in the dialog: egui would move the focus to
         // the button beside, and an arrow held from the list would carry it
         // from 가린 채로 두기 to 그대로 보여주기. Cancelled after the buttons
@@ -1850,19 +1867,23 @@ fn armed(ui: &Ui, confirm: &mut Confirm, now: Instant) -> bool {
 /// focus once when `confirm` asks for it, the second disabled until
 /// [`CONFIRM_ARMS_AFTER`] after the dialog was first shown, with a pass
 /// asked for at the moment it arms. Whether each button was activated; the
-/// second not on the second or third click of a multi-click.
+/// second not on the second or third click of a multi-click. The sentence
+/// also describes the dialog's node `id` for a screen reader.
 fn confirm_body(
     ui: &mut Ui,
+    (id, title): (Id, String),
     strings: &Strings,
     confirm: &mut Confirm,
     now: Instant,
 ) -> (bool, bool) {
     ui.set_max_width(DIALOG_WIDTH);
-    let title = strings.label(settings_view::CONFIRM_TITLE_ID);
     let title = theme::fonts::rich(title, &tokens::T5_BOLD);
     ui.add(egui::Label::new(title).wrap());
     ui.add_space(space::X2);
-    ui.label(strings.label(settings_view::CONFIRM_BODY_ID));
+    let body = strings.label(settings_view::CONFIRM_BODY_ID);
+    ui.ctx()
+        .accesskit_node_builder(id, |node| node.set_description(body.as_str()));
+    ui.label(body);
     ui.add_space(space::X3);
     ui.horizontal_wrapped(|ui| {
         let keep = ui.button(strings.label(settings_view::CONFIRM_KEEP_ID));
