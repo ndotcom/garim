@@ -35,6 +35,17 @@ each test removes every trace of Garim first), from an elevated shell:
    the tests need a machine, or a runner image, with Microsoft's C++
    runtime installed. No test installs it, and no test downloads anything.
 
+## The icon
+
+The host, `garim-app.exe`, carries the app icon as a resource: its build
+script (`crates/garim-app/build.rs`) writes the compiled resource from
+`assets/icon/garim.ico` itself, with no resource compiler, and hands it to
+the linker. Setup, its uninstaller and Garim's entry under Installed apps
+use the same icon (`SetupIconFile`, `UninstallDisplayIcon`); the
+Start-menu entry names no icon of its own and takes the executable's. The
+device test `the_installed_host_carries_the_app_icon` holds this on an
+installed release build.
+
 ## Running Setup without a window
 
 One command line, for Setup and for the uninstaller alike:

@@ -802,6 +802,47 @@ Test-Case 'the_installer_script_asks_for_no_log' {
     }
 }
 
+# The lines of one section of garim.iss, from the line after its header to
+# the next section header, each with its depth of #if blocks (0: outside
+# every #if, #ifdef and #ifndef).
+function Get-IssSection([string[]]$Lines, [string]$Header) {
+    $start = [Array]::IndexOf($Lines, $Header)
+    if ($start -lt 0) { throw "garim.iss has no line '$Header'" }
+    $section = New-Object Collections.Generic.List[object]
+    $depth = 0
+    for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i].Trim()
+        if ($line -match '^\[[A-Za-z]+\]$') { break }
+        if ($line -match '^#if') { $depth++; continue }
+        if ($line -match '^#endif') { $depth--; continue }
+        $section.Add([pscustomobject]@{ Text = $line; Depth = $depth })
+    }
+    return , $section.ToArray()
+}
+
+Test-Case 'setup_and_its_uninstaller_carry_the_app_icon' {
+    $lines = Get-IssLines
+    $setup = Get-IssSection $lines '[Setup]'
+    $expected = @{
+        'SetupIconFile'        = '..\..\..\assets\icon\garim.ico'
+        'UninstallDisplayIcon' = '{app}\garim-app.exe'
+    }
+    foreach ($name in $expected.Keys) {
+        $all = @($setup | Where-Object { $_.Text -match "^$name\s*=" })
+        Assert-Equal 1 $all.Count "$name lines in [Setup]"
+        Assert-Equal 0 $all[0].Depth "$name inside an #if block"
+        Assert-Equal "$name=$($expected[$name])" $all[0].Text $name
+    }
+    $icons = Get-IssSection $lines '[Icons]'
+    foreach ($entry in $icons) {
+        Assert-True ($entry.Text -notmatch 'IconFilename') "the shortcut names its own icon: $($entry.Text)"
+    }
+    # Inno Setup resolves the path from the script's own directory.
+    $ico = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $issPath) $expected['SetupIconFile']))
+    Assert-Equal ([IO.Path]::GetFullPath((Join-Path $repository 'assets\icon\garim.ico'))) $ico 'the icon path'
+    Assert-True (Test-Path -LiteralPath $ico -PathType Leaf) "no file at $ico"
+}
+
 # The lines of one function or procedure of garim.iss, trimmed: from its
 # header line, exactly as written, to the first line that is "end;" alone.
 # Returned as one array, so it is assigned before it is filtered.

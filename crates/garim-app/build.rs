@@ -9,8 +9,19 @@
 //! `.cargo/config.toml`, because a `RUSTFLAGS` variable in the environment
 //! replaces the configuration file's flags. The names are lowercase as
 //! `windows-link` writes them (windows-rs issue 5442).
+//!
+//! On the same targets it gives `garim-app.exe` the app icon: it writes a
+//! compiled resource file from `assets/icon/garim.ico`
+//! (`build_icon_res.rs`) and hands it to the linker, so Windows shows the
+//! icon wherever it reads the executable. The script prints nothing but
+//! cargo instructions; a failure is returned as an error.
 
-fn main() {
+#[path = "build_icon_res.rs"]
+mod build_icon_res;
+
+use std::path::PathBuf;
+
+fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=build.rs");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -27,5 +38,37 @@ fn main() {
         // with the `/DELAYLOAD` arguments but without `delayimp.lib`, and
         // failed to link.
         println!("cargo:rustc-link-arg=delayimp.lib");
+        link_icon()?;
     }
+    Ok(())
+}
+
+/// Writes `OUT_DIR/garim-icon.res` from the app icon and links it into the
+/// binary `garim-app`.
+fn link_icon() -> Result<(), String> {
+    let manifest = env_path("CARGO_MANIFEST_DIR")?;
+    let ico = manifest.join("../../assets/icon/garim.ico");
+    let res = env_path("OUT_DIR")?.join("garim-icon.res");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    println!("cargo:rerun-if-changed=build_icon_res.rs");
+    let bytes = std::fs::read(&ico).map_err(|error| fault(&ico, &error.to_string()))?;
+    let compiled = build_icon_res::icon_res(&bytes).map_err(|error| fault(&ico, &error))?;
+    std::fs::write(&res, compiled).map_err(|error| fault(&res, &error.to_string()))?;
+    // `garim-app` is the package's default binary name; if the binary were
+    // ever named otherwise, cargo would reject this instruction loudly,
+    // which is the right failure. The argument also reaches that binary's
+    // own unit-test harness, and not the examples or `tests/*.rs`. The
+    // whole value is one linker argument, so a space in the path is safe.
+    println!("cargo:rustc-link-arg-bin=garim-app={}", res.display());
+    Ok(())
+}
+
+fn env_path(name: &str) -> Result<PathBuf, String> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("garim-app build script: {name} is not set"))
+}
+
+fn fault(path: &std::path::Path, reason: &str) -> String {
+    format!("garim-app build script: {}: {reason}", path.display())
 }
