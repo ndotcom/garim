@@ -114,6 +114,9 @@ fn open_window(
     let camera = save_path
         .as_deref()
         .map_or(CameraChoice::Automatic, settings::load_camera);
+    let guide = save_path
+        .as_deref()
+        .map_or(settings::Guide::Pending, settings::load_guide);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
     // The system's answer is passed in as a value; the source does not ask
@@ -125,10 +128,13 @@ fn open_window(
         strings: i18n::Strings::new(locale),
         system_languages,
         whole_frame_picture: source.has_whole_frame_picture(),
+        // Taken before the source moves into the keeper.
+        access: garim_app::window::CameraAccess::of(source.access_handle()),
         source: Box::new(source),
         user,
         camera,
         save_path,
+        guide,
         // Asked here, once, before the window opens: on Linux the read may
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).

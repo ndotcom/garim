@@ -57,6 +57,8 @@ state-strip-cover-not-started = 얼굴 가리기를 시작하지 못했어요. �
 state-strip-camera-access-asking = 카메라 사용을 허용하면 바로 시작해요
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = 고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요
+# draft (FR-1): not yet confirmed by the maintainer
+state-strip-guide = 회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요
 state-strip-close = 닫기
 
 ## Camera permission panel

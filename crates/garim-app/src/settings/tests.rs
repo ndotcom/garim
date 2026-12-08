@@ -207,12 +207,13 @@ fn unknown_keys_survive_a_save() {
     let scratch = Scratch::new("unknown-kept");
     fs::write(
         scratch.file(),
-        "from-a-newer-build = 4\nstyle = \"mosaic\"\n[section]\nx = 1\n",
+        "from-a-newer-build = 4\nguide = \"done\"\nstyle = \"mosaic\"\n[section]\nx = 1\n",
     )
     .unwrap();
     save(&scratch.file(), &all_changed()).unwrap();
     let table = table_of(&scratch.file());
     assert_eq!(table["from-a-newer-build"].as_integer(), Some(4));
+    assert_eq!(table["guide"].as_str(), Some("done"));
     assert_eq!(table["section"]["x"].as_integer(), Some(1));
     assert_eq!(table["style"].as_str(), Some("emoji"));
     assert_eq!(table["language"].as_str(), Some("ko"));
@@ -232,7 +233,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
 /// variant does not compile here until its count is raised, and then
 /// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
 /// in `settings.rs` lists it too, so no variant can load as the default.
-fn variant_counts() -> [(usize, usize); 9] {
+fn variant_counts() -> [(usize, usize); 10] {
     let style = |it: CoverStyle| match it {
         CoverStyle::Mask | CoverStyle::WholeFace | CoverStyle::Mosaic | CoverStyle::Emoji => 4,
     };
@@ -267,6 +268,9 @@ fn variant_counts() -> [(usize, usize); 9] {
     let language = |it: LanguageChoice| match it {
         LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko => 3,
     };
+    let guide = |it: Guide| match it {
+        Guide::Pending | Guide::Done => 2,
+    };
     // `FaceLostSetting` is not stored, but `pipeline()` maps `FaceLost` onto
     // it, so a new face-lost variant in the core must be mapped there too.
     let face_lost_setting = |it: FaceLostSetting| match it {
@@ -284,6 +288,7 @@ fn variant_counts() -> [(usize, usize); 9] {
         (fill(ALL_FILLS[0]), ALL_FILLS.len()),
         (margin(ALL_MARGINS[0]), ALL_MARGINS.len()),
         (language(ALL_LANGUAGES[0]), ALL_LANGUAGES.len()),
+        (guide(ALL_GUIDES[0]), ALL_GUIDES.len()),
         (
             face_lost_setting(FaceLostSetting::StrongBlur),
             ALL_FACE_LOST.len(),
@@ -310,6 +315,7 @@ fn every_type_lists_all_its_variants() {
     assert!(distinct(&ALL_FILLS));
     assert!(distinct(&ALL_MARGINS));
     assert!(distinct(&ALL_LANGUAGES));
+    assert!(distinct(&ALL_GUIDES));
 }
 
 /// Every combination of every key's values.
@@ -808,6 +814,131 @@ fn an_unknown_face_lost_value_reads_as_blur() {
         let (settings, warnings) = warnings_during(|| load(&scratch.file()));
         assert_eq!(settings.face_lost, FaceLost::Blur, "{text:?}");
         assert_eq!(warnings.len(), 1, "{text:?}: {warnings:?}");
+    }
+}
+
+// The guide's key (`guide`).
+
+#[test]
+fn guide_is_pending_without_a_file_and_without_the_key() {
+    let scratch = Scratch::new("guide-missing");
+    assert!(!scratch.file().exists());
+    let (guide, warnings) = warnings_during(|| load_guide(&scratch.file()));
+    assert_eq!(guide, Guide::Pending);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    fs::write(scratch.file(), "style = \"mosaic\"\n").unwrap();
+    assert!(!table_of(&scratch.file()).contains_key("guide"));
+    let (guide, warnings) = warnings_during(|| load_guide(&scratch.file()));
+    assert_eq!(guide, Guide::Pending);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // A file `load` already warned about reads as pending without a word.
+    fs::write(scratch.file(), "not toml [[").unwrap();
+    let (guide, warnings) = warnings_during(|| load_guide(&scratch.file()));
+    assert_eq!(guide, Guide::Pending);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn guide_done_round_trips() {
+    let scratch = Scratch::new("guide-round-trip");
+    save_guide_done(&scratch.file()).unwrap();
+    assert_eq!(load_guide(&scratch.file()), Guide::Done);
+    assert_eq!(table_of(&scratch.file())["guide"].as_str(), Some("done"));
+    fs::write(scratch.file(), "guide = \"pending\"\n").unwrap();
+    let (guide, warnings) = warnings_during(|| load_guide(&scratch.file()));
+    assert_eq!(guide, Guide::Pending);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn an_unknown_guide_value_is_pending_with_one_warning_naming_the_key() {
+    let scratch = Scratch::new("guide-unknown");
+    for value in ["\"secret-guide-77\"", "\"DONE\"", "3", "{ done = true }"] {
+        fs::write(scratch.file(), format!("guide = {value}\n")).unwrap();
+        let (guide, warnings) = warnings_during(|| load_guide(&scratch.file()));
+        assert_eq!(guide, Guide::Pending, "{value}");
+        assert_eq!(warnings.len(), 1, "{value}: {warnings:?}");
+        assert!(warnings[0].contains("guide"), "{value}: {warnings:?}");
+        assert!(!warnings[0].contains("secret-guide-77"), "{warnings:?}");
+    }
+}
+
+#[test]
+fn save_guide_done_without_a_file_writes_that_key_alone() {
+    let scratch = Scratch::new("guide-alone");
+    assert!(!scratch.file().exists());
+    save_guide_done(&scratch.file()).unwrap();
+    let table = table_of(&scratch.file());
+    assert_eq!(table.len(), 1, "{table:?}");
+    assert_eq!(table["guide"].as_str(), Some("done"));
+    assert_eq!(scratch.names(), ["settings.toml"]);
+}
+
+#[test]
+fn save_guide_done_keeps_every_other_key_and_adds_no_default() {
+    let scratch = Scratch::new("guide-keeps");
+    fs::write(
+        scratch.file(),
+        "style = \"mosaic\"\nfrom-a-newer-build = 4\n",
+    )
+    .unwrap();
+    save_guide_done(&scratch.file()).unwrap();
+    let table = table_of(&scratch.file());
+    let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["from-a-newer-build", "guide", "style"]);
+    assert_eq!(table["style"].as_str(), Some("mosaic"));
+    assert_eq!(table["from-a-newer-build"].as_integer(), Some(4));
+    assert_eq!(table["guide"].as_str(), Some("done"));
+}
+
+#[test]
+fn a_settings_save_carries_the_guide_forward() {
+    let scratch = Scratch::new("guide-carried");
+    save_guide_done(&scratch.file()).unwrap();
+    assert_eq!(load_guide(&scratch.file()), Guide::Done);
+    super::save(&scratch.file(), &all_changed(), &chosen("a", "Desk")).unwrap();
+    assert_eq!(load_guide(&scratch.file()), Guide::Done);
+    assert_eq!(load(&scratch.file()), all_changed());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_guide_done_fails_cleanly_in_a_read_only_directory() {
+    let scratch = Scratch::new("guide-unwritable-dir");
+    save(&scratch.file(), &all_changed()).unwrap();
+    let before = fs::read(scratch.file()).unwrap();
+    // The file stays writable; only its directory is not, so an in-place
+    // write would succeed and a temp file cannot be made.
+    set_mode(&scratch.0, 0o555);
+    let result = save_guide_done(&scratch.file());
+    make_writable(&scratch.0);
+    assert!(result.is_err());
+    assert_eq!(fs::read(scratch.file()).unwrap(), before);
+    assert_eq!(scratch.names(), ["settings.toml"]);
+}
+
+/// The guide's write happens with no action by the user, so it never
+/// replaces a file Garim could not read: the user may still repair it.
+#[test]
+fn save_guide_done_leaves_an_unparseable_file_byte_identical() {
+    let oversized = format!("style = \"emoji\"\n# {}\n", "x".repeat(64 * 1024));
+    let cases: [(&str, Vec<u8>); 3] = [
+        (
+            "not-toml",
+            b"style = \"emoji\"\nthis is not toml [[".to_vec(),
+        ),
+        ("not-utf8", vec![0x73, 0x74, 0xff, 0xfe, 0x0a]),
+        ("oversized", oversized.into_bytes()),
+    ];
+    for (name, bytes) in cases {
+        let scratch = Scratch::new(name);
+        fs::write(scratch.file(), &bytes).unwrap();
+        let result = save_guide_done(&scratch.file());
+        let kind = result.as_ref().map_err(io::Error::kind).err();
+        assert_eq!(kind, Some(io::ErrorKind::InvalidData), "{name}");
+        assert_eq!(fs::read(scratch.file()).unwrap(), bytes, "{name}");
+        assert_eq!(scratch.names(), ["settings.toml"], "{name}");
     }
 }
 

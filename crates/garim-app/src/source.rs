@@ -69,7 +69,7 @@
 //!   the maintainer, and this guard holds until they answer.
 
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -213,6 +213,84 @@ fn access_of(code: u8) -> Option<Access> {
         .find(|&access| access_code(access) == code)
 }
 
+/// [`AccessHandle`]'s way to `Capture::request_access`.
+type Asker = Arc<dyn Fn(Box<dyn FnOnce(bool) + Send>) -> Access + Send + Sync>;
+
+/// Camera access as the system has it now, and the one way to ask for it
+/// outside a start ([`Source::access_handle`]). Cheap to clone; holds no
+/// source, and its clones share one wake and one request in flight.
+///
+/// At most one request is in flight: a request is marked in flight until
+/// its answer's callback runs, which relies on the capture's contract that
+/// the callback is called exactly once (`Capture::request_access`).
+#[derive(Clone)]
+pub struct AccessHandle {
+    status: Arc<dyn Fn() -> Access + Send + Sync>,
+    request: Asker,
+    /// The source's own grant count, which its reader guard reads.
+    grants: Arc<AtomicU64>,
+    in_flight: Arc<AtomicBool>,
+    wake: AnsweredHook,
+}
+
+impl AccessHandle {
+    /// The system's answer now. Never prompts, opens and lists nothing,
+    /// never fails; `Granted` where the system never asks.
+    pub fn status(&self) -> Access {
+        (self.status)()
+    }
+
+    /// Asks the system, at most once per pending question; returns at
+    /// once. Does nothing when the status is already decided or where the
+    /// system never asks. The answer is seen only through
+    /// [`AccessHandle::status`]; the wake ([`AccessHandle::set_wake`]) is
+    /// called once per answer, also when the request finds the question
+    /// answered meanwhile. A grant counts for the source's reader guard
+    /// ([`LoopSource::readers`]); the source's own access state and its
+    /// answered hook ([`Source::on_access_answered`]) are left alone.
+    pub fn request(&self) {
+        if self.status() != Access::Pending || self.in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let grants = Arc::clone(&self.grants);
+        let in_flight = Arc::clone(&self.in_flight);
+        let wake = Arc::clone(&self.wake);
+        let access = (self.request)(Box::new(move |granted| {
+            answered(granted, &grants, &in_flight, &wake);
+        }));
+        // Answered meanwhile: the capture drops the callback unused.
+        if access != Access::Pending {
+            answered(
+                access == Access::Granted,
+                &self.grants,
+                &self.in_flight,
+                &self.wake,
+            );
+        }
+    }
+
+    /// Replaces the hook called after the system's answer to
+    /// [`AccessHandle::request`], from any thread, with no lock of the
+    /// handle held. It must only ask for a repaint. Until set, an answer
+    /// wakes nobody.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+}
+
+/// An answer to [`AccessHandle::request`]: a grant is counted, the request
+/// is no longer in flight, and the wake runs with its lock released.
+fn answered(granted: bool, grants: &AtomicU64, in_flight: &AtomicBool, wake: &AnsweredHook) {
+    if granted {
+        grants.fetch_add(1, Ordering::SeqCst);
+    }
+    in_flight.store(false, Ordering::SeqCst);
+    let wake = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
 impl<C: Capture, M> Source<C, M> {
     /// A source of these parts; opens nothing and loads nothing.
     /// `make_camera` is called with the loop's frame size on the loop's
@@ -274,6 +352,25 @@ impl<C: Capture, M> Source<C, M> {
     /// It must not block. Replaces an earlier hook. Never fails.
     pub fn on_access_answered(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.answered.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// A handle on camera access that outlives the move of this source
+    /// into the keeper: it reads and asks through its own copy of the
+    /// camera system, and its grants count for this source's reader guard
+    /// ([`LoopSource::readers`]). Opens and lists nothing; never fails.
+    pub fn access_handle(&self) -> AccessHandle
+    where
+        C: Clone + Send + Sync + 'static,
+    {
+        let capture = Arc::new(self.capture.clone());
+        let asker = Arc::clone(&capture);
+        AccessHandle {
+            status: Arc::new(move || capture.access_status()),
+            request: Arc::new(move |on_answer| asker.request_access(on_answer)),
+            grants: Arc::clone(&self.grants),
+            in_flight: Arc::default(),
+            wake: Arc::default(),
+        }
     }
 
     /// Asks the camera system for access, on every start, before any device
