@@ -1314,15 +1314,35 @@ mod tests {
     /// A Korean About message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
     /// maintainer's own text. In English the note is ui-spec's own text
-    /// and unmarked; every other English line is a draft.
+    /// and the author's name is the maintainer's; both are unmarked; every
+    /// other English line is a draft.
     #[test]
     fn the_about_drafts_are_marked() {
-        let note = ["about-story-1", "about-story-2", "about-story-3"];
+        let own = [
+            "about-story-1",
+            "about-story-2",
+            "about-story-3",
+            "about-author-name",
+        ];
         for id in ABOUT_IDS {
             let draft = KO_ABOUT_DRAFTS.contains(id);
             assert_eq!(marked_draft(KO_ABOUT, id), draft, "ko {id}");
-            assert_eq!(marked_draft(EN_ABOUT, id), !note.contains(id), "en {id}");
+            assert_eq!(marked_draft(EN_ABOUT, id), !own.contains(id), "en {id}");
         }
+    }
+
+    /// The author's name is the maintainer's own in both languages: 윤성훈
+    /// in Korean, Sunghoon Yoon in English.
+    #[test]
+    fn the_authors_name_is_the_maintainers_in_both_languages() {
+        assert_eq!(
+            Strings::new(Locale::En).label("about-author-name"),
+            "Sunghoon Yoon"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label("about-author-name"),
+            "윤성훈"
+        );
     }
 
     /// The draft mark every Help message carries, in both languages: the
