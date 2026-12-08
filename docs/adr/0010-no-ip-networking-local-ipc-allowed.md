@@ -362,10 +362,15 @@ The Windows setup program (ADR-0027) may make ONE kind of request:
   directory only administrators can write and verified and run there
   (ADR-0027). Otherwise nothing is run;
 - any failure (offline, a proxy, a file that is not Microsoft's, a
-  non-zero exit) falls back to the sentence and the address. Setup
-  installs nothing of Garim's then; what Microsoft's installer did, it
-  did (it writes its own log, and an exit that asks for a restart has
-  already changed the system).
+  non-zero exit) falls back to the sentence and the address. Setup goes
+  on only when its runtime check passes, whatever Microsoft's installer
+  reported: the check is the one thing Garim needs to be true, and the
+  same a second run of Setup would make (so a failure code with the
+  runtime present goes on, and a success code without it does not).
+  Until then Setup installs nothing of Garim's; what Microsoft's
+  installer did, it did (it writes its own log, and an exit that asks
+  for a restart has already changed the system). A press made after the
+  runtime has appeared makes no request.
 
 Garim conveys nothing of Microsoft's by this: the user's machine fetches
 Microsoft's package from Microsoft, as when the user does it by hand.
