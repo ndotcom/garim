@@ -37,7 +37,11 @@ and what it does about Microsoft's C++ runtime, which the official
 
 Chosen option: "Inno Setup", decided by the maintainer on 2026-12-08
 ("inno셋업인가 그걸로 바꿔 인스톨러는"), with the wizard cut to progress and
-finish. What the installer does:
+finish. Decided: the engine and the runtime choice (the maintainer). Open,
+which is why this ADR is proposed: signing, and whether Setup opens
+Microsoft's download page (the maintainer chose "says so and opens the
+page"; the design shows the address with a copy button instead, for the
+reason under "Setup starts no program"; put to them). What the installer does:
 
 - **One setup program per architecture** (x64; ARM64), each with the x86
   filter and its native one. The wrong machine is refused.
@@ -53,9 +57,14 @@ finish. What the installer does:
 - **No Microsoft C++ runtime is shipped** (maintainer, 2026-12-08, the
   third of four options). Setup reads Microsoft's documented key
   `HKLM\SOFTWARE\[Wow6432Node\]Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>`
-  and requires `Installed` = 1 and a version at least the linker version in
-  `onnxruntime.dll`'s header, read at packaging (14.44 for ONNX Runtime
-  1.31.0). When it is missing Setup says so and shows Microsoft's address
+  and requires its `Major`/`Minor` (values Microsoft documents) to be at
+  least the linker version in `onnxruntime.dll`'s header, read at packaging
+  (14.44 for ONNX Runtime 1.31.0; packaging fails below 14.40, since
+  Microsoft does not say the header always holds the newest tools'
+  version). The design also requires `Installed` = 1, a value Microsoft
+  does NOT document (Salt checks it; seen only on a machine with Visual
+  Studio): it stays out until a machine with only the redistributable has
+  shown it. When it is missing Setup says so and shows Microsoft's address
   as text with a "Copy address" button; it opens no connection and starts
   no browser. The host itself links the C runtime statically (#499), so
   only that one library needs the installed runtime.
@@ -66,8 +75,11 @@ finish. What the installer does:
   exclusive open of the host and each filter; holders are named through
   Restart Manager (read only, never `RmShutdown`); a program of another
   session is never named, shown or logged.
-- **Refusals change nothing** and share one exit code (7) with a token in
-  a log the caller asked for; no log is written unless asked.
+- **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
+  `runtime-missing`, `downgrade`, `in-use`) in a log the caller asked for;
+  1 on the wrong machine; 4 or 5 for a failure while installing. No log
+  unless asked. A silent run is `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  /LOG="<path>"`. The uninstaller's exit codes are the engine's.
 - **Unsigned for the first release unless the guest rows change that**
   (maintainer: see what Smart App Control blocks, then decide). ADR-0003
   and ADR-0019's Authenticode sentence are amended when that is decided.
@@ -80,9 +92,11 @@ finish. What the installer does:
 - Good, because nothing of Microsoft's is redistributed and nothing is fetched by Setup.
 - Bad, because a machine without the runtime must fetch Microsoft's package by hand before Setup proceeds.
 - Bad, because a failed UPGRADE is not rolled back by the engine: host and filter may differ in version until Setup runs again (the filter then shows "Garim is not running", never a raw frame).
-- Bad, because an unsigned Setup meets SmartScreen, and Smart App Control blocks unsigned code with no per-app bypass.
+- Bad, because an unsigned Setup meets SmartScreen, and Smart App Control blocks unsigned code its cloud service cannot vouch for, with no per-app bypass.
+- Bad, because `HostPath` is not written yet (ADR-0019's gates are not all on main): an app that reads Garim Camera sees "Garim is not running" until the user starts Garim.
+- While unsigned, the ONNX Runtime library is not covered by a signature as ADR-0019 says; its protection is the administrator-only directory (ADR-0021). ADR-0019 is amended with this ADR's acceptance.
 - Bad, because Edge and Chrome hold the filter until their last window closes, so an update needs them closed.
-- License consequence: Inno Setup's licence is permissive (its notice stays in the binary; since 6.5.0 its author asks, without requiring, that commercial users buy a licence; Garim has no revenue). No row in `THIRD_PARTY.md` (a build tool, not shipped code beyond the engine's own stub with its notice).
+- License consequence: Inno Setup's licence is permissive ("All redistributions in binary form must retain all occurrences of the above copyright notice and web site addresses"; since 6.5.0 its author asks, "not strictly required", that users with annual revenue above USD 5000, donations counted, buy a licence; Garim has neither). The FSF: "The installer and the files it installs are separate works." Its Setup stub and uninstaller are shipped unmodified, so `THIRD_PARTY.md`'s "Bundled at packaging time" gains a row with the installer.
 
 ### Confirmation
 
@@ -96,25 +110,36 @@ machine that never had Visual Studio; a second account).
 ## Pros and Cons of the Options
 
 - **NSIS**: zlib licence; used by OBS and Tauri apps; but not on `windows-latest`, no ARM64 stub, and registration of 64-bit DLLs, in-use handling and the uninstall entry are all by hand.
-- **WiX / MSI**: MS-RL (GPL-incompatible unless no WiX custom action and no Burn); a download per build; Alacritty, Rio and RustDesk use it.
+- **WiX / MSI**: MS-RL (the FSF: "incompatible with the GNU GPL"; avoidable only with no WiX custom action and no Burn); 3.14 is on `windows-latest`, v4 and later are a download per build and v6 and later binaries are under a maintenance-fee EULA; Alacritty, Rio and RustDesk use it.
 - **MSIX**: an unsigned package installs only through PowerShell, which Microsoft says not to use for wide distribution; in-process modules in other programs are not permitted.
 - **One-window engines**: per-user only, or MS-RL; a window of Garim's own over the silent engine is parked as later work.
 - **Inno Setup**: on all four Windows runner images, ARM64-aware, `regserver` per bitness, documented exit codes, dark mode since 6.6; Setup itself is a 32-bit program. Used by WezTerm, Zed, espanso, Chatterino.
 
 ## More Information
 
-Precedents (read at the sources by the Windows lane; pinned in its notes):
-OBS registers its camera from its installer and names holding programs
-without closing them (`obsproject/bouf@0c74f10c`, `extra/nsis/mp-installer.nsi`);
-Zed allows Windows 10 (`crates/zed/resources/windows/zed.iss`); Chatterino,
-ProtonVPN and Salt compare the runtime's registry key, each differently;
-Inno Setup's behaviour cited from its source at tag `is-6_7_1`. No
-precedent was found for installing an Arm64X DirectShow filter (OBS ships
-ARM64 as a ZIP). Microsoft: "Latest supported Visual C++ Redistributable
-downloads", "C++ binary compatibility 2015-2026", "Redistribute Visual C++
-files". Measured in the Windows 11 ARM64 guest on 2026-12-08: the browsers'
-hold on the filter; the runtime key in both views; the linker version.
-Relates to ADR-0003, ADR-0009, ADR-0019 (`HostPath` stays its registry
-value, written only when its gates are on main; off for now), ADR-0021.
-Minimums: Windows 10 22H2 on x64, stated as untested there; build 22000 on
-ARM (ADR-0009).
+Sources, re-read at the primary pages on 2026-12-08 by this ADR's red team
+unless marked. Microsoft: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+("The version of the Redistributable installed on the machine must be the
+same or later than the version of the MSVC Build Tools used to create your
+application"; the addresses `https://aka.ms/vc14/vc_redist.x64.exe` and
+`.arm64.exe`), https://learn.microsoft.com/en-us/cpp/porting/binary-compat-2015-2017,
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+(the key; `Version`, `Major`, `Minor`, `Bld`, `Rbld`),
+https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package,
+and the Smart App Control FAQ. Inno Setup: https://jrsoftware.org/files/is/license.txt,
+its source at tag `is-6_7_1`, 6.7.1 on the `windows-latest` and
+`windows-11-arm` runner images. OBS registers its camera from its installer
+and names holding programs with Retry/Cancel (`obsproject/bouf@0c74f10c`,
+`extra/nsis/mp-installer.nsi` L234, L363-365) and ships ARM64 without an
+installer (`obsproject/obs-studio`, `.github/actions/windows-signing/config_arm64.toml`):
+no precedent was found for installing an Arm64X DirectShow filter. Zed
+(`crates/zed/resources/windows/zed.iss` at 990491f0: `MinVersion=10.0.16299`,
+`CloseApplications=force`, per user) and Chatterino
+(`.CI/chatterino-installer.iss` at 1b2b630f, L129-131: the key's `Minor`
+against the runtime it ships). ProtonVPN and Salt: the lane's reading, not
+re-read. FSF: https://www.gnu.org/licenses/gpl-faq.html#GPLCompatInstaller
+and its licence list (MS-RL). Measured in the Windows 11 ARM64 guest: Edge
+and Chrome hold the filter until their last window closes; the runtime key
+in both views; the linker version. Relates to ADR-0003, ADR-0009, ADR-0010
+(Setup opens no connection), ADR-0019, ADR-0021. Minimums: Windows 10 22H2
+on x64, stated as untested there; build 22000 on ARM.
