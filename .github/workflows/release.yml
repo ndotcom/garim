@@ -68,8 +68,6 @@ jobs:
           # No macOS row: macOS ships as the disk image of the job below,
           # signed on the maintainer's Mac (ADR-0003); no macOS archive is
           # published.
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
-          - { os: windows-11-arm,   target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,23 +81,10 @@ jobs:
         with:
           tool: cargo-about@0.9.3
       - run: cargo build --release --locked --target ${{ matrix.target }} -p garim-app
-      # No RUSTFLAGS is set here, so .cargo/config.toml's +crt-static applies:
-      # the released host must import no Visual C++ runtime. No control
-      # binary here (this job fetches no ONNX Runtime); the script's own
-      # tests run first.
-      - name: the host imports no Visual C++ runtime
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./scripts/test_check_no_vc_runtime.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          ./scripts/check_no_vc_runtime.ps1 target\${{ matrix.target }}\release\garim-app.exe
-          if ($LASTEXITCODE -ne 0) { exit 1 }
       # --fail: a dependency with no licence field and no licence files stops the release instead of
       # being left off the page (cargo-about 0.9.3, src/licenses/resolution.rs).
       - name: Third-party license bundle (GPL compliance)
         run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
-      # TODO(windows): build x86, x64 and Arm64X DirectShow DLLs (ADR-0009), sign, build installer (NSIS/MSI)
       # TODO(linux): AppImage/deb; document v4l2loopback dependency
       # TODO(linux): the Linux rows need the apt step of ci.yml; this workflow is
       # not exercised before phase 5.
@@ -127,6 +112,109 @@ jobs:
         with:
           name: archive-${{ matrix.target }}
           path: "*.tar.gz"
+
+  # The Windows setup programs (ADR-0027), built and tested here: the tests
+  # install, upgrade and remove the very file that is then uploaded, as Git
+  # for Windows' git-artifacts workflow runs the installer it built before
+  # it is published. The steps are ci.yml's `installer` job's, written out,
+  # with these differences on purpose:
+  #   - no shared cache: a job that builds a published file reads none
+  #     (zizmor's cache-poisoning audit; uv's release workflow);
+  #   - no step is ever skipped: a tag is never moved, so a row whose
+  #     toolchain lacks Arm64X fails here, where CI warns;
+  #   - RUSTFLAGS is not set, so .cargo/config.toml's +crt-static applies
+  #     and a new compiler's lint cannot fail a tag;
+  #   - every action is pinned by commit.
+  # ci.yml's compile-only step is not repeated: its spoiled-define cases test
+  # the script's guards and stay in CI, and the full tests compile every
+  # variant.
+  # The file is not Authenticode-signed, and a signing step never goes into
+  # this job: the tests add a test root with its private key to this
+  # runner's certificate store. A signing job would download the artifact.
+  # The timeout: CI's job took 13 to 19 minutes with a warm cache (runs
+  # 48085367665, 48092851111) and a cold release build of the host under 3
+  # minutes (manual run 48003747551), so about 25 minutes cold.
+  windows-setup:
+    name: Windows Setup (${{ matrix.arch }}, unsigned)
+    needs: tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64,   rid: win-x64,   triple: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: platform/windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain check
+        id: toolchain
+        run: scripts/check_toolchain.ps1
+      # The arm64 program ships the Arm64X filter, built from the ARM64 and
+      # ARM64EC objects.
+      - name: the toolchain builds every filter this row ships
+        run: |
+          if ('${{ matrix.arch }}' -eq 'arm64' -and ('${{ steps.toolchain.outputs.arm64 }}' -ne 'true' -or '${{ steps.toolchain.outputs.arm64x }}' -ne 'true')) {
+            Write-Output '::error::the toolchain of this runner cannot build the ARM64 and Arm64X filters that the arm64 setup program ships'
+            exit 1
+          }
+      - name: the Microsoft C++ runtime on this runner
+        timeout-minutes: 10
+        run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeOnRunner
+      - name: build the filters
+        timeout-minutes: 20
+        run: |
+          $arch = @('x64', 'x86')
+          if ('${{ steps.toolchain.outputs.arm64 }}' -eq 'true') { $arch += 'arm64' }
+          if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
+          scripts/build.ps1 -Arch ($arch -join ',')
+      # rustup itself, as in the build job: rust-toolchain.toml's toolchain.
+      - run: rustup toolchain install
+        working-directory: ${{ github.workspace }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: fetch ONNX Runtime
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python scripts/fetch_onnxruntime.py --rid "${{ matrix.rid }}" --work-dir "$RUNNER_TEMP/onnxruntime"
+          echo "GARIM_INSTALLER_ORT_DIR=$RUNNER_TEMP/onnxruntime/${{ matrix.rid }}" >> "$GITHUB_ENV"
+      # The first line stops a runner whose Rust builds for another
+      # architecture than this row's program.
+      - name: build the host and the test host
+        working-directory: ${{ github.workspace }}
+        timeout-minutes: 30
+        run: |
+          if ((rustc -vV | Select-String '^host: ').Line -ne 'host: ${{ matrix.triple }}') { Write-Output '::error::rustc on this runner does not build for ${{ matrix.triple }}'; exit 1 }
+          cargo build --release --locked -p garim-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p garim-vcam --example section_host
+      # Pinned: about.hbs is this version's default template (THIRD_PARTY.md).
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-about@0.9.3
+      # --fail as in the build job.
+      - name: Third-party license bundle (GPL compliance)
+        working-directory: ${{ github.workspace }}
+        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
+      - name: installer tests
+        timeout-minutes: 30
+        run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
+          if-no-files-found: error
 
   # The UNSIGNED macOS disk image and the licence page of this commit. The
   # signed image is made on the maintainer's Mac (ADR-0003), which fetches
@@ -254,7 +342,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build, sign]
+    needs: [build, windows-setup, sign]
     # Only a tag's push may create a release; a manual run builds and
     # uploads artifacts and never publishes (a manual run started on a tag
     # ref does not publish either).
