@@ -137,6 +137,9 @@ pub(crate) const KEYS: &[&str] = &[];
 /// with the error), which Garim's log never carries. The start-up must drop
 /// every event of these targets before keys are entered in [`KEYS`]; a
 /// test fails when keys exist and `start.rs` does not name this constant.
+/// Its stated limit: that test only requires that start-up code names the
+/// constant; the test that an event of these targets is dropped is added
+/// with the filter, before any key is entered.
 pub const QUIET_LOG_TARGETS: &[&str] =
     &["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"];
 
@@ -316,6 +319,8 @@ impl UpdateHandle {
 
     /// `wake` is called once per change of state, from any thread, with no
     /// lock held, so it may read [`UpdateHandle::state`].
+    /// A wake that calls [`UpdateHandle::check`] on every change would
+    /// check without end; it must not.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.wake) = Some(wake);
     }

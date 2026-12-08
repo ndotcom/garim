@@ -238,14 +238,45 @@ fn the_products_key_list_does_not_hold_the_test_key() {
     assert!(!KEYS.contains(&TEST_KEY));
 }
 
-/// Whether `start.rs`'s code, comments aside, names
-/// `updater::QUIET_LOG_TARGETS`: the marker that its filter drops those
-/// targets' events. CRLF reads as LF.
+/// Whether `start.rs`'s code names `updater::QUIET_LOG_TARGETS`: the
+/// marker that its filter drops those targets' events. Line and block
+/// comments and string literals are dropped first; CRLF reads as LF. A name,
+/// not a filter: see the constant's stated limit.
 fn start_names_the_quiet_targets(start: &str) -> bool {
-    start.replace("\r\n", "\n").lines().any(|line| {
-        let code = line.split("//").next().unwrap_or_default();
-        code.contains("updater::QUIET_LOG_TARGETS")
-    })
+    code_only(&start.replace("\r\n", "\n")).contains("updater::QUIET_LOG_TARGETS")
+}
+
+/// `text` without `//` and `/* */` comments and without the contents of
+/// `"…"` strings (escapes honoured). Raw strings and char literals holding
+/// `"` are not handled: a net for the one name, not a lexer.
+fn code_only(text: &str) -> String {
+    let (mut code, mut chars) = (String::new(), text.chars().peekable());
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                chars.by_ref().find(|&c| c == '\n');
+                code.push('\n');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                chars
+                    .by_ref()
+                    .find(|&c| std::mem::replace(&mut last, c) == '*' && c == '/');
+            }
+            ('"', _) => {
+                let mut escaped = false;
+                chars.by_ref().find(|&c| {
+                    let end = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    end
+                });
+                code.push_str("\"\"");
+            }
+            _ => code.push(c),
+        }
+    }
+    code
 }
 
 #[test]
@@ -261,6 +292,9 @@ fn the_quiet_targets_check_reads_code_not_comments() {
         "// updater::QUIET_LOG_TARGETS\n",
         "let a = 1; // updater::QUIET_LOG_TARGETS\r\n",
         "QUIET_LOG_TARGETS\n",
+        "/* updater::QUIET_LOG_TARGETS */\n",
+        "/*\nupdater::QUIET_LOG_TARGETS\n*/\r\n",
+        "let s = \"updater::QUIET_LOG_TARGETS\";\n",
         "",
     ] {
         assert!(!start_names_the_quiet_targets(text), "{text:?}");

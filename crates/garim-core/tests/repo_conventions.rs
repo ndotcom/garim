@@ -1704,27 +1704,43 @@ fn crate_sources(dir: &str) -> Result<Vec<(String, String)>, Box<dyn std::error:
 }
 
 /// The update check's crates (ADR-0026).
-const UPDATER_CRATES: [&str; 3] = ["ureq", "rustls", "minisign-verify"];
+const UPDATER_CRATES: [&str; 5] = [
+    "ureq",
+    "rustls",
+    "rustls-platform-verifier",
+    "ring",
+    "minisign-verify",
+];
 
 /// The crates of [`UPDATER_CRATES`] (and `toml`) that a manifest's text
-/// names as a dependency, comments aside: a key that starts with the name
-/// followed by ` `, `=` or `.`; a table header ending in `.<name>]`
-/// (`[dependencies.ureq]`); or a renamed dependency's `package = "<name>"`.
-/// CRLF reads as LF.
+/// names as a dependency, comments aside and with spaces and quotes
+/// dropped: a key that is the name followed by `=` or `.`; a table header
+/// ending in `.<name>]` (`[dependencies.ureq]`); or a renamed dependency's
+/// `package = "<name>"`. CRLF reads as LF.
 fn named_crates(manifest: &str) -> Vec<&'static str> {
     let text = manifest.replace("\r\n", "\n");
     let names = UPDATER_CRATES.iter().chain(&["toml"]);
     names
         .filter(|name| {
             text.lines().any(|line| {
-                let code = line.split('#').next().unwrap_or_default().trim();
-                let key = code
+                // Spaces and both kinds of quotes dropped: `"ureq" = 3`,
+                // `[ dependencies."ureq" ]` and `package = 'ureq'` read alike.
+                let code = line.split('#').next().unwrap_or_default();
+                let flat: String = code
+                    .chars()
+                    .filter(|c| !matches!(c, ' ' | '\t' | '"' | '\''))
+                    .collect();
+                let key = flat
                     .strip_prefix(**name)
-                    .is_some_and(|rest| rest.starts_with([' ', '=', '.']));
-                let table = code.starts_with('[') && code.ends_with(&format!(".{name}]"));
-                let renamed = code
-                    .replace(' ', "")
-                    .contains(&format!("package=\"{name}\""));
+                    .is_some_and(|rest| rest.starts_with(['=', '.']));
+                let table = flat.starts_with('[') && flat.ends_with(&format!(".{name}]"));
+                let renamed = flat
+                    .match_indices(&format!("package={name}"))
+                    .any(|(at, m)| {
+                        !flat[at + m.len()..].starts_with(|c: char| {
+                            c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                        })
+                    });
                 key || table || renamed
             })
         })
@@ -1765,6 +1781,10 @@ fn only_garim_app_and_the_fuzz_crate_name_the_updaters_crates()
             format!("[target.'cfg(windows)'.dependencies.{name}]\r\nworkspace = true\r\n"),
             format!("http = {{ package = \"{name}\", version = \"3\" }}\n"),
             format!("[dependencies.http]\npackage=\"{name}\"\n"),
+            format!("\"{name}\" = \"3\"\n"),
+            format!("http = {{ package = '{name}' }}\r\n"),
+            format!("[dependencies.\"{name}\"]\nversion = \"3\"\n"),
+            format!("[ dependencies.{name} ]\nversion = \"3\"\n"),
         ] {
             assert_eq!(named_crates(&text), [name], "{text:?}");
         }
@@ -1799,7 +1819,8 @@ fn only_garim_app_and_the_fuzz_crate_name_the_updaters_crates()
 /// `crates/`) that name the HTTP client or TLS where they may not: only
 /// `updater/fetch.rs` and the updater's tests may; `updater/mod.rs` and
 /// `updater/redirect.rs` may name `ureq::http::Uri` and nothing else of it.
-/// Text inside double quotes is not read (a log target's name).
+/// The quoted log target names `"ureq"`, `"ureq_proto"`, `"rustls"` and
+/// `"rustls_platform_verifier"` are not read; everything else is.
 fn http_client_violations(path: &str, text: &str) -> Vec<String> {
     let free = path == "garim-app/src/updater/fetch.rs"
         || path.starts_with("garim-app/src/updater/tests/");
@@ -1819,8 +1840,17 @@ fn http_client_violations(path: &str, text: &str) -> Vec<String> {
             } else {
                 line.clone()
             };
-            // A string's contents (a log target's name) do not name the crate.
-            let code: String = line.split('"').step_by(2).collect();
+            // The log target names `updater::QUIET_LOG_TARGETS` lists, as
+            // quoted strings, do not name the crates; the rest of the line
+            // is read.
+            let code = [
+                "\"ureq_proto\"",
+                "\"ureq\"",
+                "\"rustls_platform_verifier\"",
+                "\"rustls\"",
+            ]
+            .iter()
+            .fold(line, |code, quoted| code.replace(quoted, ""));
             code.contains("ureq") || code.contains("rustls")
         })
         .map(|line| format!("{path}: {line}"))
@@ -1853,6 +1883,21 @@ fn only_the_updaters_fetch_names_the_http_client() -> Result<(), Box<dyn std::er
         (
             "garim-app/src/start.rs",
             "// ureq is named in a comment",
+            false,
+        ),
+        (
+            "garim-app/src/window/about.rs",
+            "if c == '\"' { ureq::get(u) }",
+            true,
+        ),
+        (
+            "garim-app/src/window/about.rs",
+            "end\"; let a = ureq::agent();",
+            true,
+        ),
+        (
+            "garim-app/src/updater/mod.rs",
+            "pub const Q: &[&str] = &[\"ureq\", \"ureq_proto\", \"rustls\", \"rustls_platform_verifier\"];",
             false,
         ),
     ] {
@@ -1930,7 +1975,8 @@ fn nothing_outside_the_updater_starts_a_check() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Where `parse_verified(` is named in product code, as `path: line`.
+/// Where `parse_verified` is named in product code (a call, an alias, a
+/// function passed by name), as `path: line`.
 fn parse_verified_namings(sources: &[(String, String)]) -> Vec<String> {
     sources
         .iter()
@@ -1938,9 +1984,7 @@ fn parse_verified_namings(sources: &[(String, String)]) -> Vec<String> {
         .flat_map(|(path, text)| {
             product_lines(text)
                 .into_iter()
-                .filter(|line| {
-                    line.contains("parse_verified(") || line.contains("parse_verified as")
-                })
+                .filter(|line| line.contains("parse_verified"))
                 .map(move |line| format!("{path}: {line}"))
         })
         .collect()
@@ -1968,6 +2012,13 @@ fn only_read_hands_bytes_to_the_parser() -> Result<(), Box<dyn std::error::Error
         "use manifest::{parse_verified as parse, read};\n".to_owned(),
     )];
     assert_eq!(parse_verified_namings(&alias).len(), 1);
+    for line in [
+        "let v = verified.map(parse_verified);\n",
+        "let v = parse_verified (bytes, running);\r\n",
+    ] {
+        let planted = vec![("garim-app/src/updater/mod.rs".to_owned(), line.to_owned())];
+        assert_eq!(parse_verified_namings(&planted).len(), 1, "{line:?}");
+    }
     assert_eq!(
         parse_verified_namings(&crate_sources("garim-app")?),
         expected

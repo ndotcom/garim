@@ -272,6 +272,11 @@ fn a_running_version_with_build_metadata_reads_as_its_release() {
         parse_verified(file.as_bytes(), "0.1.1+abc"),
         Ok(Verdict::UpToDate)
     );
+    // `+` comes first: `-y` after it is metadata, not a pre-release.
+    assert_eq!(
+        parse_verified(file.as_bytes(), "0.1.1+x-y"),
+        Ok(Verdict::UpToDate)
+    );
     assert!(matches!(
         parse_verified(file.as_bytes(), "0.1.1-dev+abc"),
         Ok(Verdict::Newer { .. })
