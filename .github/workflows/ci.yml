@@ -495,7 +495,7 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: >-
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
-          --manifest models/MANIFEST.toml
+          --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml
       # Loads ONNX Runtime and the models from the bundle's own places and
       # builds the detector and the landmarker; no camera, no window, no
       # lock. The telemetry switches are in the workflow's env (and main sets

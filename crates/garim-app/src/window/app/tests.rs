@@ -166,9 +166,10 @@ type CameraSlot = Arc<Mutex<Option<garim_capture::fake::FakeCamera>>>;
 type DriverSlot = Arc<Mutex<Option<garim_vcam::fake::FakeDriver>>>;
 
 /// A loop whose signals report the reader count in the shared cell, whose
-/// detector never finds a face, and whose capture clock reads `clock`
+/// detector finds what `found` says, and whose capture clock reads `clock`
 /// milliseconds. Frames arrive only when a test delivers them.
 struct ReadingSource {
+    found: Found,
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
     driver: DriverSlot,
@@ -239,11 +240,54 @@ impl LoopSignals for CountSignals {
     }
 }
 
-struct NoFaces;
+/// What a [`ReadingSource`]'s detector finds in every frame.
+#[derive(Clone)]
+enum Found {
+    /// No face.
+    NoFaces,
+    /// One face, fixed in the frame's middle. The mask hold is off in
+    /// these tests (`UserSettings::pipeline` sets `mask_hold: false`), so
+    /// no style asks for landmarks and the landmarker is never asked for;
+    /// `landmarker_asked` is set if it is all the same.
+    OneFace { landmarker_asked: Arc<AtomicBool> },
+}
 
-impl Detect for NoFaces {
+impl Found {
+    /// A detector that finds what `self` says.
+    fn detector(&self) -> Faces {
+        match self {
+            Found::NoFaces => Faces(Vec::new()),
+            Found::OneFace { .. } => Faces(vec![face_in_the_middle()]),
+        }
+    }
+}
+
+/// One detection in the middle of a [`loop_size`] frame, as the scripted
+/// detector of the inference tests builds one.
+fn face_in_the_middle() -> Detection {
+    let rect = garim_core::PixelRect {
+        x: 26,
+        y: 12,
+        width: 12,
+        height: 12,
+    };
+    let centre = garim_core::LandmarkPoint { x: 32, y: 18 };
+    let landmarks = garim_core::FaceLandmarks {
+        right_eye: centre,
+        left_eye: centre,
+        nose_tip: centre,
+        mouth_right: centre,
+        mouth_left: centre,
+    };
+    Detection::new(rect, 0.9, landmarks).expect("a detection")
+}
+
+/// A detector that returns the same faces for every frame.
+struct Faces(Vec<Detection>);
+
+impl Detect for Faces {
     fn detect(&mut self, _: &Frame<'_>) -> Result<&[Detection], StageError> {
-        Ok(&[])
+        Ok(&self.0)
     }
 }
 
@@ -284,6 +328,11 @@ impl ReadingSource {
         let receiver = receivers.pop().ok_or(FATAL)?;
         let clock = Arc::clone(&self.clock);
         let driver = Arc::clone(&self.driver);
+        let found = self.found.clone();
+        let asked = match &self.found {
+            Found::NoFaces => None,
+            Found::OneFace { landmarker_asked } => Some(Arc::clone(landmarker_asked)),
+        };
         let pipeline = Pipeline::start(
             receiver,
             loop_size(),
@@ -298,9 +347,14 @@ impl ReadingSource {
                 *driver.lock().map_err(|_| FATAL)? = Some(made.driver());
                 Ok(made)
             },
-            || Ok(NoFaces),
+            move || Ok(found.detector()),
             // The hold is off in these tests, so this is never called.
-            || -> Result<garim_vision::Landmarker, StageError> { Err(FATAL) },
+            move || -> Result<garim_vision::Landmarker, StageError> {
+                if let Some(asked) = &asked {
+                    asked.store(true, Ordering::SeqCst);
+                }
+                Err(FATAL)
+            },
             pipeline::MaskReady::dental(),
             |_| Ok(Grey),
             settings,
@@ -344,6 +398,7 @@ impl crate::keeper::LoopSource for Demanding {
 fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
     let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
     let source = Box::new(Demanding(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: CameraSlot::default(),
         driver: DriverSlot::default(),
@@ -459,11 +514,22 @@ fn reading_source(
     readers: ReaderCount,
     keep_unknown: bool,
 ) -> Reading {
+    reading_finding(settings, readers, keep_unknown, Found::NoFaces)
+}
+
+/// As [`reading_source`], with a detector that finds what `found` says.
+fn reading_finding(
+    settings: pipeline::Settings,
+    readers: ReaderCount,
+    keep_unknown: bool,
+    found: Found,
+) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
     let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(ReadingSource {
+        found,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -2814,6 +2880,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(Demanding(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -2879,6 +2946,7 @@ fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(Demanding(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -5962,6 +6030,7 @@ fn scripted_with(
     let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let loops = ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -7174,6 +7243,7 @@ fn reading_on_settings(started_on: CameraChoice) -> Reading {
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(Listed(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -7639,10 +7709,95 @@ fn guided(mut run: Reading, path: Option<std::path::PathBuf>) -> Reading {
     run
 }
 
-/// A shown window on a live loop nobody reads, with the guide pending and
-/// saving to `path`.
-fn guided_resting(path: Option<std::path::PathBuf>) -> Reading {
-    guided(reading_counted(settings(), ReaderCount::Known(0)), path)
+/// A shown window on a live loop nobody reads whose detector finds one
+/// face, under a style that asks for no landmarks (mosaic, with the hold
+/// off); and the flag its landmarker factory sets if it is ever asked.
+fn one_face_unread() -> (Reading, Arc<AtomicBool>) {
+    let asked = Arc::new(AtomicBool::new(false));
+    let found = Found::OneFace {
+        landmarker_asked: Arc::clone(&asked),
+    };
+    let mosaic = styled(CoverStyle::Mosaic).pipeline(false);
+    assert!(!mosaic.render.mask_hold, "the premise: no landmarks");
+    let run = reading_finding(mosaic, ReaderCount::Known(0), false, found);
+    (run, asked)
+}
+
+/// [`one_face_unread`] with the guide pending and saving to `path`.
+fn guided_covered(path: Option<std::path::PathBuf>) -> Reading {
+    guided(one_face_unread().0, path)
+}
+
+/// Whether `tree` paints a picture of the preview: a texture other than
+/// the fonts' is drawn, and the window holds the picture.
+fn picture_drawn(app: &App, tree: &Tree) -> bool {
+    fn paints(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(paints),
+            egui::Shape::Rect(rect) => rect
+                .brush
+                .as_ref()
+                .is_some_and(|brush| brush.fill_texture_id != egui::TextureId::default()),
+            _ => false,
+        }
+    }
+    app.preview.picture_policy().is_some() && tree.shapes.iter().any(|c| paints(&c.shape))
+}
+
+/// Whether `tree` reads 얼굴 가리는 중 over a drawn picture.
+fn covered_and_drawn(app: &App, tree: &Tree) -> bool {
+    badge_of(tree) == Some(app.strings.label("state-badge-face-covered"))
+        && picture_drawn(app, tree)
+}
+
+/// Whether `tree` draws the guide's sentence over a covered picture.
+fn guide_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_guide(app, tree)
+}
+
+/// Delivers a frame to the running loop and draws a pass once a frame
+/// composed after it is seen, until a pass draws a tree that meets
+/// `until`; that tree. While no camera is open (a loop starting again),
+/// a pass is drawn and the keeper's turn awaited instead.
+fn drawn_delivering(run: &mut Reading, until: impl Fn(&App, &Tree) -> bool) -> Tree {
+    let composed = |view: &crate::keeper::LoopView| {
+        view.status
+            .as_ref()
+            .map_or(0, |status| status.composed_frames)
+    };
+    for _ in 0..100 {
+        let before = composed(&run.app.keeper.view());
+        if delivered_if_open(run) {
+            // A loop that stops meanwhile composes nothing more: the pass
+            // below then shows what it shows, and the next round goes on.
+            let _ = run
+                .app
+                .keeper
+                .wait_for_view(|view| composed(view) > before, 100);
+        } else {
+            assert!(run.app.keeper.wait_for_turn(GUARD));
+        }
+        let tree = pass_of(&run.ctx, &mut run.app);
+        if until(&run.app, &tree) {
+            return tree;
+        }
+    }
+    panic!("no pass drew what was waited for");
+}
+
+/// Delivers the next frame, 300 ms after the last, to the loop's camera if
+/// one is open, under the slot's lock so that a loop closing meanwhile is
+/// not delivered to; whether it was.
+fn delivered_if_open(run: &Reading) -> bool {
+    let mut slot = run.camera.lock().expect("the camera slot");
+    let Some(camera) = slot.as_mut() else {
+        return false;
+    };
+    let millis = run.clock.load(Ordering::SeqCst) + 300;
+    run.clock.fetch_max(millis, Ordering::SeqCst);
+    let picture = FakePicture::marker(Layout::Bgra, loop_size());
+    camera.deliver(&picture.picture(), at(millis));
+    true
 }
 
 /// Whether `tree` holds the guide's sentence.
@@ -7662,16 +7817,16 @@ fn drawn_until(run: &mut Reading, until: impl Fn(&App, &Tree) -> bool) -> Tree {
     panic!("no pass drew what was waited for");
 }
 
-/// Drawn passes until the badge reads 대기 중 (resting); that tree.
-fn drawn_resting(run: &mut Reading) -> Tree {
-    drawn_until(run, |app, tree| {
-        badge_of(tree) == Some(app.strings.label("state-badge-resting"))
-    })
+/// Frames delivered and passes drawn until one reads 얼굴 가리는 중 over a
+/// drawn picture; that tree. Needs a [`Found::OneFace`] rig.
+fn drawn_covered(run: &mut Reading) -> Tree {
+    drawn_delivering(run, covered_and_drawn)
 }
 
-/// Whether the first pass that reads resting draws the guide's sentence.
-fn guide_on_resting(run: &mut Reading) -> bool {
-    let tree = drawn_resting(run);
+/// Whether the first pass that reads 얼굴 가리는 중 over a drawn picture
+/// draws the guide's sentence.
+fn guide_on_covered(run: &mut Reading) -> bool {
+    let tree = drawn_covered(run);
     has_guide(&run.app, &tree)
 }
 
@@ -7698,11 +7853,11 @@ fn only_guide_done() -> Vec<(String, Option<String>)> {
 }
 
 #[test]
-fn the_guide_sentence_is_drawn_on_a_resting_window_and_the_controls_stay() {
-    let mut run = guided_resting(None);
-    let tree = drawn_until(&mut run, has_guide);
-    let resting = run.app.strings.label("state-badge-resting");
-    assert_eq!(badge_of(&tree), Some(resting));
+fn the_guide_sentence_is_drawn_on_a_covered_window_and_the_controls_stay() {
+    let (run, asked) = one_face_unread();
+    let mut run = guided(run, None);
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
     let close = run.app.strings.label(STRIP_CLOSE_ID);
     assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
     let mask = tree
@@ -7712,34 +7867,60 @@ fn the_guide_sentence_is_drawn_on_a_resting_window_and_the_controls_stay() {
     assert!(mask.is_some(), "the controls went");
 }
 
+/// A detector that finds no face, nobody reading, the guide pending: the
+/// window shows its picture under 얼굴을 찾는 중 with the face-lost setting's
+/// own sentence, and no guide.
+#[test]
+fn a_face_not_found_window_shows_its_own_strip_and_no_guide() {
+    let mut run = guided(reading_counted(settings(), ReaderCount::Known(0)), None);
+    let looking = run.app.strings.label("state-badge-looking-for-face");
+    let tree = drawn_delivering(&mut run, |app, tree| {
+        badge_of(tree).as_ref() == Some(&looking) && picture_drawn(app, tree)
+    });
+    let blurred = run.app.strings.label("state-strip-face-lost-blurred");
+    assert!(tree.texts().contains(&blurred), "{:?}", tree.texts());
+    assert!(!has_guide(&run.app, &tree));
+}
+
+/// The window reads 얼굴 가리는 중 over its own picture, and the tray, which
+/// says what is sent to others, rests: nobody reads Garim Camera.
+#[test]
+fn a_shown_reader_less_covered_window_rests_in_the_tray() {
+    let (mut run, asked) = one_face_unread();
+    drawn_covered(&mut run);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+    let resting = run.app.strings.label("state-badge-resting");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+}
+
 #[test]
 fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
     let scratch = Scratch::new("guide-closed");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    let tree = drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
     let at = close_button(&run.app, &tree);
     // The pass that takes the click drew the strip before it; the next
     // draws none.
     click(&run.ctx, at, |ui| run.app.both(ui));
     let tree = pass_of(&run.ctx, &mut run.app);
     assert!(!has_guide(&run.app, &tree));
-    assert!(!guide_on_resting(&mut run));
+    assert!(!guide_on_covered(&mut run));
     // Hidden and shown again.
     logic(&run.ctx, &mut run.app, Some(true), true);
     assert!(run.app.hidden);
     run.app.show_window(&run.ctx);
-    assert!(!guide_on_resting(&mut run));
+    assert!(!guide_on_covered(&mut run));
     // A round trip through Settings.
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
     run.app.set_screen(&run.ctx, Screen::Main);
-    assert!(!guide_on_resting(&mut run));
+    assert!(!guide_on_covered(&mut run));
     eframe::App::on_exit(&mut run.app, None);
     assert!(!path.exists(), "the close was written");
     // The next run on the same file shows it again.
     run.app.guide = GuideState::from(load_guide(&path));
-    drawn_until(&mut run, has_guide);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
 }
 
 /// The app's own state keeps the close from acting under a dialog: egui
@@ -7748,8 +7929,8 @@ fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
 /// which runs `draw` alone so that nothing else closes it.
 #[test]
 fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
-    let mut run = guided_resting(None);
-    let tree = drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(None);
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
     let at = close_button(&run.app, &tree);
     let button = |pressed| Event::PointerButton {
         pos: at,
@@ -7788,8 +7969,8 @@ fn a_reader_seen_ends_the_guide_and_writes_only_that_key() {
     let scratch = Scratch::new("guide-done");
     let path = scratch.file();
     assert!(!path.exists());
-    let mut run = guided_resting(Some(path.clone()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     run.readers(ReaderCount::Known(1));
     // Every pass from the one whose facts read the reader carries none.
     for _ in 0..5 {
@@ -7800,12 +7981,12 @@ fn a_reader_seen_ends_the_guide_and_writes_only_that_key() {
     assert!(run.app.guide.done && !run.app.guide.owed);
     assert_eq!(stored_keys(&path), only_guide_done());
     run.readers(ReaderCount::Known(0));
-    assert!(!guide_on_resting(&mut run));
+    assert!(!guide_on_covered(&mut run));
     // A new run from that file never shows it.
     assert_eq!(load_guide(&path), Guide::Done);
     run.app.guide = GuideState::from(load_guide(&path));
     assert!(!run.app.guide.shown());
-    assert!(!guide_on_resting(&mut run));
+    assert!(!guide_on_covered(&mut run));
 }
 
 #[test]
@@ -7865,8 +8046,8 @@ fn a_reader_seen_on_settings_ends_the_guide() {
 fn a_reader_seen_after_the_close_still_writes_done() {
     let scratch = Scratch::new("guide-closed-then-seen");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    let tree = drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
     let at = close_button(&run.app, &tree);
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert!(run.app.guide.closed && !run.app.guide.done);
@@ -7879,13 +8060,13 @@ fn a_reader_seen_after_the_close_still_writes_done() {
 
 #[test]
 fn a_reader_seen_with_no_save_path_ends_the_guide_for_the_run() {
-    let mut run = guided_resting(None);
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(None);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     run.readers(ReaderCount::Known(1));
     pass_of(&run.ctx, &mut run.app);
     assert!(run.app.guide.done && !run.app.guide.owed);
     run.readers(ReaderCount::Known(0));
-    assert!(!guide_on_resting(&mut run));
+    assert!(!guide_on_covered(&mut run));
 }
 
 /// The failure here is the unreadable file: `block` puts a directory at the
@@ -7895,8 +8076,8 @@ fn a_reader_seen_with_no_save_path_ends_the_guide_for_the_run() {
 fn after_a_failed_guide_write_ten_seconds_of_passes_make_no_attempt_and_no_log() {
     let scratch = Scratch::new("guide-failed");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     block(&path);
     run.readers(ReaderCount::Known(1));
     let warned = warnings_during(|| {
@@ -7928,8 +8109,8 @@ fn after_a_failed_guide_write_ten_seconds_of_passes_make_no_attempt_and_no_log()
 fn a_failed_guide_write_is_tried_again_when_the_window_hides() {
     let scratch = Scratch::new("guide-retried");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     block(&path);
     run.readers(ReaderCount::Known(1));
     pass_of(&run.ctx, &mut run.app);
@@ -7963,8 +8144,8 @@ fn set_dir_mode(dir: &Path, mode: u32) {
 fn a_guide_write_that_cannot_be_made_is_tried_again_when_the_window_hides() {
     let scratch = Scratch::new("guide-read-only-dir");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     set_dir_mode(&scratch.0, 0o555);
     run.readers(ReaderCount::Known(1));
     pass_of(&run.ctx, &mut run.app);
@@ -7991,8 +8172,8 @@ fn a_guide_write_that_cannot_be_made_is_tried_again_when_the_window_hides() {
 fn a_guide_write_owed_is_tried_at_exit_without_a_hide() {
     let scratch = Scratch::new("guide-exit");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     block(&path);
     run.readers(ReaderCount::Known(1));
     pass_of(&run.ctx, &mut run.app);
@@ -8010,8 +8191,8 @@ fn a_guide_write_owed_is_tried_at_exit_without_a_hide() {
 fn hiding_twice_with_a_failing_guide_write_logs_once() {
     let scratch = Scratch::new("guide-hide-twice");
     let path = scratch.file();
-    let mut run = guided_resting(Some(path.clone()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     block(&path);
     run.readers(ReaderCount::Known(1));
     let warned = warnings_during(|| {
@@ -8054,8 +8235,8 @@ fn an_unknown_count_all_run_keeps_the_guide_and_writes_nothing() {
 #[test]
 fn ending_the_guide_sends_no_settings_to_the_keeper_and_changes_no_demand() {
     let scratch = Scratch::new("guide-keeper");
-    let mut run = guided_resting(Some(scratch.file()));
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(Some(scratch.file()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     run.readers(ReaderCount::Known(1));
     let before = run.app.keeper.view();
     let wanted = run.app.wanted(Some(true));
@@ -8112,12 +8293,17 @@ impl LoopSource for Fed {
 fn closing_a_notice_strip_does_not_close_the_guide() {
     let count = Arc::new(Mutex::new(ReaderCount::Unknown));
     let owner = Arc::new(AtomicBool::new(false));
+    let (camera, clock) = (CameraSlot::default(), Arc::new(AtomicU64::new(0)));
+    let asked = Arc::new(AtomicBool::new(false));
     let source = Box::new(Fed(
         ReadingSource {
+            found: Found::OneFace {
+                landmarker_asked: Arc::clone(&asked),
+            },
             count: Arc::clone(&count),
-            camera: CameraSlot::default(),
+            camera: Arc::clone(&camera),
             driver: DriverSlot::default(),
-            clock: Arc::new(AtomicU64::new(0)),
+            clock: Arc::clone(&clock),
             keep_unknown: false,
             reopens: None,
         },
@@ -8136,9 +8322,9 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
     let run = Reading {
         app,
         count,
-        camera: CameraSlot::default(),
+        camera,
         driver: DriverSlot::default(),
-        clock: Arc::new(AtomicU64::new(0)),
+        clock,
         record,
         ctx: themed(),
     };
@@ -8151,10 +8337,12 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
     let tree = pass_of(&run.ctx, &mut run.app);
     assert!(!tree.texts().contains(&notice), "the notice stayed");
     assert!(!run.app.guide.closed);
-    // Nobody reads, and Garim feeds its camera again: the guide's turn.
+    // Nobody reads, and Garim feeds its camera again: the guide's turn, on
+    // the covered picture.
     *run.count.lock().expect("the count") = ReaderCount::Known(0);
     owner.store(true, Ordering::SeqCst);
-    drawn_until(&mut run, has_guide);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
 }
 
 /// [`run`] hands the window the guide its parts carry, after `App::new`,
@@ -8579,8 +8767,8 @@ fn the_first_tab_stop_after_the_bar_is_the_steps_button() {
 
 #[test]
 fn the_guide_and_the_step_do_not_meet() {
-    let mut run = guided_resting(None);
-    drawn_until(&mut run, has_guide);
+    let mut run = guided_covered(None);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
     let script = ScriptedAccess::new(Access::Granted);
     run.app.access = script.access();
     run.app.set_access_wake(waker(&run.ctx));
@@ -8592,7 +8780,7 @@ fn the_guide_and_the_step_do_not_meet() {
         assert!(!has_guide(&run.app, &tree));
     }
     script.answer(Access::Granted);
-    drawn_until(&mut run, has_guide);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
 }
 
 /// [`run`] gives the window the access its parts carry, after `App::new`,

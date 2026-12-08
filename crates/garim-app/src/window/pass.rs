@@ -799,8 +799,9 @@ mod tests {
 
     // The guide's sentence.
 
-    /// A live loop that nobody reads.
-    fn resting() -> LoopView {
+    /// A live loop that nobody reads (a known count of none); the window
+    /// shows its picture's row.
+    fn nobody_reads() -> LoopView {
         LoopView {
             readers: ReaderCount::Known(0),
             ..running()
@@ -819,8 +820,8 @@ mod tests {
         let guide = Some(view_model::GUIDE_STRIP_ID);
         for shown in [false, true, false] {
             preview.set_guide(shown);
-            let output = preview.output(&resting(), Liveness::Live, false, Instant::now());
-            assert_eq!(output.view.row, Row::Resting, "{shown}");
+            let output = preview.output(&nobody_reads(), Liveness::Live, false, Instant::now());
+            assert_eq!(output.view.row, Row::FaceCovered, "{shown}");
             assert_eq!(output.facts.guide, shown);
             let strip = output.view.strip().map(view_model::Message::id);
             assert_eq!(strip, guide.filter(|_| shown), "{shown}");
@@ -835,6 +836,61 @@ mod tests {
         assert_eq!(output.view.row, Row::FaceCovered);
         assert_eq!(output.view.strip(), None);
         assert!(!preview.last_strip_is_guide());
+    }
+
+    /// Three passes of a fresh window over a live loop nobody reads, whose
+    /// last composed frame is `composed`: the first draws no picture (the
+    /// first pass keeps none), the second draws a covered one, and the
+    /// third comes after a gap longer than [`STALE_AFTER`], which clears it.
+    /// Each pass's row, and whether it drew a texture.
+    fn reader_less_passes(composed: Option<PolicyOutput>) -> Vec<(Row, bool)> {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let start = Instant::now();
+        let gap = STALE_AFTER + Duration::from_millis(500);
+        let passes = [(1, Duration::ZERO, false), (2, SECOND / 10, true)];
+        let passes = passes.into_iter().chain([(3, SECOND / 10 + gap, false)]);
+        let mut rows = Vec::new();
+        for (composed_frames, since, picture) in passes {
+            let view = LoopView {
+                status: Some(Status {
+                    composed,
+                    composed_frames,
+                    ..status()
+                }),
+                ..nobody_reads()
+            };
+            let now = start + since;
+            let liveness = preview.settle(&view, (now, SystemTime::UNIX_EPOCH + since));
+            if picture {
+                let pixels = [[0_u8; 8]; 2];
+                let covered = PictureFacts::live(PolicyOutput::Covered);
+                let pixels = pixels.iter().map(|row| row.as_slice());
+                preview.texture.upload(&ctx, [2, 2], pixels, covered);
+                preview.picture_loop = Some(view.generation);
+            }
+            let shown = preview.output(&view, liveness, false, now);
+            rows.push((shown.view.row, shown.texture.is_some()));
+        }
+        rows
+    }
+
+    #[test]
+    fn a_reader_less_live_loop_never_reads_resting_across_passes() {
+        let none_composed = reader_less_passes(None);
+        let expected = [
+            (Row::Preparing, false),
+            (Row::FaceCovered, true),
+            (Row::Preparing, false),
+        ];
+        assert_eq!(none_composed, expected);
+        let covered_composed = reader_less_passes(Some(PolicyOutput::Covered));
+        let expected = [
+            (Row::FaceCovered, false),
+            (Row::FaceCovered, true),
+            (Row::FaceCovered, false),
+        ];
+        assert_eq!(covered_composed, expected);
     }
 
     /// A source whose every start fails: the keeper of the test below

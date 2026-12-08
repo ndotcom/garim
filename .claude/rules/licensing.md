@@ -70,6 +70,19 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   `license-auditor` review the change before it is reported as done. Any
   other model: stop and ask.
 
+## Generated images (`assets/`)
+- An image made with a generation tool may be bundled when that tool's
+  terms, read at their source and quoted where the asset's `SOURCES.md`
+  cites them, put no condition on distributing the output that conflicts
+  with GPL-3.0-or-later, and the origin is disclosed: `SOURCES.md` says
+  which tool made it, when, what a person changed afterwards, and that it
+  is licensed "to the extent that the file is subject to copyright". It
+  is never described as a drawing made by hand or as having no
+  third-party origin. `license-auditor` reviews the terms and the
+  wording before the file is committed, and the person who made the
+  image states its origin themselves in the pull request (maintainer,
+  2026-12-08: "응"; the first such asset is the application icon).
+
 ## Distribution artifacts
 - The Microsoft C++ runtime and toolchain libraries a Windows build links
   (the C runtime, `delayimp.lib`) are system libraries under GPL-3.0
