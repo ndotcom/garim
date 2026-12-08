@@ -62,7 +62,9 @@ Places, resolved from `std::env::current_exe()` (canonicalised):
 - **A development build** takes both paths from the command line
   (`--onnxruntime <absolute path> --model <path>`), accepted only by a
   build with debug assertions. No environment variable names either
-  file in any build.
+  file in any build. On Windows the library's path is refused before
+  the load when it is written with `/` (the error's kind is
+  `before-load`; amendment of 2026-12-08 below).
 - **Integrity.** The host computes the model's SHA-256 before loading it
   and refuses a file whose hash differs from the one compiled in from
   `models/MANIFEST.toml` (`Fatal`, neutral output, reported). The
