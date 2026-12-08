@@ -978,6 +978,10 @@ struct App {
     /// Cleared when About is left and when the window is hidden; a dialog
     /// over About does not clear it.
     update_shown_this_visit: bool,
+    /// How many presses of 지금 확인 the window has handled. The result
+    /// line's node carries it, so the same result after another press is a
+    /// new node, which screen readers announce again.
+    update_presses: u64,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -1061,6 +1065,7 @@ impl App {
             layout: platform::settings_layout(),
             updates: UpdateSeam::unavailable(),
             update_shown_this_visit: false,
+            update_presses: 0,
         }
     }
 
@@ -1510,12 +1515,13 @@ impl App {
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
     ///
-    /// What the user did in the list, and an address asked for on About
-    /// (the one call of the opener), is taken only when no dialog was open
-    /// as the pass began (as in `draw`, the app's own state decides: egui
-    /// blocks the layer under a modal only from the pass after the one that
-    /// first shows it), and after the dialogs ran, so a confirmation asked
-    /// for here is first shown in the next pass.
+    /// What the user did in the list, and what was asked on About, is taken
+    /// only when no dialog was open as the pass began (as in `draw`, the
+    /// app's own state decides: egui blocks the layer under a modal only
+    /// from the pass after the one that first shows it). About's action is
+    /// taken before the bar's Back ([`App::take_about`]); the list's after
+    /// the dialogs ran, so a confirmation asked for here is first shown in
+    /// the next pass.
     fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));
@@ -1547,7 +1553,7 @@ impl App {
             screen,
             &facts,
             shown,
-            update.as_ref(),
+            update.as_ref().map(|look| (look, self.update_presses)),
         );
         if items.is_some() && std::mem::take(&mut self.focus_camera_group) {
             let group = settings_view::camera_group();
@@ -1557,6 +1563,9 @@ impl App {
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
+        if let Some(action) = asked.filter(|_| !blocked) {
+            self.take_about(action);
+        }
         if bar.back_clicked && !blocked {
             self.go_back(ui.ctx());
         }
@@ -1565,18 +1574,25 @@ impl App {
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
             self.take_settings(ui.ctx(), list, items.as_ref(), now);
-            match asked {
-                Some(AboutAction::Open(address)) => (self.open)(address),
-                // The one place a check is asked for: a press of 지금 확인.
-                Some(AboutAction::CheckForUpdates) => {
-                    self.update_shown_this_visit = true;
-                    (self.updates.ask_update)(Trigger::Press);
-                }
-                None => {}
-            }
         }
         if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
             ui.ctx().request_repaint_after(REPAINT);
+        }
+    }
+
+    /// Takes what was asked on About: an address goes to the opener; a
+    /// press of 지금 확인 marks the visit, is counted, and asks for one
+    /// check. Taken before the bar's Back in the same pass, so a press in
+    /// the pass that goes back belongs to the visit that Back then ends.
+    fn take_about(&mut self, action: AboutAction) {
+        match action {
+            AboutAction::Open(address) => (self.open)(address),
+            // The one place a check is asked for: a press of 지금 확인.
+            AboutAction::CheckForUpdates => {
+                self.update_shown_this_visit = true;
+                self.update_presses = self.update_presses.wrapping_add(1);
+                (self.updates.ask_update)(Trigger::Press);
+            }
         }
     }
 
@@ -2140,7 +2156,8 @@ fn take_command_comma(ui: &Ui) -> bool {
 /// the facts' row is one of the three that say a bare face is sent or
 /// shown (the sentence the main view's strip has for that row); Settings
 /// shows `user`, with the 언어 note decided against `language`; About
-/// shows the update check's row in `update`'s look when one is given.
+/// shows the update check's row when `update` (its look and the presses
+/// handled) is given.
 /// Returns what the user did in the bar, in the Settings list (nothing on
 /// About), and what was asked on About (nothing on Settings).
 /// Settings shows the camera group first when `camera` is given.
@@ -2153,7 +2170,7 @@ fn paint_sub(
     screen: Screen,
     facts: &Facts,
     (user, camera): (&UserSettings, Option<CameraSection<'_>>),
-    update: Option<&UpdateLook>,
+    update: Option<(&UpdateLook, u64)>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
     let title_id = match screen {

@@ -126,16 +126,17 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Draws the About body into `ui` as laid out on `system`: `warning`,
 /// when given, as a strip at the top that stays put, then the scrolling
-/// text, with the update check's row in `update`'s look when one is given.
-/// Returns what was asked in this pass: the address whose row was
-/// activated (never on Linux, where the addresses are plain text), or a
-/// press of 지금 확인 (never while `update` is `Checking`). Never fails.
+/// text, with the update check's row when `update` is given: its look, and
+/// how many presses the window has handled (the result line's node is new
+/// for each). Returns what was asked in this pass: the address whose row
+/// was activated (never on Linux, where the addresses are plain text), or
+/// a press of 지금 확인 (never while the look is `Checking`). Never fails.
 pub(crate) fn about_view(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
     warning: Option<&str>,
-    update: Option<&UpdateLook>,
+    update: Option<(&UpdateLook, u64)>,
 ) -> Option<AboutAction> {
     if let Some(text) = warning {
         warning_strip(ui, text);
@@ -159,7 +160,7 @@ fn body(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
-    update: Option<&UpdateLook>,
+    update: Option<(&UpdateLook, u64)>,
 ) -> Option<AboutAction> {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -200,22 +201,23 @@ fn body(
     }
     match update {
         None => row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION)),
-        Some(look) => asked = update_rows(ui, strings, system, look).or(asked),
+        Some(update) => asked = update_rows(ui, strings, system, update).or(asked),
     }
     asked
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also
-/// the button's description), the result line for `look`, and with a newer
-/// version the releases page's row (a link on macOS and Windows, plain
-/// text on Linux). The button is brought into view with its sentence when
-/// the keyboard gives it the focus. What was asked: the press of the
-/// button (never while checking), or the releases page.
+/// the button's description), the result line for `look` (its node new
+/// after each of the window's `presses`), and with a newer version the
+/// releases page's row (a link on macOS and Windows, plain text on Linux).
+/// The button is brought into view with its sentence when the keyboard
+/// gives it the focus. What was asked: the press of the button (never
+/// while checking), or the releases page.
 fn update_rows(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
-    look: &UpdateLook,
+    (look, presses): (&UpdateLook, u64),
 ) -> Option<AboutAction> {
     let enabled = *look != UpdateLook::Checking;
     let (name, sentence) = (
@@ -241,7 +243,7 @@ fn update_rows(
             asked = Some(AboutAction::CheckForUpdates);
         }
     }
-    result_line(ui, strings, look);
+    result_line(ui, strings, look, presses);
     if matches!(look, UpdateLook::Newer { .. }) {
         let name = strings.label(UPDATE_RELEASES_ID);
         if system == System::Linux {
@@ -303,10 +305,11 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
 }
 
 /// The result line of `look`, `t4-regular`, padded as a row: a polite live
-/// node of its own per look (its id names the look), so every change of
-/// look removes one node and adds another, which screen readers announce
+/// node of its own per look and per count of `presses` (its id names
+/// both), so every change of look, and the same result after another
+/// press, removes one node and adds another, which screen readers announce
 /// while the focus stays on the button. Nothing for `Idle`.
-fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook) {
+fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook, presses: u64) {
     let (key, line) = match look {
         UpdateLook::Idle => return,
         UpdateLook::Checking => ("checking", strings.label(UPDATE_CHECKING_ID)),
@@ -325,7 +328,7 @@ fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook) {
             .galley(rect.left_top(), galley, Color32::PLACEHOLDER);
         let response = ui.interact(
             rect,
-            Id::unique(("garim-update-result", key)),
+            Id::unique(("garim-update-result", key, presses)),
             Sense::hover(),
         );
         response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &line));

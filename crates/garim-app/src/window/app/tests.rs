@@ -10346,8 +10346,11 @@ fn accessibility_click(ctx: &egui::Context, app: &mut App, target: NodeId) {
     });
 }
 
-/// With no key compiled in (the product today) About is exactly as it was:
-/// no text of the row, the version a plain label, no button below the bar.
+/// With no key compiled in (the product today), over the default seam and
+/// over the product's own handle: no text of the row, the version a plain
+/// label, no button below the bar, and as many nodes over either seam.
+/// That the rest of About is as it was is held by About's other tests,
+/// which run unchanged over the default seam.
 #[test]
 fn about_without_an_update_key_is_todays_about() {
     for system in SYSTEMS {
@@ -10819,34 +10822,150 @@ fn each_look_of_the_result_line_is_its_own_live_node() {
         assert_eq!(live(&pass_of(&ctx, &mut app)), std::slice::from_ref(&title));
         click_check(&ctx, &mut app);
         let mut ids = Vec::new();
-        // Latest twice, with a press between: a result shown again is a new
-        // addition too.
         let answers = [
             UpdateState::Checking,
             UpdateState::UpToDate,
             newer(),
             UpdateState::Failed(FailureKind::Tls),
-            UpdateState::UpToDate,
         ];
-        for answer in answers {
-            script.set(answer.clone());
-            let tree = pass_of(&ctx, &mut app);
-            let text = result_text(&app, &answer).expect("a line");
-            let [(id, node)] = lines_showing(&tree, &text)[..] else {
-                panic!("{system:?} {answer:?}: not one line");
-            };
-            assert_eq!(node.live(), Some(Live::Polite), "{answer:?}");
-            let mut expected = vec![title.clone(), text.clone()];
-            expected.sort();
-            assert_eq!(live(&tree), expected, "{system:?} {answer:?}");
-            ids.push(id);
+        for answer in &answers {
+            ids.push(result_node(&ctx, &mut app, &script, answer, &title));
         }
-        for (at, id) in ids[..4].iter().enumerate() {
-            let others = ids[..4]
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != at);
+        for (at, id) in ids.iter().enumerate() {
+            let others = ids.iter().enumerate().filter(|(other, _)| *other != at);
             assert!(others.map(|(_, other)| other).all(|other| other != id));
+        }
+        // Latest again, after a second press: a new addition too.
+        click_check(&ctx, &mut app);
+        let again = result_node(&ctx, &mut app, &script, &UpdateState::UpToDate, &title);
+        assert_ne!(again, ids[1], "{system:?}");
+    }
+}
+
+/// The scripted check answers `answer`; the id of the one result line a
+/// pass then shows, after checking that it is polite and that it and the
+/// bar's `title` are the only live nodes.
+fn result_node(
+    ctx: &egui::Context,
+    app: &mut App,
+    script: &ScriptedUpdates,
+    answer: &UpdateState,
+    title: &str,
+) -> NodeId {
+    script.set(answer.clone());
+    let tree = pass_of(ctx, app);
+    let text = result_text(app, answer).expect("a line");
+    let [(id, node)] = lines_showing(&tree, &text)[..] else {
+        panic!("{answer:?}: not one line");
+    };
+    assert_eq!(node.live(), Some(Live::Polite), "{answer:?}");
+    let mut live: Vec<String> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.live().is_some())
+        .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+        .collect();
+    live.sort();
+    let mut expected = vec![title.to_owned(), text];
+    expected.sort();
+    assert_eq!(live, expected, "{answer:?}");
+    id
+}
+
+/// The same result twice, with a press between and no pass that saw the
+/// check running, is still a removal and an addition: a second "Could not
+/// check" is announced.
+#[test]
+fn a_second_identical_result_is_a_new_live_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let title = app.strings.label(about_view::TITLE_ID);
+        click_check(&ctx, &mut app);
+        let failed = UpdateState::Failed(FailureKind::Timeout);
+        let first = result_node(&ctx, &mut app, &script, &failed, &title);
+        // The press, and the answer before any pass draws `Checking`.
+        let name = check_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(script.asks(), 2, "{system:?}");
+        let second = result_node(&ctx, &mut app, &script, &failed, &title);
+        assert_ne!(first, second, "{system:?}");
+    }
+}
+
+/// A press of 지금 확인 and the bar's Back in one pass: the press is a
+/// press of this visit (one ask), and Back ends the visit, so the answer,
+/// arriving while the user is on Settings, is not shown on the next visit.
+/// The press is an assistive client's click: a pointer press on Back in
+/// the same pass takes the keyboard focus from the button before its Enter
+/// is read (egui drops the focus on a press elsewhere), so Enter cannot
+/// land in that pass, while a client's click needs no focus.
+#[test]
+fn a_press_in_the_pass_that_goes_back_does_not_carry_the_visit() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
+        let back = centre_of(&ctx, &mut app, "window-back");
+        frame(&ctx, vec![Event::PointerMoved(back)], |ui| app.both(ui));
+        let button = |pressed| Event::PointerButton {
+            pos: back,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        let events = vec![
+            button(true),
+            button(false),
+            Event::AccessKitActionRequest(request),
+        ];
+        frame(&ctx, events, |ui| app.both(ui));
+        assert_eq!(
+            app.screen,
+            Screen::Settings,
+            "{system:?}: Back was not taken"
+        );
+        // The press is not swallowed: it asked once.
+        assert_eq!(script.asks(), 1, "{system:?}");
+        script.set(UpdateState::UpToDate);
+        pass_of(&ctx, &mut app);
+        app.set_screen(&ctx, Screen::About);
+        let tree = pass_of(&ctx, &mut app);
+        for text in every_result_text(&app) {
+            assert!(!tree.texts().contains(&text), "{system:?} {text}");
+        }
+    }
+}
+
+/// Enter and Space on another focused control act on that control and
+/// never ask for a check.
+#[test]
+fn enter_on_another_control_does_not_ask_for_a_check() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let asked = opener_on(&mut app);
+        let (other, expected) = if system == System::Linux {
+            (app.strings.label("window-close"), Vec::new())
+        } else {
+            (
+                app.strings.label("about-homepage"),
+                vec![Address::Homepage; 2],
+            )
+        };
+        tab_to(&ctx, &mut app, &other);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        if system != System::Linux {
+            assert_eq!(asked.borrow().len(), 1, "{system:?} Enter");
+        }
+        frame(&ctx, key(Key::Space), |ui| app.both(ui));
+        assert_eq!(script.asks(), 0, "{system:?}");
+        if system != System::Linux {
+            assert_eq!(*asked.borrow(), expected, "{system:?}");
         }
     }
 }
