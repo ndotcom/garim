@@ -17,3 +17,6 @@ tray-quit-refused = { $app } is using Garim Camera. Stop the video there first, 
 tray-quit-refused-no-app = An app is using Garim Camera. Stop the video there first, then quit Garim.
 # draft (M6): not yet confirmed by the maintainer
 tray-quit-refused-ok = OK
+# The refusal dialog's name for a screen reader; not shown on screen.
+# draft (a11y): not yet confirmed by the maintainer
+tray-quit-refused-name = Can't quit Garim yet

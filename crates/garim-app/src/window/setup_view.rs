@@ -17,12 +17,12 @@
 
 use std::sync::Arc;
 
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::epaint::PathShape;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align, Color32, CornerRadius, FontSelection, Galley, Painter, Pos2, Rect, Sense, Shape, Stroke,
-    Ui, WidgetInfo, WidgetText, pos2, vec2,
+    Align, Color32, CornerRadius, FontSelection, Galley, Id, Painter, Pos2, Rect, Sense, Shape,
+    Stroke, Ui, WidgetInfo, WidgetText, pos2, vec2,
 };
 
 use crate::i18n::Strings;
@@ -207,7 +207,10 @@ pub(crate) fn setup_view(
 }
 
 /// The headline, if `content` has one, and the sentence, centred in
-/// `area`'s width as one column from `top` down.
+/// `area`'s width as one column from `top` down. The headline is a polite
+/// live region, and so is the sentence of the checking frame, which has no
+/// headline: a step that changes by itself (step 1 to checking to step 2)
+/// is announced without moving the focus.
 fn text_block(
     ui: &Ui,
     (area, top): (Rect, f32),
@@ -225,10 +228,16 @@ fn text_block(
         Role::Label,
     );
     let mut y = top;
-    for (id, token, colour, role) in title.into_iter().chain([body]) {
+    for (index, (id, token, colour, role)) in title.into_iter().chain([body]).enumerate() {
         let text = strings.label(id);
         let galley = layout(ui, &text, token, colour, area.width());
-        y = text_node(ui, (id, pos2(area.center().x, y)), galley, role, &text) + space::X2;
+        let at = (id, pos2(area.center().x, y));
+        let (bottom, node) = text_node(ui, at, galley, role, &text);
+        if index == 0 {
+            ui.ctx()
+                .accesskit_node_builder(node, |node| node.set_live(Live::Polite));
+        }
+        y = bottom + space::X2;
     }
 }
 
@@ -245,9 +254,9 @@ fn bottom_button(ui: &Ui, area: Rect, name: &str, palette: &Palette) -> bool {
 /// `.step-progress` at the top of `area`, 24 points down: `total` segments
 /// one `space-x1` high and apart, the `reached` ones in `bg-brand-solid`
 /// and the rest in the segmented control's track (`bg-neutral-weak-alpha`),
-/// with one accessible node (a progress indicator named "Step n of 2",
-/// never a focus stop), then the step label under it. Returns the bottom
-/// of the label.
+/// with one accessible node (a label reading "Step n of 2", never a focus
+/// stop), then the step label under it, which has no node. Returns the
+/// bottom of the step label.
 fn progress_bar(
     ui: &Ui,
     area: Rect,
@@ -274,20 +283,25 @@ fn progress_bar(
     } else {
         (PROGRESS_2_ID, STEP_2_ID)
     };
+    // One plain label says the step: a progress indicator without a number
+    // reads as busy or indeterminate on AccessKit's adapters (AT-SPI
+    // `Indeterminate`; on Windows a progress bar with no range), and the
+    // visible "Step n" gets no node, so the step is said once.
     let bar = Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + space::X1));
     let name = strings.label(name_id);
     let response = ui.interact(bar, ui.scope_id().with(name_id), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, &name));
-    let text = strings.label(label_id);
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
     let galley = layout(
         ui,
-        &text,
+        &strings.label(label_id),
         &tokens::T4_MEDIUM,
         palette.fg_neutral_muted,
         area.width(),
     );
     let at = pos2(area.center().x, top + space::X1 + space::X2);
-    text_node(ui, (label_id, at), galley, Role::Label, &text)
+    let bottom = galley.rect.translate(at.to_vec2()).bottom();
+    ui.painter().galley(at, galley, Color32::PLACEHOLDER);
+    bottom
 }
 
 /// `text` in `token` and `colour`, wrapped to `width` and centred on its
@@ -302,13 +316,20 @@ fn layout(ui: &Ui, text: &str, token: &TextToken, colour: Rgba, width: f32) -> A
 }
 
 /// Paints `galley` centred on `at` (its top) and gives it a node of `role`
-/// named `text`, under a key of `id`. Returns the bottom of the text.
-fn text_node(ui: &Ui, (id, at): (&str, Pos2), galley: Arc<Galley>, role: Role, text: &str) -> f32 {
+/// named `text`, under a key of `id`. Returns the bottom of the text and
+/// the node's id.
+fn text_node(
+    ui: &Ui,
+    (id, at): (&str, Pos2),
+    galley: Arc<Galley>,
+    role: Role,
+    text: &str,
+) -> (f32, Id) {
     let rect = galley.rect.translate(at.to_vec2());
     ui.painter().galley(at, galley, Color32::PLACEHOLDER);
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(role, true, text));
-    rect.bottom()
+    (rect.bottom(), response.id)
 }
 
 /// `.btn.l.brand.block-w` at `rect`: a focusable button named `name`, its
@@ -440,7 +461,7 @@ mod tests {
     use crate::i18n::Locale;
     use crate::platform::System;
     use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
-    use egui::accesskit::{Action, Node};
+    use egui::accesskit::{Action, Live, Node};
     use egui::epaint::ClippedShape;
 
     const STEP: SetupStep = SetupStep::CameraAccess;
@@ -600,8 +621,12 @@ mod tests {
         );
     }
 
+    /// The progress is one plain label, "Step n of 2": a progress
+    /// indicator without a number reads as busy or indeterminate on the
+    /// platforms' adapters, and the visible "Step n" has no node, so the
+    /// step is said once. It takes no focus and lies above the headline.
     #[test]
-    fn the_progress_is_named_and_not_a_focus_stop() {
+    fn the_progress_is_one_step_label_and_not_a_focus_stop() {
         let strings = english();
         for (progress, name, label, step) in [
             ((1, 2), PROGRESS_1_ID, STEP_1_ID, STEP),
@@ -619,21 +644,28 @@ mod tests {
                     (step, Some(progress), SettingsLayout::SequoiaOrLater),
                 );
             });
-            let bar = node(&tree, &strings, name);
-            assert_eq!(bar.role(), Role::ProgressIndicator, "{progress:?}");
+            let name = strings.label(name);
+            let named: Vec<&Node> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.label().or(node.value()) == Some(name.as_str()))
+                .collect();
+            assert_eq!(named.len(), 1, "{progress:?}");
+            let bar = named[0];
+            assert_eq!(bar.role(), Role::Label, "{progress:?}");
             assert!(!bar.supports_action(Action::Focus), "{progress:?}");
-            assert_eq!(node(&tree, &strings, label).role(), Role::Label);
-            // Above the headline.
+            let label = strings.label(label);
+            assert!(!tree.texts().contains(&label), "{progress:?}: {label}");
+            assert!(tree.of_role(Role::ProgressIndicator).is_none());
             let title = match step {
                 SetupStep::CameraAccess => ACCESS_TITLE_ID,
                 _ => INSTALL_TITLE_ID,
             };
             let title = bounds(node(&tree, &strings, title));
             assert!(bounds(bar).bottom() <= title.top(), "{progress:?}");
-            let others = focusable(&tree);
-            assert_eq!(others.len(), 1, "{progress:?}: only the button");
+            assert_eq!(focusable(&tree).len(), 1, "{progress:?}: only the button");
         }
-        // Without progress, no bar and no label.
+        // Without progress, none of these texts.
         let tree = frame(&themed(), Vec::new(), |ui| {
             block(ui, &strings);
         });
@@ -641,7 +673,65 @@ mod tests {
         for id in [PROGRESS_1_ID, PROGRESS_2_ID, STEP_1_ID, STEP_2_ID] {
             assert!(!texts.contains(&strings.label(id)), "{id}");
         }
-        assert!(tree.of_role(Role::ProgressIndicator).is_none());
+    }
+
+    /// Every screen's headline is a heading whose text is its name (not a
+    /// value) and a polite live region, so a step that changes by itself
+    /// is announced.
+    #[test]
+    fn the_headline_is_a_polite_heading_on_every_screen() {
+        let strings = english();
+        for (step, progress, layout, [title, _, _]) in every_screen() {
+            let Some(title) = title else { continue };
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                showing(ui, &strings, (step, progress, layout));
+            });
+            let text = strings.label(title);
+            let heading = tree.of_role(Role::Heading).expect("no heading");
+            assert_eq!(heading.label(), Some(text.as_str()), "{step:?}");
+            assert_eq!(heading.value(), None, "{step:?}");
+            assert_eq!(heading.live(), Some(Live::Polite), "{step:?}");
+        }
+    }
+
+    /// Every screen has exactly one live node: its headline, or on the
+    /// checking frame its sentence.
+    #[test]
+    fn each_screen_has_one_live_node() {
+        let strings = english();
+        for (step, progress, layout, [title, body, _]) in every_screen() {
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                showing(ui, &strings, (step, progress, layout));
+            });
+            let live: Vec<&Node> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.live().is_some())
+                .collect();
+            assert_eq!(live.len(), 1, "{step:?} {progress:?}: {live:?}");
+            let id = title.or(body).expect("a text");
+            let text = strings.label(id);
+            let found = live[0].label().or(live[0].value());
+            assert_eq!(found, Some(text.as_str()), "{step:?} {progress:?}");
+        }
+    }
+
+    /// The checking frame has no headline; its sentence is the polite live
+    /// region. The sentence under a headline is not live.
+    #[test]
+    fn the_checking_sentence_is_polite() {
+        let strings = english();
+        let checking = tree_of(
+            &strings,
+            SetupStep::Checking,
+            SettingsLayout::SequoiaOrLater,
+        );
+        let sentence = node(&checking, &strings, CHECKING_ID);
+        assert_eq!(sentence.live(), Some(Live::Polite));
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            block(ui, &strings);
+        });
+        assert_eq!(node(&tree, &strings, ACCESS_BODY_ID).live(), None);
     }
 
     #[test]
@@ -944,6 +1034,22 @@ mod tests {
         }
     }
 
+    /// The bottom of the painted text `text`, which has no node of its own
+    /// (the step label under the progress bar): its galley's rect placed at
+    /// the shape's position, the rect a text node would have had (not the
+    /// ink's bounds, which end higher).
+    fn painted_bottom(tree: &Tree, text: &str) -> f32 {
+        let mut bottom = None;
+        each_shape(&tree.shapes, &mut |shape| {
+            if let Shape::Text(shape) = shape
+                && shape.galley.job.text == text
+            {
+                bottom = Some(shape.galley.rect.translate(shape.pos.to_vec2()).bottom());
+            }
+        });
+        bottom.unwrap_or_else(|| panic!("{text} not painted"))
+    }
+
     fn drawing(tree: &Tree) -> Drawing {
         let brand = tokens::palette(egui::Theme::Light).bg_brand_solid.color32();
         let mut found = Drawing::default();
@@ -1109,7 +1215,7 @@ mod tests {
                     let upper = match progress {
                         Some((reached, _)) => {
                             let label = if reached <= 1 { STEP_1_ID } else { STEP_2_ID };
-                            bounds(node(&tree, &strings, label)).bottom()
+                            painted_bottom(&tree, &strings.label(label))
                         }
                         None => size::TOPBAR,
                     };

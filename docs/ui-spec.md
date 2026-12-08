@@ -238,7 +238,7 @@ The window in each state (the controls stay usable in all of them):
 | Starting | dark grey, "준비 중" | no picture |
 | Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |
 | Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
-| Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 닫기 |
+| Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 안내 닫기 |
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
 | Neutral frame going out (start-up, device change, an error; a running loop standing on a capture error reads the camera row for busy, not found and no usable picture, and the permission row for permission) | dark grey, "준비 중 · Zoom" | the neutral frame |
 
@@ -590,7 +590,7 @@ operating-system notification needs a permission and can be switched off.
   icon, which shows the warning glyph and whose tooltip carries the same
   sentence. No sound, neutral colours. The strip lies on the preview and
   never pushes the layout down (section 4).
-- The strip also has 닫기. When Garim Camera is not installed yet the
+- The strip also has 안내 닫기 ("Close message"). When Garim Camera is not installed yet the
   strip reads "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
 - 바꾸는 방법 and 설치 계속하기 are not in 0.1.0: both depend on knowing
   that a meeting app reads the normal camera, which 0.1.0 does not
@@ -625,7 +625,6 @@ operating-system notification needs a permission and can be switched off.
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
 | 언어 | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
-| 새 버전 자동 확인 | off |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
 | 가림 정보 | version; opens About (7.1) |
 
@@ -730,8 +729,44 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 2. **만든이**: 윤성훈. "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요.
    개발 문의는 언제든 환영해요." Two rows: 홈페이지 (`netwalk.me`) and
    이메일 (`sh@netwalk.me`).
-3. 버전 · 오픈소스 라이선스 · 문제 진단.
+3. 버전 · 오픈소스 라이선스 · 문제 진단. The 버전 row carries the update
+   check of ADR-0026 (below).
 
+- The update check (ADR-0026; Garim never checks by itself, and never
+  downloads or installs). At the end of the 버전 row stands one button,
+  지금 확인 ("Check now"); one press makes one check. Under the row, the
+  sentence that is also the button's accessible description: "누르면
+  GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해
+  주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를
+  묻는지를 알 수 있어요." ("Pressing this asks GitHub once whether a newer
+  version exists. GitHub and the services that vouch for its certificate
+  can see this computer's IP address, and the network's name service can
+  see which site is asked.") Under it one result line, announced politely:
+  while the check runs "새 버전을 확인하고 있어요…" ("Checking for
+  updates…"), the button disabled, no cancel; then "최신 버전이에요"
+  ("You have the latest version"), or "새 버전 <x.y.z>이 나왔어요"
+  ("Version <x.y.z> is available") with the release's date in
+  parentheses as the signed file gives it, or "확인하지 못했어요" ("Could
+  not check"). With a newer version a link row appears in the form of
+  the 홈페이지 row: "릴리스 페이지 열기" ("Open the releases page"), the
+  destination shown at its end (`github.com/ndotcom/garim/releases`), so
+  the user sees where they are sent before leaving Garim; it hands the
+  constant `https://github.com/ndotcom/garim/releases/latest` to the
+  browser and nothing taken from the file (on Linux the address is plain
+  text, as for the other rows). A result is shown only during a visit
+  to About in which the check was asked or was seen running; an answer
+  that arrived while the user was elsewhere is not shown on return, and
+  a check still running is shown as running (a dialog over About does
+  not end the visit; leaving About or hiding the window does). No "last
+  checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
+  Precedents (read by the UI lane for its design): the checking line
+  and the transient result with no last-checked time: Sparkle,
+  WinSparkle, KeePassXC and VS Code; the disabled trigger while a check
+  runs: VS Code (the other three show a Cancel button, which Garim does
+  not have: the check has one 30-second budget). They differ on the
+  last control (WinSparkle a button, KeePassXC an inline
+  link, neither showing the address); Garim shows the address, as its
+  other outside rows do. (Wording to be reviewed by the maintainer.)
 - The note is the maker's own words: translators keep its plain,
   spoken tone and do not embellish it.
 - On macOS and Windows the 홈페이지 and 이메일 rows are links: the whole

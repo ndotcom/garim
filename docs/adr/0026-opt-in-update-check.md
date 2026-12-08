@@ -44,7 +44,7 @@ file be signed automatically at each release?": "응").
 
 **Scope.** Garim never downloads or installs an update and never checks by itself. About's 버전 row has
 one button, 지금 확인 ("Check now"); a press makes one check. A newer verified version is shown with a
-button handing the constant `https://github.com/ndotcom/garim/releases/latest` to the browser; nothing
+control (in the window a link row that shows its destination, `docs/ui-spec.md` 7.1) handing the constant `https://github.com/ndotcom/garim/releases/latest` to the browser; nothing
 is built from input or taken from the file (cost: a release landing before the click shows a still
 newer page, harmless). So a forged manifest can only make Garim say a newer version exists and offer
 the real releases page; a replayed old one can hide an update. Linux shows the address as plain text.
