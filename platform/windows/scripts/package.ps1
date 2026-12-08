@@ -62,10 +62,16 @@ $ErrorActionPreference = 'Stop'
 # tight on purpose, as a tripwire: an import Garim should not have fails the
 # build instead of slipping in. For networking it catches any import by
 # onnxruntime.dll or a filter, and by the host any beyond the three of
-# $HostNetworkDlls below; that no code outside the updater uses the network
-# is held by clippy.toml's disallowed types and methods and by garim-core's
-# source-text test that no file but the update check's names its HTTP
-# client (ADR-0026). It sees static and delay-loaded imports only; a
+# $HostNetworkDlls below. That no code outside the updater uses the network
+# is checked, as far as a lint and a text test reach, by clippy.toml's
+# disallowed std::net socket types and the ureq calls that build an agent
+# or make a GET request, and by garim-core's source-text tests that no file
+# of garim-app but the update check's fetch names its HTTP client or TLS
+# and that no workspace member's manifest but garim-app's names the
+# updater's crates (the fuzz crate may name minisign-verify) (ADR-0026); a
+# name lookup through ToSocketAddrs, another client crate or a direct
+# Winsock call is left to review and to the ADR a new dependency needs.
+# It sees static and delay-loaded imports only; a
 # library loaded at run time or reached through COM is not seen, so this is
 # not the guarantee, which stays with the workspace's lint and dependency
 # checks. A new name is added only after someone has looked at what the
@@ -96,10 +102,12 @@ $WindowsDlls = @(
 # Windows modules the host alone may import, for the opt-in update check
 # (ADR-0026), whose HTTP client and TLS the host links: crypt32.dll for the
 # platform certificate verifier, bcrypt.dll for ring's randomness and
-# ws2_32.dll for the standard library's TCP. Neither onnxruntime.dll nor a
-# filter may import them. This does not weaken the DLL search: those of
-# them that are not known DLLs are resolved like the names above that are
-# not, from an install directory only administrators write.
+# ws2_32.dll for the standard library's TCP: exactly what dumpbin reported
+# for the host on both Windows runners (x64 and Arm64) in the first build
+# that linked the updater. Neither onnxruntime.dll nor a filter may import
+# them. This does not weaken the DLL search: those of them that are not
+# known DLLs are resolved like the names above that are not, from an
+# install directory only administrators write.
 $HostNetworkDlls = @('crypt32.dll', 'bcrypt.dll', 'ws2_32.dll')
 
 # The installed Microsoft C++ runtime: the only runtime files onnxruntime.dll

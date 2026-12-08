@@ -479,10 +479,10 @@ Test-Case 'an_unlisted_api_set_fails' {
 }
 
 Test-Case 'only_the_host_may_import_the_updaters_network_dlls' {
-    $network = @('crypt32.dll', 'bcrypt.dll', 'ws2_32.dll', 'CRYPT32.DLL', 'BCRYPT.DLL', 'WS2_32.dll')
+    $network = @('crypt32.dll', 'bcrypt.dll', 'ws2_32.dll', 'CRYPT32.DLL', 'BCRYPT.DLL', 'WS2_32.dll', ' WS2_32.dll ')
     $imports = @('KERNEL32.dll') + $network + @('USER32.dll')
     Assert-Equal '' ((Get-ImportOffenders $imports @('onnxruntime.dll') 'host') -join ',') 'host offenders'
-    $all = $network -join ','
+    $all = ($network | ForEach-Object { $_.Trim() }) -join ','
     Assert-Equal $all ((Get-ImportOffenders $imports @() 'onnxruntime') -join ',') 'onnxruntime offenders'
     Assert-Equal $all ((Get-ImportOffenders $imports @() 'filter') -join ',') 'filter offenders'
     foreach ($other in @('winhttp.dll', 'wininet.dll', 'dnsapi.dll', 'iphlpapi.dll', 'mswsock.dll', 'secur32.dll', 'ncrypt.dll')) {
