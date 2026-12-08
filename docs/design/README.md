@@ -30,7 +30,9 @@ map format. Convert when generating code. Token names follow SEED's
 ## Summary of the system
 
 - **Layout**: a 420×588 portrait window. Basement background, white blocks
-  stacked with 8 px between them, one 16 px left edge for all content, the
+  stacked with 8 px between them; the first block starts directly under
+  the top bar, with no line between, and the last block fills to the
+  window's bottom (the maintainer, 2026-12-08). One 16 px left edge for all content, the
   screen's main button full width at the bottom. No dividers between
   blocks and no card shadows; the one shadow is the floating notice card.
 - **Colour**: neutral surfaces with one accent. Orange (`bg-brand-solid`
