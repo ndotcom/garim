@@ -14,10 +14,10 @@ public enum FrameChoice {
 public enum Attempt {
     /// The newest frame the sink accepted.
     case fed
-    /// The test picture drawn into a buffer from the stream's pool.
+    /// The neutral picture filled into a buffer from the stream's pool.
     case pooledPlaceholder
-    /// The test picture drawn once at start-up into a buffer outside the
-    /// pool, for when the pool gives none.
+    /// The neutral picture filled once at start-up into a buffer outside
+    /// the pool, for when the pool gives none.
     case sparePlaceholder
 }
 
@@ -28,7 +28,7 @@ public enum Attempt {
 /// (obsproject/obs-studio@6b658101, shared/obs-shared-memory-queue/
 /// shared-memory-queue.c L194-217); the product's value is task 0.8's.
 public enum FramePolicy {
-    /// Ten frame intervals at 30 fps, in nanoseconds (a spike constant).
+    /// Ten frame intervals at 30 fps, in nanoseconds.
     public static let timeout: UInt64 = 333_333_333
 
     /// `now` and `newestArrival` are nanoseconds on one clock, both read in
@@ -133,52 +133,13 @@ public enum FrameTimerRule {
     }
 }
 
-/// The enqueue-to-send delay of the last 300 fed frames, in nanoseconds.
-public struct DelayStats {
-    public static let capacity = 300
-
-    /// Sends whose enqueue time was missing, not numeric or later than the
-    /// send, and samples the sink refused for an invalid presentation time;
-    /// none is recorded as a delay.
-    public private(set) var badTimestamps = 0
-    private var values: [UInt64] = []
-    private var next = 0
-
-    public init() {
-        values.reserveCapacity(Self.capacity)
-    }
-
-    /// Counts a sample the sink refused for its invalid presentation time.
-    public mutating func countBadTimestamp() {
-        badTimestamps += 1
-    }
-
-    /// Records `sentAt - enqueuedAt`, both host time in nanoseconds.
-    /// `enqueuedAt` is nil when the sample's timestamp was not a number.
-    public mutating func add(sentAt: UInt64, enqueuedAt: UInt64?) {
-        guard let enqueuedAt, enqueuedAt <= sentAt else {
-            badTimestamps += 1
-            return
-        }
-        let delay = sentAt - enqueuedAt
-        if values.count < Self.capacity {
-            values.append(delay)
-        } else {
-            values[next] = delay
-            next = (next + 1) % Self.capacity
-        }
-    }
-
-    /// Nil before the first recorded value. The median of an even count is
-    /// the mean of the two middle values, rounded down.
-    public var summary: (count: Int, min: UInt64, median: UInt64, max: UInt64)? {
-        guard !values.isEmpty else { return nil }
-        let sorted = values.sorted()
-        let middle = sorted.count / 2
-        let median =
-            sorted.count % 2 == 1
-            ? sorted[middle]
-            : sorted[middle - 1] + (sorted[middle] - sorted[middle - 1]) / 2
-        return (sorted.count, sorted[0], median, sorted[sorted.count - 1])
+public enum HostTime {
+    /// A time in nanoseconds; nil when it is invalid, not a finite number,
+    /// or negative.
+    public static func nanoseconds(_ time: CMTime) -> UInt64? {
+        guard time.isNumeric else { return nil }
+        let converted = time.convertScale(1_000_000_000, method: .default)
+        guard converted.isNumeric else { return nil }
+        return UInt64(exactly: converted.value)
     }
 }

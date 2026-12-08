@@ -5,18 +5,20 @@ import Foundation
 import TestPicture
 import os
 
-/// What the device's custom properties show. The property getters read it
-/// under the lock and never wait for the stream queue, which updates it.
+/// What the device's custom property shows. The getter reads it under the
+/// lock and never waits for the stream queue, which updates it.
 struct PublishedState {
     var clientCount = "0"
-    var counters = Counters()
 }
 
 /// The source stream applications read: 1280x720 BGRA at 30 frames per
 /// second while at least one client reads it. Each tick sends the newest
 /// frame the sink accepted if it arrived within `FramePolicy.timeout`, else
-/// the synthetic test picture as the placeholder (swift-cmio.md, host
-/// absence). No camera is opened.
+/// the neutral frame as the placeholder (swift-cmio.md, host absence). Until
+/// the "Garim is not running" picture of issue #163 exists, the neutral
+/// frame stands in for it too, as on Linux and Windows (docs/roadmap.md, the
+/// entry "The drivers' 'not running' pictures are owed"). No camera is
+/// opened.
 final class StreamSource: NSObject, CMIOExtensionStreamSource {
     static let width: Int32 = 1280
     static let height: Int32 = 720
@@ -39,8 +41,8 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     // With a threshold, an exhausted pool returns an error instead of
     // growing; the tick then sends the spare.
     private let poolAuxAttributes = [kCVPixelBufferPoolAllocationThresholdKey: 5] as CFDictionary
-    /// The placeholder for when the pool gives no buffer: drawn once (frame
-    /// 0) at start-up, outside the pool, and only ever read afterwards.
+    /// The placeholder for when the pool gives no buffer: filled once at
+    /// start-up, outside the pool, and only ever read afterwards.
     private let spare: CVPixelBuffer
 
     /// The one queue for this stream's state, the fed frame and the sink's
@@ -49,7 +51,6 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     // State below is touched only on `queue`.
     let store = FrameStore()
     private var timer: DispatchSourceTimer?
-    private var frameIndex: UInt64 = 0
     private var showingFed = false
     /// True from the first tick that could send nothing until one sends
     /// again, so a run of skipped ticks logs two lines, not one per tick.
@@ -118,7 +119,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         guard status == kCVReturnSuccess, let buffer else {
             throw ExtensionSetupError.spareBuffer(status)
         }
-        guard drawTestPicture(into: buffer, frameIndex: 0) else {
+        guard fillNeutral(into: buffer) else {
             throw ExtensionSetupError.spareBuffer(kCVReturnError)
         }
         return buffer
@@ -149,7 +150,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         if let index = streamProperties.activeFormatIndex, index != 0 {
             logger.error("ignored a request for format index \(index)")
         }
-        if streamProperties.frameDuration != nil {
+        if let duration = streamProperties.frameDuration, duration != Self.frameDuration {
             logger.info("ignored a frame duration request; the stream stays at 30 fps")
         }
     }
@@ -208,16 +209,10 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         timer.resume()
     }
 
-    /// Copies the counters for the `gsta` getter; called on `queue`.
-    func publishCounters() {
-        let counters = store.counters
-        published.withLock { $0.counters = counters }
-    }
-
     /// One tick: the fed frame if it is fresh, else the placeholder; each
     /// attempt falls back to the next (FramePolicy.attempts), and the tick
-    /// is counted as skipped only when all fail. Nothing older than the
-    /// timeout is sent: `.fed` is attempted only when `choose` says so.
+    /// is skipped only when all fail. Nothing older than the timeout is
+    /// sent: `.fed` is attempted only when `choose` says so.
     private func tick() {
         followReaderList()
         guard timer != nil else { return }
@@ -233,7 +228,6 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         for attempt in FramePolicy.attempts(for: choice) where !sent {
             sent = send(attempt, at: hostTime)
         }
-        if !sent { store.counters.skippedTicks += 1 }
         if sent == skipping {
             skipping = !sent
             if skipping {
@@ -242,54 +236,26 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
                 logger.error("ticks send pictures again")
             }
         }
-        publishCounters()
     }
 
     private func send(_ attempt: Attempt, at hostTime: CMTime) -> Bool {
         switch attempt {
         case .fed:
-            return sendFed(at: hostTime)
+            guard let frame = store.frame else { return false }
+            return send(frame.pixelBuffer, format: frame.format, at: hostTime)
         case .pooledPlaceholder:
-            guard let buffer = pooledPlaceholder(),
-                send(buffer, format: formatDescription, at: hostTime)
-            else { return false }
-            frameIndex &+= 1
-            store.counters.placeholderTicks += 1
-            return true
+            guard let buffer = pooledPlaceholder() else { return false }
+            return send(buffer, format: formatDescription, at: hostTime)
         case .sparePlaceholder:
-            guard send(spare, format: formatDescription, at: hostTime) else { return false }
-            store.counters.spareTicks += 1
-            return true
+            return send(spare, format: formatDescription, at: hostTime)
         }
-    }
-
-    /// Sends the stored frame. Its delay is recorded on the first send only;
-    /// later sends count as resends, and a frame number that changed while
-    /// the extension held the buffer shows the feeder reused its surface.
-    private func sendFed(at hostTime: CMTime) -> Bool {
-        guard var frame = store.frame, send(frame.pixelBuffer, format: frame.format, at: hostTime)
-        else { return false }
-        let number = Self.frameNumber(in: frame.pixelBuffer)
-        if frame.sent {
-            store.counters.resends += 1
-            if number != frame.frameNumber { store.counters.changedWhileHeld += 1 }
-        } else {
-            store.counters.delay.add(
-                sentAt: HostTime.nanoseconds(hostTime) ?? 0, enqueuedAt: frame.enqueued)
-            frame.sent = true
-        }
-        frame.frameNumber = number
-        store.frame = frame
-        store.counters.fedTicks += 1
-        return true
     }
 
     private func pooledPlaceholder() -> CVPixelBuffer? {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
             kCFAllocatorDefault, pool, poolAuxAttributes, &buffer)
-        guard status == kCVReturnSuccess, let buffer,
-            Self.drawTestPicture(into: buffer, frameIndex: frameIndex)
+        guard status == kCVReturnSuccess, let buffer, Self.fillNeutral(into: buffer)
         else { return nil }
         return buffer
     }
@@ -312,26 +278,14 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         return true
     }
 
-    private static func drawTestPicture(into buffer: CVPixelBuffer, frameIndex: UInt64) -> Bool {
+    /// Fills `buffer` with the neutral picture; false when it cannot be
+    /// locked or `NeutralPicture` refuses its geometry.
+    private static func fillNeutral(into buffer: CVPixelBuffer) -> Bool {
         guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
-        return TestPicture.draw(
+        return NeutralPicture.fill(
             into: base, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
-            frameIndex: frameIndex)
-    }
-
-    /// The fed picture's frame number; nil when the buffer cannot be read.
-    private static func frameNumber(in buffer: CVPixelBuffer) -> UInt64? {
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
-            return nil
-        }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-        return BlockCode.decode(
-            from: base, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
-            top: FedPicture.frameNumberTop)
+            width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
     }
 }
