@@ -10,14 +10,12 @@ let usage = """
     usage: Garim --install-extension | --remove-extension [--timeout <seconds, default 300>]
            Garim --feed [--frames <N>] [--stall-after <N>] [--wrong-buffer]
            Garim --watch-clients [--seconds <N>]
-           Garim --read-counters
     """
 
 enum Mode {
     case request(ExtensionRequest.Action, timeout: Int)
     case feed(FeedOptions)
     case watchClients(seconds: Int?)
-    case readCounters
 }
 
 func parseArguments(_ arguments: ArraySlice<String>) -> Mode? {
@@ -27,8 +25,7 @@ func parseArguments(_ arguments: ArraySlice<String>) -> Mode? {
     var rest = arguments
     while let argument = rest.popFirst() {
         switch argument {
-        case "--install-extension", "--remove-extension", "--feed", "--watch-clients",
-            "--read-counters":
+        case "--install-extension", "--remove-extension", "--feed", "--watch-clients":
             guard mode == nil else { return nil }
             mode = argument
         case "--timeout", "--frames", "--stall-after", "--seconds":
@@ -56,9 +53,6 @@ func parseArguments(_ arguments: ArraySlice<String>) -> Mode? {
     case "--watch-clients":
         allowed = ["--seconds"]
         result = .watchClients(seconds: values["--seconds"])
-    case "--read-counters":
-        allowed = []
-        result = .readCounters
     default:
         return nil
     }
@@ -76,7 +70,6 @@ guard let mode = parseArguments(CommandLine.arguments.dropFirst()) else {
 switch mode {
 case .feed(let options): Feeder(options: options).run()
 case .watchClients(let seconds): watchClients(seconds: seconds)
-case .readCounters: readCounters()
 case .request(let action, let timeout):
     // macOS activates a system extension only for an app in /Applications.
     let bundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path

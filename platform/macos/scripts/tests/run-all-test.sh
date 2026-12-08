@@ -6,7 +6,8 @@
 # Builds fixture directories of tiny test scripts under a temporary
 # directory and runs the runner on each: one with a failing script, a
 # script without the execute bit and a passing script named last; an
-# empty one; one with a single passing script. Nothing is fetched.
+# empty one; one with a single passing script; one with a passing script
+# and a script that has a CI step of its own. Nothing is fetched.
 #
 # usage: scripts/tests/run-all-test.sh
 # Prints "ok" or "FAIL" per case; exits 1 if any case failed.
@@ -77,6 +78,19 @@ chmod 755 "$passing/only-test.sh"
 run_on "$passing"
 check "one passing script passes the run" test "$status" -eq 0
 check "one passing script gives no error line" test -z "$(errors)"
+
+# a_script_with_its_own_step_is_skipped_and_not_counted
+own=$tmp/own-step
+mkdir "$own"
+printf '#!/bin/sh\nexit 0\n' >"$own/a-test.sh"
+printf '#!/bin/sh\necho own-step-ran\nexit 64\n' >"$own/extension-symbols-test.sh"
+chmod 755 "$own/a-test.sh" "$own/extension-symbols-test.sh"
+run_on "$own"
+check "a script with its own step: the run passes" test "$status" -eq 0
+check "a script with its own step: not counted" grep -q -F -x "ran 1 test script(s)" <<<"$out"
+check "a script with its own step: not executed" absent own-step-ran "$out"
+check "a script with its own step: a line says it was skipped" \
+    grep -q -F -x "skipped $own/extension-symbols-test.sh: it needs an argument and has a CI step of its own" <<<"$out"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures case(s) failed"
