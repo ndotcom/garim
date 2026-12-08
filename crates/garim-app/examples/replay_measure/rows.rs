@@ -19,7 +19,7 @@ use garim_core::{
 };
 use garim_vision::CropSource;
 
-use crate::args::{Clock, Options};
+use crate::args::{Clock, Mode, Options};
 use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
 use crate::export::{ExportResult, WriterEnd};
 use crate::fault::{Fault, FaultPlan, FaultReport, Injected};
@@ -609,6 +609,9 @@ pub(crate) struct Header<'a> {
     pub(crate) face_lost: FaceLostSetting,
     /// Whether the build has debug assertions.
     pub(crate) debug: bool,
+    /// Gaps between replayed frames longer than the capture timeout;
+    /// printed in lockstep only.
+    pub(crate) clip_gaps: usize,
 }
 
 /// One stage's delay as `<base> ms + 0..<jitter> ms`: whole milliseconds,
@@ -702,23 +705,94 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
             ms(facts.limits.output_limit)
         ),
         delays_line(&options.delays),
-        format!("# end wait: {} ms", ms(facts.end_wait)),
+        match options.mode {
+            Mode::Paced => format!("# end wait: {} ms", ms(facts.end_wait)),
+            Mode::Lockstep => "# end wait: none in lockstep".to_owned(),
+        },
         faults_line(&options.faults),
         format!("# face lost: {}", setting_word(facts.face_lost)),
         "# mask hold: forced on (development)".to_owned(),
         format!("# build: {}", if facts.debug { "debug" } else { "release" }),
     ];
-    for line in lines {
+    for (at, line) in lines.iter().enumerate() {
         let _ = writeln!(out, "{line}");
+        if at == 0 && options.mode == Mode::Lockstep {
+            lockstep_mode_lines(out, facts.clip_gaps);
+        }
     }
     if options.faults.given() {
-        out.push_str(FAULT_CAVEATS);
+        match options.mode {
+            Mode::Paced => out.push_str(FAULT_CAVEATS),
+            Mode::Lockstep => {
+                out.push_str(&FAULT_CAVEATS.replace(PACED_BACK_OFF_WORDS, LOCKSTEP_BACK_OFF_WORDS));
+            }
+        }
     }
     if let Some(ask) = &options.export {
         export_header(out, ask.max_frames);
     }
-    out.push_str(CAVEATS);
-    cause_column_lines(out);
+    match options.mode {
+        Mode::Paced => out.push_str(CAVEATS),
+        Mode::Lockstep => lockstep_caveats(out),
+    }
+    cause_column_lines(out, options.mode);
+}
+
+/// Where [`FAULT_CAVEATS`] says the frames of a back-off are counted in a
+/// paced run, and where a lockstep run counts them instead.
+pub(crate) const PACED_BACK_OFF_WORDS: &str =
+    "frames meanwhile count in the load check as never reaching the detector";
+const LOCKSTEP_BACK_OFF_WORDS: &str = "frames meanwhile count on the # lockstep: delivered \
+     frames that never reached the detector line";
+
+/// What a lockstep header says of its mode, after its first line.
+fn lockstep_mode_lines(out: &mut String, clip_gaps: usize) {
+    let _ = writeln!(
+        out,
+        "# mode lockstep\n\
+         # lockstep: each clip frame is stamped with its recorded time on the tool's clock and the next is \
+         delivered once the reader has finished the row of the one before (or a stage panicked on it): the rule on \
+         every frame, what the product decides on a machine that never falls behind; a paced run measures what a \
+         given machine does\n\
+         # late pairs, hold bound, output limit: not exercised in lockstep\n\
+         # clip gaps longer than the capture timeout: {clip_gaps} (not replayed as capture timeouts; the \
+         follower's gap rule, in capture time, still applies to them)"
+    );
+}
+
+/// The paced caveats that do not hold in lockstep, by their first words.
+pub(crate) const PACED_ONLY_CAVEATS: [&str; 8] = [
+    "# a capture timeout makes the policy drop the hold",
+    "# a run is a statement about the pipeline under the machine's load",
+    "# the feed starts at once after the pipeline's start",
+    "# inexact: seen_ms is when the reader saw the send",
+    "# disturbance: the reader copies each sent frame",
+    "# a delay is slept in the wrapper",
+    "# a cover delay makes a frame late",
+    "# capture timeouts before the first delivery",
+];
+
+/// What a lockstep run does not measure, and disturbs, in place of the
+/// paced caveats it replaces.
+const LOCKSTEP_CAVEATS: &str = "\
+# lockstep: seen_ms, age_ms, the f lines' delivered_ms and the stand lines' times are on the tool's clock, which stands at the delivered frame's recorded time until the next delivery; the capture is closed after the last row, so no tail after the last frame is sent
+# lockstep disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock until the copy has counted the row (at most 60 s), so each row's status copy is its own; it then reports the row under one more lock, which the feeder waits on; the reader copies on the # ring: line and the cause waits on the # neutral causes: line depend on real time only and print -
+# lockstep: a delay is slept in the wrapper before the real call, after the frame is marked entered; it only slows the run: the next frame waits for it, the capture pool drops nothing and no pair turns late
+# lockstep: no capture timeout comes from a gap in the clip, from the start or from the end: the loop waits 30 s of real time for a frame and the next frame comes as soon as the row before is read; a capture timeout counted is the stall of a stage, and makes the policy drop the hold and every face's mask state
+";
+
+/// The paced caveats that hold in lockstep, then [`LOCKSTEP_CAVEATS`].
+fn lockstep_caveats(out: &mut String) {
+    for line in CAVEATS.lines() {
+        if !PACED_ONLY_CAVEATS
+            .iter()
+            .any(|start| line.starts_with(start))
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(LOCKSTEP_CAVEATS);
 }
 
 /// The bytes of one exported file: one BGRA frame at the pipeline's size.
@@ -830,16 +904,26 @@ const CAVEATS: &str = "\
 
 /// The last header lines: what the cause column promises, which names the
 /// reader's bound, then the column names.
-fn cause_column_lines(out: &mut String) {
+fn cause_column_lines(out: &mut String, mode: Mode) {
+    // What bounds the reader's status copy for a row.
+    let copies = match mode {
+        Mode::Paced => format!(
+            "the copy no longer held, or after {} copies more did not yet hold",
+            crate::CAUSE_TRIES
+        ),
+        Mode::Lockstep => {
+            "the copy, repeated until it had counted the row (at most 60 s), did not hold"
+                .to_owned()
+        }
+    };
     let _ = writeln!(
         out,
         "# cause column: a word is exact (the status copy the reader took for that row named that very sent frame); \
-         - on a neutral row with no fallback means the copy no longer held, or after {} copies more did not yet hold, \
+         - on a neutral row with no fallback means {copies}, \
          that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes \
          come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than \
          the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, \
-         seen_ms) after the f lines",
-        crate::CAUSE_TRIES
+         seen_ms) after the f lines"
     );
     out.push_str(
         "# cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, \
@@ -954,6 +1038,20 @@ pub(crate) fn verdict(
     calls: &Calls,
     frames: &FrameCounts,
 ) -> String {
+    // First: the rows of a lockstep run that ended early are not the clip's.
+    if let Some(end) = feed.lockstep_end {
+        return format!("# NOT VALID: {}", end.words());
+    }
+    // In lockstep every delivered frame waits for the one before, so only
+    // the back-off after a detect error leaves one undetected (a panic's
+    // rebuild comes before the next frame); otherwise such a frame says
+    // frames and rows went out of step.
+    if feed.lockstep && frames.not_detected > 0 && frames.detect_errors == 0 {
+        return format!(
+            "# NOT VALID: lockstep: {} delivered frames never reached the detector",
+            frames.not_detected
+        );
+    }
     let lost = rows.iter().filter(|row| row.kind == Kind::Lost).count();
     if lost > 0 {
         return format!("# NOT VALID: {lost} records were overwritten before they were read");
@@ -1051,6 +1149,11 @@ pub(crate) struct Feed {
     /// The pipeline's capture timeouts as read once after the delivery
     /// loop, before the end wait; `None` when no frame was delivered.
     pub(crate) timeouts_at_last_delivery: Option<u64>,
+    /// Why a lockstep run ended before its last frame; always `None` in a
+    /// paced run.
+    pub(crate) lockstep_end: Option<crate::lockstep::LockstepEnd>,
+    /// The lockstep feeder fed the run: its totals print no real time.
+    pub(crate) lockstep: bool,
 }
 
 impl Feed {
@@ -1133,7 +1236,13 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     let _ = writeln!(
         out,
         "{}",
-        neutral_causes_line(causes, run.records, run.cause_waits)
+        // In lockstep the reader waits until the status counted each row:
+        // how often it looked depends on real time only.
+        neutral_causes_line(
+            causes,
+            run.records,
+            (!run.feed.lockstep).then_some(run.cause_waits)
+        )
     );
     let _ = writeln!(out, "{}", cover_blurred_line(run.records));
     counts_totals(out, run);
@@ -1161,11 +1270,20 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
         export_totals(out, export, rows);
     }
     // The last line before the verdict, where a reader looks first.
-    let _ = writeln!(
-        out,
-        "{}",
-        load_check(run.feed.late_mean(), run.feed.late_max, &run.frames)
-    );
+    if run.feed.lockstep {
+        let _ = writeln!(
+            out,
+            "# load check: not applicable in lockstep\n\
+             # lockstep: delivered frames that never reached the detector: {}",
+            run.frames.not_detected
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}",
+            load_check(run.feed.late_mean(), run.feed.late_max, &run.frames)
+        );
+    }
     let verdict = verdict(
         run.rows,
         run.status.sent,
@@ -1178,6 +1296,14 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
 }
 
 fn feed_totals(out: &mut String, feed: &Feed) {
+    if feed.lockstep {
+        let _ = writeln!(
+            out,
+            "# feed: delivered {}, skipped {}, unreadable {}, late -",
+            feed.delivered, feed.skipped, feed.unreadable
+        );
+        return;
+    }
     let mean = feed.late_mean();
     let _ = writeln!(
         out,
@@ -1232,8 +1358,9 @@ fn capture_timeouts_totals(out: &mut String, total: u64, at_last_delivery: Optio
 pub(crate) fn neutral_causes_line(
     counts: [u64; 10],
     records: &[Record],
-    cause_waits: u64,
+    cause_waits: Option<u64>,
 ) -> String {
+    let cause_waits = cause_waits.map_or("-".to_owned(), |waits| waits.to_string());
     let words: Vec<String> = NeutralCause::ALL
         .iter()
         .zip(counts)
@@ -1257,12 +1384,17 @@ pub(crate) fn neutral_causes_line(
 
 fn counts_totals(out: &mut String, run: &Totals<'_>) {
     let counts = &run.counts;
+    // Real time: not printed in lockstep.
+    let real_ms = |duration| match run.feed.lockstep {
+        false => ms(duration),
+        true => "-".to_owned(),
+    };
     let _ = writeln!(
         out,
         "# ring: overwritten {}; reader copies: sum {} ms, max {} ms",
         run.ring_overwritten,
-        ms(run.copies.sum),
-        ms(run.copies.max)
+        real_ms(run.copies.sum),
+        real_ms(run.copies.max)
     );
     let _ = writeln!(
         out,
@@ -1483,6 +1615,21 @@ pub(crate) mod tests {
     use crate::fault::Faults;
     use crate::plan::{MOST_REGIONS, RegionPlan};
     use crate::tag::{PATTERN, write_mark};
+
+    /// The lockstep header drops paced caveats by their first words and
+    /// changes one phrase of the fault caveats: a rewording of the paced
+    /// text must not silently bring a paced statement into lockstep.
+    #[test]
+    fn every_paced_only_prefix_names_exactly_one_caveat() {
+        for prefix in PACED_ONLY_CAVEATS {
+            let lines = CAVEATS
+                .lines()
+                .filter(|line| line.starts_with(prefix))
+                .count();
+            assert_eq!(lines, 1, "{prefix}");
+        }
+        assert_eq!(FAULT_CAVEATS.matches(PACED_BACK_OFF_WORDS).count(), 1);
+    }
 
     const COVERED: PolicyOutput = PolicyOutput::Covered;
     const HOLDING: PolicyOutput = PolicyOutput::Holding;
@@ -1953,7 +2100,7 @@ pub(crate) mod tests {
         run.bare(PolicyOutput::Neutral, Some(Fallback::NeutralPolicy), 40);
         run.records.push(None);
         assert_eq!(
-            neutral_causes_line(COUNTS, &run.records, 7),
+            neutral_causes_line(COUNTS, &run.records, Some(7)),
             "# neutral causes: start-up 1, new-feed 2, after-send-error 3, too-old-output-limit 4, \
              too-old-hold-bound 5, hold-ended 6, no-pair-in-time 7, capture-timeout 8, capture-error 9, \
              cover-unavailable 10; rows named 2 of 3 bare neutral rows read; cause waits 7; capture-timeout rows named 1"
@@ -1976,7 +2123,7 @@ pub(crate) mod tests {
         run.named(NeutralCause::CoverUnavailable, 30);
         run.bare(PolicyOutput::Neutral, Some(Fallback::NeutralPolicy), 40);
         let total: u64 = counts.iter().sum();
-        let line = neutral_causes_line(counts, &run.records, 0);
+        let line = neutral_causes_line(counts, &run.records, Some(0));
         assert!(
             line.contains(&format!(
                 "; rows named 2 of {total} bare neutral rows read;"
@@ -2540,6 +2687,7 @@ pub(crate) mod tests {
             delays,
             faults,
             export: None,
+            mode: crate::args::Mode::Paced,
         }
     }
 
@@ -2554,6 +2702,7 @@ pub(crate) mod tests {
                 end_wait,
                 face_lost: FaceLostSetting::StrongBlur,
                 debug: true,
+                clip_gaps: 0,
             },
         );
         text
