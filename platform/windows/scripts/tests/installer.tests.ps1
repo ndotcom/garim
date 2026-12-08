@@ -326,30 +326,40 @@ function Remove-OwnReparsePoint([string]$Path) {
     $script:MadeJunctions.Remove($Path) | Out-Null
 }
 
+# Walks $Path's tree without entering a reparse point: removes each one this
+# script made, as a link, and throws on any other (Remove-OwnReparsePoint);
+# gives every directory the Administrators group as owner and its inherited
+# rules back BEFORE listing it, so a directory a test left unlistable,
+# foreign-owned or protected can be walked. Afterwards nothing below $Path
+# leads elsewhere, so a recursive delete cannot follow a junction (Windows
+# PowerShell 5.1 would).
+function Clear-TreeForRemoval([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Remove-OwnReparsePoint $Path
+        return
+    }
+    if (-not $item.PSIsContainer) { return }
+    & takeown.exe /F $Path /A | Out-Null
+    & icacls.exe $Path /reset /C /Q | Out-Null
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force)) { Clear-TreeForRemoval $child.FullName }
+}
+
 # Forces the machine to the state with no Garim, whatever an earlier test
-# left: ends leftover copies of the uninstallers this script started, runs
-# an installed uninstaller, then removes what remains directly.
+# left: ends leftover copies of the uninstallers this script started, makes
+# the directory's tree safe to remove, runs an installed uninstaller, then
+# removes what remains directly.
 function Reset-Machine {
     foreach ($parent in $script:UninstallerIds) {
         Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp' AND ParentProcessId = $parent" | ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
         }
     }
-    if (Test-Path -LiteralPath $InstallDir) {
-        Remove-OwnReparsePoint $InstallDir
-        if (Test-Path -LiteralPath $InstallDir) {
-            foreach ($child in @(Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-OwnReparsePoint $child.FullName }
-        }
-    }
+    if (Test-Path -LiteralPath $InstallDir) { Clear-TreeForRemoval $InstallDir }
     if (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe')) {
         try { Invoke-Uninstall | Out-Null } catch { Say "  (reset: the uninstaller failed: $($_.Exception.Message))" }
     }
-    if (Test-Path -LiteralPath $InstallDir) {
-        # A test may have left the directory owned by Users or protected.
-        & icacls.exe $InstallDir /reset /T /C /Q | Out-Null
-        & takeown.exe /F $InstallDir /R /A /D Y | Out-Null
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force
-    }
+    if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
     foreach ($view in '32', '64') {
         Remove-Key $view "SOFTWARE\Classes\CLSID\$Clsid"
         Remove-Key $view $CategoryEntry
@@ -658,12 +668,15 @@ function Invoke-FullRun {
         'a_filters_directory_owned_by_users_is_refused'   = @('filters', @('/setowner', '*S-1-5-32-545'))
         'a_protected_filters_directory_is_refused'        = @('filters', @('/inheritance:d'))
         'a_models_directory_with_its_own_allow_entry_is_refused' = @('models', @('/grant', '*S-1-5-32-545:(OI)(CI)M'))
+        # A directory no stage holds: the walk covers what is there, not a list.
+        'a_directory_setup_does_not_use_is_checked'       = @('extra', @('/grant', '*S-1-5-32-545:(OI)(CI)M'))
     }
     foreach ($name in $aclCases.Keys) {
         $case = $aclCases[$name]
         Invoke-Test $name {
             New-Item -ItemType Directory -Path (Join-Path $InstallDir 'filters') -Force | Out-Null
             New-Item -ItemType Directory -Path (Join-Path $InstallDir 'models') -Force | Out-Null
+            if ($case[0]) { New-Item -ItemType Directory -Path (Join-Path $InstallDir $case[0]) -Force | Out-Null }
             $target = if ($case[0]) { Join-Path $InstallDir $case[0] } else { $InstallDir }
             & icacls.exe $target @($case[1]) | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls $($case[1] -join ' ') failed ($LASTEXITCODE)" }
@@ -679,6 +692,10 @@ function Invoke-FullRun {
         'a_directory_without_a_dacl_is_refused'              = @('D:NO_ACCESS_CONTROL', 'there is no DACL')
         'a_directory_with_its_own_callback_entry_is_refused' = @(
             'D:AI(XA;OICI;FA;;;WD;(Member_of {SID(BA)}))(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)', 'type XA')
+        # Inherited in form, but Everyone may write: a directory moved here
+        # from a place where it inherited such a grant.
+        'a_directory_with_an_inherited_looking_grant_to_everyone_is_refused' = @(
+            'D:AI(A;OICIID;FA;;;WD)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)', 'grants WD more than read and execute')
     }
     foreach ($name in $exactDacls.Keys) {
         $case = $exactDacls[$name]
@@ -696,21 +713,50 @@ function Invoke-FullRun {
         }
     }
 
-    Invoke-Test 'a_junction_at_the_directory_is_refused' {
-        $target = Join-Path $OutDir 'junction target'
-        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-        New-Item -ItemType Directory -Path $target | Out-Null
-        $marker = Join-Path $target 'kept.txt'
-        [IO.File]::WriteAllText($marker, 'the junction target keeps this file')
-        New-Item -ItemType Junction -Path $InstallDir -Target $target | Out-Null
-        $script:MadeJunctions.Add($InstallDir)
+    # A junction at $Link to a directory of this script's own under -OutDir
+    # that holds one marker file. Setup must refuse it and write nothing
+    # there; the reset must remove the link and keep the target's file.
+    $junctionTarget = Join-Path $OutDir 'junction target'
+    $junctionCases = [ordered]@{
+        'a_junction_at_the_directory_is_refused'    = ''
+        'a_junction_under_the_directory_is_refused' = 'filters'
+    }
+    foreach ($name in $junctionCases.Keys) {
+        $child = $junctionCases[$name]
+        Invoke-Test $name {
+            if (Test-Path -LiteralPath $junctionTarget) { Remove-Item -LiteralPath $junctionTarget -Recurse -Force }
+            New-Item -ItemType Directory -Path $junctionTarget | Out-Null
+            $marker = Join-Path $junctionTarget 'kept.txt'
+            [IO.File]::WriteAllText($marker, 'the junction target keeps this file')
+            $link = $InstallDir
+            if ($child) {
+                New-Item -ItemType Directory -Path $InstallDir | Out-Null
+                $link = Join-Path $InstallDir $child
+            }
+            New-Item -ItemType Junction -Path $link -Target $junctionTarget | Out-Null
+            $script:MadeJunctions.Add($link)
+            $run = Invoke-Setup $release.Setup
+            Assert-Refused 'acl' $run
+            Assert-LogHas $run.Log 'reparse point'
+            if (@(Get-ChildItem -LiteralPath $junctionTarget -Force).Count -ne 1) { throw 'Setup wrote into the junction target' }
+            Reset-Machine
+            if (Test-Path -LiteralPath $InstallDir) { throw 'the reset left the directory or the junction' }
+            if (-not (Test-Path -LiteralPath $marker)) { throw "the reset removed the junction target's contents" }
+        }
+    }
+
+    Invoke-Test 'a_directory_that_cannot_be_listed_is_refused' {
+        # filters\ grants Users full control of its own; the directory above
+        # denies Administrators the listing of its contents, a deny entry the
+        # access rule allows by itself. Setup must refuse what it cannot see.
+        $filters = Join-Path $InstallDir 'filters'
+        New-Item -ItemType Directory -Path $filters -Force | Out-Null
+        & icacls.exe $filters /grant '*S-1-5-32-545:(OI)(CI)F' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls /grant on filters failed ($LASTEXITCODE)" }
+        Set-DirectoryDacl $InstallDir 'D:AI(D;;0x1;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)'
         $run = Invoke-Setup $release.Setup
         Assert-Refused 'acl' $run
-        Assert-LogHas $run.Log 'reparse point'
-        if (@(Get-ChildItem -LiteralPath $target -Force).Count -ne 1) { throw 'Setup wrote into the junction target' }
-        Reset-Machine
-        if (Test-Path -LiteralPath $InstallDir) { throw 'the reset left the junction' }
-        if (-not (Test-Path -LiteralPath $marker)) { throw "the reset removed the junction target's contents" }
+        Assert-LogHas $run.Log 'cannot be listed'
     }
 
     Invoke-Test 'an_ordinary_existing_directory_is_accepted' {
@@ -849,8 +895,13 @@ function Invoke-FullRun {
 
     # The 64-bit view holds a developer's registration of the build tree's
     # native filter; the failing install's native filter never registers, so
-    # that view must keep it. (The 32-bit view's x86 filter registers over
-    # the developer's and the rollback unregisters it: Inno Setup's own doing.)
+    # that view must keep it. The 32-bit view cannot: Inno Setup registers
+    # [Files] entries in the order of the section (at tag is-6_7_1,
+    # Setup.Install.pas: CopyFiles walks Entries[seFile] in order and
+    # ProcessFileEntry appends each regserver file to RegisterFilesList;
+    # RegisterFiles registers that list in order), so the x86 filter, listed
+    # first, registers over the developer's before the native one fails, and
+    # the rollback then unregisters it.
     Invoke-Test 'a_failed_first_install_keeps_a_foreign_registration' {
         $dlls = @((Join-Path $FiltersBuild 'x86\Release\garim-camera-x86.dll'),
             (Join-Path $FiltersBuild "$(Get-NativeTree $Arch)\Release\$(Get-NativeFilterName $Arch)"))

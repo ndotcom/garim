@@ -18,8 +18,10 @@
 #   yet); the uninstall entry is in the 64-bit view only, with -Version as
 #   DisplayVersion; the Start-menu entry is the machine's, not a user's;
 #   no compatibility layer asks Windows to raise the host; the directory
-#   and every directory under it is no reparse point and has an allowed
-#   owner and no access rule of its own but deny entries.
+#   and every directory under it can be listed, is no reparse point, has
+#   an allowed owner, no access rule of its own but deny entries, and grants
+#   no one but administrators more than read and execute; Program Files
+#   itself grants no more either.
 # Absent: none of those exists.
 # Unchanged: the first call writes -Snapshot (the files under the
 #   directory with size and SHA-256, the directory's security descriptor,
@@ -65,49 +67,68 @@ function Compare-FileSet([string[]]$Expected, [string[]]$Actual) {
 }
 
 # Whether an ACE's flags (pairs of letters: OI, CI, NP, IO, ID, SA, FA)
-# hold ID, the entry is inherited.
-function Test-InheritedFlag([string]$Flags) {
+# hold the pair $Flag.
+function Test-AceFlag([string]$Flags, [string]$Flag) {
     if ($Flags.Length % 2 -ne 0) { return $false }
     for ($i = 0; $i -lt $Flags.Length; $i += 2) {
-        if ($Flags.Substring($i, 2) -ceq 'ID') { return $true }
+        if ($Flags.Substring($i, 2) -ceq $Flag) { return $true }
     }
     return $false
+}
+
+# The rights a trustee other than Administrators, SYSTEM, TrustedInstaller
+# (and CREATOR OWNER on an inherit-only entry) may hold: read and execute,
+# as Windows writes them on a child of Program Files (0x1200a9 on the
+# directory, GXGR inherit-only), or the generic or file letters alone or in
+# the other order. Anything else (FA, GA, GW, FW, 0x1301bf or any other
+# number, WD, WO, SD, DC, ...) can change the directory or what is in it.
+$ReadAndExecute = @('GXGR', 'GRGX', 'FRFX', 'FXFR', 'GR', 'GX', 'FR', 'FX')
+function Test-ReadAndExecute([string]$Rights) {
+    return ($Rights -ieq '0x1200a9') -or ($ReadAndExecute -ccontains $Rights)
 }
 
 # Why one ACE (the text inside its parentheses) is not acceptable, or ''.
 # A DACL's ACE types in SDDL (Microsoft, "ACE strings"): A, OA, XA, ZA
 # (allow: plain, object, callback, callback object) and D, OD, XD (deny).
-# A deny entry may be the directory's own; every other entry, of a type
-# known or not, must be inherited.
-function Get-AceProblem([string]$Ace) {
+# A deny entry is always acceptable; a callback allow entry never (its
+# condition is not read, and a child of Program Files carries none). Every
+# other entry, of a type known or not, must be inherited when $Inheritance
+# is set, and may grant only read and execute to anyone but
+# Administrators, SYSTEM, TrustedInstaller and CREATOR OWNER on an
+# inherit-only entry. A trustee is named only by a two-letter alias; a
+# full SID could be a user's.
+function Get-AceProblem([string]$Ace, [bool]$Inheritance = $true) {
     $fields = $Ace -split ';'
-    if ($fields.Count -lt 2) { return "an entry cannot be read: ($Ace)" }
-    if (@('D', 'OD', 'XD') -ccontains $fields[0]) { return '' }
-    if (-not (Test-InheritedFlag $fields[1])) { return "an entry of type $($fields[0]) is not inherited: ($Ace)" }
+    if ($fields.Count -lt 6 -or $fields[5] -eq '') { return 'an entry cannot be read' }
+    $type = $fields[0]
+    $flags = $fields[1]
+    $trustee = $fields[5]
+    if (@('D', 'OD', 'XD') -ccontains $type) { return '' }
+    if (@('XA', 'ZA') -ccontains $type) { return "a conditional allow entry (type $type)" }
+    if ($Inheritance -and -not (Test-AceFlag $flags 'ID')) { return "an entry of type $type is not inherited" }
+    if (@('BA', 'SY', $TrustedInstallerSid) -ccontains $trustee) { return '' }
+    if ($trustee -ceq 'CO' -and (Test-AceFlag $flags 'IO')) { return '' }
+    if (-not (Test-ReadAndExecute $fields[2])) {
+        $name = if ($trustee.Length -eq 2) { $trustee } else { 'another account' }
+        return "an entry grants $name more than read and execute"
+    }
     return ''
 }
 
-# Why a directory's security descriptor (SDDL text with owner and DACL, and
-# a group as Get-Acl gives it) is not one only administrators could have
-# made, or '' when it is. The rule Setup applies (garim.iss, AclProblem):
-# the owner is Administrators, SYSTEM or TrustedInstaller; there is a DACL
-# (not NO_ACCESS_CONTROL, which lets everyone do anything) with at least
-# one entry, not protected (no P among its flags, the text between D: and
-# the first entry); every entry but a deny entry is inherited. Entries are
-# found by their parentheses, counting nested ones (a callback entry's
-# condition holds some). Written separately from Setup's Pascal, so the two
-# check each other.
-function Get-AclProblem([string]$Sddl) {
-    if ($Sddl -notmatch '^O:([^:]+?)(?:G:|D:|S:|$)') { return "no owner in '$Sddl'" }
-    $owner = $Matches[1]
-    if (@('BA', 'SY', $TrustedInstallerSid) -cnotcontains $owner) { return "owner $owner" }
-    $daclAt = $Sddl.IndexOf('D:')
-    if ($daclAt -lt 0) { return 'no DACL part' }
+# Why the DACL part of an SDDL text (from $DaclAt, the index of D:) is not
+# acceptable, or '' (garim.iss, DaclProblem): a DACL (not
+# NO_ACCESS_CONTROL) with at least one entry and no double quote (a
+# condition's string; conditions are not read); with $Inheritance not
+# protected; every entry passes Get-AceProblem. Entries are found by their
+# parentheses, counting nested ones; a SACL part after the entries ends
+# the DACL.
+function Get-DaclProblem([string]$Sddl, [int]$DaclAt, [bool]$Inheritance) {
+    if ($Sddl.Substring($DaclAt).Contains('"')) { return 'a conditional entry holds a string' }
     $flags = ''
     $entries = 0
     $depth = 0
     $start = 0
-    for ($i = $daclAt + 2; $i -lt $Sddl.Length; $i++) {
+    for ($i = $DaclAt + 2; $i -lt $Sddl.Length; $i++) {
         $c = $Sddl[$i]
         if ($c -eq '(') {
             if ($depth -eq 0) { $start = $i + 1 }
@@ -117,31 +138,58 @@ function Get-AclProblem([string]$Sddl) {
             if ($depth -lt 0) { return 'the DACL cannot be read' }
             if ($depth -eq 0) {
                 $entries++
-                $problem = Get-AceProblem $Sddl.Substring($start, $i - $start)
+                $problem = Get-AceProblem $Sddl.Substring($start, $i - $start) $Inheritance
                 if ($problem) { return $problem }
             }
         } elseif ($depth -eq 0) {
-            # A SACL part after the entries ends the DACL.
             if ($entries -gt 0 -and $c -eq 'S' -and $i + 1 -lt $Sddl.Length -and $Sddl[$i + 1] -eq ':') { break }
             if ($entries -eq 0) { $flags += $c }
         }
     }
     if ($depth -ne 0) { return 'the DACL cannot be read' }
     if ($flags.Contains('NO_ACCESS_CONTROL')) { return 'no DACL (NO_ACCESS_CONTROL): everyone has full access' }
-    if ($flags.Contains('P')) { return "protected DACL ($flags)" }
+    if ($Inheritance -and $flags.Contains('P')) { return "protected DACL ($flags)" }
     if ($entries -eq 0) { return 'the DACL has no entries' }
     return ''
 }
 
+# Why a directory's security descriptor (SDDL text with owner and DACL, and
+# a group as Get-Acl gives it) is not one only administrators could have
+# made, or '' (garim.iss, AclProblem): the owner is Administrators, SYSTEM
+# or TrustedInstaller, and Get-DaclProblem with the inheritance rule.
+# Written separately from Setup's Pascal, so the two check each other.
+function Get-AclProblem([string]$Sddl) {
+    if ($Sddl -notmatch '^O:([^:]+?)(?:G:|D:|S:|$)') { return "no owner in '$Sddl'" }
+    $owner = $Matches[1]
+    if (@('BA', 'SY', $TrustedInstallerSid) -cnotcontains $owner) { return "owner $owner" }
+    $daclAt = $Sddl.IndexOf('D:')
+    if ($daclAt -lt 0) { return 'no DACL part' }
+    return Get-DaclProblem $Sddl $daclAt $true
+}
+
+# The rule for Program Files itself (garim.iss, ProgramFilesProblem): only
+# what its entries grant, whatever their flags; its DACL is protected.
+function Get-ProgramFilesProblem([string]$Sddl) {
+    $daclAt = $Sddl.IndexOf('D:')
+    if ($daclAt -lt 0) { return 'no DACL part' }
+    return Get-DaclProblem $Sddl $daclAt $false
+}
+
 # Why a directory and every directory under it would not pass Setup's
-# check, or '': a reparse point (a junction or a link) anywhere, or an
-# access-rule problem (Get-AclProblem). A reparse point is not entered.
+# check, or '': a reparse point (a junction or a link) anywhere, a
+# directory that cannot be listed or read, or an access-rule problem
+# (Get-AclProblem). A reparse point is not entered.
 function Get-TreeProblem([string]$Directory) {
-    $item = Get-Item -LiteralPath $Directory -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$Directory is a reparse point" }
-    $problem = Get-AclProblem (Get-Acl -LiteralPath $Directory).Sddl
-    if ($problem) { return "${Directory}: $problem" }
-    foreach ($child in @(Get-ChildItem -LiteralPath $Directory -Directory -Force)) {
+    try {
+        $item = Get-Item -LiteralPath $Directory -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$Directory is a reparse point" }
+        $problem = Get-AclProblem (Get-Acl -LiteralPath $Directory).Sddl
+        if ($problem) { return "${Directory}: $problem" }
+        $children = @(Get-ChildItem -LiteralPath $Directory -Directory -Force -ErrorAction Stop)
+    } catch {
+        return "${Directory} cannot be listed or read: $($_.Exception.Message)"
+    }
+    foreach ($child in $children) {
         $problem = Get-TreeProblem $child.FullName
         if ($problem) { return $problem }
     }
@@ -248,6 +296,9 @@ function Test-Installed([string]$Dir, [string]$Clsid) {
         if ($layers) { $layer = $layers.GetValue($hostPath); $layers.Dispose() }
         Write-Check (-not ("$layer" -match 'RUNASADMIN')) "no RUNASADMIN layer for the host in $hive"
     }
+    $programFiles = Split-Path -Parent $Dir
+    $problem = Get-ProgramFilesProblem (Get-Acl -LiteralPath $programFiles).Sddl
+    Write-Check ($problem -eq '') "$programFiles grants no one but administrators more than read and execute $(if ($problem) { "($problem)" })"
     $problem = if (Test-Path -LiteralPath $Dir) { Get-TreeProblem $Dir } else { 'missing' }
     Write-Check ($problem -eq '') "no reparse point under $Dir, access rules inherited, owner allowed $(if ($problem) { "($problem)" })"
 }

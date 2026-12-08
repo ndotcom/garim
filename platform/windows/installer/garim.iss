@@ -243,8 +243,8 @@ begin
 end;
 
 // Whether an ACE's flags (pairs of letters: OI, CI, NP, IO, ID, SA, FA)
-// hold ID, the entry is inherited.
-function HasInheritedFlag(const Flags: String): Boolean;
+// hold the pair Flag.
+function HasAceFlag(const Flags, Flag: String): Boolean;
 var
   I: Integer;
 begin
@@ -253,7 +253,7 @@ begin
     Exit;
   I := 1;
   while I < Length(Flags) do begin
-    if Copy(Flags, I, 2) = 'ID' then begin
+    if Copy(Flags, I, 2) = Flag then begin
       Result := True;
       Exit;
     end;
@@ -261,60 +261,108 @@ begin
   end;
 end;
 
+// Field Index of an ACE's text, its fields separated by ';': 0 the type,
+// 1 the flags, 2 the rights, 5 the trustee; '' when there is no such field.
+function AceField(Ace: String; Index: Integer): String;
+var
+  I, Separator: Integer;
+begin
+  Result := '';
+  for I := 1 to Index do begin
+    Separator := Pos(';', Ace);
+    if Separator = 0 then
+      Exit;
+    Delete(Ace, 1, Separator);
+  end;
+  Separator := Pos(';', Ace);
+  if Separator = 0 then
+    Result := Ace
+  else
+    Result := Copy(Ace, 1, Separator - 1);
+end;
+
+// The rights a trustee other than Administrators, SYSTEM, TrustedInstaller
+// (and CREATOR OWNER on an inherit-only entry) may hold: read and execute.
+// Windows writes them on a child of Program Files as 0x1200a9 (the
+// directory itself) and GXGR (inherit-only, for what is made inside);
+// the generic and the file letters are also accepted alone or in the other
+// order: GXGR, GRGX, FRFX, FXFR, GR, GX, FR, FX. Anything else (FA, GA, GW,
+// FW, 0x1301bf or any other number, WD, WO, SD, DC, ...) can change the
+// directory or what is in it.
+function IsReadAndExecute(const Rights: String): Boolean;
+begin
+  Result := (Lowercase(Rights) = '0x1200a9') or (Rights = 'GXGR') or (Rights = 'GRGX') or
+    (Rights = 'FRFX') or (Rights = 'FXFR') or (Rights = 'GR') or (Rights = 'GX') or
+    (Rights = 'FR') or (Rights = 'FX');
+end;
+
+// A trustee as the log may name it: a two-letter well-known alias (BU, WD,
+// AU, ...), never a full SID, which could be a user's.
+function TrusteeName(const Trustee: String): String;
+begin
+  if Length(Trustee) = 2 then
+    Result := Trustee
+  else
+    Result := 'another account';
+end;
+
 // Why one ACE (the text inside its parentheses) is not acceptable, or ''.
 // A DACL's ACE types in SDDL (Microsoft, "ACE strings"): A, OA, XA, ZA
 // (allow: plain, object, callback, callback object) and D, OD, XD (deny).
-// A deny entry may be the directory's own; every other entry, of a type
-// known or not, must be inherited.
-function AceProblem(Ace: String): String;
+// A deny entry is always acceptable. A callback allow entry is refused
+// even when inherited: its condition is not read, and a child of Program
+// Files carries none. Every other entry, of a type known or not, must be
+// inherited when Inheritance is set, and may grant only read and execute
+// to anyone but Administrators, SYSTEM, TrustedInstaller and CREATOR OWNER
+// on an inherit-only entry.
+function AceProblem(const Ace: String; Inheritance: Boolean): String;
 var
-  AceType, Flags: String;
+  AceType, Flags, Trustee: String;
 begin
   Result := '';
-  if Pos(';', Ace) = 0 then begin
+  AceType := AceField(Ace, 0);
+  Flags := AceField(Ace, 1);
+  Trustee := AceField(Ace, 5);
+  if Trustee = '' then begin
     Result := 'an entry cannot be read';
     Exit;
   end;
-  AceType := Copy(Ace, 1, Pos(';', Ace) - 1);
-  Delete(Ace, 1, Pos(';', Ace));
-  if Pos(';', Ace) > 0 then
-    Flags := Copy(Ace, 1, Pos(';', Ace) - 1)
-  else
-    Flags := Ace;
   if (AceType = 'D') or (AceType = 'OD') or (AceType = 'XD') then
     Exit;
-  if not HasInheritedFlag(Flags) then
+  if (AceType = 'XA') or (AceType = 'ZA') then begin
+    Result := 'a conditional allow entry (type ' + AceType + ')';
+    Exit;
+  end;
+  if Inheritance and not HasAceFlag(Flags, 'ID') then begin
     Result := 'an entry of type ' + AceType + ' is not inherited';
+    Exit;
+  end;
+  if (Trustee = 'BA') or (Trustee = 'SY') or (Trustee = TrustedInstallerSid) then
+    Exit;
+  if (Trustee = 'CO') and HasAceFlag(Flags, 'IO') then
+    Exit;
+  if not IsReadAndExecute(AceField(Ace, 2)) then
+    Result := 'an entry grants ' + TrusteeName(Trustee) + ' more than read and execute';
 end;
 
-// Why an SDDL text with owner and DACL is not one only an administrator
-// could have made, or '': the owner must be Administrators, SYSTEM or
-// TrustedInstaller; there must be a DACL (not NO_ACCESS_CONTROL, which
-// lets everyone do anything) with at least one entry, not protected (P
-// among its flags, the text between D: and the first entry); and every
-// entry but a deny entry must be inherited. Entries are found by their
-// parentheses, counting nested ones (a callback entry's condition holds
-// some). scripts\check_install.ps1's Get-AclProblem applies the same rule.
-// A directory made the ordinary way under Program Files, or left by a
-// killed Setup, passes.
-function AclProblem(const Sddl: String): String;
+// Why the DACL part of an SDDL text (from DaclAt, the position of D:) is
+// not acceptable, or ''. There must be a DACL (not NO_ACCESS_CONTROL,
+// which lets everyone do anything) with at least one entry, and no double
+// quote (a condition's string, which could hold parentheses; conditions
+// are not read). With Inheritance (Garim's directories) it must not be
+// protected (P among its flags, the text between D: and the first entry),
+// and AceProblem applies the inheritance rule too; without it (Program
+// Files, whose DACL is protected) only the rights are read. Entries are
+// found by their parentheses, counting nested ones (a condition holds
+// some).
+function DaclProblem(const Sddl: String; DaclAt: Integer; Inheritance: Boolean): String;
 var
-  DaclAt, I, Depth, Start, Entries: Integer;
-  Owner, Flags: String;
+  I, Depth, Start, Entries: Integer;
+  Flags: String;
 begin
   Result := '';
-  if Copy(Sddl, 1, 2) <> 'O:' then begin
-    Result := 'no owner in the security descriptor';
-    Exit;
-  end;
-  DaclAt := Pos('D:', Sddl);
-  if DaclAt = 0 then begin
-    Result := 'no DACL part in the security descriptor';
-    Exit;
-  end;
-  Owner := Copy(Sddl, 3, DaclAt - 3);
-  if (Owner <> 'BA') and (Owner <> 'SY') and (Owner <> TrustedInstallerSid) then begin
-    Result := 'the owner is not Administrators, SYSTEM or TrustedInstaller';
+  if Pos('"', Copy(Sddl, DaclAt, Length(Sddl))) > 0 then begin
+    Result := 'a conditional entry holds a string';
     Exit;
   end;
   Flags := '';
@@ -335,7 +383,7 @@ begin
       end;
       if Depth = 0 then begin
         Entries := Entries + 1;
-        Result := AceProblem(Copy(Sddl, Start, I - Start));
+        Result := AceProblem(Copy(Sddl, Start, I - Start), Inheritance);
         if Result <> '' then
           Exit;
       end;
@@ -347,12 +395,59 @@ begin
     Result := 'the DACL cannot be read'
   else if Pos('NO_ACCESS_CONTROL', Flags) > 0 then
     Result := 'there is no DACL, so everyone has full access'
-  else if Pos('P', Flags) > 0 then
+  else if Inheritance and (Pos('P', Flags) > 0) then
     Result := 'the DACL is protected'
   else if Entries = 0 then
     // Nobody could write it; it is not how a directory under Program
     // Files is made, and the copy would fail later with a vaguer error.
     Result := 'the DACL has no entries';
+end;
+
+// Why an SDDL text with owner and DACL is not one only an administrator
+// could have made, or '': the owner must be Administrators, SYSTEM or
+// TrustedInstaller, and DaclProblem with the inheritance rule. A directory
+// made the ordinary way under Program Files, or left by a killed Setup,
+// passes. scripts\check_install.ps1's Get-AclProblem applies the same rule.
+function AclProblem(const Sddl: String): String;
+var
+  DaclAt: Integer;
+  Owner: String;
+begin
+  Result := '';
+  if Copy(Sddl, 1, 2) <> 'O:' then begin
+    Result := 'no owner in the security descriptor';
+    Exit;
+  end;
+  DaclAt := Pos('D:', Sddl);
+  if DaclAt = 0 then begin
+    Result := 'no DACL part in the security descriptor';
+    Exit;
+  end;
+  Owner := Copy(Sddl, 3, DaclAt - 3);
+  if (Owner <> 'BA') and (Owner <> 'SY') and (Owner <> TrustedInstallerSid) then begin
+    Result := 'the owner is not Administrators, SYSTEM or TrustedInstaller';
+    Exit;
+  end;
+  Result := DaclProblem(Sddl, DaclAt, True);
+end;
+
+// Program Files itself: what it grants is what every directory made in it
+// inherits, so a grant beyond read and execute there would let the first
+// install succeed and refuse every later one. Refused from the first.
+function ProgramFilesProblem: String;
+var
+  Sddl: String;
+  Error: Cardinal;
+begin
+  Error := SecurityDescriptorText(ExpandConstant('{commonpf64}'), Sddl);
+  if Error <> 0 then
+    Result := 'the security descriptor could not be read, error ' + IntToStr(Error)
+  else if Pos('D:', Sddl) = 0 then
+    Result := 'no DACL part in the security descriptor'
+  else
+    Result := DaclProblem(Sddl, Pos('D:', Sddl), False);
+  if Result <> '' then
+    Result := 'Program Files: ' + Result;
 end;
 
 // '' when Path does not exist, or is a directory, not a reparse point,
@@ -395,19 +490,22 @@ begin
   Result := DirectoryProblem(Path, Name);
   if (Result <> '') or not DirExists(Path) then
     Exit;
-  if FindFirst(Path + '\*', FindRec) then begin
-    try
-      repeat
-        if ((FindRec.Attributes and DirectoryAttribute) <> 0) and (FindRec.Name <> '.') and
-           (FindRec.Name <> '..') then begin
-          Result := TreeProblem(Path + '\' + FindRec.Name, 'a directory under Garim');
-          if Result <> '' then
-            Exit;
-        end;
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
+  // A directory that cannot be listed hides what is below it.
+  if not FindFirst(Path + '\*', FindRec) then begin
+    Result := Name + ': it cannot be listed';
+    Exit;
+  end;
+  try
+    repeat
+      if ((FindRec.Attributes and DirectoryAttribute) <> 0) and (FindRec.Name <> '.') and
+         (FindRec.Name <> '..') then begin
+        Result := TreeProblem(Path + '\' + FindRec.Name, 'a directory under Garim');
+        if Result <> '' then
+          Exit;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
   end;
 end;
 
@@ -508,7 +606,9 @@ begin
     Result := CustomMessage('WrongDirectory');
     Exit;
   end;
-  Problem := TreeProblem(FixedDir, 'Garim');
+  Problem := ProgramFilesProblem;
+  if Problem = '' then
+    Problem := TreeProblem(FixedDir, 'Garim');
   if Problem <> '' then begin
     Token := 'acl';
     Log('garim-refusal: acl (' + Problem + ')');

@@ -527,7 +527,7 @@ Test-Case 'an_inherited_directory_with_an_allowed_owner_passes' {
     }
     Assert-Equal '' (Get-AclProblem 'O:BAD:AI(D;OICI;FA;;;WD)(A;OICIID;FA;;;BA)') 'a non-inherited deny entry is no problem'
     Assert-Equal '' (Get-AclProblem 'O:BAD:AI(XD;OICI;FA;;;WD;(Member_of {SID(BU)}))(OD;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)(A;OICIID;FA;;;BA)') 'own callback and object deny entries'
-    Assert-Equal '' (Get-AclProblem 'O:BAD:AI(XA;OICIID;FA;;;WD;(Member_of {SID(BA)} || Member_of {SID(BU)}))(A;OICIID;FA;;;BA)') 'an inherited callback entry with nested parentheses'
+    Assert-Equal '' (Get-AclProblem 'O:BAD:AI(XD;OICIID;FA;;;WD;(Member_of {SID(BA)} || Member_of {SID(BU)}))(A;OICIID;FA;;;BA)') 'an inherited callback deny entry with nested parentheses'
 }
 
 Test-Case 'a_program_files_child_as_windows_makes_it_passes' {
@@ -543,6 +543,27 @@ Test-Case 'a_program_files_child_as_windows_makes_it_passes' {
     }
 }
 
+Test-Case 'an_inherited_grant_beyond_read_and_execute_fails' {
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;WD)') -match 'grants WD more') 'Everyone full control, inherited'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;GA;;;CO)') -match 'grants CO more') 'CREATOR OWNER on an entry that is not inherit-only'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;0x1301bf;;;BU)') -match 'grants BU more') 'Users modify'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIIOID;GW;;;BU)') -match 'grants BU more') 'Users generic write'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)') -match 'grants another account more') 'a full SID is not named'
+    foreach ($rights in '0x1200a9', '0x1200A9', 'GXGR', 'GRGX', 'FRFX', 'FXFR', 'GR', 'GX', 'FR', 'FX') {
+        Assert-Equal '' (Get-AclProblem "O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;$rights;;;BU)") "Users with $rights"
+    }
+}
+
+Test-Case 'program_files_may_grant_only_read_and_execute' {
+    $ti = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $programFiles = "O:${ti}G:${ti}D:PAI(A;;FA;;;$ti)(A;CIIO;GA;;;$ti)(A;;0x1301bf;;;SY)(A;OICIIO;GA;;;SY)" +
+        '(A;;0x1301bf;;;BA)(A;OICIIO;GA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)(A;OICIIO;GA;;;CO)' +
+        '(A;;0x1200a9;;;AC)(A;OICIIO;GXGR;;;AC)(A;;0x1200a9;;;S-1-15-2-2)(A;OICIIO;GXGR;;;S-1-15-2-2)'
+    Assert-Equal '' (Get-ProgramFilesProblem $programFiles) 'Program Files as Windows makes it (protected, its own entries)'
+    Assert-True ((Get-ProgramFilesProblem ($programFiles + '(A;OICI;0x1301bf;;;BU)')) -match 'grants BU more') 'Users modify'
+    Assert-True ((Get-ProgramFilesProblem 'O:BAD:NO_ACCESS_CONTROL') -match 'NO_ACCESS_CONTROL') 'no DACL'
+}
+
 Test-Case 'a_directory_without_a_usable_dacl_fails' {
     Assert-True ((Get-AclProblem 'O:BAD:NO_ACCESS_CONTROL') -match 'NO_ACCESS_CONTROL') 'no DACL'
     Assert-True ((Get-AclProblem 'O:BAG:SYD:NO_ACCESS_CONTROL') -match 'NO_ACCESS_CONTROL') 'no DACL, with a group'
@@ -555,6 +576,8 @@ Test-Case 'a_directory_without_a_usable_dacl_fails' {
 
 Test-Case 'an_own_allow_entry_of_any_type_fails' {
     Assert-True ((Get-AclProblem 'O:BAD:AI(XA;;FA;;;WD;(Member_of {SID(WD)}))(A;OICIID;FA;;;BA)') -match 'type XA') 'callback allow'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(XA;OICIID;FA;;;WD;(Member_of {SID(BA)}))(A;OICIID;FA;;;BA)') -match 'conditional allow entry \(type XA\)') 'an inherited callback allow'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(XD;OICI;FA;;;WD;(Member_of {SID(BA)} && @User.title == "a(b"))(A;OICIID;FA;;;BA)') -match 'holds a string') 'a condition with a string'
     Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(OA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)') -match 'type OA') 'object allow'
     Assert-True ((Get-AclProblem 'O:BAD:AI(ZA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(WD)}))') -match 'type ZA') 'callback object allow'
     Assert-True ((Get-AclProblem 'O:BAD:AI(QQ;OICI;FA;;;WD)') -match 'type QQ') 'an unknown type'

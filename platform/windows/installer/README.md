@@ -51,7 +51,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, or it is a junction or a link), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed, or is a junction or a link; or Program Files itself grants others more than read and execute), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -105,6 +105,37 @@ uninstalling.
 - On Windows on ARM the `arm64` runtime key is required; whether Microsoft's
   x64 package alone writes it has not been seen, so such a machine is told to
   install the ARM64 package.
-- A first install that fails while copying removes Garim Camera's
-  registration from both registry views, also one a developer made with
-  `scripts/register.ps1`; run that script again afterwards.
+- A first install that fails removes Garim Camera's registration from a
+  registry view only when it names this installation's filter; a
+  registration naming another file (one a developer made with
+  `scripts/register.ps1`) is kept in that view. When the failure comes at
+  registration, the install's own x86 filter may already have registered
+  over it in the 32-bit view, and the rollback then unregisters that; run
+  the script again afterwards.
+- A first install whose uninstall entry is gone while an earlier Garim's
+  files and registration are still in place, and that then fails, removes
+  that registration: it names this installation's filter. Running Setup
+  again restores it.
+- The directory check does not see a directory whose name ends in a space
+  or a dot (one made with a `\\?\` path): Windows' path normalisation hides
+  it from the calls Setup uses. Setup writes nothing into such a directory.
+- Setup's check (Pascal, in `garim.iss`) is exercised only by the tests that
+  run Setup on a machine; `scripts/check_install.ps1`'s check, written
+  separately to the same rule, is also tested on synthetic descriptors.
+- An existing `C:\Program Files\Garim` (or a directory under it) whose
+  owner or access rules someone other than an administrator could have set,
+  or that grants anyone but administrators more than read and execute, or
+  that cannot be listed, is refused, not repaired; so is a Program Files
+  directory that grants more than read and execute to others: see
+  [ADR-0027](../../../docs/adr/0027-the-windows-installer-is-inno-setup-per-machine-and-ships-no-microsoft-runtime.md).
+- The owner rule (Administrators, SYSTEM or TrustedInstaller) was measured
+  against the Windows policy "System objects: Default owner for objects
+  created by members of the Administrators group" (`nodefaultadminowner`):
+  on Windows 11 ARM64 build 26300, in an administrator's SSH log-on, a
+  directory made under Program Files was owned by the Administrators group
+  with the value absent, with the value 1 (in a new log-on and after a
+  restart), with UAC off, and with UAC off and the value 1. Not measured:
+  an interactive log-on elevated through the UAC prompt, a domain policy,
+  Windows 10. If Setup ever refuses with `acl` a directory an earlier Garim
+  Setup made, its log line gives the reason (the owner); that is a fault to
+  report.
