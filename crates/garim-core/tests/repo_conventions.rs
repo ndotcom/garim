@@ -2354,6 +2354,18 @@ const UPDATE_KEY_READS: [&str; 2] = [
 /// The `sign` job's one verify line, with the app's key file.
 const VERIFY_LINE: &str = r#""$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig"#;
 
+/// The signing step's script from the join to its end: the manifest is
+/// joined, bounded, split the way the app splits it, and verified, and
+/// nothing follows the verify.
+const SIGN_TAIL: [&str; 6] = [
+    "cat garim-update.toml.minisig garim-update.toml > garim-update.txt",
+    r#"test "$(wc -c < garim-update.txt)" -le 4096"#,
+    "head -n 4 garim-update.txt > check.minisig",
+    "tail -n +5 garim-update.txt > check.toml",
+    "cmp check.toml garim-update.toml",
+    VERIFY_LINE,
+];
+
 /// Where the signing step finds minisign: the archive's x86_64 binary.
 const MINISIGN_LINE: &str = r#"MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign""#;
 
@@ -2466,7 +2478,11 @@ fn environment_problems(release: &str, others: &[String]) -> Vec<String> {
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         for (at, job) in workflow_jobs(&lines) {
             for key in keys_at(job, at + 2) {
-                if key.starts_with("environment") {
+                // A quoted key is the same key to YAML.
+                if key
+                    .trim_start_matches(['"', '\''])
+                    .starts_with("environment")
+                {
                     found.push(format!("{file}: {}: {key}", job_key(job)));
                 }
             }
@@ -2486,6 +2502,7 @@ fn environment_problems(release: &str, others: &[String]) -> Vec<String> {
 fn release_fixture() -> String {
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let [key_test, key_write] = UPDATE_KEY_READS;
+    let tail = SIGN_TAIL.join("\n          ");
     format!(
         "jobs:
   tag:
@@ -2520,7 +2537,7 @@ fn release_fixture() -> String {
           trap 'rm -f \"$key\"' EXIT
           {key_write}
           \"$MINISIGN\" -S -s \"$key\" -m garim-update.toml -t \"garim-update 1.0.0\"
-          {VERIFY_LINE}
+          {tail}
       - uses: actions/upload-artifact@{sha} # v7.0.2
         with:
           name: update-manifest
@@ -2574,6 +2591,18 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
             "release.yml: publish: environment: release",
         ),
         (good.replace("    environment: release\n", ""), "are []"),
+        (
+            good.replace("environment: release", "'environment': release"),
+            not_only,
+        ),
+        (
+            good.replace(
+                "    needs: [build",
+                "    \"environment\": release\n    needs: [build",
+            ),
+            // As `{:?}` prints it.
+            r#"release.yml: publish: \"environment\": release"#,
+        ),
     ];
     assert_cases(
         |w| environment_problems(w, &[]),
@@ -2667,6 +2696,44 @@ fn update_key_problems(release: &str, others: &[String]) -> Vec<String> {
     if find(&|c| c.starts_with("key=\"$RUNNER_TEMP/")).is_none() {
         problems.push("the key file is not under `$RUNNER_TEMP`".to_owned());
     }
+    problems.extend(key_leak_problems(step));
+    problems
+}
+
+/// What in the step that holds the key could show it: a command that
+/// prints the environment (`env`, `printenv`, alone or in a pipe), a print
+/// of the key file, indirect expansion (`${!`), the key file's name set
+/// again, or a `shell:` other than the default `bash -e`.
+fn key_leak_problems(step: &[&str]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if step_keys(step).iter().any(|k| k.starts_with("shell:")) {
+        problems.push("the key step has `shell:`".to_owned());
+    }
+    let code: Vec<&str> = step
+        .iter()
+        .filter(|l| is_code(l))
+        .map(|l| code_of(l))
+        .collect();
+    for line in &code {
+        let shows_env = line
+            .split(['|', ';', '&'])
+            .any(|part| matches!(part.split_whitespace().next(), Some("env" | "printenv")));
+        if shows_env {
+            problems.push(format!(
+                "the key step has `{line}`, which shows the environment"
+            ));
+        }
+        if line.contains("cat \"$key\"") || line.contains("cat $key") {
+            problems.push(format!("the key step prints the key file: `{line}`"));
+        }
+        if line.contains("${!") {
+            problems.push(format!("the key step expands indirectly: `{line}`"));
+        }
+    }
+    let keys = code.iter().filter(|c| c.starts_with("key=")).count();
+    if keys != 1 {
+        problems.push(format!("the key step sets `key=` {keys} times, not once"));
+    }
     problems
 }
 
@@ -2747,6 +2814,38 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
             good.replace("key=\"$RUNNER_TEMP/", "key=\"/tmp/"),
             "not under `$RUNNER_TEMP`",
         ),
+        (
+            good.replace(key_test, &format!("{key_test}\n          env")),
+            "shows the environment",
+        ),
+        (
+            good.replace(key_test, &format!("{key_test}\n          printenv | base64")),
+            "shows the environment",
+        ),
+        (
+            good.replace(key_test, &format!("{key_test}\n          true; env")),
+            "shows the environment",
+        ),
+        (
+            good.replace(key_write, &format!("{key_write}\n          cat \"$key\"")),
+            "prints the key file",
+        ),
+        (
+            good.replace(key_write, &format!("{key_write}\n          cat $key")),
+            "prints the key file",
+        ),
+        (
+            good.replace(key_test, &format!("{key_test}\n          n=GARIM; echo \"${{!n}}\"")),
+            "expands indirectly",
+        ),
+        (
+            good.replace(key_write, &format!("{key_write}\n          key=garim-update.toml")),
+            "sets `key=` 2 times",
+        ),
+        (
+            good.replace("        env:\n", "        shell: sh\n        env:\n"),
+            "the key step has `shell:`",
+        ),
     ];
     assert_cases(
         |w| update_key_problems(w, &[]),
@@ -2790,6 +2889,7 @@ fn verify_key_problems(workflow: &str, key_file_exists: bool, updater: &str) -> 
             "the verify lines of `sign` are {verifies:?}, not [`{VERIFY_LINE}`]"
         ));
     }
+    problems.extend(sign_tail_problems(&lines));
     for line in lines.iter().filter(|l| flagged(l, 'P')) {
         problems.push(format!("the line `{}` passes a key inline", code_of(line)));
     }
@@ -2797,6 +2897,41 @@ fn verify_key_problems(workflow: &str, key_file_exists: bool, updater: &str) -> 
     if key_file_exists && !updater.contains(include) {
         problems.push(format!(
             "{UPDATE_KEY_FILE} exists and the updater does not hold `{include}`"
+        ));
+    }
+    problems
+}
+
+/// What could let the signing step pass without its check: its code from
+/// the join to the end not exactly [`SIGN_TAIL`], or `exit 0`, `set +e` or
+/// `|| true` anywhere in `sign`.
+fn sign_tail_problems(lines: &[&str]) -> Vec<String> {
+    let Some((at, job)) = job_by_key(lines, "sign") else {
+        return vec!["no job has the key `sign`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    for line in job.iter().filter(|l| is_code(l)) {
+        for word in ["exit 0", "set +e", "|| true"] {
+            if code_of(line).contains(word) {
+                problems.push(format!("`sign` has `{word}`: `{}`", code_of(line)));
+            }
+        }
+    }
+    let tails: Vec<Vec<&str>> = job_steps(job, at)
+        .into_iter()
+        .filter_map(|step| {
+            let code: Vec<&str> = step
+                .iter()
+                .filter(|l| is_code(l))
+                .map(|l| code_of(l))
+                .collect();
+            let from = code.iter().position(|c| *c == SIGN_TAIL[0])?;
+            Some(code[from..].to_vec())
+        })
+        .collect();
+    if tails != [SIGN_TAIL] {
+        problems.push(format!(
+            "the signing script from the join to its end is {tails:?}, not [{SIGN_TAIL:?}]"
         ));
     }
     problems
@@ -2833,6 +2968,29 @@ fn the_sign_job_verifies_with_the_apps_key() -> Result<(), Box<dyn std::error::E
         ),
         (good.replace(" -V -H ", " -HV "), not_one),
         (good.replace(VERIFY_LINE, "true"), not_one),
+        (
+            good.replace(VERIFY_LINE, &format!("exit 0\n          {VERIFY_LINE}")),
+            "`sign` has `exit 0`",
+        ),
+        (
+            good.replace(SIGN_TAIL[4], &format!("{} || true", SIGN_TAIL[4])),
+            "`sign` has `|| true`",
+        ),
+        (
+            good.replace(
+                "          umask 077\n",
+                "          umask 077\n          set +e\n",
+            ),
+            "`sign` has `set +e`",
+        ),
+        (
+            good.replace(SIGN_TAIL[3], "cp garim-update.toml check.toml"),
+            "the signing script from the join to its end is",
+        ),
+        (
+            good.replace(VERIFY_LINE, &format!("{VERIFY_LINE}\n          true")),
+            "the signing script from the join to its end is",
+        ),
     ];
     assert_cases(
         |w| verify_key_problems(w, false, ""),
@@ -2900,6 +3058,13 @@ fn sign_job_problems(workflow: &str) -> Vec<String> {
         problems.push(format!(
             "`sign` has {uploads} steps uploading garim-update.txt as update-manifest, not one"
         ));
+    }
+    let all_uploads = steps
+        .iter()
+        .filter(|s| uses(s, "actions/upload-artifact"))
+        .count();
+    if all_uploads > 1 {
+        problems.push(format!("`sign` has {all_uploads} upload steps, not one"));
     }
     for step in &steps {
         problems.extend(sign_step_problems(step));
@@ -2991,6 +3156,13 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
         (
             good.replace("if-no-files-found: error", "if-no-files-found: warn"),
             "uploads without `if-no-files-found: error`",
+        ),
+        (
+            good.replace(
+                "  publish:\n",
+                "      - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567 # v7.0.2\n        with:\n          name: key\n          path: ${{ runner.temp }}\n          if-no-files-found: error\n  publish:\n",
+            ),
+            "`sign` has 2 upload steps, not one",
         ),
         (
             good.replace("persist-credentials: false", "fetch-depth: 1"),

@@ -117,8 +117,8 @@ Preconditions, in this order, before any secret exists:
    SHA; no `workflow_dispatch` path reaches `sign`; its stale comments are rewritten. (As built: the
    job writes `released` as the UTC day it ran, as tauri-action's `pub_date` and electron-builder's
    `releaseDate` take the run's clock, and `min_reader = "0.0.1"`, the first version a reader with keys
-   can be; without a key file or a secret it fails, as Tauri's bundler and electron-builder fail a
-   release they cannot sign; `docs/release.md`.)
+   can be; without a key file or a secret it fails, as Tauri's bundler fails when a public key is set and
+   the private key is missing; `docs/release.md`.)
 2. Maintainer: the environment `release` set to "Selected branches and tags" with ONE rule, a TAG
    rule `v*`, and no branch rule (a branch named `v…` must not reach the key), with
    administrator bypass disallowed; a tag ruleset on `v*` with "Restrict creations", bypass for the

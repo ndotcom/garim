@@ -193,8 +193,8 @@ jobs:
 
   # Signs the update manifest (ADR-0026). The only job that names the
   # environment `release` and its update key. No key: it fails, and nothing
-  # is published (Tauri's bundler and electron-builder fail a release they
-  # cannot sign).
+  # is published (Tauri's bundler fails when a public key is set and the
+  # private key is missing).
   sign:
     name: update manifest
     needs: tag

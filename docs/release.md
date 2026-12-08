@@ -15,8 +15,9 @@ Windows rows and the published-file check land.
    from them, and the `sign` job verifies with the first of them.
 4. The rehearsal: the tag `v0.0.1` on a branch that is never merged. It
    signs a real manifest and makes a draft, which is never published and is
-   removed after the rehearsal's report. The rehearsal is not run before
-   step 3: without a key `sign` fails and no draft exists to rehearse with.
+   removed after the rehearsal's report. Its branch sets the workspace's
+   version to 0.0.1 (the manifests and both lock files), or `tag check`
+   refuses the tag. The rehearsal is not run before step 3: without a key `sign` fails and no draft exists to rehearse with.
 5. The first release is 0.1.0. A tag is public and is never moved.
 
 ## What the maintainer sets on GitHub (no agent enters a secret)
@@ -46,7 +47,8 @@ way the app splits it and verifies it with the key file the app compiles.
 - Before a draft is published: the generic `.tar.gz` archives in it are
   deleted. They hold no ONNX Runtime and no `SOURCE.txt`, so they are not
   a runnable or complete product; the Windows installer rows will replace
-  them. What is published is shown to the maintainer first.
+  them. `SHA256SUMS` in the draft lists them, so it is replaced by one
+  computed over the files that remain. What is published is shown to the maintainer first.
 
 ## Pinned actions
 
