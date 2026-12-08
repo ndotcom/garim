@@ -170,15 +170,16 @@ into it, and forcing the rules would bless whatever already sits beside
 the host and the filters. A refusal changes nothing, says why, and the
 remedy is one step (remove or rename the directory). Costs: a machine
 whose Program Files grants a group write access cannot install Garim at
-all. A feared cost was looked for and not produced: on Windows 11 ARM64
-(build 26300) a directory an administrator creates under Program Files
-was owned by Administrators with the value `nodefaultadminowner` set or
-not and with UAC on or off. Limits of that measurement (2026-12-08, the
-guest): the rows ran over an SSH log-on, which gives an administrator the
-full token, so the split token of an interactive elevation was not
-exercised; the value was set and the machine restarted, but nothing
-proves the policy was in effect; no domain policy; Windows 10 not
-measured. If a user is ever refused on a directory an earlier Garim made,
+all. A feared cost was looked for and not produced. Measured on
+Windows 11 ARM64 build 26300 over an administrator's SSH log-on, which
+carries the full token: a directory made under Program Files was owned by
+the Administrators group with `nodefaultadminowner` absent, with it set to
+1 (new log-on, and again after a restart), with UAC off, and with UAC off
+and the value 1. Whether the policy value was in effect is not proven by
+these rows. Not measured: an interactive log-on elevated through the UAC
+prompt (the guest's console account is not an administrator), a domain
+policy, Windows 10. The interactive row is owed on the fresh guest before
+the first release. If a user is ever refused on a directory an earlier Garim made,
 the rule changes to WireGuard's (refuse a reparse point and a non-empty
 unknown directory; force the rules on what Setup creates or finds empty).
 
