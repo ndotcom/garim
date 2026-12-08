@@ -31,6 +31,8 @@ pub use crate::copy::copy_rows;
 #[doc(hidden)]
 pub use crate::yuyv::convert;
 
+pub use crate::setup::{FakeDriverSetup, fake_driver_setup as driver_setup};
+
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::reader_watch::ReaderWatch;
 use crate::sealed::Sealed;

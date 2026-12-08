@@ -25,7 +25,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -46,6 +46,9 @@ const STALE_AFTER: Duration = BACKSTOP.saturating_mul(2);
 
 /// `Shared::looked` before any look has completed.
 const NEVER: u64 = u64::MAX;
+
+/// Told after each look whether a device is followed and alive.
+pub(super) type OnLook = Box<dyn Fn(bool) + Send + Sync>;
 
 /// Looks Garim Camera up and starts following it, writing its count into
 /// the signals given; `Ok(None)` when there is nothing to follow, `Err`
@@ -95,6 +98,8 @@ pub(super) struct Shared {
     born: Instant,
     /// Nanoseconds from `born` to the end of the last look, or [`NEVER`].
     looked: AtomicU64,
+    /// The driver setup's "camera listed" (`Supervisor::on_look`); set once.
+    on_look: OnceLock<OnLook>,
 }
 
 /// A device being followed: its `Listening` keeps the count current, and
@@ -143,6 +148,7 @@ impl Shared {
             follow_logged: AtomicBool::new(false),
             born: Instant::now(),
             looked: AtomicU64::new(NEVER),
+            on_look: OnceLock::new(),
         }
     }
 
@@ -157,6 +163,21 @@ impl Shared {
         let since = Instant::now().saturating_duration_since(self.born);
         let nanos = u64::try_from(since.as_nanos()).unwrap_or(NEVER - 1);
         self.looked.store(nanos, Ordering::Release);
+        // No lock of the watch is held here: `look_once` has released
+        // `current` and `devices`.
+        self.tell_hook();
+    }
+
+    /// Tells the look hook, if one is set, whether a device is followed and
+    /// alive. Called from dispatch blocks, which an unwind must not cross: a
+    /// panicking hook is logged with fixed text and the look stands.
+    fn tell_hook(&self) {
+        if let Some(hook) = self.on_look.get() {
+            let present = self.present.load(Ordering::Acquire);
+            if catch_unwind(AssertUnwindSafe(|| hook(present))).is_err() {
+                tracing::error!("the reader watch's look hook panicked");
+            }
+        }
     }
 
     /// When the last look completed; `None` before the first.
@@ -240,6 +261,22 @@ impl Supervisor {
             schedule_tick(&first);
         });
         Supervisor { shared }
+    }
+
+    /// Calls `hook` after each later look, and once at once if a look has
+    /// already completed, so a hook set after the first look does not wait
+    /// for the next. Runs on `work`, so it races no look. Only the first
+    /// hook is kept.
+    pub(super) fn on_look(&self, hook: OnLook) {
+        let shared = Arc::clone(&self.shared);
+        self.shared.work.exec_async(move || {
+            if shared.on_look.set(hook).is_err() {
+                return;
+            }
+            if shared.last_look().is_some() {
+                shared.tell_hook();
+            }
+        });
     }
 
     pub(crate) fn readers(&self) -> ReaderCount {
