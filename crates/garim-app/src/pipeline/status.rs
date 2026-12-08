@@ -72,6 +72,12 @@ pub struct Status {
     pub capture_standing: Option<CaptureErrorKind>,
     /// The inference side.
     pub inference: InferenceState,
+    /// The detector was given up for this loop: its build failed for good,
+    /// or it failed on 30 frames in a row (`Fatal` runs aside); with the
+    /// error it was given up with. Every frame after it is neutral. Written
+    /// by the inference thread in the same update as `inference`, one frame
+    /// late after a panic; never cleared in a loop's life.
+    pub detector_gone: Option<StageError>,
     /// The last error of the output side: making or starting the camera,
     /// building the cover, or a send. Cleared by the next frame sent.
     pub output: Option<StageError>,
@@ -301,6 +307,7 @@ impl Status {
         capture: None,
         capture_standing: None,
         inference: InferenceState::Unavailable,
+        detector_gone: None,
         output: None,
         running: true,
         sent: 0,
@@ -367,6 +374,11 @@ pub(super) fn log_change(before: &Status, after: &Status) {
     }
     if before.capture_standing != after.capture_standing {
         tracing::info!(standing = ?after.capture_standing, "capture changed");
+    }
+    // No field: the inference state's line of the same update names the
+    // error (`Failed`).
+    if before.detector_gone.is_none() && after.detector_gone.is_some() {
+        tracing::warn!("the detector was given up");
     }
     if before.running && !after.running {
         log_stop(after);
@@ -587,6 +599,22 @@ mod tests {
             ..after
         };
         assert_eq!(logged(&after, &cleared), ["capture changed standing=None"]);
+    }
+
+    #[test]
+    fn a_detector_given_up_is_one_event() {
+        let before = running();
+        let gone = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Retry,
+        };
+        let after = Status {
+            detector_gone: Some(gone),
+            ..before
+        };
+        let lines = logged(&before, &after);
+        assert_eq!(lines, ["the detector was given up"]);
+        assert!(logged(&after, &after).is_empty());
     }
 
     #[test]

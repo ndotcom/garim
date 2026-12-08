@@ -1,4 +1,5 @@
-# Release skeleton: tag v* -> build per OS -> attach archives + checksums to a
+# Release skeleton: tag v* -> check that the tag is the workspace's version
+# -> build per OS -> attach archives + checksums to a
 # draft GitHub Release. macOS is not archived: a job builds the UNSIGNED
 # disk image and the licence page, and the signed image is made from them on
 # the maintainer's Mac (ADR-0003, platform/macos/README.md "Release"). A
@@ -30,8 +31,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A tag that is not this workspace's version builds nothing and makes no
+  # draft: every other job needs this one (as ripgrep's release workflow puts
+  # its version check in a first job the builds need). A manual run passes it.
+  tag:
+    name: tag check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      # Runs on every run, so the script is exercised on this runner's awk
+      # before a tag depends on it.
+      - name: the workspace's version
+        run: |
+          awk -W version 2>&1 | head -1 || true
+          platform/macos/scripts/workspace-version.sh Cargo.toml
+      - name: the tag is the workspace's version
+        if: github.event_name == 'push'
+        run: |
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v$version (the workspace's version)"
+            exit 1
+          fi
+
   build:
     name: build (${{ matrix.target }})
+    needs: tag
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +133,7 @@ jobs:
   # test in garim-core's repo_conventions.rs ties them).
   macos-dmg:
     name: macOS disk image (unsigned)
+    needs: tag
     runs-on: macos-26
     # The job took 4 min 13 s in the manual run 48003747551 of 2026-12-08.
     timeout-minutes: 15

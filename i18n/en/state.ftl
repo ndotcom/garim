@@ -67,6 +67,8 @@ state-strip-as-is-not-sent = No face found. With the current setting the picture
 state-strip-as-is-last-sent = Garim stopped. The meeting app may still show your last picture, with your face uncovered
 # draft (M6): not yet confirmed by the maintainer
 state-strip-stopped = Garim isn't sending video
+# draft (detector given up): not yet confirmed by the maintainer
+state-strip-stopped-cannot-cover = Couldn't cover faces, so the camera was turned off
 # draft (M6): not yet confirmed by the maintainer
 state-strip-cannot-cover = Couldn't start face covering, so a blank frame is being sent
 # draft (M6): not yet confirmed by the maintainer

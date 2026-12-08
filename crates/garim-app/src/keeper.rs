@@ -273,6 +273,14 @@ const KEEPER_FATAL: StageError = StageError {
     recovery: Recovery::Fatal,
 };
 
+/// How long a loop whose detector was given up may run on, from the turn
+/// that first saw it, while no reader has taken the neutral frame. Reused
+/// by analogy, not a new threshold: `pipeline::HOLD_BOUND` limits how old
+/// a frame sent late or again may be, after which the output loop has sent
+/// the neutral frame or nothing; here it bounds the wait for a neutral
+/// frame to be taken.
+const GONE_STOP_AFTER: Duration = pipeline::HOLD_BOUND;
+
 /// How long a loop started or kept for a reader may feed Garim Camera
 /// nothing before it is released: from the start's return, or from the
 /// first turn that found it not feeding after it fed. A STAND-IN: the one
@@ -1930,6 +1938,8 @@ struct Current {
     /// outdated choice, wanted by the shown window only, with a known count
     /// of no reader (`outdated_wait_over`); `None` otherwise.
     no_reader_since: Option<Instant>,
+    /// The first turn that read `Status::detector_gone` on this loop.
+    detector_gone_since: Option<Instant>,
 }
 
 /// What one turn read under the lock.
@@ -2190,15 +2200,16 @@ fn look_at_running(
     };
     let status = running.handle.status();
     remember_published(shared, &status);
-    if !status.running {
-        return (
-            false,
-            Some(ended_by_itself(shared, running, &status, look, count)),
-        );
-    }
+    let running = match end_if_over(shared, running, &status, look, count) {
+        Ok(running) => running,
+        Err(ended) => return (false, Some(ended)),
+    };
     let (mut running, kept) = match kept_by_a_reader(shared, running, look, count, turn.timing) {
         Ok(kept) => kept,
-        Err(released) => return (false, Some(released)),
+        Err(released) => {
+            let ended = released_or_gone(shared, released, status.detector_gone, look);
+            return (false, Some(ended));
+        }
     };
     let waits = !kept && waits_now(shared, running.signals.as_ref(), look, count);
     let waited = outdated_wait_over(
@@ -2283,19 +2294,85 @@ fn waits_now(
     }
 }
 
-/// Stops a loop that ended by itself and records it as failed with the
-/// counts of this turn's look; writes the view's copy of a count the source
-/// answered. Returns the failure.
-fn ended_by_itself(
+/// `Err` with the record when `running` is over on this turn, stopped and
+/// recorded as ended by itself: its output thread ended (why: the
+/// detector's error when the detector was given up, else
+/// [`died_because`]), or its detector was given up and the stop is due
+/// ([`gone_stop_due`], timed from the first turn that saw it). Else the
+/// loop, which runs on.
+fn end_if_over(
     shared: &Shared,
-    running: Current,
+    mut running: Current,
     status: &Status,
     look: &Look,
     count: Option<ReaderCount>,
+) -> Result<Current, Failed> {
+    let error = if !status.running {
+        tracing::warn!("the frame loop ended by itself");
+        match status.detector_gone {
+            Some(error) => error,
+            None => died_because(status),
+        }
+    } else if let Some(error) = status.detector_gone {
+        let since = *running.detector_gone_since.get_or_insert(look.now);
+        if !gone_stop_due(status.published, since, look.now) {
+            return Ok(running);
+        }
+        tracing::warn!("the detector failed for good; the frame loop is stopped");
+        error
+    } else {
+        return Ok(running);
+    };
+    Err(ended_by_itself(shared, running, error, look, count))
+}
+
+/// Whether a loop whose detector was given up, first seen so at `since`,
+/// is stopped at `now`: once the last frame a reader took is the neutral
+/// frame (so no reader is left on a frame from before the failure; with
+/// the detector gone every later plan is neutral), or, when nothing is
+/// being taken, [`GONE_STOP_AFTER`] after `since`. Pure.
+pub(crate) fn gone_stop_due(published: Option<PolicyOutput>, since: Instant, now: Instant) -> bool {
+    published == Some(PolicyOutput::Neutral)
+        || now.saturating_duration_since(since) >= GONE_STOP_AFTER
+}
+
+/// The record of a loop `reader_keeps` released (already stopped): as it
+/// is, unless its detector was given up, which is then recorded in its
+/// place as a loop that ended by itself with the detector's error, so no
+/// reader re-arms a loop whose detector is dead and the window names it.
+fn released_or_gone(
+    shared: &Shared,
+    released: Failed,
+    gone: Option<StageError>,
+    look: &Look,
 ) -> Failed {
-    tracing::warn!("the frame loop ended by itself");
+    let Some(error) = gone else {
+        return released;
+    };
+    tracing::warn!("the detector failed for good; the frame loop is stopped");
+    failed(
+        shared,
+        error,
+        look.demand_epoch,
+        Ended::ByItself,
+        look.retries,
+        None,
+        None,
+    )
+}
+
+/// Stops a loop that ended by itself (or whose detector was given up) and
+/// records it as failed with `error` and the counts of this turn's look;
+/// writes the view's copy of a count the source answered. Returns the
+/// failure.
+fn ended_by_itself(
+    shared: &Shared,
+    running: Current,
+    error: StageError,
+    look: &Look,
+    count: Option<ReaderCount>,
+) -> Failed {
     stop(shared, running);
-    let error = died_because(status);
     // No start returned, so the access the last one read stands.
     let failed = failed(
         shared,
@@ -2667,6 +2744,7 @@ fn publish(
         not_feeding_since: Some(returned),
         started_on,
         no_reader_since: None,
+        detector_gone_since: None,
     }
 }
 
@@ -2688,6 +2766,7 @@ fn stop(shared: &Shared, running: Current) {
         not_feeding_since: _,
         started_on: _,
         no_reader_since: _,
+        detector_gone_since: _,
     } = running;
     let (reader, kept_stopper, kept_signals, reopening) = {
         let mut state = shared.lock();
@@ -2803,6 +2882,32 @@ mod tests {
 
     fn base() -> Instant {
         Instant::now()
+    }
+
+    /// A neutral frame taken: due at once. Any other policy, or none: due
+    /// only once `GONE_STOP_AFTER` has passed since the keeper first saw
+    /// the detector gone.
+    #[test]
+    fn gone_stop_due_table() {
+        let since = base();
+        let just_short = since + GONE_STOP_AFTER - Duration::from_millis(1);
+        let at_bound = since + GONE_STOP_AFTER;
+        assert_eq!(GONE_STOP_AFTER, Duration::from_secs(1));
+        assert!(gone_stop_due(Some(PolicyOutput::Neutral), since, since));
+        let others = [
+            None,
+            Some(PolicyOutput::Covered),
+            Some(PolicyOutput::Holding),
+            Some(PolicyOutput::NoPerson),
+        ];
+        for published in others {
+            assert!(!gone_stop_due(published, since, since), "{published:?}");
+            assert!(
+                !gone_stop_due(published, since, just_short),
+                "{published:?}"
+            );
+            assert!(gone_stop_due(published, since, at_bound), "{published:?}");
+        }
     }
 
     /// The keeper holds no number for the reader's wait: a keeper built with

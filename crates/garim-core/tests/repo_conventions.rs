@@ -2025,3 +2025,239 @@ fn only_read_hands_bytes_to_the_parser() -> Result<(), Box<dyn std::error::Error
     );
     Ok(())
 }
+
+/// The tag guard's code lines, comments dropped and indentation trimmed:
+/// the `tag` job's copy and the image job's copy must each be exactly this,
+/// so neither can be weakened alone, nor both the same way.
+const GUARD_STEP_CODE: [&str; 8] = [
+    "- name: the tag is the workspace's version",
+    "if: github.event_name == 'push'",
+    "run: |",
+    "version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)",
+    r#"if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then"#,
+    r#"echo "::error::the tag $GITHUB_REF_NAME is not v$version (the workspace's version)""#,
+    "exit 1",
+    "fi",
+];
+
+/// A job's key without its colon.
+fn job_key<'a>(job: &[&'a str]) -> &'a str {
+    let code = code_of(job[0]);
+    code.strip_suffix(':').unwrap_or(code)
+}
+
+fn is_job_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The jobs a job's job-level `needs:` names, in the forms `needs: x`,
+/// `needs: [a, b]` and a block list deeper than the key; `None` for any
+/// other form. A job without `needs:` needs nothing.
+fn job_needs<'a>(job: &[&'a str], at: usize) -> Option<Vec<&'a str>> {
+    let Some(key) = keys_at(job, at + 2)
+        .into_iter()
+        .find(|k| k.starts_with("needs:"))
+    else {
+        return Some(Vec::new());
+    };
+    let value = key["needs:".len()..].trim();
+    let names: Vec<&str> = if value.is_empty() {
+        let items = child(job, at + 2, "needs:")?;
+        items[1..]
+            .iter()
+            .filter(|l| is_code(l))
+            .map(|l| code_of(l).strip_prefix("- ").map(str::trim))
+            .collect::<Option<_>>()?
+    } else if let Some(list) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        list.split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect()
+    } else {
+        vec![value]
+    };
+    (!names.is_empty() && names.iter().all(|n| is_job_name(n))).then_some(names)
+}
+
+/// Whether `job` is `tag` or needs, directly or through other jobs, `tag`.
+fn reaches_tag<'a>(
+    job: &'a str,
+    needs: &[(&'a str, Vec<&'a str>)],
+    visited: &mut Vec<&'a str>,
+) -> bool {
+    if job == "tag" {
+        return true;
+    }
+    if visited.contains(&job) {
+        return false;
+    }
+    visited.push(job);
+    needs
+        .iter()
+        .find(|(j, _)| *j == job)
+        .is_some_and(|(_, names)| names.iter().any(|n| reaches_tag(n, needs, visited)))
+}
+
+/// What in `release.yml` would let a tag that is not the workspace's
+/// version build something or make a draft: the job `tag` missing or able
+/// to be skipped or to fail unseen, its guard step or the image job's not
+/// exactly [`GUARD_STEP_CODE`], or another job that does not need `tag`
+/// (directly or through jobs that do) or has a job-level `if:` other than
+/// [`PUBLISH_IF`] (one with `always()` would run after `tag` failed).
+fn tag_guard_problems(workflow: &str) -> Vec<String> {
+    let workflow = workflow.replace("\r\n", "\n");
+    let lines: Vec<&str> = workflow.lines().collect();
+    let jobs = workflow_jobs(&lines);
+    let mut problems = Vec::new();
+    match jobs.iter().find(|(_, j)| job_key(j) == "tag") {
+        None => problems.push("no job has the key `tag`".to_owned()),
+        Some((at, job)) => problems.extend(
+            keys_at(job, at + 2)
+                .into_iter()
+                .filter(|k| skips(k))
+                .map(|k| format!("the job `tag` has `{k}`")),
+        ),
+    }
+    for which in ["tag", "macos-dmg"] {
+        let guards: Vec<Vec<&str>> = jobs
+            .iter()
+            .filter(|(_, j)| job_key(j) == which)
+            .flat_map(|(at, j)| job_steps(j, *at))
+            .filter(|s| step_keys(s).contains(&GUARD_STEP))
+            .map(|s| {
+                s.iter()
+                    .filter(|l| is_code(l))
+                    .map(|l| code_of(l))
+                    .collect()
+            })
+            .collect();
+        match &guards[..] {
+            [guard] if guard[..] == GUARD_STEP_CODE => {}
+            [guard] => problems.push(format!(
+                "the guard step of `{which}` is {guard:?}, not the guard's code {GUARD_STEP_CODE:?}"
+            )),
+            _ => problems.push(format!(
+                "the job `{which}` has {} guard steps, not one",
+                guards.len()
+            )),
+        }
+    }
+    let mut needs = Vec::new();
+    for (at, job) in &jobs {
+        match job_needs(job, *at) {
+            Some(names) => needs.push((job_key(job), names)),
+            None => problems.push(format!(
+                "the job `{}` has needs in a form this test does not read",
+                job_key(job)
+            )),
+        }
+    }
+    for (at, job) in &jobs {
+        let key = job_key(job);
+        if key == "tag" {
+            continue;
+        }
+        if !reaches_tag(key, &needs, &mut Vec::new()) {
+            problems.push(format!(
+                "the job `{key}` does not reach tag through `needs:`"
+            ));
+        }
+        for found in keys_at(job, at + 2)
+            .into_iter()
+            .filter(|k| k.starts_with("if:"))
+        {
+            if found != PUBLISH_IF {
+                problems.push(format!(
+                    "the job `{key}` has the job-level `{found}`, not none or `{PUBLISH_IF}`"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// A tag that is not the workspace's version builds nothing and makes no
+/// draft: the first job `tag` checks it, and every other job needs it.
+#[test]
+fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let problems = tag_guard_problems(&workflow);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let guard: String = GUARD_STEP_CODE
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            format!(
+                "{}{l}\n",
+                " ".repeat([6, 8, 8].get(i).copied().unwrap_or(10))
+            )
+        })
+        .collect();
+    let file = |tag_keys: &str, build_keys: &str, tag_guard: &str, image_guard: &str| {
+        format!(
+            "jobs:\n  tag:\n    name: tag check\n{tag_keys}    steps:\n      - uses: actions/checkout@v7\n{tag_guard}  build:\n{build_keys}    steps:\n      - name: win\n        if: runner.os == 'Windows'\n        run: true\n  macos-dmg:\n    needs: tag\n    steps:\n{image_guard}  publish:\n    needs: build\n    {PUBLISH_IF}\n    steps:\n      - run: true\n"
+        )
+    };
+    let needs = "    needs: tag\n";
+    let ok = |build_keys: &str| file("", build_keys, &guard, &guard);
+    let commented = guard
+        .replacen("        if:", "        # a note\n        if:", 1)
+        .replace("          exit 1", "          # stop\n          exit 1");
+    let passing = [
+        ok(needs),
+        file("", needs, &commented, &guard),
+        ok("    needs: [tag]\n"),
+        ok("    needs: [ tag, tag ]\n"),
+        ok("    needs:\n      - tag\n"),
+    ];
+    let weak = "not the guard's code";
+    let exit_0 = guard.replace("exit 1", "exit 0");
+    let or_true = guard.replace("Cargo.toml)", "Cargo.toml) || true");
+    let unreached = "the job `build` does not reach tag";
+    let failing = [
+        (file("", needs, &guard, &exit_0), weak),
+        (file("", needs, &exit_0, &guard), "the guard step of `tag`"),
+        (file("", needs, &or_true, &or_true), weak),
+        (
+            ok(needs).replace("  tag:\n", "  check:\n"),
+            "no job has the key `tag`",
+        ),
+        (ok(""), unreached),
+        (ok("    needs: nothing\n"), unreached),
+        (
+            ok("    needs: \"tag\"\n"),
+            "`build` has needs in a form this test does not read",
+        ),
+        (ok("    needs: publish\n"), unreached),
+        (
+            ok(&format!("{needs}    if: always()\n")),
+            "the job-level `if: always()`",
+        ),
+        (
+            ok(&format!("{needs}    if: Always()\n")),
+            "the job-level `if: Always()`",
+        ),
+        (
+            ok(&format!("{needs}    if: success() || true\n")),
+            "the job-level `if: success() || true`",
+        ),
+        (
+            file("    continue-on-error: true\n", needs, &guard, &guard),
+            "the job `tag` has `continue-on-error: true`",
+        ),
+        (
+            file("    if: false\n", needs, &guard, &guard),
+            "the job `tag` has `if: false`",
+        ),
+        (
+            file("", needs, &guard, ""),
+            "the job `macos-dmg` has 0 guard steps",
+        ),
+    ];
+    assert_cases(tag_guard_problems, &passing, &failing);
+    Ok(())
+}
