@@ -80,7 +80,9 @@ reason under "Setup starts no program"; put to them). What the installer does:
   `runtime-missing`, `downgrade`, `in-use`) in a log the caller asked for;
   1 on the wrong machine; 4 or 5 for a failure while installing. No log
   unless asked. A silent run is `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-  /LOG="<path>"`. The uninstaller's exit codes are the engine's.
+  /LOG="<path>"`. The uninstaller's exit codes are the engine's, and it
+  returns before its copy in the temporary directory has finished removing
+  files (Inno Setup's help), so its exit does not mean done.
 - **Unsigned for the first release unless the guest rows change that**
   (maintainer: see what Smart App Control blocks, then decide). ADR-0003
   and ADR-0019's Authenticode sentence are amended when that is decided.
