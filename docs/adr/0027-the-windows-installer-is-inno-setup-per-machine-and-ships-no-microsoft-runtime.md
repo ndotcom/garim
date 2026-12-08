@@ -155,5 +155,7 @@ re-read. FSF: https://www.gnu.org/licenses/gpl-faq.html#GPLCompatInstaller
 and its licence list (MS-RL). Measured in the Windows 11 ARM64 guest: Edge
 and Chrome hold the filter until their last window closes; the runtime key
 in both views; the linker version. Relates to ADR-0003, ADR-0009, ADR-0010
-(Setup opens no connection), ADR-0019, ADR-0021. Minimums: Windows 10 22H2
-on x64, stated as untested there; build 22000 on ARM.
+(Setup opens no connection), ADR-0019, ADR-0021. Minimums: on x64 Windows
+10 build 19044 (21H2, which is also LTSC 2021, supported by Microsoft
+until 2027; 22H2 is 19045), stated as untested on Windows 10; build 22000
+on ARM.
