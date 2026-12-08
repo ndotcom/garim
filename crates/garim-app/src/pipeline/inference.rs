@@ -49,6 +49,25 @@ const POSE_RETRY: StageError = StageError {
     recovery: Recovery::Retry,
 };
 
+/// The detector is given up after this many frames in a row on which it
+/// was asked to detect and did not: Jitsi Meet's bound for an inference
+/// that keeps failing.
+///
+/// Two stated limits. The bound is a number of frames, so the time it takes
+/// depends on the camera's rate: about one second at 30 frames a second,
+/// longer on a slower camera. And a run that fails `Fatal` (a frame size
+/// the model refuses, which the start's check catches before a camera
+/// opens) stays failed, with every frame neutral, without being given up,
+/// so the keeper does not stop that loop.
+const GIVE_UP_AFTER_FRAMES: u8 = 30;
+
+/// What a panic inside the detector's run counts as; the panic itself
+/// carries no error.
+const DETECT_PANICKED: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Fatal,
+};
+
 /// `garim-core` exports no zero point; the points are zeroed with this.
 const ZERO_POINT: MeshPoint = MeshPoint {
     x: 0.0,
@@ -155,6 +174,18 @@ struct Stages<D, F, L, G, M> {
     /// `Fatal`, or of the last `Restart` from `detect`: no detector is
     /// built until a capture timeout of capture time has passed since.
     backoff: Option<(CaptureTime, StageError)>,
+    /// Frames in a row on which the detector was asked to detect and did
+    /// not (a failed or backed-off build, a failed run, a panic in its
+    /// run), saturating at `GIVE_UP_AFTER_FRAMES`; a run that succeeds
+    /// clears it.
+    detect_failures: u8,
+    /// The detector's run is in progress: a panic that finds it set was the
+    /// detector's. Taken by `restart`, as `Following::at_work` is.
+    detecting: bool,
+    /// The detector was given up for this loop, with the error in `fatal`:
+    /// its build failed `Fatal`, or it failed on `GIVE_UP_AFTER_FRAMES`
+    /// frames in a row. Never cleared.
+    for_good: bool,
     tracker: FaceTracker,
     policy: CoverPolicy,
     landmarks: LandmarkStage<L, G>,
@@ -258,7 +289,16 @@ fn run_stages<D, F, L, G, M>(
         // Read after the frame's plan: a frame off the style was forgiven
         // in it and says false.
         let masks_unavailable = stages.landmarks.closed;
-        plan = hand_over(context, next, plan, inference, settings, masks_unavailable);
+        let detector_gone = stages.fatal.filter(|_| stages.for_good);
+        plan = hand_over(
+            context,
+            next,
+            plan,
+            inference,
+            settings,
+            masks_unavailable,
+            detector_gone,
+        );
         if pause {
             // No busy loop on a closed or failing camera; `stop` ends it.
             shared.pause(context.limits.capture_timeout);
@@ -270,7 +310,8 @@ fn run_stages<D, F, L, G, M>(
 /// Puts the frame (or its error) with its plan, the settings it was made
 /// under, the current epoch and whether the landmark stage is closed for
 /// it in the mailbox, reports it, and returns the plan the inference
-/// thread holds next.
+/// thread holds next. `detector_gone` is written to the status when it is
+/// `Some`, in the same update as the inference state.
 fn hand_over(
     context: &Context,
     next: Result<PooledFrame, StageError>,
@@ -278,6 +319,7 @@ fn hand_over(
     inference: Option<InferenceState>,
     settings: Settings,
     masks_unavailable: bool,
+    detector_gone: Option<StageError>,
 ) -> CoverPlan {
     let captured = match &next {
         Ok(frame) => frame.stamp().time(),
@@ -303,6 +345,9 @@ fn hand_over(
         }
         if let Some(state) = inference {
             status.inference = state;
+        }
+        if detector_gone.is_some() {
+            status.detector_gone = detector_gone;
         }
         status.dropped_pairs += u64::from(returned.displaced);
     });
@@ -348,6 +393,9 @@ where
             detector: None,
             fatal: None,
             backoff: None,
+            detect_failures: 0,
+            detecting: false,
+            for_good: false,
             tracker: FaceTracker::new(),
             policy: CoverPolicy::new(),
             landmarks: LandmarkStage::new(make_landmarker),
@@ -442,8 +490,12 @@ where
         };
         let timeout = context.limits.capture_timeout;
         let view = frame.frame();
-        match detector.detect(&view) {
+        self.detecting = true;
+        let detected = detector.detect(&view);
+        self.detecting = false;
+        match detected {
             Ok(detections) => {
+                self.detect_failures = 0;
                 // Skipped after a detect error (roadmap, section 9, A2): a missed frame
                 // only lengthens a held track's time.
                 let tracks = self.tracker.update(stamp, detections);
@@ -500,15 +552,46 @@ where
         }
     }
 
-    /// Builds the detector if there is none and building is allowed now.
+    /// Builds the detector if there is none and building is allowed now. A
+    /// build that fails `Fatal` gives the detector up at once; any other
+    /// failed build, and a frame the back-off refuses a build, is one of
+    /// its failed frames.
     fn ensure_detector(&mut self, now: CaptureTime, wait: Duration) -> Result<(), StageError> {
         if let Some(error) = self.fatal {
             return Err(error);
         }
         if self.detector.is_none() {
-            self.detector = Some(self.build(now, wait)?);
+            match self.build(now, wait) {
+                Ok(detector) => self.detector = Some(detector),
+                Err(error) => {
+                    if error.recovery == Recovery::Fatal {
+                        self.for_good = true;
+                    } else {
+                        self.detect_failed(error);
+                    }
+                    return Err(error);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Counts a frame on which the detector did not detect, and gives it up
+    /// with `error` when that frame is the `GIVE_UP_AFTER_FRAMES`-th in a
+    /// row: it is dropped and never built again in this loop. Returns
+    /// whether it gave up.
+    fn detect_failed(&mut self, error: StageError) -> bool {
+        self.detect_failures = self
+            .detect_failures
+            .saturating_add(1)
+            .min(GIVE_UP_AFTER_FRAMES);
+        if self.detect_failures < GIVE_UP_AFTER_FRAMES {
+            return false;
+        }
+        self.detector = None;
+        self.fatal = Some(error);
+        self.for_good = true;
+        true
     }
 
     /// Builds the detector, unless `wait` of capture time has not passed
@@ -541,24 +624,32 @@ where
     /// Drops the detector after a `Restart` or `Fatal` error. After a
     /// `Restart` the next one is built only a capture timeout of capture
     /// time later, as after a failed build, so a detector that fails every
-    /// run is not rebuilt on every frame.
+    /// run is not rebuilt on every frame. Every error of stage `Detect` but
+    /// `Fatal` is one of the detector's failed frames; the one that gives it up reports
+    /// `Failed`, so the status never says `Running` beside a detector given
+    /// up. A `Fatal` run is `Failed` and is not given up for good.
     fn after_detect_error(&mut self, error: StageError, now: CaptureTime) -> InferenceState {
         match error.recovery {
             Recovery::Fatal => {
                 self.detector = None;
                 self.fatal = Some(error);
-                InferenceState::Failed(error)
+                return InferenceState::Failed(error);
             }
             Recovery::Restart => {
                 self.detector = None;
                 // Not a new threshold: the capture timeout is the one retry
                 // period the pipeline has, set with the limits by the caller.
                 self.backoff = Some((now, error));
-                InferenceState::Running
             }
-            Recovery::Retry | Recovery::WaitForUser | Recovery::WaitForDevice => {
-                InferenceState::Running
-            }
+            Recovery::Retry | Recovery::WaitForUser | Recovery::WaitForDevice => {}
+        }
+        // The count means "asked to detect and did not": a detector that
+        // reports an error of another stage is not counted as failing (the
+        // real detector reports only `Detect`).
+        if error.stage == Stage::Detect && self.detect_failed(error) {
+            InferenceState::Failed(error)
+        } else {
+            InferenceState::Running
         }
     }
 
@@ -566,8 +657,12 @@ where
     /// error): every stage made again (the detector on the next frame) and
     /// the plan in hand reset to neutral. A panic in the landmarker's
     /// factory, in a landmark run or in the gate's call is one of the
-    /// stage's counted failures.
+    /// stage's counted failures; a panic in the detector's run is one of
+    /// the detector's failed frames.
     fn restart(&mut self, plan: &mut CoverPlan, at: Option<CaptureTime>) {
+        if mem::take(&mut self.detecting) {
+            self.detect_failed(DETECT_PANICKED);
+        }
         self.detector = None;
         // Its closed flag, back-off and failures are kept, as the
         // detector's fatal error and back-off are.
@@ -949,9 +1044,10 @@ fn answers<M: MaskGate>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::mem;
     use std::num::NonZeroU8;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -968,8 +1064,9 @@ mod tests {
     use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
     use super::{
-        Failures, GIVE_UP_AFTER, LandmarkStage, POSE_RETRY, Points, Ready, STABLE_FRAMES, Stages,
-        ZERO_POINT, answers, hand_over, must_clear, run_stages, tracks_for,
+        DETECT_PANICKED, Failures, GIVE_UP_AFTER, GIVE_UP_AFTER_FRAMES, LandmarkStage, POSE_RETRY,
+        Points, Ready, STABLE_FRAMES, Stages, ZERO_POINT, answers, hand_over, must_clear,
+        run_stages, tracks_for,
     };
     use crate::pipeline::handoff::Slot;
     use crate::pipeline::{
@@ -1019,6 +1116,7 @@ mod tests {
             None,
             planned,
             false,
+            None,
         );
         let stop = AtomicBool::new(false);
         let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
@@ -1033,7 +1131,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut plan = CoverPlan::new();
         for closed in [true, false] {
-            plan = hand_over(&context, Err(timeout), plan, None, settings(), closed);
+            plan = hand_over(&context, Err(timeout), plan, None, settings(), closed, None);
             let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
             assert_eq!(pair.masks_unavailable, closed);
             context.shared.slot.shelve(pair.plan);
@@ -1049,19 +1147,35 @@ mod tests {
         let mut plan = CoverPlan::new();
         let timeout = StageError::capture(CaptureErrorKind::Timeout);
         assert_eq!(timeout.recovery, Recovery::Retry);
-        plan = hand_over(&context, Err(timeout), plan, None, settings(), false);
+        plan = hand_over(&context, Err(timeout), plan, None, settings(), false, None);
         assert_eq!(counted(&context), 1);
         let escalated = StageError {
             stage: Stage::Capture(CaptureErrorKind::Timeout),
             recovery: Recovery::Restart,
         };
-        plan = hand_over(&context, Err(escalated), plan, None, settings(), false);
+        plan = hand_over(
+            &context,
+            Err(escalated),
+            plan,
+            None,
+            settings(),
+            false,
+            None,
+        );
         assert_eq!(counted(&context), 2);
         let not_found = StageError::capture(CaptureErrorKind::NotFound);
-        plan = hand_over(&context, Err(not_found), plan, None, settings(), false);
+        plan = hand_over(
+            &context,
+            Err(not_found),
+            plan,
+            None,
+            settings(),
+            false,
+            None,
+        );
         assert_eq!(counted(&context), 2);
         let other = StageError::capture(CaptureErrorKind::Other);
-        plan = hand_over(&context, Err(other), plan, None, settings(), false);
+        plan = hand_over(&context, Err(other), plan, None, settings(), false, None);
         assert_eq!(counted(&context), 2);
 
         let capture = FakeCapture::new();
@@ -1073,7 +1187,7 @@ mod tests {
         );
         let frame = receivers[0].next_frame(Duration::from_secs(1));
         assert!(frame.is_ok());
-        let _plan = hand_over(&context, frame, plan, None, settings(), false);
+        let _plan = hand_over(&context, frame, plan, None, settings(), false, None);
         assert_eq!(counted(&context), 2);
     }
 
@@ -2202,5 +2316,302 @@ mod tests {
         assert!(!landmarks.following.holds);
         let points = landmarks.points.iter().flatten();
         assert!(points.copied().all(|point| point == ZERO_POINT));
+    }
+
+    // The detector given up for good.
+
+    const DETECT_RETRY: StageError = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    const DETECT_RESTART: StageError = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Restart,
+    };
+    const DETECT_FATAL: StageError = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Fatal,
+    };
+
+    /// What a scripted detector does on its runs.
+    #[derive(Clone, Copy, Debug)]
+    enum Run {
+        /// Succeeds, finding no face.
+        Find,
+        /// Succeeds, finding face 1.
+        Face,
+        Fail(StageError),
+        Panic,
+    }
+
+    /// A detector that does what the rig's script says on every run, with
+    /// face 1's detection for `Run::Face`.
+    struct Scripted(Rc<Cell<Run>>, Vec<Detection>);
+
+    impl Detect for Scripted {
+        fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+            match self.0.get() {
+                Run::Find => Ok(&[]),
+                Run::Face => Ok(&self.1),
+                Run::Fail(error) => Err(error),
+                Run::Panic => panic!("scripted detector panic"),
+            }
+        }
+    }
+
+    type MakeScripted = Box<dyn FnMut() -> Result<Scripted, StageError>>;
+
+    /// Stages with a scripted detector, fed frames 33 ms apart from a
+    /// bench's camera inside the loop's `catch`, with its `restart` after a
+    /// panic. The capture timeout (the back-off) is the bench's 100 ms.
+    struct Rig {
+        bench: Bench,
+        stages: Stages<Scripted, MakeScripted, Marks, MakeMarks, Verdicts>,
+        run: Rc<Cell<Run>>,
+        /// Builds the factory was asked for.
+        builds: Rc<Cell<u32>>,
+        /// `Some`: every build fails with it.
+        refuse: Rc<Cell<Option<StageError>>>,
+        millis: u64,
+    }
+
+    impl Rig {
+        /// A rig whose detector fails every run with `DETECT_RETRY`.
+        fn new() -> Rig {
+            let run = Rc::new(Cell::new(Run::Fail(DETECT_RETRY)));
+            let builds = Rc::new(Cell::new(0));
+            let refuse = Rc::new(Cell::new(None));
+            let make: MakeScripted = {
+                let (run, builds, refuse) = (run.clone(), builds.clone(), refuse.clone());
+                Box::new(move || {
+                    builds.set(builds.get() + 1);
+                    match refuse.get() {
+                        Some(error) => Err(error),
+                        None => Ok(Scripted(run.clone(), vec![detection(face(FACE_1))])),
+                    }
+                })
+            };
+            let make_marks: MakeMarks = || Ok(Marks::default());
+            Rig {
+                bench: Bench::new(),
+                stages: Stages::new(make, make_marks, Verdicts::default()),
+                run,
+                builds,
+                refuse,
+                millis: 0,
+            }
+        }
+
+        /// Plans the next frame; `None` when it panicked (and was restarted).
+        fn frame(&mut self) -> Option<super::InferenceState> {
+            let millis = self.millis;
+            self.millis += 33;
+            let bench = &mut self.bench;
+            bench.camera.deliver(&bench.picture.picture(), at(millis));
+            let next = bench.receiver.next_frame(Duration::from_secs(1));
+            assert!(next.is_ok());
+            let stages = &mut self.stages;
+            let (context, settings, plan) = (&bench.context, bench.settings, &mut bench.plan);
+            let planned = catch(|| stages.plan(context, settings, &next, plan));
+            if planned.is_none() {
+                drop(next);
+                stages.restart(plan, Some(at(millis)));
+            }
+            planned.flatten()
+        }
+
+        /// Plans `n` frames running `run`; returns the last one's state.
+        fn frames(&mut self, n: usize, run: Run) -> Option<super::InferenceState> {
+            self.run.set(run);
+            (0..n).fold(None, |_, _| self.frame())
+        }
+
+        fn error(&mut self, error: StageError) {
+            let bench = &mut self.bench;
+            let (context, settings) = (&bench.context, bench.settings);
+            self.stages
+                .plan(context, settings, &Err(error), &mut bench.plan);
+        }
+
+        fn given_up(&self) -> bool {
+            self.stages.for_good
+        }
+    }
+
+    #[test]
+    fn thirty_failed_frames_in_a_row_give_the_detector_up() {
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Fail(DETECT_RETRY));
+        assert!(!rig.given_up(), "given up after 29");
+        rig.frames(1, Run::Fail(DETECT_RETRY));
+        assert!(rig.given_up(), "not given up after 30");
+        assert_eq!(rig.stages.fatal, Some(DETECT_RETRY));
+        assert!(rig.stages.detector.is_none());
+        assert_eq!(GIVE_UP_AFTER_FRAMES, 30);
+    }
+
+    #[test]
+    fn the_thirtieth_failure_reports_failed_not_running() {
+        let mut rig = Rig::new();
+        let after_29 = rig.frames(29, Run::Fail(DETECT_RETRY));
+        assert_eq!(after_29, Some(super::InferenceState::Running));
+        let failed = Some(super::InferenceState::Failed(DETECT_RETRY));
+        assert_eq!(rig.frames(1, Run::Fail(DETECT_RETRY)), failed);
+        // Every later frame says so too, and is neutral.
+        assert_eq!(rig.frames(5, Run::Find), failed);
+        assert_eq!(rig.bench.plan.policy(), PolicyOutput::Neutral);
+    }
+
+    #[test]
+    fn a_success_after_twenty_nine_failures_starts_the_count_again() {
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Fail(DETECT_RETRY));
+        rig.frames(1, Run::Find);
+        rig.frames(29, Run::Fail(DETECT_RETRY));
+        assert!(!rig.given_up());
+        rig.frames(1, Run::Fail(DETECT_RETRY));
+        assert!(rig.given_up());
+    }
+
+    #[test]
+    fn a_failed_build_gives_the_detector_up_at_once() {
+        let mut rig = Rig::new();
+        rig.refuse.set(Some(DETECT_FATAL));
+        let state = rig.frame();
+        assert_eq!(state, Some(super::InferenceState::Failed(DETECT_FATAL)));
+        assert!(rig.given_up());
+        assert_eq!(rig.stages.fatal, Some(DETECT_FATAL));
+    }
+
+    #[test]
+    fn a_fatal_run_is_failed_but_not_given_up() {
+        let mut rig = Rig::new();
+        let state = rig.frames(1, Run::Fail(DETECT_FATAL));
+        assert_eq!(state, Some(super::InferenceState::Failed(DETECT_FATAL)));
+        rig.frames(40, Run::Fail(DETECT_RETRY));
+        assert!(!rig.given_up());
+        assert_eq!(rig.builds.get(), 1, "built again after a fatal run");
+    }
+
+    #[test]
+    fn backoff_frames_count_as_failed_frames() {
+        // Frames 33 ms apart, a back-off of 100 ms: a build on frames 1, 5,
+        // 9 ... 29, each run `Restart`, the frames between them backing off.
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Fail(DETECT_RESTART));
+        assert!(!rig.given_up());
+        rig.frames(1, Run::Fail(DETECT_RESTART));
+        assert!(rig.given_up());
+        assert_eq!(rig.builds.get(), 8);
+        rig.frames(10, Run::Fail(DETECT_RESTART));
+        assert_eq!(rig.builds.get(), 8, "built after it was given up");
+    }
+
+    #[test]
+    fn a_panic_in_the_detector_counts_and_one_elsewhere_does_not() {
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Panic);
+        assert_eq!(rig.stages.detect_failures, 29);
+        assert!(!rig.given_up());
+        // A panic in the landmarker's factory, before the detector runs.
+        rig.bench.settings.render.mask_hold = true;
+        rig.bench.settings.render.style = CoverStyle::Mask;
+        rig.stages.landmarks.make = || panic!("scripted panic in the factory");
+        assert_eq!(rig.frames(1, Run::Find), None, "no panic");
+        assert!(!rig.given_up(), "a panic outside the detector counted");
+        assert_eq!(rig.stages.detect_failures, 29);
+        assert!(!rig.stages.detecting);
+        rig.bench.settings = settings();
+        rig.frames(1, Run::Find);
+        assert_eq!(
+            rig.stages.detect_failures, 0,
+            "a success did not reset the count"
+        );
+        rig.frames(30, Run::Panic);
+        assert!(rig.given_up());
+        assert_eq!(rig.stages.fatal, Some(DETECT_PANICKED));
+    }
+
+    #[test]
+    fn capture_errors_do_not_count_or_reset() {
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Fail(DETECT_RETRY));
+        for _ in 0..20 {
+            rig.error(StageError::capture(CaptureErrorKind::Timeout));
+            rig.error(StageError::capture(CaptureErrorKind::NotFound));
+        }
+        assert!(!rig.given_up());
+        assert_eq!(rig.stages.detect_failures, 29);
+        rig.frames(1, Run::Fail(DETECT_RETRY));
+        assert!(rig.given_up());
+    }
+
+    #[test]
+    fn frames_of_another_size_do_not_count_or_reset() {
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Fail(DETECT_RETRY));
+        let size = rig.bench.context.size;
+        rig.bench.context.size = FrameSize::new(64, 36).unwrap();
+        rig.frames(40, Run::Find);
+        rig.bench.context.size = size;
+        assert!(!rig.given_up());
+        assert_eq!(rig.stages.detect_failures, 29);
+        rig.frames(1, Run::Fail(DETECT_RETRY));
+        assert!(rig.given_up());
+    }
+
+    #[test]
+    fn landmark_failures_do_not_count() {
+        let mut rig = Rig::new();
+        rig.frames(29, Run::Fail(DETECT_RETRY));
+        rig.bench.settings.render.mask_hold = true;
+        rig.bench.settings.render.style = CoverStyle::Mask;
+        rig.stages.landmarks.make = || Err(POSE_RESTART);
+        let state = rig.frames(1, Run::Find);
+        assert_eq!(state, Some(super::InferenceState::Running), "not FailedNow");
+        assert!(rig.stages.landmarks.closed, "premise: the build failed");
+        assert!(!rig.given_up());
+        assert_eq!(rig.stages.detect_failures, 29);
+    }
+
+    /// A detector that reports an error of another stage than `Detect` is
+    /// not counted as failing (the real detector reports only `Detect`): it
+    /// neither counts nor resets, and a success after it plans as before.
+    #[test]
+    fn errors_of_another_stage_never_give_the_detector_up() {
+        let track_retry = StageError {
+            stage: Stage::Track,
+            recovery: Recovery::Retry,
+        };
+        let mut rig = Rig::new();
+        let state = rig.frames(40, Run::Fail(track_retry));
+        assert_eq!(state, Some(super::InferenceState::Running));
+        assert!(!rig.given_up());
+        assert_eq!(rig.stages.fatal, None);
+        assert_eq!(rig.stages.fatal.filter(|_| rig.stages.for_good), None);
+        // A face then: covered once the start-up window every error opens
+        // (one grace period) has passed, as after any error.
+        let grace = rig.bench.context.policy.grace_period().as_millis() as usize;
+        let state = rig.frames(grace / 33 + 2, Run::Face);
+        assert_eq!(state, Some(super::InferenceState::Running));
+        assert_eq!(rig.bench.plan.policy(), PolicyOutput::Covered);
+        assert_eq!(rig.stages.detect_failures, 0);
+        // Between two detector failures it neither resets nor counts.
+        rig.frames(28, Run::Fail(DETECT_RETRY));
+        rig.frames(5, Run::Fail(track_retry));
+        rig.frames(1, Run::Fail(DETECT_RETRY));
+        assert_eq!(rig.stages.detect_failures, 29);
+        assert!(!rig.given_up());
+    }
+
+    #[test]
+    fn a_given_up_detector_is_never_built_again() {
+        let mut rig = Rig::new();
+        rig.frames(30, Run::Fail(DETECT_RETRY));
+        assert!(rig.given_up());
+        let builds = rig.builds.get();
+        rig.frames(40, Run::Find);
+        assert_eq!(rig.builds.get(), builds);
+        assert!(rig.stages.detector.is_none());
     }
 }

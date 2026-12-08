@@ -43,6 +43,8 @@ state-strip-mask-unavailable = 마스크 방식을 쓸 수 없어서 얼굴을 �
 state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요
 state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요
 state-strip-stopped = 화면을 보내지 못하고 있어요
+# draft (detector given up): not yet confirmed by the maintainer
+state-strip-stopped-cannot-cover = 얼굴을 가릴 수 없어서 카메라를 껐어요
 state-strip-cannot-cover = 얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요
 state-strip-other-feeder = 다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요
 state-strip-not-feeding = Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요

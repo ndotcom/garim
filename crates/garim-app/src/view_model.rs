@@ -231,6 +231,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
     "state-strip-stopped",
+    "state-strip-stopped-cannot-cover",
     "state-strip-cannot-cover",
     "state-strip-other-feeder",
     "state-strip-not-feeding",
@@ -329,6 +330,11 @@ pub struct Facts {
     /// cases that have a row of their own; `None` for every other failed
     /// start and for a loop that ended by itself.
     pub start_failure: Option<StartFailure>,
+    /// The last loop ended by itself with an error of the detector's stage:
+    /// the keeper stopped it because its detector was given up (or its
+    /// output ended while the detector was failing), so faces could not be
+    /// covered and the camera is off.
+    pub stopped_on_detector: bool,
     /// The running loop's standing capture error is one the camera row
     /// names: busy, not found, or no usable picture
     /// ([`Facts::camera_silent`]).
@@ -1070,7 +1076,11 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
             strip: plain("state-strip-as-is-last-sent"),
         },
         Row::Stopped => Picture::Nothing {
-            strip: plain("state-strip-stopped"),
+            strip: plain(if facts.stopped_on_detector {
+                "state-strip-stopped-cannot-cover"
+            } else {
+                "state-strip-stopped"
+            }),
         },
         Row::Starting => Picture::Nothing { strip: None },
         // No frame is captured while the system asks, so no picture.
@@ -1527,6 +1537,7 @@ mod tests {
             garim_camera_app: Some(app("Zoom")),
             normal_camera_app: None,
             start_failure: None,
+            stopped_on_detector: false,
             camera_unavailable: false,
             camera_silent: false,
             can_reopen: false,
@@ -1638,6 +1649,11 @@ mod tests {
                 },
                 Facts {
                     liveness: Liveness::Stopped,
+                    ..base.clone()
+                },
+                Facts {
+                    liveness: Liveness::Stopped,
+                    stopped_on_detector: true,
                     ..base.clone()
                 },
                 Facts {
@@ -2025,6 +2041,44 @@ mod tests {
         assert_eq!(view(&input), expected);
     }
 
+    /// Only the strip changes: the row, its badge, tone and action are the
+    /// stopped row's.
+    #[test]
+    fn the_stopped_row_names_the_detector_when_it_stopped_the_loop() {
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..facts()
+        };
+        let on_detector = Facts {
+            stopped_on_detector: true,
+            ..stopped.clone()
+        };
+        let expected = StateView {
+            picture: nothing(Some("state-strip-stopped-cannot-cover")),
+            ..view(&stopped)
+        };
+        assert_eq!(view(&on_detector), expected);
+        assert_eq!(expected.row, Row::Stopped);
+    }
+
+    #[test]
+    fn the_stopped_row_keeps_its_strip_for_other_ends() {
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..facts()
+        };
+        assert_eq!(view(&stopped).picture, nothing(Some("state-strip-stopped")));
+        // A detector that fails a start is not this: that start opened no
+        // camera, and the facts say so elsewhere.
+        let failed_start = Facts {
+            start_failed: true,
+            start_failure: Some(StartFailure::Detector),
+            ..stopped
+        };
+        let named = nothing(Some("state-strip-stopped-cannot-cover"));
+        assert_ne!(view(&failed_start).picture, named);
+    }
+
     #[test]
     fn starting_shows_a_grey_badge_and_no_picture() {
         let input = Facts {
@@ -2372,6 +2426,7 @@ mod tests {
                 capture: None,
                 capture_standing: None,
                 inference: InferenceState::Running,
+                detector_gone: None,
                 output,
                 running: true,
                 sent: 0,
@@ -2586,6 +2641,7 @@ mod tests {
                 capture: Some(garim_core::StageError::capture(CaptureErrorKind::Timeout)),
                 capture_standing: None,
                 inference: InferenceState::Unavailable,
+                detector_gone: None,
                 output: None,
                 running: true,
                 sent: 0,
@@ -3475,6 +3531,8 @@ mod tests {
                 garim_camera_app,
                 normal_camera_app,
                 start_failure: None,
+                // Changes the stopped row's strip only; added on its own.
+                stopped_on_detector: false,
                 camera_unavailable: false,
                 // Swept with the camera rows in `recovery_sweep`.
                 camera_silent: false,
@@ -3768,6 +3826,13 @@ mod tests {
             ..facts()
         };
         returned.add_view(&window_view(&guided, false));
+        // The detector's stop changes the stopped row's strip only.
+        let on_detector = Facts {
+            liveness: Liveness::Stopped,
+            stopped_on_detector: true,
+            ..facts()
+        };
+        returned.add_view(&window_view(&on_detector, false));
         // The resting badge is the tray's word, never a window's.
         returned.add_message(&badge_for(Row::Resting, &facts()));
         // No identifier comes both with and without a name, and the list
@@ -4719,6 +4784,7 @@ mod tests {
                 garim_camera_app: None,
                 normal_camera_app: None,
                 start_failure: pick(&failures, &mut i),
+                stopped_on_detector: false,
                 camera_unavailable,
                 camera_silent,
                 can_reopen,
@@ -5109,6 +5175,7 @@ mod tests {
             capture: None,
             capture_standing: None,
             inference: crate::pipeline::InferenceState::Running,
+            detector_gone: None,
             output: None,
             running: true,
             sent: 0,

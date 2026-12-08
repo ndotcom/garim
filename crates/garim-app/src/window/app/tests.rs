@@ -899,6 +899,7 @@ fn covered_facts() -> Facts {
         garim_camera_app: None,
         normal_camera_app: None,
         start_failure: None,
+        stopped_on_detector: false,
         camera_unavailable: false,
         camera_silent: false,
         can_reopen: false,
