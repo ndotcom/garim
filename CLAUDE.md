@@ -36,7 +36,7 @@ open (the preview), and sleeps afterwards.
    compute, store, compare or transmit identity embeddings or biometric
    templates. Do not add such features, dependencies or "nice to have" APIs.
 3. **No network except the opt-in update check.** Frames, crops, landmarks,
-   and logs never leave the machine. Only the updater crate may open IP
+   and logs never leave the machine. Only the updater module may open IP
    connections (local IPC is allowed in the forms ADR-0010 names),
    it is off until the user enables it, and release metadata is
    signature-verified (minisign) before use. Telemetry does not exist.

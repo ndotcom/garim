@@ -55,7 +55,9 @@ pub struct TrayView {
 ///    same sentence), or its badge when no app name is known.
 /// 3. A setup step is shown (`setup`, [`super::setup_step`]):
 ///    [`Glyph::MaskWithDot`] with the "setup needed" badge, whether or not
-///    the window is shown, since the step asks for no loop.
+///    the window is shown, since the step asks for no loop; the checking
+///    frame ([`SetupStep::Checking`]) reads as getting ready instead,
+///    [`Glyph::HollowMask`] with the "preparing" badge.
 /// 4. Resting by rule: nothing wants a loop, the loop is not live, no
 ///    camera-permission error is kept, no app is known to read the Garim
 ///    Camera and the keeper waits for none ([`Facts::reader_lately`]); or
@@ -90,6 +92,9 @@ pub fn tray_view(facts: &Facts, wanted: bool, setup: Option<SetupStep>) -> TrayV
             (Glyph::Camera, warning.clone())
         }
         Row::NormalCameraInUse => (Glyph::Camera, view.strip().unwrap_or(&view.badge).clone()),
+        _ if setup == Some(SetupStep::Checking) => {
+            (Glyph::HollowMask, Message::plain("state-badge-preparing"))
+        }
         _ if setup.is_some() => (
             Glyph::MaskWithDot,
             Message::plain("state-badge-setup-needed"),
@@ -216,7 +221,7 @@ pub fn close_action(tray: TrayPresence) -> CloseAction {
 mod tests {
     use super::*;
     use crate::view_model::{
-        AppName, Picture, StartFailure, StateView, Tone, failed_start_row, picture_for,
+        AppName, DriverStep, Picture, StartFailure, StateView, Tone, failed_start_row, picture_for,
         row_for_policy, running_on_unavailable_camera, strip_can_close, tone_for, window_row,
     };
     use garim_capture::Access;
@@ -1269,6 +1274,47 @@ mod tests {
             let shown = tray_view(&kept, wanted, STEP);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
             assert_eq!(shown.sentence, Message::plain(SETUP), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn the_tray_reads_starting_while_checking_and_setup_needed_in_step_2() {
+        let preparing = Message::plain("state-badge-preparing");
+        for input in [idle(), facts()] {
+            for wanted in [true, false] {
+                let shown = tray_view(&input, wanted, Some(SetupStep::Checking));
+                assert_eq!(shown.glyph, Glyph::HollowMask, "{wanted}");
+                assert_eq!(shown.sentence, preparing, "{wanted}");
+                for step in DRIVER_STEPS {
+                    let shown = tray_view(&input, wanted, Some(SetupStep::Driver(step)));
+                    assert_eq!(shown.glyph, Glyph::MaskWithDot, "{step:?}");
+                    assert_eq!(shown.sentence, Message::plain(SETUP), "{step:?}");
+                }
+            }
+        }
+    }
+
+    const DRIVER_STEPS: [DriverStep; 7] = [
+        DriverStep::Install,
+        DriverStep::SwitchOn,
+        DriverStep::RestartGarim,
+        DriverStep::RestartMac,
+        DriverStep::MoveToApplications,
+        DriverStep::Blocked,
+        DriverStep::Failed,
+    ];
+
+    #[test]
+    fn normal_camera_in_use_during_step_2_keeps_the_camera_glyph() {
+        let input = facts_for(Row::NormalCameraInUse);
+        let steps = DRIVER_STEPS
+            .map(SetupStep::Driver)
+            .into_iter()
+            .chain([SetupStep::Checking]);
+        for step in steps {
+            let shown = tray_view(&input, true, Some(step));
+            assert_eq!(shown, tray_view(&input, true, None), "{step:?}");
+            assert_eq!(shown.glyph, Glyph::Camera, "{step:?}");
         }
     }
 

@@ -35,9 +35,15 @@ model_name=fixture_model.onnx
 landmark_name=fixture_landmarks.onnx
 landmark_place=models/face_landmarks_detector
 licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE
+    models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
+    assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt)
+# The line about.hbs writes on the licence page, which check-bundle.sh looks
+# for (the_page_mark_is_in_about_hbs pins the two together).
+page_mark='This page lists the licenses of the projects used in Garim.'
+repository_url=https://github.com/ndotcom/garim
 
 # ---- fixture parts --------------------------------------------------------
 
@@ -139,6 +145,9 @@ cp "$bin/main" "$extension_src/Contents/MacOS/$extension_name"
 write_plist "$extension_src/Contents/Info.plist" "$extension_name" "$extension_name" 1
 host_plist=$tmp/parts/Info.plist
 write_plist "$host_plist" me.netwalk.garim Garim 1
+# The host's two keys of HostApp/Info.plist.in that the extension does not carry.
+plutil -insert LSApplicationCategoryType -string public.app-category.video "$host_plist"
+plutil -insert NSHumanReadableCopyright -string 'Fixture copyright line.' "$host_plist"
 runtime_dir=$tmp/parts/runtime
 mkdir -p "$runtime_dir"
 cp "$bin/runtime" "$runtime_dir/libonnxruntime.dylib"
@@ -158,6 +167,8 @@ for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
 done
+printf '<html><body><p>%s</p></body></html>\n' "$page_mark" >"$good/Contents/Resources/licenses/THIRD_PARTY_LICENSES.html"
+printf '%s v0.0.1\n' "$repository_url" >"$good/Contents/Resources/licenses/SOURCE.txt"
 cp -R "$extension_src" "$good/Contents/Library/SystemExtensions/"
 # The camera usage description, written directly (not by usage-string.sh):
 # the plist's value equals the English file's.
@@ -689,17 +700,19 @@ verdict a_missing_build_number_fails 1 'check-bundle: plist:'
 # Every rule runs, even when a file cannot be read; the last rule's note
 # shows that the script reached its end.
 fresh an_unreadable_file_is_a_violation_and_the_rest_runs
+rm "$app/Contents/Resources/licenses/SOURCE.txt"
 chmod 000 "$app/Contents/Resources/licenses/LICENSE"
 run_check
 chmod 644 "$app/Contents/Resources/licenses/LICENSE"
 verdict an_unreadable_file_is_a_violation_and_the_rest_runs 1 'check-bundle: layout:' \
-    'check-bundle: note: licence files'
+    'check-bundle: note: licence files: no SOURCE.txt'
 
 fresh an_unparseable_extension_plist_is_a_violation_and_the_rest_runs
+rm "$app/Contents/Resources/licenses/SOURCE.txt"
 echo 'not a plist' >"$ext/Contents/Info.plist"
 run_check
 verdict an_unparseable_extension_plist_is_a_violation_and_the_rest_runs 1 'check-bundle: plist:' \
-    'check-bundle: note: licence files'
+    'check-bundle: note: licence files: no SOURCE.txt'
 
 fresh a_manifest_with_crlf_is_read
 sed $'s/$/\r/' "$manifest" >"$tmp/crlf-manifest.toml"
@@ -815,6 +828,8 @@ verdict an_unusable_workspace_version_fails_the_version_rule 1 \
 
 fresh without_a_workspace_manifest_the_version_is_noted_not_failed
 plutil -replace CFBundleShortVersionString -string 9.9.9 "$app/Contents/Info.plist"
+# SOURCE.txt names the tag of the plist's version.
+printf '%s v9.9.9\n' "$repository_url" >"$app/Contents/Resources/licenses/SOURCE.txt"
 run_check
 verdict without_a_workspace_manifest_the_version_is_noted_not_failed 0 \
     'check-bundle: note: version: not compared with the workspace' '!check-bundle: version:'
@@ -862,6 +877,217 @@ set_build_number 0.0.1
 run_check --workspace-manifest "$workspace" --release
 verdict "a_release_needs_cfbundleversion_to_be_the_version (0.0.1 passes)" 0 '!check-bundle: version:'
 
+# ---- cases: check-bundle.sh, the licence page and the source line ---------
+
+# release_copy <case>: a fresh copy whose CFBundleVersion is the version, so
+# that only what a case breaks fails a release check.
+release_copy() {
+    fresh "$1"
+    set_build_number 0.0.1
+}
+licenses_of() { echo "$app/Contents/Resources/licenses"; }
+
+release_copy a_release_check_requires_the_licence_page
+run_check --workspace-manifest "$workspace" --release
+verdict "a_release_check_requires_the_licence_page (present passes)" 0 '!check-bundle: licences:' \
+    '!check-bundle: note: licence files'
+rm "$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check --workspace-manifest "$workspace" --release
+verdict a_release_check_requires_the_licence_page 1 \
+    'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html is missing (a release bundle carries it)'
+
+fresh outside_a_release_the_page_may_be_absent
+rm "$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check
+verdict outside_a_release_the_page_may_be_absent 0 '!check-bundle: licences:' \
+    'check-bundle: note: licence files: no THIRD_PARTY_LICENSES.html (not a release check)'
+
+fresh an_empty_licence_page_fails
+: >"$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check
+verdict an_empty_licence_page_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html is empty'
+
+fresh a_page_not_made_from_about_hbs_fails
+echo '<html><body>another page</body></html>' >"$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check
+verdict a_page_not_made_from_about_hbs_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html is not made from about.hbs'
+
+fresh a_page_that_is_the_unrendered_template_fails
+cp "$(cd "$scripts/../../.." && pwd)/about.hbs" "$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check
+verdict a_page_that_is_the_unrendered_template_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html holds {{ (a template not rendered)'
+
+# A licence text may hold braces of its own; only the template's directive
+# marks a page that was not rendered.
+fresh a_page_with_braces_in_a_licence_text_passes
+printf '<html><body><p>%s</p><pre>{{ project }}</pre></body></html>\n' "$page_mark" \
+    >"$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check
+verdict a_page_with_braces_in_a_licence_text_passes 0 '!check-bundle: licences:'
+
+fresh a_truncated_page_fails
+printf '<html><body><p>%s</p>\n' "$page_mark" >"$(licenses_of)/THIRD_PARTY_LICENSES.html"
+run_check
+verdict a_truncated_page_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html has no </html> (cut short)'
+
+# constant_of <file> <NAME>: the value of the line NAME='...' or NAME=...
+# in <file>, read by lines without their carriage return.
+constant_of() {
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^$2=\'([^\']+)\'$ || $line =~ ^$2=([^\' ]+)$ ]]; then
+            printf '%s' "${BASH_REMATCH[1]}"
+            return
+        fi
+    done <"$1"
+}
+# The check's PAGE_MARK is what the repository's about.hbs writes; read from
+# LF and from CRLF copies of both files (a Windows checkout). The pairs are
+# two arrays indexed together, so no path is split at a space.
+the_repository=$(cd "$scripts/../../.." && pwd)
+sed $'s/$/\r/' "$check" >"$tmp/check-bundle-crlf.sh"
+sed $'s/$/\r/' "$the_repository/about.hbs" >"$tmp/about-crlf.hbs"
+sources=("$check" "$tmp/check-bundle-crlf.sh")
+templates=("$the_repository/about.hbs" "$tmp/about-crlf.hbs")
+status=0
+out=""
+for i in 0 1; do
+    mark=$(constant_of "${sources[i]}" PAGE_MARK)
+    [[ $mark == "$page_mark" ]] || { status=999; out+="PAGE_MARK of ${sources[i]} is '$mark'"$'\n'; }
+    grep -qF -- "$mark" "${templates[i]}" || { status=999; out+="'$mark' is not in ${templates[i]}"$'\n'; }
+done
+verdict the_page_mark_is_in_about_hbs 0
+
+# workspace_repository_of <Cargo.toml>: the value of a `repository = "..."`
+# line in its [workspace.package] table, read by lines without their
+# carriage return; empty when the table has none.
+workspace_repository_of() {
+    local line inside=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:space:]]*\[ ]]; then
+            ((inside == 0)) || return 0
+            [[ ! $line =~ ^[[:space:]]*\[[[:space:]]*workspace\.package[[:space:]]*\] ]] || inside=1
+        elif ((inside)) && [[ $line =~ ^[[:space:]]*repository[[:space:]]*=[[:space:]]*\"([^\"]*)\" ]]; then
+            printf '%s' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <"$1"
+}
+# The check's REPOSITORY_URL is the workspace's `repository` when the root
+# Cargo.toml names one (read from LF and CRLF copies). Without that key the
+# case passes and says so in its name.
+sed $'s/$/\r/' "$the_repository/Cargo.toml" >"$tmp/Cargo-crlf.toml"
+constant=$(constant_of "$check" REPOSITORY_URL)
+status=0
+out=""
+[[ $constant == "$repository_url" ]] || { status=999; out+="REPOSITORY_URL of $check is '$constant'"$'\n'; }
+named=""
+for manifest_copy in "$the_repository/Cargo.toml" "$tmp/Cargo-crlf.toml"; do
+    named=$(workspace_repository_of "$manifest_copy")
+    [[ -z $named || $named == "$constant" ]] ||
+        { status=999; out+="$manifest_copy names repository '$named', the check '$constant'"$'\n'; }
+done
+if [[ -n $named ]]; then
+    verdict the_repository_url_is_the_workspaces_when_it_names_one 0
+else
+    verdict "the_repository_url_is_the_workspaces_when_it_names_one (Cargo.toml names none)" 0
+fi
+
+fresh a_missing_health_mask_licence_fails
+rm "$(licenses_of)/assets/covers/health-mask/LICENSE"
+run_check
+verdict a_missing_health_mask_licence_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE is missing'
+
+fresh a_missing_health_mask_apache_text_fails
+rm "$(licenses_of)/assets/covers/health-mask/LICENSE-2.0.txt"
+run_check
+verdict a_missing_health_mask_apache_text_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE-2.0.txt is missing'
+
+for model in yunet face_landmarks_detector; do
+    fresh "a_missing_model_card_fails_$model"
+    rm "$(licenses_of)/models/$model/MODEL_CARD.md"
+    run_check
+    verdict "a_missing_model_card_fails ($model)" 1 \
+        "check-bundle: licences: Contents/Resources/licenses/models/$model/MODEL_CARD.md is missing"
+done
+
+fresh a_missing_copyright_fails
+plutil -remove NSHumanReadableCopyright "$app/Contents/Info.plist"
+run_check
+verdict "a_missing_copyright_fails (missing)" 1 'check-bundle: plist: NSHumanReadableCopyright is missing or empty'
+plutil -insert NSHumanReadableCopyright -string '' "$app/Contents/Info.plist"
+run_check
+verdict "a_missing_copyright_fails (empty)" 1 'check-bundle: plist: NSHumanReadableCopyright is missing or empty'
+
+fresh a_category_other_than_video_fails
+plutil -replace LSApplicationCategoryType -string public.app-category.utilities "$app/Contents/Info.plist"
+run_check
+verdict a_category_other_than_video_fails 1 \
+    'check-bundle: plist: LSApplicationCategoryType is not public.app-category.video'
+
+# A pin: stapling a bundle writes its ticket to Contents/CodeResources, and
+# no layout rule may refuse that file.
+fresh a_stapled_ticket_at_contents_coderesources_passes
+printf 'fixture ticket\n' >"$app/Contents/CodeResources"
+run_check
+verdict a_stapled_ticket_at_contents_coderesources_passes 0 '!check-bundle: layout:'
+
+# SOURCE.txt: one line, "<repository URL> <tag v<version> or full commit id>".
+release_copy a_release_check_requires_source_txt
+rm "$(licenses_of)/SOURCE.txt"
+run_check --workspace-manifest "$workspace" --release
+verdict a_release_check_requires_source_txt 1 \
+    'check-bundle: licences: Contents/Resources/licenses/SOURCE.txt is missing (a release bundle carries it)'
+
+fresh outside_a_release_source_txt_may_be_absent
+rm "$(licenses_of)/SOURCE.txt"
+run_check
+verdict outside_a_release_source_txt_may_be_absent 0 '!check-bundle: licences:' \
+    'check-bundle: note: licence files: no SOURCE.txt (not a release check)'
+
+# source_case <case> <want> <file content, printf format>
+source_case() {
+    release_copy "$1"
+    # shellcheck disable=SC2059 # the content is the case's format
+    printf "$3" >"$(licenses_of)/SOURCE.txt"
+    run_check --workspace-manifest "$workspace" --release
+    if [[ $2 == 0 ]]; then
+        verdict "$1" 0 '!check-bundle: licences:'
+    else
+        verdict "$1" 1 'check-bundle: licences: Contents/Resources/licenses/SOURCE.txt is not one line'
+    fi
+}
+source_case source_txt_naming_the_tag_of_the_version_passes 0 "$repository_url v0.0.1\n"
+commit_id=$(printf 'a%.0s' {1..40})
+# A commit id names a build without a tag; a release names its tag.
+fresh source_txt_naming_a_full_commit_passes
+printf '%s %s\n' "$repository_url" "$commit_id" >"$(licenses_of)/SOURCE.txt"
+run_check
+verdict "source_txt_naming_a_full_commit_passes (without --release)" 0 '!check-bundle: licences:'
+source_case a_release_check_refuses_a_commit_id 1 "$repository_url $commit_id\n"
+source_case source_txt_with_a_second_unterminated_line_fails 1 "$repository_url v0.0.1\nextra"
+source_case source_txt_with_a_nul_byte_fails 1 "$repository_url v0.0.1\0\n"
+fresh outside_a_release_a_stale_tag_fails
+printf '%s v0.0.2\n' "$repository_url" >"$(licenses_of)/SOURCE.txt"
+run_check
+verdict outside_a_release_a_stale_tag_fails 1 'check-bundle: licences: Contents/Resources/licenses/SOURCE.txt is not one line'
+source_case source_txt_naming_another_version_fails 1 "$repository_url v0.0.2\n"
+source_case source_txt_naming_a_short_commit_fails 1 "$repository_url abcdef0\n"
+source_case source_txt_naming_another_repository_fails 1 "https://github.com/someone/garim v0.0.1\n"
+source_case source_txt_of_two_lines_fails 1 "$repository_url v0.0.1\n$repository_url v0.0.1\n"
+source_case source_txt_with_crlf_fails 1 "$repository_url v0.0.1\r\n"
+source_case source_txt_without_its_newline_fails 1 "$repository_url v0.0.1"
+source_case source_txt_with_a_third_field_fails 1 "$repository_url v0.0.1 extra\n"
+source_case an_empty_source_txt_fails 1 ""
+
 # ---- cases: bundle-host.sh, with the real repository's model and licences --
 
 bundle=$scripts/bundle-host.sh
@@ -881,6 +1107,51 @@ if [[ $status -eq 0 ]]; then
     out=$("$check" "$app" --manifest "$repository/models/MANIFEST.toml" 2>&1) || status=$?
 fi
 verdict the_assembled_fixture_passes_the_check 0
+
+# The licence page and the source line are inputs given to the assembly;
+# the model cards come from the repository.
+printf '<html><body><p>%s</p></body></html>\n' "$page_mark" >"$tmp/parts/THIRD_PARTY_LICENSES.html"
+run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
+    --plist "$host_plist" --third-party-licences "$tmp/parts/THIRD_PARTY_LICENSES.html" \
+    --source "$repository_url v0.0.1" --out "$tmp/with-page/HostBundle"
+with_page=$tmp/with-page/HostBundle/Garim.app/Contents/Resources/licenses
+if [[ $status -eq 0 ]]; then
+    cmp -s "$tmp/parts/THIRD_PARTY_LICENSES.html" "$with_page/THIRD_PARTY_LICENSES.html" || status=999
+    app=$tmp/with-page/HostBundle/Garim.app
+    run_check_status=0
+    out=$("$check" "$app" --manifest "$repository/models/MANIFEST.toml" 2>&1) || run_check_status=$?
+    [[ $run_check_status -eq 0 ]] || status=$run_check_status
+fi
+verdict bundle_host_puts_the_page_under_licenses 0 '!check-bundle: note: licence files'
+
+status=0
+out=""
+[[ $(cat "$with_page/SOURCE.txt" 2>&1) == "$repository_url v0.0.1" &&
+    $(wc -l <"$with_page/SOURCE.txt" | tr -d ' ') == 1 ]] || status=999
+verdict bundle_host_writes_the_source_line 0
+
+status=0
+out=""
+for model in yunet face_landmarks_detector; do
+    cmp -s "$repository/models/$model/MODEL_CARD.md" "$with_page/models/$model/MODEL_CARD.md" || status=999
+done
+verdict bundle_host_copies_the_model_cards 0
+
+mkdir -p "$tmp/parts/a-directory"
+: >"$tmp/parts/empty.html"
+for page in "$tmp/parts/a-directory" "$tmp/parts/empty.html" "$tmp/parts/no-such.html"; do
+    run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
+        --plist "$host_plist" --third-party-licences "$page" --out "$tmp/refused-page/HostBundle"
+    [[ ! -e $tmp/refused-page/HostBundle ]] || status=999
+    verdict "bundle_host_refuses_a_page_that_is_not_a_file ($(basename "$page"))" 64 \
+        "bundle-host: --third-party-licences $page is not a file that holds something"
+done
+
+run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
+    --plist "$host_plist" --source "$repository_url v0.0.1"$'\n'"$repository_url v0.0.2" \
+    --out "$tmp/refused-source/HostBundle"
+[[ ! -e $tmp/refused-source/HostBundle ]] || status=999
+verdict bundle_host_refuses_a_source_of_two_lines 64 'bundle-host: --source must be one line'
 
 # fluent_text <language>: the message's text in the repository's fluent
 # file, read here with sed and not with usage-string.sh; trailing spaces

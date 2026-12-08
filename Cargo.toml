@@ -28,7 +28,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 # The macOS capture backend's bindings (ADR-0013), each limited to the
 # classes it uses.
 objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSString", "NSThread", "NSURL", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSValue"] }
 # The address opener's call on macOS (ADR-0007, the opener amendment).
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFRunLoop"] }

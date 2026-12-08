@@ -30,7 +30,9 @@
 #                 executable Garim; LSMinimumSystemVersion a version without
 #                 leading zeros; CFBundleVersion one to three integers
 #                 separated by periods; the host's and each extension's plist
-#                 parse, hold no unexpanded $( and have the same CFBundleVersion
+#                 parse, hold no unexpanded $( and have the same CFBundleVersion;
+#                 the host's LSApplicationCategoryType is public.app-category.video
+#                 and its NSHumanReadableCopyright not empty
 #   version       with --workspace-manifest: CFBundleShortVersionString of the
 #                 host and the extension is the workspace version
 #                 (scripts/workspace-version.sh); with --release also their
@@ -46,7 +48,10 @@
 #                 (minimum-unreadable: a slice whose minimum cannot be read)
 #   dependencies  see rule_dependencies
 #   not-the-tool  the host executable does not load libswiftCore
-#   licences      every file of LICENCES under Contents/Resources/licenses/, not empty
+#   licences      every file of LICENCES under Contents/Resources/licenses/, not empty;
+#                 THIRD_PARTY_LICENSES.html (see rule_page) and SOURCE.txt (see
+#                 rule_source), each checked when present and required with
+#                 --release
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
 #            [--workspace-manifest <Cargo.toml>] [--release] [--minimum report]
@@ -63,27 +68,36 @@
 set -euo pipefail
 
 # The licence files ADR-0019's bundle carries, under
-# Contents/Resources/licenses/. A subset of licensing.md's list: the
-# generated THIRD_PARTY_LICENSES.html is not assembled yet. The assets/
-# paths are what scripts/package_asset_licences.sh copies today; that script
-# copies every match, so a new asset licence is packaged but not checked
-# until it is added here.
-LICENCES=(
-    LICENSE
-    THIRD_PARTY.md
-    models/yunet/LICENSE
-    models/face_landmarks_detector/LICENSE
-    assets/fonts/pretendard/OFL.txt
-    assets/covers/emoji/LICENSE
-    assets/covers/emoji/LICENSE-2.0.txt
-    onnxruntime/LICENSE
-    onnxruntime/ThirdPartyNotices.txt
-)
+# Contents/Resources/licenses/, beside THIRD_PARTY_LICENSES.html and
+# SOURCE.txt, which are inputs of the assembly and checked by their own
+# rules below. The assets/ paths are what scripts/package_asset_licences.sh
+# copies today; that script copies every match, so a new asset licence is
+# packaged but not checked until it is added here. Each model of MODELS
+# travels with its LICENSE and MODEL_CARD.md (CLAUDE.md's models/ layout).
 # The models the bundle carries, by their manifest names, each at
 # Contents/Resources/models/<name>/. A fixed list rather than every entry of
 # the manifest: an entry can exist before the slice that first loads its
 # model packages it (ADR-0019's amendment of 2026-12-05).
 MODELS=(yunet face_landmarks_detector)
+LICENCES=(
+    LICENSE
+    THIRD_PARTY.md
+    assets/fonts/pretendard/OFL.txt
+    assets/covers/emoji/LICENSE
+    assets/covers/emoji/LICENSE-2.0.txt
+    assets/covers/health-mask/LICENSE
+    assets/covers/health-mask/LICENSE-2.0.txt
+    onnxruntime/LICENSE
+    onnxruntime/ThirdPartyNotices.txt
+)
+for bundled in "${MODELS[@]}"; do LICENCES+=("models/$bundled/LICENSE" "models/$bundled/MODEL_CARD.md"); done
+# The licence page cargo-about renders from about.hbs; a page that does not
+# carry this sentence of the template is some other file.
+PAGE=THIRD_PARTY_LICENSES.html
+PAGE_MARK='This page lists the licenses of the projects used in Garim.'
+# Where Garim's own source for this build is (GPL-3.0 section 6): SOURCE.txt
+# names this repository and the tag or commit the bundle was built from.
+REPOSITORY_URL=https://github.com/ndotcom/garim
 APP_ID=me.netwalk.garim
 EXTENSION_ID=me.netwalk.garim.camera-extension
 EXECUTABLE=Garim
@@ -332,6 +346,9 @@ rule_plist() {
     [[ $minimum =~ $VERSION ]] || fail plist "LSMinimumSystemVersion '$minimum' is not a version"
     version=$(plist_value "$host_plist" CFBundleVersion)
     [[ $version =~ $BUILD_NUMBER ]] || fail plist "CFBundleVersion '$version' is not one to three integers separated by periods"
+    [[ -n $(plist_value "$host_plist" NSHumanReadableCopyright) ]] || fail plist "NSHumanReadableCopyright is missing or empty"
+    [[ $(plist_value "$host_plist" LSApplicationCategoryType) == public.app-category.video ]] ||
+        fail plist "LSApplicationCategoryType is not public.app-category.video"
     for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
         if ! plist_parses "$plist"; then
             fail plist "$(rel "$plist") is missing or cannot be read"
@@ -604,7 +621,66 @@ rule_licences() {
             fail licences "Contents/Resources/licenses/$f is empty"
         fi
     done
-    note "licence files: a subset (no THIRD_PARTY_LICENSES.html)"
+    rule_page
+    rule_source
+}
+
+# The page is about.hbs rendered whole: it holds PAGE_MARK and the closing
+# </html>, and not the template's {{#each directive (a licence text may hold
+# braces of its own, so only the directive marks a page left unrendered).
+rule_page() {
+    local page=$contents/Resources/licenses/$PAGE
+    if [[ -f $page ]]; then
+        if [[ ! -s $page ]]; then
+            fail licences "Contents/Resources/licenses/$PAGE is empty"
+            return
+        fi
+        grep -qF -- "$PAGE_MARK" "$page" || fail licences "Contents/Resources/licenses/$PAGE is not made from about.hbs"
+        ! grep -qF -- '{{#each' "$page" || fail licences "Contents/Resources/licenses/$PAGE holds {{ (a template not rendered)"
+        grep -qF -- '</html>' "$page" || fail licences "Contents/Resources/licenses/$PAGE has no </html> (cut short)"
+    elif ((release)); then
+        fail licences "Contents/Resources/licenses/$PAGE is missing (a release bundle carries it)"
+    else
+        note "licence files: no $PAGE (not a release check)"
+    fi
+}
+
+# SOURCE.txt is exactly one line and its newline, "<REPOSITORY_URL>
+# <reference>": the tag v<CFBundleShortVersionString>, or, outside a release
+# check, a full 40-digit commit id (what a build without a tag names). A tag
+# of another version fails, so a stale file does not pass.
+rule_source() {
+    local source=$contents/Resources/licenses/SOURCE.txt content line reference tag
+    if [[ ! -f $source ]]; then
+        if ((release)); then
+            fail licences "Contents/Resources/licenses/SOURCE.txt is missing (a release bundle carries it)"
+        else
+            note "licence files: no SOURCE.txt (not a release check)"
+        fi
+        return
+    fi
+    # The whole content: the x keeps the trailing newlines that $(...) drops.
+    content=$(cat "$source" 2>/dev/null && printf x) || content=x
+    content=${content%x}
+    line=${content%$'\n'}
+    reference=${line#"$REPOSITORY_URL "}
+    tag=v$(plist_value "$host_plist" CFBundleShortVersionString)
+    # $(...) drops NUL bytes, so the accepted line is compared with the file
+    # byte for byte.
+    if [[ $content != "$line"$'\n' || $line == *$'\n'* || $line != "$REPOSITORY_URL $reference" ]] ||
+        ! source_reference_holds "$reference" "$tag" ||
+        ! printf '%s\n' "$line" | cmp -s - "$source"; then
+        if ((release)); then
+            fail licences "Contents/Resources/licenses/SOURCE.txt is not one line '$REPOSITORY_URL $tag' (a release bundle names its tag)"
+        else
+            fail licences "Contents/Resources/licenses/SOURCE.txt is not one line '$REPOSITORY_URL $tag' or '$REPOSITORY_URL <full commit id>'"
+        fi
+    fi
+}
+# source_reference_holds <reference> <tag>
+source_reference_holds() {
+    [[ $2 != v ]] && [[ $1 == "$2" ]] && return 0
+    ((release == 0)) && [[ $1 =~ ^[0-9a-f]{40}$ ]]
 }
 
 rule_layout

@@ -86,6 +86,13 @@ harness = false
 name = "replay_measure"
 test = true
 
+# The real window on synthetic video, optionally on one setup screen;
+# `test = true` runs its unit tests (the command line, the screen table)
+# with the crate's.
+[[example]]
+name = "fake_video"
+test = true
+
 # `harden`'s tests read the reporting flags through the current-process
 # pseudo-handle.
 [target.'cfg(windows)'.dev-dependencies]

@@ -266,6 +266,9 @@ pub struct Preview {
     last_view: Option<StateView>,
     /// [`Facts::guide`] of the drawn passes ([`Preview::set_guide`]).
     guide: bool,
+    /// The drawn passes hold the "Garim Camera missing" row back
+    /// ([`Preview::set_hold`], [`view_model::held`]).
+    hold: bool,
 }
 
 impl Preview {
@@ -378,6 +381,12 @@ impl Preview {
         self.guide = shown;
     }
 
+    /// Whether the passes from now on read their facts through the hold
+    /// ([`view_model::held`]) before the row is chosen; `false` until set.
+    pub fn set_hold(&mut self, hold: bool) {
+        self.hold = hold;
+    }
+
     /// Whether the strip of the view last returned is the guide's
     /// ([`StateView::guide_strip`]), so a close of it is the guide's.
     pub fn last_strip_is_guide(&self) -> bool {
@@ -458,11 +467,16 @@ impl Preview {
         now: Instant,
     ) -> PassOutput {
         // The guide joins the facts before the view is chosen: it changes
-        // only the strip of three rows, never the row.
-        let guide = self.guide;
-        let guided = |picture| Facts {
-            guide,
-            ..facts(view, liveness, picture)
+        // only the strip of three rows, never the row. The hold applies
+        // here too, before the row is chosen, so a held row keeps its
+        // picture rather than having it cleared below.
+        let (guide, hold) = (self.guide, self.hold);
+        let guided = |picture| {
+            let joined = Facts {
+                guide,
+                ..facts(view, liveness, picture)
+            };
+            view_model::held(joined, hold)
         };
         let mut drawn = guided(self.texture.facts());
         let mut shown = view_model::window_view(&drawn, camera_group);

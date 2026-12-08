@@ -4,15 +4,24 @@
 # Assembles the host bundle Garim.app in ADR-0019's layout from files that
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
-# two models (YuNet and the face landmarks), the licences and the camera
-# usage description
+# two models (YuNet and the face landmarks) with their model cards, the
+# licences and the camera usage description
 # (i18n/<language>/macos.ftl, read by usage-string.sh) come from this
 # repository. Builds nothing, signs nothing, runs nothing of what it copies.
 # Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
 # target.
 #
 # usage: bundle-host.sh --host <file> --runtime-dir <dir> --extension <dir.systemextension>
-#                       --plist <file> --out <.../HostBundle>
+#                       --plist <file> [--third-party-licences <file>] [--source <line>]
+#                       --out <.../HostBundle>
+#
+# --third-party-licences: the licence page THIRD_PARTY_LICENSES.html made
+# from about.hbs, copied to Contents/Resources/licenses/. --source: the one
+# line written to Contents/Resources/licenses/SOURCE.txt, "<repository URL>
+# <tag or full commit id>", which says where Garim's own source for this
+# build is.
+# Both are optional for a development bundle; check-bundle.sh --release
+# requires them.
 #
 # Output: <out>/Garim.app, replaced if it exists. Exit 64 for bad usage.
 
@@ -22,11 +31,11 @@ repository=$(cd "$(dirname "$0")/../../.." && pwd)
 
 usage() {
     [[ -z ${1:-} ]] || echo "bundle-host: $1" >&2
-    echo "usage: $0 --host <file> --runtime-dir <dir> --extension <dir.systemextension> --plist <file> --out <.../HostBundle>" >&2
+    echo "usage: $0 --host <file> --runtime-dir <dir> --extension <dir.systemextension> --plist <file> [--third-party-licences <file>] [--source <line>] --out <.../HostBundle>" >&2
     exit 64
 }
 
-host="" runtime_dir="" extension="" plist="" out=""
+host="" runtime_dir="" extension="" plist="" out="" page="" source=""
 while [[ $# -gt 0 ]]; do
     # A value that is missing, empty or another option is refused: CMake
     # passes an unset cache variable as an empty argument.
@@ -36,6 +45,8 @@ while [[ $# -gt 0 ]]; do
     --runtime-dir) runtime_dir=${2%/} ;;
     --extension) extension=${2%/} ;;
     --plist) plist=$2 ;;
+    --third-party-licences) page=$2 ;;
+    --source) source=$2 ;;
     --out) out=${2%/} ;;
     *) usage "unknown argument $1" ;;
     esac
@@ -46,6 +57,8 @@ for name in host runtime_dir extension plist out; do
 done
 [[ -f $host ]] || usage "--host $host is not a file"
 [[ -f $plist ]] || usage "--plist $plist is not a file"
+[[ -z $page || (-f $page && -s $page) ]] || usage "--third-party-licences $page is not a file that holds something"
+[[ $source != *$'\n'* && $source != *$'\r'* ]] || usage "--source must be one line"
 for f in libonnxruntime.dylib LICENSE ThirdPartyNotices.txt; do
     [[ -f $runtime_dir/$f ]] || usage "--runtime-dir $runtime_dir has no $f"
 done
@@ -68,9 +81,10 @@ landmark_model=${models[0]}
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
 for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model" \
-    "$landmark_model" "$repository"/i18n/{en,ko}/macos.ftl; do
+    "$landmark_model" "$repository"/i18n/{en,ko}/macos.ftl ${page:+"$page"}; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
+[[ -z $source ]] || echo "bundle-host: source: $source"
 
 # The old bundle is removed below, so that removal must never leave the
 # named place: a linked HostBundle or Garim.app is refused, and the
@@ -99,8 +113,11 @@ cp "$runtime_dir/libonnxruntime.dylib" "$contents/Frameworks/libonnxruntime.dyli
 cp "$model" "$contents/Resources/models/yunet/"
 cp "$landmark_model" "$contents/Resources/models/face_landmarks_detector/"
 cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"
-cp "$repository/models/yunet/LICENSE" "$licenses/models/yunet/LICENSE"
-cp "$repository/models/face_landmarks_detector/LICENSE" "$licenses/models/face_landmarks_detector/LICENSE"
+for bundled in yunet face_landmarks_detector; do
+    cp "$repository/models/$bundled/LICENSE" "$repository/models/$bundled/MODEL_CARD.md" "$licenses/models/$bundled/"
+done
+[[ -z $page ]] || cp "$page" "$licenses/THIRD_PARTY_LICENSES.html"
+[[ -z $source ]] || printf '%s\n' "$source" >"$licenses/SOURCE.txt"
 cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxruntime/"
 # That script reads assets/ relative to the working directory.
 (cd "$repository" && bash scripts/package_asset_licences.sh "$licenses")

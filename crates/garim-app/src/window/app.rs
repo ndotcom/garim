@@ -63,8 +63,9 @@
 //!   and nothing is chosen under a dialog (the refused Quit's or the
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
-//!   from two places (About's rows in [`App::draw_sub`], the permission
-//!   panel's 카메라 설정 열기 in [`App::draw`]), and never under a dialog.
+//!   from three places (About's rows in [`App::draw_sub`], the permission
+//!   panel's 카메라 설정 열기 in [`App::draw`], step 2's 시스템 설정 열기
+//!   in [`App::draw_setup`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
 //!   stored only by its confirmation's 그대로 보여주기 button. Every other
 //!   way the confirmation closes (its other button, Escape, the backdrop,
@@ -79,6 +80,15 @@
 //!   step's own request, and, after a wake whose read still says pending,
 //!   on each pass until it is decided; never otherwise. The tray reads
 //!   "setup needed" while the step is, or would be, shown.
+//! - Once access is granted, the camera driver's facts choose the checking
+//!   frame or a screen of step 2 the same way ([`view_model::setup_step`]):
+//!   they are read once per pass at the start of `logic`, drawn or not,
+//!   and kept for the pass. No such pass asks for a loop. While the
+//!   driver is unsettled after its first look the main view holds the
+//!   "Garim Camera missing" row back through one function,
+//!   [`view_model::held`], on the drawn pass ([`Preview::set_hold`]) and
+//!   on the unseen facts alike ([`App::unseen`]); past [`UNSETTLED_LIMIT`]
+//!   nothing is held back and no checking frame is shown.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -88,16 +98,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
+use garim_vcam::DriverSetupHandle;
 
 use crate::i18n::Strings;
 use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
-use crate::platform::{self, Address, LockWatch, NoTray, ReopenHook, Settled, System, TrayLabels};
+use crate::platform::{
+    self, Address, LockWatch, NoTray, ReopenHook, SettingsLayout, Settled, System, TrayLabels,
+};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
-use crate::view_model::{self, CameraItems, Facts, Liveness, Readers, SetupStep, window_view};
+use crate::view_model::{
+    self, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, SetupStep, window_view,
+};
 use crate::window::about_view::{self, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
@@ -147,6 +162,30 @@ const CONFIRM_ARMS_AFTER: Duration = Duration::from_millis(500);
 /// a slider only on release. The save syncs and renames on this thread.
 const SAVE_AFTER: Duration = Duration::from_millis(500);
 
+/// The longest the window waits for the camera driver's facts to settle
+/// (ui-spec 4.1: the checking frame, and the "Garim Camera missing" row
+/// held back), counted from the first pass that finds them unsettled once
+/// the driver's launch step has ended (that step is bounded by the driver
+/// itself, at 11 s, before this clock starts). Derived from the driver's
+/// own bounds on macOS (`garim-vcam`'s camera-extension setup): one read
+/// of the extension's state is bounded at 5 s, a request's first answer is
+/// capped at 5 s, and a switched-on copy seen unlisted settles for 15 s,
+/// 25 s together; the reader watch's first look comes within its own
+/// interval after it is followed. 30 s leaves a margin. Past it the main
+/// view takes over and its start says what it finds; a settle whose
+/// re-reads keep failing stays unknown for as long as they fail, and a
+/// later answer of the driver can still bring step 2 back.
+const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long after the user's install or try-again the window may still
+/// open System Settings by itself when step 2 turns to "approval awaited"
+/// (ui-spec 4.1). The driver answers a request within its 5 s cap, and the
+/// read of the extension's state that shows that answer is bounded at 5 s
+/// (`garim-vcam`'s camera-extension setup): 10 s together. A change to
+/// "awaiting approval" after that is not the answer to this click, and the
+/// remembered open is forgotten.
+const OPEN_AFTER_REQUEST_LIMIT: Duration = Duration::from_secs(10);
+
 /// What the window needs to start.
 pub struct Parts {
     /// The window's strings, in the locale chosen at start-up.
@@ -181,6 +220,10 @@ pub struct Parts {
     /// ([`CameraAccess::of`]), taken before the source moves into the
     /// keeper, or [`CameraAccess::granted`] where nothing asks.
     pub access: CameraAccess,
+    /// The camera driver's setup as the window reads and asks it: the
+    /// gate's handle ([`DriverSetupSeam::of`]), taken before the source
+    /// moves into the keeper, or [`DriverSetupSeam::not_applicable`].
+    pub driver: DriverSetupSeam,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -215,6 +258,49 @@ impl CameraAccess {
         CameraAccess {
             status: Box::new(move || handle.status()),
             request: Box::new(move || asker.request()),
+            set_wake: Box::new(move |wake| waker.set_wake(wake)),
+        }
+    }
+}
+
+/// The camera driver's setup as the window reads and asks it. A seam, as
+/// [`CameraAccess`] is. Every call returns at once (the handle's contract:
+/// atomic loads and a short lock; a request and a refresh are queued).
+pub struct DriverSetupSeam {
+    /// The driver's facts now: its state, whether its camera is listed,
+    /// whether its launch step has ended.
+    pub(crate) facts: Box<dyn Fn() -> DriverFacts>,
+    /// The user's button: one activation request.
+    pub(crate) request: Box<dyn Fn()>,
+    /// A new read of the extension's state; never prompts.
+    pub(crate) refresh: Box<dyn Fn()>,
+    /// Gives the hook to call after a change of the facts.
+    pub(crate) set_wake: Box<dyn Fn(Wake)>,
+}
+
+impl DriverSetupSeam {
+    /// A system without the driver step: [`DriverFacts::NOT_APPLICABLE`];
+    /// the calls do nothing. Never fails.
+    pub fn not_applicable() -> DriverSetupSeam {
+        DriverSetupSeam {
+            facts: Box::new(|| DriverFacts::NOT_APPLICABLE),
+            request: Box::new(|| {}),
+            refresh: Box::new(|| {}),
+            set_wake: Box::new(drop),
+        }
+    }
+
+    /// Over the process's driver setup (`Gate::driver_setup`). Never fails.
+    pub fn of(handle: DriverSetupHandle) -> DriverSetupSeam {
+        let (asker, refresher, waker) = (handle.clone(), handle.clone(), handle.clone());
+        DriverSetupSeam {
+            facts: Box::new(move || DriverFacts {
+                state: handle.state(),
+                listed: handle.camera_listed(),
+                launch_step_ended: handle.launch_step_ended(),
+            }),
+            request: Box::new(move || asker.request()),
+            refresh: Box::new(move || refresher.refresh()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
         }
     }
@@ -302,6 +388,10 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             app.guide = GuideState::from(parts.guide);
             app.access = parts.access;
             app.set_access_wake(waker(&cc.egui_ctx));
+            app.driver = parts.driver;
+            // The driver's facts are read on every pass: its wake only
+            // asks for one.
+            (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             Ok(Box::new(app))
@@ -752,6 +842,37 @@ struct App {
     access_woken: Arc<AtomicBool>,
     /// The last drawn main-screen pass drew the setup step.
     setup_shown: bool,
+    /// [`Parts::driver`]; not applicable until [`run`] gives the parts'.
+    driver: DriverSetupSeam,
+    /// The driver's facts as read at the start of this pass's `logic`
+    /// ([`App::read_driver`]), kept for the pass so `logic` and `ui` agree.
+    driver_now: DriverFacts,
+    /// The previous pass showed a setup kind (step 1, checking or step 2):
+    /// [`view_model::setup_step`]'s `after_step`.
+    after_step: bool,
+    /// Since when the driver's facts have been unsettled
+    /// ([`view_model::driver_unsettled`]), counted only once its launch
+    /// step has ended; `None` while they are settled.
+    unsettled_since: Option<Instant>,
+    /// They have been unsettled for longer than [`UNSETTLED_LIMIT`]; stays
+    /// set until they settle.
+    unsettled_long: bool,
+    /// The last drawn main-screen pass drew the checking frame or step 2.
+    driver_shown: bool,
+    /// The window's focus as this pass's `logic` read it (`None`: the
+    /// system cannot tell).
+    focused_now: Option<bool>,
+    /// Some pass since the last drawn pass of checking or step 2 read the
+    /// window without focus, or could not tell: a drawn pass of those that
+    /// reads it focused has regained it.
+    focus_lost: bool,
+    /// When Install or Try again asked the system to install Garim Camera:
+    /// the switch's pane in System Settings is opened once step 2 shows
+    /// that approval is awaited, within [`OPEN_AFTER_REQUEST_LIMIT`] of it
+    /// (ui-spec 4.1).
+    open_after_request: Option<Instant>,
+    /// System Settings' layout on this system, read once.
+    layout: SettingsLayout,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -823,6 +944,16 @@ impl App {
             access_now: None,
             access_woken: Arc::default(),
             setup_shown: false,
+            driver: DriverSetupSeam::not_applicable(),
+            driver_now: DriverFacts::NOT_APPLICABLE,
+            after_step: false,
+            unsettled_since: None,
+            unsettled_long: false,
+            driver_shown: false,
+            focused_now: None,
+            focus_lost: false,
+            open_after_request: None,
+            layout: platform::settings_layout(),
         }
     }
 
@@ -841,10 +972,12 @@ impl App {
     /// source says where it should land after a navigation inside one
     /// window, so the first Tab enters from the top), and leaving the main
     /// screen marks the window's demand to be ended on the next drawn pass.
-    /// Leaving Settings closes its confirmation as "keep the cover".
+    /// Leaving Settings closes its confirmation as "keep the cover"; leaving
+    /// the main screen forgets a remembered "open System Settings".
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
         if self.screen == Screen::Main && next != Screen::Main {
             self.left_main = true;
+            self.open_after_request = None;
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -869,6 +1002,7 @@ impl App {
     /// its output, then what the user did. Returns the output painted.
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) -> PassOutput {
         self.preview.set_guide(self.guide.shown());
+        self.preview.set_hold(self.hold());
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
         // show the group, read from this pass's view of the keeper.
@@ -956,7 +1090,7 @@ impl App {
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
-        self.read_access();
+        self.read_setup(now);
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -965,6 +1099,8 @@ impl App {
                 viewport.focused,
             )
         });
+        self.focused_now = focused;
+        self.focus_lost |= focused != Some(true);
         if !self.ui_ran {
             self.tell_tray_unseen(now, reported);
         }
@@ -990,6 +1126,32 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
         }
         ctx.request_repaint_after(TRAY_POLL);
+    }
+
+    /// What a pass reads at its start at `now` for the setup view: whether
+    /// the previous pass showed a setup kind (`after_step`), the access
+    /// ([`App::read_access`]) and the driver's facts ([`App::read_driver`]).
+    /// A remembered "open System Settings" is forgotten on a pass whose
+    /// setup is none of the screens that lead to it (install, try again,
+    /// still off), and on the first pass past [`OPEN_AFTER_REQUEST_LIMIT`]
+    /// after its request.
+    fn read_setup(&mut self, now: Instant) {
+        let shown_before = self.setup().is_some();
+        self.read_access();
+        self.after_step = shown_before;
+        self.read_driver(now);
+        let leads_to_open = matches!(
+            self.setup(),
+            Some(SetupStep::Driver(
+                DriverStep::Install | DriverStep::Failed | DriverStep::SwitchOn
+            ))
+        );
+        let expired = self
+            .open_after_request
+            .is_some_and(|asked| now.saturating_duration_since(asked) > OPEN_AFTER_REQUEST_LIMIT);
+        if !leads_to_open || expired {
+            self.open_after_request = None;
+        }
     }
 
     /// Reads the system's camera access when it may have changed: on the
@@ -1019,9 +1181,49 @@ impl App {
     }
 
     /// The setup step the main screen shows instead of the preview and
-    /// the controls, from the status as last read.
+    /// the controls, from the access as last read and the driver's facts as
+    /// read at this pass's start.
     fn setup(&self) -> Option<SetupStep> {
-        self.access_now.and_then(view_model::setup_step)
+        let (driver, after, long) = (self.driver_now, self.after_step, self.unsettled_long);
+        self.access_now
+            .and_then(|access| view_model::setup_step(access, driver, after, long))
+    }
+
+    /// Reads the driver's facts at `now`, once per pass, at the start of
+    /// `logic` (two atomic loads and a short lock; never blocks or
+    /// prompts), and moves the unsettled clock: it starts on the first
+    /// pass that finds the facts unsettled once the launch step has ended,
+    /// and stops when they settle. When the launch step is seen to end
+    /// while Settings is shown, the cameras are listed once more: a list
+    /// asked before then found the camera system held back.
+    fn read_driver(&mut self, now: Instant) {
+        let ended_before = self.driver_now.launch_step_ended;
+        let facts = (self.driver.facts)();
+        self.driver_now = facts;
+        if !view_model::driver_unsettled(facts) {
+            self.unsettled_since = None;
+            self.unsettled_long = false;
+        } else if facts.launch_step_ended {
+            let since = *self.unsettled_since.get_or_insert(now);
+            self.unsettled_long |= now.saturating_duration_since(since) > UNSETTLED_LIMIT;
+        }
+        if !ended_before && facts.launch_step_ended && self.screen == Screen::Settings {
+            self.keeper.list_cameras();
+        }
+    }
+
+    /// Whether this pass holds the "Garim Camera missing" row back
+    /// ([`view_model::driver_hold`]).
+    fn hold(&self) -> bool {
+        view_model::driver_hold(self.access_now, self.driver_now, self.unsettled_long)
+    }
+
+    /// The facts at `now` with no picture drawn ([`Preview::unseen_facts`]),
+    /// read through the hold ([`view_model::held`]) as the drawn pass's
+    /// are, so the tray and the window agree on a logic-only pass.
+    fn unseen(&mut self, now: Instant) -> Facts {
+        let hold = self.hold();
+        view_model::held(self.preview.unseen_facts(&self.keeper, now), hold)
     }
 
     /// What `ui` does: a hidden window draws nothing and never runs the
@@ -1053,6 +1255,7 @@ impl App {
                 (Screen::Main, Some(step)) => self.draw_setup(ui, step, now.0),
                 (Screen::Main, None) => {
                     self.setup_shown = false;
+                    self.driver_shown = false;
                     self.draw_main(ui, now, reported);
                 }
                 (Screen::Settings | Screen::About, _) => self.draw_sub(ui, now.0),
@@ -1086,30 +1289,104 @@ impl App {
     /// towards the keeper is a hidden window's, as Settings' is: the first
     /// such pass after a main view ends the window's demand, no pass runs
     /// [`Preview::pass`], and the tray is told the unseen facts with the
-    /// window asking for no loop. The step's button asks the system for
-    /// camera access (not under a dialog, by the app's own state, as in
-    /// [`App::draw`]) and reads the status at once, so an answer given
-    /// inside the request, which wakes nobody, is seen. No pass is asked
-    /// for: nothing moves here, and `on_logic`'s poll and the access's
-    /// wake bring the next.
+    /// window asking for no loop. The driver is asked for a new read on
+    /// the first pass of checking or step 2 and on a regained focus
+    /// ([`App::refresh_on_show`]). The step's button acts as
+    /// [`App::take_step_button`] says, and a remembered "open System
+    /// Settings" is acted on ([`App::open_when_approval_is_awaited`]),
+    /// neither under a dialog (by the app's own state, as in
+    /// [`App::draw`]). No pass is asked for: nothing moves here, and
+    /// `on_logic`'s poll and the wakes of the access and the driver bring
+    /// the next.
     fn draw_setup(&mut self, ui: &mut Ui, step: SetupStep, now: Instant) {
         if !std::mem::replace(&mut self.setup_shown, true) {
             self.preview.idle(&self.keeper, Some(false));
         }
-        let facts = self.preview.unseen_facts(&self.keeper, now);
-        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, step);
+        self.refresh_on_show(step);
+        let facts = self.unseen(now);
+        let progress = view_model::setup_progress(step, self.driver_now);
+        let shown = (step, progress, self.layout);
+        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, shown);
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
-        if step_output.primary_clicked && !self.dialog_open() {
-            (self.access.request)();
-            self.read_access_now();
+        if !self.dialog_open() {
+            if step_output.primary_clicked {
+                self.take_step_button(ui.ctx(), step, now);
+            }
+            self.open_when_approval_is_awaited(step, now);
         }
         self.after_facts(&facts, false, now, self.setup());
         self.refusal_dialog(ui.ctx());
+    }
+
+    /// Asks the driver for a new read of the extension's state when this
+    /// drawn pass of `step` is the first to show checking or step 2 (from
+    /// the main view or step 1), or when it finds the window focused after
+    /// some pass since the last such drawn pass, drawn or logic-only, found
+    /// it unfocused or could not tell (the user may come back from System
+    /// Settings). A hidden window and a logic-only pass never come here.
+    fn refresh_on_show(&mut self, step: SetupStep) {
+        let driver_kind = step != SetupStep::CameraAccess;
+        let shown_before = std::mem::replace(&mut self.driver_shown, driver_kind);
+        let focused = self.focused_now == Some(true);
+        let regained = self.focus_lost && focused;
+        self.focus_lost = !focused;
+        if driver_kind && (!shown_before || regained) {
+            (self.driver.refresh)();
+        }
+    }
+
+    /// The step's button was pressed at `now` on `step`: step 1 asks for
+    /// camera access and reads the status at once, so an answer given
+    /// inside the request, which wakes nobody, is seen; install and try
+    /// again ask the driver to install Garim Camera and remember to open
+    /// System Settings once approval is awaited; still off opens the
+    /// switch's pane; restart Garim and move to Applications quit as the
+    /// tray's Quit does (refused only while an application is known to
+    /// read Garim Camera).
+    fn take_step_button(&mut self, ctx: &egui::Context, step: SetupStep, now: Instant) {
+        match step {
+            SetupStep::CameraAccess => {
+                (self.access.request)();
+                self.read_access_now();
+            }
+            SetupStep::Driver(DriverStep::Install | DriverStep::Failed) => {
+                (self.driver.request)();
+                self.open_after_request = Some(now);
+            }
+            SetupStep::Driver(DriverStep::SwitchOn) => {
+                (self.open)(Address::CameraExtensionSettings);
+            }
+            SetupStep::Driver(DriverStep::RestartGarim | DriverStep::MoveToApplications) => {
+                self.quit_from_tray(ctx, now);
+            }
+            SetupStep::Checking
+            | SetupStep::Driver(DriverStep::RestartMac | DriverStep::Blocked) => {}
+        }
+    }
+
+    /// Opens the switch's pane once, on the first drawn pass of the still-off
+    /// screen at `now` within [`OPEN_AFTER_REQUEST_LIMIT`] of the request
+    /// that install or try again made (the system reports that approval is
+    /// awaited about a tenth of a second after it, ui-spec 4.1). Nothing is
+    /// opened for a request whose screen turned to still-off only after
+    /// that limit, after the window was hidden, or after it left the main
+    /// screen: the remembered open is forgotten then
+    /// ([`App::read_setup`], [`App::hide`], [`App::set_screen`]). A
+    /// request that failed at once keeps it until the limit, so an
+    /// approval awaited within it still opens the pane.
+    fn open_when_approval_is_awaited(&mut self, step: SetupStep, now: Instant) {
+        let within = self
+            .open_after_request
+            .is_some_and(|asked| now.saturating_duration_since(asked) <= OPEN_AFTER_REQUEST_LIMIT);
+        if step == SetupStep::Driver(DriverStep::SwitchOn) && within {
+            self.open_after_request = None;
+            (self.open)(Address::CameraExtensionSettings);
+        }
     }
 
     /// A drawn pass of Settings or About at `now`, which towards the keeper
@@ -1132,7 +1409,7 @@ impl App {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));
         }
-        let facts = self.preview.unseen_facts(&self.keeper, now);
+        let facts = self.unseen(now);
         // The list is read, and the group's items built, once in this pass:
         // the view draws them and a click is mapped over the very same
         // items, so a list landing between the two cannot shift a pick.
@@ -1260,6 +1537,7 @@ impl App {
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.open_after_request = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -1365,7 +1643,7 @@ impl App {
     /// window, then a dialog). The repaint makes a hidden window apply the
     /// close now rather than at the next poll.
     fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
-        let facts = self.preview.unseen_facts(&self.keeper, now);
+        let facts = self.unseen(now);
         if quit_allowed(facts.readers, facts.loop_exists_or_starting) {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1386,7 +1664,7 @@ impl App {
     /// whether or not a pass drew it, so the drawn and the unseen passes
     /// say the same.
     fn tell_tray_unseen(&mut self, now: Instant, reported: Option<bool>) {
-        let facts = self.preview.unseen_facts(&self.keeper, now);
+        let facts = self.unseen(now);
         self.after_facts(&facts, self.wanted(reported), now, self.setup());
     }
 
@@ -1737,16 +2015,16 @@ fn paint_sub(
     (bar, list, asked)
 }
 
-/// Paints the main screen showing `step` for one pass: the frame, the main
-/// screen's top bar, the resize zones, and the block on the layer's
-/// background, 16 points in at the sides, with the step's view filling it
-/// down to the window's bottom. Returns what the user did in the bar and in
-/// the step.
+/// Paints the main screen showing `step` for one pass, with its `progress`
+/// and in System Settings' `layout`: the frame, the main screen's top bar,
+/// the resize zones, and the block on the layer's background, 16 points in
+/// at the sides, with the step's view filling it down to the window's
+/// bottom. Returns what the user did in the bar and in the step.
 pub(super) fn paint_setup(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
-    step: SetupStep,
+    (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
 ) -> (BarOutput, SetupOutput) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
@@ -1758,7 +2036,7 @@ pub(super) fn paint_setup(
         .inner_margin(Margin::symmetric(side, 0))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            setup_view(ui, step, strings)
+            setup_view(ui, step, progress, layout, strings)
         })
         .inner;
     (bar, output)
