@@ -133,6 +133,9 @@ The maintainer runs `minisign-2.0.0-macos.zip` (SHA-256
 `011dbff0f96b630907b0e2b21f82219eeeff535c0798073384f61e1541922c86`), unzipped at user level by them, with
 no system-wide install. The secret key is then on no developer machine; the second pair is the rotation key, offline behind a
 password; both public keys are compiled in, either accepted; a lost or leaked one is replaced next release.
+(As done on 2026-12-09: on the maintainer's word the coordinator made the environment, the tag rulesets
+and key 1, whose secret went into the environment's secret unseen; key 2 was made by the maintainer and
+is kept on their Mac behind its password, at their wish, not on an offline volume; `docs/release.md`.)
 
 What GitHub's settings do (docs.github.com, read 2026-12-08). Environments: "Only branches and tags
 that match your specified name patterns can deploy to the environment", and "Secrets stored in an
