@@ -56,9 +56,10 @@ fn link_icon() -> Result<(), String> {
     std::fs::write(&res, compiled).map_err(|error| fault(&res, &error.to_string()))?;
     // `garim-app` is the package's default binary name; if the binary were
     // ever named otherwise, cargo would reject this instruction loudly,
-    // which is the right failure. The argument also reaches that binary's
-    // own unit-test harness, and not the examples or `tests/*.rs`. The
-    // whole value is one linker argument, so a space in the path is safe.
+    // which is the right failure. The instruction applies only when
+    // building the binary target `garim-app` (the Cargo Book: "only when
+    // building the binary target with name BIN"). The whole value is one
+    // linker argument, so a space in the path is safe.
     println!("cargo:rustc-link-arg-bin=garim-app={}", res.display());
     Ok(())
 }

@@ -607,9 +607,12 @@ function Assert-LogHas([string]$Log, [string]$Pattern) {
 
 # The icon groups (RT_GROUP_ICON) of a program or library, loaded as data
 # only (nothing of it runs): each group's name ("#<id>" for a number,
-# "name:<text>" for a string), and for the first group its languages, its
-# bytes, and the bytes of each icon (RT_ICON) it names by id (null when
-# there is no such icon). Every byte is copied before the file is freed.
+# "name:<text>" for a string), in the order of the file's resource
+# directory, which lists named entries first, sorted, then numbered ones;
+# and for the first group, the one the shell shows (build_icon_res.rs cites
+# the rule), its languages, its bytes, and the bytes of each icon (RT_ICON)
+# it names by id (null when there is no such icon). Every byte is copied
+# before the file is freed.
 function Read-IconResources([string]$File) {
     if (-not ('GarimTest.IconResources' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -710,26 +713,33 @@ namespace GarimTest {
 # number 1, in language 0x0409 alone, whose entries are the .ico's directory
 # entries in order (their first 12 bytes) and whose icons are the .ico's
 # images byte for byte; otherwise one sentence saying what differs. With
-# -SizesOnly (Setup's own programs, whose engine may encode the icon its own
-# way): only one icon group whose entries have the .ico's widths and heights
-# in some order.
-function Get-IconProblem([string]$File, [string]$Ico, [switch]$SizesOnly) {
+# -MainIconSizesOnly (Setup's own programs): the group the shell shows is
+# the one named MAINICON, and its entries have the .ico's widths and heights
+# in some order; other groups may exist. Inno Setup 6.7.1's Setup and
+# uninstaller hold the groups MAINICON, Z_GROUPICON and Z_GROUPICON_DARK,
+# and SetupIconFile replaces MAINICON's images with its own encoding.
+function Get-IconProblem([string]$File, [string]$Ico, [switch]$MainIconSizesOnly) {
     $read = Read-IconResources $File
     $icoBytes = [IO.File]::ReadAllBytes($Ico)
     $count = [BitConverter]::ToUInt16($icoBytes, 4)
+    $groups = $read.Groups -join ', '
     if ($read.Groups.Count -eq 0) { return 'no icon group' }
-    if ($read.Groups.Count -ne 1) { return "$($read.Groups.Count) icon groups: $($read.Groups -join ', ')" }
+    if ($MainIconSizesOnly) {
+        if ($read.Groups[0] -cne 'name:MAINICON') { return "the icon group the shell shows is $($read.Groups[0]), not name:MAINICON (groups: $groups)" }
+    } elseif ($read.Groups.Count -ne 1 -or $read.Groups[0] -cne '#1') {
+        return "$($read.Groups.Count) icon groups: $groups, not #1 alone"
+    }
     $group = $read.Group
     if ($null -eq $group -or $group.Length -lt 6) { return 'the icon group cannot be read' }
     $groupCount = [BitConverter]::ToUInt16($group, 4)
+    if ($groupCount -eq 0) { return 'the icon group has no entries' }
     if ($group.Length -lt 6 + 14 * $groupCount) { return "the icon group is $($group.Length) bytes for $groupCount entries" }
-    if ($SizesOnly) {
+    if ($MainIconSizesOnly) {
         $want = @(0..($count - 1) | ForEach-Object { "$($icoBytes[6 + 16 * $_])x$($icoBytes[7 + 16 * $_])" } | Sort-Object) -join ' '
         $have = @(0..($groupCount - 1) | ForEach-Object { "$($group[6 + 14 * $_])x$($group[7 + 14 * $_])" } | Sort-Object) -join ' '
         if ($have -ne $want) { return "the icon group's sizes are '$have', the .ico's '$want'" }
         return ''
     }
-    if ($read.Groups[0] -ne '#1') { return "the icon group is $($read.Groups[0]), not #1" }
     if ($read.Languages.Count -ne 1 -or $read.Languages[0] -ne 0x0409) { return "the icon group's languages are $($read.Languages -join ', '), not 1033 alone" }
     if ($groupCount -ne $count) { return "the icon group has $groupCount entries, the .ico $count" }
     for ($i = 0; $i -lt $count; $i++) {
@@ -954,12 +964,20 @@ function Invoke-FullRun {
         $hostFile = Join-Path $InstallDir 'garim-app.exe'
         $problem = Get-IconProblem $hostFile $ico
         if ($problem) { throw "garim-app.exe: $problem" }
+        'ok: the installed garim-app.exe carries the app icon as group 1'
         # The check can fail: a file without an icon is told apart.
         $problem = Get-IconProblem (Join-Path $InstallDir 'onnxruntime.dll') $ico
         if ($problem -ne 'no icon group') { throw "onnxruntime.dll: '$problem', not 'no icon group'" }
+        'ok: the control onnxruntime.dll has no icon group'
+        # garim-vcam's example, built by the installer job: a Rust program
+        # this repository builds for Windows without the icon.
+        $problem = Get-IconProblem $TestHost $ico
+        if ($problem -ne 'no icon group') { throw "section_host.exe: '$problem', not 'no icon group'" }
+        'ok: section_host.exe has no icon group'
         foreach ($file in $release.Setup, (Join-Path $InstallDir 'unins000.exe')) {
-            $problem = Get-IconProblem $file $ico -SizesOnly
+            $problem = Get-IconProblem $file $ico -MainIconSizesOnly
             if ($problem) { throw "$(Split-Path -Leaf $file): $problem" }
+            "ok: $(Split-Path -Leaf $file) shows MAINICON with the app icon's sizes"
         }
         $base = Open-View '64'
         try {
@@ -968,6 +986,7 @@ function Invoke-FullRun {
             try { $icon = [string]$key.GetValue('DisplayIcon') } finally { $key.Dispose() }
         } finally { $base.Dispose() }
         if ($icon -ne $hostFile) { throw "DisplayIcon is '$icon', not '$hostFile'" }
+        "ok: DisplayIcon is $hostFile"
     }
 
     Invoke-Test 'the_installed_filter_serves_each_reader' {
