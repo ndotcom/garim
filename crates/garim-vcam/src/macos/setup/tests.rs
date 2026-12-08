@@ -1575,3 +1575,359 @@ fn a_launch_step_held_up_on_its_queue_ends_at_the_limit() {
     barrier(&at_once);
     barrier(&within);
 }
+
+// --- what the driver logs ---------------------------------------------------
+
+/// Records the events logged on a thread that asked to be recorded, with
+/// their level and message. One subscriber serves the whole test process,
+/// installed as the global default on first use, as
+/// `garim-capture/src/macos/tests/log_count.rs` and `windows/tests.rs` do:
+/// a per-thread subscriber lets another thread (the shell tests step the
+/// machine on a dispatch queue's thread) cache a callsite as never enabled
+/// (tokio-rs/tracing issues 3611 and 2874). Those helpers only count
+/// warnings; these tests need the text, and DEBUG too, so this keeps both.
+mod log_record {
+    use std::cell::{Cell, RefCell};
+    use std::fmt;
+    use std::sync::OnceLock;
+
+    use tracing::field::{Field, Visit};
+    use tracing::level_filters::LevelFilter;
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    thread_local! {
+        static RECORDING: Cell<bool> = const { Cell::new(false) };
+        static LINES: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+
+    /// Runs `body` and returns the events logged on THIS thread while it
+    /// ran, DEBUG and above, in order; other threads' events are not kept.
+    ///
+    /// Panics if another global subscriber was installed first, and if this
+    /// thread is already recording.
+    pub(super) fn logged(body: impl FnOnce()) -> Vec<(Level, String)> {
+        let installed = *INSTALLED
+            .get_or_init(|| tracing::subscriber::set_global_default(RecordOnThread).is_ok());
+        assert!(
+            installed,
+            "another global tracing subscriber was installed first"
+        );
+        // Repairs a callsite left "never" by a `register()` that overlapped
+        // the first install, as `log_count.rs` does.
+        tracing::callsite::rebuild_interest_cache();
+        assert!(!RECORDING.with(Cell::get), "this thread already records");
+        LINES.with(|lines| lines.borrow_mut().clear());
+        let recording = Recording::start();
+        body();
+        drop(recording);
+        LINES.with(RefCell::take)
+    }
+
+    /// Ends this thread's recording when dropped, a panic in the body
+    /// included.
+    struct Recording;
+
+    impl Recording {
+        fn start() -> Recording {
+            RECORDING.with(|recording| recording.set(true));
+            Recording
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = RECORDING.try_with(|recording| recording.set(false));
+        }
+    }
+
+    /// The `message` field; `info!("{text}")` hands it over as format
+    /// arguments, which reach `record_debug`.
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    /// Interested in DEBUG and above on every thread (an answer that
+    /// depended on the thread would be cached for all of them); records on
+    /// recording threads only, and decides that before it visits a field,
+    /// so a thread that is not recording formats nothing.
+    struct RecordOnThread;
+
+    impl Subscriber for RecordOnThread {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::DEBUG
+        }
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::DEBUG)
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            // `try_with`: an event logged while the thread's locals are
+            // torn down is dropped, not a panic.
+            if !RECORDING.try_with(Cell::get).unwrap_or(false) {
+                return;
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            let line = (*event.metadata().level(), message.0);
+            let _ = LINES.try_with(|lines| lines.borrow_mut().push(line));
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+}
+
+const COMPLETED: &str = "the activation request ended: completed";
+const AFTER_RESTART: &str = "the activation request ended: it completes after a restart";
+const NEEDS_APPROVAL: &str = "the activation request needs the user's approval";
+const NOT_A_FAILURE: &str = "the activation request ended: cancelled or superseded, not a failure";
+const REPLACING: &str = "replacing the installed extension: versions differ";
+
+/// The lines at INFO and above.
+fn info_and_above(lines: &[(tracing::Level, String)]) -> Vec<(tracing::Level, String)> {
+    lines
+        .iter()
+        .filter(|(level, _)| *level <= tracing::Level::INFO)
+        .cloned()
+        .collect()
+}
+
+fn info(text: &str) -> (tracing::Level, String) {
+    (tracing::Level::INFO, text.to_owned())
+}
+
+/// A started machine whose launch read found a switched-on copy; the id of
+/// the activation the launch submitted.
+fn launch_requesting() -> (Machine, u64) {
+    let (mut machine, read) = started();
+    let activation = one(activations_in(&machine.step(found(read, &[ON]))));
+    (machine, activation)
+}
+
+fn cancelled(id: u64, code: isize, cancelled_by_us: bool) -> Event {
+    Event::Failed {
+        id,
+        code,
+        sysext_domain: true,
+        cancelled_by_us,
+    }
+}
+
+fn finished_with(id: u64, result: Finish) -> Event {
+    Event::Finished { id, result }
+}
+
+#[test]
+fn activation_end_text_names_each_ending() {
+    let text = activation_end_text;
+    assert_eq!(text(&finished_with(1, Finish::Completed)), Some(COMPLETED));
+    assert_eq!(
+        text(&finished_with(1, Finish::AfterReboot)),
+        Some(AFTER_RESTART)
+    );
+    assert_eq!(text(&Event::NeedsApproval { id: 1 }), Some(NEEDS_APPROVAL));
+    assert_eq!(text(&cancelled(1, 12, false)), Some(NOT_A_FAILURE));
+    assert_eq!(text(&cancelled(1, 11, true)), Some(NOT_A_FAILURE));
+    let foreign = Event::Failed {
+        id: 1,
+        code: 12,
+        sysext_domain: false,
+        cancelled_by_us: false,
+    };
+    for nothing in [
+        Event::ReplacementCancelled { id: 1 },
+        cancelled(1, 11, false),
+        failed(1, 9),
+        foreign,
+        Event::NotSubmitted { id: 1 },
+        finished_with(1, Finish::Unknown(7)),
+        Event::Start { installed: true },
+        found(1, &[ON]),
+        Event::Timer(Timer::Cap(1)),
+        Event::Listed(true),
+        Event::Request,
+        Event::Refresh,
+    ] {
+        assert_eq!(text(&nothing), None, "{nothing:?}");
+    }
+}
+
+#[test]
+fn a_launch_that_completes_logs_completed_at_info() {
+    let (mut machine, activation) = launch_requesting();
+    let lines = log_record::logged(|| {
+        machine.step(completed(activation));
+    });
+    assert_eq!(info_and_above(&lines), [info(COMPLETED)]);
+}
+
+#[test]
+fn a_launch_that_needs_approval_logs_it_at_info() {
+    let (mut machine, activation) = launch_requesting();
+    let lines = log_record::logged(|| {
+        machine.step(Event::NeedsApproval { id: activation });
+    });
+    assert_eq!(info_and_above(&lines), [info(NEEDS_APPROVAL)]);
+}
+
+#[test]
+fn a_completion_after_approval_is_logged() {
+    let (mut machine, activation) = launch_requesting();
+    let lines = log_record::logged(|| {
+        machine.step(Event::NeedsApproval { id: activation });
+        machine.step(completed(activation));
+    });
+    assert_eq!(
+        info_and_above(&lines),
+        [info(NEEDS_APPROVAL), info(COMPLETED)]
+    );
+}
+
+#[test]
+fn a_launch_that_completes_after_a_restart_logs_it_at_info() {
+    let (mut machine, activation) = launch_requesting();
+    let lines = log_record::logged(|| {
+        machine.step(finished_with(activation, Finish::AfterReboot));
+    });
+    assert_eq!(info_and_above(&lines), [info(AFTER_RESTART)]);
+}
+
+#[test]
+fn a_superseded_or_own_cancelled_request_does_not_log_completed() {
+    for (code, cancelled_by_us) in [(12, false), (11, true)] {
+        let (mut machine, activation) = launch_requesting();
+        let lines = log_record::logged(|| {
+            machine.step(cancelled(activation, code, cancelled_by_us));
+        });
+        assert_eq!(info_and_above(&lines), [info(NOT_A_FAILURE)], "code {code}");
+        assert!(
+            lines
+                .iter()
+                .all(|(_, text)| !text.contains("ended without a failure")),
+            "code {code}: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn a_replacement_cancelled_request_does_not_log_completed() {
+    let (mut machine, activation) = launch_requesting();
+    let lines = log_record::logged(|| {
+        machine.step(Event::ReplacementCancelled { id: activation });
+    });
+    assert_eq!(info_and_above(&lines), []);
+}
+
+#[test]
+fn a_failed_or_capped_request_adds_no_info_line() {
+    type Ending = fn(u64) -> Event;
+    let endings: [(Ending, &str); 4] = [
+        (|id| failed(id, 9), "the activation request failed"),
+        (
+            |id| Event::NotSubmitted { id },
+            "the activation request could not be submitted",
+        ),
+        (
+            |id| Event::Timer(Timer::Cap(id)),
+            "the activation request gave no answer within its cap",
+        ),
+        (
+            |id| finished_with(id, Finish::Unknown(7)),
+            "the activation request finished with an unknown result",
+        ),
+    ];
+    for (ending, warning) in endings {
+        let (mut machine, activation) = launch_requesting();
+        let event = ending(activation);
+        let lines = log_record::logged(|| {
+            machine.step(event.clone());
+        });
+        assert_eq!(
+            info_and_above(&lines),
+            [(tracing::Level::WARN, warning.to_owned())],
+            "{event:?}"
+        );
+        assert_says_no_activation_end(&lines);
+    }
+}
+
+/// Neither the completed nor the not-a-failure text is among `lines`, at
+/// any level.
+fn assert_says_no_activation_end(lines: &[(tracing::Level, String)]) {
+    assert!(
+        lines
+            .iter()
+            .all(|(_, text)| text != COMPLETED && text != NOT_A_FAILURE),
+        "{lines:?}"
+    );
+}
+
+/// The answers of an activation that is no longer alive.
+fn late_answers(id: u64) -> [Event; 3] {
+    [
+        completed(id),
+        Event::NeedsApproval { id },
+        cancelled(id, 12, false),
+    ]
+}
+
+#[test]
+fn a_completion_after_the_cap_is_not_logged() {
+    let (mut machine, activation) = launch_requesting();
+    machine.step(Event::Timer(Timer::Cap(activation)));
+    let lines = log_record::logged(|| {
+        for event in late_answers(activation) {
+            machine.step(event);
+        }
+    });
+    assert_eq!(info_and_above(&lines), []);
+}
+
+#[test]
+fn an_answer_with_another_id_is_not_logged() {
+    let (mut machine, activation) = launch_requesting();
+    let lines = log_record::logged(|| {
+        for event in late_answers(activation + 100) {
+            machine.step(event);
+        }
+    });
+    assert_eq!(info_and_above(&lines), []);
+}
+
+#[test]
+fn a_superseded_read_does_not_log_the_activation_line() {
+    let (mut machine, read) = started();
+    let lines = log_record::logged(|| {
+        machine.step(cancelled(read, 12, false));
+    });
+    assert_says_no_activation_end(&lines);
+}
+
+#[test]
+fn judge_replacement_logs_replacing_only_for_an_activation_with_different_versions() {
+    let judged = |kind, new| {
+        log_record::logged(|| {
+            judge_replacement(kind, 1, ("1", "1.0"), new);
+        })
+    };
+    assert_eq!(
+        info_and_above(&judged(Kind::Activation, ("2", "1.0"))),
+        [info(REPLACING)]
+    );
+    assert_eq!(
+        info_and_above(&judged(Kind::Activation, ("1", "1.0"))),
+        [info("kept the installed extension: same versions")]
+    );
+    assert_eq!(info_and_above(&judged(Kind::Read, ("2", "1.0"))), []);
+}
