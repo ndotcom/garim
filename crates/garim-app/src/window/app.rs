@@ -1904,7 +1904,9 @@ fn paint(
     let (main, chosen) = egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
+        .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
             let main = main_view(ui, shown, system, strings);
             (main, controls(ui, strings, user, pictures))
         })
@@ -1997,6 +1999,7 @@ fn paint_sub(
     let (list, asked) = egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
+        .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             match screen {
@@ -2034,6 +2037,7 @@ pub(super) fn paint_setup(
     let output = egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(side, 0))
+        .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             setup_view(ui, step, progress, layout, strings)
