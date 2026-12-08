@@ -1095,7 +1095,7 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 13] = [
+    const INSTALLER_IDS: [&str; 24] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
@@ -1109,6 +1109,17 @@ mod tests {
         "installer-settings-left",
         "installer-finished-open-from-start",
         "installer-runtime-missing",
+        "installer-runtime-download-button",
+        "installer-runtime-download-note",
+        "installer-runtime-downloading",
+        "installer-runtime-installing",
+        "installer-runtime-done",
+        "installer-runtime-done-restart",
+        "installer-runtime-busy",
+        "installer-runtime-failed",
+        "installer-runtime-still-missing",
+        "installer-runtime-still-missing-manual",
+        "installer-runtime-missing-page",
     ];
 
     #[test]
@@ -1285,14 +1296,31 @@ mod tests {
         assert_eq!(joined.join(" "), spec);
     }
 
-    /// The English note is ui-spec's own text and every Korean line is
-    /// ui-spec's: neither carries a draft mark. Every other English line
-    /// is a draft.
+    /// The Korean About messages that are not the maintainer's own text:
+    /// the update check's (ADR-0026's draft wording) and the licences
+    /// row's.
+    const KO_ABOUT_DRAFTS: [&str; 9] = [
+        "about-update-check",
+        "about-update-sentence",
+        "about-update-checking",
+        "about-update-latest",
+        UPDATE_NEWER_ID,
+        "about-update-failed",
+        "about-update-releases",
+        "about-licences",
+        "about-licences-note",
+    ];
+
+    /// A Korean About message carries a draft mark exactly when its id is
+    /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
+    /// maintainer's own text. In English the note is ui-spec's own text
+    /// and unmarked; every other English line is a draft.
     #[test]
     fn the_about_drafts_are_marked() {
         let note = ["about-story-1", "about-story-2", "about-story-3"];
         for id in ABOUT_IDS {
-            assert!(!marked_draft(KO_ABOUT, id), "ko {id} is marked a draft");
+            let draft = KO_ABOUT_DRAFTS.contains(id);
+            assert_eq!(marked_draft(KO_ABOUT, id), draft, "ko {id}");
             assert_eq!(marked_draft(EN_ABOUT, id), !note.contains(id), "en {id}");
         }
     }

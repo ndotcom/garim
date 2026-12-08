@@ -32,3 +32,25 @@ installer-settings-left = Your settings were kept.
 installer-finished-open-from-start = Open Garim from the Start menu.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-runtime-missing = Garim needs the Microsoft Visual C++ runtime, a free component made by Microsoft that this computer does not have yet, or has an older version of. It is installed once per computer. Download it from the address below and install it, then run Garim's Setup again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-download-button = Download and install
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-download-note = This downloads the Microsoft Visual C++ runtime from Microsoft, at the address above, and installs it. It is Microsoft's software and comes under Microsoft's terms.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-downloading = Downloading from Microsoft...
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-installing = Microsoft's installer is running...
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-done = The runtime is installed. Press Install to go on.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-done-restart = The runtime is installed. Press Install to go on, and restart Windows before you open Garim.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-busy = Another installation was running, or Microsoft's installer was closed. Wait a moment and press the button again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-failed = The runtime could not be downloaded or installed. Install it yourself from the address above, then press Install.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-still-missing = The runtime is not installed yet. Use the button above, or install it yourself from the address above, then press Install.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-still-missing-manual = The runtime is not installed yet. Install it yourself from the address above, then press Install.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-missing-page = Garim needs the Microsoft Visual C++ runtime, a free component made by Microsoft that this computer does not have yet, or has an older version of. It is installed once per computer.

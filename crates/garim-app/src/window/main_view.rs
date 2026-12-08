@@ -509,7 +509,9 @@ mod tests {
         Action, Facts, Liveness, Readers, Row, StartFailure, StateView, one_view_per_row,
     };
     use crate::window::picture::{PictureFacts, PreviewTexture};
-    use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
+    use crate::window::test_support::{
+        Tree, bounds, click, each_shape, frame, key, painted_texts, themed,
+    };
     use egui::accesskit::{Node, NodeId};
     use egui::epaint::Shape;
     use egui::{ColorImage, Galley, Key, TextureId, TextureOptions};
@@ -650,7 +652,7 @@ mod tests {
     /// The textured rectangles painted with `id`, with their UV.
     fn painted_with(tree: &Tree, id: TextureId) -> Vec<(Rect, Rect)> {
         let mut found = Vec::new();
-        visit(tree, &mut |shape| match shape {
+        each_shape(tree, &mut |shape| match shape {
             Shape::Rect(rect) => {
                 if let Some(brush) = rect.brush.as_ref().filter(|b| b.fill_texture_id == id) {
                     found.push((rect.rect, brush.uv));
@@ -660,32 +662,6 @@ mod tests {
             _ => {}
         });
         found
-    }
-
-    /// The laid-out texts of the pass whose text is `text`.
-    fn galleys_of(tree: &Tree, text: &str) -> Vec<Arc<Galley>> {
-        let mut found = Vec::new();
-        visit(tree, &mut |shape| {
-            if let Shape::Text(shape) = shape
-                && shape.galley.job.text == text
-            {
-                found.push(Arc::clone(&shape.galley));
-            }
-        });
-        found
-    }
-
-    fn visit(tree: &Tree, each: &mut impl FnMut(&Shape)) {
-        fn walk(shape: &Shape, each: &mut impl FnMut(&Shape)) {
-            if let Shape::Vec(shapes) = shape {
-                shapes.iter().for_each(|shape| walk(shape, each));
-            } else {
-                each(shape);
-            }
-        }
-        for clipped in &tree.shapes {
-            walk(&clipped.shape, each);
-        }
     }
 
     #[test]
@@ -1038,7 +1014,10 @@ mod tests {
 
     /// The one laid-out text of the pass whose text is `text`.
     fn one_galley(tree: &Tree, text: &str, case: &str) -> Arc<Galley> {
-        let mut galleys = galleys_of(tree, text);
+        let mut galleys: Vec<Arc<Galley>> = painted_texts(tree, text)
+            .into_iter()
+            .map(|shape| Arc::clone(&shape.galley))
+            .collect();
         assert_eq!(
             galleys.len(),
             1,
@@ -1165,7 +1144,7 @@ mod tests {
             se: r3,
         };
         let mut found = Vec::new();
-        visit(tree, &mut |shape| {
+        each_shape(tree, &mut |shape| {
             if let Shape::Rect(rect) = shape
                 && rect.corner_radius == strip
             {
@@ -1433,7 +1412,7 @@ mod tests {
         let shown = pass(&cannot_open, None, true);
         let rings = |tree: &Tree| {
             let mut found = Vec::new();
-            visit(tree, &mut |shape| {
+            each_shape(tree, &mut |shape| {
                 if let Shape::Rect(rect) = shape
                     && rect.stroke.color == palette.stroke_focus_ring.color32()
                 {
