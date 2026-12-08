@@ -1,7 +1,9 @@
 # Release skeleton: tag v* -> check that the tag is the workspace's version
-# -> build per OS, sign the update manifest -> attach archives, the signed
-# manifest and checksums to a draft GitHub Release. macOS is not archived: a job builds the UNSIGNED
-# disk image and the licence page, and the signed image is made from them on
+# -> build the Linux archives, the Windows setup programs and the unsigned
+# macOS image, sign the update manifest -> attach the archives, the setup
+# programs, the signed manifest and checksums to a draft GitHub Release.
+# macOS is not archived: a job builds the UNSIGNED disk image and the
+# licence page, and the signed image is made from them on
 # the maintainer's Mac (ADR-0003, platform/macos/README.md "Release"). A
 # manual run builds and uploads artifacts and never publishes. Everything
 # marked TODO is intentionally unfinished.
@@ -14,8 +16,9 @@
 #   - the update key of the environment `release`, in the job `sign` alone
 #     (ADR-0026; a test in garim-core's repo_conventions.rs holds it there)
 #   - nothing for macOS: it is signed and notarised on the maintainer's Mac
-#   - later, Windows Authenticode or Azure Trusted Signing credentials:
-#     decide and document them in docs/release.md before adding them
+#   - nothing for Windows: the setup programs are not Authenticode-signed;
+#     if that changes, a signing job of its own downloads the artifact
+#     (never inside `windows-setup`), documented in docs/release.md first
 name: Release
 
 on:
@@ -195,7 +198,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         timeout-minutes: 30
         run: |
-          if ((rustc -vV | Select-String '^host: ').Line -ne 'host: ${{ matrix.triple }}') { Write-Output '::error::rustc on this runner does not build for ${{ matrix.triple }}'; exit 1 }
+          $rustHost = (rustc -vV | Select-String '^host: ').Line; Write-Output "rustc $rustHost; this row builds ${{ matrix.triple }}"; if ($rustHost -ne 'host: ${{ matrix.triple }}') { Write-Output '::error::rustc on this runner does not build for ${{ matrix.triple }}'; exit 1 }
           cargo build --release --locked -p garim-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked -p garim-vcam --example section_host
