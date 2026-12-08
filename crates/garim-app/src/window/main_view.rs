@@ -692,6 +692,30 @@ mod tests {
         }
     }
 
+    /// A covered picture nobody reads, with the guide pending: the badge
+    /// says the face is covered, the image is labelled by that badge and
+    /// the guide's sentence, and the picture is painted.
+    #[test]
+    fn a_reader_less_covered_preview_reads_face_covered_and_the_guide() {
+        let strings = english();
+        let view = window_view(&Facts {
+            readers: Readers::NoReader,
+            guide: true,
+            ..facts()
+        });
+        assert_eq!(view.row, Row::FaceCovered);
+        assert!(view.guide_strip());
+        let ctx = themed();
+        let picture = texture(&ctx);
+        let shown = pass(&view, Some(&picture), true);
+        let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        let found: Vec<_> = labels(&tree).into_iter().filter_map(text_of).collect();
+        let badge = strings.label("state-badge-face-covered");
+        let guide = strings.label(crate::view_model::GUIDE_STRIP_ID);
+        assert_eq!(found, [badge.as_str(), guide.as_str()]);
+        assert_eq!(painted_with(&tree, picture.id()).len(), 1, "no picture");
+    }
+
     #[test]
     fn a_strip_is_drawn_only_when_shown() {
         let strings = english();

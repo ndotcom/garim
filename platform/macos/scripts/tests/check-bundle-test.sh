@@ -111,6 +111,10 @@ sha256  = "$landmark_hash"
 
 $yunet_entry
 EOF
+# A workspace manifest whose [workspace.package] version is write_plist's
+# CFBundleShortVersionString, 0.0.1.
+workspace=$tmp/Cargo.toml
+printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2024"\n' >"$workspace"
 # The same manifest without the landmark entry.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
 printf '%s\n' "$yunet_entry" >"$no_landmark_manifest"
@@ -760,6 +764,104 @@ status=0
 out=$("$check" "$app//" --manifest "$manifest" 2>&1) || status=$?
 verdict several_trailing_slashes_are_handled 0 '!check-bundle: layout:'
 
+# ---- cases: check-bundle.sh, the versions ---------------------------------
+
+# set_build_number <build number>: CFBundleVersion of both plists of $app.
+set_build_number() {
+    plutil -replace CFBundleVersion -string "$1" "$app/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "$1" "$ext/Contents/Info.plist"
+}
+
+# Pins: the 7 variant here, and every variant of the next loop, gave the
+# same result under the digits-only rule this one replaced.
+for number in 7 7.1 7.1.2; do
+    fresh "cfbundleversion_of_one_two_or_three_integers_passes_$number"
+    set_build_number "$number"
+    run_check
+    verdict "cfbundleversion_of_one_two_or_three_integers_passes ($number)" 0 '!check-bundle: plist:'
+done
+
+for number in 1.2.3.4 1a ''; do
+    fresh "cfbundleversion_of_four_parts_letters_or_empty_fails_${number:-empty}"
+    set_build_number "$number"
+    run_check
+    verdict "cfbundleversion_of_four_parts_letters_or_empty_fails ('$number')" 1 \
+        'check-bundle: plist: CFBundleVersion'
+done
+
+fresh the_workspace_version_matching_both_plists_passes
+run_check --workspace-manifest "$workspace"
+verdict the_workspace_version_matching_both_plists_passes 0 '!check-bundle: version:' '!check-bundle: note: version:'
+
+fresh a_host_short_version_other_than_the_workspace_fails
+plutil -replace CFBundleShortVersionString -string 0.0.2 "$app/Contents/Info.plist"
+run_check --workspace-manifest "$workspace"
+verdict a_host_short_version_other_than_the_workspace_fails 1 \
+    "check-bundle: version: Contents/Info.plist's CFBundleShortVersionString '0.0.2' is not the workspace version 0.0.1" \
+    '!systemextension/Contents/Info.plist'
+
+fresh an_extension_short_version_other_than_the_workspace_fails
+plutil -replace CFBundleShortVersionString -string 0.0.2 "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace"
+verdict an_extension_short_version_other_than_the_workspace_fails 1 \
+    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleShortVersionString '0.0.2'" \
+    "!version: Contents/Info.plist's"
+
+fresh an_unusable_workspace_version_fails_the_version_rule
+printf '[workspace.package]\nversion = "0.0.1-beta"\n' >"$tmp/unusable-Cargo.toml"
+run_check --workspace-manifest "$tmp/unusable-Cargo.toml"
+verdict an_unusable_workspace_version_fails_the_version_rule 1 \
+    'check-bundle: version: workspace-version: ' "got '0.0.1-beta'"
+
+fresh without_a_workspace_manifest_the_version_is_noted_not_failed
+plutil -replace CFBundleShortVersionString -string 9.9.9 "$app/Contents/Info.plist"
+run_check
+verdict without_a_workspace_manifest_the_version_is_noted_not_failed 0 \
+    'check-bundle: note: version: not compared with the workspace' '!check-bundle: version:'
+
+# Pins: an unknown option already exited 64 before these options existed.
+# They still pin the new refusals: without the -f check a manifest that is
+# not a file fails the version rule (exit 1); without the release refusal
+# --release alone passes with a note (exit 0), and with --minimum report it
+# fails on the fixture's CFBundleVersion 1 (exit 1).
+for place in "$tmp/absent-Cargo.toml" "$tmp"; do
+    fresh "a_workspace_manifest_that_is_not_a_file_is_bad_usage_$(basename "$place")"
+    run_check --workspace-manifest "$place"
+    verdict "a_workspace_manifest_that_is_not_a_file_is_bad_usage ($(basename "$place"))" 64 '!check-bundle: '
+done
+
+fresh a_workspace_manifest_option_without_a_value_is_bad_usage
+run_check --workspace-manifest
+verdict a_workspace_manifest_option_without_a_value_is_bad_usage 64 '!check-bundle: '
+
+fresh release_without_a_workspace_manifest_is_bad_usage
+run_check --release
+verdict release_without_a_workspace_manifest_is_bad_usage 64 '!check-bundle: '
+
+fresh release_with_minimum_report_is_bad_usage
+run_check --workspace-manifest "$workspace" --release --minimum report
+verdict release_with_minimum_report_is_bad_usage 64 '!check-bundle: '
+
+# check-bundle.sh finds workspace-version.sh beside itself; a copy of the
+# check alone must fail the rule, never pass it silently.
+fresh a_missing_workspace_version_script_fails_the_version_rule
+mkdir "$tmp/lone-check"
+cp "$check" "$tmp/lone-check/check-bundle.sh"
+status=0
+out=$("$tmp/lone-check/check-bundle.sh" "$app" --manifest "$manifest" --workspace-manifest "$workspace" 2>&1) || status=$?
+verdict a_missing_workspace_version_script_fails_the_version_rule 1 'check-bundle: version: ' \
+    'workspace-version.sh'
+
+# A release bundle's CFBundleVersion is the version string itself.
+fresh a_release_needs_cfbundleversion_to_be_the_version
+run_check --workspace-manifest "$workspace" --release
+verdict "a_release_needs_cfbundleversion_to_be_the_version (1 fails)" 1 \
+    "check-bundle: version: Contents/Info.plist's CFBundleVersion is not the workspace version 0.0.1 (a release bundle)" \
+    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleVersion"
+set_build_number 0.0.1
+run_check --workspace-manifest "$workspace" --release
+verdict "a_release_needs_cfbundleversion_to_be_the_version (0.0.1 passes)" 0 '!check-bundle: version:'
+
 # ---- cases: bundle-host.sh, with the real repository's model and licences --
 
 bundle=$scripts/bundle-host.sh
@@ -1201,7 +1303,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool licences)
+rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 

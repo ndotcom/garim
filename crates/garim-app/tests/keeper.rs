@@ -5602,8 +5602,8 @@ fn stopped_plainly(rig: &Rig) {
     assert_eq!((rig.closed(), rig.starts()), (1, 1));
 }
 
-/// The row the window's table gives `view` with no picture drawn, as the
-/// tray reads it while the window is not shown.
+/// The row the window's table gives `view` with no picture drawn, as it
+/// stands while the window is not shown.
 fn row_of(view: &LoopView) -> garim_app::view_model::Row {
     use garim_app::window::pass::{facts, shown_liveness};
     let facts = facts(view, shown_liveness(view, Duration::ZERO), None);
@@ -6126,27 +6126,27 @@ fn reader_lately_on_the_path_with_no_count_holds_from_the_first_view_to_the_boun
 }
 
 /// Views from the moment the count stops saying a reader to one step
-/// before the bound: the loop runs and no row reads "resting".
+/// before the bound: the loop runs and the tray, built from the same facts
+/// with the window not shown, never reads "resting".
 fn no_resting_view_until_the_bound(rig: &Rig, bound: Duration) {
-    for _ in 0..3 {
+    use garim_app::window::pass::{facts, shown_liveness};
+    // A failure names the window's row too.
+    let no_resting_tray = || {
         let view = rig.view();
         assert_eq!(view.phase, Phase::Running, "{view:?}");
-        assert_ne!(
-            row_of(&view),
-            garim_app::view_model::Row::Resting,
-            "{view:?}"
-        );
+        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+        let tray = garim_app::view_model::tray::tray_view(&facts, false, None);
+        let row = row_of(&view);
+        let resting = "state-badge-resting";
+        assert_ne!(tray.sentence.id(), resting, "{row:?} {view:?}");
+    };
+    for _ in 0..3 {
+        no_resting_tray();
         rig.wait_turn();
     }
     rig.advance(bound - STEP);
     for _ in 0..3 {
-        let view = rig.view();
-        assert_eq!(view.phase, Phase::Running, "{view:?}");
-        assert_ne!(
-            row_of(&view),
-            garim_app::view_model::Row::Resting,
-            "{view:?}"
-        );
+        no_resting_tray();
         rig.wait_turn();
     }
 }

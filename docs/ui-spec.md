@@ -54,7 +54,7 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Camera | 일반 카메라 사용 중 / Normal camera in use | A meeting app reads a video device other than Garim Camera |
 | Mask with dot | 설정 필요 / Setup needed | Camera permission or Garim Camera missing |
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
-| Hollow mask | 쉬는 중 / Resting | No app reads Garim Camera; camera off |
+| Hollow mask | 쉬는 중 / Resting | No application reads Garim Camera. It is the tray's word: the tray says what is sent to others. The camera may be on for the window's own preview (entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) |
 
 The running glyphs mean "frames are being sent for an application that
 reads Garim Camera, or that read it until a few seconds ago": with the
@@ -77,9 +77,13 @@ The tray decides in this order; the first match wins.
 | 2 | A meeting app reads the normal camera | Camera | That row's sentence |
 | 3 | Camera permission not decided yet or off, or Garim Camera missing | Mask with dot | That row's sentence |
 | 4 | No loop runs and nothing asks for one (window hidden, no reader known), whatever earlier start error other than camera permission was kept | Hollow mask | 쉬는 중 / Resting |
+| 4a | A loop runs, no application reads Garim Camera (a known count of none, and none until a moment ago), and the window's row only says what its own picture is (face covered, the face-not-found covers, nobody, preparing) | Hollow mask | 쉬는 중 / Resting |
 | 5 | A loop runs and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
-| 6 | Starting, preparing, resting | Hollow mask | That row's sentence |
-| 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture | Solid mask | That row's sentence |
+| 6 | Starting, preparing | Hollow mask | That row's sentence |
+| 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture, while an application reads Garim Camera, or the count is not known | Solid mask | That row's sentence |
+
+(Rows 4a, 6 and 7 entered by the coordinator on 2026-12-08 under the
+maintainer's delegation; wording to be reviewed by them.)
 
 Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
 until it quits or a new loop sends. Where the reader count is unknown
@@ -118,9 +122,11 @@ OBS, Tailscale and Nextcloud fold several good states onto one icon (row 7).
 In the main window the state is a badge at the top left of the preview, with
 the app name when known ("얼굴 가리는 중 · Zoom"). The badge is solid so it
 reads on any video: green for face covered, yellow for setup needed and
-normal camera in use, dark grey for resting and for looking for a face. A
+normal camera in use, dark grey for preparing and for looking for a face. A
 longer explanation, when one is needed, goes in the strip along the bottom
-of the preview ("얼굴을 못 찾아서 화면을 흐리게 했어요").
+of the preview ("얼굴을 못 찾아서 화면을 흐리게 했어요"). (The colours'
+list entered by the coordinator on 2026-12-08 under the maintainer's
+delegation; wording to be reviewed by them.)
 
 There is no Pause, no Off and no manual whole-picture cover. To stop video
 the user uses the meeting app; to show a bare face they select the normal
@@ -210,7 +216,6 @@ The window in each state (the controls stay usable in all of them):
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
 | Face covered, the mask style holding (ADR-0004's amendment on the health mask; not shown before that style is switched on) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip |
-| Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
@@ -233,6 +238,14 @@ The window in each state (the controls stay usable in all of them):
 | Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 닫기 |
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
 | Neutral frame going out (start-up, device change, an error; a running loop standing on a capture error reads the camera row for busy, not found and no usable picture, and the permission row for permission) | dark grey, "준비 중 · Zoom" | the neutral frame |
+
+While the window shows a live picture its badge and strip are that
+picture's, whether or not an application reads Garim Camera ("준비 중",
+"얼굴을 찾는 중" with the setting's sentence, "얼굴 가리는 중"); the badge
+names an application only when one may be reading. "쉬는 중 / Resting" is
+the tray's word, not a row of the window. (Entered by the coordinator on
+2026-12-08 under the maintainer's delegation; wording to be reviewed by
+them.)
 
 Reopening the camera of a running loop (entered on the maintainer's word
 of 2026-12-02 to proceed; wording to be reviewed by them):
@@ -302,7 +315,8 @@ instead of the preview and the controls; step 3 is one sentence in the
 preview's strip (see the rules below).
 Each screen of steps 1 and 2 has, top to bottom: a progress bar, the
 step label ("1단계", "2단계"), one headline, one sentence, one visual,
-and one full-width button at the bottom in the accent colour. It is not a
+and one full-width button at the bottom in the accent colour (two of
+step 2's screens have none, see the rules below). It is not a
 separate wizard: the
 view is computed at every launch from facts (camera permission, Garim
 Camera), so there is nothing to resume for steps 1 and 2; one value is
@@ -364,11 +378,13 @@ under the maintainer's delegation; wording to be reviewed by them):
   again; nothing is stored for that. The guide ends, stored as
   `guide = done`, only when an application is seen reading Garim Camera;
   one sighting is enough, an application that opens Garim Camera only
-  for a moment included. The sentence is shown on the resting row, and
-  on the face-covered and nobody rows when they have no sentence of
-  their own; never while starting, never on "Garim Camera missing",
-  never over a row's own sentence. It has no headline, no live line, no
-  button of its own, no progress bar, no step label and no picture. It
+  for a moment included. The sentence is shown on the face-covered row,
+  and on the nobody row, when they have no sentence of their own; never
+  while starting or preparing, never on "Garim Camera missing", never
+  over a row's own sentence (entered by the coordinator on 2026-12-08
+  under the maintainer's delegation; wording to be reviewed by them).
+  It has no headline, no live line, no button of its own, no progress
+  bar, no step label and no picture. It
   is the one strip sentence that is not about the picture (sections 3
   and 8).
 - The stored value is a new key of the settings file; like every key
@@ -383,12 +399,51 @@ under the maintainer's delegation; wording to be reviewed by them):
   Camera starts the loop as always.
 - In 0.1.0 step 1 shows the mask glyph large in place of the
   illustration, and step 2 shows the path to the switch in words (fixed
-  sentences per macOS version) in place of a drawn picture. Until the
-  extension's first answer exists (tens of milliseconds) the window
-  shows no setup view; after that an unsettled state keeps the main
-  view, with the "Garim Camera missing" row held back as "starting", so
-  a moment in which the camera is not listed never takes a working
-  preview away.
+  sentences per macOS version) in place of a drawn picture. Before the
+  extension's first answer the window shows a checking frame: the setup
+  frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
+  Garim Camera"), no button, and no camera. If nothing settles within
+  30 seconds after the host's launch step, the main view takes over and
+  says what its start finds. After the first answer an unsettled state
+  keeps the main view and holds the "Garim Camera missing" row back:
+  the window keeps the row and the picture it would show with the
+  camera present, without the first-run sentence, so a moment in which
+  the camera is not listed never takes a working preview away.
+- While the extension's state is unsettled right after a setup step
+  (the user has just switched the extension on; the system takes up to
+  15 seconds to list the camera or to say that Garim must be
+  restarted), the window stays on the checking frame and starts no
+  loop, so the camera does not come on and then get taken away. A
+  window that was showing its preview keeps it.
+- Step 2's screens follow the state the macOS lane's handle reports:
+
+  | When | Headline · sentence (ko) | Button |
+  | --- | --- | --- |
+  | Not installed yet | "Garim Camera를 설치해 주세요" · macOS 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
+  | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
+  | Switched on, but this Garim cannot see the camera | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요." | 가림 종료 |
+  | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
+  | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
+  | Blocked by an administrator's policy | "이 Mac에서는 설치할 수 없어요" · "관리자가 Garim Camera 설치를 막아 두었어요." | none |
+  | Any other failure | "Garim Camera를 설치하지 못했어요" · "다시 시도해도 안 되면 가림을 다시 설치해 주세요." | 다시 시도 |
+
+  The screens "restart the Mac" and "an administrator has blocked it"
+  have no button; every other screen has one. 시스템 설정 열기 is one
+  label on both the install screen and the still-off screen: on the
+  install screen the button asks the system to install Garim Camera,
+  and the window opens System Settings when the system reports that
+  approval is awaited (about a tenth of a second later); on the
+  still-off screen it opens System Settings at once. A request that
+  fails at once opens nothing. Not built in 0.1.0: the notice for an
+  update whose new copy the system refused while the old copy still
+  serves. Not measured: the macOS 14 address and sentences; macOS 15
+  (the newer address is measured on 26.6.2 only); the newer address
+  when no extension is installed yet.
+- The progress bar has two segments, one per step, the reached ones in
+  the brand orange (the design system's "step progress"); it shows on
+  steps 1 and 2 while the system has the driver step and Garim Camera
+  is not listed.
+  (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
 - "Where do I choose?" comes with Help: its page on choosing the camera
   also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no
@@ -406,10 +461,10 @@ under the maintainer's delegation; wording to be reviewed by them):
 
 | Situation | Text (ko) | Action |
 | --- | --- | --- |
-| macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 다시 열기 |
+| macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 열기 |
 | 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
 | Camera permission off | section 4's permission panel itself; the setup view does not repeat it | 카메라 설정 열기 |
-| No face for 3 s in preview | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
+| No face for 3 s in preview (not in 0.1.0: the row's own strip already explains the picture; entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
 | First window close after setup (once) (not in 0.1.0: "once" would need a second stored key) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
 
@@ -696,7 +751,9 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   (a recorded gap; maintainer, 2026-12-02). The preview
   has a text equivalent: the badge's text and, when a strip is shown,
   the strip's sentence (one fixed sentence would be false while
-  resting or while a bare face is shown).
+  preparing or while a bare face is shown; entered by the coordinator on
+  2026-12-08 under the maintainer's delegation; wording to be reviewed
+  by them).
 - Polite announcements only. Every control has a name, a selected state and
   a visible focus ring; segmented controls and swatches are single tab
   stops with arrow keys. Each control is one Tab stop and a radio group:
