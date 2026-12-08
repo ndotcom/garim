@@ -294,6 +294,7 @@ run_check "$target"
 verdict an_empty_list_fails 1 'source list is empty'
 
 fresh a_malformed_entry_fails
+# shellcheck disable=SC2016 # ${EXTRA} is the fixture's CMake variable, written literally
 printf 'add_executable(CameraExtension\n  CameraExtension/main.swift\n  ${EXTRA}\n  CameraExtension/StreamSource.swift)\n' \
     >"$target/CMakeLists.txt"
 run_check "$target"
