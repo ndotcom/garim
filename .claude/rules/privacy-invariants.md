@@ -180,7 +180,15 @@ that weakens one needs an ADR and explicit user approval.
   anything and never checks without a press; a change to either needs its
   own ADR, under which the updater first stops trusting the CI-held key (a
   new key, held offline by the maintainer, compiled in; the CI key removed
-  from the accepted list) (ADR-0026; maintainer, 2026-12-08). Local IPC is allowed
+  from the accepted list) (ADR-0026; maintainer, 2026-12-08). Outside the
+  app, one more: the Windows setup program may make one request, to
+  Microsoft's documented address for the C++ runtime of its architecture,
+  only when its runtime check failed and only after the user pressed the
+  button for it (never in a silent run, which refuses); it sends nothing
+  but the request, runs the file only when Microsoft's signature on it
+  verifies, and falls back to the sentence and the address when the
+  request fails (ADR-0010's amendment; maintainer, 2026-12-08: "응").
+  Local IPC is allowed
   only in the forms ADR-0010 names, each with what it may carry; a display
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
   types elsewhere, and the HTTP client's entry points from the change that

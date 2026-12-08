@@ -42,7 +42,10 @@
 #                 holds exactly en.lproj and ko.lproj and no InfoPlist.*;
 #                 each .lproj holds only InfoPlist.strings, a regular file
 #                 that lints and is the one line bundle-host.sh writes, its
-#                 value not empty; the plist's value is the en one
+#                 value not empty; the plist's value is the en one; the
+#                 extension's NSSystemExtensionUsageDescription is not
+#                 empty and, with --i18n, is the text usage-string.sh reads
+#                 from <dir>/en/macos-extension.ftl
 #   arch          every Mach-O file is arm64 only
 #   minimum       no slice of a Mach-O file needs a macOS above the plist's
 #                 (minimum-unreadable: a slice whose minimum cannot be read)
@@ -54,15 +57,18 @@
 #                 --release
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
-#            [--workspace-manifest <Cargo.toml>] [--release] [--minimum report]
+#            [--workspace-manifest <Cargo.toml>] [--i18n <the repository's i18n>]
+#            [--release] [--minimum report]
 #
 # Every rule runs, also when a file cannot be read; each violation is one
 # line "check-bundle: <rule>: <detail>" on stdout, paths relative to the
 # bundle. Lines "check-bundle: note: ..." inform and never fail.
 # Exit 0 when every rule holds, 1 when one does not, 64 for bad usage.
 # The script only reads: it runs nothing of the bundle and changes nothing.
-# Tools: plutil, lipo, otool, shasum, find, awk, grep (macOS and its command-line
-# tools). Tests: scripts/tests/check-bundle-test.sh. Written for the bash
+# Tools: plutil, lipo, otool, shasum, find, awk, grep (macOS and its
+# command-line tools); with --workspace-manifest also workspace-version.sh,
+# and with --i18n usage-string.sh (iconv, tr, head, wc), both beside this
+# script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
 # 3.2 that macOS ships.
 
 set -euo pipefail
@@ -111,11 +117,11 @@ BUILD_NUMBER='^[0-9]+(\.[0-9]+){0,2}$'
 scripts=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--release] [--minimum report]" >&2
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--i18n <dir>] [--release] [--minimum report]" >&2
     exit 64
 }
 
-app="" manifest="" workspace_manifest="" release=0 minimum_mode=enforce
+app="" manifest="" workspace_manifest="" i18n="" release=0 minimum_mode=enforce
 while [[ $# -gt 0 ]]; do
     case $1 in
     --manifest)
@@ -126,6 +132,13 @@ while [[ $# -gt 0 ]]; do
     --workspace-manifest)
         [[ $# -ge 2 ]] || usage
         workspace_manifest=$2
+        shift 2
+        ;;
+    # The repository's i18n directory, whose en/macos-extension.ftl holds
+    # the extension's usage text.
+    --i18n)
+        [[ $# -ge 2 ]] || usage
+        i18n=$2
         shift 2
         ;;
     # A release bundle: CFBundleVersion is the version string itself
@@ -154,6 +167,7 @@ done
 [[ -n $app && -d $app ]] || usage
 [[ -n $manifest && -f $manifest ]] || usage
 [[ -z $workspace_manifest || -f $workspace_manifest ]] || usage
+[[ -z $i18n || -d $i18n ]] || usage
 # A release check compares with the workspace version and reports nothing
 # it would otherwise fail on.
 ((release == 0)) || [[ -n $workspace_manifest && $minimum_mode == enforce ]] || usage
@@ -379,9 +393,10 @@ rule_version() {
 
 # The camera usage description macOS shows when Garim asks for the camera:
 # the plist's value, and one InfoPlist.strings per language bundle-host.sh
-# writes from i18n/<language>/macos.ftl. That the texts equal the fluent
-# files' is a test of the assembly (check-bundle-test.sh), not of this check,
-# which does not read the repository.
+# writes from i18n/<language>/macos.ftl. That these texts equal the fluent
+# files' is a test of the assembly (check-bundle-test.sh), not of this
+# check; the extension's text is compared with its fluent file when --i18n
+# names the repository's i18n directory (usage_of_extension).
 rule_usage() {
     local keys english entries=() entry language
     keys=$(plutil -convert xml1 -o - "$host_plist" 2>/dev/null | grep -o '<key>[^<]*UsageDescription</key>' || true)
@@ -406,6 +421,30 @@ rule_usage() {
             fail usage "$language.lproj must hold only InfoPlist.strings; it holds ${#entries[@]} entries"
         fi
         usage_strings "$language" "$english"
+    done
+    usage_of_extension
+}
+
+# The extension's usage text, what System Settings shows where it lists
+# camera extensions: never empty and, with --i18n, the text bundle-host.sh
+# sets from <dir>/en/macos-extension.ftl. A refusal of the reader is a
+# violation with the reader's own message, and the other rules still run.
+usage_of_extension() {
+    local path text want="" compare=0
+    if [[ -z $i18n ]]; then
+        note "usage: the extension's text is not compared with the fluent file (no --i18n)"
+    elif want=$("$scripts/usage-string.sh" --message extension-usage-description "$i18n/en/macos-extension.ftl" 2>&1); then
+        compare=1
+    else
+        fail usage "$want"
+    fi
+    for path in ${EXTENSIONS[@]+"${EXTENSIONS[@]}"}; do
+        text=$(plist_value "$path/Contents/Info.plist" NSSystemExtensionUsageDescription)
+        if [[ -z $text ]]; then
+            fail usage "$(rel "$path")'s NSSystemExtensionUsageDescription is missing or empty"
+        elif ((compare)) && [[ $text != "$want" ]]; then
+            fail usage "$(rel "$path")'s NSSystemExtensionUsageDescription is not the text of i18n/en/macos-extension.ftl"
+        fi
     done
 }
 

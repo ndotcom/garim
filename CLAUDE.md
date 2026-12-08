@@ -40,6 +40,10 @@ open (the preview), and sleeps afterwards.
    connections (local IPC is allowed in the forms ADR-0010 names),
    it is off until the user enables it, and release metadata is
    signature-verified (minisign) before use. Telemetry does not exist.
+   One more connection, outside the app: the Windows setup program may
+   fetch Microsoft's C++ runtime from Microsoft when it is missing and
+   the user presses the button for it (ADR-0010's amendment of
+   2026-12-08).
 4. **Nothing persists images.** No frame, crop or landmark is written to disk
    outside explicit, user-triggered debug exports. Never log pixel data.
 5. **License hygiene.** Every bundled model has a license we may redistribute
