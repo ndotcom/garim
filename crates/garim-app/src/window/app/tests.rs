@@ -2039,6 +2039,41 @@ fn the_bare_face_warning_is_a_polite_live_region() {
     }
 }
 
+/// On Settings and About the live nodes are exactly the bar's title and,
+/// while a bare face is sent, the warning: nothing else is live.
+#[test]
+fn only_the_title_and_the_warning_are_live_on_settings_and_about() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let (_, bare) = bare_facts()[0].clone();
+    for screen in [Screen::Settings, Screen::About] {
+        let title_id = match screen {
+            Screen::Settings => settings_view::TITLE_ID,
+            _ => about_view::TITLE_ID,
+        };
+        let title = strings.label(title_id);
+        for (facts, warned) in [(covered_facts(), false), (bare.clone(), true)] {
+            let tree = sub_tree(&strings, screen, &facts);
+            let mut live: Vec<(Role, Option<&str>)> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.live().is_some())
+                .map(|node| (node.role(), node.label().or(node.value())))
+                .collect();
+            live.sort_unstable_by_key(|(_, text)| text.map(str::to_owned));
+            let mut expected = vec![(Role::Heading, Some(title.as_str()))];
+            let warning = window_view(&facts)
+                .bare_output_warning()
+                .map(|message| strings.text(message));
+            assert_eq!(warning.is_some(), warned, "{screen:?}");
+            if let Some(warning) = &warning {
+                expected.push((Role::Label, Some(warning.as_str())));
+            }
+            expected.sort_unstable_by_key(|(_, text)| text.map(str::to_owned));
+            assert_eq!(live, expected, "{screen:?} warned {warned}");
+        }
+    }
+}
+
 /// About's two section headers are headings, their text the name.
 #[test]
 fn abouts_section_headers_are_headings() {

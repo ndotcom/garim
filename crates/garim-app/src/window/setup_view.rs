@@ -694,6 +694,28 @@ mod tests {
         }
     }
 
+    /// Every screen has exactly one live node: its headline, or on the
+    /// checking frame its sentence.
+    #[test]
+    fn each_screen_has_one_live_node() {
+        let strings = english();
+        for (step, progress, layout, [title, body, _]) in every_screen() {
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                showing(ui, &strings, (step, progress, layout));
+            });
+            let live: Vec<&Node> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.live().is_some())
+                .collect();
+            assert_eq!(live.len(), 1, "{step:?} {progress:?}: {live:?}");
+            let id = title.or(body).expect("a text");
+            let text = strings.label(id);
+            let found = live[0].label().or(live[0].value());
+            assert_eq!(found, Some(text.as_str()), "{step:?} {progress:?}");
+        }
+    }
+
     /// The checking frame has no headline; its sentence is the polite live
     /// region. The sentence under a headline is not live.
     #[test]
@@ -1013,14 +1035,16 @@ mod tests {
     }
 
     /// The bottom of the painted text `text`, which has no node of its own
-    /// (the step label under the progress bar).
+    /// (the step label under the progress bar): its galley's rect placed at
+    /// the shape's position, the rect a text node would have had (not the
+    /// ink's bounds, which end higher).
     fn painted_bottom(tree: &Tree, text: &str) -> f32 {
         let mut bottom = None;
         each_shape(&tree.shapes, &mut |shape| {
             if let Shape::Text(shape) = shape
                 && shape.galley.job.text == text
             {
-                bottom = Some(shape.visual_bounding_rect().bottom());
+                bottom = Some(shape.galley.rect.translate(shape.pos.to_vec2()).bottom());
             }
         });
         bottom.unwrap_or_else(|| panic!("{text} not painted"))

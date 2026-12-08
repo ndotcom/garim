@@ -676,6 +676,13 @@ mod tests {
                 .iter()
                 .find(|node| node.role() == Role::Button && node.label() == Some(&settings));
             assert!(button.is_none(), "{system:?}");
+            let named: Vec<Role> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.label() == Some("Settings"))
+                .map(|node| node.role())
+                .collect();
+            assert_eq!(named, [Role::Heading], "{system:?}");
             let back = tree.named(&strings.label(BACK_ID)).expect("no back button");
             assert_eq!(back.role(), Role::Button, "{system:?}");
             let back = bounds(back);

@@ -265,3 +265,75 @@ fn external_link(painter: &Painter, centre: Pos2, stroke: Stroke) {
     painter.line_segment([at(-1.0, 1.0), at(6.0, -6.0)], stroke);
     painter.line(vec![at(1.0, -6.0), at(6.0, -6.0), at(6.0, -1.0)], stroke);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Locale;
+    use crate::window::test_support::{Tree, frame, themed};
+    use egui::epaint::{Shape, TextShape};
+
+    /// The one text shape painted in `tree`.
+    fn one_text(tree: &Tree) -> TextShape {
+        fn walk(shape: &Shape, found: &mut Vec<TextShape>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, found)),
+                Shape::Text(text) => found.push(text.clone()),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &tree.shapes {
+            walk(&clipped.shape, &mut found);
+        }
+        assert_eq!(found.len(), 1, "{} text shapes", found.len());
+        found.remove(0)
+    }
+
+    /// The text shape `draw` paints and the cursor's top after it, in a
+    /// fresh window of the usual width.
+    fn drawn(draw: impl Fn(&mut Ui)) -> (TextShape, f32) {
+        let mut after = 0.0;
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            draw(ui);
+            after = ui.cursor().top();
+        });
+        (one_text(&tree), after)
+    }
+
+    /// The header, drawn with a heading's node, is laid out and placed
+    /// exactly as the stock label it replaced: the same position, galley
+    /// rect and wrap width, and the same room taken below it, in each
+    /// shipped locale, the pseudo one, and for a text long enough to wrap.
+    #[test]
+    fn the_header_is_laid_out_as_the_stock_label_was() {
+        let mut texts: Vec<String> = [Locale::En, Locale::Ko, Locale::Pseudo]
+            .into_iter()
+            .map(|locale| Strings::for_system(locale, System::Macos).label(STORY_ID))
+            .collect();
+        texts.push(texts[0].repeat(8));
+        for text in &texts {
+            let (new, new_after) = drawn(|ui| header(ui, text));
+            // The form the header had as a stock label.
+            let (old, old_after) = drawn(|ui| {
+                padded(ui, HEADER, |ui| {
+                    super::text(ui, text, &tokens::T4_BOLD, false)
+                })
+            });
+            assert_eq!(new.pos, old.pos, "{text}");
+            assert_eq!(new.galley.rect, old.galley.rect, "{text}");
+            let wrap = |shape: &TextShape| shape.galley.job.wrap.max_width;
+            assert_eq!(wrap(&new), wrap(&old), "{text}");
+            assert_eq!(new_after, old_after, "{text}");
+        }
+        assert!(one_row_more(&texts), "the long text does not wrap");
+    }
+
+    /// Whether the last text lays out on more rows than the first.
+    fn one_row_more(texts: &[String]) -> bool {
+        let rows = |text: &String| drawn(|ui| header(ui, text)).0.galley.rows.len();
+        texts
+            .last()
+            .is_some_and(|long| rows(long) > rows(&texts[0]))
+    }
+}

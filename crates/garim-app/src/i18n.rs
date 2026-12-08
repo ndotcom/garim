@@ -1129,6 +1129,7 @@ mod tests {
         assert!(!marked_draft(KO_TRAY, "tray-quit-refused"));
         assert!(marked_draft(KO_TRAY, "tray-quit-refused-no-app"));
         assert!(marked_draft(KO_TRAY, "tray-quit-refused-ok"));
+        assert!(marked_draft(KO_TRAY, "tray-quit-refused-name"));
         for id in TRAY_IDS {
             assert!(marked_draft(EN_TRAY, id), "{id}");
         }

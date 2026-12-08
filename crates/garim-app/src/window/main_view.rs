@@ -748,14 +748,44 @@ mod tests {
         assert_eq!(heading.value(), None);
     }
 
-    /// Each live node with its text, in one tree.
+    /// Each live node with its text, in one tree; a live node without text
+    /// fails the test.
     fn live_nodes(tree: &Tree) -> Vec<(NodeId, String)> {
         tree.ids
             .iter()
             .zip(&tree.nodes)
             .filter(|(_, node)| node.live().is_some())
-            .filter_map(|(id, node)| text_of(node).map(|text| (*id, text.to_owned())))
+            .map(|(id, node)| {
+                let text = text_of(node).unwrap_or_else(|| panic!("live without text: {node:?}"));
+                (*id, text.to_owned())
+            })
             .collect()
+    }
+
+    /// In every row the live nodes are exactly the badge (a status) and,
+    /// when a strip is shown, its sentence (a label); nothing else, the
+    /// image included, is live.
+    #[test]
+    fn only_the_badge_and_the_strip_are_live() {
+        let strings = english();
+        for view in one_view_per_row() {
+            let tree = shown(&view, &strings);
+            let live: Vec<&Node> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.live().is_some())
+                .collect();
+            let expected = 1 + usize::from(view.strip().is_some());
+            assert_eq!(live.len(), expected, "{:?}: {live:?}", view.row);
+            for node in live {
+                let role = node.role();
+                assert!(
+                    matches!(role, Role::Status | Role::Label),
+                    "{:?}: {role:?}",
+                    view.row
+                );
+            }
+        }
     }
 
     /// A view drawn twice gives its live nodes the same ids and texts, so
