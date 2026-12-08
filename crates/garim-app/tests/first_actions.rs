@@ -91,6 +91,15 @@ fn the_program_sets_the_switches_itself() {
     assert_ready(&mut program(Some((&library, &bundled_model()))));
 }
 
+/// The installed program finds its library through a canonical path, which
+/// on Windows is spelt `\\?\C:\...`; that spelling goes through the narrowed
+/// load of the library's imports and the real load, and the check is ready.
+#[test]
+fn the_self_check_is_ready_with_the_products_path_spelling() {
+    let library = std::fs::canonicalize(library_path()).unwrap();
+    assert_ready(&mut program(Some((&library, &bundled_model()))));
+}
+
 #[test]
 fn the_program_overrides_switches_set_to_zero() {
     let library = library_path();

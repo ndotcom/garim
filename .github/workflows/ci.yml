@@ -67,6 +67,9 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      # Compiled by a test with rustc, outside every crate's module tree, so `cargo fmt --all` does not see them.
+      - name: rustfmt (fixture sources outside the crates)
+        run: rustfmt --edition 2024 --check platform/windows/tests/import_search/*.rs
 
   clippy:
     name: clippy (${{ matrix.os }})

@@ -35,6 +35,18 @@ for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
 | `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does), `load_dll`, and `start_child` and `start_job_helper` (host_start_test's child and its helper in a job) |
 | `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1`, `package.ps1` and `installer_messages.ps1` (below; their tests in `scripts/tests/`) |
 
+`tests/import_search/` holds three Rust fixtures, not part of the filter:
+`planted.rs` (a DLL with one export), `needs_planted.rs` (a DLL that
+imports it) and `control.rs` (a program that imports `needs_planted`). A
+Windows test of `garim-app` (`harden`) builds them with `rustc` to show
+where a library's imports are searched; clippy does not cover them, CI
+checks their formatting.
+
+On Windows a development run or a test refuses an ONNX Runtime library
+path written with `/` (in `GARIM_ONNXRUNTIME_TEST_LIBRARY` or
+`--onnxruntime`) before the load, and the log says `kind="before-load"`;
+write the path with backslashes.
+
 ## Build and test
 
 Needs Visual Studio 2022 17.11 or later, or a later Visual Studio (linker
