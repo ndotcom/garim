@@ -121,7 +121,7 @@ jobs:
   # for Windows' git-artifacts workflow runs the installer it built before
   # it is published. The steps are ci.yml's `installer` job's, written out,
   # with these differences on purpose:
-  #   - no shared cache: a job that builds a published file reads none
+  #   - this job reads no shared cache: it builds a published file
   #     (zizmor's cache-poisoning audit; uv's release workflow);
   #   - no step is ever skipped: a tag is never moved, so a row whose
   #     toolchain lacks Arm64X fails here, where CI warns;

@@ -43,7 +43,9 @@ installer's tests on them (the same tests as CI's, without the compile-only
 step) and uploads the very files the tests installed, upgraded and removed,
 as the artifacts `archive-windows-x64` and `archive-windows-arm64`. The
 workflow's `publish` job attaches them to a draft release on a tag's push,
-once `build`, `windows-setup` and `sign` have succeeded.
+once `build`, `windows-setup` and `sign` have succeeded. A manual run of
+the workflow uploads the same artifacts and publishes nothing; they are
+unsigned builds of whatever commit the run was started on.
 
 The setup programs are not Authenticode-signed.
 

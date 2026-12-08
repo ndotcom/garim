@@ -3468,9 +3468,13 @@ fn the_windows_setup_job_skips_no_step() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// The Arm64X check's condition: the arm64 row stops unless the toolchain
+/// check found both ARM64 and Arm64X.
+const ARM64X_CHECK_LINE: &str = r#"if ('${{ matrix.arch }}' -eq 'arm64' -and ('${{ steps.toolchain.outputs.arm64 }}' -ne 'true' -or '${{ steps.toolchain.outputs.arm64x }}' -ne 'true')) {"#;
+
 /// What lets the arm64 row go on without an Arm64X toolchain: no step
-/// before `build the filters` whose script reads the toolchain check's
-/// `arm64x`, compares it with `'true'` and exits 1.
+/// before `build the filters` that holds [`ARM64X_CHECK_LINE`] exactly and
+/// exits 1.
 fn windows_setup_arm64x_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -3487,9 +3491,7 @@ fn windows_setup_arm64x_problems(workflow: &str) -> Vec<String> {
             .filter(|l| is_code(l))
             .map(|l| code_of(l))
             .collect();
-        code.iter()
-            .any(|c| c.contains("steps.toolchain.outputs.arm64x") && c.contains("'true'"))
-            && code.contains(&"exit 1")
+        code.contains(&ARM64X_CHECK_LINE) && code.contains(&"exit 1")
     });
     match (check, filters) {
         (Some(c), Some(f)) if c < f => Vec::new(),
@@ -3516,10 +3518,18 @@ fn the_windows_setup_job_fails_without_arm64x() -> Result<(), Box<dyn std::error
         &format!("{check}      - run: rustup toolchain install\n        working-directory"),
     );
     let not_before = "not before `build the filters`";
+    let inverted = real.replace(
+        ARM64X_CHECK_LINE,
+        &ARM64X_CHECK_LINE.replacen("-ne 'true'", "-eq 'true'", 1),
+    );
     assert_cases(
         windows_setup_arm64x_problems,
         std::slice::from_ref(&real),
-        &[(gone, not_before), (after, not_before)],
+        &[
+            (gone, not_before),
+            (after, not_before),
+            (inverted, not_before),
+        ],
     );
     Ok(())
 }
@@ -3530,10 +3540,14 @@ const WINDOWS_SETUP_ROWS: [&str; 2] = [
     "- { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }",
 ];
 
+/// The host build's first line: it prints the host `rustc -vV` reports and
+/// stops unless it is the row's `triple`.
+const HOST_CHECK_LINE: &str = r#"$rustHost = (rustc -vV | Select-String '^host: ').Line; Write-Output "rustc $rustHost; this row builds ${{ matrix.triple }}"; if ($rustHost -ne 'host: ${{ matrix.triple }}') { Write-Output '::error::rustc on this runner does not build for ${{ matrix.triple }}'; exit 1 }"#;
+
 /// What is wrong with `windows-setup`'s matrix: `include:` other than
-/// [`WINDOWS_SETUP_ROWS`], or a host build whose first code line does not
-/// check `rustc -vV` against the row's `triple` (a runner whose Rust is
-/// another architecture's would build the other program's host).
+/// [`WINDOWS_SETUP_ROWS`], or a host build whose first code line is not
+/// [`HOST_CHECK_LINE`] (a runner whose Rust is another architecture's would
+/// build the other program's host).
 fn windows_setup_matrix_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -3561,10 +3575,11 @@ fn windows_setup_matrix_problems(workflow: &str) -> Vec<String> {
         .into_iter()
         .find(|s| step_keys(s).contains(&"name: build the host and the test host"))
         .and_then(|s| child(s, indent(s[0]) + 2, "run: |"))
-        .and_then(|run| run[1..].iter().copied().find(|l| is_code(l)));
-    if !first.is_some_and(|l| l.contains("rustc -vV") && l.contains("${{ matrix.triple }}")) {
+        .and_then(|run| run[1..].iter().copied().find(|l| is_code(l)))
+        .map(code_of);
+    if first != Some(HOST_CHECK_LINE) {
         problems.push(format!(
-            "the host build's first line is {first:?}, not a check of `rustc -vV` against the row's triple"
+            "the host build's first line is {first:?}, not `{HOST_CHECK_LINE}`"
         ));
     }
     problems
@@ -3575,11 +3590,7 @@ fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::
     let real = release_text()?;
     let arm = "          - { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }\n";
     let build = "          cargo build --release --locked -p garim-app\n";
-    let check = real
-        .lines()
-        .find(|l| l.contains("rustc -vV"))
-        .map(|l| format!("{l}\n"))
-        .ok_or("no host check in release.yml")?;
+    let check = format!("          {HOST_CHECK_LINE}\n");
     let rows = "the matrix rows are";
     let host = "the host build's first line";
     let failing = [
@@ -3589,6 +3600,20 @@ fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::
         (
             real.replace(&check, "")
                 .replace(build, &format!("{build}{check}")),
+            host,
+        ),
+        (
+            real.replace(
+                HOST_CHECK_LINE,
+                &HOST_CHECK_LINE.replace("-ne 'host:", "-eq 'host:"),
+            ),
+            host,
+        ),
+        (
+            real.replace(
+                HOST_CHECK_LINE,
+                r#"Write-Output "rustc -vV ${{ matrix.triple }}""#,
+            ),
             host,
         ),
     ];
@@ -3603,6 +3628,9 @@ fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::
 /// The installer tests' line: it writes the setup program the upload takes.
 const WINDOWS_SETUP_TESTS: &str = r#"run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}""#;
 
+/// The upload's name: `publish` takes `archive-*`.
+const WINDOWS_SETUP_ARTIFACT: &str = "name: archive-windows-${{ matrix.arch }}";
+
 /// Where the installer tests leave the setup program they ran.
 const WINDOWS_SETUP_UPLOAD: &str =
     "path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe";
@@ -3610,7 +3638,7 @@ const WINDOWS_SETUP_UPLOAD: &str =
 /// What could publish a setup program the installer tests did not run: not
 /// exactly one upload, as the job's last step, directly after a step whose
 /// `run:` is [`WINDOWS_SETUP_TESTS`] with no `env:`; an upload not of
-/// [`WINDOWS_SETUP_UPLOAD`] as an `archive-` artifact failing on no file; or
+/// [`WINDOWS_SETUP_UPLOAD`] as [`WINDOWS_SETUP_ARTIFACT`] failing on no file; or
 /// a code line that calls the packaging script itself.
 fn windows_setup_upload_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
@@ -3634,7 +3662,7 @@ fn windows_setup_upload_problems(workflow: &str) -> Vec<String> {
             }
             let with = step_with(steps[u]);
             if !(with.contains(&WINDOWS_SETUP_UPLOAD)
-                && with.iter().any(|k| k.starts_with("name: archive-"))
+                && with.contains(&WINDOWS_SETUP_ARTIFACT)
                 && with.contains(&"if-no-files-found: error"))
             {
                 problems.push(format!("the upload's `with:` is {with:?}"));
@@ -3717,6 +3745,13 @@ fn the_windows_setup_job_uploads_what_its_tests_ran() -> Result<(), Box<dyn std:
         ),
         (real.replace(&path_line, &path_line.replace("release/", "**/")), with),
         (real.replace(&path_line, &path_line.replace("release/", "stage/")), with),
+        (
+            real.replace(
+                WINDOWS_SETUP_ARTIFACT,
+                "name: archive-x86_64-unknown-linux-gnu",
+            ),
+            with,
+        ),
         (
             real.replace(upload, &upload.replace("          if-no-files-found: error\n", "")),
             with,
@@ -3805,19 +3840,61 @@ fn the_windows_setup_job_reads_no_cache() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// What lets `publish` make a draft without the Windows setup programs.
+/// The artifacts `windows-setup`'s two rows upload.
+const WINDOWS_SETUP_ARTIFACTS: [&str; 2] = ["archive-windows-x64", "archive-windows-arm64"];
+
+/// Whether `name` matches the artifact pattern `pattern`, where `*` stands
+/// for any run of characters.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(last)
+}
+
+/// What lets `publish` make a draft without the Windows setup programs:
+/// `needs` without `windows-setup`, or one of [`WINDOWS_SETUP_ARTIFACTS`]
+/// that no unskipped download of `publish` takes, by its `pattern:` or its
+/// `name:`.
 fn publish_windows_setup_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let Some((at, job)) = job_by_key(&lines, "publish") else {
         return vec!["no job has the key `publish`".to_owned()];
     };
+    let mut problems = Vec::new();
     let needs = job_needs(job, at).unwrap_or_default();
-    if needs.contains(&WINDOWS_SETUP) {
-        Vec::new()
-    } else {
-        vec![format!("`publish` needs {needs:?}, not `{WINDOWS_SETUP}`")]
+    if !needs.contains(&WINDOWS_SETUP) {
+        problems.push(format!("`publish` needs {needs:?}, not `{WINDOWS_SETUP}`"));
     }
+    let downloads: Vec<Vec<&str>> = job_steps(job, at)
+        .into_iter()
+        .filter(|s| uses(s, "actions/download-artifact") && !step_keys(s).iter().any(|k| skips(k)))
+        .map(step_with)
+        .collect();
+    for artifact in WINDOWS_SETUP_ARTIFACTS {
+        let taken = downloads.iter().flatten().any(|k| {
+            k.strip_prefix("pattern: ")
+                .is_some_and(|p| glob_matches(p, artifact))
+                || k.strip_prefix("name: ") == Some(artifact)
+        });
+        if !taken {
+            problems.push(format!("`publish` downloads no `{artifact}`"));
+        }
+    }
+    problems
 }
 
 #[test]
@@ -3827,11 +3904,26 @@ fn publish_needs_the_windows_setup() -> Result<(), Box<dyn std::error::Error>> {
         "needs: [build, windows-setup, sign]",
         "needs: [build, sign]",
     );
+    let narrow = real.replace("pattern: archive-*", "pattern: archive-x86_64-*");
     assert_cases(
         publish_windows_setup_problems,
         std::slice::from_ref(&real),
-        &[(without, "`publish` needs [\"build\", \"sign\"]")],
+        &[
+            (without, "`publish` needs [\"build\", \"sign\"]"),
+            (narrow, "`publish` downloads no `archive-windows-x64`"),
+        ],
     );
+    for (pattern, name, expected) in [
+        ("archive-*", "archive-windows-x64", true),
+        ("archive-*-x64", "archive-windows-x64", true),
+        ("*", "archive-windows-arm64", true),
+        ("archive-windows-x64", "archive-windows-x64", true),
+        ("archive-x86_64-*", "archive-windows-x64", false),
+        ("archive-*-x64", "archive-windows-arm64", false),
+        ("archive-windows-x64", "archive-windows-x64-test", false),
+    ] {
+        assert_eq!(glob_matches(pattern, name), expected, "{pattern} {name}");
+    }
     Ok(())
 }
 
