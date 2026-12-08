@@ -37,4 +37,4 @@ pub(crate) mod setup_view;
 pub(crate) mod test_support;
 pub(crate) mod tray;
 
-pub use app::{CameraAccess, Failed, Parts, run};
+pub use app::{CameraAccess, DriverSetupSeam, Failed, Parts, run};

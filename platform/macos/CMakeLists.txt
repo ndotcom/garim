@@ -23,9 +23,14 @@ set(CMAKE_XCODE_GENERATE_SCHEME ON)
 
 set(GARIM_APP_ID me.netwalk.garim)
 set(GARIM_EXTENSION_ID me.netwalk.garim.camera-extension)
-# The one string macOS shows the user about the extension (in the approval
-# prompt and System Settings). A development string of the spike.
-set(GARIM_SYSEXT_USAGE_DESCRIPTION "Garim Camera shows a test picture.")
+# The extension's usage description as the development tool's bundle
+# carries it: both of its plists (CameraExtension/Info.plist.in and
+# ContainerApp/Info.plist.in) take it. macOS shows it in System Settings
+# where it lists camera extensions. The host bundle's assembly
+# (scripts/bundle-host.sh) replaces it in its own copy of the extension with
+# the text of i18n/en/macos-extension.ftl; check-bundle.sh --i18n fails a
+# host bundle that kept this sentence.
+set(GARIM_SYSEXT_USAGE_DESCRIPTION "Garim Camera (development build).")
 
 # The extension's pure logic (the neutral picture, which picture a tick
 # sends, buffer acceptance, the sleep rule, the sink's waiting and ownership

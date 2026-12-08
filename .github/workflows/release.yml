@@ -61,8 +61,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           ./scripts/check_no_vc_runtime.ps1 target\${{ matrix.target }}\release\garim-app.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      # --fail: a dependency with no licence field and no licence files stops the release instead of
+      # being left off the page (cargo-about 0.9.3, src/licenses/resolution.rs).
       - name: Third-party license bundle (GPL compliance)
-        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html
+        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
       # TODO(macos): build platform/macos extension, assemble Garim.app, sign + notarize, dmg
       # TODO(windows): build x86, x64 and Arm64X DirectShow DLLs (ADR-0009), sign, build installer (NSIS/MSI)
       # TODO(linux): AppImage/deb; document v4l2loopback dependency

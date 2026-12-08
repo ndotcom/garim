@@ -34,7 +34,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSString, NSThread, NSURL};
+use objc2_foundation::{NSProcessInfo, NSString, NSThread, NSURL};
 
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
 use super::{Address, LoopThread, NoTray, RaiseStep, Raised, ThreadClass, TrayLabels, log_failure};
@@ -190,6 +190,15 @@ pub(super) fn open(address: Address) {
     if !opened {
         log_failure(address, None);
     }
+}
+
+/// The running system's major version (`NSProcessInfo`'s
+/// `operatingSystemVersion`, which cannot fail), for the layout of System
+/// Settings.
+pub(super) fn major_version() -> isize {
+    NSProcessInfo::processInfo()
+        .operatingSystemVersion()
+        .majorVersion
 }
 
 /// The class for each role. Output presents a frame every tick and does
@@ -633,7 +642,13 @@ mod tests {
 
     #[test]
     fn every_address_parses_as_a_url() {
-        for address in [Address::Homepage, Address::Email, Address::CameraSettings] {
+        let addresses = [
+            Address::Homepage,
+            Address::Email,
+            Address::CameraSettings,
+            Address::CameraExtensionSettings,
+        ];
+        for address in addresses {
             let parsed = NSURL::URLWithString(&NSString::from_str(address.text()));
             let parsed = parsed.unwrap_or_else(|| panic!("{address:?}"));
             let text = parsed.absoluteString().map(|text| text.to_string());

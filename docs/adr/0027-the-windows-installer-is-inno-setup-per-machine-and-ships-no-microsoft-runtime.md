@@ -1,0 +1,197 @@
+---
+status: "accepted"
+date: 2026-12-08
+decision-makers: [maintainer (the engine; no Microsoft runtime shipped; unsigned pending the guest rows), coordinator, Windows lane]
+consulted: [UI lane (sentences, first run), red teams of the installer's plan and design]
+informed: [macOS lane]
+---
+
+# The Windows installer is Inno Setup, per machine, registers the camera, and ships no Microsoft runtime
+
+## Context and Problem Statement
+
+Garim on Windows is a host program and two DirectShow filter DLLs (x86 and
+the native one, ADR-0009) that other programs load. Until now the release
+was a tar.gz; a user could not register the camera without a command line.
+0.1.0 needs an installer: which engine, what it writes, what it refuses,
+and what it does about Microsoft's C++ runtime, which the official
+`onnxruntime.dll` imports.
+
+## Decision Drivers
+
+- Only an administrator may write the directory the filters load from (ADR-0021).
+- The host never runs elevated (ADR-0021); nothing leaves the machine (ADR-0010).
+- A failed install must not end with exit 0 and no camera; an error never shows a raw frame.
+- GPL-compatible tooling present on GitHub's Windows runners, x64 and ARM64.
+- No signing certificate yet (ADR-0003).
+
+## Considered Options
+
+1. Inno Setup 6.7.1 (chosen).
+2. NSIS (the maintainer's first wish, for looks; then "something prettier?", then "screens first").
+3. WiX / MSI.
+4. MSIX.
+5. A one-window engine (Squirrel, Velopack, Burn) or a window of Garim's own over a silent engine.
+
+## Decision Outcome
+
+Chosen option: "Inno Setup", decided by the maintainer on 2026-12-08
+("inno셋업인가 그걸로 바꿔 인스톨러는"), with the wizard cut to progress and
+finish. Decided by the maintainer: the engine, that no Microsoft runtime
+is shipped, and (2026-12-08, asked by them) that Setup may fetch
+Microsoft's runtime from Microsoft on the user's press (ADR-0010's
+amendment of that day). Accepted by the coordinator on 2026-12-08 under
+the maintainer's delegation, the rest being the Windows lane's design
+after its red teams. Still open, to be amended here when decided:
+signing. What the installer does:
+
+- **One setup program per architecture** (x64; ARM64), each with the x86
+  filter and its native one. The wrong machine is refused.
+- **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
+  resolved from the registry's 64-bit view and compared before anything is
+  written; a `/DIR=` or a `/LOADINF=` directory that differs, or an existing
+  directory with a foreign owner or a non-inherited allow entry, is
+  refused, and no earlier directory is remembered.
+- **The installer registers Garim Camera**: each filter through the
+  `regsvr32` of its bitness, and Setup reads both registry views back
+  before the point of no rollback, so a registration that reports success
+  and writes nothing fails the install. First run on Windows therefore has
+  no driver step.
+- **No Microsoft C++ runtime is shipped** (maintainer, 2026-12-08, the
+  third of four options). Setup reads Microsoft's documented key
+  `HKLM\SOFTWARE\[Wow6432Node\]Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>`
+  and requires its `Major`/`Minor` (values Microsoft documents) to be at
+  least the linker version in `onnxruntime.dll`'s header, read at packaging
+  (14.44 for ONNX Runtime 1.31.0; packaging fails below 14.40, since
+  Microsoft does not say the header always holds the newest tools'
+  version). `Installed`, a value Microsoft does not document, is not
+  read. On ARM64 the `arm64` key is required (whether a machine with only
+  the x64 package has it is not measured: such a machine is refused and
+  sent to the ARM64 package). The uninstaller never refuses for the runtime.
+  When it is missing the first installer says so and shows
+  Microsoft's address as text; it opens no connection and starts no
+  browser. In a change of its own Setup gains one button that fetches
+  Microsoft's package from that address and runs it once Microsoft's
+  signature on it has verified, under the conditions of ADR-0010's
+  amendment (never in a silent run; any failure falls back to the
+  sentence). The host itself links the C runtime statically (#499), so
+  only that one library needs the installed runtime.
+- **Setup starts no program**: an elevated Setup cannot reliably start one
+  as the signed-in user. A Start-menu entry; the last page says to open
+  Garim from there.
+- **In use: refuse, name, never close.** Setup and the uninstaller try an
+  exclusive open of the host and each filter; holders are named through
+  Restart Manager (read only, never `RmShutdown`); a program of another
+  session is never named, shown or logged.
+- **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
+  `runtime-missing`, `downgrade`, `in-use`) in a log the caller asked for;
+  1 on the wrong machine; 4 or 5 for a failure while installing. No log
+  unless asked. A silent run is `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  /LOG="<path>"`. The uninstaller's exit codes are the engine's, and it
+  returns before its copy in the temporary directory has finished removing
+  files (Inno Setup's help), so its exit does not mean done.
+- **Unsigned for the first release unless the guest rows change that**
+  (maintainer: see what Smart App Control blocks, then decide). ADR-0003
+  and ADR-0019's Authenticode sentence are amended when that is decided.
+- A failed first install is rolled back and the script removes the
+  filter's keys of both views. The uninstaller removes both views' keys
+  itself and leaves the user's settings; a downgrade is refused. Windows
+  10 on ARM and 32-bit Windows are refused (ADR-0009).
+
+### Consequences
+
+- Good, because a user installs with two clicks and the camera exists afterwards, or the install fails loudly.
+- Good, because nothing of Microsoft's is redistributed and nothing is fetched by Setup.
+- Bad, because a machine without the runtime must fetch Microsoft's package by hand before Setup proceeds.
+- Bad, because a failed UPGRADE is not rolled back by the engine: host and filter may differ in version until Setup runs again (the filter then shows "Garim is not running", never a raw frame).
+- Bad, because an unsigned Setup meets SmartScreen, and Smart App Control blocks unsigned code its cloud service cannot vouch for, with no per-app bypass.
+- Bad, because `HostPath` is not written yet (ADR-0019's gates are not all on main): an app that reads Garim Camera sees "Garim is not running" until the user starts Garim.
+- While unsigned, the ONNX Runtime library is not covered by a signature as ADR-0019 says; its protection is the administrator-only directory (ADR-0021). ADR-0019 is amended with this ADR's acceptance.
+- Bad, because Edge and Chrome hold the filter until their last window closes (closing a tab is not enough: measured), so an update needs them closed; Setup names them.
+- License consequence: Inno Setup's licence is permissive ("All redistributions in binary form must retain all occurrences of the above copyright notice and web site addresses"; since 6.5.0 its author asks, "not strictly required", that users with annual revenue above USD 5000, donations counted, buy a licence; Garim has neither). The FSF: "The installer and the files it installs are separate works." Its Setup stub and uninstaller are shipped unmodified, so `THIRD_PARTY.md`'s "Bundled at packaging time" gains a row with the installer.
+
+### Confirmation
+
+Script tests for staging and the sentences run on both Windows runners
+(#509). Owed with the installer itself: `check_install.ps1` in CI, in the
+job that builds the filters (install, both views' keys, the refusals' exit
+code and tokens, uninstall); the in-use refusal lands in a change of its
+own after the first installer, and the hands-on rows in a fresh guest (the pages in
+both languages; the elevation prompt; SmartScreen; Smart App Control; a
+machine that never had Visual Studio; a second account).
+
+## Pros and Cons of the Options
+
+- **NSIS**: zlib licence; used by OBS and Tauri apps; but not on `windows-latest`, no ARM64 stub, and registration of 64-bit DLLs, in-use handling and the uninstall entry are all by hand.
+- **WiX / MSI**: MS-RL (the FSF: "incompatible with the GNU GPL"; avoidable only with no WiX custom action and no Burn); 3.14 is on `windows-latest`, v4 and later are a download per build and v6 and later binaries are under a maintenance-fee EULA; Alacritty, Rio and RustDesk use it.
+- **MSIX**: an unsigned package installs only through PowerShell, which Microsoft says not to use for wide distribution; in-process modules in other programs are not permitted.
+- **One-window engines**: per-user only, or MS-RL; a window of Garim's own over the silent engine is parked as later work.
+- **Inno Setup**: on all four Windows runner images, ARM64-aware, `regserver` per bitness, documented exit codes, dark mode since 6.6; Setup itself is a 32-bit program. Used by WezTerm, Zed, espanso, Chatterino.
+
+### An existing directory with foreign rules: refuse, do not reset
+
+Setup refuses (`acl`) when `Program Files\Garim`, or a directory below it
+that Setup installs into, already exists and is a reparse point, has no
+DACL, is owned by anyone but Administrators, SYSTEM or TrustedInstaller,
+or carries a non-inherited entry that is not a deny. This is stricter than
+every precedent read, and none refuses on owner or entries:
+
+- WireGuard for Windows (`conf/path_windows.go` at 6ece77bc, L64-124)
+  accepts its top directory as it is, refuses its data directory only when
+  that is a reparse point or resolves elsewhere, and otherwise FORCES
+  owner and a protected DACL on it.
+- Chromium's `mini_installer.cc` (at 269cfc2f, L566-590, L645-672) and
+  Mozilla's update directory (`commonupdatedir.cpp` at dbe4d1b8, L39-45)
+  avoid reuse by an unguessable name, so that the code is the directory's
+  creator; that is not open to Garim, whose filters are registered by a
+  fixed path (ADR-0021).
+- Inno Setup's `[Dirs] Permissions` only adds entries, and Windows
+  Installer's LockPermissions "attempts to preserve the security on
+  objects that already exist".
+
+Garim refuses because the directory holds code that other programs load:
+only an administrator or other software can have made a directory with
+foreign rules under Program Files, Garim cannot know what else was put
+into it, and forcing the rules would bless whatever already sits beside
+the host and the filters. A refusal changes nothing, says why, and the
+remedy is one step (remove or rename the directory). The cost looked for
+and not produced: on Windows 11 ARM64 (build 26300) a directory an
+administrator creates under Program Files was owned by Administrators
+with the policy `nodefaultadminowner` set or not and with UAC on or off
+(measured in the guest on 2026-12-08 over an SSH log-on; an interactive
+elevation, a domain policy and Windows 10 were not measured). If a user
+is ever refused on a directory an earlier Garim made, the rule changes to
+WireGuard's (refuse a reparse point and a non-empty unknown directory;
+force the rules on what Setup creates or finds empty).
+
+## More Information
+
+Sources, re-read at the primary pages on 2026-12-08 by this ADR's red team
+unless marked. Microsoft: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+("The version of the Redistributable installed on the machine must be the
+same or later than the version of the MSVC Build Tools used to create your
+application"; the addresses `https://aka.ms/vc14/vc_redist.x64.exe` and
+`.arm64.exe`), https://learn.microsoft.com/en-us/cpp/porting/binary-compat-2015-2017,
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+(the key; `Version`, `Major`, `Minor`, `Bld`, `Rbld`),
+https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package,
+and the Smart App Control FAQ. Inno Setup: https://jrsoftware.org/files/is/license.txt,
+its source at tag `is-6_7_1`; the `windows-latest` and `windows-11-arm`
+runner images carry 6.7.1 (6.7.4 exists; the installer is built with what
+the image carries, 6.7.0 or later). OBS registers its camera from its installer
+and names holding programs with Retry/Cancel (`obsproject/bouf@0c74f10c`,
+`extra/nsis/mp-installer.nsi` L234, L363-365) and ships ARM64 without an
+installer (`obsproject/obs-studio`, `.github/actions/windows-signing/config_arm64.toml`):
+no precedent was found for installing an Arm64X DirectShow filter. Zed
+(`crates/zed/resources/windows/zed.iss` at 990491f0: `MinVersion=10.0.16299`,
+`CloseApplications=force`, per user) and Chatterino
+(`.CI/chatterino-installer.iss` at 1b2b630f, L129-131: the key's `Minor`
+against the runtime it ships). ProtonVPN and Salt: the lane's reading, not
+re-read. FSF: https://www.gnu.org/licenses/gpl-faq.html#GPLCompatInstaller
+and its licence list (MS-RL). Measured in the Windows 11 ARM64 guest: Edge
+and Chrome hold the filter until their last window closes; the runtime key
+in both views; the linker version. Relates to ADR-0003, ADR-0009, ADR-0010
+(Setup opens no connection), ADR-0019, ADR-0021. Minimums: on x64 Windows
+10 build 19044 (21H2, which is also LTSC 2021, supported by Microsoft
+until 2027; 22H2 is 19045), stated as untested on Windows 10; build 22000
+on ARM.

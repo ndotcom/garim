@@ -106,12 +106,31 @@ pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
         .with_max_inner_size(vec2(size::WINDOW_WIDTH, MAX_HEIGHT))
         .with_resizable(true)
         .with_maximize_button(false);
+    let builder = builder.with_icon(icon_for(system));
     match system {
         System::Macos => builder
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false),
         System::Windows | System::Linux => builder.with_decorations(false).with_transparent(true),
+    }
+}
+
+/// The window's icon on `system`: the app icon (`assets/icon/`, see its
+/// `SOURCES.md`) at 256 px on Windows and Linux, which eframe scales for
+/// the title bar and the task bar (on Wayland the desktop entry's icon is
+/// shown instead). On macOS an empty icon: with it eframe sets none, and
+/// the Dock shows the bundle's icon rather than egui's logo, which eframe
+/// would set for a viewport without an icon (`eframe` 0.37.0,
+/// `native/epi_integration.rs`). A picture that fails to decode gives the
+/// empty icon too, never no icon and never a panic.
+fn icon_for(system: System) -> egui::IconData {
+    const APP_ICON: &[u8] = include_bytes!("../../../../assets/icon/garim-256.png");
+    match system {
+        System::Macos => egui::IconData::default(),
+        System::Windows | System::Linux => {
+            eframe::icon_data::from_png_bytes(APP_ICON).unwrap_or_default()
+        }
     }
 }
 
@@ -128,6 +147,20 @@ pub(crate) fn corner_radius(system: System) -> f32 {
     match system {
         System::Macos => 0.0,
         System::Windows | System::Linux => radius::R3,
+    }
+}
+
+/// The corners of a block under the bar that reaches the window's bottom:
+/// its two bottom corners rounded as the window's, its top corners square.
+/// Such a block must not paint the corners the window's rounded base
+/// leaves clear ([`frame`]). Never fails.
+pub(crate) fn block_corners(system: System) -> CornerRadius {
+    let r = corner_radius(system) as u8;
+    CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: r,
+        se: r,
     }
 }
 
@@ -179,8 +212,11 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
     // Allocated, and so registered, before the buttons: they are
     // registered later and win the pointer where they overlap. Drag only:
     // no focusable bit, so no Tab stop, and no click, so no click action
-    // for a screen reader.
+    // for a screen reader. No item spacing after it: the first block
+    // starts at the bar's bottom (egui adds the spacing as it allocates).
+    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
     let (bar, drag) = ui.allocate_exact_size(vec2(ui.available_width(), size::TOPBAR), Sense::DRAG);
+    ui.spacing_mut().item_spacing.y = gap;
     move_when_dragged(ui, &drag);
     paint_bar(ui, bar, system, palette);
     let close = system != System::Macos;
@@ -270,8 +306,10 @@ fn move_when_dragged(ui: &Ui, drag: &egui::Response) {
     ui.data_mut(|data| data.insert_temp(drag.id, decided));
 }
 
-/// The bar's fill, its top corners rounded as the window's, and the 1 px
-/// line under it.
+/// The bar's fill, its top corners rounded as the window's, and no line
+/// under it. The fill reaches 1 px below the bar: two feathered fills that
+/// meet edge to edge over the window's base leave a hairline of the base
+/// between them, and the block painted after the bar covers the overlap.
 fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
     let r = corner_radius(system) as u8;
     let corners = CornerRadius {
@@ -280,10 +318,9 @@ fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
         sw: 0,
         se: 0,
     };
-    let painter = ui.painter();
-    painter.rect_filled(bar, corners, palette.bg_layer_default.color32());
-    let line = Stroke::new(1.0, palette.stroke_neutral_muted.color32());
-    painter.hline(bar.x_range(), bar.bottom() - 0.5, line);
+    let fill = bar.with_max_y(bar.bottom() + 1.0);
+    ui.painter()
+        .rect_filled(fill, corners, palette.bg_layer_default.color32());
 }
 
 /// `text` (the app's name, or a sub-screen's title) in `t6-bold`, as
@@ -744,6 +781,19 @@ mod tests {
                 Some(vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT))
             );
             assert_eq!(viewport.resizable, Some(true), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_viewport_has_an_icon_on_every_system() {
+        for system in SYSTEMS {
+            let icon = viewport_of(system).icon.expect("an icon");
+            if system == System::Macos {
+                assert_eq!(*icon, egui::IconData::default());
+            } else {
+                assert_eq!((icon.width, icon.height), (256, 256), "{system:?}");
+                assert_eq!(icon.rgba.len(), 256 * 256 * 4, "{system:?}");
+            }
         }
     }
 

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Reads the camera usage description from i18n/<language>/macos.ftl for the
-# host bundle (bundle-host.sh). The build has no Fluent parser, so this
+# Reads ONE named message from a fluent file that holds only it, for the
+# host bundle (bundle-host.sh): the camera usage description of
+# i18n/<language>/macos.ftl (camera-usage-description, the default) and the
+# extension's usage description of i18n/en/macos-extension.ftl
+# (extension-usage-description). The build has no Fluent parser, so this
 # reader accepts one exact shape and refuses anything else, loudly.
 #
 # The file is accepted only when all of these hold, checked in this order:
@@ -11,7 +14,7 @@
 #   3. it is valid UTF-8;
 #   4. every line is empty, a comment (#, ## or ### followed by a space or
 #      the line's end), or the message line, which starts with
-#      "camera-usage-description = " (one space on each side of =);
+#      "<name> = " (one space on each side of =);
 #   5. there is exactly one message line;
 #   6. its text, with trailing spaces dropped as Fluent drops them, is not
 #      empty, does not start with a space or a tab (Fluent would drop it,
@@ -22,8 +25,12 @@
 # it is not a filter for every invisible character: people read the
 # wording before it is merged.
 #
-# usage: usage-string.sh <macos.ftl>                       prints the text
+# usage: usage-string.sh [--message <name>] <file.ftl>    prints the text
 #        usage-string.sh <macos.ftl> <InfoPlist.strings>   writes the file
+# --message names the message (default camera-usage-description); it must
+# match ^[a-z][a-z0-9-]*$, comes first and is a separate argument
+# (--message=<name> is not a form), and only the printing form takes it:
+# the second form writes the camera text's key and stays the camera text's.
 # The second form writes "NSCameraUsageDescription" = "<text>"; in UTF-8 and
 # fails when the written file does not pass plutil -lint (macOS's iconv lets
 # a code point above U+10FFFF through rule 3; plutil does not), removing it.
@@ -33,12 +40,22 @@
 set -euo pipefail
 export LC_ALL=C
 
-[[ $# -eq 1 || $# -eq 2 ]] || {
-    echo "usage: $0 <macos.ftl> [<InfoPlist.strings>]" >&2
+usage() {
+    echo "usage: $0 [--message <name>] <file.ftl> | $0 <macos.ftl> <InfoPlist.strings>" >&2
     exit 64
 }
+name=camera-usage-description
+# The count is checked before $2 is read; the name is used in grep patterns
+# and messages, so only an identifier is accepted.
+if [[ $# -ge 1 && $1 == --message ]]; then
+    [[ $# -eq 3 && $2 =~ ^[a-z][a-z0-9-]*$ ]] || usage
+    name=$2
+    shift 2
+    [[ $1 != --message ]] || usage
+fi
+[[ $# -eq 1 || $# -eq 2 ]] || usage
 ftl=$1
-prefix='camera-usage-description = '
+prefix="$name = "
 
 refuse() {
     echo "usage-string.sh: $ftl: $1" >&2
@@ -57,8 +74,8 @@ other=$(grep -a -n -v -E "^\$|^#{1,3}( [^$cr]*)?\$|^$prefix" "$ftl" | head -n 1 
 [[ -z $other ]] || refuse "line ${other%%:*}: a line the extractor does not read"
 
 count=$(grep -a -c "^$prefix" "$ftl" || true)
-[[ $count -ne 0 ]] || refuse "no camera-usage-description message"
-[[ $count -eq 1 ]] || refuse "camera-usage-description appears more than once"
+[[ $count -ne 0 ]] || refuse "no $name message"
+[[ $count -eq 1 ]] || refuse "$name appears more than once"
 
 line=$(grep -a "^$prefix" "$ftl")
 text=${line#"$prefix"}

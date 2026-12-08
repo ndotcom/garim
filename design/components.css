@@ -32,7 +32,7 @@
 .positive { color: var(--fg-positive); }
 .brand-fg { color: var(--fg-brand); }
 
-/* blocks: default layer on the basement, 8px between blocks */
+/* blocks: default layer on the basement, 8px between blocks; the first block starts directly under the top bar */
 .block { background: var(--bg-layer-default); }
 .gap8 { height: 8px; flex: none; }
 .spacer { flex: 1; min-height: 0; }
@@ -46,7 +46,6 @@
   gap: 8px;
   padding: 0 8px 0 16px;
   background: var(--bg-layer-default);
-  border-bottom: 1px solid var(--stroke-neutral-muted);
 }
 .topbar.back { padding-left: 8px; }
 .topbar .title { flex: 1; min-width: 0; font-size: 18px; line-height: 24px; font-weight: 700; }
