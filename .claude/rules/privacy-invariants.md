@@ -188,6 +188,12 @@ that weakens one needs an ADR and explicit user approval.
   but the request, runs the file only when Microsoft's signature on it
   verifies, and falls back to the sentence and the address when the
   request fails (ADR-0010's amendment; maintainer, 2026-12-08: "응").
+  What that request causes besides: Setup follows Microsoft's redirect;
+  Windows' proxy settings apply, which may include looking up a proxy
+  script on the local network; certificate checks may contact the
+  certificate issuers' servers; Microsoft's installer and Windows' own
+  protections act as for any download (maintainer, 2026-12-08: "응
+  승인", to that sentence).
   Local IPC is allowed
   only in the forms ADR-0010 names, each with what it may carry; a display
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
