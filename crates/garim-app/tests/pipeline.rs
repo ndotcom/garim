@@ -629,8 +629,14 @@ fn a_capture_timeout_neither_closes_nor_restarts_an_open_gap() {
     hold_frame_one(&mut harness);
     let before = harness.status_now().capture_timeouts;
     harness.detector.release();
-    // A timeout after frame 2 comes once pair 2 is put, so by then pair 2
-    // was taken (at the clock's 10 ms) or replaced; only then the clock moves.
+    // Records come out in order: once frame 2 is seen sent covered, pair 2
+    // was taken and its age read while the clock still read 10 ms; once a
+    // neutral frame is seen instead, a timeout's pair replaced pair 2 and
+    // it was never taken. Either way pair 2 is settled before the clock
+    // moves.
+    harness.next_matching(|sent| {
+        (frame_number(&sent.bytes) == Some(2) && covered(sent, 2, face_a())) || is_neutral(sent)
+    });
     harness.wait_status(|status| status.capture_timeouts > before);
     harness.set_clock(1000);
     let at_1000 = harness.status_now().capture_timeouts;
