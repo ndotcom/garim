@@ -784,7 +784,9 @@ elsewhere together and run there.
 ## Installer
 
 The setup program is `installer/garim.iss` (its README says how to build,
-run and test it, the exit codes and the known limits). Three scripts
+run and test it, the exit codes and the known limits). Releases build and
+test it in the release workflow's job `windows-setup` (that README,
+"Release builds"). Three scripts
 prepare and check it; none builds anything.
 
 - `scripts/package.ps1` stages the installation from built files: the host

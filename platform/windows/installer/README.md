@@ -46,6 +46,25 @@ Start-menu entry names no icon of its own and takes the executable's. The
 device test `the_installed_host_carries_the_app_icon` holds this on an
 installed release build.
 
+## Release builds
+
+The release workflow (`.github/workflows/release.yml`) builds the two setup
+programs in its job `windows-setup`, one row per architecture, runs the
+installer's tests on them (the same tests as CI's, without the compile-only
+step) and uploads the very files the tests installed, upgraded and removed,
+as the artifacts `archive-windows-x64` and `archive-windows-arm64`. The
+workflow's `publish` job attaches them to a draft release on a tag's push,
+once `build`, `windows-setup` and `sign` have succeeded. A manual run of
+the workflow uploads the same artifacts and publishes nothing; they are
+unsigned builds of whatever commit the run was started on.
+
+The setup programs are not Authenticode-signed.
+
+The release page also carries `SHA256SUMS`. Comparing a download with it
+(`Get-FileHash -Algorithm SHA256 <file>`) shows whether the file was
+damaged on the way. It is not proof of where the file came from: the list
+is not signed and sits beside the files it lists.
+
 ## Running Setup without a window
 
 One command line, for Setup and for the uninstaller alike:

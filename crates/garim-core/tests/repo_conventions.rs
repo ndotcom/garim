@@ -916,11 +916,16 @@ fn windows_builds_link_the_c_runtime_statically_in_config_and_ci()
 }
 
 /// The two lines that generate the licence page in `release.yml`: the
-/// archives' copy, and the macOS disk image job's, outside the checkout.
+/// plain one, which the archives' job and the Windows setup job each hold
+/// once, and the macOS disk image job's, outside the checkout.
 const ALLOWED_GENERATE_LINES: [&str; 2] = [
     r#"run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html"#,
     r#"run: cargo about generate --fail about.hbs -o "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html""#,
 ];
+
+/// How many times each of [`ALLOWED_GENERATE_LINES`] appears in
+/// `release.yml`: one per job that holds it.
+const GENERATE_LINE_COUNTS: [usize; 2] = [2, 1];
 
 /// A YAML line's code: the text before ` #`, or `None` for a comment line.
 fn yaml_code(line: &str) -> Option<&str> {
@@ -937,7 +942,8 @@ fn indent(line: &str) -> usize {
 /// What is wrong with how `release.yml` generates the licence page; empty
 /// when nothing is. Every generate line must be exactly one of
 /// [`ALLOWED_GENERATE_LINES`] (which rules out `|| true`, `; true` and a
-/// missing `--fail`), each of them must appear exactly once, and each one's
+/// missing `--fail`), each of them must appear as many times as
+/// [`GENERATE_LINE_COUNTS`] says, and each one's
 /// step must carry no `if:` or `continue-on-error:`. The step must open with
 /// a key other than `run` (the real ones open with `- name:`), so
 /// `- run: cargo about generate …` is rejected. Not checked here: a
@@ -951,13 +957,13 @@ fn licence_page_step_problems(workflow: &str) -> Vec<String> {
         .filter(|&i| yaml_code(lines[i]).is_some_and(|c| c.contains("cargo about generate")))
         .collect();
     let mut problems = Vec::new();
-    for allowed in ALLOWED_GENERATE_LINES {
+    for (allowed, expected) in ALLOWED_GENERATE_LINES.into_iter().zip(GENERATE_LINE_COUNTS) {
         let count = generate
             .iter()
             .filter(|&&i| yaml_code(lines[i]).is_some_and(|c| c.trim() == allowed))
             .count();
-        if count != 1 {
-            problems.push(format!("`{allowed}` appears {count} times, not once"));
+        if count != expected {
+            problems.push(format!("`{allowed}` appears {count} times, not {expected}"));
         }
     }
     for &at in &generate {
@@ -1031,6 +1037,23 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
         .join("\n");
     let problems = licence_page_step_problems(&real);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
+    // The Windows setup job's step, the only one with this
+    // `working-directory:` before the plain line.
+    let windows = "        working-directory: ${{ github.workspace }}\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n";
+    let planted = [
+        (
+            real.replace(windows, &format!("{windows}        if: false\n")),
+            "the generate step has `if: false`",
+        ),
+        (
+            real.replace(
+                "      - name: the unsigned disk image\n",
+                "      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n      - name: the unsigned disk image\n",
+            ),
+            "appears 3 times, not 2",
+        ),
+    ];
+    assert_cases(licence_page_step_problems, &[], &planted);
 
     let good = "      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n";
     let earlier_if = format!(
@@ -1042,13 +1065,15 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
     // The disk image job's line; the shape fixtures carry it so that each
     // fails, or passes, for its own reason.
     let image = "      - name: image page\n        run: cargo about generate --fail about.hbs -o \"$RUNNER_TEMP/THIRD_PARTY_LICENSES.html\"\n";
-    let passing = [good.to_owned(), earlier_if, next_job].map(|f| format!("{image}{f}"));
+    // With the Windows setup job's copy of the plain line.
+    let both = format!("{image}{good}");
+    let passing = [good.to_owned(), earlier_if, next_job].map(|f| format!("{both}{f}"));
     let not_allowed = "`, not one of";
     let step_if = "the generate step has `if:";
     let shapes = [
         ("      - name: page\n        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(), not_allowed),
         ("      - name: page\n        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html # --fail\n".to_owned(), not_allowed),
-        (format!("{good}{good}"), "appears 2 times"),
+        (format!("{good}{good}"), "appears 3 times"),
         ("      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html || true\n".to_owned(), not_allowed),
         ("      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html; true\n".to_owned(), not_allowed),
         ("      - if: false\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(), step_if),
@@ -1058,16 +1083,16 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
         ("      - run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(), not_allowed),
         (format!("{good}          || true\n"), "the line `|| true` continues the generate line"),
     ]
-    .map(|(f, e)| (format!("{image}{f}"), e));
+    .map(|(f, e)| (format!("{both}{f}"), e));
     let failing: Vec<(String, &str)> = shapes
         .into_iter()
         .chain([
             // One job lost its page.
-            (good.to_owned(), "appears 0 times"),
-            (image.to_owned(), "appears 0 times"),
-            (format!("{image}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o other.html\n"), "-o other.html`, not one of"),
-            (format!("{image}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o x.html||true\n"), "-o x.html||true`, not one of"),
-            (format!("{image}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o \"x\";true\n"), "-o \"x\";true`, not one of"),
+            (format!("{good}{good}"), "appears 0 times"),
+            (format!("{image}{good}"), "appears 1 times, not 2"),
+            (format!("{both}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o other.html\n"), "-o other.html`, not one of"),
+            (format!("{both}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o x.html||true\n"), "-o x.html||true`, not one of"),
+            (format!("{both}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o \"x\";true\n"), "-o \"x\";true`, not one of"),
         ])
         .collect();
     assert_cases(licence_page_step_problems, &passing, &failing);
@@ -1343,50 +1368,68 @@ fn the_image_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What is wrong with where the two generate lines sit: the plain one in
-/// the job with key `build`, the `$RUNNER_TEMP` one in the job named
-/// `job_name`.
+/// What is wrong with where the generate lines sit: the plain one once in
+/// the job with key `build` and once in the job with key `windows-setup`,
+/// the `$RUNNER_TEMP` one once in the job named `job_name`.
 fn generate_line_job_problems(workflow: &str, job_name: &str) -> Vec<String> {
     let workflow = workflow.replace("\r\n", "\n");
     let lines: Vec<&str> = workflow.lines().collect();
-    let build: Vec<_> = workflow_jobs(&lines)
-        .into_iter()
-        .filter(|(_, j)| code_of(j[0]) == "build:")
-        .collect();
+    let keyed = |key: &str| -> Vec<_> {
+        workflow_jobs(&lines)
+            .into_iter()
+            .filter(|(_, j)| job_key(j) == key)
+            .collect()
+    };
+    let [plain, temp] = ALLOWED_GENERATE_LINES;
     let mut problems = Vec::new();
     for (allowed, jobs, which) in [
-        (ALLOWED_GENERATE_LINES[0], build, "build"),
-        (
-            ALLOWED_GENERATE_LINES[1],
-            named_jobs(&lines, job_name),
-            job_name,
-        ),
+        (plain, keyed("build"), "build"),
+        (plain, keyed(WINDOWS_SETUP), WINDOWS_SETUP),
+        (temp, named_jobs(&lines, job_name), job_name),
     ] {
-        let inside = matches!(jobs[..], [(_, job)] if job.iter().any(|l| code_of(l) == allowed));
-        if !inside {
-            problems.push(format!("`{allowed}` is not in the one job `{which}`"));
+        let once = matches!(jobs[..], [(_, job)]
+            if job.iter().filter(|l| code_of(l) == allowed).count() == 1);
+        if !once {
+            problems.push(format!("`{allowed}` is not once in the one job `{which}`"));
         }
     }
     problems
 }
 
 /// Each job's licence page is generated in that job: the archives' in
-/// `build`, the disk image's in the image job.
+/// `build`, the setup programs' in `windows-setup`, the disk image's in the
+/// image job.
 #[test]
 fn each_licence_page_line_sits_in_its_job() -> Result<(), Box<dyn std::error::Error>> {
     let job_name = image_job_name()?;
     let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
     let problems = generate_line_job_problems(&workflow, &job_name);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
+    let windows = "        working-directory: ${{ github.workspace }}\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n";
+    let lost = workflow.replace(
+        windows,
+        "        working-directory: ${{ github.workspace }}\n        run: true\n",
+    );
+    assert_cases(
+        |w| generate_line_job_problems(w, &job_name),
+        &[],
+        &[(lost, "is not once in the one job `windows-setup`")],
+    );
 
     let [plain, temp] = ALLOWED_GENERATE_LINES;
     let jobs = |a: &str, b: &str| {
         format!(
-            "jobs:\n  build:\n    steps:\n      - name: page\n        {a}\n  macos-dmg:\n    name: {job_name}\n    steps:\n      - name: page\n        {b}\n"
+            "jobs:\n  build:\n    steps:\n      - name: page\n        {a}\n  windows-setup:\n    steps:\n      - name: page\n        {plain}\n  macos-dmg:\n    name: {job_name}\n    steps:\n      - name: page\n        {b}\n"
         )
     };
     let passing = [jobs(plain, temp)];
-    let failing = [(jobs(temp, plain), "is not in the one job `build`")];
+    let failing = [
+        (jobs(temp, plain), "is not once in the one job `build`"),
+        (
+            jobs(&format!("{plain}\n        {plain}"), temp),
+            "is not once in the one job `build`",
+        ),
+    ];
     assert_cases(
         |w| generate_line_job_problems(w, &job_name),
         &passing,
@@ -3354,6 +3397,567 @@ fn publish_needs_the_signed_manifest() -> Result<(), Box<dyn std::error::Error>>
         publish_manifest_problems,
         std::slice::from_ref(&good),
         &failing,
+    );
+    Ok(())
+}
+
+/// The key of the job that builds and tests the Windows setup programs
+/// (ADR-0027).
+const WINDOWS_SETUP: &str = "windows-setup";
+
+fn no_windows_setup() -> Vec<String> {
+    vec![format!("no job has the key `{WINDOWS_SETUP}`")]
+}
+
+/// The release workflow, as text.
+fn release_text() -> std::io::Result<String> {
+    Ok(repo_lines(".github/workflows/release.yml")?.join("\n"))
+}
+
+/// What could skip a step of `windows-setup` or let it fail unseen: a
+/// job-level or step-level `if:` or `continue-on-error:`. A skipped step on
+/// a tag's push cannot be redone, since a pushed tag is never moved.
+fn windows_setup_skip_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, WINDOWS_SETUP) else {
+        return no_windows_setup();
+    };
+    let mut problems: Vec<String> = keys_at(job, at + 2)
+        .into_iter()
+        .filter(|k| skips(k))
+        .map(|k| format!("the job `{WINDOWS_SETUP}` has `{k}`"))
+        .collect();
+    for step in job_steps(job, at) {
+        for key in step_keys(step).into_iter().filter(|k| skips(k)) {
+            problems.push(format!("the step `{}` has `{key}`", code_of(step[0])));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_windows_setup_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let fetch = "      - name: fetch ONNX Runtime\n";
+    let failing = [
+        (
+            real.replace(fetch, &format!("{fetch}        if: false\n")),
+            "has `if: false`",
+        ),
+        (
+            real.replace(fetch, &format!("{fetch}        continue-on-error: true\n")),
+            "the step `- name: fetch ONNX Runtime` has `continue-on-error: true`",
+        ),
+        (
+            real.replace(
+                "    timeout-minutes: 60\n",
+                "    timeout-minutes: 60\n    continue-on-error: true\n",
+            ),
+            "the job `windows-setup` has `continue-on-error: true`",
+        ),
+        (
+            real.replace(
+                "    timeout-minutes: 60\n",
+                "    timeout-minutes: 60\n    if: false\n",
+            ),
+            "the job `windows-setup` has `if: false`",
+        ),
+    ];
+    assert_cases(windows_setup_skip_problems, &[real], &failing);
+    Ok(())
+}
+
+/// The Arm64X check's condition: the arm64 row stops unless the toolchain
+/// check found both ARM64 and Arm64X.
+const ARM64X_CHECK_LINE: &str = r#"if ('${{ matrix.arch }}' -eq 'arm64' -and ('${{ steps.toolchain.outputs.arm64 }}' -ne 'true' -or '${{ steps.toolchain.outputs.arm64x }}' -ne 'true')) {"#;
+
+/// What lets the arm64 row go on without an Arm64X toolchain: no step
+/// before `build the filters` that holds [`ARM64X_CHECK_LINE`] exactly and
+/// exits 1.
+fn windows_setup_arm64x_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, WINDOWS_SETUP) else {
+        return no_windows_setup();
+    };
+    let steps = job_steps(job, at);
+    let filters = steps
+        .iter()
+        .position(|s| step_keys(s).contains(&"name: build the filters"));
+    let check = steps.iter().position(|s| {
+        let code: Vec<&str> = s
+            .iter()
+            .filter(|l| is_code(l))
+            .map(|l| code_of(l))
+            .collect();
+        code.contains(&ARM64X_CHECK_LINE) && code.contains(&"exit 1")
+    });
+    match (check, filters) {
+        (Some(c), Some(f)) if c < f => Vec::new(),
+        _ => vec![format!(
+            "the Arm64X check is at step {check:?}, not before `build the filters` ({filters:?})"
+        )],
+    }
+}
+
+#[test]
+fn the_windows_setup_job_fails_without_arm64x() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let start = real
+        .find("      - name: the toolchain builds every filter this row ships\n")
+        .ok_or("no Arm64X check step in release.yml")?;
+    let end = real[start..]
+        .find("      - name: the Microsoft C++ runtime on this runner\n")
+        .ok_or("no runtime step after the Arm64X check")?
+        + start;
+    let check = &real[start..end];
+    let gone = real.replace(check, "");
+    let after = gone.replace(
+        "      - run: rustup toolchain install\n        working-directory",
+        &format!("{check}      - run: rustup toolchain install\n        working-directory"),
+    );
+    let not_before = "not before `build the filters`";
+    let inverted = real.replace(
+        ARM64X_CHECK_LINE,
+        &ARM64X_CHECK_LINE.replacen("-ne 'true'", "-eq 'true'", 1),
+    );
+    assert_cases(
+        windows_setup_arm64x_problems,
+        std::slice::from_ref(&real),
+        &[
+            (gone, not_before),
+            (after, not_before),
+            (inverted, not_before),
+        ],
+    );
+    Ok(())
+}
+
+/// The two rows of `windows-setup`'s matrix, compared without whitespace.
+const WINDOWS_SETUP_ROWS: [&str; 2] = [
+    "- { os: windows-latest, arch: x64, rid: win-x64, triple: x86_64-pc-windows-msvc }",
+    "- { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }",
+];
+
+/// The host build's first line: it prints the host `rustc -vV` reports and
+/// stops unless it is the row's `triple`.
+const HOST_CHECK_LINE: &str = r#"$rustHost = (rustc -vV | Select-String '^host: ').Line; Write-Output "rustc $rustHost; this row builds ${{ matrix.triple }}"; if ($rustHost -ne 'host: ${{ matrix.triple }}') { Write-Output '::error::rustc on this runner does not build for ${{ matrix.triple }}'; exit 1 }"#;
+
+/// What is wrong with `windows-setup`'s matrix: `include:` other than
+/// [`WINDOWS_SETUP_ROWS`], or a host build whose first code line is not
+/// [`HOST_CHECK_LINE`] (a runner whose Rust is another architecture's would
+/// build the other program's host).
+fn windows_setup_matrix_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, WINDOWS_SETUP) else {
+        return no_windows_setup();
+    };
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let rows: Vec<String> = child(job, at + 2, "strategy:")
+        .and_then(|s| child(s, at + 4, "matrix:"))
+        .and_then(|m| child(m, at + 6, "include:"))
+        .map_or_else(Vec::new, |rows| {
+            rows[1..]
+                .iter()
+                .filter(|l| is_code(l))
+                .map(|l| squeeze(code_of(l)))
+                .collect()
+        });
+    let mut problems = Vec::new();
+    if rows != WINDOWS_SETUP_ROWS.map(squeeze) {
+        problems.push(format!(
+            "the matrix rows are {rows:?}, not {WINDOWS_SETUP_ROWS:?}"
+        ));
+    }
+    let first = job_steps(job, at)
+        .into_iter()
+        .find(|s| step_keys(s).contains(&"name: build the host and the test host"))
+        .and_then(|s| child(s, indent(s[0]) + 2, "run: |"))
+        .and_then(|run| run[1..].iter().copied().find(|l| is_code(l)))
+        .map(code_of);
+    if first != Some(HOST_CHECK_LINE) {
+        problems.push(format!(
+            "the host build's first line is {first:?}, not `{HOST_CHECK_LINE}`"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let arm = "          - { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }\n";
+    let build = "          cargo build --release --locked -p garim-app\n";
+    let check = format!("          {HOST_CHECK_LINE}\n");
+    let rows = "the matrix rows are";
+    let host = "the host build's first line";
+    let failing = [
+        (real.replace(arm, ""), rows),
+        (real.replace("rid: win-arm64", "rid: win-x64"), rows),
+        (real.replace(&check, ""), host),
+        (
+            real.replace(&check, "")
+                .replace(build, &format!("{build}{check}")),
+            host,
+        ),
+        (
+            real.replace(
+                HOST_CHECK_LINE,
+                &HOST_CHECK_LINE.replace("-ne 'host:", "-eq 'host:"),
+            ),
+            host,
+        ),
+        (
+            real.replace(
+                HOST_CHECK_LINE,
+                r#"Write-Output "rustc -vV ${{ matrix.triple }}""#,
+            ),
+            host,
+        ),
+    ];
+    assert_cases(
+        windows_setup_matrix_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// The installer tests' line: it writes the setup program the upload takes.
+const WINDOWS_SETUP_TESTS: &str = r#"run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}""#;
+
+/// The upload's name: `publish` takes `archive-*`.
+const WINDOWS_SETUP_ARTIFACT: &str = "name: archive-windows-${{ matrix.arch }}";
+
+/// Where the installer tests leave the setup program they ran.
+const WINDOWS_SETUP_UPLOAD: &str =
+    "path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe";
+
+/// What could publish a setup program the installer tests did not run: not
+/// exactly one upload, as the job's last step, directly after a step whose
+/// `run:` is [`WINDOWS_SETUP_TESTS`] with no `env:`; an upload not of
+/// [`WINDOWS_SETUP_UPLOAD`] as [`WINDOWS_SETUP_ARTIFACT`] failing on no file; or
+/// a code line that calls the packaging script itself.
+fn windows_setup_upload_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, WINDOWS_SETUP) else {
+        return no_windows_setup();
+    };
+    let steps = job_steps(job, at);
+    let uploads: Vec<usize> = (0..steps.len())
+        .filter(|&i| uses(steps[i], "actions/upload-artifact"))
+        .collect();
+    let mut problems = Vec::new();
+    match uploads[..] {
+        [u] if u > 0 && u + 1 == steps.len() => {
+            let tests = step_keys(steps[u - 1]);
+            if !tests.contains(&WINDOWS_SETUP_TESTS) || tests.iter().any(|k| k.starts_with("env:"))
+            {
+                problems.push(format!(
+                    "the step before the upload has {tests:?}, not `{WINDOWS_SETUP_TESTS}` without `env:`"
+                ));
+            }
+            let with = step_with(steps[u]);
+            if !(with.contains(&WINDOWS_SETUP_UPLOAD)
+                && with.contains(&WINDOWS_SETUP_ARTIFACT)
+                && with.contains(&"if-no-files-found: error"))
+            {
+                problems.push(format!("the upload's `with:` is {with:?}"));
+            }
+        }
+        _ => problems.push(format!(
+            "the job uploads at steps {uploads:?} of {}, not once as its last step after the tests",
+            steps.len()
+        )),
+    }
+    for line in job.iter().filter(|l| is_code(l)) {
+        if code_of(line).contains("package.ps1") {
+            problems.push(format!(
+                "the line `{}` calls the packaging script",
+                code_of(line)
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_windows_setup_job_uploads_what_its_tests_ran() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let tests_step = format!(
+        "      - name: installer tests\n        timeout-minutes: 30\n        {WINDOWS_SETUP_TESTS}\n"
+    );
+    let start = real
+        .find(&tests_step)
+        .ok_or("no tests step in release.yml")?;
+    let upload_at = start + tests_step.len();
+    let upload_len = real[upload_at..]
+        .find("\n\n")
+        .ok_or("no blank line after the upload")?
+        + 1;
+    let upload = &real[upload_at..upload_at + upload_len];
+    let path_line = format!("          {WINDOWS_SETUP_UPLOAD}\n");
+    let before = "the step before the upload has";
+    let with = "the upload's `with:` is";
+    let not_once = "not once as its last step";
+    let failing = [
+        (
+            real.replace(
+                WINDOWS_SETUP_TESTS,
+                "run: scripts/package.ps1 -Arch ${{ matrix.arch }} -OutDir $env:RUNNER_TEMP/garim-installer/release",
+            ),
+            "calls the packaging script",
+        ),
+        (
+            real.replace(
+                upload,
+                &format!("{upload}{}", upload.replace("archive-windows-", "archive-windows-x64-test-")),
+            ),
+            not_once,
+        ),
+        (
+            real.replace(upload, &format!("      - run: echo\n{upload}")),
+            before,
+        ),
+        (
+            real.replace(upload, "").replace(
+                &tests_step,
+                &format!("{upload}{tests_step}"),
+            ),
+            not_once,
+        ),
+        (
+            real.replace(
+                WINDOWS_SETUP_TESTS,
+                &format!("{WINDOWS_SETUP_TESTS} -OutDir x"),
+            ),
+            before,
+        ),
+        (
+            real.replace(
+                &tests_step,
+                &tests_step.replace("        run:", "        env:\n          X: '1'\n        run:"),
+            ),
+            before,
+        ),
+        (real.replace(&path_line, &path_line.replace("release/", "**/")), with),
+        (real.replace(&path_line, &path_line.replace("release/", "stage/")), with),
+        (
+            real.replace(
+                WINDOWS_SETUP_ARTIFACT,
+                "name: archive-x86_64-unknown-linux-gnu",
+            ),
+            with,
+        ),
+        (
+            real.replace(upload, &upload.replace("          if-no-files-found: error\n", "")),
+            with,
+        ),
+    ];
+    assert_cases(
+        windows_setup_upload_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// The actions `windows-setup` may use: none restores a cache.
+const WINDOWS_SETUP_ACTIONS: [&str; 4] = [
+    "actions/checkout",
+    "actions/setup-python",
+    "taiki-e/install-action",
+    "actions/upload-artifact",
+];
+
+/// What could feed `windows-setup` from a cache another run wrote: an
+/// action not in [`WINDOWS_SETUP_ACTIONS`], or a `with:` key `cache` or
+/// `cache-…`.
+fn windows_setup_cache_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, WINDOWS_SETUP) else {
+        return no_windows_setup();
+    };
+    let mut problems = Vec::new();
+    for step in job_steps(job, at) {
+        for used in step_keys(step)
+            .iter()
+            .filter_map(|k| k.strip_prefix("uses:"))
+        {
+            let action = used.trim().split('@').next().unwrap_or_default();
+            if !WINDOWS_SETUP_ACTIONS.contains(&action) {
+                problems.push(format!("the job uses `{action}`"));
+            }
+        }
+        for key in step_with(step) {
+            let name = key.split(':').next().unwrap_or_default().trim();
+            if name == "cache" || name.starts_with("cache-") {
+                problems.push(format!("a step's `with:` has `{key}`"));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_windows_setup_job_reads_no_cache() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let rustup = "      - run: rustup toolchain install\n        working-directory: ${{ github.workspace }}\n";
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let with_step = |used: &str| {
+        real.replace(
+            rustup,
+            &format!("{rustup}      - uses: {used}@{sha} # v1\n"),
+        )
+    };
+    let failing = [
+        (
+            with_step("Swatinem/rust-cache"),
+            "uses `Swatinem/rust-cache`",
+        ),
+        (with_step("actions/cache"), "uses `actions/cache`"),
+        (
+            with_step("actions/cache/restore"),
+            "uses `actions/cache/restore`",
+        ),
+        (
+            real.replace(
+                "          python-version: '3.13'\n          architecture",
+                "          python-version: '3.13'\n          cache: pip\n          architecture",
+            ),
+            "has `cache: pip`",
+        ),
+    ];
+    assert_cases(
+        windows_setup_cache_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// The artifacts `windows-setup`'s two rows upload.
+const WINDOWS_SETUP_ARTIFACTS: [&str; 2] = ["archive-windows-x64", "archive-windows-arm64"];
+
+/// Whether `name` matches the artifact pattern `pattern`, where `*` stands
+/// for any run of characters.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(last)
+}
+
+/// What lets `publish` make a draft without the Windows setup programs:
+/// `needs` without `windows-setup`, or one of [`WINDOWS_SETUP_ARTIFACTS`]
+/// that no unskipped download of `publish` takes, by its `pattern:` or its
+/// `name:`.
+fn publish_windows_setup_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "publish") else {
+        return vec!["no job has the key `publish`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    let needs = job_needs(job, at).unwrap_or_default();
+    if !needs.contains(&WINDOWS_SETUP) {
+        problems.push(format!("`publish` needs {needs:?}, not `{WINDOWS_SETUP}`"));
+    }
+    let downloads: Vec<Vec<&str>> = job_steps(job, at)
+        .into_iter()
+        .filter(|s| uses(s, "actions/download-artifact") && !step_keys(s).iter().any(|k| skips(k)))
+        .map(step_with)
+        .collect();
+    for artifact in WINDOWS_SETUP_ARTIFACTS {
+        let taken = downloads.iter().flatten().any(|k| {
+            k.strip_prefix("pattern: ")
+                .is_some_and(|p| glob_matches(p, artifact))
+                || k.strip_prefix("name: ") == Some(artifact)
+        });
+        if !taken {
+            problems.push(format!("`publish` downloads no `{artifact}`"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn publish_needs_the_windows_setup() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let without = real.replace(
+        "needs: [build, windows-setup, sign]",
+        "needs: [build, sign]",
+    );
+    let narrow = real.replace("pattern: archive-*", "pattern: archive-x86_64-*");
+    assert_cases(
+        publish_windows_setup_problems,
+        std::slice::from_ref(&real),
+        &[
+            (without, "`publish` needs [\"build\", \"sign\"]"),
+            (narrow, "`publish` downloads no `archive-windows-x64`"),
+        ],
+    );
+    for (pattern, name, expected) in [
+        ("archive-*", "archive-windows-x64", true),
+        ("archive-*-x64", "archive-windows-x64", true),
+        ("*", "archive-windows-arm64", true),
+        ("archive-windows-x64", "archive-windows-x64", true),
+        ("archive-x86_64-*", "archive-windows-x64", false),
+        ("archive-*-x64", "archive-windows-arm64", false),
+        ("archive-windows-x64", "archive-windows-x64-test", false),
+    ] {
+        assert_eq!(glob_matches(pattern, name), expected, "{pattern} {name}");
+    }
+    Ok(())
+}
+
+/// The code lines of `build` that name Windows: its archives are Linux's,
+/// and Windows ships as `windows-setup`'s programs.
+fn build_windows_row_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((_, job)) = job_by_key(&lines, "build") else {
+        return vec!["no job has the key `build`".to_owned()];
+    };
+    job.iter()
+        .filter(|l| is_code(l))
+        .map(|l| code_of(l))
+        .filter(|c| {
+            let c = c.to_lowercase();
+            c.contains("windows") || c.contains("msvc")
+        })
+        .map(|c| format!("`build` has `{c}`"))
+        .collect()
+}
+
+#[test]
+fn build_has_no_windows_row() -> Result<(), Box<dyn std::error::Error>> {
+    let real = release_text()?;
+    let linux = "          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }\n";
+    let back = real.replace(
+        linux,
+        &format!("{linux}          - {{ os: windows-latest,   target: x86_64-pc-windows-msvc }}\n"),
+    );
+    assert_cases(
+        build_windows_row_problems,
+        std::slice::from_ref(&real),
+        &[(back, "`build` has `- { os: windows-latest")],
     );
     Ok(())
 }
