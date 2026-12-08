@@ -486,6 +486,14 @@ function Get-TempLogNames([string]$Pattern) {
             ForEach-Object { $_.Name })
 }
 
+# The names of $Pattern in the temporary directory that are not in $Before.
+# The list is assigned before it is filtered: piped straight from the call
+# above it would arrive as one object, the whole array.
+function Get-NewTempLogNames([string]$Pattern, [string[]]$Before) {
+    $now = Get-TempLogNames $Pattern
+    return , @($now | Where-Object { $Before -notcontains $_ })
+}
+
 function Invoke-FullRun {
     if (-not $SourceUrl) { throw '-SourceUrl is required for the full run' }
     if (-not $HostExe) { $script:HostExe = Join-Path $Repository 'target\release\garim-app.exe' }
@@ -748,12 +756,12 @@ function Invoke-FullRun {
     Invoke-Test 'runs_without_log_write_no_log' {
         $setupLogs = Get-TempLogNames 'Setup Log*.txt'
         Invoke-Setup $release.Setup @("/DIR=`"$given`"") -NoLog | Out-Null
-        $newSetupLogs = @(Get-TempLogNames 'Setup Log*.txt' | Where-Object { $setupLogs -notcontains $_ })
+        $newSetupLogs = Get-NewTempLogNames 'Setup Log*.txt' $setupLogs
         if ($newSetupLogs.Count -gt 0) { throw "a refused run without /LOG wrote $($newSetupLogs -join ', ')" }
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
         $uninstallLogs = Get-TempLogNames 'Uninstall Log*.txt'
         Invoke-Uninstall -NoLog | Out-Null
-        $newUninstallLogs = @(Get-TempLogNames 'Uninstall Log*.txt' | Where-Object { $uninstallLogs -notcontains $_ })
+        $newUninstallLogs = Get-NewTempLogNames 'Uninstall Log*.txt' $uninstallLogs
         if ($newUninstallLogs.Count -gt 0) { throw "an uninstall without /LOG wrote $($newUninstallLogs -join ', ')" }
         Assert-State Absent
     }
