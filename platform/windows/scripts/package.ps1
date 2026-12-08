@@ -59,9 +59,19 @@ $ErrorActionPreference = 'Stop'
 # staged: exactly the set measured with dumpbin on both Windows runners for
 # the release host (static and delay-loaded imports) and ONNX Runtime
 # 1.31.0, API sets by name; the filters are held to the same list. Kept
-# tight on purpose, as a tripwire: an import Garim should not have (above
-# all networking: no IP networking outside the updater) fails the build
-# instead of slipping in. It sees static and delay-loaded imports only; a
+# tight on purpose, as a tripwire: an import Garim should not have fails the
+# build instead of slipping in. For networking it catches any import by
+# onnxruntime.dll or a filter, and by the host any beyond the three of
+# $HostNetworkDlls below. That no code outside the updater uses the network
+# is checked, as far as a lint and a text test reach, by clippy.toml's
+# disallowed std::net socket types and the ureq calls that build an agent
+# or make a GET request, and by garim-core's source-text tests that no file
+# of garim-app but the update check's fetch names its HTTP client or TLS
+# and that no workspace member's manifest but garim-app's names the
+# updater's crates (the fuzz crate may name minisign-verify) (ADR-0026); a
+# name lookup through ToSocketAddrs, another client crate or a direct
+# Winsock call is left to review and to the ADR a new dependency needs.
+# It sees static and delay-loaded imports only; a
 # library loaded at run time or reached through COM is not seen, so this is
 # not the guarantee, which stays with the workspace's lint and dependency
 # checks. A new name is added only after someone has looked at what the
@@ -88,6 +98,17 @@ $WindowsDlls = @(
     'api-ms-win-crt-convert-l1-1-0.dll', 'api-ms-win-crt-time-l1-1-0.dll',
     'api-ms-win-crt-filesystem-l1-1-0.dll'
 )
+
+# Windows modules the host alone may import, for the opt-in update check
+# (ADR-0026), whose HTTP client and TLS the host links: crypt32.dll for the
+# platform certificate verifier, bcrypt.dll for ring's randomness and
+# ws2_32.dll for the standard library's TCP: exactly what dumpbin reported
+# for the host on both Windows runners (x64 and Arm64) in the first build
+# that linked the updater. Neither onnxruntime.dll nor a filter may import
+# them. This does not weaken the DLL search: those of them that are not
+# known DLLs are resolved like the names above that are not, from an
+# install directory only administrators write.
+$HostNetworkDlls = @('crypt32.dll', 'bcrypt.dll', 'ws2_32.dll')
 
 # The installed Microsoft C++ runtime: the only runtime files onnxruntime.dll
 # may import (it is built against the shared runtime). No runtime file is
@@ -325,9 +346,10 @@ function Get-ImportRule([string]$Destination) {
 
 # Step 2's rule for one binary: the imported modules that are neither
 # staged beside the program nor on the list of Windows' own, by $Rule:
-# - 'host': no rule of its own; a runtime DLL is neither staged nor on the
-#   list, so it is an offender like any other name (why the host must not
-#   import one is scripts\check_no_vc_runtime.ps1's check, run before this);
+# - 'host': the names of $HostNetworkDlls are allowed too; a runtime DLL
+#   is neither staged nor on the list, so it is an offender like any other
+#   name (why the host must not import one is
+#   scripts\check_no_vc_runtime.ps1's check, run before this);
 # - 'onnxruntime': the installed Microsoft C++ runtime's four DLLs are
 #   allowed, and no other runtime name;
 # - 'filter': loaded into other programs' processes, so nothing is
@@ -349,6 +371,7 @@ function Get-ImportOffenders([string[]]$Imports, [string[]]$Staged, [string]$Rul
             $offenders.Add($shown); continue
         } elseif ($stagedNames -contains $name) { continue }
         if ($windows -contains $name) { continue }
+        if ($Rule -eq 'host' -and $HostNetworkDlls -contains $name) { continue }
         $offenders.Add($shown)
     }
     return , $offenders.ToArray()
@@ -419,10 +442,13 @@ function Find-Dumpbin {
 }
 
 # The names of the Windows list that $Imports uses, lower-cased, in the
-# list's order: what a real run prints so the list can be narrowed.
-function Get-UsedWindowsNames([string[]]$Imports) {
+# list's order: what a real run prints so the list can be narrowed. Under
+# the rule 'host' the list includes $HostNetworkDlls.
+function Get-UsedWindowsNames([string[]]$Imports, [string]$Rule) {
     $imported = @($Imports | ForEach-Object { $_.Trim().ToLowerInvariant() })
-    $used = @($WindowsDlls | Where-Object { $imported -contains $_.ToLowerInvariant() } | ForEach-Object { $_.ToLowerInvariant() })
+    $list = $WindowsDlls
+    if ($Rule -eq 'host') { $list = $WindowsDlls + $HostNetworkDlls }
+    $used = @($list | Where-Object { $imported -contains $_.ToLowerInvariant() } | ForEach-Object { $_.ToLowerInvariant() })
     return , $used
 }
 
@@ -454,9 +480,10 @@ function Assert-Imports($StageList) {
     $failed = @()
     foreach ($entry in @($StageList | Where-Object { $_.Destination -eq 'garim-app.exe' -or $_.Destination -like '*.dll' })) {
         $imports = Get-Imports $dumpbin $entry.Source
-        $offenders = Get-ImportOffenders $imports $besideHost (Get-ImportRule $entry.Destination)
+        $rule = Get-ImportRule $entry.Destination
+        $offenders = Get-ImportOffenders $imports $besideHost $rule
         Write-Output "imports of $($entry.Destination): $($imports -join ', ')"
-        Write-Output "  Windows list names used by $($entry.Destination): $((Get-UsedWindowsNames $imports) -join ', ')"
+        Write-Output "  Windows list names used by $($entry.Destination): $((Get-UsedWindowsNames $imports -Rule $rule) -join ', ')"
         if ($offenders.Count -gt 0) { $failed += "$($entry.Destination) imports $($offenders -join ', ')" }
     }
     if ($failed.Count -gt 0) { throw "imports outside the installation and the lists of Windows' own: $($failed -join '; ')" }

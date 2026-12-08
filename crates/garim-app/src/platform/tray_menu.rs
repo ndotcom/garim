@@ -18,6 +18,7 @@ use crate::window::tray::TrayEvent;
 
 const OPEN_ID: &str = "garim-tray-open";
 const SETTINGS_ID: &str = "garim-tray-settings";
+const HELP_ID: &str = "garim-tray-help";
 const QUIT_ID: &str = "garim-tray-quit";
 
 /// The side of the renders used, in pixels.
@@ -54,6 +55,8 @@ pub(super) fn event_for(id: &MenuId) -> Option<TrayEvent> {
         Some(TrayEvent::Open)
     } else if id == SETTINGS_ID {
         Some(TrayEvent::Settings)
+    } else if id == HELP_ID {
+        Some(TrayEvent::Help)
     } else if id == QUIT_ID {
         Some(TrayEvent::Quit)
     } else {
@@ -63,12 +66,14 @@ pub(super) fn event_for(id: &MenuId) -> Option<TrayEvent> {
 
 /// The menu's items under the state line and its separator, in
 /// `docs/ui-spec.md` section 5's order, leaving out the items not built
-/// yet: 가림 열기, 설정, 가림 종료. Making them needs no main thread; only
-/// adding them to a menu does (muda 0.22 creates the native item then).
-pub(super) fn actions(labels: &TrayLabels) -> [MenuItem; 3] {
+/// yet: 가림 열기, 설정, 도움말, 가림 종료. Making them needs no main
+/// thread; only adding them to a menu does (muda 0.22 creates the native
+/// item then).
+pub(super) fn actions(labels: &TrayLabels) -> [MenuItem; 4] {
     [
         (OPEN_ID, &labels.open),
         (SETTINGS_ID, &labels.settings),
+        (HELP_ID, &labels.help),
         (QUIT_ID, &labels.quit),
     ]
     .map(|(id, text)| MenuItem::with_id(id, menu_text(text), true, None))
@@ -350,15 +355,17 @@ mod tests {
             event_for(&MenuId::new(SETTINGS_ID)),
             Some(TrayEvent::Settings)
         );
+        assert_eq!(event_for(&MenuId::new(HELP_ID)), Some(TrayEvent::Help));
         assert_eq!(event_for(&MenuId::new(QUIT_ID)), Some(TrayEvent::Quit));
         assert_eq!(event_for(&MenuId::new("1")), None);
     }
 
     #[test]
-    fn the_menu_lists_open_then_settings_then_quit() {
+    fn the_menu_lists_open_settings_help_quit() {
         let labels = TrayLabels {
             open: "open".to_owned(),
             settings: "settings".to_owned(),
+            help: "help".to_owned(),
             quit: "quit".to_owned(),
         };
         let items =
@@ -366,6 +373,7 @@ mod tests {
         let expected = [
             (MenuId::new(OPEN_ID), "open".to_owned(), true),
             (MenuId::new(SETTINGS_ID), "settings".to_owned(), true),
+            (MenuId::new(HELP_ID), "help".to_owned(), true),
             (MenuId::new(QUIT_ID), "quit".to_owned(), true),
         ];
         assert_eq!(items, expected);

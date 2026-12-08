@@ -1,5 +1,5 @@
-# The window's own frame: the app name in the top bar, its Settings and back
-# buttons, the close button (Windows and Linux), and the message shown
+# The window's own frame: the app name in the top bar, its Settings, Help
+# and back buttons, the close button (Windows and Linux), and the message shown
 # when the window cannot be opened (Windows). One message per
 # identifier in `window::chrome::WINDOW_IDS`. English is the source and
 # the fallback language.
@@ -10,6 +10,8 @@ window-app-name = Garim
 window-close = Close
 # draft (A4-6): not yet confirmed by the maintainer
 window-settings = Settings
+# draft (help): not yet confirmed by the maintainer
+window-help = Help
 # draft (A4-6): not yet confirmed by the maintainer
 window-back = Back
 # The message shown (on Windows) when the window cannot be opened; its

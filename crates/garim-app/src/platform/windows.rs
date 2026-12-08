@@ -209,10 +209,10 @@ fn build(
     let icons = Icons::decode().ok_or(NoTray::Failed)?;
     let events = listen(wake);
     let state = MenuItem::new("", false, None);
-    let [open, settings, quit] = actions(labels);
+    let [open, settings, help, quit] = actions(labels);
     let menu = Menu::new();
     let separator = PredefinedMenuItem::separator();
-    menu.append_items(&[&state, &separator, &open, &settings, &quit])
+    menu.append_items(&[&state, &separator, &open, &settings, &help, &quit])
         .map_err(|_| NoTray::Failed)?;
     let glyph = Glyph::HollowMask;
     let theme = theme_of(read_taskbar_value());
@@ -918,6 +918,7 @@ mod tests {
         let addresses = [
             Address::Homepage,
             Address::Email,
+            Address::Releases,
             Address::CameraSettings,
             Address::CameraExtensionSettings,
         ];

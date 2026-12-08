@@ -4,6 +4,7 @@
 
 tray-open = 가림 열기
 tray-settings = 설정
+tray-help = 도움말
 tray-quit = 가림 종료
 tray-quit-refused = { $app }에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요.
 # draft (M6): not yet confirmed by the maintainer

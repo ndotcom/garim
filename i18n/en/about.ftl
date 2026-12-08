@@ -25,3 +25,21 @@ about-homepage = Homepage
 about-email = Email
 # draft (A4-6): not yet confirmed by the maintainer
 about-version = Version
+
+# The update check (ADR-0026; ui-spec 7.1). Shown only when a key is
+# compiled in. The sentence says what a press reveals; keep it whole.
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-check = Check now
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-sentence = Pressing this asks GitHub once whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked.
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-checking = Checking for updates…
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-latest = You have the latest version
+# The version and the release date enter as arguments, shown as given.
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-newer = A new version is available: { $version } ({ $date })
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-failed = Could not check
+# draft (ADR-0026): not yet confirmed by the maintainer
+about-update-releases = Open the releases page

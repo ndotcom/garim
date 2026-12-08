@@ -262,7 +262,7 @@ pub(crate) fn pressed(ui: &Ui, response: &Response) -> bool {
 }
 
 /// Whether the pointer was pressed or released inside `area` this pass.
-fn pointer_acted_in(ui: &Ui, area: Rect) -> bool {
+pub(crate) fn pointer_acted_in(ui: &Ui, area: Rect) -> bool {
     ui.input(|input| {
         let pointer = &input.pointer;
         let acted = pointer.any_pressed() || pointer.any_released();
@@ -274,7 +274,13 @@ fn pointer_acted_in(ui: &Ui, area: Rect) -> bool {
 /// returned: set when the group gains focus and on every arrow it handles,
 /// cleared by the pointer inside the group and whenever it has no focus.
 /// Read after the group's focus is final for the pass.
-fn keyboard_mark(ui: &Ui, id: Id, had_focus: bool, pointer_inside: bool, stepped: bool) -> bool {
+pub(crate) fn keyboard_mark(
+    ui: &Ui,
+    id: Id,
+    had_focus: bool,
+    pointer_inside: bool,
+    stepped: bool,
+) -> bool {
     let key = id.with("garim-keyboard-focus");
     let focused = ui.ctx().memory(|memory| memory.has_focus(id));
     let before = ui.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
