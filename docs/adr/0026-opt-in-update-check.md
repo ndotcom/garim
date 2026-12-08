@@ -238,7 +238,7 @@ release without it cannot become "latest" unnoticed. ADR-0010's smoke session: n
   review item 2 gains *"The updater's TLS verifier reading the system's certificate store (on Linux,
   `rustls-native-certs`) is allowed."*; its "disallows the std net types elsewhere" gains "and the HTTP
   client's entry points". `CLAUDE.md` invariant 3's "updater crate" should read "updater module".
-- `rust.md`'s fifth exception (`rust.md:52-54`): the maintainer approved two more constants on
+- `rust.md`'s fifth exception (`rust.md`, the paragraph on handing an address to Windows' own handler): the maintainer approved two more constants on
   2026-12-08 ("2. 응"); the coordinator amends it on that word to *"(the camera-privacy settings page,
   the System Settings pane of the camera extension's switch, the homepage, `mailto:` the e-mail
   address, the GitHub releases page `https://github.com/ndotcom/garim/releases/latest`)"*.
