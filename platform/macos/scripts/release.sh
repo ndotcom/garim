@@ -174,7 +174,8 @@ check_checkout() {
 check_ignored() {
     local listing line hidden=""
     # -z: paths unquoted (a path with a space is not "quoted"); a newline in
-    # a path splits it, and the pieces are refused, not let through.
+    # a path splits it, and the first piece is refused, which is enough: a
+    # path outside the build directories begins outside them.
     listing=$(git "${GIT_FRESH[@]}" status --porcelain -z --untracked-files=all --ignored | tr '\0' '\n') ||
         fail "git status failed"
     while IFS= read -r line; do

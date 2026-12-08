@@ -723,8 +723,13 @@ git -C "$tmp/repo" config core.fsmonitorHookVersion 2
 git -C "$tmp/repo" status --porcelain >/dev/null
 echo '# changed' >>"$tmp/repo/models/MANIFEST.toml"
 hidden=$(git -C "$tmp/repo" status --porcelain)
-refused a_change_hidden_by_fsmonitor_is_refused 1 "changes or untracked files" "$tmp/repo" "${signed[@]}"
-[[ -z $hidden ]] || echo "     (this git does not hide the change through the hook: '$hidden')"
+# The case proves something only where the hook does hide the change.
+if [[ -z $hidden ]]; then
+    refused a_change_hidden_by_fsmonitor_is_refused 1 "changes or untracked files" "$tmp/repo" "${signed[@]}"
+else
+    report a_change_hidden_by_fsmonitor_is_refused 0 \
+        "the fixture's fsmonitor hook did not hide the change: the case proves nothing on this git ('$hidden')"
+fi
 git -C "$tmp/repo" config --unset core.fsmonitor
 git -C "$tmp/repo" config --unset core.fsmonitorHookVersion
 git -C "$tmp/repo" checkout -q -- models/MANIFEST.toml
