@@ -163,8 +163,11 @@ fn the_loop_allocates_nothing_per_frame_on_the_error_paths() {
 /// The detector holds frames 3 and `HELD` until the output thread has sent
 /// the frame before each again several times; the first hold warms the
 /// path up, the second falls inside the counted window. The limits make the
-/// output send again every 45 ms, and the held detector keeps capture
-/// timeouts out, so nothing but a pair ends a hold.
+/// output send again every 45 ms. The loop is given the quiet wait, so no
+/// capture timeout comes while it idles between frames: a timeout's pair
+/// could replace, in the hand-off to the output thread, the frame the test
+/// waits for. The resends counted come from the output limit, which the
+/// quiet wait does not touch.
 #[test]
 fn the_loop_allocates_nothing_while_holding() {
     const HELD: u32 = WARM + 3;
@@ -178,6 +181,7 @@ fn the_loop_allocates_nothing_while_holding() {
         }),
         counter: Some(thread_allocations),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -193,6 +197,11 @@ fn the_loop_allocates_nothing_while_holding() {
         harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n));
     }
     assert!(harness.status_now().timing.resent >= 10);
+    assert_eq!(
+        harness.status_now().capture_timeouts,
+        0,
+        "the quiet wait lets no capture timeout come"
+    );
     assert_no_allocation_between_readings(&harness);
 }
 
