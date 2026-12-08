@@ -15,8 +15,7 @@ about-story-3 = Others must have the same trouble, so it is free for anyone. I h
 
 # draft (A4-6): not yet confirmed by the maintainer
 about-author = Made by
-# draft (A4-6): not yet confirmed by the maintainer
-about-author-name = 윤성훈
+about-author-name = Sunghoon Yoon
 # draft (A4-6): not yet confirmed by the maintainer
 about-author-line = I build websites and applications and do consulting. Development enquiries are always welcome.
 # draft (A4-6): not yet confirmed by the maintainer
