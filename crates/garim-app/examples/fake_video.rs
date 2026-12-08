@@ -129,6 +129,7 @@ fn main() -> ExitCode {
         guide: garim_app::settings::Guide::Done,
         // The fake camera system never asks.
         access: garim_app::window::CameraAccess::granted(),
+        driver: garim_app::window::DriverSetupSeam::not_applicable(),
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
