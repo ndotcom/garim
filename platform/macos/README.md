@@ -23,7 +23,7 @@ build for macOS 12.3 and have not been run below 14.
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
 
 The usage description macOS shows for the extension is set in one place,
 `GARIM_SYSEXT_USAGE_DESCRIPTION` in `CMakeLists.txt`.
@@ -54,17 +54,23 @@ the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
 model in `Contents/Resources/models/face_landmarks_detector`, the licence files
 and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
-`Contents/Library/SystemExtensions`. It is assembled unsigned, and it is
-not what is installed today; that is still `build/Release/Garim.app`. The
-target is not part of `scripts/build.sh`. Do not copy the host bundle over
-`/Applications/Garim.app`: it would replace the tool bundle, and with it
-the app that installed the camera extension, which may uninstall the
-extension. A second copy elsewhere under `/Applications` (the hands-on
-runs use `/Applications/Garim Host/`) still shares the tool bundle's
-identifier and the extension's identifier, so starting it can ask to
-replace the installed camera extension: that is done only hands-on, by the
-maintainer. `sign.sh` signs the host bundle only with `--host` as the
-first argument (see "Sign and notarise").
+`Contents/Library/SystemExtensions`. It is assembled unsigned. The host
+bundle is what a release installs at `/Applications/Garim.app` (see
+"Release"). The tool bundle of `scripts/build.sh` is a development tool
+that shares the host bundle's identifier and the extension's identifier,
+so the two are never both installed for use. The target is not part of
+`scripts/build.sh`. `sign.sh` signs the host bundle only with `--host` as
+the first argument (see "Sign and notarise").
+
+Replacing one installed bundle with the other is done by moving the
+installed one out of `/Applications` first and copying the new one into
+the empty place. What was observed on macOS 26.6.2 (2026-12-08): three
+times an installed bundle was moved out of its place under
+`/Applications` and another bundle with the same identifiers copied into
+the empty place (the tool bundle once, the host bundle twice); each time
+the camera extension stayed "activated enabled", and the next launch
+replaced it through the activation request. Copying over an installed
+bundle in place was refused by macOS ("Operation not permitted").
 
 ```sh
 scripts/build.sh [build number]          # builds the tool bundle and configures build/
@@ -217,14 +223,115 @@ macOS and raising the declared minimum. Nothing in the bundle shows it was
 used, so `sign.sh` says so at the start and at the end, and such a bundle
 is not notarised or given to anyone.
 
-The signed host bundle is still not installed for use. Where it may and
-may not be copied is in "The host bundle" above.
+## Release (maintainer's Mac)
+
+The tag `v<version>` is pushed, and so public, before the image is
+published, and it is never moved. The release workflow,
+`.github/workflows/release.yml`, renders the licence page and builds an
+unsigned image on that tag's push, in its job "macOS disk image
+(unsigned)", and uploads the page as its artifact "third-party-licenses";
+`fetch-licence-page.sh` finds both by those names, so a rename in the
+workflow breaks it. The signed image is made here:
+
+1. Make a fresh clone and check out the tag `v<x.y.z>` (the releaser's
+   step: `release.sh` refuses changes, untracked files and paths marked
+   skip-worktree or assume-unchanged, but reuses ignored build directories
+   under the clone's `target/`, where `scripts/fetch_onnxruntime.py` keeps
+   the pinned ONNX Runtime, checked against its SHA-256).
+2. Unset any `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+   `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<triple>_RUSTFLAGS`,
+   `RUSTC_WRAPPER` and `CARGO_PROFILE_RELEASE_*`; `release.sh` refuses to
+   start while one is set, and names it.
+3. `scripts/release.sh --app-profile <file> --extension-profile <file>
+   --notary-profile <name> --out <dir>`. Read its line "Cargo
+   configuration outside the checkout that cargo reads": a file it names
+   (in `CARGO_HOME` or a directory above the clone) changes the build, and
+   is moved away before a release unless it is meant to.
+
+`release.sh` refuses a HEAD that is not the commit of the tag
+`v<workspace version>`, and 0.0.0. It takes the licence page from the
+release workflow's run of the tag's push (`fetch-licence-page.sh`: the run
+chosen by the tag's commit and ref, and only if its macOS job succeeded).
+It builds in a temporary directory of its own; the bundle's `SOURCE.txt`
+names this repository and the tag (GPL-3.0 section 6). It checks the
+unsigned bundle with `check-bundle.sh --release`, signs it, notarises and
+staples the app, makes `Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`:
+the app and a link to `/Applications`, volume "Garim <version>"), signs,
+notarises and staples the image, then mounts it read-only and checks the
+app inside again. It prints the file's name, size and SHA-256.
+
+`--unsigned --third-party-licences <file>` (CI's form, given the page CI
+rendered in the same job) runs the same script without signing,
+notarising or stapling, and its images are named so they cannot pass for
+the release: at the tag `Garim-<version>-macos-arm64-unsigned.dmg`, with
+the same checks and the same `SOURCE.txt` as a release; off the tag (a
+pull request, a local try) `Garim-<version>-macos-arm64-unsigned-<first 12
+of the commit>.dmg`, whose `SOURCE.txt` names HEAD's full commit id. That
+form passes `check-bundle.sh` only without `--release`, so off the tag
+the check runs without it and `release.sh` itself requires the licence
+page, `SOURCE.txt` and the version as `CFBundleVersion`; stderr says
+"not at tag v<version>: this image is not a release" first and last. Both
+unsigned volumes are named "Garim <version> unsigned".
+
+Why one script for both, and an unsigned image off the tag: so that CI
+runs, on every pull request, the steps a release runs, and an image made
+off the tag says it is not one. Precedents:
+Zed's `script/bundle-mac` (L144-260 at 27836118) builds the same bundle
+and image without credentials, says which are missing and signs ad hoc;
+Tauri's bundler (`crates/tauri-bundler/src/bundle/macos/app.rs` L115-132
+at 4d6afebc6b90d1390b136d32b4a527ef019593e4) skips signing with
+`--no-sign` on the same bundling path, with a warning. ripgrep's release
+workflow (`.github/workflows/release.yml` L3-6, L36-42 at
+3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f) runs only on a tag and refuses
+when the tag's version is not `Cargo.toml`'s. They disagree on whether a
+non-release artifact is built at all; Garim builds it, as Zed and Tauri
+do, and names it as not a release; it refuses a signed release off the
+tag, as ripgrep refuses the mismatch, and the workflow refuses a tag
+whose version is not the workspace's before the script runs.
+
+Why the signed form refuses inherited Rust flags: Zed's `script/bundle-mac`
+(L110-117 at 27836118) passes its own `--config .cargo/bundle-config.toml`
+and leaves the environment as it is; cargo-dist
+(`cargo-dist/src/build/cargo.rs` L73-104 at
+96b686daf95ec7cefa58e1a4a83d3772ccbe4f91) reads `RUSTFLAGS` and appends
+its own; ripgrep's workflow sets none. All three build on fresh CI runners,
+where the environment is the workflow's. Garim's signed build runs on a
+developer's Mac, whose shell can carry flags from other work, so it
+refuses them rather than inherit them, and names the Cargo configuration
+files cargo would read from outside the checkout.
+
+Nothing is published by these scripts. The signed image and its SHA-256
+are uploaded to the draft release only after the image's app, installed
+on this Mac, has run with its detector running and frames sent and no
+unexplained warning in its log; the release is published only after the
+covered picture has been seen with a person in view. The
+release's notes link the tag's source, the directions GPL-3.0 section 6(d)
+asks for next to the object code; ONNX Runtime's source is named in
+`THIRD_PARTY.md`.
+
+Two builds of one version carry one `CFBundleVersion` and do not replace
+each other on a Mac, so a fix is always a new version.
+
+To install an image's app, the installed `/Applications/Garim.app` is
+moved out first, and the new one is copied into the empty place; it is
+never copied over an installed bundle:
+
+```sh
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint <empty dir> <image>
+mkdir <dir outside /Applications> && mv /Applications/Garim.app <that dir>/
+ditto <empty dir>/Garim.app /Applications/Garim.app
+hdiutil detach <empty dir>
+```
 
 ## Install and remove
 
 Activation works only for an app in `/Applications`:
 
+An installed `Garim.app` is moved out first; the new one is never copied
+over it:
+
 ```sh
+mkdir <dir outside /Applications> && mv /Applications/Garim.app <that dir>/   # if one is installed
 ditto build/Release/Garim.app /Applications/Garim.app
 /Applications/Garim.app/Contents/MacOS/Garim --install-extension   # then approve in System Settings
 systemextensionsctl list

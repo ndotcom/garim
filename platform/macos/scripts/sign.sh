@@ -129,22 +129,12 @@ trap 'rm -rf "$tmp"' EXIT
 
 # --- The identity -----------------------------------------------------------
 
-identities=$(security find-identity -v -p codesigning | grep -F '"Developer ID Application: ' || true)
-count=$(grep -c . <<<"$identities" || true)
-[[ $count -eq 1 ]] || fail "expected one Developer ID Application identity in the keychain, found $count"
-identity=$(awk '{ print $2 }' <<<"$identities")
-name=$(sed -E 's/^[^"]*"(.*)"$/\1/' <<<"$identities")
-team=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$name")
-[[ $identity =~ ^[0-9A-F]{40}$ ]] || fail "could not read the identity's hash"
-[[ $team =~ ^[A-Z0-9]{10}$ ]] || fail "could not read the team identifier from the identity's name"
-
-# Replaces the identity strings in everything this script prints.
-redact() {
-    GARIM_TEAM=$team GARIM_NAME=$name GARIM_IDENTITY=$identity perl -pe '
-        s/\Q$ENV{GARIM_NAME}\E/<NAME>/g;
-        s/\Q$ENV{GARIM_IDENTITY}\E/<IDENTITY>/g;
-        s/\Q$ENV{GARIM_TEAM}\E/<TEAM>/g;'
-}
+# find_identity sets identity, name and team; redact replaces them in
+# everything this script prints. The library is linted on its own.
+identity="" team=""
+# shellcheck source=lib-identity.sh disable=SC1091
+source "$root/scripts/lib-identity.sh"
+find_identity
 
 # --- The profiles -------------------------------------------------------------
 

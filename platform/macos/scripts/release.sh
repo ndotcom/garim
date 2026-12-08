@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds Garim's macOS disk image from a clean checkout: the host bundle of
+# ADR-0019 in release form, checked by check-bundle.sh, then (signed) signed,
+# notarised and stapled; the image made by make-dmg.sh, then (signed)
+# signed, notarised and stapled; then the image mounted read-only and the
+# app inside checked again. The image is moved to --out last. Nothing is
+# published: uploading and publishing are the maintainer's steps
+# (README.md, "Release").
+#
+# usage: scripts/release.sh --unsigned --third-party-licences <file> --out <dir>
+#        scripts/release.sh --app-profile <file> --extension-profile <file>
+#            --notary-profile <name> --out <dir>
+#
+# What it does depends on one fact, read before anything is built: whether
+# HEAD is exactly the commit of the tag v<workspace version>.
+#   signed               HEAD must be at the tag (and the version not
+#                        0.0.0). The licence page is the one the release
+#                        workflow rendered for the tag's push
+#                        (fetch-licence-page.sh); SOURCE.txt names the tag;
+#                        check-bundle.sh --release on the bundle and on the
+#                        mounted app. Image Garim-<version>-macos-arm64.dmg.
+#   unsigned, at the tag what CI runs on a tag push: the same SOURCE.txt and
+#                        checks; signing, notarising and stapling left out.
+#                        Image Garim-<version>-macos-arm64-unsigned.dmg.
+#   unsigned, off the tag a pull request's CI or a local try: SOURCE.txt
+#                        names HEAD's full commit id, which check-bundle.sh
+#                        accepts only without --release, so the check runs
+#                        without it and this script requires the licence
+#                        page, SOURCE.txt and the version as CFBundleVersion
+#                        itself. The image is not a release, and stderr says
+#                        so first and last. Image
+#                        Garim-<version>-macos-arm64-unsigned-<commit, 12>.dmg.
+# The unsigned forms never run security, codesign, xcrun or spctl.
+#
+# The checkout must have no change, no untracked file and no path marked
+# skip-worktree or assume-unchanged. The build still reads what lies beside
+# the tracked files: scripts/fetch_onnxruntime.py downloads the pinned ONNX
+# Runtime, checked against its SHA-256, into the checkout's target/, and
+# ignored build directories there are reused when present; a fresh clone
+# is the releaser's step (README.md, "Release"). The signed form refuses to
+# start under an inherited Rust or Cargo flag variable, and names any Cargo
+# configuration file above the checkout or in CARGO_HOME, which cargo would
+# also read.
+#
+# The work happens in a new directory under $TMPDIR, removed on exit (left,
+# and said so, only when a mounted volume cannot be detached). Profiles are
+# linked from there, never copied. The identity is printed only as
+# <IDENTITY>, <NAME> and <TEAM> (lib-identity.sh).
+# Exit status: 64 bad usage or a refused argument; 1 a refusal of the
+# checkout or the environment, or a failed step (named on stderr).
+
+set -Eeuo pipefail
+
+scripts=$(cd "$(dirname "$0")" && pwd -P)
+repository=$(cd "$scripts/../../.." && pwd -P)
+# find_identity sets identity, name and team; this script reads identity.
+identity=""
+# shellcheck source=lib-identity.sh disable=SC1091
+source "$scripts/lib-identity.sh"
+
+usage() {
+    echo "usage: $0 --unsigned --third-party-licences <file> --out <dir>" >&2
+    echo "       $0 --app-profile <file> --extension-profile <file> --notary-profile <name> --out <dir>" >&2
+    exit 64
+}
+refuse() {
+    echo "release.sh: $*" >&2
+    exit 64
+}
+fail() {
+    echo "release.sh: $*" >&2
+    exit 1
+}
+# inside_checkout <directory>: both sides resolved, with a trailing slash, so
+# a sibling such as .../garim2 is not inside .../garim and a link into the
+# checkout is.
+inside_checkout() {
+    local d
+    d=$(cd "$1" && pwd -P) || return 1
+    [[ "$d/" == "$repository/"* ]]
+}
+# absolute <file>: the file's path with its directory resolved.
+absolute() { echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
+# regular_file <option> <file>: a regular, non-empty file, else refused.
+regular_file() { [[ -f $2 && -s $2 ]] || refuse "$1: not a regular non-empty file: $2"; }
+
+# ---- step 1: refusals, before anything is built ------------------------------
+
+step="1 (refusals)"
+# Named once, by the shell that runs the steps: a failure inside $(...) ends
+# that subshell quietly and fails the assignment in this one.
+trap '[[ $BASH_SUBSHELL -gt 0 ]] || echo "release.sh: step $step failed" >&2; exit 1' ERR
+
+parse_arguments() {
+    unsigned=0 page="" app_profile="" extension_profile="" notary_profile="" out=""
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+        --unsigned)
+            unsigned=1
+            shift
+            continue
+            ;;
+        --third-party-licences | --app-profile | --extension-profile | --notary-profile | --out)
+            [[ $# -ge 2 && -n $2 ]] || usage
+            ;;
+        *) usage ;;
+        esac
+        case $1 in
+        --third-party-licences) page=$2 ;;
+        --app-profile) app_profile=$2 ;;
+        --extension-profile) extension_profile=$2 ;;
+        --notary-profile) notary_profile=$2 ;;
+        --out) out=$2 ;;
+        esac
+        shift 2
+    done
+    [[ -n $out ]] || usage
+}
+
+# The signed form takes the tag's own licence page (step 1, below); the
+# unsigned form is given the page CI rendered in the same job.
+check_arguments() {
+    if ((unsigned)); then
+        [[ -z $app_profile$extension_profile$notary_profile ]] || refuse "--unsigned takes no profile"
+        [[ -n $page ]] || usage
+        regular_file --third-party-licences "$page"
+        page=$(readlink -f "$page")
+        ! inside_checkout "$(dirname "$page")" || refuse "--third-party-licences lies inside the checkout: $page"
+    else
+        [[ -z $page ]] || refuse "--third-party-licences is for --unsigned; a release takes the tag's page itself"
+        [[ -n $app_profile && -n $extension_profile && -n $notary_profile ]] || usage
+        [[ $notary_profile =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "not a usable notary profile name: '$notary_profile'"
+        regular_file --app-profile "$app_profile"
+        regular_file --extension-profile "$extension_profile"
+        app_profile=$(absolute "$app_profile")
+        extension_profile=$(absolute "$extension_profile")
+    fi
+    [[ -d $out ]] || refuse "--out: no such directory: $out"
+    ! inside_checkout "$out" || refuse "--out lies inside the checkout: $out"
+    out=$(cd "$out" && pwd -P)
+}
+
+# A release is built from the tracked files and nothing else of the tree.
+check_checkout() {
+    local changes listing
+    changes=$(git status --porcelain --untracked-files=all) || fail "git status failed"
+    [[ -z $changes ]] || fail "the checkout has changes or untracked files"
+    listing=$(git ls-files -v) || fail "git ls-files failed"
+    ! grep -qE '^([a-z]|S) ' <<<"$listing" || fail "the checkout has paths marked skip-worktree or assume-unchanged"
+}
+
+# The signed build takes no flags from the environment. Variables are named,
+# never their values; configuration files are named with $HOME as ~.
+check_rust_environment() {
+    local variable inherited="" dir candidates found="" tilde
+    for variable in $(compgen -e); do
+        case $variable in
+        RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_BUILD_RUSTFLAGS | CARGO_TARGET_*_RUSTFLAGS | RUSTC_WRAPPER | CARGO_PROFILE_RELEASE_*)
+            inherited+=" $variable"
+            ;;
+        esac
+    done
+    [[ -z $inherited ]] || fail "unset these variables before a release:$inherited"
+    candidates=("${CARGO_HOME:-$HOME/.cargo}")
+    dir=$repository
+    while [[ $dir != / ]]; do
+        dir=$(dirname "$dir")
+        candidates+=("${dir%/}/.cargo")
+    done
+    for dir in "${candidates[@]}"; do
+        [[ ! -f $dir/config.toml ]] || found+=" $dir/config.toml"
+        [[ ! -f $dir/config ]] || found+=" $dir/config"
+    done
+    # bash 3.2 keeps quotes in a replacement written in place, so via a variable.
+    tilde='~'
+    found=${found//"$HOME"/$tilde}
+    echo "release.sh: Cargo configuration outside the checkout that cargo reads:${found:- none}"
+}
+
+parse_arguments "$@"
+check_arguments
+cd "$repository"
+check_checkout
+version=$("$scripts/workspace-version.sh" "$repository/Cargo.toml") || fail "no usable workspace version in Cargo.toml"
+head=$(git rev-parse HEAD)
+tagged=$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)
+at_tag=0
+[[ $tagged != "$head" ]] || at_tag=1
+
+# The names an unsigned image cannot be mistaken for the release by.
+if ((!unsigned)); then
+    image_name=Garim-$version-macos-arm64.dmg volume="Garim $version"
+elif ((at_tag)); then
+    image_name=Garim-$version-macos-arm64-unsigned.dmg volume="Garim $version unsigned"
+else
+    image_name=Garim-$version-macos-arm64-unsigned-${head:0:12}.dmg volume="Garim $version unsigned"
+fi
+[[ ! -e $out/$image_name && ! -L $out/$image_name ]] || refuse "$out/$image_name exists; it is not overwritten"
+
+if ((!unsigned)); then
+    [[ $version != 0.0.0 ]] || fail "version 0.0.0 is not released"
+    ((at_tag)) || fail "HEAD is not the commit of the tag v$version"
+fi
+
+# The repository's URL has one home, check-bundle.sh's constant.
+url=$(sed -n 's/^REPOSITORY_URL=//p' "$scripts/check-bundle.sh")
+[[ $url =~ ^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] ||
+    fail "check-bundle.sh does not hold exactly one REPOSITORY_URL line"
+not_a_release="release.sh: not at tag v$version: this image is not a release"
+if ((at_tag)); then
+    source_line="$url v$version"
+    release_check=(--release)
+else
+    source_line="$url $head"
+    release_check=()
+fi
+if ((!unsigned)); then
+    echo "release.sh: signed release of v$version (HEAD is at its tag)"
+elif ((at_tag)); then
+    echo "release.sh: unsigned image of v$version (HEAD is at its tag): the release checks without signing"
+else
+    echo "release.sh: unsigned image of commit $head (HEAD is not at the tag v$version): not a release"
+    echo "$not_a_release" >&2
+fi
+if ((!unsigned)); then
+    check_rust_environment
+    find_identity
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/garim-release.XXXXXX")
+mounted=0
+# Detaches a volume left attached, then removes the work directory; keeps
+# the exit status, also when a removal fails.
+cleanup() {
+    local status=$?
+    trap - ERR
+    if ((mounted)) && ! hdiutil detach "$work/mnt" && ! hdiutil detach -force "$work/mnt"; then
+        echo "release.sh: the volume at $work/mnt could not be detached; $work is left in place" >&2
+        exit "$status"
+    fi
+    rm -rf "$work" || echo "release.sh: $work could not be removed" >&2
+    exit "$status"
+}
+# bash runs it also when a signal such as TERM ends the script.
+trap cleanup EXIT
+if ((!unsigned)); then
+    mkdir "$work/profiles" "$work/page"
+    ln -s "$app_profile" "$work/profiles/app.provisionprofile"
+    ln -s "$extension_profile" "$work/profiles/extension.provisionprofile"
+    step="1 (the tag's licence page)"
+    page=$work/page/THIRD_PARTY_LICENSES.html
+    "$scripts/fetch-licence-page.sh" "v$version" "$page"
+fi
+
+# check_the_bundle <Garim.app>: check-bundle.sh, with --release at the tag.
+# Off the tag the plain check only notes a missing page or SOURCE.txt and
+# does not compare CFBundleVersion with the version, so this does.
+check_the_bundle() {
+    local licenses=$1/Contents/Resources/licenses plist
+    "$scripts/check-bundle.sh" "$1" --manifest "$repository/models/MANIFEST.toml" \
+        --workspace-manifest "$repository/Cargo.toml" ${release_check[@]+"${release_check[@]}"}
+    ((!at_tag)) || return 0
+    [[ -f $licenses/THIRD_PARTY_LICENSES.html && -s $licenses/THIRD_PARTY_LICENSES.html ]] ||
+        fail "the bundle carries no licence page (Contents/Resources/licenses/THIRD_PARTY_LICENSES.html)"
+    [[ -f $licenses/SOURCE.txt && -s $licenses/SOURCE.txt ]] ||
+        fail "the bundle does not say where its source is (Contents/Resources/licenses/SOURCE.txt)"
+    for plist in "$1/Contents/Info.plist" \
+        "$1/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension/Contents/Info.plist"; do
+        [[ $(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) == "$version" ]] ||
+            fail "${plist#"$1/"}'s CFBundleVersion is not $version"
+    done
+}
+
+# ---- steps 2-5: build, assemble and check the unsigned bundle ----------------
+
+step="2 (build the host)"
+cargo build --release --locked --target aarch64-apple-darwin -p garim-app --target-dir "$work/target"
+step="3 (configure)"
+# The ONNX Runtime version and hash live only in fetch_onnxruntime.py.
+lib=$(python3 "$repository/scripts/fetch_onnxruntime.py" --rid osx-arm64)
+runtime_dir=$(dirname "$lib")
+# The deployment target is build.sh's.
+cmake -G Xcode -S "$repository/platform/macos" -B "$work/build" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DCMAKE_OSX_SYSROOT=macosx -DGARIM_RELEASE=ON \
+    -DGARIM_HOST_EXECUTABLE="$work/target/aarch64-apple-darwin/release/garim-app" \
+    -DGARIM_ONNXRUNTIME_DIR="$runtime_dir" -DGARIM_THIRD_PARTY_LICENCES="$page" \
+    -DGARIM_SOURCE="$source_line"
+step="4 (assemble)"
+xcodebuild -project "$work/build/GarimCamera.xcodeproj" -target GarimHostBundle -configuration Release \
+    CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
+app=$work/build/HostBundle/Garim.app
+step="5 (check the bundle)"
+check_the_bundle "$app"
+
+# ---- steps 6-10: sign and notarise the app, make the image, sign and notarise it
+#
+# The app is notarised and stapled before it goes into the image, and the
+# image is signed after that: nothing is signed after it is stapled.
+
+image=$work/$image_name
+if ((!unsigned)); then
+    step="6 (sign the app)"
+    "$scripts/sign.sh" --host "$app" "$work/profiles/app.provisionprofile" "$work/profiles/extension.provisionprofile"
+    step="7 (notarise the app)"
+    "$scripts/notarize.sh" "$app" "$notary_profile"
+fi
+step="8 (make the image)"
+"$scripts/make-dmg.sh" "$app" "$image" "$volume"
+if ((!unsigned)); then
+    step="9 (sign the image)"
+    codesign --sign "$identity" --timestamp -i me.netwalk.garim.dmg "$image" 2>&1 | redact
+    codesign --verify --strict --verbose=2 "$image" 2>&1 | redact
+    step="10 (notarise the image)"
+    "$scripts/notarize.sh" "$image" "$notary_profile"
+fi
+
+# ---- step 11: the image as a user receives it ----------------------------------
+
+step="11 (check the mounted image)"
+mkdir "$work/mnt"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mnt" "$image"
+mounted=1
+entries=$(find "$work/mnt" -mindepth 1 -maxdepth 1 ! -name '.*' -exec basename {} \; | sort | tr '\n' ' ')
+[[ $entries == "Applications Garim.app " ]] || fail "the volume holds '$entries', not Applications and Garim.app"
+[[ $(readlink "$work/mnt/Applications") == /Applications ]] || fail "the volume's Applications is not a link to /Applications"
+check_the_bundle "$work/mnt/Garim.app"
+if ((!unsigned)); then
+    codesign --verify --deep --strict --verbose=2 "$work/mnt/Garim.app" 2>&1 | redact
+    xcrun stapler validate "$work/mnt/Garim.app"
+fi
+hdiutil detach "$work/mnt"
+mounted=0
+
+# ---- step 12: hand over ------------------------------------------------------
+
+step="12 (move the image to --out)"
+size=$(stat -f %z "$image")
+sha256=$(shasum -a 256 <"$image" | cut -c1-64)
+[[ ! -e $out/$image_name && ! -L $out/$image_name ]] ||
+    fail "$image_name appeared in --out during the run; it was not overwritten"
+mv -n "$image" "$out/"
+# mv -n leaves an output that appeared after the line above as it is.
+[[ ! -e $image && -f $out/$image_name && ! -L $out/$image_name && $(stat -f %z "$out/$image_name") == "$size" ]] ||
+    fail "$image_name appeared in --out during the run; it was not overwritten"
+echo "$image_name"
+echo "size $size bytes"
+echo "sha256 $sha256"
+if ((!unsigned)); then
+    echo "signed, notarised and stapled"
+elif ((at_tag)); then
+    echo "UNSIGNED: not for distribution"
+else
+    echo "UNSIGNED: not for distribution; not a release: its bundle names commit $head, not a tag"
+    echo "$not_a_release" >&2
+fi
