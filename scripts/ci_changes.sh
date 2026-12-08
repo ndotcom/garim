@@ -15,7 +15,7 @@
 # ci_changes.sh --ci-ok
 #   Exits 0 when the `needs` JSON in $NEEDS (`toJson(needs)` of the ci-ok
 #   job) is green: every result `success`; or `changes` succeeded with
-#   code=false and the only skipped jobs are the four that skip on purpose.
+#   code=false and the only skipped jobs are the five that skip on purpose.
 #   `failure` and `cancelled` always fail.
 set -euo pipefail
 
@@ -41,11 +41,11 @@ text_only() {
 }
 
 # The jobs that `needs: changes` and skip when code=false; the keys in ci.yml.
-readonly SKIPPABLE='["clippy","test","windows-dshow","windows-dshow-format"]'
+readonly SKIPPABLE='["clippy","test","windows-dshow","windows-dshow-format","installer"]'
 
 if [[ ${1-} == --ci-ok ]]; then
   jq . <<<"$NEEDS"
-  # NEEDS must hold `changes` and the four; that it holds every job of
+  # NEEDS must hold `changes` and the five; that it holds every job of
   # ci.yml is the guard's job in scripts/test_ci_changes.sh.
   jq -e --argjson skippable "$SKIPPABLE" '
     . as $needs

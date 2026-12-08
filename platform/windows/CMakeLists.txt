@@ -89,6 +89,11 @@ target_include_directories(load_dll PRIVATE src)
 target_link_libraries(load_dll PRIVATE ${GARIM_SYSTEM_LIBS})
 garim_flags(load_dll)
 
+# A COM server that registers nothing, for the installer's tests: staged as
+# the native filter, it shows that Setup reads the registration back.
+add_library(registers_nothing SHARED tests/registers_nothing.cpp src/garim-camera.def)
+garim_flags(registers_nothing)
+
 # The seed corpus of garim-vcam's header check (ADR-0014), replayed by
 # section_check_test so both sides give each seed the same verdict.
 set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH

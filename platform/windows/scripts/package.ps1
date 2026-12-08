@@ -5,7 +5,7 @@
 #
 #   scripts/package.ps1 -Arch x64|arm64 -Version <x.y.z> -HostExe <garim-app.exe>
 #       -OnnxRuntime <dir> -Filters <dir> -OutDir <dir> -SourceUrl <https://...>
-#       [-TestHooks] [-NoCompile]
+#       [-TestHooks [-ReplaceNative <file>]] [-NoCompile]
 #
 # -OnnxRuntime is the directory scripts/fetch_onnxruntime.py extracts
 # (onnxruntime.dll, LICENSE, ThirdPartyNotices.txt). -Filters holds the built
@@ -28,7 +28,8 @@
 #    onnxruntime.dll may import the Microsoft C++ runtime, which is not
 #    staged: the installer requires it to be installed (Assert-Imports);
 # 3. the runtime version the installer requires: the linker version of
-#    onnxruntime.dll (Get-RuntimeMin), passed to ISCC as RuntimeMin;
+#    onnxruntime.dll (Get-RuntimeMin), passed to ISCC as RuntimeMinMajor and
+#    RuntimeMinMinor; a version that is not 14.40 or later stops packaging;
 # 4. turn the fluent sentences into <OutDir>\stage\messages.iss.inc; copy
 #    into <OutDir>\stage\Garim; write the list of installed files beside the
 #    installer's name (<name>.files.txt); compile installer\garim.iss with
@@ -37,6 +38,9 @@
 # -TestHooks builds the test variant: its version ends in -test and its name
 # in -setup-testhooks, so it can never be taken for a release. The defines
 # passed to ISCC are printed, so a log shows which variant was compiled.
+# -ReplaceNative, allowed only with -TestHooks, puts the given file in the
+# stage in place of the native filter after every check has run: the
+# installer's tests use it to make registration fail.
 param(
     [ValidateSet('x64', 'arm64')][string]$Arch,
     [string]$Version,
@@ -46,6 +50,7 @@ param(
     [string]$OutDir,
     [string]$SourceUrl,
     [switch]$TestHooks,
+    [string]$ReplaceNative,
     [switch]$NoCompile
 )
 $ErrorActionPreference = 'Stop'
@@ -158,6 +163,13 @@ function Read-ModelManifest([string[]]$Lines) {
     return , $models.ToArray()
 }
 
+# The file name of the filter native processes load on $Arch: the Arm64X
+# image on arm64, which also serves emulated x64 processes.
+function Get-NativeFilterName([string]$Arch) {
+    if ($Arch -eq 'arm64') { return 'garim-camera-arm64x.dll' }
+    return 'garim-camera-x64.dll'
+}
+
 # Step 1. What is installed, as (Source, Destination relative to the
 # installation directory). Of models\ only what MANIFEST.toml names is
 # installed: the manifest, each model's file, LICENSE, NOTICE (if any) and
@@ -167,7 +179,7 @@ function Read-ModelManifest([string[]]$Lines) {
 # program only).
 function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [string]$OnnxRuntimeDir,
     [string]$FiltersDir, [string]$InnoSetupLicence) {
-    $native = if ($Arch -eq 'arm64') { 'garim-camera-arm64x.dll' } else { 'garim-camera-x64.dll' }
+    $native = Get-NativeFilterName $Arch
     $list = New-Object Collections.Generic.List[object]
     $list.Add((New-StageEntry $HostExe 'garim-app.exe'))
     $list.Add((New-StageEntry (Join-Path $OnnxRuntimeDir 'onnxruntime.dll') 'onnxruntime.dll'))
@@ -356,13 +368,27 @@ function Get-PeLinkerVersion([string]$Path) {
     return [pscustomobject]@{ Name = (Split-Path -Leaf $Path); Major = [int]$bytes[$linkerOffset]; Minor = [int]$bytes[$linkerOffset + 1] }
 }
 
-# Step 3. The runtime version the installer requires, `<major>.<minor>`: the
-# linker version that built onnxruntime.dll, the one installed file that
-# needs the Microsoft C++ runtime (Microsoft: the installed redistributable
-# must be the same or later than the build tools that created the program).
+# Step 3. The runtime version the installer requires, as two integers
+# (Major, Minor): the linker version that built onnxruntime.dll, the one
+# installed file that needs the Microsoft C++ runtime. Microsoft, "Latest
+# supported Visual C++ Redistributable downloads": "The version of the
+# Redistributable installed on the machine must be the same or later than
+# the version of the MSVC Build Tools used to create your application."
+# The header is trusted only from 14.40 on: those are the first build tools
+# whose standard library has the constexpr mutex constructor, which crashes
+# on an older msvcp140.dll (microsoft/STL's changelog, VS 2022 17.10), and
+# ONNX Runtime has been built with it since 2024. A lower minor means a
+# header that under-reports (another linker writes 14.0) or a build nobody
+# has reasoned about, and a major other than 14 is a runtime this script
+# does not know: either way a person must look, so packaging stops. The
+# floor can only stop a build; it never lowers what a machine must have.
 function Get-RuntimeMin([string]$OnnxRuntimeDll) {
     $linker = Get-PeLinkerVersion $OnnxRuntimeDll
-    return "$($linker.Major).$($linker.Minor)"
+    if ($linker.Major -ne 14 -or $linker.Minor -lt 40) {
+        throw ("onnxruntime.dll's header names linker $($linker.Major).$($linker.Minor), not 14.40 or later; " +
+            'a person must look before an installer is made (a header that under-reports, or a new major version)')
+    }
+    return [pscustomobject]@{ Major = $linker.Major; Minor = $linker.Minor }
 }
 
 function Get-VsWhere {
@@ -459,6 +485,17 @@ function Write-InstalledList([string]$StageDir, [string]$ListFile) {
     return , $installed
 }
 
+# The /D defines ISCC compiles garim.iss with. WriteHostPath is never
+# passed: the host-path value stays off until the app can be started by the
+# camera (garim.iss says what it would add).
+function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [string]$Clsid,
+    [int]$RuntimeMinMajor, [int]$RuntimeMinMinor, [string]$MessagesFile, [bool]$TestHooks) {
+    $defines = @("/DAppVersion=$Version", "/DArch=$Arch", "/DStageDir=$StageDir", "/DClsid=$Clsid",
+        "/DRuntimeMinMajor=$RuntimeMinMajor", "/DRuntimeMinMinor=$RuntimeMinMinor", "/DMessagesFile=$MessagesFile")
+    if ($TestHooks) { $defines += '/DTestHooks=1' }
+    return , $defines
+}
+
 function Find-Iscc {
     $candidate = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
     if (Test-Path -LiteralPath $candidate) { return $candidate }
@@ -470,9 +507,10 @@ function Find-Iscc {
 function Invoke-Package {
     if (-not $Arch -or -not $Version -or -not $HostExe -or -not $OnnxRuntime -or -not $Filters -or -not $OutDir -or
         -not $SourceUrl) {
-        throw 'usage: package.ps1 -Arch x64|arm64 -Version <x.y.z> -HostExe <file> -OnnxRuntime <dir> -Filters <dir> -OutDir <dir> -SourceUrl <https://...> [-TestHooks] [-NoCompile]'
+        throw 'usage: package.ps1 -Arch x64|arm64 -Version <x.y.z> -HostExe <file> -OnnxRuntime <dir> -Filters <dir> -OutDir <dir> -SourceUrl <https://...> [-TestHooks [-ReplaceNative <file>]] [-NoCompile]'
     }
     if ($SourceUrl -notmatch '^https://\S+$') { throw "-SourceUrl '$SourceUrl' is not an https:// address" }
+    if ($ReplaceNative -and -not $TestHooks) { throw '-ReplaceNative is allowed only with -TestHooks' }
     $hostFile = Resolve-ArgumentPath $HostExe
     $runtimeDir = Resolve-ArgumentPath $OnnxRuntime
     $filtersDir = Resolve-ArgumentPath $Filters
@@ -498,7 +536,7 @@ function Invoke-Package {
     Assert-HostRuntimeStatic $repository $hostFile (Join-Path $runtimeDir 'onnxruntime.dll')
     Assert-Imports $stageList
     $runtimeMin = Get-RuntimeMin (Join-Path $runtimeDir 'onnxruntime.dll')
-    Write-Output "required runtime: $runtimeMin (the linker that built onnxruntime.dll)"
+    Write-Output "required runtime: $($runtimeMin.Major).$($runtimeMin.Minor) (the linker that built onnxruntime.dll)"
 
     # The sentences first: a fluent error then leaves no stage behind to
     # block the next run.
@@ -509,15 +547,17 @@ function Invoke-Package {
 
     $stage = Join-Path $stageRoot 'Garim'
     Copy-Stage $stage $stageList (Get-SourceNotice $SourceUrl $names.Tag $TestHooks.IsPresent)
+    if ($ReplaceNative) {
+        $replaced = Join-Path $stage "filters\$(Get-NativeFilterName $Arch)"
+        Copy-Item -LiteralPath (Resolve-ArgumentPath $ReplaceNative) -Destination $replaced -Force
+        Write-Output "test build: $replaced replaced by $ReplaceNative"
+    }
     $listFile = Join-Path $out "$($names.OutputBaseName).files.txt"
     $installed = Write-InstalledList $stage $listFile
     Write-Output "staged $($installed.Count) files in $stage; list in $listFile"
     if ($NoCompile) { return }
 
-    $defines = @("/DAppVersion=$($names.Version)", "/DArch=$Arch", "/DStageDir=$stage", "/DClsid=$clsid",
-        "/DRuntimeMin=$runtimeMin",
-        "/DMessagesFile=$messages")
-    if ($TestHooks) { $defines += '/DTestHooks=1' }
+    $defines = Get-IsccDefines $names.Version $Arch $stage $clsid $runtimeMin.Major $runtimeMin.Minor $messages $TestHooks.IsPresent
     Write-Output "ISCC defines: $($defines -join ' ')"
     & $iscc @defines "/O$out" "/F$($names.OutputBaseName)" $iss
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
