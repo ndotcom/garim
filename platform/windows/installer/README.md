@@ -28,7 +28,10 @@ each test removes every trace of Garim first), from an elevated shell:
    at the repository's root.
 3. Run the three lines above, with `-OutDir <dir>` and `-OnnxRuntime <dir>`
    (or `GARIM_INSTALLER_ORT_DIR`); the other paths default to where the
-   builds put their output.
+   builds put their output. By hand, `-Only RuntimeOnRunner` only prints
+   the Microsoft C++ runtime's registry keys: installing Microsoft's package
+   or planting a key, which nothing undoes, happens only on a CI runner. A
+   machine without the runtime needs Microsoft's package installed first.
 
 ## Running Setup without a window
 
@@ -47,16 +50,30 @@ Exit codes:
 | Code | Meaning |
 | --- | --- |
 | 0 | Installed. |
-| 1 | Not this machine: the other architecture, or a Windows older than 10 22H2 (x64) or 11 (arm64). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory exists and someone other than an administrator could have made it), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
+| 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, or it is a junction or a link), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
 leaves none: to report a problem, run Setup again with `/LOG="<file>"`.
+That file is written by Inno Setup and holds temporary paths that contain
+the Windows user name; the rule that the log names no user, path or
+program holds for Garim's own lines (`garim-...`), not for Inno Setup's.
+
+Only one Garim Setup runs at a time (`SetupMutex`). A second one shows
+Inno Setup's message that Setup is already running, with OK to try again
+and Cancel; in a silent run with `/SUPPRESSMSGBOXES` it answers Cancel and
+exits with 1, the code that otherwise means "not this machine".
+
+Versions are `MAJOR.MINOR.PATCH`; `package.ps1` refuses a pre-release
+version such as `0.2.0-rc.1`, which Setup's version comparison would take
+for higher than `0.2.0`.
 
 The uninstaller returns its exit code before the copy of itself that does
-the work (`_unins.tmp`, in a temporary directory) has finished removing
-files; a caller that checks the result waits for that process to end.
+the work has finished removing files: it copies itself to `_unins.tmp` in a
+new directory under the temporary directory and runs that copy (Inno Setup
+6.7.1, `Setup.Uninstall.pas`, `RunFirstPhase`). A caller that checks the
+result waits until that process has ended and `unins000.exe` is gone.
 
 ## When another program holds a filter
 
@@ -77,6 +94,8 @@ uninstalling.
 
 ## Known limits
 
+- Nothing of Garim has been run on Windows 10; the x64 setup program
+  allows it from build 19044 on.
 - A failed upgrade is not undone: Inno Setup does not restore files that
   existed before the run. Every registry key still names a file that exists,
   and running Setup again repairs it.

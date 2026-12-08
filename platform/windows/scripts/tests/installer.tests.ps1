@@ -2,7 +2,7 @@
 #
 # Builds Garim's installer and runs it on this machine: installs, refuses,
 # upgrades and uninstalls, checking the machine with scripts\check_install.ps1
-# after each step. Needs an elevated shell, Inno Setup 6.7 or later, and
+# after each step. Needs an elevated shell, Inno Setup 6.7.1 or later, and
 # PowerShell 7 for package.ps1's runtime check. Windows PowerShell 5.1 and
 # PowerShell 7, from platform\windows or anywhere:
 #
@@ -17,10 +17,12 @@
 # platform\windows\build\<tree>\Release, ONNX Runtime from
 # $env:GARIM_INSTALLER_ORT_DIR.
 #
-# -Only RuntimeOnRunner prints the Microsoft C++ runtime's registry keys and,
-#   when this machine has none that qualifies, installs Microsoft's package,
-#   or as a last resort plants a key, and writes which of the three it was
-#   to <OutDir>\runtime-kind.txt for the later test of the real key.
+# -Only RuntimeOnRunner prints the Microsoft C++ runtime's registry keys.
+#   On a CI runner only ($env:GITHUB_ACTIONS is true), when none qualifies,
+#   it installs Microsoft's package system-wide, or as a last resort plants
+#   a key at the real path; neither is undone, so by hand it only prints. It
+#   writes which it was (image, microsoft-package, planted, none) to
+#   <OutDir>\runtime-kind.txt for the later test of the real key.
 # -Only Compile compiles installer\garim.iss against a stage of stand-in
 #   files, then requires the compile to fail for each missing or spoiled
 #   define.
@@ -185,6 +187,11 @@ function Invoke-RuntimeOnRunner {
     # step runs before.
     if (Test-RuntimeQualifies $RealRuntimePrefix $Arch $TrustedRuntimeFloor.Major $TrustedRuntimeFloor.Minor) {
         $kind = 'image'
+    } elseif ($env:GITHUB_ACTIONS -ne 'true') {
+        # Installing system-wide or planting a key at the real path is not
+        # undone, so it is done only on a CI runner, which is thrown away.
+        Say "No qualifying $Arch key, and this is not a CI runner: nothing is installed or planted. Install Microsoft's package yourself."
+        $kind = 'none'
     } else {
         try {
             Install-MicrosoftRuntime $Arch
@@ -251,14 +258,26 @@ function Get-InstallDir {
 }
 $InstallDir = Get-InstallDir
 
-# Waits until the uninstaller's working copy, started by the process with
-# id $ParentId, has ended.
-function Wait-UninstallCopy([int]$ParentId) {
+# The ids of the uninstallers this script started: only their copies are
+# ever stopped.
+$script:UninstallerIds = New-Object Collections.Generic.List[int]
+
+# Waits, at most $CopyLimit, until the working copy of the uninstaller with
+# id $ParentId has ended AND $Uninstaller is gone. Inno Setup's uninstaller
+# (at tag is-6_7_1, Setup.Uninstall.pas, RunFirstPhase) copies itself to
+# _unins.tmp in a new directory under the temporary directory and runs the
+# copy, which does the work; the first process ends when the copy tells it
+# to, before the copy has finished. Not finding the copy is therefore no
+# proof it has ended: the uninstaller's own file must be gone too.
+function Wait-UninstallCopy([int]$ParentId, [string]$Uninstaller) {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($CopyLimit)
     while ($true) {
         $copies = @(Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp' AND ParentProcessId = $ParentId")
-        if ($copies.Count -eq 0) { return }
-        if ([DateTime]::UtcNow -gt $deadline) { throw "the uninstaller's copy (_unins.tmp) did not end within $($CopyLimit / 1000) s" }
+        $left = Test-Path -LiteralPath $Uninstaller
+        if ($copies.Count -eq 0 -and -not $left) { return }
+        if ([DateTime]::UtcNow -gt $deadline) {
+            throw "after $($CopyLimit / 1000) s the uninstaller's copy is $(if ($copies.Count) { 'still running' } else { 'gone' }) and unins000.exe is $(if ($left) { 'still there' } else { 'gone' })"
+        }
         Start-Sleep -Milliseconds 250
     }
 }
@@ -272,11 +291,12 @@ function Invoke-Uninstall([switch]$NoLog) {
     $process = Start-Process -FilePath $uninstaller -ArgumentList (Get-SilentArguments $log) -PassThru -NoNewWindow
     $null = $process.Handle
     $processId = $process.Id
+    $script:UninstallerIds.Add($processId)
     if (-not $process.WaitForExit($SetupLimit)) {
         $process | Stop-Process -Force
         throw "the uninstaller did not end within $($SetupLimit / 1000) s and was killed"
     }
-    Wait-UninstallCopy $processId
+    Wait-UninstallCopy $processId $uninstaller
     Say "uninstaller: exit $($process.ExitCode)$(if ($log) { ", log $log" })"
     return [pscustomobject]@{ ExitCode = $process.ExitCode; Log = $log }
 }
@@ -289,12 +309,37 @@ $AppGuid = & { . $CheckInstall; $AppGuid }
 $UninstallKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{$AppGuid}_is1"
 $StartMenuEntry = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Garim.lnk'
 
+# The junctions this script made: the only reparse points it removes, and
+# it removes each as a link, never what it points to.
+$script:MadeJunctions = New-Object Collections.Generic.List[string]
+
+# Removes $Path if it is a reparse point this script made (the link alone:
+# RemoveDirectory on a junction leaves its target as it is); throws if it is
+# one the script did not make, before anything would follow it.
+function Remove-OwnReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { return }
+    if (-not $script:MadeJunctions.Contains($Path)) {
+        throw "reset: $Path is a reparse point this script did not make; remove it by hand"
+    }
+    [IO.Directory]::Delete($Path, $false)
+    $script:MadeJunctions.Remove($Path) | Out-Null
+}
+
 # Forces the machine to the state with no Garim, whatever an earlier test
-# left: ends leftover uninstaller copies, runs an installed uninstaller,
-# then removes what remains directly.
+# left: ends leftover copies of the uninstallers this script started, runs
+# an installed uninstaller, then removes what remains directly.
 function Reset-Machine {
-    Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp'" | ForEach-Object {
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    foreach ($parent in $script:UninstallerIds) {
+        Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp' AND ParentProcessId = $parent" | ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (Test-Path -LiteralPath $InstallDir) {
+        Remove-OwnReparsePoint $InstallDir
+        if (Test-Path -LiteralPath $InstallDir) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-OwnReparsePoint $child.FullName }
+        }
     }
     if (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe')) {
         try { Invoke-Uninstall | Out-Null } catch { Say "  (reset: the uninstaller failed: $($_.Exception.Message))" }
@@ -335,6 +380,66 @@ function Assert-Refused([string]$Token, $Run) {
     if (@($lines | Where-Object { $_ -match "garim-refusal: $([regex]::Escape($Token))(\s|$)" }).Count -eq 0) {
         throw "no 'garim-refusal: $Token' in $($Run.Log) (found: $($lines -join ' | '))"
     }
+}
+
+# A failure during installation, rolled back: exit 5, or 4 for an error
+# raised by the script (installer\README.md).
+function Assert-FailedDuringInstall($Run) {
+    if (@(4, 5) -notcontains $Run.ExitCode) { throw "expected exit 4 or 5, got $($Run.ExitCode)" }
+}
+
+# The InprocServer32 value of Garim Camera's class in one view, or $null.
+function Get-ServerValue([string]$View) {
+    $base = Open-View $View
+    try {
+        $key = $base.OpenSubKey("SOFTWARE\Classes\CLSID\$Clsid\InprocServer32")
+        if (-not $key) { return $null }
+        try { return [string]$key.GetValue('') } finally { $key.Dispose() }
+    } finally { $base.Dispose() }
+}
+
+function Test-CategoryEntry([string]$View) {
+    $base = Open-View $View
+    try {
+        $key = $base.OpenSubKey($CategoryEntry)
+        if ($key) { $key.Dispose(); return $true }
+        return $false
+    } finally { $base.Dispose() }
+}
+
+# Sets a directory's DACL exactly as the SDDL text gives it, with
+# SetFileSecurityW, which applies no inheritance (so a DACL that is missing
+# altogether, NO_ACCESS_CONTROL, or a callback entry can be set; Set-Acl
+# would turn the first into an entry for everyone).
+function Set-DirectoryDacl([string]$Path, [string]$Sddl) {
+    if (-not ('GarimTest.FileSecurity' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace GarimTest {
+    public static class FileSecurity {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint revision, out IntPtr descriptor, IntPtr size);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetFileSecurityW(string path, uint information, IntPtr descriptor);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr memory);
+        public static void SetDacl(string path, string sddl) {
+            IntPtr descriptor;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero)) throw new Win32Exception();
+            try {
+                // 4: DACL_SECURITY_INFORMATION.
+                if (!SetFileSecurityW(path, 4, descriptor)) throw new Win32Exception();
+            } finally {
+                LocalFree(descriptor);
+            }
+        }
+    }
+}
+'@
+    }
+    [GarimTest.FileSecurity]::SetDacl($Path, $Sddl)
 }
 
 function Assert-LogHas([string]$Log, [string]$Pattern) {
@@ -552,11 +657,13 @@ function Invoke-FullRun {
         'a_filters_directory_with_its_own_allow_entry_is_refused' = @('filters', @('/grant', '*S-1-5-32-545:(OI)(CI)M'))
         'a_filters_directory_owned_by_users_is_refused'   = @('filters', @('/setowner', '*S-1-5-32-545'))
         'a_protected_filters_directory_is_refused'        = @('filters', @('/inheritance:d'))
+        'a_models_directory_with_its_own_allow_entry_is_refused' = @('models', @('/grant', '*S-1-5-32-545:(OI)(CI)M'))
     }
     foreach ($name in $aclCases.Keys) {
         $case = $aclCases[$name]
         Invoke-Test $name {
             New-Item -ItemType Directory -Path (Join-Path $InstallDir 'filters') -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $InstallDir 'models') -Force | Out-Null
             $target = if ($case[0]) { Join-Path $InstallDir $case[0] } else { $InstallDir }
             & icacls.exe $target @($case[1]) | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls $($case[1] -join ' ') failed ($LASTEXITCODE)" }
@@ -566,6 +673,44 @@ function Invoke-FullRun {
             Assert-Refused 'acl' (Invoke-Setup $release.Setup)
             Assert-State Unchanged -Snapshot $snapshot
         }
+    }
+
+    $exactDacls = [ordered]@{
+        'a_directory_without_a_dacl_is_refused'              = @('D:NO_ACCESS_CONTROL', 'there is no DACL')
+        'a_directory_with_its_own_callback_entry_is_refused' = @(
+            'D:AI(XA;OICI;FA;;;WD;(Member_of {SID(BA)}))(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)', 'type XA')
+    }
+    foreach ($name in $exactDacls.Keys) {
+        $case = $exactDacls[$name]
+        Invoke-Test $name {
+            New-Item -ItemType Directory -Path $InstallDir | Out-Null
+            Set-DirectoryDacl $InstallDir $case[0]
+            Say "  the directory's descriptor: $((Get-Acl -LiteralPath $InstallDir).Sddl)"
+            $snapshot = Join-Path $OutDir "snapshot-$name.txt"
+            if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot }
+            Assert-State Unchanged -Snapshot $snapshot
+            $run = Invoke-Setup $release.Setup
+            Assert-Refused 'acl' $run
+            Assert-LogHas $run.Log ([regex]::Escape($case[1]))
+            Assert-State Unchanged -Snapshot $snapshot
+        }
+    }
+
+    Invoke-Test 'a_junction_at_the_directory_is_refused' {
+        $target = Join-Path $OutDir 'junction target'
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        New-Item -ItemType Directory -Path $target | Out-Null
+        $marker = Join-Path $target 'kept.txt'
+        [IO.File]::WriteAllText($marker, 'the junction target keeps this file')
+        New-Item -ItemType Junction -Path $InstallDir -Target $target | Out-Null
+        $script:MadeJunctions.Add($InstallDir)
+        $run = Invoke-Setup $release.Setup
+        Assert-Refused 'acl' $run
+        Assert-LogHas $run.Log 'reparse point'
+        if (@(Get-ChildItem -LiteralPath $target -Force).Count -ne 1) { throw 'Setup wrote into the junction target' }
+        Reset-Machine
+        if (Test-Path -LiteralPath $InstallDir) { throw 'the reset left the junction' }
+        if (-not (Test-Path -LiteralPath $marker)) { throw "the reset removed the junction target's contents" }
     }
 
     Invoke-Test 'an_ordinary_existing_directory_is_accepted' {
@@ -685,24 +830,58 @@ function Invoke-FullRun {
         if ($errors.Count -gt 0) { throw "error lines in $($run.Log): $($errors -join ' | ')" }
     }
 
-    Invoke-Test 'the_real_runtime_key_is_accepted' {
-        $kind = if (Test-Path -LiteralPath $RuntimeKindFile) { [IO.File]::ReadAllText($RuntimeKindFile) } else { 'unknown (RuntimeOnRunner did not run)' }
-        Say "  the runtime on this machine: $kind"
-        if ($kind -eq 'planted') { Say '::warning::the real key is a planted one on this machine: not proven here' }
-        $run = Invoke-Setup $release.Setup
-        Select-String -LiteralPath $run.Log -Pattern 'garim-runtime: ' | ForEach-Object { Say "  $($_.Line)" }
-        Assert-ExitCode 0 $run
+    $kind = if (Test-Path -LiteralPath $RuntimeKindFile) { [IO.File]::ReadAllText($RuntimeKindFile) } else { 'unknown (RuntimeOnRunner did not run)' }
+    if ($kind -eq 'planted') {
+        Skip-Test 'the_real_runtime_key_is_accepted' 'the runtime key on this machine was planted by RuntimeOnRunner, so accepting it proves nothing'
+    } else {
+        Invoke-Test 'the_real_runtime_key_is_accepted' {
+            Say "  the runtime on this machine: $kind"
+            $run = Invoke-Setup $release.Setup
+            Select-String -LiteralPath $run.Log -Pattern 'garim-runtime: ' | ForEach-Object { Say "  $($_.Line)" }
+            Assert-ExitCode 0 $run
+        }
     }
 
     Invoke-Test 'a_failed_registration_leaves_nothing' {
-        $run = Invoke-Setup $failing.Setup
-        if ($run.ExitCode -eq 0) { throw 'Setup succeeded with a native filter that is a text file' }
+        Assert-FailedDuringInstall (Invoke-Setup $failing.Setup)
         Assert-State Absent
+    }
+
+    # The 64-bit view holds a developer's registration of the build tree's
+    # native filter; the failing install's native filter never registers, so
+    # that view must keep it. (The 32-bit view's x86 filter registers over
+    # the developer's and the rollback unregisters it: Inno Setup's own doing.)
+    Invoke-Test 'a_failed_first_install_keeps_a_foreign_registration' {
+        $dlls = @((Join-Path $FiltersBuild 'x86\Release\garim-camera-x86.dll'),
+            (Join-Path $FiltersBuild "$(Get-NativeTree $Arch)\Release\$(Get-NativeFilterName $Arch)"))
+        & (Join-Path $Scripts 'register.ps1') -Install -Dll $dlls | Out-Null
+        try {
+            $before = Get-ServerValue '64'
+            if (-not $before) { throw 'register.ps1 did not register the native filter' }
+            Assert-FailedDuringInstall (Invoke-Setup $failing.Setup)
+            $after = Get-ServerValue '64'
+            if ($after -ne $before -or -not (Test-CategoryEntry '64')) {
+                throw "the 64-bit view's registration changed (server $(if ($after) { 'another' } else { 'none' }), category entry $(Test-CategoryEntry '64'))"
+            }
+        } finally {
+            & (Join-Path $Scripts 'register.ps1') -Remove -Dll $dlls | Out-Null
+        }
+    }
+
+    Invoke-Test 'a_failed_upgrade_leaves_registrations_naming_existing_files' {
+        Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        Assert-FailedDuringInstall (Invoke-Setup $failing.Setup)
+        foreach ($view in '32', '64') {
+            $server = Get-ServerValue $view
+            if (-not $server) { throw "the $view-bit view has no registration after the failed upgrade" }
+            if (-not (Test-Path -LiteralPath $server -PathType Leaf)) { throw "the $view-bit view names $server, which does not exist" }
+            Say "  $view-bit view names $server, which exists"
+        }
     }
 
     Invoke-Test 'a_registration_that_writes_nothing_fails' {
         $run = Invoke-Setup $silent.Setup
-        if ($run.ExitCode -eq 0) { throw 'Setup succeeded with a native filter that registers nothing' }
+        Assert-FailedDuringInstall $run
         Assert-LogHas $run.Log 'garim-readback'
         Assert-State Absent
     }

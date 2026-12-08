@@ -254,6 +254,10 @@ Test-Case 'test_hooks_change_the_version_and_the_name' {
     Assert-Equal 'garim-0.1.0-test-windows-arm64-setup-testhooks' $test.OutputBaseName 'test name'
     Assert-Throws { Get-SetupNames '0.1' 'x64' $false } 'not of the form'
     Assert-Throws { Get-SetupNames '0.1.0-test' 'x64' $true } 'not of the form'
+    # A pre-release would compare as higher than its release in Setup's
+    # version check, so none is packaged.
+    Assert-Throws { Get-SetupNames '0.2.0-rc.1' 'x64' $false } 'not of the form'
+    Assert-Throws { Get-SetupNames '0.2.0-rc.1' 'x64' $true } 'not of the form'
 }
 
 Test-Case 'the_source_notice_names_the_repository_and_the_tag' {
@@ -522,6 +526,41 @@ Test-Case 'an_inherited_directory_with_an_allowed_owner_passes' {
         Assert-Equal '' (Get-AclProblem $sddl) "owner $owner"
     }
     Assert-Equal '' (Get-AclProblem 'O:BAD:AI(D;OICI;FA;;;WD)(A;OICIID;FA;;;BA)') 'a non-inherited deny entry is no problem'
+    Assert-Equal '' (Get-AclProblem 'O:BAD:AI(XD;OICI;FA;;;WD;(Member_of {SID(BU)}))(OD;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)(A;OICIID;FA;;;BA)') 'own callback and object deny entries'
+    Assert-Equal '' (Get-AclProblem 'O:BAD:AI(XA;OICIID;FA;;;WD;(Member_of {SID(BA)} || Member_of {SID(BU)}))(A;OICIID;FA;;;BA)') 'an inherited callback entry with nested parentheses'
+}
+
+Test-Case 'a_program_files_child_as_windows_makes_it_passes' {
+    # The entries a directory made under C:\Program Files inherits, as
+    # Get-Acl shows them (with the group), for each allowed owner.
+    $ti = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $dacl = "D:AI(A;ID;FA;;;$ti)(A;CIIOID;GA;;;$ti)(A;ID;0x1301bf;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;BA)" +
+        '(A;OICIIOID;GA;;;BA)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;OICIIOID;GA;;;CO)(A;ID;0x1200a9;;;AC)' +
+        '(A;OICIIOID;GXGR;;;AC)(A;ID;0x1200a9;;;S-1-15-2-2)(A;OICIIOID;GXGR;;;S-1-15-2-2)'
+    foreach ($owner in 'BA', 'SY', $ti) {
+        Assert-Equal '' (Get-AclProblem "O:${owner}G:SY$dacl") "owner $owner with a group"
+        Assert-Equal '' (Get-AclProblem "O:$owner$dacl") "owner $owner"
+    }
+}
+
+Test-Case 'a_directory_without_a_usable_dacl_fails' {
+    Assert-True ((Get-AclProblem 'O:BAD:NO_ACCESS_CONTROL') -match 'NO_ACCESS_CONTROL') 'no DACL'
+    Assert-True ((Get-AclProblem 'O:BAG:SYD:NO_ACCESS_CONTROL') -match 'NO_ACCESS_CONTROL') 'no DACL, with a group'
+    Assert-True ((Get-AclProblem 'O:BAD:') -match 'no entries') 'an empty DACL'
+    Assert-True ((Get-AclProblem 'O:BAD:AI') -match 'no entries') 'an empty DACL with flags'
+    Assert-True ((Get-AclProblem 'O:BA') -match 'no DACL part') 'no DACL part'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA') -match 'cannot be read') 'an unclosed entry'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA))') -match 'cannot be read') 'an extra parenthesis'
+}
+
+Test-Case 'an_own_allow_entry_of_any_type_fails' {
+    Assert-True ((Get-AclProblem 'O:BAD:AI(XA;;FA;;;WD;(Member_of {SID(WD)}))(A;OICIID;FA;;;BA)') -match 'type XA') 'callback allow'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(OA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)') -match 'type OA') 'object allow'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(ZA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(WD)}))') -match 'type ZA') 'callback object allow'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(QQ;OICI;FA;;;WD)') -match 'type QQ') 'an unknown type'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIIDX;FA;;;WD)') -match 'type A') 'flags that are not pairs'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICI;FA;;;WD)S:AI(AU;ID;FA;;;WD)') -match 'type A ') 'the DACL ends before the SACL'
+    Assert-Equal '' (Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)S:(AU;SA;FA;;;WD)') 'a SACL entry is not read as a DACL entry'
 }
 
 Test-Case 'a_directory_anyone_but_an_administrator_could_have_made_fails' {
@@ -578,7 +617,7 @@ Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
     $lines = Read-SourceLines $issPath
     $start = [Array]::IndexOf($lines, 'ArchitecturesAllowed=x64os')
     Assert-True ($start -gt 0 -and $lines[$start - 1] -eq '#if Arch == "x64"') 'the x64 rules follow #if Arch == "x64"'
-    Assert-Equal 'ArchitecturesInstallIn64BitMode=x64os|MinVersion=10.0.19045|#elif Arch == "arm64"' `
+    Assert-Equal 'ArchitecturesInstallIn64BitMode=x64os|MinVersion=10.0.19044|#elif Arch == "arm64"' `
         ($lines[($start + 1)..($start + 3)] -join '|') 'x64 rules'
     Assert-Equal 'ArchitecturesAllowed=arm64|ArchitecturesInstallIn64BitMode=arm64|MinVersion=10.0.22000|#endif' `
         ($lines[($start + 4)..($start + 7)] -join '|') 'arm64 rules'

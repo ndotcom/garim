@@ -21,13 +21,14 @@
 ; back, adds one Start-menu entry for every user, and starts no program.
 ; Before it writes anything it refuses, with exit code 7 and a line
 ; "garim-refusal: <token>" in the log the caller asked for: a directory other
-; than the fixed one (dir), a directory that someone other than an
-; administrator could have made (acl), a missing or older Microsoft C++
+; than the fixed one (dir), a directory, or one under it, that someone
+; other than an administrator could have made or that is a junction or a
+; link (acl), a missing or older Microsoft C++
 ; runtime (runtime-missing), and a version lower than the installed one
 ; (downgrade). No log is written unless /LOG is given.
 
-#if VER < EncodeVer(6,7,0)
-  #error Inno Setup 6.7.0 or later is required
+#if VER < EncodeVer(6,7,1)
+  #error Inno Setup 6.7.1 or later is required
 #endif
 
 #ifndef AppVersion
@@ -90,7 +91,7 @@ PrivilegesRequired=admin
 #if Arch == "x64"
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
-MinVersion=10.0.19045
+MinVersion=10.0.19044
 #elif Arch == "arm64"
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
@@ -110,6 +111,10 @@ RestartApplications=no
 WizardStyle=modern dynamic
 ShowLanguageDialog=no
 CreateUninstallRegKey=RegistrationReadBack
+; A second Setup started while one runs asks to close the first (in a
+; silent run with /SUPPRESSMSGBOXES it answers Cancel and exits with 1).
+; Global\ covers Setups in other sessions.
+SetupMutex=GarimSetup,Global\GarimSetup
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -161,6 +166,9 @@ const
   OWNER_SECURITY_INFORMATION = 1;
   DACL_SECURITY_INFORMATION = 4;
   SDDL_REVISION_1 = 1;
+  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  ReparsePointAttribute = $400;
+  DirectoryAttribute = $10;
 
 var
   // This run's refusal token, for the Preparing page; '' on every other page.
@@ -182,6 +190,8 @@ function lstrlenW(Text: Cardinal): Integer;
   external 'lstrlenW@kernel32.dll stdcall';
 procedure RtlMoveMemory(Destination: String; Source: Cardinal; Count: Cardinal);
   external 'RtlMoveMemory@kernel32.dll stdcall';
+function GetFileAttributesW(Path: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 
 function FixedDir: String;
 begin
@@ -232,21 +242,74 @@ begin
   end;
 end;
 
-// Why an SDDL text with owner and DACL is not one only an administrator
-// could have made, or '': the owner must be Administrators, SYSTEM or
-// TrustedInstaller; the DACL must not be protected (P among its flags, the
-// text between D: and the first entry); every access-allowed entry must be
-// inherited (ID among its flags). A directory made the ordinary way under
-// Program Files, or left by a killed Setup, passes.
-function AclProblem(Sddl: String): String;
+// Whether an ACE's flags (pairs of letters: OI, CI, NP, IO, ID, SA, FA)
+// hold ID, the entry is inherited.
+function HasInheritedFlag(const Flags: String): Boolean;
 var
-  DaclAt, EntryEnd: Integer;
-  Owner, Flags, Entry, EntryType: String;
+  I: Integer;
+begin
+  Result := False;
+  if Length(Flags) mod 2 <> 0 then
+    Exit;
+  I := 1;
+  while I < Length(Flags) do begin
+    if Copy(Flags, I, 2) = 'ID' then begin
+      Result := True;
+      Exit;
+    end;
+    I := I + 2;
+  end;
+end;
+
+// Why one ACE (the text inside its parentheses) is not acceptable, or ''.
+// A DACL's ACE types in SDDL (Microsoft, "ACE strings"): A, OA, XA, ZA
+// (allow: plain, object, callback, callback object) and D, OD, XD (deny).
+// A deny entry may be the directory's own; every other entry, of a type
+// known or not, must be inherited.
+function AceProblem(Ace: String): String;
+var
+  AceType, Flags: String;
 begin
   Result := '';
+  if Pos(';', Ace) = 0 then begin
+    Result := 'an entry cannot be read';
+    Exit;
+  end;
+  AceType := Copy(Ace, 1, Pos(';', Ace) - 1);
+  Delete(Ace, 1, Pos(';', Ace));
+  if Pos(';', Ace) > 0 then
+    Flags := Copy(Ace, 1, Pos(';', Ace) - 1)
+  else
+    Flags := Ace;
+  if (AceType = 'D') or (AceType = 'OD') or (AceType = 'XD') then
+    Exit;
+  if not HasInheritedFlag(Flags) then
+    Result := 'an entry of type ' + AceType + ' is not inherited';
+end;
+
+// Why an SDDL text with owner and DACL is not one only an administrator
+// could have made, or '': the owner must be Administrators, SYSTEM or
+// TrustedInstaller; there must be a DACL (not NO_ACCESS_CONTROL, which
+// lets everyone do anything) with at least one entry, not protected (P
+// among its flags, the text between D: and the first entry); and every
+// entry but a deny entry must be inherited. Entries are found by their
+// parentheses, counting nested ones (a callback entry's condition holds
+// some). scripts\check_install.ps1's Get-AclProblem applies the same rule.
+// A directory made the ordinary way under Program Files, or left by a
+// killed Setup, passes.
+function AclProblem(const Sddl: String): String;
+var
+  DaclAt, I, Depth, Start, Entries: Integer;
+  Owner, Flags: String;
+begin
+  Result := '';
+  if Copy(Sddl, 1, 2) <> 'O:' then begin
+    Result := 'no owner in the security descriptor';
+    Exit;
+  end;
   DaclAt := Pos('D:', Sddl);
-  if (Copy(Sddl, 1, 2) <> 'O:') or (DaclAt = 0) then begin
-    Result := 'no owner or no DACL in the security descriptor';
+  if DaclAt = 0 then begin
+    Result := 'no DACL part in the security descriptor';
     Exit;
   end;
   Owner := Copy(Sddl, 3, DaclAt - 3);
@@ -254,40 +317,62 @@ begin
     Result := 'the owner is not Administrators, SYSTEM or TrustedInstaller';
     Exit;
   end;
-  Delete(Sddl, 1, DaclAt + 1);
-  if Pos('(', Sddl) > 0 then
-    Flags := Copy(Sddl, 1, Pos('(', Sddl) - 1)
-  else
-    Flags := Sddl;
-  if Pos('P', Flags) > 0 then begin
-    Result := 'the DACL is protected';
-    Exit;
+  Flags := '';
+  Entries := 0;
+  Depth := 0;
+  Start := 0;
+  I := DaclAt + 2;
+  while I <= Length(Sddl) do begin
+    if Sddl[I] = '(' then begin
+      if Depth = 0 then
+        Start := I + 1;
+      Depth := Depth + 1;
+    end else if Sddl[I] = ')' then begin
+      Depth := Depth - 1;
+      if Depth < 0 then begin
+        Result := 'the DACL cannot be read';
+        Exit;
+      end;
+      if Depth = 0 then begin
+        Entries := Entries + 1;
+        Result := AceProblem(Copy(Sddl, Start, I - Start));
+        if Result <> '' then
+          Exit;
+      end;
+    end else if (Depth = 0) and (Entries = 0) then
+      Flags := Flags + Sddl[I];
+    I := I + 1;
   end;
-  while Pos('(', Sddl) > 0 do begin
-    Delete(Sddl, 1, Pos('(', Sddl));
-    EntryEnd := Pos(')', Sddl);
-    if EntryEnd = 0 then
-      EntryEnd := Length(Sddl) + 1;
-    Entry := Copy(Sddl, 1, EntryEnd - 1);
-    Delete(Sddl, 1, EntryEnd);
-    EntryType := Copy(Entry, 1, Pos(';', Entry) - 1);
-    Delete(Entry, 1, Pos(';', Entry));
-    Flags := Copy(Entry, 1, Pos(';', Entry) - 1);
-    if (EntryType = 'A') and (Pos('ID', Flags) = 0) then begin
-      Result := 'an access-allowed entry is not inherited';
-      Exit;
-    end;
-  end;
+  if Depth <> 0 then
+    Result := 'the DACL cannot be read'
+  else if Pos('NO_ACCESS_CONTROL', Flags) > 0 then
+    Result := 'there is no DACL, so everyone has full access'
+  else if Pos('P', Flags) > 0 then
+    Result := 'the DACL is protected'
+  else if Entries = 0 then
+    // Nobody could write it; it is not how a directory under Program
+    // Files is made, and the copy would fail later with a vaguer error.
+    Result := 'the DACL has no entries';
 end;
 
-// '' when Path does not exist or passes AclProblem; else what is wrong.
+// '' when Path does not exist, or is a directory, not a reparse point,
+// that passes AclProblem; else what is wrong. Name stands for the path in
+// the log, which names no path.
 function DirectoryProblem(const Path, Name: String): String;
 var
   Sddl: String;
-  Error: Cardinal;
+  Error, Attributes: Cardinal;
 begin
   Result := '';
-  if not DirExists(Path) then
+  Attributes := GetFileAttributesW(Path);
+  if Attributes = INVALID_FILE_ATTRIBUTES then
+    Exit;
+  // A junction or a link would put Garim's files where its target is.
+  if (Attributes and ReparsePointAttribute) <> 0 then begin
+    Result := Name + ': a reparse point (a junction or a link)';
+    Exit;
+  end;
+  if (Attributes and DirectoryAttribute) = 0 then
     Exit;
   Error := SecurityDescriptorText(Path, Sddl);
   if Error <> 0 then
@@ -296,6 +381,33 @@ begin
     Result := AclProblem(Sddl);
     if Result <> '' then
       Result := Name + ': ' + Result;
+  end;
+end;
+
+// DirectoryProblem for Path and every directory under it. The existing tree
+// is walked rather than the stage's list of directories, so nothing can
+// drift between the two and a directory Setup would not touch is checked
+// too. A reparse point is refused before anything below it is read.
+function TreeProblem(const Path, Name: String): String;
+var
+  FindRec: TFindRec;
+begin
+  Result := DirectoryProblem(Path, Name);
+  if (Result <> '') or not DirExists(Path) then
+    Exit;
+  if FindFirst(Path + '\*', FindRec) then begin
+    try
+      repeat
+        if ((FindRec.Attributes and DirectoryAttribute) <> 0) and (FindRec.Name <> '.') and
+           (FindRec.Name <> '..') then begin
+          Result := TreeProblem(Path + '\' + FindRec.Name, 'a directory under Garim');
+          if Result <> '' then
+            Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
   end;
 end;
 
@@ -396,9 +508,7 @@ begin
     Result := CustomMessage('WrongDirectory');
     Exit;
   end;
-  Problem := DirectoryProblem(FixedDir, 'Garim');
-  if Problem = '' then
-    Problem := DirectoryProblem(FixedDir + '\filters', 'Garim\filters');
+  Problem := TreeProblem(FixedDir, 'Garim');
   if Problem <> '' then begin
     Token := 'acl';
     Log('garim-refusal: acl (' + Problem + ')');
@@ -428,15 +538,6 @@ end;
 
 // --- The Preparing page's address ---
 
-// Where a button for the address would be made, with its handler. What the
-// page offers beside the selectable address is undecided: a button that
-// copies it, or one that opens Microsoft's page by a route that never
-// starts the browser with Setup's administrator rights. Until that is
-// decided the page has no button.
-procedure CreateRuntimeAddressButton;
-begin
-end;
-
 // Made once, hidden; shown by CurPageChanged when this run's refusal is
 // runtime-missing, so Back and Next never add a second one.
 procedure CreateRuntimeControls;
@@ -446,7 +547,6 @@ begin
   RuntimeAddressEdit.ReadOnly := True;
   RuntimeAddressEdit.Text := RuntimeAddress;
   RuntimeAddressEdit.Visible := False;
-  CreateRuntimeAddressButton;
 end;
 
 // Under the Preparing page's sentence, which Setup sizes per message.
@@ -492,22 +592,37 @@ begin
   ShowRuntimeAddress((CurPageID = wpPreparing) and (RefusalToken = 'runtime-missing'));
 end;
 
+// The file each registry view's filter should be, in this installation.
+function WantedFilter(RootKey: Integer): String;
+begin
+  if RootKey = HKLM32 then
+    Result := ExpandConstant('{app}\filters\garim-camera-x86.dll')
+  else
+    Result := ExpandConstant('{app}\filters\') + NativeFilter;
+end;
+
 // One registry view's registration against what was wanted: whether the
 // class's server value is the wanted file (match), another (other) or
 // missing (none), and whether the category entry exists. The path found is
 // never returned: a developer's registration can name a user's directory.
-function ViewRegistration(RootKey: Integer; const Want: String; var Matched: Boolean): String;
+function ServerState(RootKey: Integer; const Want: String): String;
 var
   Server: String;
-  Category: Boolean;
 begin
-  Category := RegKeyExists(RootKey, CategoryEntry);
   if not RegQueryStringValue(RootKey, ClassKey + '\InprocServer32', '', Server) then
     Result := 'none'
   else if CompareText(Server, Want) = 0 then
     Result := 'match'
   else
     Result := 'other';
+end;
+
+function ViewRegistration(RootKey: Integer; const Want: String; var Matched: Boolean): String;
+var
+  Category: Boolean;
+begin
+  Category := RegKeyExists(RootKey, CategoryEntry);
+  Result := ServerState(RootKey, Want);
   Matched := (Result = 'match') and Category;
   if Category then
     Result := 'server ' + Result + ', category entry present'
@@ -523,8 +638,8 @@ var
   View32, View64: String;
   Matched32, Matched64: Boolean;
 begin
-  View32 := ViewRegistration(HKLM32, ExpandConstant('{app}\filters\garim-camera-x86.dll'), Matched32);
-  View64 := ViewRegistration(HKLM64, ExpandConstant('{app}\filters\') + NativeFilter, Matched64);
+  View32 := ViewRegistration(HKLM32, WantedFilter(HKLM32), Matched32);
+  View64 := ViewRegistration(HKLM64, WantedFilter(HKLM64), Matched64);
   if not Matched32 or not Matched64 then begin
     Log('garim-readback: 32-bit view ' + View32 + '; 64-bit view ' + View64);
     RaiseException('garim-readback: Garim Camera was not registered as expected');
@@ -538,17 +653,36 @@ begin
     CopyStarted := True;
 end;
 
+// Removes one view's class key and category entry unless its server value
+// names a file other than this installation's: another registration (a
+// developer's, made with scripts\register.ps1) is not this run's to remove.
+procedure RemoveOwnCameraKeys(RootKey: Integer; const View: String);
+var
+  State: String;
+begin
+  State := ServerState(RootKey, WantedFilter(RootKey));
+  Log('garim: ' + View + ' view after the failed first install: server ' + State);
+  if State = 'other' then
+    Exit;
+  RegDeleteKeyIncludingSubkeys(RootKey, ClassKey);
+  RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntry);
+end;
+
 // A first install that reached the copy and did not finish leaves no
-// camera registered. Inno Setup's rollback unregisters the filters it
-// registered (regsvr32 /u); this removal makes sure no key is left when
-// that unregistration could not run or did not remove everything (a filter
-// that no longer loads, for example). An upgrade and a refused run touch no
-// key.
+// camera registered. Inno Setup's rollback unregisters the filters this
+// run registered (at tag is-6_7_1: Setup.Install.pas calls
+// UninstLog.PerformUninstall(False, nil); its step 2 in
+// Setup.UninstallLog.pas runs LoggedUnregisterServer for every file entry
+// marked as a registered server that did not exist before the run). This
+// removal makes sure no key of this installation is left when that
+// unregistration could not run or did not remove everything (a filter that
+// no longer loads, for example). A view whose keys name another file keeps
+// them. An upgrade and a refused run touch no key.
 procedure DeinitializeSetup;
 begin
   if CopyStarted and not UninstallKeyAtStart and not RegKeyExists(HKLM64, UninstallKey) then begin
-    Log('garim: the first install did not finish; removing Garim Camera''s registration');
-    RemoveCameraKeys;
+    RemoveOwnCameraKeys(HKLM32, '32-bit');
+    RemoveOwnCameraKeys(HKLM64, '64-bit');
   end;
 end;
 

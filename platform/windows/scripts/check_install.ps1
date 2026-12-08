@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Checks what Garim's installer left on this machine. Reads only; needs an
-# elevated shell for nothing but reading the directory's security
-# descriptor where an administrator owns it.
+# Checks what Garim's installer left on this machine. It changes nothing on
+# the machine; the one file it writes is -Mode Unchanged's snapshot. It
+# needs an elevated shell only to read the directory's security descriptor
+# where an administrator owns it.
 #
 #   scripts/check_install.ps1 -Mode Installed -Arch x64|arm64 -Version <v> -FileList <file>
 #   scripts/check_install.ps1 -Mode Absent -Arch x64|arm64
@@ -17,7 +18,8 @@
 #   yet); the uninstall entry is in the 64-bit view only, with -Version as
 #   DisplayVersion; the Start-menu entry is the machine's, not a user's;
 #   no compatibility layer asks Windows to raise the host; the directory
-#   and filters\ have an allowed owner and no access rule of their own.
+#   and every directory under it is no reparse point and has an allowed
+#   owner and no access rule of its own but deny entries.
 # Absent: none of those exists.
 # Unchanged: the first call writes -Snapshot (the files under the
 #   directory with size and SHA-256, the directory's security descriptor,
@@ -62,30 +64,86 @@ function Compare-FileSet([string[]]$Expected, [string[]]$Actual) {
     return [pscustomobject]@{ Missing = $missing; Extra = $extra }
 }
 
-# Why a directory's security descriptor (SDDL text with owner and DACL) is
-# not one only administrators could have made, or '' when it is. The rule
-# Setup applies: the owner is Administrators, SYSTEM or TrustedInstaller;
-# the DACL is not protected (no P among its flags, the text between D: and
-# the first entry); every access-allowed entry is inherited (ID among its
-# flags). Written separately from Setup's Pascal, so the two check each
-# other.
+# Whether an ACE's flags (pairs of letters: OI, CI, NP, IO, ID, SA, FA)
+# hold ID, the entry is inherited.
+function Test-InheritedFlag([string]$Flags) {
+    if ($Flags.Length % 2 -ne 0) { return $false }
+    for ($i = 0; $i -lt $Flags.Length; $i += 2) {
+        if ($Flags.Substring($i, 2) -ceq 'ID') { return $true }
+    }
+    return $false
+}
+
+# Why one ACE (the text inside its parentheses) is not acceptable, or ''.
+# A DACL's ACE types in SDDL (Microsoft, "ACE strings"): A, OA, XA, ZA
+# (allow: plain, object, callback, callback object) and D, OD, XD (deny).
+# A deny entry may be the directory's own; every other entry, of a type
+# known or not, must be inherited.
+function Get-AceProblem([string]$Ace) {
+    $fields = $Ace -split ';'
+    if ($fields.Count -lt 2) { return "an entry cannot be read: ($Ace)" }
+    if (@('D', 'OD', 'XD') -ccontains $fields[0]) { return '' }
+    if (-not (Test-InheritedFlag $fields[1])) { return "an entry of type $($fields[0]) is not inherited: ($Ace)" }
+    return ''
+}
+
+# Why a directory's security descriptor (SDDL text with owner and DACL, and
+# a group as Get-Acl gives it) is not one only administrators could have
+# made, or '' when it is. The rule Setup applies (garim.iss, AclProblem):
+# the owner is Administrators, SYSTEM or TrustedInstaller; there is a DACL
+# (not NO_ACCESS_CONTROL, which lets everyone do anything) with at least
+# one entry, not protected (no P among its flags, the text between D: and
+# the first entry); every entry but a deny entry is inherited. Entries are
+# found by their parentheses, counting nested ones (a callback entry's
+# condition holds some). Written separately from Setup's Pascal, so the two
+# check each other.
 function Get-AclProblem([string]$Sddl) {
-    if ($Sddl -notmatch '(?:^|\))?O:([^:]+?)(?:G:|D:|S:|$)') { return "no owner in '$Sddl'" }
+    if ($Sddl -notmatch '^O:([^:]+?)(?:G:|D:|S:|$)') { return "no owner in '$Sddl'" }
     $owner = $Matches[1]
-    if (@('BA', 'SY', $TrustedInstallerSid) -notcontains $owner) { return "owner $owner" }
+    if (@('BA', 'SY', $TrustedInstallerSid) -cnotcontains $owner) { return "owner $owner" }
     $daclAt = $Sddl.IndexOf('D:')
-    if ($daclAt -lt 0) { return 'no DACL' }
-    $dacl = $Sddl.Substring($daclAt + 2)
-    $sacl = $dacl.IndexOf('S:')
-    if ($sacl -ge 0) { $dacl = $dacl.Substring(0, $sacl) }
-    $first = $dacl.IndexOf('(')
-    $flags = if ($first -ge 0) { $dacl.Substring(0, $first) } else { $dacl }
-    if ($flags.Contains('P')) { return "protected DACL ($flags)" }
-    foreach ($entry in [regex]::Matches($dacl, '\(([^)]*)\)')) {
-        $fields = $entry.Groups[1].Value -split ';'
-        if ($fields[0] -eq 'A' -and -not ($fields.Count -gt 1 -and $fields[1].Contains('ID'))) {
-            return "access-allowed entry not inherited: ($($entry.Groups[1].Value))"
+    if ($daclAt -lt 0) { return 'no DACL part' }
+    $flags = ''
+    $entries = 0
+    $depth = 0
+    $start = 0
+    for ($i = $daclAt + 2; $i -lt $Sddl.Length; $i++) {
+        $c = $Sddl[$i]
+        if ($c -eq '(') {
+            if ($depth -eq 0) { $start = $i + 1 }
+            $depth++
+        } elseif ($c -eq ')') {
+            $depth--
+            if ($depth -lt 0) { return 'the DACL cannot be read' }
+            if ($depth -eq 0) {
+                $entries++
+                $problem = Get-AceProblem $Sddl.Substring($start, $i - $start)
+                if ($problem) { return $problem }
+            }
+        } elseif ($depth -eq 0) {
+            # A SACL part after the entries ends the DACL.
+            if ($entries -gt 0 -and $c -eq 'S' -and $i + 1 -lt $Sddl.Length -and $Sddl[$i + 1] -eq ':') { break }
+            if ($entries -eq 0) { $flags += $c }
         }
+    }
+    if ($depth -ne 0) { return 'the DACL cannot be read' }
+    if ($flags.Contains('NO_ACCESS_CONTROL')) { return 'no DACL (NO_ACCESS_CONTROL): everyone has full access' }
+    if ($flags.Contains('P')) { return "protected DACL ($flags)" }
+    if ($entries -eq 0) { return 'the DACL has no entries' }
+    return ''
+}
+
+# Why a directory and every directory under it would not pass Setup's
+# check, or '': a reparse point (a junction or a link) anywhere, or an
+# access-rule problem (Get-AclProblem). A reparse point is not entered.
+function Get-TreeProblem([string]$Directory) {
+    $item = Get-Item -LiteralPath $Directory -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$Directory is a reparse point" }
+    $problem = Get-AclProblem (Get-Acl -LiteralPath $Directory).Sddl
+    if ($problem) { return "${Directory}: $problem" }
+    foreach ($child in @(Get-ChildItem -LiteralPath $Directory -Directory -Force)) {
+        $problem = Get-TreeProblem $child.FullName
+        if ($problem) { return $problem }
     }
     return ''
 }
@@ -190,10 +248,8 @@ function Test-Installed([string]$Dir, [string]$Clsid) {
         if ($layers) { $layer = $layers.GetValue($hostPath); $layers.Dispose() }
         Write-Check (-not ("$layer" -match 'RUNASADMIN')) "no RUNASADMIN layer for the host in $hive"
     }
-    foreach ($path in @($Dir, (Join-Path $Dir 'filters'))) {
-        $problem = if (Test-Path -LiteralPath $path) { Get-AclProblem (Get-Acl -LiteralPath $path).Sddl } else { 'missing' }
-        Write-Check ($problem -eq '') "access rules of $path are inherited, owner allowed $(if ($problem) { "($problem)" })"
-    }
+    $problem = if (Test-Path -LiteralPath $Dir) { Get-TreeProblem $Dir } else { 'missing' }
+    Write-Check ($problem -eq '') "no reparse point under $Dir, access rules inherited, owner allowed $(if ($problem) { "($problem)" })"
 }
 
 function Test-Absent([string]$Dir, [string]$Clsid) {
