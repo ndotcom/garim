@@ -4,8 +4,8 @@
 //! and the per-pass logic that feeds it, testable without an event loop:
 //! [`picture`] turns a preview picture into an egui texture, [`pass`]
 //! decides on every pass what may be shown, and [`main_view`] draws it.
-//! Settings and About replace the main view in the same window
-//! (`settings_view`, `about_view`), and while first run has a required
+//! Settings, About and Help replace the main view in the same window
+//! (`settings_view`, `about_view`, `help_view`), and while first run has a required
 //! step, the setup view replaces the preview and the controls under the
 //! main screen's bar (`setup_view`).
 //!
@@ -28,6 +28,7 @@ pub(crate) mod app;
 pub(crate) mod chrome;
 pub(crate) mod controls;
 pub(crate) mod group;
+pub(crate) mod help_view;
 pub mod main_view;
 pub mod pass;
 pub mod picture;
@@ -37,4 +38,4 @@ pub(crate) mod setup_view;
 pub(crate) mod test_support;
 pub(crate) mod tray;
 
-pub use app::{CameraAccess, DriverSetupSeam, Failed, Parts, run};
+pub use app::{CameraAccess, DriverSetupSeam, Failed, Parts, UpdateSeam, run};

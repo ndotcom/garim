@@ -90,8 +90,9 @@
 //!   on the unseen facts alike ([`App::unseen`]); past [`UNSETTLED_LIMIT`]
 //!   nothing is held back and no checking frame is shown.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -109,13 +110,15 @@ use crate::settings::{self, FaceLost, UserSettings};
 use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
+use crate::updater::{Trigger, UpdateHandle, UpdateState};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
     self, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, SetupStep, window_view,
 };
-use crate::window::about_view::{self, about_view};
+use crate::window::about_view::{self, AboutAction, UpdateLook, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
+use crate::window::help_view::{self, help_view};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::settings_view::{
@@ -224,6 +227,10 @@ pub struct Parts {
     /// gate's handle ([`DriverSetupSeam::of`]), taken before the source
     /// moves into the keeper, or [`DriverSetupSeam::not_applicable`].
     pub driver: DriverSetupSeam,
+    /// The update check as About reads and asks it (ADR-0026): the
+    /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
+    /// or an example's [`UpdateSeam::answering`].
+    pub updates: UpdateSeam,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -302,6 +309,93 @@ impl DriverSetupSeam {
             request: Box::new(move || asker.request()),
             refresh: Box::new(move || refresher.refresh()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+        }
+    }
+}
+
+/// The update check as About reads and asks it (ADR-0026). A seam, as
+/// [`CameraAccess`] is, so the window's tests script the check. Every call
+/// returns at once. The window asks for a check from one place only, where
+/// a press of About's 지금 확인 is handled; nothing else (a pass, the
+/// focus, the wake, a timer, the start) asks.
+pub struct UpdateSeam {
+    /// The check's state now; a short lock and a clone, read once per
+    /// drawn pass of About.
+    pub(crate) state: Box<dyn Fn() -> UpdateState>,
+    /// Asks for one check with the trigger given.
+    pub(crate) ask_update: Box<dyn Fn(Trigger)>,
+    /// Gives the hook to call after a change of the state; the window's
+    /// only asks for a pass.
+    pub(crate) set_wake: Box<dyn Fn(Wake)>,
+}
+
+impl UpdateSeam {
+    /// No key compiled in: always [`UpdateState::Unavailable`], so About
+    /// draws no row; asking and a wake do nothing. Never fails.
+    pub fn unavailable() -> UpdateSeam {
+        UpdateSeam {
+            state: Box::new(|| UpdateState::Unavailable),
+            ask_update: Box::new(drop),
+            set_wake: Box::new(drop),
+        }
+    }
+
+    /// Over the product's handle: reads its state, forwards an ask to
+    /// [`UpdateHandle::check`] (which refuses while a check runs or no key
+    /// exists) and gives it the wake. Opens nothing itself. Never fails.
+    pub fn of(handle: UpdateHandle) -> UpdateSeam {
+        let (asker, waker) = (handle.clone(), handle.clone());
+        UpdateSeam {
+            state: Box::new(move || handle.state()),
+            ask_update: Box::new(move |trigger| asker.check(trigger)),
+            set_wake: Box::new(move |wake| waker.set_wake(wake)),
+        }
+    }
+
+    /// For the examples, which show each look of the row without a key or
+    /// a network: `Idle` (or `Checking` when `answer` is `Checking`) until
+    /// asked, then `answer` at once, with the wake called. Opens nothing
+    /// and asks nothing by itself. Never fails.
+    pub fn answering(answer: UpdateState) -> UpdateSeam {
+        UpdateSeam::scripted(answer)
+    }
+
+    /// For the examples: [`UpdateSeam::answering`] with a newer release,
+    /// `version` read as the update manifest's `x.y.z` is, and `released`
+    /// taken as given (an example's own text; the product's dates come
+    /// from the signed manifest, whose reader holds them to `YYYY-MM-DD`).
+    /// `None` when `version` does not parse.
+    pub fn answering_newer(version: &str, released: &str) -> Option<UpdateSeam> {
+        let version = crate::updater::Version::parse(version)?;
+        let released = released.to_owned();
+        Some(UpdateSeam::scripted(UpdateState::Newer {
+            version,
+            released,
+        }))
+    }
+
+    /// The examples' seams' body, named apart from them so that the
+    /// repository's check finds their names only where they are defined
+    /// and in the examples.
+    fn scripted(answer: UpdateState) -> UpdateSeam {
+        let first = if answer == UpdateState::Checking {
+            UpdateState::Checking
+        } else {
+            UpdateState::Idle
+        };
+        let now = Rc::new(RefCell::new(first));
+        let wake: Rc<RefCell<Option<Wake>>> = Rc::default();
+        let (shown, given, kept) = (Rc::clone(&now), Rc::clone(&wake), wake);
+        UpdateSeam {
+            state: Box::new(move || shown.borrow().clone()),
+            ask_update: Box::new(move |_| {
+                *now.borrow_mut() = answer.clone();
+                let wake = kept.borrow().clone();
+                if let Some(wake) = wake {
+                    wake();
+                }
+            }),
+            set_wake: Box::new(move |wake| *given.borrow_mut() = Some(wake)),
         }
     }
 }
@@ -392,6 +486,10 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
+            app.updates = parts.updates;
+            // The check's state is read on every drawn pass of About: its
+            // wake only asks for one.
+            (app.updates.set_wake)(Arc::from(waker(&cc.egui_ctx)));
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             Ok(Box::new(app))
@@ -501,6 +599,7 @@ fn tray_labels(strings: &Strings) -> TrayLabels {
     TrayLabels {
         open: strings.label("tray-open"),
         settings: strings.label("tray-settings"),
+        help: strings.label("tray-help"),
         quit: strings.label("tray-quit"),
     }
 }
@@ -553,6 +652,8 @@ enum Screen {
     Settings,
     /// About, reached from Settings.
     About,
+    /// Help, reached from the main screen's Help button and the tray.
+    Help,
 }
 
 impl Screen {
@@ -560,7 +661,7 @@ impl Screen {
     fn back(self) -> Option<Screen> {
         match self {
             Screen::Main => None,
-            Screen::Settings => Some(Screen::Main),
+            Screen::Settings | Screen::Help => Some(Screen::Main),
             Screen::About => Some(Screen::Settings),
         }
     }
@@ -873,6 +974,18 @@ struct App {
     open_after_request: Option<Instant>,
     /// System Settings' layout on this system, read once.
     layout: SettingsLayout,
+    /// [`Parts::updates`]; unavailable until [`run`] gives the parts'.
+    updates: UpdateSeam,
+    /// During this visit to About the user pressed 지금 확인 or a pass saw a
+    /// check running: only then is a result shown, so an answer that came
+    /// while the user was elsewhere, or a stale one, is never shown.
+    /// Cleared when About is left and when the window is hidden; a dialog
+    /// over About does not clear it.
+    update_shown_this_visit: bool,
+    /// How many presses of 지금 확인 the window has handled. The result
+    /// line's node carries it, so the same result after another press is a
+    /// new node, which screen readers announce again.
+    update_presses: u64,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -954,6 +1067,9 @@ impl App {
             focus_lost: false,
             open_after_request: None,
             layout: platform::settings_layout(),
+            updates: UpdateSeam::unavailable(),
+            update_shown_this_visit: false,
+            update_presses: 0,
         }
     }
 
@@ -973,11 +1089,15 @@ impl App {
     /// window, so the first Tab enters from the top), and leaving the main
     /// screen marks the window's demand to be ended on the next drawn pass.
     /// Leaving Settings closes its confirmation as "keep the cover"; leaving
-    /// the main screen forgets a remembered "open System Settings".
+    /// the main screen forgets a remembered "open System Settings"; leaving
+    /// About ends its visit for the update check's result.
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
         if self.screen == Screen::Main && next != Screen::Main {
             self.left_main = true;
             self.open_after_request = None;
+        }
+        if self.screen == Screen::About && next != Screen::About {
+            self.update_shown_this_visit = false;
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -1041,6 +1161,9 @@ impl App {
         }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
+        }
+        if bar.help_clicked && self.refusal.is_none() {
+            self.set_screen(ui.ctx(), Screen::Help);
         }
         shown
     }
@@ -1258,7 +1381,9 @@ impl App {
                     self.driver_shown = false;
                     self.draw_main(ui, now, reported);
                 }
-                (Screen::Settings | Screen::About, _) => self.draw_sub(ui, now.0),
+                (Screen::Settings | Screen::About | Screen::Help, _) => {
+                    self.draw_sub(ui, now.0);
+                }
             }
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
@@ -1312,6 +1437,9 @@ impl App {
         }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
+        }
+        if bar.help_clicked && self.refusal.is_none() {
+            self.set_screen(ui.ctx(), Screen::Help);
         }
         if !self.dialog_open() {
             if step_output.primary_clicked {
@@ -1389,7 +1517,7 @@ impl App {
         }
     }
 
-    /// A drawn pass of Settings or About at `now`, which towards the keeper
+    /// A drawn pass of Settings, About or Help at `now`, which towards the keeper
     /// is a hidden window's: the first such pass after the main screen
     /// ends the window's demand, and every pass paints from the facts with
     /// no picture. The tray is told those facts with the window asking for
@@ -1399,12 +1527,13 @@ impl App {
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
     ///
-    /// What the user did in the list, and an address asked for on About
-    /// (the one call of the opener), is taken only when no dialog was open
-    /// as the pass began (as in `draw`, the app's own state decides: egui
-    /// blocks the layer under a modal only from the pass after the one that
-    /// first shows it), and after the dialogs ran, so a confirmation asked
-    /// for here is first shown in the next pass.
+    /// What the user did in the list, and what was asked on About, is taken
+    /// only when no dialog was open as the pass began (as in `draw`, the
+    /// app's own state decides: egui blocks the layer under a modal only
+    /// from the pass after the one that first shows it). About's action is
+    /// taken before the bar's Back ([`App::take_about`]); the list's after
+    /// the dialogs ran, so a confirmation asked for here is first shown in
+    /// the next pass.
     fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));
@@ -1425,10 +1554,19 @@ impl App {
         // `Phase::Running` here: while a start runs, nothing is outdated.
         let note = facts.loop_exists_or_starting && facts.camera_outdated;
         let camera = items.as_ref().map(|items| CameraSection { items, note });
+        let update = self.update_look();
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
         let (screen, shown) = (self.screen, (&user, camera));
-        let (bar, list, asked) = paint_sub(ui, self.system, strings, screen, &facts, shown);
+        let (bar, list, asked) = paint_sub(
+            ui,
+            self.system,
+            strings,
+            screen,
+            &facts,
+            shown,
+            update.as_ref().map(|look| (look, self.update_presses)),
+        );
         if items.is_some() && std::mem::take(&mut self.focus_camera_group) {
             let group = settings_view::camera_group();
             ui.ctx().memory_mut(|memory| memory.request_focus(group));
@@ -1436,6 +1574,9 @@ impl App {
         let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        if let Some(action) = asked.filter(|_| !blocked) {
+            self.take_about(action);
         }
         if bar.back_clicked && !blocked {
             self.go_back(ui.ctx());
@@ -1445,13 +1586,50 @@ impl App {
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
             self.take_settings(ui.ctx(), list, items.as_ref(), now);
-            if let Some(address) = asked {
-                (self.open)(address);
-            }
         }
         if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
             ui.ctx().request_repaint_after(REPAINT);
         }
+    }
+
+    /// Takes what was asked on About: an address goes to the opener; a
+    /// press of 지금 확인 marks the visit, is counted, and asks for one
+    /// check. Taken before the bar's Back in the same pass, so a press in
+    /// the pass that goes back belongs to the visit that Back then ends.
+    fn take_about(&mut self, action: AboutAction) {
+        match action {
+            AboutAction::Open(address) => (self.open)(address),
+            // The one place a check is asked for: a press of 지금 확인.
+            AboutAction::CheckForUpdates => {
+                self.update_shown_this_visit = true;
+                self.update_presses = self.update_presses.wrapping_add(1);
+                (self.updates.ask_update)(Trigger::Press);
+            }
+        }
+    }
+
+    /// The update check's look for this pass of About, from one read of
+    /// the seam's state; `None` (no row) off About and while no key exists.
+    /// A check seen running marks the visit, so its answer is shown when it
+    /// comes; a result is shown only in a marked visit, else the row looks
+    /// idle.
+    fn update_look(&mut self) -> Option<UpdateLook> {
+        if self.screen != Screen::About {
+            return None;
+        }
+        let state = (self.updates.state)();
+        if state == UpdateState::Checking {
+            self.update_shown_this_visit = true;
+        }
+        Some(match state {
+            UpdateState::Unavailable => return None,
+            UpdateState::Checking => UpdateLook::Checking,
+            _ if !self.update_shown_this_visit => UpdateLook::Idle,
+            UpdateState::Idle => UpdateLook::Idle,
+            UpdateState::UpToDate => UpdateLook::UpToDate,
+            UpdateState::Newer { version, released } => UpdateLook::Newer { version, released },
+            UpdateState::Failed(_) => UpdateLook::Failed,
+        })
     }
 
     /// Whether the refused Quit's dialog or the confirmation is open.
@@ -1499,8 +1677,8 @@ impl App {
 
     /// Whether the window asks for a loop: exactly when it shows the main
     /// screen with no setup step and is shown, which is when its passes
-    /// renew the keeper's lease. Settings, About and a setup step ask for
-    /// none.
+    /// renew the keeper's lease. Settings, About, Help and a setup step ask
+    /// for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
         self.screen == Screen::Main
             && self.setup().is_none()
@@ -1538,6 +1716,7 @@ impl App {
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
         self.open_after_request = None;
+        self.update_shown_this_visit = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -1577,6 +1756,7 @@ impl App {
             match event {
                 TrayEvent::Open => self.show_on(ctx, Screen::Main),
                 TrayEvent::Settings => self.show_on(ctx, Screen::Settings),
+                TrayEvent::Help => self.show_on(ctx, Screen::Help),
                 TrayEvent::Quit => self.quit_from_tray(ctx, now),
             }
         }
@@ -1988,9 +2168,11 @@ fn take_command_comma(ui: &Ui) -> bool {
 /// the body on the layer's background, with the bare-face warning when
 /// the facts' row is one of the three that say a bare face is sent or
 /// shown (the sentence the main view's strip has for that row); Settings
-/// shows `user`, with the 언어 note decided against `language`. Returns
-/// what the user did in the bar, in the Settings list (nothing on About),
-/// and the address whose About row was activated (nothing on Settings).
+/// shows `user`, with the 언어 note decided against `language`; About
+/// shows the update check's row when `update` (its look and the presses
+/// handled) is given.
+/// Returns what the user did in the bar, in the Settings list (nothing on
+/// About), and what was asked on About (nothing on Settings).
 /// Settings shows the camera group first when `camera` is given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
@@ -2001,10 +2183,12 @@ fn paint_sub(
     screen: Screen,
     facts: &Facts,
     (user, camera): (&UserSettings, Option<CameraSection<'_>>),
-) -> (BarOutput, SettingsOutput, Option<Address>) {
+    update: Option<(&UpdateLook, u64)>,
+) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
+        Screen::Help => help_view::TITLE_ID,
         Screen::About | Screen::Main => about_view::TITLE_ID,
     };
     let title = strings.label(title_id);
@@ -2030,8 +2214,13 @@ fn paint_sub(
                 ),
                 Screen::About => (
                     SettingsOutput::default(),
-                    about_view(ui, strings, system, warning.as_deref()),
+                    about_view(ui, strings, system, warning.as_deref(), update),
                 ),
+                // Help returns nothing: it opens no address and asks nothing.
+                Screen::Help => {
+                    help_view(ui, strings, warning.as_deref());
+                    (SettingsOutput::default(), None)
+                }
                 Screen::Main => (SettingsOutput::default(), None),
             }
         })

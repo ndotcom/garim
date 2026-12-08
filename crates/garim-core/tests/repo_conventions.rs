@@ -1928,50 +1928,125 @@ fn only_the_updaters_fetch_names_the_http_client() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Whether a file at `path` (relative to `crates/`) names a call that
-/// starts an update check outside the updater.
-fn starts_a_check_outside_the_updater(path: &str, text: &str) -> bool {
-    !path.starts_with("garim-app/src/updater/")
-        && product_lines(text).iter().any(|line| {
-            line.contains("UpdateHandle::check(")
+/// Where the one press of the About page's button is handled.
+const THE_PRESS: &str = "garim-app/src/window/app.rs";
+
+/// What starts, or could start, an update check outside `updater`, read
+/// from `sources` (paths relative to `crates/`), as `path: line`: every
+/// product line naming `Trigger::Press`, every invocation of the window's
+/// seam `ask_update` (`ask_update)(` or `.ask_update(`), every
+/// `UpdateHandle::check(`, every `.check(` on a line naming `Trigger` or
+/// `updater`, and every call of the examples' seams `answering(` and
+/// `answering_newer(` outside `examples/` (their definitions aside). Test
+/// files ([`is_test_module_file`]) and `updater` itself are not read.
+fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, text) in sources {
+        if path.starts_with("garim-app/src/updater/") || is_test_module_file(path) {
+            continue;
+        }
+        let example = path.starts_with("garim-app/examples/");
+        for line in product_lines(text) {
+            let answering = ["answering(", "answering_newer("]
+                .iter()
+                .any(|name| line.contains(name) && !line.contains(&format!("fn {name}")));
+            if line.contains("Trigger::Press")
+                || line.contains("ask_update)(")
+                || line.contains(".ask_update(")
+                || line.contains("UpdateHandle::check(")
                 || (line.contains(".check(")
                     && (line.contains("Trigger") || line.contains("updater")))
-        })
+                || (answering && !example)
+            {
+                found.push(format!("{path}: {line}"));
+            }
+        }
+    }
+    found
 }
 
-/// Nothing outside `updater` starts a check yet: the one caller, the
-/// About page's button, comes with the UI lane's change (ADR-0026).
-/// A net for slips, by text: a `.check(` on a line that names `Trigger` or
-/// `updater`. A bare `handle.check(t)` with the trigger made on another
-/// line is not caught; the real gate is that `Trigger` has one variant,
-/// `Press`, and `may_check` is the one function every check passes.
+/// Exactly one product line outside `updater` starts an update check: in
+/// [`THE_PRESS`], the handling of a press of the About page's button, which
+/// names `Trigger::Press` and invokes the window's seam on that one line
+/// (ADR-0026). The seam's forwarder to the handle takes its trigger as an
+/// untyped parameter (`move |trigger| handle.check(trigger)`), so it names
+/// neither. A net for slips, by text: a trigger made on another line and
+/// handed to a renamed handle is not caught; the real gate is that
+/// `Trigger` has one variant, `Press`, and `may_check` is the one function
+/// every check passes.
 #[test]
-fn nothing_outside_the_updater_starts_a_check() -> Result<(), Box<dyn std::error::Error>> {
-    for text in [
-        "handle.check(Trigger::Press);\n",
-        "UpdateHandle::check(&h, t);\r\n",
-        "self.updates.check(updater::Trigger::Press);\n",
-        "updater_handle.check(t);\n",
-        "let t = Trigger::Press; handle.check(t);\r\n",
-    ] {
-        assert!(starts_a_check_outside_the_updater(
-            "garim-app/src/window/about.rs",
-            text
-        ));
-        assert!(!starts_a_check_outside_the_updater(
-            "garim-app/src/updater/mod.rs",
-            text
-        ));
+fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::Error>> {
+    let press = "(self.updates.ask_update)(Trigger::Press);";
+    let planted = |path: &str, text: &str| {
+        let sources = vec![
+            (THE_PRESS.to_owned(), format!("{press}\n")),
+            (path.to_owned(), text.to_owned()),
+        ];
+        update_check_starts(&sources).len()
+    };
+    let caught = [
+        ("garim-app/src/window/about_view.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/src/window/about_view.rs",
+            "(seam.ask_update)(t);\r\n",
+        ),
+        (
+            "garim-app/src/window/about_view.rs",
+            "self.updates.ask_update(t);\n",
+        ),
+        (
+            "garim-app/src/window/about_view.rs",
+            "UpdateHandle::check(&h, t);\n",
+        ),
+        (
+            "garim-app/src/main.rs",
+            "handle.check(updater::Trigger::Press);\n",
+        ),
+        (
+            "garim-app/src/main.rs",
+            "let s = UpdateSeam::answering(a);\n",
+        ),
+        (
+            "garim-app/src/main.rs",
+            "let s = UpdateSeam::answering_newer(v, d);\n",
+        ),
+        ("garim-app/examples/fake_video.rs", "x(Trigger::Press);\n"),
+    ];
+    for (path, text) in caught {
+        assert_eq!(planted(path, text), 2, "not caught: {path}: {text}");
     }
-    let found: Vec<String> = crate_sources("garim-app")?
-        .into_iter()
-        .filter(|(path, text)| starts_a_check_outside_the_updater(path, text))
-        .map(|(path, _)| path)
-        .collect();
-    assert!(
-        found.is_empty(),
-        "a check started outside the updater: {found:?}"
-    );
+    let skipped = [
+        ("garim-app/src/window/app/tests.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/src/updater/mod.rs",
+            "handle.check(Trigger::Press);\n",
+        ),
+        (
+            "garim-app/examples/fake_video.rs",
+            "UpdateSeam::answering(a)\n",
+        ),
+        (
+            "garim-app/examples/fake_video.rs",
+            "UpdateSeam::answering_newer(v, d)\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "pub fn answering(a: S) -> S {\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "pub fn answering_newer(v: &str, d: &str) -> Option<S> {\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "ask: Box::new(move |trigger| handle.check(trigger)),\n",
+        ),
+    ];
+    for (path, text) in skipped {
+        assert_eq!(planted(path, text), 1, "counted: {path}: {text}");
+    }
+    let found = update_check_starts(&crate_sources("garim-app")?);
+    assert_eq!(found, [format!("{THE_PRESS}: {press}")], "{found:?}");
     Ok(())
 }
 
@@ -2259,5 +2334,167 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
         ),
     ];
     assert_cases(tag_guard_problems, &passing, &failing);
+    Ok(())
+}
+
+/// The network entry points `clippy.toml` must keep, each with the table
+/// that holds it (privacy invariant 3).
+const NETWORK_ENTRY_POINTS: [(&str, &str); 4] = [
+    ("disallowed-types", "std::net::TcpStream"),
+    ("disallowed-types", "std::net::TcpListener"),
+    ("disallowed-types", "std::net::UdpSocket"),
+    (
+        "disallowed-methods",
+        "std::net::ToSocketAddrs::to_socket_addrs",
+    ),
+];
+
+/// What `clippy.toml`'s `text` is missing of [`NETWORK_ENTRY_POINTS`]: a
+/// path that is not a `path = "…"` value on a non-comment line inside its
+/// own table (from `<table> = [` to the next line whose first non-blank
+/// character is `]`).
+/// CRLF reads as LF.
+fn clippy_network_problems(text: &str) -> Vec<String> {
+    let lines: Vec<String> = text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    NETWORK_ENTRY_POINTS
+        .iter()
+        .filter(|(table, path)| {
+            !block(&lines, &format!("{table} = ["), |l| {
+                l.trim_start().starts_with(']')
+            })
+            .iter()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains(&format!("path = \"{path}\"")))
+        })
+        .map(|(table, path)| format!("{path} is not in {table}"))
+        .collect()
+}
+
+/// `clippy.toml` names the three std socket types and the std name lookup,
+/// each in its own table, so none can be dropped or misplaced silently.
+#[test]
+fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Error>> {
+    let real = repo_lines("clippy.toml")?.join("\n") + "\n";
+    let method = "std::net::ToSocketAddrs::to_socket_addrs";
+    let entry = real
+        .lines()
+        .find(|l| l.contains(&format!("path = \"{method}\"")))
+        .unwrap_or_default()
+        .to_owned();
+    let moved = real.replace(&format!("{entry}\n"), "").replace(
+        "disallowed-types = [\n",
+        &format!("disallowed-types = [\n{entry}\n"),
+    );
+    let missing = format!("{method} is not in disallowed-methods");
+    // Every closing bracket indented (TOML allows it) and a socket type moved
+    // into `disallowed-methods`: a table must still end at its own bracket.
+    let socket = real
+        .lines()
+        .find(|l| l.contains("path = \"std::net::UdpSocket\""))
+        .unwrap_or_default()
+        .to_owned();
+    let indented = real
+        .replace(&format!("{socket}\n"), "")
+        .replace("\n]\n", "\n  ]\n")
+        .replace(
+            "disallowed-methods = [\n",
+            &format!("disallowed-methods = [\n{socket}\n"),
+        );
+    let socket_missing = "std::net::UdpSocket is not in disallowed-types".to_owned();
+    let cases = [
+        (real.clone(), None),
+        (real.replace(&entry, &format!("# {entry}")), Some(&missing)),
+        (
+            real.replace(method, "std::net::ToSocketAdrs::to_socket_addrs"),
+            Some(&missing),
+        ),
+        (moved, Some(&missing)),
+        (indented, Some(&socket_missing)),
+    ];
+    for (text, problem) in cases {
+        for text in [text.clone(), text.replace('\n', "\r\n")] {
+            let found = clippy_network_problems(&text);
+            match problem {
+                None => assert!(found.is_empty(), "{found:?}"),
+                Some(problem) => assert!(found.contains(problem), "{found:?} in {text:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The product lines of the source at `path` that name a name lookup; a
+/// test file is not read. Comment lines are dropped by `product_lines`; a
+/// comment after code on the same line is read. The system's own lookup
+/// is caught only as `getaddrinfo` or `GetAddrInfo`; one spelled otherwise
+/// is review's.
+fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {
+    if is_test_module_file(path) {
+        return Vec::new();
+    }
+    product_lines(text)
+        .into_iter()
+        .filter(|line| {
+            [
+                "to_socket_addrs",
+                "ToSocketAddrs",
+                "lookup_host",
+                "getaddrinfo",
+                "GetAddrInfo",
+            ]
+            .iter()
+            .any(|word| line.contains(word))
+        })
+        .map(|line| format!("{path}: {line}"))
+        .collect()
+}
+
+/// No workspace member's product code looks up a name: the lint in
+/// `clippy.toml` holds the same door by type; this holds it by text, for a
+/// call form the lint might not see. `fuzz/` is a separate workspace that
+/// is not shipped and is not read here (`cargo lint --workspace` does not
+/// reach it either).
+#[test]
+fn no_product_line_looks_up_a_name() -> Result<(), Box<dyn std::error::Error>> {
+    let forms = [
+        "let _ = (\"h\", 80).to_socket_addrs();",
+        "let _ = \"h:80\".to_socket_addrs();",
+        "let _ = String::from(\"h:80\").to_socket_addrs();",
+        "let _ = ToSocketAddrs::to_socket_addrs(&x);",
+        "let _ = <&str as ToSocketAddrs>::to_socket_addrs(&s);",
+        "fn f<A: ToSocketAddrs>(a: A) { let _ = a.to_socket_addrs(); }",
+        "let _: Vec<_> = v.iter().map(ToSocketAddrs::to_socket_addrs).collect();",
+        "let r = unsafe { libc::getaddrinfo(node, service, &hints, &mut res) };",
+        "let r = unsafe { GetAddrInfoW(node, service, &hints, &mut res) };",
+    ];
+    for ending in ["\n", "\r\n"] {
+        for form in forms {
+            let text = format!("{form}{ending}");
+            assert!(
+                !name_lookup_lines("garim-app/src/x.rs", &text).is_empty(),
+                "{text:?}"
+            );
+            assert!(name_lookup_lines("garim-app/src/updater/tests.rs", &text).is_empty());
+        }
+        let comment = format!("// to_socket_addrs is named in a comment{ending}");
+        assert!(name_lookup_lines("garim-app/src/x.rs", &comment).is_empty());
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    for manifest in member_manifests(&root)? {
+        let mut files = Vec::new();
+        rust_files(manifest.parent().unwrap_or(&root), &[], &mut files)?;
+        for file in files {
+            let path = file
+                .strip_prefix(&root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            found.extend(name_lookup_lines(&path, &std::fs::read_to_string(&file)?));
+        }
+    }
+    assert!(found.is_empty(), "a name lookup in product code: {found:?}");
     Ok(())
 }

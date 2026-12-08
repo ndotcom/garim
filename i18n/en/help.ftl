@@ -1,0 +1,48 @@
+# Help (docs/ui-spec.md section 2, item 5): one page of headed sections,
+# each a title and its paragraphs. One message per identifier in
+# `window::help_view::HELP_IDS`. English is the source and the fallback
+# language. Quoted Settings labels must stay equal to their Settings
+# strings.
+
+# draft (help): not yet confirmed by the maintainer
+help-title = Help
+# draft (help): not yet confirmed by the maintainer
+help-choose-title = Choosing Garim Camera
+# draft (help): not yet confirmed by the maintainer
+help-choose-1 = Choose Garim Camera in your meeting app's camera settings.
+# draft (help): not yet confirmed by the maintainer
+help-choose-2 = In a meeting in a browser, choose Garim Camera when the site or the browser asks which camera to use.
+# draft (help): not yet confirmed by the maintainer
+help-missing-title = Garim Camera is not in the list
+# draft (help): not yet confirmed by the maintainer
+help-missing-1 = Quit the meeting app completely and open it again.
+# draft (help): not yet confirmed by the maintainer
+help-grey-title = Others see only a grey picture
+# draft (help): not yet confirmed by the maintainer
+help-grey-1 = When Garim has no picture it can send, Garim Camera sends a grey one.
+# draft (help): not yet confirmed by the maintainer
+help-grey-2 = Check that Garim is running, then open its window and read the state it shows.
+# draft (help): not yet confirmed by the maintainer
+help-blurred-title = The whole picture is blurred
+# draft (help): not yet confirmed by the maintainer
+help-blurred-1 = If the whole picture is blurred, Garim did not find your face. Face the screen and light your face.
+# draft (help): not yet confirmed by the maintainer
+help-blurred-2 = What is shown when no face is found can be changed in Settings, under "When no face is found".
+# draft (help): not yet confirmed by the maintainer
+help-bare-title = My face shows as it is
+# draft (help): not yet confirmed by the maintainer
+help-bare-1 = The meeting app may be using a camera other than Garim Camera. Check its camera settings.
+# draft (help): not yet confirmed by the maintainer
+help-bare-2 = If "Show as is" is chosen in Settings, the picture goes out uncovered while no face is found.
+# draft (help): not yet confirmed by the maintainer
+help-show-title = Showing my face on purpose
+# draft (help): not yet confirmed by the maintainer
+help-show-1 = Choose your usual camera in the meeting app.
+# draft (help): not yet confirmed by the maintainer
+help-stop-title = Stopping video
+# draft (help): not yet confirmed by the maintainer
+help-stop-1 = Use the meeting app's own stop-video button.
+# draft (help): not yet confirmed by the maintainer
+help-exam-title = Exam and proctoring software
+# draft (help): not yet confirmed by the maintainer
+help-exam-1 = Exam and proctoring software may refuse virtual cameras, and may treat using one as breaking its rules. Garim does not promise to work with such software.

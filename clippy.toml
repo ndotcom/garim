@@ -7,6 +7,13 @@ avoid-breaking-exported-api = false
 # Privacy invariant 3 ("no network except the opt-in updater") made partly
 # deterministic: the updater module in garim-app opts out with
 # #[expect(clippy::disallowed_types, reason = "updater is the only networked module")].
+# The lists cover the three std socket types, the std name lookup
+# (`ToSocketAddrs::to_socket_addrs`) and the HTTP client's entry points; a
+# second networking crate is held by the dependency test and the rule that a
+# new dependency needs an ADR, and a direct system call from a module exempt
+# from `deny(unsafe_code)` by review only. Every call form of the name lookup
+# was seen rejected on planted lines (2026-12-08); repeat the planted-line
+# proof when the toolchain is bumped.
 disallowed-types = [
   { path = "std::net::TcpStream",  reason = "network only in garim-app::updater (see .claude/rules/privacy-invariants.md)" },
   { path = "std::net::TcpListener", reason = "network only in garim-app::updater" },
@@ -20,6 +27,7 @@ disallowed-macros = [
 # A path that stops resolving (e.g. after an `ort` bump) is only a warning,
 # so repeat the scratch proof that a call is rejected when `ort` is bumped.
 disallowed-methods = [
+  { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "a name lookup is network; Garim's own code makes none (the update check's client resolves inside the updater's one call; ADR-0026)" },
   { path = "std::process::exit", reason = "return an error to main so cleanup (camera release, driver sleep) runs" },
   { path = "ort::init", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
   { path = "ort::init_from", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },

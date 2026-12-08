@@ -84,14 +84,16 @@ pub fn rich(text: impl Into<String>, token: &TextToken) -> RichText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{Locale, Strings, TRAY_IDS};
+    use crate::i18n::{Locale, Strings, TRAY_IDS, UPDATE_NEWER_ID};
     use crate::platform::System;
     use crate::start::START_IDS;
     use crate::theme::tokens::TEXT;
+    use crate::updater::Version;
     use crate::view_model::{AppName, Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
     use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
+    use crate::window::help_view::HELP_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use std::collections::BTreeSet;
@@ -208,7 +210,7 @@ mod tests {
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
     /// line, every string of the window's frame, of its controls, of
-    /// Settings, of About and of the setup view, the two Settings messages
+    /// Settings, of About, of the setup view and of Help, the two Settings messages
     /// that take a camera's name (`Strings::with_camera_name`, with an
     /// ASCII name and a Korean one), and every tray string (the refused Quit's as
     /// `Strings::quit_refused` formats it, with the name `Zoom` and without
@@ -222,10 +224,17 @@ mod tests {
             SETTINGS_IDS,
             ABOUT_IDS,
             SETUP_IDS,
+            HELP_IDS,
         ];
         for ids in plain {
-            texts.extend(ids.iter().map(|id| (*id, strings.label(id))));
+            let plain_ids = ids.iter().filter(|id| **id != UPDATE_NEWER_ID);
+            texts.extend(plain_ids.map(|id| (*id, strings.label(id))));
         }
+        // About's newer-version sentence, as `Strings::update_newer`
+        // formats it.
+        let version = Version::parse("0.2.0").expect("a version");
+        let newer = strings.update_newer(&version, "2026-12-31");
+        texts.push((UPDATE_NEWER_ID, newer));
         for id in SETTINGS_NAME_IDS {
             for name in ["Desk Cam", "내장 카메라"] {
                 texts.push((*id, strings.with_camera_name(id, name)));
@@ -286,6 +295,7 @@ mod tests {
             .chain(SETTINGS_NAME_IDS)
             .chain(ABOUT_IDS)
             .chain(SETUP_IDS)
+            .chain(HELP_IDS)
             .copied()
             .collect();
         let locales = [Locale::En, Locale::Ko, Locale::Pseudo];
