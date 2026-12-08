@@ -307,9 +307,10 @@ mod fake {
         }
     }
 
-    /// A handle and its control, for tests: `wait_launch_step` NEVER blocks and
-    /// answers whether the test has ended the step, so a step that never ends is
-    /// seen as having reached its bound at once.
+    /// A handle and its control, for tests. The fake does NOT model the
+    /// launch-step limit: `launch_step_ended` answers only whether the test has
+    /// ended the step. `wait_launch_step` never blocks and answers the same, so
+    /// a step that never ends is modelled by it returning `false` at once.
     pub fn fake_driver_setup() -> (DriverSetupHandle, FakeDriverSetup) {
         let inner = Arc::new(Inner::Fake(FakeState {
             face: Mutex::new(Face {
