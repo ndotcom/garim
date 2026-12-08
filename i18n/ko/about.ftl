@@ -18,10 +18,24 @@ about-version = 버전
 
 # The update check (ADR-0026; ui-spec 7.1). The number stands after the
 # sentence: a particle on it would have to change with its last digit.
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-check = 지금 확인
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-sentence = 누르면 GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요.
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = 새 버전을 확인하고 있어요…
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-latest = 최신 버전이에요
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-newer = 새 버전이 나왔어요: { $version } ({ $date })
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-failed = 확인하지 못했어요
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = 릴리스 페이지 열기
+
+# The licences row (ui-spec 7.1). The licence keeps its English name, the
+# name it bears itself.
+# draft (licences row): not yet confirmed by the maintainer
+about-licences = 오픈소스 라이선스
+# draft (licences row): not yet confirmed by the maintainer
+about-licences-note = 가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요.

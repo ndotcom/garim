@@ -43,3 +43,10 @@ about-update-newer = A new version is available: { $version } ({ $date })
 about-update-failed = Could not check
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Open the releases page
+
+# The licences row (ui-spec 7.1). Its value, the licence's SPDX id, comes
+# from the crate's manifest and is not translated.
+# draft (licences row): not yet confirmed by the maintainer
+about-licences = Open-source licences
+# draft (licences row): not yet confirmed by the maintainer
+about-licences-note = Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences; the licence texts come with Garim.

@@ -62,6 +62,8 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     crate::i18n::UPDATE_NEWER_ID,
     UPDATE_FAILED_ID,
     UPDATE_RELEASES_ID,
+    LICENCES_ID,
+    LICENCES_NOTE_ID,
 ];
 
 const UPDATE_CHECK_ID: &str = "about-update-check";
@@ -124,6 +126,13 @@ pub(crate) const EMAIL: &str = "sh@netwalk.me";
 /// This build's own version.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const LICENCES_ID: &str = "about-licences";
+const LICENCES_NOTE_ID: &str = "about-licences-note";
+
+/// Garim's licence as the manifest declares it, so the row cannot drift
+/// from what the crate is published under.
+const LICENCE: &str = env!("CARGO_PKG_LICENSE");
+
 /// Draws the About body into `ui` as laid out on `system`: `warning`,
 /// when given, as a strip at the top that stays put, then the scrolling
 /// text, with the update check's row when `update` is given: its look, and
@@ -155,7 +164,7 @@ pub(crate) fn about_view(
 
 /// Top to bottom: 가림을 만든 이야기 and its three paragraphs, 만든이 with
 /// the name and its sentence, 홈페이지, 이메일, 버전 (with the update
-/// check's row when `update` is given).
+/// check's row when `update` is given), 오픈소스 라이선스.
 fn body(
     ui: &mut Ui,
     strings: &Strings,
@@ -203,7 +212,23 @@ fn body(
         None => row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION)),
         Some(update) => asked = update_rows(ui, strings, system, update).or(asked),
     }
+    licences_row(ui, strings);
     asked
+}
+
+/// 오픈소스 라이선스: the licence's SPDX id on one line and, under it, the
+/// sentence naming it, as the update row's sentence is drawn. Plain text
+/// on every system: it opens and reads nothing, so it asks for nothing.
+fn licences_row(ui: &mut Ui, strings: &Strings) {
+    row(ui, &strings.label(LICENCES_ID), |ui| plain(ui, LICENCE));
+    padded(ui, ROW, |ui| {
+        text(
+            ui,
+            &strings.label(LICENCES_NOTE_ID),
+            &tokens::T3_REGULAR,
+            true,
+        );
+    });
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also
