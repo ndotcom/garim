@@ -420,6 +420,14 @@ jobs:
         run: >-
           xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -scheme TestPicture
           CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
+      # The shipped extension links no feeder picture, block code, counters,
+      # delay statistics or test picture (demangled symbols; the script's
+      # control first fails on main's symbol list).
+      - name: extension symbols
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.extension.outcome == 'success' }}
+        run: >-
+          platform/macos/scripts/tests/extension-symbols-test.sh
+          platform/macos/build/Release/me.netwalk.garim.camera-extension.systemextension/Contents/MacOS/me.netwalk.garim.camera-extension
       # The host bundle (ADR-0019), macOS only: GarimHostBundle assembles
       # platform/macos/build/HostBundle/Garim.app from the debug host the
       # nextest step built, the ONNX Runtime fetched above and the extension
