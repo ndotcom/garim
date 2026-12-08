@@ -47,8 +47,9 @@ reason under "Setup starts no program"; put to them). What the installer does:
   filter and its native one. The wrong machine is refused.
 - **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
   resolved from the registry's 64-bit view and compared before anything is
-  written; a `/DIR=` that differs, or an existing directory with a foreign
-  owner or a non-inherited allow entry, is refused.
+  written; a `/DIR=` or a `/LOADINF=` directory that differs, or an existing
+  directory with a foreign owner or a non-inherited allow entry, is
+  refused, and no earlier directory is remembered.
 - **The installer registers Garim Camera**: each filter through the
   `regsvr32` of its bitness, and Setup reads both registry views back
   before the point of no rollback, so a registration that reports success
@@ -61,10 +62,10 @@ reason under "Setup starts no program"; put to them). What the installer does:
   least the linker version in `onnxruntime.dll`'s header, read at packaging
   (14.44 for ONNX Runtime 1.31.0; packaging fails below 14.40, since
   Microsoft does not say the header always holds the newest tools'
-  version). The design also requires `Installed` = 1, a value Microsoft
-  does NOT document (Salt checks it; seen only on a machine with Visual
-  Studio): it stays out until a machine with only the redistributable has
-  shown it. When it is missing Setup says so and shows Microsoft's address
+  version). `Installed`, a value Microsoft does not document, is not
+  read. On ARM64 the `arm64` key is required (whether a machine with only
+  the x64 package has it is not measured: such a machine is refused and
+  sent to the ARM64 package). The uninstaller never refuses for the runtime. When it is missing Setup says so and shows Microsoft's address
   as text with a "Copy address" button; it opens no connection and starts
   no browser. The host itself links the C runtime statically (#499), so
   only that one library needs the installed runtime.
@@ -83,8 +84,10 @@ reason under "Setup starts no program"; put to them). What the installer does:
 - **Unsigned for the first release unless the guest rows change that**
   (maintainer: see what Smart App Control blocks, then decide). ADR-0003
   and ADR-0019's Authenticode sentence are amended when that is decided.
-- The uninstaller removes both views' keys itself and leaves the user's
-  settings; a downgrade is refused.
+- A failed first install is rolled back and the script removes the
+  filter's keys of both views. The uninstaller removes both views' keys
+  itself and leaves the user's settings; a downgrade is refused. Windows
+  10 on ARM and 32-bit Windows are refused (ADR-0009).
 
 ### Consequences
 
@@ -95,15 +98,16 @@ reason under "Setup starts no program"; put to them). What the installer does:
 - Bad, because an unsigned Setup meets SmartScreen, and Smart App Control blocks unsigned code its cloud service cannot vouch for, with no per-app bypass.
 - Bad, because `HostPath` is not written yet (ADR-0019's gates are not all on main): an app that reads Garim Camera sees "Garim is not running" until the user starts Garim.
 - While unsigned, the ONNX Runtime library is not covered by a signature as ADR-0019 says; its protection is the administrator-only directory (ADR-0021). ADR-0019 is amended with this ADR's acceptance.
-- Bad, because Edge and Chrome hold the filter until their last window closes, so an update needs them closed.
+- Bad, because Edge and Chrome hold the filter until their last window closes (closing a tab is not enough: measured), so an update needs them closed; Setup names them.
 - License consequence: Inno Setup's licence is permissive ("All redistributions in binary form must retain all occurrences of the above copyright notice and web site addresses"; since 6.5.0 its author asks, "not strictly required", that users with annual revenue above USD 5000, donations counted, buy a licence; Garim has neither). The FSF: "The installer and the files it installs are separate works." Its Setup stub and uninstaller are shipped unmodified, so `THIRD_PARTY.md`'s "Bundled at packaging time" gains a row with the installer.
 
 ### Confirmation
 
 Script tests for staging and the sentences run on both Windows runners
-(#509). Owed with the installer itself: `check_install.ps1` in an
-`installer` CI job (install, both views' keys, the refusals' exit code and
-tokens, uninstall), and the hands-on rows in a fresh guest (the pages in
+(#509). Owed with the installer itself: `check_install.ps1` in CI, in the
+job that builds the filters (install, both views' keys, the refusals' exit
+code and tokens, uninstall); the in-use refusal lands in a change of its
+own after the first installer, and the hands-on rows in a fresh guest (the pages in
 both languages; the elevation prompt; SmartScreen; Smart App Control; a
 machine that never had Visual Studio; a second account).
 
@@ -127,8 +131,9 @@ https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
 (the key; `Version`, `Major`, `Minor`, `Bld`, `Rbld`),
 https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package,
 and the Smart App Control FAQ. Inno Setup: https://jrsoftware.org/files/is/license.txt,
-its source at tag `is-6_7_1`, 6.7.1 on the `windows-latest` and
-`windows-11-arm` runner images. OBS registers its camera from its installer
+its source at tag `is-6_7_1`; the `windows-latest` and `windows-11-arm`
+runner images carry 6.7.1 (6.7.4 exists; the installer is built with what
+the image carries, 6.7.0 or later). OBS registers its camera from its installer
 and names holding programs with Retry/Cancel (`obsproject/bouf@0c74f10c`,
 `extra/nsis/mp-installer.nsi` L234, L363-365) and ships ARM64 without an
 installer (`obsproject/obs-studio`, `.github/actions/windows-signing/config_arm64.toml`):
