@@ -1845,6 +1845,7 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
     let unreached = "the job `build` does not reach tag";
     let failing = [
         (file("", needs, &guard, &exit_0), weak),
+        (file("", needs, &exit_0, &guard), "the guard step of `tag`"),
         (file("", needs, &or_true, &or_true), weak),
         (
             ok(needs).replace("  tag:\n", "  check:\n"),
@@ -1872,6 +1873,10 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
         (
             file("    continue-on-error: true\n", needs, &guard, &guard),
             "the job `tag` has `continue-on-error: true`",
+        ),
+        (
+            file("    if: false\n", needs, &guard, &guard),
+            "the job `tag` has `if: false`",
         ),
         (
             file("", needs, &guard, ""),
