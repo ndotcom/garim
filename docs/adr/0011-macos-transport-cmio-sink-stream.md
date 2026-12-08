@@ -123,3 +123,47 @@ ADR-0002 and `swift-cmio.md` in the same change.
   CVE-2020-14977; isocast `Camera.swift`; anarlog `SinkGate.swift`.
 - Not verified: a killed reader; an extension update while feeding; sleep
   and wake; a stock Mac. Amends ADR-0002; relates to ADR-0007, 0009, 0010.
+
+## Amendment, 2026-12-08: 0.1.0 ships with the sink open to any local client
+
+Approved by the maintainer on 2026-12-08: asked whether 0.1.0 may ship
+with the camera extension's sink open to any local program, as OBS
+does, with Garim's notice and a line in the release notes, closing it
+being a task after the release, they answered "응".
+
+- **Decided.** In 0.1.0 any local client may feed the sink, and the
+  newest client takes over, as OBS (`OBSCameraStreamSink.swift`) and
+  ldenoue/cameraextension do. The mitigation is Garim's notice when it
+  is not the owner (`docs/ui-spec.md` section 4, the row "Another
+  program feeds Garim Camera"), and a line in the release notes. The
+  first-feeder rule and the test
+  `a_second_feeder_is_refused_while_the_owner_streams` are not built.
+- **What another program of the same user can and cannot do.** It can
+  show its own picture under Garim Camera's name while it runs. It can
+  read nothing through the sink. Garim says so in its window while
+  Garim runs, and nobody says so when Garim does not run.
+- **What still does not ship.** The spike's counters property and the
+  tool's feeding modes, with the per-frame block-code decoding, are
+  removed before the release. The feeder's process identifier is
+  neither logged at notice level nor kept.
+- **After the release.** Admitting only Garim's host is a task after
+  the release, research first: the framework gives the extension no
+  trustworthy identity of a client (the signing identifier was empty in
+  the spike).
+- **Sentences this replaces.** In "Who may feed": "So the first client
+  to feed owns the session, by the framework's client identifier, and
+  no other client takes it while the owner is connected and streaming."
+  and "That notice is the only mitigation: a program already running as
+  the user that feeds first can show any picture as Garim Camera's,
+  including an uncovered one if it has camera permission." In the
+  bullet on B1: "The spike's counters property, feeding modes and
+  'newest client takes over' rule do not ship." (the first two still do
+  not; the rule ships). In "Consequences": "Bad, because a local
+  program that feeds first is not prevented, only reported." (in 0.1.0
+  a program that feeds at any time takes the sink, and is reported
+  while Garim runs). In "Confirmation", the test
+  `a_second_feeder_is_refused_while_the_owner_streams`. In "Pros and
+  Cons of the Options": "Garim pins, no private call." (in 0.1.0 Garim
+  accepts any client, as OBS and tethercam do; still no private call).
+  ADR-0012's paragraph "Another program's feed, on macOS" already
+  assumes the newest client takes the sink and stands as written.

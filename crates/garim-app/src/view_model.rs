@@ -29,6 +29,21 @@ use crate::settings::MAX_CAMERA_BYTES;
 
 pub mod tray;
 
+/// A required step of first run, shown in place of the preview and the
+/// controls (ui-spec section 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    /// Step 1: camera access has not been decided.
+    CameraAccess,
+}
+
+/// The setup step for `access`, the system's answer now: step 1 while it
+/// is pending; none once it is granted or refused (a refusal keeps the
+/// main view and its permission panel). Pure.
+pub fn setup_step(access: Access) -> Option<SetupStep> {
+    (access == Access::Pending).then_some(SetupStep::CameraAccess)
+}
+
 /// Every Fluent identifier this module returns, and only those, so the files
 /// that hold the strings can be checked against it. The identifiers ending in
 /// `-with-app`, and `state-strip-normal-camera`, take the argument `$app`;
@@ -75,6 +90,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-cover-not-started",
     "state-strip-camera-access-asking",
     "state-strip-chosen-camera-absent",
+    GUIDE_STRIP_ID,
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
@@ -87,6 +103,10 @@ pub const STATE_IDS: &[&str] = &[
 /// The Fluent identifier of the strip's close button's label, for a strip
 /// [`strip_can_close`] allows to close. Takes no argument.
 pub const STRIP_CLOSE_ID: &str = "state-strip-close";
+
+/// The Fluent identifier of the guide's sentence, which says where Garim
+/// Camera is chosen (ui-spec section 4.1). Takes no argument.
+pub const GUIDE_STRIP_ID: &str = "state-strip-guide";
 
 const SHOW_AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
 
@@ -209,6 +229,12 @@ pub struct Facts {
     /// while the clock holds the strip back, and on every row but
     /// [`Row::FaceCovered`], which is the only row that reads it.
     pub mask_note: Option<MaskNote>,
+    /// The guide's sentence may be shown: no application has been seen
+    /// reading Garim Camera yet, and the user did not close the sentence in
+    /// this run. Set by the window's pass, as `mask_note` is; no row reads
+    /// it, only the strip of the two rows that have no sentence of their
+    /// own, face covered and nobody ([`GUIDE_STRIP_ID`]).
+    pub guide: bool,
 }
 
 /// Why the picture on screen, under the face-covered row, is not the live
@@ -308,7 +334,8 @@ pub enum Row {
     CoverNotStarted,
     /// Face covering could not start, so the neutral frame goes out.
     InferenceUnavailable,
-    /// No app reads the Garim Camera.
+    /// Nothing is sent to anyone: the tray's reading when no application
+    /// reads Garim Camera. The window never shows it.
     Resting,
     /// Every face is covered (or held).
     FaceCovered,
@@ -461,6 +488,14 @@ impl StateView {
             Picture::Panel { .. } => None,
         }
     }
+
+    /// Whether the strip is the guide's sentence ([`GUIDE_STRIP_ID`]). That
+    /// strip may be closed for the rest of the run (ui-spec section 4.1),
+    /// beside the two of [`strip_can_close`]; the window keeps that close
+    /// itself, not in [`Dismissed`].
+    pub fn guide_strip(&self) -> bool {
+        self.strip().is_some_and(|strip| strip.id == GUIDE_STRIP_ID)
+    }
 }
 
 /// The state-table row for `facts`. Total over every input; the first
@@ -511,12 +546,13 @@ impl StateView {
 ///     on the user's chosen camera ([`Facts::chosen_camera_not_found`]),
 ///     else [`Row::CameraCannotOpen`].
 /// 15. Face covering could not start.
-/// 16. No reader, and none the keeper still waits for
-///     ([`Facts::reader_lately`]): resting.
-/// 17. Otherwise by the policy of the picture on screen, or of the last
-///     composed frame when none is. `Holding` reads as covered (ui-spec
-///     sections 3 and 9); `Neutral` and nothing composed yet are
-///     [`Row::Preparing`].
+/// 16. Otherwise by the policy of the picture on screen, or of the last
+///     composed frame when none is, whether or not an application reads
+///     the Garim Camera. `Holding` reads as covered (ui-spec sections 3 and
+///     9); `Neutral` and nothing composed yet are [`Row::Preparing`].
+///
+/// No rule gives [`Row::Resting`]: it is the tray's reading
+/// ([`tray::tray_view`]), not a window row.
 ///
 /// Why this order:
 /// - Rules 1 and 2 come first because a bare face that may be held by a
@@ -572,9 +608,11 @@ impl StateView {
 ///     neutral one, and for one window pass the strip may still say nothing
 ///     is going out while that frame is.
 /// - Rule 13: another program's picture is what the reader sees
-///   (ADR-0011), so the row is never "face covered".
+///   (ADR-0011), so then the row is never "face covered". With no reader,
+///   and none the keeper waits for, no one holds that program's frames,
+///   and the window says what its own picture is (rule 16).
 /// - Rule 14 needs a live loop (a silent or stopping one reads stopped by
-///   rule 9) that shows nothing or the neutral frame, read as rule 17 reads
+///   rule 9) that shows nothing or the neutral frame, read as rule 16 reads
 ///   it, the picture on screen first: a standing error can outlive frames,
 ///   and the row must not sit over a covered picture, not even for one
 ///   pass. It comes after the Garim Camera rows, which name a nearer cause
@@ -653,8 +691,10 @@ impl StateView {
 ///   found" in [`Facts::camera_unavailable`]: a running loop never carries
 ///   that kind, and if one ever did, its camera went away under it, which
 ///   the camera row says.
-/// - Rule 17 reads the picture's own policy first, because the state shown
-///   must be the state of the frame on screen.
+/// - Rule 16 reads the picture's own policy first, because the state shown
+///   must be the state of the frame on screen. It holds whether or not an
+///   application reads the Garim Camera: the window says what its own
+///   picture is, and the tray says what is sent to others.
 pub fn window_row(facts: &Facts) -> Row {
     // A reader the keeper waits for may come back to what is being sent.
     let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
@@ -699,8 +739,6 @@ pub fn window_row(facts: &Facts) -> Row {
         }
     } else if facts.inference_failed {
         Row::InferenceUnavailable
-    } else if !reader_may_hold {
-        Row::Resting
     } else {
         row_for_policy(facts.picture.or(facts.composed))
     }
@@ -724,7 +762,7 @@ fn failed_start_row(facts: &Facts) -> Option<Row> {
 
 /// Rule 14 of [`window_row`]: a live loop shows nothing or the neutral
 /// frame while its camera is busy, gone, or gives no usable picture. The
-/// picture on screen is read first, as rule 17 reads it, so the strip
+/// picture on screen is read first, as rule 16 reads it, so the strip
 /// never sits over a covered picture, not even for one pass.
 fn running_on_unavailable_camera(facts: &Facts) -> bool {
     facts.camera_unavailable
@@ -782,8 +820,12 @@ fn named(plain: &'static str, with_app: &'static str, app: Option<&AppName>) -> 
     }
 }
 
+/// The badge of `row`. The application that read the Garim Camera is named
+/// only while a reader may hold frames (the table's `reader_may_hold`): with
+/// a known count of none, and none the keeper waits for, no badge names it.
 fn badge_for(row: Row, facts: &Facts) -> Message {
-    let garim_app = facts.garim_camera_app.as_ref();
+    let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
+    let garim_app = facts.garim_camera_app.as_ref().filter(|_| reader_may_hold);
     let looking = "state-badge-looking-for-face";
     match row {
         Row::FaceCovered => named(
@@ -900,8 +942,15 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 
 /// The strip of every row `picture_for` does not draw itself: on the live
 /// picture, or on no picture when the loop is not live or its start failed.
+/// The guide's sentence goes only on the two rows that have no sentence of
+/// their own, [`Row::FaceCovered`] and [`Row::NoPerson`] (a mask note wins
+/// on the first), and never on facts that read a reader: that pass is the
+/// one that ends the guide.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
+    let guide = || {
+        (facts.guide && facts.readers != Readers::Reading).then(|| Message::plain(GUIDE_STRIP_ID))
+    };
     match row {
         // The only strip ui-spec gives this row names the app; a nameless
         // one is undecided, so without a name the row has no strip.
@@ -930,8 +979,13 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::NoCamera => plain("state-strip-no-camera"),
         Row::CameraFormatUnusable => plain("state-strip-camera-format"),
         Row::CoverNotStarted => plain("state-strip-cover-not-started"),
-        Row::FaceCovered => facts.mask_note.map(|note| Message::plain(note.strip_id())),
-        Row::Resting | Row::GarimCameraMissing | Row::NoPerson | Row::Preparing => None,
+        Row::FaceCovered => facts
+            .mask_note
+            .map(|note| Message::plain(note.strip_id()))
+            .or_else(guide),
+        Row::NoPerson => guide(),
+        // `Resting` is the tray's word; the window never shows it.
+        Row::GarimCameraMissing | Row::Preparing | Row::Resting => None,
         // Drawn without a live picture by `picture_for`.
         Row::CameraPermissionOff
         | Row::CameraAccessAsking
@@ -1332,6 +1386,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            guide: false,
         }
     }
 
@@ -1372,12 +1427,22 @@ mod tests {
     }
 
     /// The views of [`one_facts_per_row`]; the i18n and font tests format
-    /// them.
+    /// them. The last view is the tray's resting reading, built as the tray
+    /// builds it, not a window row: so the resting badge is formatted and
+    /// measured too.
     pub(super) fn one_view_per_row() -> Vec<StateView> {
-        one_facts_per_row()
+        let mut views: Vec<StateView> = one_facts_per_row()
             .iter()
             .map(|(facts, camera_group)| window_view(facts, *camera_group))
-            .collect()
+            .collect();
+        views.push(StateView {
+            row: Row::Resting,
+            badge: badge_for(Row::Resting, &facts()),
+            tone: tone_for(Row::Resting),
+            picture: Picture::Nothing { strip: None },
+            action: None,
+        });
+        views
     }
 
     /// Facts that reach every row, with and without app names, each with
@@ -1478,6 +1543,13 @@ mod tests {
                     ..base.clone()
                 });
             }
+            // A covered picture nobody reads, with the guide's sentence, so
+            // every sweep of the views measures and formats it too.
+            all.push(Facts {
+                readers: Readers::NoReader,
+                guide: true,
+                ..base.clone()
+            });
             all.extend(recovery_facts(&base));
             views.extend(all.into_iter().map(|facts| (facts, false)));
             // The camera-format row with the camera group shown offers
@@ -1592,16 +1664,19 @@ mod tests {
         assert_eq!(held, view(&facts()));
     }
 
+    /// The window says what its own picture is whether or not anything
+    /// reads Garim Camera; with no reader no application is named.
     #[test]
-    fn resting_shows_grey_badge_and_live_preview() {
+    fn a_reader_less_covered_picture_reads_face_covered_in_green() {
         let input = Facts {
             readers: Readers::NoReader,
             ..facts()
         };
+        assert!(input.garim_camera_app.is_some() && !input.reader_lately);
         let expected = plain_view(
-            Row::Resting,
-            "state-badge-resting",
-            Tone::Neutral,
+            Row::FaceCovered,
+            "state-badge-face-covered",
+            Tone::Positive,
             preview(None),
         );
         assert_eq!(view(&input), expected);
@@ -1915,6 +1990,46 @@ mod tests {
         );
     }
 
+    /// A known count of none, and none the keeper waits for: no badge names
+    /// the application that read Garim Camera, over every facts table with
+    /// the names set.
+    #[test]
+    fn no_badge_names_an_application_when_the_count_is_zero() {
+        let mut seen = 0_u64;
+        let tables = every_facts().chain(recovery_sweep());
+        for input in tables.filter(|f| f.readers == Readers::NoReader && !f.reader_lately) {
+            let input = Facts {
+                garim_camera_app: Some(app("Zoom")),
+                ..input
+            };
+            // The normal camera's own application ("Teams" in the tables)
+            // is another matter: it is in use whatever Garim Camera's count.
+            assert_ne!(view(&input).badge.app(), Some(&app("Zoom")), "{input:?}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
+    /// Another program feeds Garim Camera and nothing reads it: no reader
+    /// holds that program's frames, so the window says what its own picture
+    /// is, and the tray rests.
+    #[test]
+    fn another_feeder_without_a_reader_reads_the_pictures_row_and_the_tray_rests() {
+        let input = Facts {
+            session: SessionState::NotOwner,
+            readers: Readers::NoReader,
+            reader_lately: false,
+            ..facts()
+        };
+        assert_eq!(input.picture, COVERED);
+        assert_eq!(window_row(&input), Row::FaceCovered);
+        for wanted in [false, true] {
+            let shown = tray::tray_view(&input, wanted, None);
+            assert_eq!(shown.glyph, tray::Glyph::HollowMask, "{wanted}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-resting"));
+        }
+    }
+
     #[test]
     fn normal_camera_badge_does_not_take_the_garim_camera_app() {
         let input = Facts {
@@ -2020,14 +2135,18 @@ mod tests {
         assert_eq!(window_row(&input), Row::BareFaceSent);
     }
 
+    /// An as-is frame taken earlier by a reader that has gone warns no more:
+    /// the row is the picture's own.
     #[test]
-    fn no_reader_and_no_as_is_picture_is_resting() {
+    fn no_reader_and_no_as_is_picture_reads_the_pictures_row() {
         let input = Facts {
             published: Some(AS_IS),
             readers: Readers::NoReader,
             ..facts()
         };
-        assert_eq!(window_row(&input), Row::Resting);
+        assert_eq!(input.picture, COVERED);
+        assert_eq!(window_row(&input), Row::FaceCovered);
+        assert_eq!(view(&input).bare_output_warning(), None);
     }
 
     #[test]
@@ -2423,42 +2542,51 @@ mod tests {
         }
     }
 
+    /// [`Row::Resting`] is the tray's reading, never a window row: over
+    /// every generated input, with the guide off and on.
     #[test]
-    fn resting_survives_an_open_window() {
-        let input = Facts {
-            readers: Readers::NoReader,
-            ..facts()
-        };
-        assert_eq!(window_row(&input), Row::Resting);
-        assert_eq!(view(&input).picture, preview(None));
+    fn an_open_window_never_reads_resting() {
+        let mut no_reader = 0_u64;
+        for input in every_facts().chain(recovery_sweep()) {
+            no_reader += u64::from(input.readers == Readers::NoReader && !input.reader_lately);
+            for guide in [false, true] {
+                let input = Facts {
+                    guide,
+                    ..input.clone()
+                };
+                assert_ne!(window_row(&input), Row::Resting, "{input:?}");
+            }
+        }
+        assert!(no_reader > 0);
     }
 
-    /// A resting transport (session `Owner`, no reader, nothing published)
-    /// reads as the resting row, and a bare face in the preview still
-    /// outranks it.
+    /// A transport nobody reads (session `Owner`, no reader, nothing
+    /// published) whose loop composed nothing yet reads 준비 중, and a bare
+    /// face in the preview still outranks it.
     #[test]
-    fn a_resting_transport_reads_as_the_resting_row() {
-        let resting = Facts {
+    fn a_fed_loop_with_nothing_composed_yet_is_preparing() {
+        let unread = Facts {
             readers: Readers::NoReader,
             published: None,
             picture: None,
+            composed: None,
             ..facts()
         };
-        assert_eq!(window_row(&resting), Row::Resting);
+        assert_eq!(window_row(&unread), Row::Preparing);
         let shown_here = Facts {
             picture: Some(AS_IS),
-            ..resting
+            ..unread
         };
         assert_eq!(window_row(&shown_here), Row::BareFaceShownHere);
     }
 
     #[test]
-    fn holding_without_reader_is_resting() {
+    fn holding_without_a_reader_reads_face_covered() {
         let input = Facts {
             readers: Readers::NoReader,
             ..showing(PolicyOutput::Holding)
         };
-        assert_eq!(window_row(&input), Row::Resting);
+        assert_eq!(window_row(&input), Row::FaceCovered);
     }
 
     #[test]
@@ -2510,13 +2638,33 @@ mod tests {
     }
 
     #[test]
-    fn face_not_found_without_a_reader_is_resting() {
-        for policy in [BLUR, SOLID, IMAGE, FREEZE] {
+    fn face_not_found_without_a_reader_reads_looking_for_a_face_with_its_strip() {
+        let settings = [
+            (
+                BLUR,
+                Row::FaceNotFoundBlurred,
+                "state-strip-face-lost-blurred",
+            ),
+            (SOLID, Row::FaceNotFoundSolid, "state-strip-face-lost-solid"),
+            (IMAGE, Row::FaceNotFoundImage, "state-strip-face-lost-image"),
+            (
+                FREEZE,
+                Row::FaceNotFoundFrozen,
+                "state-strip-face-lost-frozen",
+            ),
+        ];
+        for (policy, row, strip) in settings {
             let input = Facts {
                 readers: Readers::NoReader,
                 ..showing(policy)
             };
-            assert_eq!(window_row(&input), Row::Resting, "{policy:?}");
+            let expected = plain_view(
+                row,
+                "state-badge-looking-for-face",
+                Tone::Neutral,
+                preview(Some(strip)),
+            );
+            assert_eq!(view(&input), expected, "{policy:?}");
         }
     }
 
@@ -2802,6 +2950,284 @@ mod tests {
         }
     }
 
+    // The guide's sentence.
+
+    const GUIDE: Option<&str> = Some(GUIDE_STRIP_ID);
+
+    /// The two rows that have no sentence of their own on a live picture.
+    const GUIDED_ROWS: [Row; 2] = [Row::NoPerson, Row::FaceCovered];
+
+    fn guided(facts: Facts) -> Facts {
+        Facts {
+            guide: true,
+            ..facts
+        }
+    }
+
+    fn strip_id(row: Row, facts: &Facts) -> Option<&'static str> {
+        preview_strip(row, facts).map(|message| message.id())
+    }
+
+    #[test]
+    fn the_guide_strip_is_given_only_to_nobody_and_face_covered_without_a_note() {
+        let input = guided(Facts {
+            readers: Readers::NoReader,
+            ..facts()
+        });
+        assert!(input.guide && input.mask_note.is_none());
+        for row in ROWS {
+            let given = strip_id(row, &input) == GUIDE;
+            assert_eq!(given, GUIDED_ROWS.contains(&row), "{row:?}");
+        }
+        for note in MASK_NOTES {
+            let noted = Facts {
+                mask_note: Some(note),
+                ..input.clone()
+            };
+            let strip = strip_id(Row::FaceCovered, &noted);
+            assert_eq!(strip, Some(note.strip_id()), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn no_guide_strip_when_the_guide_is_not_shown() {
+        for readers in READERS {
+            let input = Facts { readers, ..facts() };
+            assert!(!input.guide);
+            for row in ROWS {
+                assert_ne!(strip_id(row, &input), GUIDE, "{row:?} {readers:?}");
+            }
+        }
+        for shown in one_view_per_row() {
+            let carries = shown.strip().map(Message::id) == GUIDE;
+            assert_eq!(carries, shown.guide_strip(), "{:?}", shown.row);
+        }
+        for (input, camera_group) in one_facts_per_row() {
+            if !input.guide {
+                let shown = window_view(&input, camera_group);
+                assert!(!shown.guide_strip(), "{input:?}");
+            }
+        }
+    }
+
+    /// A pass whose facts read a reader is the pass that ends the guide: it
+    /// carries no sentence, so none is shown for that one pass.
+    #[test]
+    fn a_reader_in_the_facts_takes_the_guide_strip_away() {
+        let input = guided(facts());
+        assert_eq!(input.readers, Readers::Reading);
+        for row in ROWS {
+            assert_ne!(strip_id(row, &input), GUIDE, "{row:?}");
+        }
+        assert!(!view(&input).guide_strip());
+    }
+
+    /// A live loop nobody reads.
+    fn reader_less(facts: Facts) -> Facts {
+        Facts {
+            readers: Readers::NoReader,
+            reader_lately: false,
+            ..facts
+        }
+    }
+
+    #[test]
+    fn a_reader_less_covered_picture_carries_the_guide() {
+        let input = guided(reader_less(facts()));
+        assert_eq!(input.liveness, Liveness::Live);
+        assert_eq!(input.session, SessionState::Owner);
+        assert_eq!(input.picture, COVERED);
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert_eq!(shown.badge, Message::plain("state-badge-face-covered"));
+        assert_eq!(shown.picture, preview(GUIDE));
+        assert!(shown.guide_strip());
+    }
+
+    /// The face-not-found rows have a sentence of their own, which the guide
+    /// does not replace.
+    #[test]
+    fn a_reader_less_face_not_found_picture_keeps_its_own_strip() {
+        for (policy, strip) in [
+            (BLUR, "state-strip-face-lost-blurred"),
+            (SOLID, "state-strip-face-lost-solid"),
+            (IMAGE, "state-strip-face-lost-image"),
+            (FREEZE, "state-strip-face-lost-frozen"),
+        ] {
+            let input = guided(reader_less(showing(policy)));
+            let shown = view(&input);
+            assert_eq!(shown.picture, preview(Some(strip)), "{policy:?}");
+            assert!(!shown.guide_strip(), "{policy:?}");
+        }
+    }
+
+    /// The window's stood picture says so on the face-covered row with no
+    /// reader too: the clock's note wins over the guide.
+    #[test]
+    fn a_reader_less_stood_picture_shows_its_mask_note() {
+        let input = Facts {
+            mask_note: Some(MaskNote::Standing),
+            ..guided(reader_less(facts()))
+        };
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert_eq!(shown.picture, preview(Some("state-strip-mask-standing")));
+    }
+
+    /// What a first run goes through with no reader known to be there:
+    /// 준비 중 with no loop, then a live loop with nothing composed, then
+    /// the neutral frame, then a blurred picture, then a covered one. None
+    /// reads 쉬는 중; the guide is on the covered picture only.
+    #[test]
+    fn the_first_run_sequence_without_a_reader_never_reads_resting() {
+        let covered = guided(reader_less(facts()));
+        let nothing = Facts {
+            picture: None,
+            composed: None,
+            published: None,
+            ..covered.clone()
+        };
+        let neutral = Facts {
+            picture: Some(PolicyOutput::Neutral),
+            composed: Some(PolicyOutput::Neutral),
+            ..nothing.clone()
+        };
+        let blurred = Facts {
+            picture: Some(BLUR),
+            composed: Some(BLUR),
+            ..nothing.clone()
+        };
+        let steps = [no_loop(&nothing), nothing, neutral, blurred, covered];
+        let shown: Vec<StateView> = steps.iter().map(view).collect();
+        let rows: Vec<Row> = shown.iter().map(|shown| shown.row).collect();
+        let expected = [
+            Row::Starting,
+            Row::Preparing,
+            Row::Preparing,
+            Row::FaceNotFoundBlurred,
+            Row::FaceCovered,
+        ];
+        assert_eq!(rows, expected);
+        let guides: Vec<bool> = shown.iter().map(StateView::guide_strip).collect();
+        assert_eq!(guides, [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn an_unknown_count_puts_the_guide_on_the_face_covered_row() {
+        let input = guided(Facts {
+            readers: Readers::Unknown,
+            ..facts()
+        });
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert_eq!(shown.picture, preview(GUIDE));
+        let nobody = view(&guided(Facts {
+            readers: Readers::Unknown,
+            ..showing(PolicyOutput::NoPerson)
+        }));
+        assert_eq!(nobody.row, Row::NoPerson);
+        assert_eq!(nobody.picture, preview(GUIDE));
+    }
+
+    /// What a first run goes through before the covered picture: 준비 중
+    /// with no loop, then with the neutral frame; or Garim Camera missing.
+    #[test]
+    fn starting_and_garim_camera_missing_never_carry_the_guide() {
+        let first_run = guided(Facts {
+            readers: Readers::Unknown,
+            garim_camera_app: None,
+            ..facts()
+        });
+        let starting = view(&no_loop(&first_run));
+        let preparing = view(&Facts {
+            picture: Some(PolicyOutput::Neutral),
+            composed: Some(PolicyOutput::Neutral),
+            ..first_run.clone()
+        });
+        let covered = view(&first_run);
+        let rows = [starting.row, preparing.row, covered.row];
+        assert_eq!(rows, [Row::Starting, Row::Preparing, Row::FaceCovered]);
+        assert!(!starting.guide_strip() && !preparing.guide_strip());
+        assert!(covered.guide_strip());
+        let missing = view(&Facts {
+            session: SessionState::DriverAbsent,
+            ..first_run.clone()
+        });
+        assert_eq!(missing.row, Row::GarimCameraMissing);
+        assert!(!missing.guide_strip());
+        assert!(strip_id(Row::Starting, &first_run).is_none());
+        assert!(strip_id(Row::GarimCameraMissing, &first_run).is_none());
+        assert!(strip_id(Row::Preparing, &first_run).is_none());
+    }
+
+    #[test]
+    fn only_notice_strips_and_the_guide_can_be_closed() {
+        let mut guides = 0;
+        for shown in one_view_per_row() {
+            let closable = strip_can_close(shown.row) || shown.guide_strip();
+            let notice = matches!(shown.row, Row::NormalCameraInUse | Row::OtherFeeder);
+            assert_eq!(closable, notice || shown.guide_strip(), "{:?}", shown.row);
+            if shown.guide_strip() {
+                assert!(!notice, "{:?}", shown.row);
+                guides += 1;
+            }
+        }
+        assert!(guides > 0, "no view carried the guide");
+    }
+
+    fn guide_view() -> StateView {
+        view(&guided(Facts {
+            readers: Readers::NoReader,
+            ..facts()
+        }))
+    }
+
+    #[test]
+    fn closing_the_guide_strip_sets_no_dismissal() {
+        let guide = guide_view();
+        assert!(guide.guide_strip());
+        let mut dismissed = Dismissed::default();
+        dismissed.update(&guide);
+        dismissed.close(&guide);
+        assert_eq!(dismissed, Dismissed::default());
+        dismissed.update(&guide);
+        assert!(dismissed.strip_shown(&guide));
+    }
+
+    #[test]
+    fn a_notice_dismissal_does_not_hide_the_guide() {
+        let mut dismissed = Dismissed::default();
+        let feeder = other_feeder();
+        dismissed.close(&feeder);
+        assert!(!dismissed.strip_shown(&feeder));
+        let guide = guide_view();
+        dismissed.update(&guide);
+        assert!(dismissed.strip_shown(&guide));
+        let teams = normal_camera("Teams");
+        dismissed.close(&teams);
+        assert!(dismissed.strip_shown(&guide));
+    }
+
+    /// The two rows are reached only with a live loop and no failed
+    /// start, so the guide's sentence is always on the live picture, never
+    /// on [`Picture::Nothing`].
+    #[test]
+    fn a_view_with_the_guide_strip_always_has_the_live_picture() {
+        let mut carried = 0_u64;
+        for input in every_facts().chain(recovery_sweep()).map(guided) {
+            let shown = view(&input);
+            if shown.guide_strip() {
+                carried += 1;
+                assert!(GUIDED_ROWS.contains(&shown.row), "{input:?}");
+                assert!(
+                    matches!(shown.picture, Picture::Preview { .. }),
+                    "{input:?}"
+                );
+            }
+        }
+        assert!(carried > 0);
+    }
+
     // Every input.
 
     /// Picks the next option of a mixed-radix index.
@@ -2912,6 +3338,8 @@ mod tests {
                 camera_outdated: false,
                 // Changes the face-covered strip only; swept on its own.
                 mask_note: None,
+                // Changes two rows' strips only; swept on its own.
+                guide: false,
             }
         })
     }
@@ -2952,7 +3380,6 @@ mod tests {
             (.., SessionState::NotFeeding, true, _, _) => Row::NotFeeding,
             (.., SessionState::NotOwner, _, true, _) => Row::OtherFeeder,
             (.., true) => Row::InferenceUnavailable,
-            (.., false, _) => Row::Resting,
             _ => expected_policy_row(f.picture.or(f.composed)),
         }
     }
@@ -2973,9 +3400,11 @@ mod tests {
     }
 
     /// The badge's nameless identifier and the name a row must show; the
-    /// `-with-app` form is shown exactly when that name is known.
+    /// `-with-app` form is shown exactly when that name is known. The Garim
+    /// Camera application is named only while a reader may hold frames.
     fn expected_badge(row: Row, input: &Facts) -> (&'static str, Option<&AppName>) {
-        let garim_app = input.garim_camera_app.as_ref();
+        let reader = input.readers != Readers::NoReader || input.reader_lately;
+        let garim_app = input.garim_camera_app.as_ref().filter(|_| reader);
         let (base, app) = match row {
             Row::FaceCovered => ("state-badge-face-covered", garim_app),
             Row::NormalCameraInUse => (
@@ -3052,10 +3481,10 @@ mod tests {
     /// A bare face is on screen or may be held by a reader.
     fn bare_face(input: &Facts, row: Row) -> bool {
         let reader = input.readers != Readers::NoReader || input.reader_lately;
-        let rule_17_reached = expected_policy_row(input.composed) == row;
+        let rule_16_reached = expected_policy_row(input.composed) == row;
         (input.published == Some(AS_IS) && reader)
             || (input.picture == Some(AS_IS) && input.liveness == Liveness::Live)
-            || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_17_reached)
+            || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_16_reached)
     }
 
     /// The action the design gives `row` under `input`, written out again:
@@ -3140,12 +3569,12 @@ mod tests {
         assert_eq!(shown.tone == Tone::Positive, row == Row::FaceCovered);
         if row == Row::FaceCovered {
             assert_eq!(input.liveness, Liveness::Live, "{input:?}");
+            // Another program's frames reach a reader; with none, the
+            // window says what its own picture is.
+            let nobody_reads = input.readers == Readers::NoReader && !input.reader_lately;
             assert!(
-                matches!(input.session, SessionState::Owner | SessionState::Unknown),
-                "{input:?}"
-            );
-            assert!(
-                input.readers != Readers::NoReader || input.reader_lately,
+                matches!(input.session, SessionState::Owner | SessionState::Unknown)
+                    || (input.session == SessionState::NotOwner && nobody_reads),
                 "{input:?}"
             );
             assert!(!input.start_failed && !input.inference_failed, "{input:?}");
@@ -3181,6 +3610,15 @@ mod tests {
             };
             returned.add_view(&window_view(&input, false));
         }
+        // The guide's sentence is set by the window's pass, not swept above.
+        let guided = Facts {
+            readers: Readers::NoReader,
+            guide: true,
+            ..facts()
+        };
+        returned.add_view(&window_view(&guided, false));
+        // The resting badge is the tray's word, never a window's.
+        returned.add_message(&badge_for(Row::Resting, &facts()));
         // No identifier comes both with and without a name, and the list
         // holds exactly the identifiers returned and the close label, each
         // once.
@@ -4141,6 +4579,7 @@ mod tests {
                 chosen_camera_not_found,
                 camera_outdated: false,
                 mask_note: None,
+                guide: false,
             }
         })
     }
@@ -4162,23 +4601,25 @@ mod tests {
             Some(Row::NormalCameraInUse)
         } else if f.capture_error == Some(CaptureErrorKind::Permission) {
             Some(Row::CameraPermissionOff)
-        } else if f.picture.is_none() && f.composed == Some(AS_IS) && reaches_rule_17(f) {
-            // Rule 17: no picture on screen, the last composed frame as is.
+        } else if f.picture.is_none() && f.composed == Some(AS_IS) && reaches_rule_16(f) {
+            // Rule 16: no picture on screen, the last composed frame as is.
             Some(Row::BareFaceShownHere)
         } else {
             None
         }
     }
 
-    /// Whether the sweep's facts pass rules 5 to 16 (the sweep never sets
-    /// `inference_failed`): a live loop, no failed start, the Garim Camera
-    /// fed by Garim, and a reader that may be there. Rule 14 cannot apply
-    /// here, since it is asked only with an as-is composed frame.
-    fn reaches_rule_17(f: &Facts) -> bool {
+    /// Whether the sweep's facts pass rules 5 to 15 (the sweep never sets
+    /// `inference_failed`): a live loop, no failed start, and the Garim
+    /// Camera fed by Garim, or by another program while nothing reads it.
+    /// Rule 14 cannot apply here, since it is asked only with an as-is
+    /// composed frame.
+    fn reaches_rule_16(f: &Facts) -> bool {
+        let nobody_reads = f.readers == Readers::NoReader && !f.reader_lately;
         f.liveness == Liveness::Live
             && !f.start_failed
-            && f.session == SessionState::Owner
-            && (f.readers != Readers::NoReader || f.reader_lately)
+            && (f.session == SessionState::Owner
+                || (f.session == SessionState::NotOwner && nobody_reads))
     }
 
     /// The start row a failure names, with the chosen camera's fact.
@@ -4827,8 +5268,8 @@ mod tests {
                 assert_eq!(shown.tone, without.tone, "{input:?}");
                 assert_eq!(shown.action, without.action, "{input:?}");
                 for wanted in [false, true] {
-                    let tray = tray::tray_view(&with, wanted);
-                    assert_eq!(tray, tray::tray_view(&input, wanted), "{input:?}");
+                    let tray = tray::tray_view(&with, wanted, None);
+                    assert_eq!(tray, tray::tray_view(&input, wanted, None), "{input:?}");
                 }
                 if without.row == Row::FaceCovered {
                     let strip = Message::plain(note.strip_id());
@@ -4839,8 +5280,17 @@ mod tests {
                 }
             }
         }
-        for row in ROWS {
+        // `Row::Resting` is the tray's reading, which no window view gives.
+        for row in ROWS.into_iter().filter(|row| *row != Row::Resting) {
             assert!(rows.contains(&row), "{row:?} is not reached");
         }
+    }
+
+    #[test]
+    fn setup_step_is_step_1_only_while_access_is_pending() {
+        assert_eq!(setup_step(Access::Pending), Some(SetupStep::CameraAccess));
+        assert_eq!(setup_step(Access::Granted), None);
+        // A refusal keeps the main view, whose start shows the panel.
+        assert_eq!(setup_step(Access::Refused), None);
     }
 }

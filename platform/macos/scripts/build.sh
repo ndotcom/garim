@@ -4,6 +4,8 @@
 # Unsigned Release build of Garim.app with the camera extension embedded,
 # warnings as errors. Output: platform/macos/build/Release/Garim.app.
 # Signing is a separate step (scripts/sign.sh).
+# CFBundleVersion is the build number; CFBundleShortVersionString is the
+# workspace version (Config/Version.cmake).
 #
 # usage: scripts/build.sh [build number]   (default: seconds since the epoch)
 
@@ -20,6 +22,7 @@ cmake -G Xcode -S "$root" -B "$root/build" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 \
     -DCMAKE_OSX_SYSROOT=macosx \
+    -DGARIM_RELEASE=OFF \
     -DGARIM_BUILD_NUMBER="$build_number"
 
 xcodebuild -project "$root/build/GarimCamera.xcodeproj" -scheme Garim -configuration Release \

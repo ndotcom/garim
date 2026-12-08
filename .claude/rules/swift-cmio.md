@@ -28,7 +28,9 @@ paths:
   amendment of 2026-12-03: a late host may send its last frame again
   within its own bound.) The placeholder is the neutral frame while a start of
   the host is under way and its start-up allowance has not ended, and the
-  "Garim is not running" picture otherwise (ADR-0012).
+  "Garim is not running" picture otherwise (the neutral frame until
+  issue #163's picture exists; roadmap) (ADR-0012; the clause entered on
+  the maintainer's word of 2026-12-08, "응").
 - The agent may run `codesign`, `rcodesign`, `systemextensionsctl` and the
   notarisation tools (`xcrun notarytool`, `xcrun stapler`) on the
   maintainer's Mac, for development builds and for the signing tasks in

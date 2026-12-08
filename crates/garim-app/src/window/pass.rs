@@ -58,6 +58,8 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// `picture` is the facts of the texture drawn on this pass; only its
 /// policy is read here. [`Facts::mask_note`] is `None`: the pass sets it
 /// from its strip clock, which reads the picture's `stood` and mask hint.
+/// [`Facts::guide`] is `false`: a drawn pass sets it
+/// ([`Preview::set_guide`]); unseen facts never carry it.
 /// Nothing reports the normal camera or application names before a later
 /// phase, so `normal_camera_in_use` is `false` and no name is set.
 pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>) -> Facts {
@@ -116,6 +118,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>)
         chosen_camera_not_found: chosen_camera_not_found(view),
         camera_outdated: view.camera_outdated,
         mask_note: None,
+        guide: false,
     }
 }
 
@@ -261,6 +264,8 @@ pub struct Preview {
     /// The view of the last pass, whose strip [`Preview::close_strip`]
     /// closes.
     last_view: Option<StateView>,
+    /// [`Facts::guide`] of the drawn passes ([`Preview::set_guide`]).
+    guide: bool,
 }
 
 impl Preview {
@@ -367,6 +372,18 @@ impl Preview {
         }
     }
 
+    /// Whether the guide's sentence may be shown on the passes from now on
+    /// ([`Facts::guide`]); `false` until set.
+    pub fn set_guide(&mut self, shown: bool) {
+        self.guide = shown;
+    }
+
+    /// Whether the strip of the view last returned is the guide's
+    /// ([`StateView::guide_strip`]), so a close of it is the guide's.
+    pub fn last_strip_is_guide(&self) -> bool {
+        self.last_view.as_ref().is_some_and(StateView::guide_strip)
+    }
+
     /// The policy of the picture held, if any. For tests.
     #[doc(hidden)]
     pub fn picture_policy(&self) -> Option<PolicyOutput> {
@@ -440,11 +457,18 @@ impl Preview {
         camera_group: bool,
         now: Instant,
     ) -> PassOutput {
-        let mut drawn = facts(view, liveness, self.texture.facts());
+        // The guide joins the facts before the view is chosen: it changes
+        // only the strip of three rows, never the row.
+        let guide = self.guide;
+        let guided = |picture| Facts {
+            guide,
+            ..facts(view, liveness, picture)
+        };
+        let mut drawn = guided(self.texture.facts());
         let mut shown = view_model::window_view(&drawn, camera_group);
         if !matches!(shown.picture, Picture::Preview { .. }) && self.texture.facts().is_some() {
             self.clear_picture();
-            drawn = facts(view, liveness, None);
+            drawn = guided(None);
             shown = view_model::window_view(&drawn, camera_group);
         }
         drawn.mask_note = self.mask_note(view.generation, shown.row, now);
@@ -771,6 +795,125 @@ mod tests {
         assert!(shown.texture.is_some());
         assert_eq!(preview.picture_policy(), Some(PolicyOutput::Covered));
         assert!(shown.strip_shown);
+    }
+
+    // The guide's sentence.
+
+    /// A live loop that nobody reads (a known count of none); the window
+    /// shows its picture's row.
+    fn nobody_reads() -> LoopView {
+        LoopView {
+            readers: ReaderCount::Known(0),
+            ..running()
+        }
+    }
+
+    #[test]
+    fn the_pass_gives_the_guide_to_the_view_only_when_set() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let rows = [[0_u8; 8]; 2];
+        let covered = PictureFacts::live(PolicyOutput::Covered);
+        preview
+            .texture
+            .upload(&ctx, [2, 2], rows.iter().map(|row| row.as_slice()), covered);
+        let guide = Some(view_model::GUIDE_STRIP_ID);
+        for shown in [false, true, false] {
+            preview.set_guide(shown);
+            let output = preview.output(&nobody_reads(), Liveness::Live, false, Instant::now());
+            assert_eq!(output.view.row, Row::FaceCovered, "{shown}");
+            assert_eq!(output.facts.guide, shown);
+            let strip = output.view.strip().map(view_model::Message::id);
+            assert_eq!(strip, guide.filter(|_| shown), "{shown}");
+            assert_eq!(output.strip_shown, shown);
+            assert_eq!(preview.last_strip_is_guide(), shown);
+            assert!(output.texture.is_some(), "{shown}");
+        }
+        // A pass whose facts read a reader carries no sentence.
+        preview.set_guide(true);
+        let output = preview.output(&running(), Liveness::Live, false, Instant::now());
+        assert!(output.facts.guide);
+        assert_eq!(output.view.row, Row::FaceCovered);
+        assert_eq!(output.view.strip(), None);
+        assert!(!preview.last_strip_is_guide());
+    }
+
+    /// Three passes of a fresh window over a live loop nobody reads, whose
+    /// last composed frame is `composed`: the first draws no picture (the
+    /// first pass keeps none), the second draws a covered one, and the
+    /// third comes after a gap longer than [`STALE_AFTER`], which clears it.
+    /// Each pass's row, and whether it drew a texture.
+    fn reader_less_passes(composed: Option<PolicyOutput>) -> Vec<(Row, bool)> {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let start = Instant::now();
+        let gap = STALE_AFTER + Duration::from_millis(500);
+        let passes = [(1, Duration::ZERO, false), (2, SECOND / 10, true)];
+        let passes = passes.into_iter().chain([(3, SECOND / 10 + gap, false)]);
+        let mut rows = Vec::new();
+        for (composed_frames, since, picture) in passes {
+            let view = LoopView {
+                status: Some(Status {
+                    composed,
+                    composed_frames,
+                    ..status()
+                }),
+                ..nobody_reads()
+            };
+            let now = start + since;
+            let liveness = preview.settle(&view, (now, SystemTime::UNIX_EPOCH + since));
+            if picture {
+                let pixels = [[0_u8; 8]; 2];
+                let covered = PictureFacts::live(PolicyOutput::Covered);
+                let pixels = pixels.iter().map(|row| row.as_slice());
+                preview.texture.upload(&ctx, [2, 2], pixels, covered);
+                preview.picture_loop = Some(view.generation);
+            }
+            let shown = preview.output(&view, liveness, false, now);
+            rows.push((shown.view.row, shown.texture.is_some()));
+        }
+        rows
+    }
+
+    #[test]
+    fn a_reader_less_live_loop_never_reads_resting_across_passes() {
+        let none_composed = reader_less_passes(None);
+        let expected = [
+            (Row::Preparing, false),
+            (Row::FaceCovered, true),
+            (Row::Preparing, false),
+        ];
+        assert_eq!(none_composed, expected);
+        let covered_composed = reader_less_passes(Some(PolicyOutput::Covered));
+        let expected = [
+            (Row::FaceCovered, false),
+            (Row::FaceCovered, true),
+            (Row::FaceCovered, false),
+        ];
+        assert_eq!(covered_composed, expected);
+    }
+
+    /// A source whose every start fails: the keeper of the test below
+    /// starts nothing.
+    struct NoStart;
+
+    impl crate::keeper::LoopSource for NoStart {
+        fn start(
+            &mut self,
+            _: crate::pipeline::Settings,
+        ) -> Result<crate::keeper::Started, StageError> {
+            Err(fatal(Stage::Output))
+        }
+    }
+
+    #[test]
+    fn unseen_facts_never_carry_the_guide() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = Keeper::spawn(Box::new(NoStart), settings).expect("the keeper starts");
+        let mut preview = Preview::new();
+        preview.set_guide(true);
+        let facts = preview.unseen_facts(&keeper, Instant::now());
+        assert!(!facts.guide);
     }
 
     // The face-covered row's strip, through the pass's own clock.

@@ -28,9 +28,13 @@
 #                 and no other file has that hash; no other *.onnx in any case
 #   plist         the host's plist parses; identifier me.netwalk.garim;
 #                 executable Garim; LSMinimumSystemVersion a version without
-#                 leading zeros; CFBundleVersion digits; the host's and each
-#                 extension's plist parse, hold no unexpanded $( and have the
-#                 same CFBundleVersion
+#                 leading zeros; CFBundleVersion one to three integers
+#                 separated by periods; the host's and each extension's plist
+#                 parse, hold no unexpanded $( and have the same CFBundleVersion
+#   version       with --workspace-manifest: CFBundleShortVersionString of the
+#                 host and the extension is the workspace version
+#                 (scripts/workspace-version.sh); with --release also their
+#                 CFBundleVersion
 #   usage         the host's plist's only *UsageDescription key is
 #                 NSCameraUsageDescription, not empty; Contents/Resources
 #                 holds exactly en.lproj and ko.lproj and no InfoPlist.*;
@@ -44,7 +48,8 @@
 #   not-the-tool  the host executable does not load libswiftCore
 #   licences      every file of LICENCES under Contents/Resources/licenses/, not empty
 #
-# usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml> [--minimum report]
+# usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
+#            [--workspace-manifest <Cargo.toml>] [--release] [--minimum report]
 #
 # Every rule runs, also when a file cannot be read; each violation is one
 # line "check-bundle: <rule>: <detail>" on stdout, paths relative to the
@@ -88,19 +93,32 @@ EXECUTABLE=Garim
 # a file from a rule. A component that starts or ends with a space fails too.
 SAFE_NAME='^[A-Za-z0-9._+/ -]*$'
 VERSION='^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){1,2}$'
+BUILD_NUMBER='^[0-9]+(\.[0-9]+){0,2}$'
+scripts=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--minimum report]" >&2
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--release] [--minimum report]" >&2
     exit 64
 }
 
-app="" manifest="" minimum_mode=enforce
+app="" manifest="" workspace_manifest="" release=0 minimum_mode=enforce
 while [[ $# -gt 0 ]]; do
     case $1 in
     --manifest)
         [[ $# -ge 2 ]] || usage
         manifest=$2
         shift 2
+        ;;
+    --workspace-manifest)
+        [[ $# -ge 2 ]] || usage
+        workspace_manifest=$2
+        shift 2
+        ;;
+    # A release bundle: CFBundleVersion is the version string itself
+    # (Config/Version.cmake with GARIM_RELEASE ON).
+    --release)
+        release=1
+        shift
         ;;
     # Reports, instead of failing on, a library built for a newer macOS
     # than the plist declares; for the time between pinning such a library
@@ -121,6 +139,10 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n $app && -d $app ]] || usage
 [[ -n $manifest && -f $manifest ]] || usage
+[[ -z $workspace_manifest || -f $workspace_manifest ]] || usage
+# A release check compares with the workspace version and reports nothing
+# it would otherwise fail on.
+((release == 0)) || [[ -n $workspace_manifest && $minimum_mode == enforce ]] || usage
 
 contents=$app/Contents
 runtime=$contents/Frameworks/libonnxruntime.dylib
@@ -309,7 +331,7 @@ rule_plist() {
     minimum=$(plist_value "$host_plist" LSMinimumSystemVersion)
     [[ $minimum =~ $VERSION ]] || fail plist "LSMinimumSystemVersion '$minimum' is not a version"
     version=$(plist_value "$host_plist" CFBundleVersion)
-    [[ $version =~ ^[0-9]+$ ]] || fail plist "CFBundleVersion '$version' is not a number"
+    [[ $version =~ $BUILD_NUMBER ]] || fail plist "CFBundleVersion '$version' is not one to three integers separated by periods"
     for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
         if ! plist_parses "$plist"; then
             fail plist "$(rel "$plist") is missing or cannot be read"
@@ -323,6 +345,18 @@ rule_plist() {
         fi
         [[ $(plist_value "$plist" CFBundleVersion) == "$version" ]] ||
             fail plist "$(rel "$plist")'s CFBundleVersion differs from the host's ($version)"
+    done
+}
+
+rule_version() {
+    local want plist
+    if [[ -z $workspace_manifest ]]; then note "version: not compared with the workspace (no --workspace-manifest)"; return; fi
+    if ! want=$("$scripts/workspace-version.sh" "$workspace_manifest" 2>&1); then fail version "$want"; return; fi
+    for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
+        [[ $(plist_value "$plist" CFBundleShortVersionString) == "$want" ]] ||
+            fail version "$(rel "$plist")'s CFBundleShortVersionString '$(plist_value "$plist" CFBundleShortVersionString)' is not the workspace version $want"
+        ((release == 0)) || [[ $(plist_value "$plist" CFBundleVersion) == "$want" ]] ||
+            fail version "$(rel "$plist")'s CFBundleVersion is not the workspace version $want (a release bundle)"
     done
 }
 
@@ -577,6 +611,7 @@ rule_layout
 rule_runtime_once
 rule_model_once
 rule_plist
+rule_version
 rule_usage
 rule_arch
 rule_minimum

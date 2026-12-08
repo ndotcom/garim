@@ -66,10 +66,20 @@
 //!   arrival, or granted since), so a reader never starts a loop whose
 //!   request would raise the system's camera prompt with no Garim window
 //!   on screen: ADR-0012's amendment on a reader's demand leaves that to
-//!   the maintainer, and this guard holds until they answer.
+//!   the maintainer, and this guard holds until they answer;
+//! - [`RealSource`] is a [`Gate`]: no part of the camera system (capture,
+//!   reader watch, virtual camera) is made or called until this process's
+//!   driver setup has ended its launch step or the launch-step limit has
+//!   passed; the gate then opens at `start`'s wait or at any gate call
+//!   after it (`readers`, `cameras`) (ADR-0012, amendment of 2026-12-08, "No device call
+//!   before the answer": a process that had listed the devices before its
+//!   request did not see the replaced camera within 10 s). The one
+//!   call before that is the access status read, which that amendment
+//!   names as the measured exception.
 
+use std::cell::{Cell, OnceCell};
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -77,7 +87,9 @@ use garim_capture::{
     Access, Capture, CaptureRequest, DeviceId, ReopenCause, SystemCapture, WhenGone,
 };
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
-use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
+use garim_vcam::{
+    DriverSetupHandle, ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera,
+};
 
 use crate::artwork::{self, BundledArtwork, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
@@ -213,6 +225,144 @@ fn access_of(code: u8) -> Option<Access> {
         .find(|&access| access_code(access) == code)
 }
 
+/// [`AccessHandle::held`]: requests are made at once.
+const HELD_OPEN: u8 = 0;
+/// [`AccessHandle::held`]: its gate has not opened; a request is
+/// remembered, not made.
+const HELD_CLOSED: u8 = 1;
+/// [`AccessHandle::held`]: its gate has not opened, and a request waits
+/// for it.
+const HELD_ASKED: u8 = 2;
+
+/// [`AccessHandle`]'s way to `Capture::request_access`.
+type Asker = Arc<dyn Fn(Box<dyn FnOnce(bool) + Send>) -> Access + Send + Sync>;
+
+/// Camera access as the system has it now, and the one way to ask for it
+/// outside a start ([`Source::access_handle`]). Cheap to clone; holds no
+/// source, and its clones share one wake and one request in flight.
+///
+/// At most one request is in flight: a request is marked in flight until
+/// its answer's callback runs, which relies on the capture's contract that
+/// the callback is called exactly once (`Capture::request_access`).
+#[derive(Clone)]
+pub struct AccessHandle {
+    status: Arc<dyn Fn() -> Access + Send + Sync>,
+    request: Asker,
+    /// The grant count a source's reader guard reads: the source's own,
+    /// or, for a [`Gate`]'s handle, the one its source adopts
+    /// ([`Source::sharing_grants_with`]).
+    grants: Arc<AtomicU64>,
+    in_flight: Arc<AtomicBool>,
+    wake: AnsweredHook,
+    /// Whether a request is made now or when the handle's [`Gate`] opens:
+    /// [`HELD_OPEN`], [`HELD_CLOSED`] or [`HELD_ASKED`]. Asking is not
+    /// exempt from waiting for the driver setup (ADR-0012, amendment of
+    /// 2026-12-08, "No device call before the answer"); only the status
+    /// read is.
+    held: Arc<AtomicU8>,
+}
+
+impl AccessHandle {
+    /// The system's answer now. Never prompts, opens and lists nothing,
+    /// never fails; `Granted` where the system never asks.
+    pub fn status(&self) -> Access {
+        (self.status)()
+    }
+
+    /// Asks the system, at most once per pending question; returns at
+    /// once. Does nothing when the status is already decided or where the
+    /// system never asks. The answer is seen only through
+    /// [`AccessHandle::status`]; the wake ([`AccessHandle::set_wake`]) is
+    /// called once per answer, also when the request finds the question
+    /// answered meanwhile. A grant counts for the source's reader guard
+    /// ([`LoopSource::readers`]); the source's own access state and its
+    /// answered hook ([`Source::on_access_answered`]) are left alone.
+    /// The handle of a [`Gate`] that has not opened yet remembers the
+    /// request and makes it, once, when the gate opens.
+    pub fn request(&self) {
+        if self.status() != Access::Pending {
+            return;
+        }
+        let remembered =
+            self.held
+                .compare_exchange(HELD_CLOSED, HELD_ASKED, Ordering::SeqCst, Ordering::SeqCst);
+        if matches!(remembered, Ok(_) | Err(HELD_ASKED))
+            || self.in_flight.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let grants = Arc::clone(&self.grants);
+        let in_flight = Arc::clone(&self.in_flight);
+        let wake = Arc::clone(&self.wake);
+        let access = (self.request)(Box::new(move |granted| {
+            answered(granted, &grants, &in_flight, &wake);
+        }));
+        // Answered meanwhile: the capture drops the callback unused.
+        if access != Access::Pending {
+            answered(
+                access == Access::Granted,
+                &self.grants,
+                &self.in_flight,
+                &self.wake,
+            );
+        }
+    }
+
+    /// Replaces the hook called after the system's answer to
+    /// [`AccessHandle::request`], from any thread, with no lock of the
+    /// handle held. It must only ask for a repaint. Until set, an answer
+    /// wakes nobody.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+
+    /// From now on a request is remembered until [`AccessHandle::open`].
+    fn hold(&self) {
+        // Only an open handle is closed: a remembered request is kept.
+        let _ =
+            self.held
+                .compare_exchange(HELD_OPEN, HELD_CLOSED, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Requests are made at once again; a remembered one is made now.
+    fn open(&self) {
+        if self.held.swap(HELD_OPEN, Ordering::SeqCst) == HELD_ASKED {
+            self.request();
+        }
+    }
+}
+
+/// A handle that reads and asks through `capture` and counts its grants in
+/// `grants`; requests are made at once until a [`Gate`] holds it.
+fn access_handle_for<C>(capture: C, grants: Arc<AtomicU64>) -> AccessHandle
+where
+    C: Capture + Send + Sync + 'static,
+{
+    let capture = Arc::new(capture);
+    let asker = Arc::clone(&capture);
+    AccessHandle {
+        status: Arc::new(move || capture.access_status()),
+        request: Arc::new(move |on_answer| asker.request_access(on_answer)),
+        grants,
+        in_flight: Arc::default(),
+        wake: Arc::default(),
+        held: Arc::new(AtomicU8::new(HELD_OPEN)),
+    }
+}
+
+/// An answer to [`AccessHandle::request`]: a grant is counted, the request
+/// is no longer in flight, and the wake runs with its lock released.
+fn answered(granted: bool, grants: &AtomicU64, in_flight: &AtomicBool, wake: &AnsweredHook) {
+    if granted {
+        grants.fetch_add(1, Ordering::SeqCst);
+    }
+    in_flight.store(false, Ordering::SeqCst);
+    let wake = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
 impl<C: Capture, M> Source<C, M> {
     /// A source of these parts; opens nothing and loads nothing.
     /// `make_camera` is called with the loop's frame size on the loop's
@@ -274,6 +424,29 @@ impl<C: Capture, M> Source<C, M> {
     /// It must not block. Replaces an earlier hook. Never fails.
     pub fn on_access_answered(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.answered.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// A handle on camera access that outlives the move of this source
+    /// into the keeper: it reads and asks through its own copy of the
+    /// camera system, and its grants count for this source's reader guard
+    /// ([`LoopSource::readers`]). Opens and lists nothing; never fails.
+    pub fn access_handle(&self) -> AccessHandle
+    where
+        C: Clone + Send + Sync + 'static,
+    {
+        access_handle_for(self.capture.clone(), Arc::clone(&self.grants))
+    }
+
+    /// This source counting its grants in `access`'s counter, so that a
+    /// grant through that handle, made before this source existed or after,
+    /// passes its reader guard ([`LoopSource::readers`]) as a grant of its
+    /// own start does. For a source made after its handle ([`Gate`]).
+    /// Cannot fail.
+    pub fn sharing_grants_with(self, access: &AccessHandle) -> Self {
+        Source {
+            grants: Arc::clone(&access.grants),
+            ..self
+        }
     }
 
     /// Asks the camera system for access, on every start, before any device
@@ -398,40 +571,267 @@ impl<C: Capture, M> Source<C, M> {
     }
 }
 
+/// The error of a start when no source can be made: an earlier `make`
+/// panicked, and its panic reached whichever call made the source: the
+/// keeper's (a start, `readers` or `cameras`), which logged it, or, where
+/// the step had already ended, `Gate::from_parts`'s own caller. No later
+/// start can do better.
+const NOT_MADE: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Fatal,
+};
+
+/// The source `main` gives the window. It holds the camera system back
+/// until this process's driver setup has ended its launch step
+/// ([`DriverSetupHandle::launch_step_ended`]), and makes the real source
+/// then: at once where that step has already ended (every system but
+/// macOS), otherwise at the first gate call after it, or in `start`, which
+/// waits for the step up to [`garim_vcam::LAUNCH_STEP_LIMIT`].
+pub struct Gate<S> {
+    setup: DriverSetupHandle,
+    whole_frame_picture: bool,
+    access: AccessHandle,
+    reader_demand: bool,
+    set_demand: fn(&mut S, bool),
+    /// Taken by the one make; `None` after it, also when it panicked.
+    make: Cell<Option<Box<dyn FnOnce() -> S + Send>>>,
+    /// The make has run (or begun and panicked): no start waits again.
+    tried: Cell<bool>,
+    inner: OnceCell<S>,
+    /// The keeper's, kept for a source made after `attach`.
+    retry: Option<RetryHandle>,
+    /// The keeper's, kept for a source made after `set_camera`.
+    camera: CameraChoice,
+}
+
+impl<S: LoopSource> Gate<S> {
+    /// A gate over the source `make` makes. `make` runs at most once, and
+    /// only once `setup` says its launch step has ended: here, at once,
+    /// when it has ended already, otherwise at the first gate call after
+    /// that, or in [`LoopSource::start`] after its wait. `set_demand`
+    /// writes the reader demand into a made source. `access` answers
+    /// [`Gate::access_handle`]; a request through it before the gate opens
+    /// is remembered and made when the gate opens, just before the source
+    /// is made. A panic of `make` reaches the caller of the gate call that
+    /// made it: the keeper, which catches it, or, where the step has
+    /// already ended (Windows, Linux), the caller of `from_parts` itself on
+    /// its own thread (for `RealSource::new`, `main`'s). Every later start
+    /// then fails `Output`,
+    /// `Fatal`.
+    pub fn from_parts(
+        setup: DriverSetupHandle,
+        whole_frame_picture: bool,
+        access: AccessHandle,
+        make: impl FnOnce() -> S + Send + 'static,
+        set_demand: fn(&mut S, bool),
+    ) -> Gate<S> {
+        access.hold();
+        let gate = Gate {
+            setup,
+            whole_frame_picture,
+            access,
+            reader_demand: false,
+            set_demand,
+            make: Cell::new(Some(Box::new(make))),
+            tried: Cell::new(false),
+            inner: OnceCell::new(),
+            retry: None,
+            camera: CameraChoice::Automatic,
+        };
+        gate.opened();
+        gate
+    }
+
+    /// This gate with reader demand `on`, written into the source now if it
+    /// is made, and into the source made later otherwise. Cannot fail.
+    #[must_use]
+    pub fn with_reader_demand(mut self, on: bool) -> Self {
+        self.reader_demand = on;
+        if let Some(inner) = self.inner.get_mut() {
+            (self.set_demand)(inner, on);
+        }
+        self
+    }
+
+    /// Whether the covers can draw the background picture
+    /// ([`Source::has_whole_frame_picture`]), known before the gate opens.
+    /// Never fails.
+    pub fn has_whole_frame_picture(&self) -> bool {
+        self.whole_frame_picture
+    }
+
+    /// The handle on camera access, the same before and after the gate
+    /// opens: its status reads the system at once; a request made before
+    /// the gate opens is made when it opens. Never fails.
+    pub fn access_handle(&self) -> AccessHandle {
+        self.access.clone()
+    }
+
+    /// The process's driver setup, which the window draws its setup guide
+    /// from. Never fails.
+    pub fn driver_setup(&self) -> DriverSetupHandle {
+        self.setup.clone()
+    }
+
+    /// The source, made now if the launch step has ended; `None` before.
+    fn opened(&self) -> Option<&S> {
+        if self.inner.get().is_none() && !self.setup.launch_step_ended() {
+            return None;
+        }
+        self.made()
+    }
+
+    /// The source, made now whatever the step says; `None` only when an
+    /// earlier `make` panicked.
+    fn made(&self) -> Option<&S> {
+        if let Some(inner) = self.inner.get() {
+            return Some(inner);
+        }
+        self.tried.set(true);
+        // Opened before the make, so that a request remembered until now
+        // is made even when the make panics; and the make is taken only
+        // after, so that a request that panics here leaves it for the next
+        // call.
+        self.access.open();
+        let make = self.make.take()?;
+        let mut inner = make();
+        (self.set_demand)(&mut inner, self.reader_demand);
+        if let Some(retry) = &self.retry {
+            inner.attach(retry.clone());
+        }
+        inner.set_camera(&self.camera);
+        Some(self.inner.get_or_init(|| inner))
+    }
+}
+
+impl<S: LoopSource> LoopSource for Gate<S> {
+    /// Before the launch step has ended: waits for it, on the keeper's
+    /// thread, up to the driver's bound, and makes the source whatever the
+    /// wait returned, so a step that never ends delays the first start by
+    /// the bound and never hangs it; once a make has run, panicked or
+    /// not, no start waits again. Then the made source's `start`.
+    ///
+    /// # Errors
+    ///
+    /// The made source's error; `Output`, `Fatal`, when no source can be
+    /// made because an earlier `make` panicked.
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        if !self.tried.get() && !self.setup.launch_step_ended() && !self.setup.wait_launch_step() {
+            tracing::warn!("the launch step ran out; the gate opens");
+        }
+        self.made();
+        self.inner.get_mut().ok_or(NOT_MADE)?.start(settings)
+    }
+
+    /// Kept for a source made later, and handed on to a made one. Makes
+    /// nothing and waits for nothing.
+    fn attach(&mut self, retry: RetryHandle) {
+        self.retry = Some(retry.clone());
+        if let Some(inner) = self.inner.get_mut() {
+            inner.attach(retry);
+        }
+    }
+
+    /// The made source's; `None` before. Never makes it.
+    fn access(&self) -> Option<Access> {
+        self.inner.get().and_then(LoopSource::access)
+    }
+
+    /// The source's, made now if the launch step has ended; `None` before.
+    fn readers(&self) -> Option<ReaderCount> {
+        self.opened()?.readers()
+    }
+
+    /// Stored for a source made later, and handed on to a made one.
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.camera = camera.clone();
+        if let Some(inner) = self.inner.get_mut() {
+            inner.set_camera(camera);
+        }
+    }
+
+    /// The source's, made now if the launch step has ended; `None` before,
+    /// and the keeper lists again only on a new request or a camera's
+    /// arrival.
+    fn cameras(&self) -> Option<Listing> {
+        self.opened()?.cameras()
+    }
+}
+
 /// The source `main` gives the window: this system's camera and virtual
-/// camera.
-pub type RealSource = Source<SystemCapture, fn(FrameSize) -> Result<SystemCamera, StageError>>;
+/// camera behind the driver setup's gate.
+pub type RealSource = Gate<SystemSource>;
+
+/// The real source behind the gate: this system's camera system and
+/// virtual camera.
+type SystemSource = Source<SystemCapture, MakeSystemCamera>;
+
+/// The maker of this system's virtual camera, as a plain function.
+type MakeSystemCamera = fn(FrameSize) -> Result<SystemCamera, StageError>;
 
 impl RealSource {
     /// The source for the runtime library and model at `paths`, or, with
     /// `None`, those of the installation (ADR-0019). Cannot fail: opens no
     /// device and loads no library. Decodes the bundled cover pictures
-    /// once. A failure to find the installation or to decode the pictures
-    /// is kept and met by each start as [`LoopSource::start`] describes.
-    /// Makes the process's reader watch where this system has one
-    /// (`garim_vcam::system_reader_watch`); its loops then read their
-    /// count from it ([`Source::with_reader_watch`]). Call it once per
-    /// process: each call makes, and keeps, another watch. Reader demand is
-    /// off ([`Source::with_reader_demand`] turns it on).
+    /// once, here. Gets this process's driver setup
+    /// (`garim_vcam::system_driver_setup`), so it is for a start with a
+    /// window only. Where that setup's launch step has already ended
+    /// (Windows, Linux) it makes the real source here; on macOS it makes it
+    /// once the step has ended. A failure to find the installation or to
+    /// decode the pictures is kept and met by each start as
+    /// [`LoopSource::start`] describes. Call it once per process: each
+    /// source made keeps another reader watch. Reader demand is off
+    /// ([`Gate::with_reader_demand`] turns it on).
     pub fn new(paths: Option<Paths>) -> RealSource {
-        let paths = paths.map_or_else(install::installed, Ok);
-        let landmarks = paths.as_ref().ok().and_then(install::landmark_source);
-        let detector = paths.map(install::detector_source);
-        let mut source: RealSource = Source::from_parts(
-            SystemCapture,
-            detector,
-            artwork::load(),
-            garim_vcam::system_camera,
-        );
-        source.landmarks = landmarks;
-        match garim_vcam::system_reader_watch() {
-            // One per process, and kept until exit by the watch's own
-            // contract, so leaking loses nothing; it also means the
-            // watch's drop, which can block behind a look, never runs on
-            // the window's or the keeper's thread.
-            Some(watch) => source.with_reader_watch(Box::leak(Box::new(watch))),
-            None => source,
+        let artwork = artwork::load();
+        let whole_frame_picture = artwork.as_ref().is_ok_and(BundledArtwork::has_background);
+        let setup = garim_vcam::system_driver_setup();
+        // The camera system's access status is read, and asked, through a
+        // copy of the unit `SystemCapture`, which opens nothing.
+        let access = access_handle_for(SystemCapture, Arc::default());
+        let (follow, shared) = (setup.clone(), access.clone());
+        Gate::from_parts(
+            setup,
+            whole_frame_picture,
+            access,
+            move || open_real(paths, artwork, &follow, &shared),
+            |source, on| source.reader_demand = on,
+        )
+    }
+}
+
+/// The real source: the detector's and landmarks' files at `paths`, the
+/// decoded `artwork`, the grants of `access`, and the process's reader
+/// watch where this system has one, which `setup` follows from now on.
+fn open_real(
+    paths: Option<Paths>,
+    artwork: Result<BundledArtwork, StageError>,
+    setup: &DriverSetupHandle,
+    access: &AccessHandle,
+) -> SystemSource {
+    let paths = paths.map_or_else(install::installed, Ok);
+    let landmarks = paths.as_ref().ok().and_then(install::landmark_source);
+    let detector = paths.map(install::detector_source);
+    let make_camera: MakeSystemCamera = garim_vcam::system_camera;
+    let mut source = Source::from_parts(SystemCapture, detector, artwork, make_camera)
+        .sharing_grants_with(access);
+    source.landmarks = landmarks;
+    match garim_vcam::system_reader_watch() {
+        // One per process, and kept until exit by the watch's own
+        // contract, so leaking loses nothing; it also means the watch's
+        // drop, which can block behind a look, never runs on the window's
+        // or the keeper's thread.
+        Some(watch) => {
+            let watch: &'static ReaderWatch = Box::leak(Box::new(watch));
+            // Once the launch-step limit has passed (at `start`'s wait or any
+            // gate call after it), the step may not have ended here, against
+            // `follow_watch`'s precondition; accepted: the driver may then
+            // never see the replaced camera listed, which is the truth of
+            // this process.
+            setup.follow_watch(watch);
+            source.with_reader_watch(watch)
         }
+        None => source,
     }
 }
 
@@ -799,7 +1199,12 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{LIMITS, Source, detector_builds};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use garim_capture::Access;
+
+    use super::{AccessHandle, HELD_OPEN, LIMITS, Source, detector_builds};
     use crate::install::YUNET_SHA256;
     use crate::pipeline::{DetectorSource, Limits};
 
@@ -843,6 +1248,59 @@ mod tests {
         let source = source.with_limits(given);
         assert_eq!(source.limits.capture_timeout, given.capture_timeout);
         assert_eq!(source.limits.output_limit, given.output_limit);
+    }
+
+    /// A held handle over a pending question whose asker counts its calls.
+    /// On the first status read, if `open_inside_status`, the handle in
+    /// the returned slot is opened: `open` then lands between `request`'s
+    /// status read and its exchange on `held`.
+    fn held_handle(open_inside_status: bool) -> (Arc<OnceLock<AccessHandle>>, Arc<AtomicUsize>) {
+        let slot: Arc<OnceLock<AccessHandle>> = Arc::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (opener, first) = (Arc::clone(&slot), AtomicBool::new(true));
+        let counter = Arc::clone(&asked);
+        let handle = AccessHandle {
+            status: Arc::new(move || {
+                if open_inside_status
+                    && first.swap(false, Ordering::SeqCst)
+                    && let Some(handle) = opener.get()
+                {
+                    handle.open();
+                }
+                Access::Pending
+            }),
+            request: Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Access::Pending
+            }),
+            grants: Arc::default(),
+            in_flight: Arc::default(),
+            wake: Arc::default(),
+            held: Arc::new(AtomicU8::new(HELD_OPEN)),
+        };
+        handle.hold();
+        let _ = slot.set(handle);
+        (slot, asked)
+    }
+
+    #[test]
+    fn an_open_between_the_status_read_and_the_exchange_leaves_one_request() {
+        let (slot, asked) = held_handle(true);
+        let handle = slot.get().unwrap();
+        // The open inside the status read is the gate's one open.
+        handle.request();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_request_remembered_and_then_opened_is_made_once() {
+        let (slot, asked) = held_handle(false);
+        let handle = slot.get().unwrap();
+        handle.request();
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "remembered");
+        handle.open();
+        handle.open();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// The keeper's test of the same name, over this file: no log call here

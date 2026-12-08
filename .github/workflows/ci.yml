@@ -78,6 +78,11 @@ jobs:
         # No macOS leg: the test job runs clippy there.
         os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
+    # The environment's RUSTFLAGS replaces .cargo/config.toml's target
+    # rustflags, so the Windows legs repeat its +crt-static (the same in the
+    # test job; repo_conventions.rs checks both places).
+    env:
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -127,6 +132,10 @@ jobs:
     # instead of GitHub's default of 360; it covers the camera extension's
     # steps on macOS too.
     timeout-minutes: 30
+    # As in the clippy job: the Windows legs repeat .cargo/config.toml's
+    # +crt-static, which the environment's RUSTFLAGS would otherwise replace.
+    env:
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -203,6 +212,25 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - id: nextest
         run: cargo nextest run --locked --workspace --all-features --profile ci
+      # The host links the C runtime statically (.cargo/config.toml), so the
+      # installer ships no Visual C++ redistributable: the host the nextest
+      # step built (garim-app's tests run CARGO_BIN_EXE_garim-app) must
+      # import none, and the fetched onnxruntime.dll, which does, is the
+      # control that the check can see one. The script's tests run first.
+      # Before them, every pwsh step of ci.yml and release.yml is parsed, so
+      # a script that cannot parse (release.yml's first runs at release
+      # time) fails here on every pull request.
+      - name: the host imports no Visual C++ runtime
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          ./scripts/check_pwsh_blocks_parse.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./scripts/test_check_no_vc_runtime.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not $env:GARIM_ONNXRUNTIME_TEST_LIBRARY) { throw 'GARIM_ONNXRUNTIME_TEST_LIBRARY is not set: the control cannot run' }
+          ./scripts/check_no_vc_runtime.ps1 target\debug\garim-app.exe -MustImport $env:GARIM_ONNXRUNTIME_TEST_LIBRARY
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       # A release build is the only one that makes the process not dumpable
       # (ADR-0018), and no other job runs tests in that profile.
       - if: matrix.os == 'ubuntu-24.04'
@@ -399,6 +427,27 @@ jobs:
           }
           if ($measured.Counts['telemetry'] -gt 0) { throw 'ONNX Runtime emitted telemetry events with the switches set' }
           if ($measured.Counts['logging'] -eq 0) { throw 'the logging control captured no event, so the trace proves nothing' }
+
+          # The host itself, linked with the static C runtime beside ONNX
+          # Runtime's dynamic one: its self-check loads the library and builds
+          # the detector and the landmarker in a child pwsh without the two
+          # switches, so only main's own set_var can have set them (the loader
+          # refuses otherwise, garim_vision::runtime).
+          $hostExe = 'target\debug\garim-app.exe'
+          if (-not (Test-Path $hostExe)) { throw "no ${hostExe}: the nextest step was expected to build it" }
+          $hostRun = Measure-Trace 'host' {
+            pwsh -NoProfile -NonInteractive -Command {
+              Remove-Item Env:ORT_DISABLE_TELEMETRY, Env:ORT_RUNNING_UNIT_TESTS -ErrorAction SilentlyContinue
+              & $args[0] --self-check --onnxruntime $args[1] --model models\yunet\face_detection_yunet_2023mar.onnx --landmark-model models\face_landmarks_detector\face_landmarks_detector.onnx 2>&1 | ForEach-Object { "$_" }
+              exit $LASTEXITCODE
+            } -args $hostExe, $lib
+          }
+          $hostLog = $hostRun.Output -join "`n"
+          if ($hostRun.Exit -ne 0 -or -not $hostLog.Contains('self-check: runtime loaded and detector ready') -or -not $hostLog.Contains('self-check: landmarker ready')) {
+            throw "the host's self-check failed or did not build the detector and the landmarker: exit $($hostRun.Exit)"
+          }
+          if ($hostRun.Counts['telemetry'] -gt 0) { throw "ONNX Runtime emitted telemetry events in the host, with only main's switches" }
+          if ($hostRun.Counts['logging'] -eq 0) { throw "the logging control captured no event in the host's run, so the trace proves nothing" }
       # Spike S1, macOS only: the camera extension and its container app,
       # built unsigned with warnings as errors, the test-picture tests, and
       # swift-format. They come after the Rust steps, which keep the image's
@@ -420,6 +469,14 @@ jobs:
         run: >-
           xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -scheme TestPicture
           CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
+      # The shipped extension links no feeder picture, block code, counters,
+      # delay statistics or test picture (demangled symbols; the script's
+      # control first fails on main's symbol list).
+      - name: extension symbols
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.extension.outcome == 'success' }}
+        run: >-
+          platform/macos/scripts/tests/extension-symbols-test.sh
+          platform/macos/build/Release/me.netwalk.garim.camera-extension.systemextension/Contents/MacOS/me.netwalk.garim.camera-extension
       # The host bundle (ADR-0019), macOS only: GarimHostBundle assembles
       # platform/macos/build/HostBundle/Garim.app from the debug host the
       # nextest step built, the ONNX Runtime fetched above and the extension
@@ -431,9 +488,19 @@ jobs:
       # which comes with the release workflow. The bundle is unsigned and
       # holds a debug host built with test features: it is never uploaded
       # as an artifact.
-      - name: check-bundle tests
+      # Every test script of the macOS scripts runs here without being listed:
+      # a new `*-test.sh` is checked by the pull request that adds it. A script
+      # in this loop takes no argument and nothing from an earlier step, uses
+      # no network, and writes only under $TMPDIR; one that needs more gets a
+      # step of its own (with an `if:` on what it depends on) and is skipped
+      # in run-all.sh by a `case` line added with it. Every script runs with
+      # no standard input; the step fails at the end if any failed, and when
+      # none is found. A script that prints `::error::` while exiting 0
+      # annotates the run but does not fail it.
+      - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: platform/macos/scripts/tests/check-bundle-test.sh
+        timeout-minutes: 10
+        run: platform/macos/scripts/tests/run-all.sh
       # Cargo builds a package's binaries for its integration tests
       # (garim-app's tests run CARGO_BIN_EXE_garim-app), so the nextest step
       # left the host at target/debug/garim-app, with the workspace's
@@ -477,7 +544,7 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: >-
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
-          --manifest models/MANIFEST.toml
+          --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml
       # Loads ONNX Runtime and the models from the bundle's own places and
       # builds the detector and the landmarker; no camera, no window, no
       # lock. The telemetry switches are in the workflow's env (and main sets

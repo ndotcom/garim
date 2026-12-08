@@ -852,3 +852,65 @@ fn no_product_code_compares_or_orders_by_a_pose() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+/// The lines of a repository file, with CRLF read as LF (Windows runners
+/// check out CRLF).
+fn repo_lines(path: &str) -> std::io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path),
+    )?;
+    Ok(text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The lines of the block that starts at the line equal to `header` and
+/// ends before the next line that `ends` accepts; empty when no line is
+/// `header`.
+fn block<'a>(lines: &'a [String], header: &str, ends: impl Fn(&str) -> bool) -> &'a [String] {
+    let Some(start) = lines.iter().position(|l| l.trim_end() == header) else {
+        return &[];
+    };
+    let rest = &lines[start + 1..];
+    let end = rest.iter().position(|l| ends(l)).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+const CRT_STATIC: &str = r#"rustflags = ["-C", "target-feature=+crt-static"]"#;
+
+/// The Windows host links the C runtime statically (`.cargo/config.toml`),
+/// and because an environment `RUSTFLAGS` replaces the configuration's
+/// flags, ci.yml's Windows legs of `clippy` and `test` repeat the flag in
+/// their job-level `RUSTFLAGS`, so CI tests what is shipped.
+#[test]
+fn windows_builds_link_the_c_runtime_statically_in_config_and_ci()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = repo_lines(".cargo/config.toml")?;
+    for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let table = block(&config, &format!("[target.{triple}]"), |l| {
+            l.starts_with('[')
+        });
+        assert!(
+            table.iter().any(|l| l.trim() == CRT_STATIC),
+            "[target.{triple}] in .cargo/config.toml lacks `{CRT_STATIC}`"
+        );
+    }
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    // A job ends at the next line indented by exactly two spaces.
+    let next_job = |l: &str| l.starts_with("  ") && !l.starts_with("   ") && !l.trim().is_empty();
+    for job in ["clippy", "test"] {
+        let lines = block(&ci, &format!("  {job}:"), next_job);
+        // Six spaces: the job's own `env`, not a step's.
+        let flags = lines.iter().find(|l| l.starts_with("      RUSTFLAGS: "));
+        assert!(
+            flags.is_some_and(|l| l.contains("startsWith(matrix.os, 'windows')")
+                && l.contains("-D warnings -C target-feature=+crt-static")),
+            "ci.yml's job {job} has no job-level RUSTFLAGS with +crt-static for Windows: {flags:?}"
+        );
+    }
+    Ok(())
+}

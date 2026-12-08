@@ -24,7 +24,7 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Eleven exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Thirteen exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
   2026-12-02 on their word to proceed; the seventh approved on
@@ -32,8 +32,9 @@ paths:
   they were asked about; the ninth on 2026-12-04, with the second start
   that asks the first instance to show its window; the tenth on
   2026-12-04, with the log's destination on Windows; the eleventh on
-  2026-12-04, the Windows half of that second start; the wording of the
-  last seven to be reviewed by them):
+  2026-12-04, the Windows half of that second start; the twelfth and
+  the thirteenth on 2026-12-08 ("응"); the wording of the last nine to
+  be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -50,15 +51,19 @@ paths:
   call with the "open" verb through `windows-sys`, with the COM
   initialise and uninitialise calls around it, on a short-lived thread
   of its own, for an address from a closed list of constants in the
-  binary (the camera-privacy settings page, the homepage, `mailto:` the
-  e-mail address) and never one built from input or read from a file
-  (issue #220); and the same module may tell the user that the window
-  cannot be opened: one `MessageBoxW` call through `windows-sys`, on the
-  main thread, once, when the drawing surface cannot be made, with a
-  title and a text that are fixed strings from the translations (nothing
-  is formatted into them), after which the process exits as it did
-  (issue #262); and only after two read-only calls have said that the
-  process's window station is visible (`GetProcessWindowStation`, then
+  binary (the camera-privacy settings page, the System Settings pane of
+  the camera extension's switch, the homepage, `mailto:` the e-mail
+  address, the GitHub releases page
+  `https://github.com/ndotcom/garim/releases/latest`; the second and the
+  last added on the maintainer's word of 2026-12-08, "응", ADR-0007) and
+  never one built from input or read from a file (issue #220); and the
+  same module may tell the user that the window cannot be opened: one
+  `MessageBoxW` call through `windows-sys`, on the main thread, once,
+  when the drawing surface cannot be made, with a title and a text that
+  are fixed strings from the translations (nothing is formatted into
+  them), after which the process exits as it did (issue #262); and only
+  after two read-only calls have said that the process's window station
+  is visible (`GetProcessWindowStation`, then
   `GetUserObjectInformationW` with `UOI_FLAGS`, the bit `WSF_VISIBLE`):
   when the query fails or the bit is clear no box is shown, so a process
   with no desktop anyone sees (a service session, an SSH log-in) never
@@ -124,7 +129,17 @@ paths:
   standard library's owned handle once (`from_raw_handle`), which closes
   it. Nothing is read from the event and nothing but the signal passes
   through it. Windows-only tests make, set and wait on events, and make
-  one mutex, under names of their own (ADR-0010).
+  one mutex, under names of their own (ADR-0010). And `garim-app`'s
+  module `harden` may, on Windows, load the ONNX Runtime library once
+  per process so that its own imports are looked for only beside it and
+  in the system directory: one `LoadLibraryExW` call through
+  `windows-sys` with the flags
+  `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`, for
+  the path `garim-vision`'s initialising function hands it after that
+  function's own checks (ADR-0007) and from nowhere else; the handle is
+  kept and never freed. And the same module may, on Windows, remove the
+  current directory from the process's library search at start-up: one
+  `SetDllDirectoryW` call with an empty string.
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.

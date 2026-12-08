@@ -166,9 +166,10 @@ type CameraSlot = Arc<Mutex<Option<garim_capture::fake::FakeCamera>>>;
 type DriverSlot = Arc<Mutex<Option<garim_vcam::fake::FakeDriver>>>;
 
 /// A loop whose signals report the reader count in the shared cell, whose
-/// detector never finds a face, and whose capture clock reads `clock`
+/// detector finds what `found` says, and whose capture clock reads `clock`
 /// milliseconds. Frames arrive only when a test delivers them.
 struct ReadingSource {
+    found: Found,
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
     driver: DriverSlot,
@@ -239,11 +240,54 @@ impl LoopSignals for CountSignals {
     }
 }
 
-struct NoFaces;
+/// What a [`ReadingSource`]'s detector finds in every frame.
+#[derive(Clone)]
+enum Found {
+    /// No face.
+    NoFaces,
+    /// One face, fixed in the frame's middle. The mask hold is off in
+    /// these tests (`UserSettings::pipeline` sets `mask_hold: false`), so
+    /// no style asks for landmarks and the landmarker is never asked for;
+    /// `landmarker_asked` is set if it is all the same.
+    OneFace { landmarker_asked: Arc<AtomicBool> },
+}
 
-impl Detect for NoFaces {
+impl Found {
+    /// A detector that finds what `self` says.
+    fn detector(&self) -> Faces {
+        match self {
+            Found::NoFaces => Faces(Vec::new()),
+            Found::OneFace { .. } => Faces(vec![face_in_the_middle()]),
+        }
+    }
+}
+
+/// One detection in the middle of a [`loop_size`] frame, as the scripted
+/// detector of the inference tests builds one.
+fn face_in_the_middle() -> Detection {
+    let rect = garim_core::PixelRect {
+        x: 26,
+        y: 12,
+        width: 12,
+        height: 12,
+    };
+    let centre = garim_core::LandmarkPoint { x: 32, y: 18 };
+    let landmarks = garim_core::FaceLandmarks {
+        right_eye: centre,
+        left_eye: centre,
+        nose_tip: centre,
+        mouth_right: centre,
+        mouth_left: centre,
+    };
+    Detection::new(rect, 0.9, landmarks).expect("a detection")
+}
+
+/// A detector that returns the same faces for every frame.
+struct Faces(Vec<Detection>);
+
+impl Detect for Faces {
     fn detect(&mut self, _: &Frame<'_>) -> Result<&[Detection], StageError> {
-        Ok(&[])
+        Ok(&self.0)
     }
 }
 
@@ -284,6 +328,11 @@ impl ReadingSource {
         let receiver = receivers.pop().ok_or(FATAL)?;
         let clock = Arc::clone(&self.clock);
         let driver = Arc::clone(&self.driver);
+        let found = self.found.clone();
+        let asked = match &self.found {
+            Found::NoFaces => None,
+            Found::OneFace { landmarker_asked } => Some(Arc::clone(landmarker_asked)),
+        };
         let pipeline = Pipeline::start(
             receiver,
             loop_size(),
@@ -298,9 +347,14 @@ impl ReadingSource {
                 *driver.lock().map_err(|_| FATAL)? = Some(made.driver());
                 Ok(made)
             },
-            || Ok(NoFaces),
+            move || Ok(found.detector()),
             // The hold is off in these tests, so this is never called.
-            || -> Result<garim_vision::Landmarker, StageError> { Err(FATAL) },
+            move || -> Result<garim_vision::Landmarker, StageError> {
+                if let Some(asked) = &asked {
+                    asked.store(true, Ordering::SeqCst);
+                }
+                Err(FATAL)
+            },
             pipeline::MaskReady::dental(),
             |_| Ok(Grey),
             settings,
@@ -344,6 +398,7 @@ impl crate::keeper::LoopSource for Demanding {
 fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
     let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
     let source = Box::new(Demanding(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: CameraSlot::default(),
         driver: DriverSlot::default(),
@@ -459,11 +514,22 @@ fn reading_source(
     readers: ReaderCount,
     keep_unknown: bool,
 ) -> Reading {
+    reading_finding(settings, readers, keep_unknown, Found::NoFaces)
+}
+
+/// As [`reading_source`], with a detector that finds what `found` says.
+fn reading_finding(
+    settings: pipeline::Settings,
+    readers: ReaderCount,
+    keep_unknown: bool,
+    found: Found,
+) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
     let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(ReadingSource {
+        found,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -744,6 +810,8 @@ fn the_window_installs_the_theme_its_parts_carry() {
             save_path: None,
             fallback_theme: theme,
             whole_frame_picture: false,
+            guide: crate::settings::Guide::Done,
+            access: CameraAccess::granted(),
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -830,6 +898,7 @@ fn covered_facts() -> Facts {
         chosen_camera_not_found: false,
         camera_outdated: false,
         mask_note: None,
+        guide: false,
     }
 }
 
@@ -2811,6 +2880,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(Demanding(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -2876,6 +2946,7 @@ fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(Demanding(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -5959,6 +6030,7 @@ fn scripted_with(
     let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let loops = ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -6729,7 +6801,7 @@ fn unseen_facts_carry_a_silent_camera() {
         .preview
         .unseen_facts(&rig.run.app.keeper, Instant::now());
     assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
-    let shown = crate::view_model::tray::tray_view(&facts, false);
+    let shown = crate::view_model::tray::tray_view(&facts, false, None);
     assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
@@ -6745,7 +6817,7 @@ fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
         .preview
         .unseen_facts(&rig.run.app.keeper, Instant::now());
     assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
-    let shown = crate::view_model::tray::tray_view(&facts, false);
+    let shown = crate::view_model::tray::tray_view(&facts, false, None);
     assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
@@ -7171,6 +7243,7 @@ fn reading_on_settings(started_on: CameraChoice) -> Reading {
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(Listed(ReadingSource {
+        found: Found::NoFaces,
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         driver: Arc::clone(&driver),
@@ -7621,4 +7694,1382 @@ fn the_settings_button_is_the_first_tab_stop_after_the_bar() {
         "the bar is not first: {order:?}"
     );
     assert_eq!(order.get(1), Some(&name), "{order:?}");
+}
+
+// The guide's sentence in the preview's strip.
+
+use crate::settings::{Guide, load_guide};
+use crate::view_model::GUIDE_STRIP_ID;
+
+/// `run`'s app with the guide pending, saving to `path`.
+fn guided(mut run: Reading, path: Option<std::path::PathBuf>) -> Reading {
+    run.app.saved = Saved::new(UserSettings::default(), CameraChoice::Automatic, path);
+    run.app.guide = GuideState::from(Guide::Pending);
+    assert!(run.app.guide.shown());
+    run
+}
+
+/// A shown window on a live loop nobody reads whose detector finds one
+/// face, under a style that asks for no landmarks (mosaic, with the hold
+/// off); and the flag its landmarker factory sets if it is ever asked.
+fn one_face_unread() -> (Reading, Arc<AtomicBool>) {
+    let asked = Arc::new(AtomicBool::new(false));
+    let found = Found::OneFace {
+        landmarker_asked: Arc::clone(&asked),
+    };
+    let mosaic = styled(CoverStyle::Mosaic).pipeline(false);
+    assert!(!mosaic.render.mask_hold, "the premise: no landmarks");
+    let run = reading_finding(mosaic, ReaderCount::Known(0), false, found);
+    (run, asked)
+}
+
+/// [`one_face_unread`] with the guide pending and saving to `path`.
+fn guided_covered(path: Option<std::path::PathBuf>) -> Reading {
+    guided(one_face_unread().0, path)
+}
+
+/// Whether `tree` paints a picture of the preview: a texture other than
+/// the fonts' is drawn, and the window holds the picture.
+fn picture_drawn(app: &App, tree: &Tree) -> bool {
+    fn paints(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(paints),
+            egui::Shape::Rect(rect) => rect
+                .brush
+                .as_ref()
+                .is_some_and(|brush| brush.fill_texture_id != egui::TextureId::default()),
+            _ => false,
+        }
+    }
+    app.preview.picture_policy().is_some() && tree.shapes.iter().any(|c| paints(&c.shape))
+}
+
+/// Whether `tree` reads 얼굴 가리는 중 over a drawn picture.
+fn covered_and_drawn(app: &App, tree: &Tree) -> bool {
+    badge_of(tree) == Some(app.strings.label("state-badge-face-covered"))
+        && picture_drawn(app, tree)
+}
+
+/// Whether `tree` draws the guide's sentence over a covered picture.
+fn guide_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_guide(app, tree)
+}
+
+/// Delivers a frame to the running loop and draws a pass once a frame
+/// composed after it is seen, until a pass draws a tree that meets
+/// `until`; that tree. While no camera is open (a loop starting again),
+/// a pass is drawn and the keeper's turn awaited instead.
+fn drawn_delivering(run: &mut Reading, until: impl Fn(&App, &Tree) -> bool) -> Tree {
+    let composed = |view: &crate::keeper::LoopView| {
+        view.status
+            .as_ref()
+            .map_or(0, |status| status.composed_frames)
+    };
+    for _ in 0..100 {
+        let before = composed(&run.app.keeper.view());
+        if delivered_if_open(run) {
+            // A loop that stops meanwhile composes nothing more: the pass
+            // below then shows what it shows, and the next round goes on.
+            let _ = run
+                .app
+                .keeper
+                .wait_for_view(|view| composed(view) > before, 100);
+        } else {
+            assert!(run.app.keeper.wait_for_turn(GUARD));
+        }
+        let tree = pass_of(&run.ctx, &mut run.app);
+        if until(&run.app, &tree) {
+            return tree;
+        }
+    }
+    panic!("no pass drew what was waited for");
+}
+
+/// Delivers the next frame, 300 ms after the last, to the loop's camera if
+/// one is open, under the slot's lock so that a loop closing meanwhile is
+/// not delivered to; whether it was.
+fn delivered_if_open(run: &Reading) -> bool {
+    let mut slot = run.camera.lock().expect("the camera slot");
+    let Some(camera) = slot.as_mut() else {
+        return false;
+    };
+    let millis = run.clock.load(Ordering::SeqCst) + 300;
+    run.clock.fetch_max(millis, Ordering::SeqCst);
+    let picture = FakePicture::marker(Layout::Bgra, loop_size());
+    camera.deliver(&picture.picture(), at(millis));
+    true
+}
+
+/// Whether `tree` holds the guide's sentence.
+fn has_guide(app: &App, tree: &Tree) -> bool {
+    tree.texts().contains(&app.strings.label(GUIDE_STRIP_ID))
+}
+
+/// Drawn passes until one draws a tree that meets `until`; that tree.
+fn drawn_until(run: &mut Reading, until: impl Fn(&App, &Tree) -> bool) -> Tree {
+    for _ in 0..100 {
+        let tree = pass_of(&run.ctx, &mut run.app);
+        if until(&run.app, &tree) {
+            return tree;
+        }
+        assert!(run.app.keeper.wait_for_turn(GUARD));
+    }
+    panic!("no pass drew what was waited for");
+}
+
+/// Frames delivered and passes drawn until one reads 얼굴 가리는 중 over a
+/// drawn picture; that tree. Needs a [`Found::OneFace`] rig.
+fn drawn_covered(run: &mut Reading) -> Tree {
+    drawn_delivering(run, covered_and_drawn)
+}
+
+/// Whether the first pass that reads 얼굴 가리는 중 over a drawn picture
+/// draws the guide's sentence.
+fn guide_on_covered(run: &mut Reading) -> bool {
+    let tree = drawn_covered(run);
+    has_guide(&run.app, &tree)
+}
+
+/// The centre of the strip's close button in `tree`.
+fn close_button(app: &App, tree: &Tree) -> Pos2 {
+    let close = app.strings.label(STRIP_CLOSE_ID);
+    bounds(tree.named(&close).expect("no close button")).center()
+}
+
+/// The keys of the settings file at `path`, each with its text value.
+fn stored_keys(path: &Path) -> Vec<(String, Option<String>)> {
+    let table: toml::Table = fs::read_to_string(path)
+        .expect("the file")
+        .parse()
+        .expect("TOML");
+    table
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_str().map(str::to_owned)))
+        .collect()
+}
+
+fn only_guide_done() -> Vec<(String, Option<String>)> {
+    vec![("guide".to_owned(), Some("done".to_owned()))]
+}
+
+#[test]
+fn the_guide_sentence_is_drawn_on_a_covered_window_and_the_controls_stay() {
+    let (run, asked) = one_face_unread();
+    let mut run = guided(run, None);
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    let mask = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioButton && node.label() == Some("Mask"));
+    assert!(mask.is_some(), "the controls went");
+}
+
+/// A detector that finds no face, nobody reading, the guide pending: the
+/// window shows its picture under 얼굴을 찾는 중 with the face-lost setting's
+/// own sentence, and no guide.
+#[test]
+fn a_face_not_found_window_shows_its_own_strip_and_no_guide() {
+    let mut run = guided(reading_counted(settings(), ReaderCount::Known(0)), None);
+    let looking = run.app.strings.label("state-badge-looking-for-face");
+    let tree = drawn_delivering(&mut run, |app, tree| {
+        badge_of(tree).as_ref() == Some(&looking) && picture_drawn(app, tree)
+    });
+    let blurred = run.app.strings.label("state-strip-face-lost-blurred");
+    assert!(tree.texts().contains(&blurred), "{:?}", tree.texts());
+    assert!(!has_guide(&run.app, &tree));
+}
+
+/// The window reads 얼굴 가리는 중 over its own picture, and the tray, which
+/// says what is sent to others, rests: nobody reads Garim Camera.
+#[test]
+fn a_shown_reader_less_covered_window_rests_in_the_tray() {
+    let (mut run, asked) = one_face_unread();
+    drawn_covered(&mut run);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+    let resting = run.app.strings.label("state-badge-resting");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+}
+
+#[test]
+fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
+    let scratch = Scratch::new("guide-closed");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    // The pass that takes the click drew the strip before it; the next
+    // draws none.
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_guide(&run.app, &tree));
+    assert!(!guide_on_covered(&mut run));
+    // Hidden and shown again.
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    run.app.show_window(&run.ctx);
+    assert!(!guide_on_covered(&mut run));
+    // A round trip through Settings.
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    assert!(!guide_on_covered(&mut run));
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(!path.exists(), "the close was written");
+    // The next run on the same file shows it again.
+    run.app.guide = GuideState::from(load_guide(&path));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+}
+
+/// The app's own state keeps the close from acting under a dialog: egui
+/// blocks a modal's underlay only from the pass after the one that opened
+/// it. The dialog is set by hand for the pass that releases the click,
+/// which runs `draw` alone so that nothing else closes it.
+#[test]
+fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
+    let mut run = guided_covered(None);
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let release = |run: &mut Reading, refused: bool| {
+        frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+            run.app.both(ui)
+        });
+        frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+        if refused {
+            run.app.refusal = Some(Refusal {
+                text: String::new(),
+                focus_pending: false,
+            });
+        }
+        frame(&run.ctx, vec![button(false)], |ui| {
+            run.app.draw(ui, now());
+        });
+        assert_eq!(run.app.refusal.is_some(), refused, "the premise");
+        run.app.refusal = None;
+    };
+    release(&mut run, true);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(has_guide(&run.app, &tree), "closed under the dialog");
+    // The control: the same click with no dialog closes it.
+    release(&mut run, false);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_guide(&run.app, &tree), "the click did not reach it");
+}
+
+#[test]
+fn a_reader_seen_ends_the_guide_and_writes_only_that_key() {
+    let scratch = Scratch::new("guide-done");
+    let path = scratch.file();
+    assert!(!path.exists());
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    run.readers(ReaderCount::Known(1));
+    // Every pass from the one whose facts read the reader carries none.
+    for _ in 0..5 {
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(!has_guide(&run.app, &tree));
+        assert!(run.app.keeper.wait_for_turn(GUARD));
+    }
+    assert!(run.app.guide.done && !run.app.guide.owed);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    run.readers(ReaderCount::Known(0));
+    assert!(!guide_on_covered(&mut run));
+    // A new run from that file never shows it.
+    assert_eq!(load_guide(&path), Guide::Done);
+    run.app.guide = GuideState::from(load_guide(&path));
+    assert!(!run.app.guide.shown());
+    assert!(!guide_on_covered(&mut run));
+}
+
+#[test]
+fn a_reader_seen_while_hidden_ends_the_guide() {
+    let scratch = Scratch::new("guide-hidden");
+    let path = scratch.file();
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    app.saved = Saved::new(
+        UserSettings::default(),
+        CameraChoice::Automatic,
+        Some(path.clone()),
+    );
+    app.guide = GuideState::from(Guide::Pending);
+    app.hidden = true;
+    logic(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(!app.guide.done, "ended before any reader");
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    for _ in 0..5 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(app.keeper.view().readers, ReaderCount::Known(1));
+    assert!(app.guide.done);
+    assert_eq!(stored_keys(&path), only_guide_done());
+}
+
+#[test]
+fn a_reader_seen_on_settings_ends_the_guide() {
+    let scratch = Scratch::new("guide-settings");
+    let path = scratch.file();
+    let ctx = themed();
+    // A source that reports its count with no loop: Settings asks for none.
+    let (mut app, count) = demanding_app();
+    app.saved = Saved::new(
+        UserSettings::default(),
+        CameraChoice::Automatic,
+        Some(path.clone()),
+    );
+    app.guide = GuideState::from(Guide::Pending);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    assert!(!app.guide.done, "ended before any reader");
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    let seen = app
+        .keeper
+        .wait_for_view(|view| view.readers == ReaderCount::Known(1), 100);
+    assert!(seen.is_some(), "the count was not seen");
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(app.guide.done);
+    assert_eq!(stored_keys(&path), only_guide_done());
+}
+
+#[test]
+fn a_reader_seen_after_the_close_still_writes_done() {
+    let scratch = Scratch::new("guide-closed-then-seen");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.guide.closed && !run.app.guide.done);
+    assert!(!path.exists());
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.done);
+    assert_eq!(stored_keys(&path), only_guide_done());
+}
+
+#[test]
+fn a_reader_seen_with_no_save_path_ends_the_guide_for_the_run() {
+    let mut run = guided_covered(None);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.done && !run.app.guide.owed);
+    run.readers(ReaderCount::Known(0));
+    assert!(!guide_on_covered(&mut run));
+}
+
+/// The failure here is the unreadable file: `block` puts a directory at the
+/// settings path, and the guide's write refuses to replace a file it cannot
+/// read (`InvalidData`) before it tries to write.
+#[test]
+fn after_a_failed_guide_write_ten_seconds_of_passes_make_no_attempt_and_no_log() {
+    let scratch = Scratch::new("guide-failed");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    let warned = warnings_during(|| {
+        pass_of(&run.ctx, &mut run.app);
+    });
+    assert_eq!(warned, 1);
+    assert!(run.app.guide.done && run.app.guide.owed);
+    // Were anything tried now, it would succeed and leave a file.
+    unblock(&path);
+    let start = Instant::now();
+    let warned = warnings_during(|| {
+        for millis in (0..=10_000).step_by(100) {
+            let at = start + Duration::from_millis(millis);
+            logic_at(&run.ctx, &mut run.app, Some(true), at);
+        }
+        for _ in 0..5 {
+            pass_of(&run.ctx, &mut run.app);
+        }
+    });
+    assert_eq!(warned, 0);
+    assert!(!path.exists(), "tried again");
+    assert!(run.app.guide.owed);
+}
+
+/// The failure here is the unreadable file (`block`, as above); a write
+/// that cannot be made is
+/// `a_guide_write_that_cannot_be_made_is_tried_again_when_the_window_hides`.
+#[test]
+fn a_failed_guide_write_is_tried_again_when_the_window_hides() {
+    let scratch = Scratch::new("guide-retried");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.owed);
+    unblock(&path);
+    for _ in 0..5 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(!path.exists(), "tried before the hide");
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    assert!(!run.app.guide.owed);
+    // Nothing more is owed: the file is not written again.
+    fs::remove_file(&path).expect("the file");
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(!path.exists(), "written again at exit");
+}
+
+/// Sets the mode of the scratch directory `dir`.
+#[cfg(unix)]
+fn set_dir_mode(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("the mode");
+}
+
+/// The failure here is a write that cannot be made: the file's directory
+/// is read-only, so no temp file can be created there.
+#[cfg(unix)]
+#[test]
+fn a_guide_write_that_cannot_be_made_is_tried_again_when_the_window_hides() {
+    let scratch = Scratch::new("guide-read-only-dir");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    set_dir_mode(&scratch.0, 0o555);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    let owed = run.app.guide.owed;
+    set_dir_mode(&scratch.0, 0o755);
+    assert!(owed, "the write was made");
+    for _ in 0..5 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(!path.exists(), "tried before the hide");
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    assert!(!run.app.guide.owed);
+    // Nothing more is owed: the file is not written again.
+    fs::remove_file(&path).expect("the file");
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(!path.exists(), "written again at exit");
+}
+
+/// A write still owed is tried at exit even when the window was never
+/// hidden.
+#[test]
+fn a_guide_write_owed_is_tried_at_exit_without_a_hide() {
+    let scratch = Scratch::new("guide-exit");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.owed);
+    unblock(&path);
+    assert!(!run.app.hidden);
+    eframe::App::on_exit(&mut run.app, None);
+    assert_eq!(stored_keys(&path), only_guide_done());
+    assert!(!run.app.guide.owed);
+}
+
+/// While the write keeps failing, each hide tries it again, and only the
+/// first failure of the run is logged.
+#[test]
+fn hiding_twice_with_a_failing_guide_write_logs_once() {
+    let scratch = Scratch::new("guide-hide-twice");
+    let path = scratch.file();
+    let mut run = guided_covered(Some(path.clone()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    block(&path);
+    run.readers(ReaderCount::Known(1));
+    let warned = warnings_during(|| {
+        pass_of(&run.ctx, &mut run.app);
+    });
+    assert_eq!(warned, 1);
+    let warned = warnings_during(|| {
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden);
+        run.app.show_window(&run.ctx);
+        pass_of(&run.ctx, &mut run.app);
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden);
+        eframe::App::on_exit(&mut run.app, None);
+    });
+    assert_eq!(warned, 0);
+    assert!(path.is_dir(), "the file was written");
+    assert!(run.app.guide.owed);
+    unblock(&path);
+}
+
+#[test]
+fn an_unknown_count_all_run_keeps_the_guide_and_writes_nothing() {
+    let scratch = Scratch::new("guide-unknown");
+    let path = scratch.file();
+    let run = reading_source(settings(), ReaderCount::Unknown, false);
+    let mut run = guided(run, Some(path.clone()));
+    for _ in 0..10 {
+        pass_of(&run.ctx, &mut run.app);
+        assert!(run.app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(run.app.keeper.view().readers, ReaderCount::Unknown);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    eframe::App::on_exit(&mut run.app, None);
+    assert!(run.app.guide.shown());
+    assert!(!path.exists());
+}
+
+#[test]
+fn ending_the_guide_sends_no_settings_to_the_keeper_and_changes_no_demand() {
+    let scratch = Scratch::new("guide-keeper");
+    let mut run = guided_covered(Some(scratch.file()));
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    run.readers(ReaderCount::Known(1));
+    let before = run.app.keeper.view();
+    let wanted = run.app.wanted(Some(true));
+    let starts = run.app.reader_starts_sent;
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.guide.done, "the premise");
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let after = run.app.keeper.view();
+    assert_eq!(after.generation, before.generation, "a new start");
+    assert_eq!(after.phase, crate::keeper::Phase::Running);
+    assert_eq!(run.app.wanted(Some(true)), wanted);
+    assert_eq!(run.app.reader_starts_sent, starts);
+    assert!(!run.app.saved.unsaved && run.app.saved.due.is_none());
+}
+
+/// Signals that report the shared count, and the session as another
+/// program's until `owner` is set.
+struct SessionSignals(Arc<Mutex<ReaderCount>>, Arc<AtomicBool>);
+
+impl LoopSignals for SessionSignals {
+    fn readers(&self) -> ReaderCount {
+        *self.0.lock().expect("the count")
+    }
+
+    fn session(&self) -> SessionState {
+        if self.1.load(Ordering::SeqCst) {
+            SessionState::Owner
+        } else {
+            SessionState::NotOwner
+        }
+    }
+
+    fn keeps_loop(&self) -> bool {
+        false
+    }
+}
+
+/// A [`ReadingSource`] whose loops report [`SessionSignals`].
+struct Fed(ReadingSource, Arc<AtomicBool>);
+
+impl LoopSource for Fed {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        let count = Arc::clone(&self.0.count);
+        started.signals = Arc::new(SessionSignals(count, Arc::clone(&self.1)));
+        Ok(started)
+    }
+}
+
+/// The notice strip (another program feeds Garim Camera) and the guide's
+/// never share a pass: the first needs a reader that may hold the picture.
+/// So the close is driven over two passes, the notice's first.
+#[test]
+fn closing_a_notice_strip_does_not_close_the_guide() {
+    let count = Arc::new(Mutex::new(ReaderCount::Unknown));
+    let owner = Arc::new(AtomicBool::new(false));
+    let (camera, clock) = (CameraSlot::default(), Arc::new(AtomicU64::new(0)));
+    let asked = Arc::new(AtomicBool::new(false));
+    let source = Box::new(Fed(
+        ReadingSource {
+            found: Found::OneFace {
+                landmarker_asked: Arc::clone(&asked),
+            },
+            count: Arc::clone(&count),
+            camera: Arc::clone(&camera),
+            driver: DriverSlot::default(),
+            clock: Arc::clone(&clock),
+            keep_unknown: false,
+            reopens: None,
+        },
+        Arc::clone(&owner),
+    ));
+    let mut app = App::new(
+        spawn(source, settings()),
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    let record = tray_on(&mut app);
+    let run = Reading {
+        app,
+        count,
+        camera,
+        driver: DriverSlot::default(),
+        clock,
+        record,
+        ctx: themed(),
+    };
+    let mut run = guided(run, None);
+    let notice = run.app.strings.label("state-strip-other-feeder");
+    let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
+    assert!(!has_guide(&run.app, &tree), "the premise");
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!tree.texts().contains(&notice), "the notice stayed");
+    assert!(!run.app.guide.closed);
+    // Nobody reads, and Garim feeds its camera again: the guide's turn, on
+    // the covered picture.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    owner.store(true, Ordering::SeqCst);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+}
+
+/// [`run`] hands the window the guide its parts carry, after `App::new`,
+/// and `main` fills the parts from the settings file's key, as it does the
+/// camera. Read by lines, so it holds for a checkout with either line
+/// ending; both are checked.
+#[test]
+fn the_guide_reaches_the_window_from_the_settings_file() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let made = body.find("letmutapp=App::new(").expect(body);
+        let given = body
+            .find("app.guide=GuideState::from(parts.guide);")
+            .expect(body);
+        assert!(made < given, "{body}");
+        let main = compact_outside_tests(&with(include_str!("../../main.rs")));
+        let start = main.find("fnopen_window(").expect("open_window");
+        let body = &main[start..];
+        let load = concat!(
+            "letguide=save_path.as_deref()",
+            ".map_or(settings::Guide::Pending,settings::load_guide);"
+        );
+        let loaded = body.find(load).expect(body);
+        let handed = body.find("save_path,guide,").expect(body);
+        assert!(loaded < handed, "{body}");
+    }
+}
+
+// Step 1 of the setup view: camera access behind a button.
+
+use crate::window::controls::CONTROLS_IDS;
+
+const STEP_TITLE: &str = "setup-access-title";
+const STEP_BUTTON: &str = "setup-access-button";
+const SETUP_NEEDED: &str = "state-badge-setup-needed";
+
+/// The system's camera access as a test scripts it: the status, how often
+/// it was read and asked, what a request turns it into at once (a system
+/// that answers inside the request, with no wake), and the wake the window
+/// gave it.
+#[derive(Clone)]
+struct ScriptedAccess {
+    status: Rc<Cell<Access>>,
+    reads: Rc<Cell<u32>>,
+    requests: Rc<Cell<u32>>,
+    answer_at_once: Rc<Cell<Option<Access>>>,
+    wake: Rc<RefCell<Option<Wake>>>,
+}
+
+impl ScriptedAccess {
+    fn new(status: Access) -> ScriptedAccess {
+        ScriptedAccess {
+            status: Rc::new(Cell::new(status)),
+            reads: Rc::default(),
+            requests: Rc::default(),
+            answer_at_once: Rc::default(),
+            wake: Rc::default(),
+        }
+    }
+
+    /// The seam the window holds.
+    fn access(&self) -> CameraAccess {
+        let (status, reads) = (Rc::clone(&self.status), Rc::clone(&self.reads));
+        let asked = self.clone();
+        let kept = Rc::clone(&self.wake);
+        CameraAccess {
+            status: Box::new(move || {
+                reads.set(reads.get() + 1);
+                status.get()
+            }),
+            request: Box::new(move || {
+                asked.requests.set(asked.requests.get() + 1);
+                if let Some(answer) = asked.answer_at_once.get() {
+                    asked.status.set(answer);
+                }
+            }),
+            set_wake: Box::new(move |wake| *kept.borrow_mut() = Some(wake)),
+        }
+    }
+
+    /// The system's answer arrives: the status changes, then the wake the
+    /// window gave runs, as the handle calls it.
+    fn answer(&self, access: Access) {
+        self.status.set(access);
+        let wake = self.wake.borrow().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// An app on a [`NoCamera`] source whose starts fail with `kind`, its
+/// camera access `script`'s with the wake wired as `run` wires it; the
+/// source's start count.
+fn stepped_with(
+    ctx: &egui::Context,
+    kind: CaptureErrorKind,
+    script: &ScriptedAccess,
+) -> (App, Arc<AtomicU64>) {
+    let (mut app, starts) = counted_with(System::Macos, kind);
+    app.access = script.access();
+    app.set_access_wake(waker(ctx));
+    (app, starts)
+}
+
+fn stepped(ctx: &egui::Context, script: &ScriptedAccess) -> (App, Arc<AtomicU64>) {
+    stepped_with(ctx, CaptureErrorKind::Other, script)
+}
+
+/// Whether `tree` draws step 1 (its headline).
+fn shows_step(app: &App, tree: &Tree) -> bool {
+    tree.texts().contains(&app.strings.label(STEP_TITLE))
+}
+
+/// Whether `tree` draws the preview block or any of the controls.
+fn shows_main(app: &App, tree: &Tree) -> bool {
+    let texts = tree.texts();
+    tree.of_role(Role::Image).is_some()
+        || CONTROLS_IDS
+            .iter()
+            .any(|id| texts.contains(&app.strings.label(id)))
+}
+
+/// Clicks 시작하기 (three passes, after the one that finds it).
+fn press_get_started(ctx: &egui::Context, app: &mut App) {
+    let at = centre_of(ctx, app, STEP_BUTTON);
+    click(ctx, at, |ui| app.both(ui));
+}
+
+fn setup_needed(app: &App) -> Option<(Glyph, String)> {
+    Some((Glyph::MaskWithDot, app.strings.label(SETUP_NEEDED)))
+}
+
+#[test]
+fn a_pending_access_draws_step_1_and_neither_preview_nor_controls() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    for _ in 0..3 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(shows_step(&app, &tree));
+        assert!(!shows_main(&app, &tree));
+        assert!(tree.texts().contains(&app.strings.label(STEP_BUTTON)));
+    }
+}
+
+#[test]
+fn step_1_asks_the_keeper_for_no_loop_and_no_start_is_made() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    for _ in 0..10 {
+        pass_of(&ctx, &mut app);
+        logic(&ctx, &mut app, Some(true), false);
+        assert!(!app.wanted(Some(true)), "the drawn path");
+        assert!(!app.wanted(None), "the logic-only path");
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(app.keeper.view().start_error, None);
+}
+
+#[test]
+fn pressing_get_started_asks_for_access_once_and_starts_no_loop() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    pass_of(&ctx, &mut app);
+    assert_eq!(
+        script.requests.get(),
+        0,
+        "nothing is asked before the press"
+    );
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests.get(), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+    }
+    assert_eq!(script.requests.get(), 1);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn step_1_stays_while_the_answer_is_pending() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    for _ in 0..10 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(shows_step(&app, &tree));
+        logic(&ctx, &mut app, Some(true), false);
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_grant_brings_the_main_view_and_its_start() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the grant");
+    script.answer(Access::Granted);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_main(&app, &tree));
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+#[test]
+fn a_refusal_brings_the_main_view_whose_start_shows_the_permission_panel() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped_with(&ctx, CaptureErrorKind::Permission, &script);
+    press_get_started(&ctx, &mut app);
+    script.answer(Access::Refused);
+    let title = app.strings.label("state-panel-permission-title");
+    let mut panel = None;
+    for _ in 0..100 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(!shows_step(&app, &tree));
+        if tree.texts().contains(&title) {
+            panel = Some(tree);
+            break;
+        }
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert!(panel.is_some(), "no permission panel");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_granted_access_never_draws_the_step() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Granted);
+    let (mut app, _) = stepped(&ctx, &script);
+    for _ in 0..10 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(!shows_step(&app, &tree));
+        assert!(shows_main(&app, &tree));
+        logic(&ctx, &mut app, Some(true), false);
+    }
+    assert_eq!(script.reads.get(), 1, "read once, at the first pass");
+}
+
+#[test]
+fn a_decided_status_is_not_read_again() {
+    for decided in [Access::Granted, Access::Refused] {
+        let ctx = themed();
+        let script = ScriptedAccess::new(decided);
+        let (mut app, _) = stepped(&ctx, &script);
+        pass_of(&ctx, &mut app);
+        // Changed with no answer to a request of this window's: not seen.
+        script.status.set(Access::Pending);
+        for _ in 0..10 {
+            let tree = pass_of(&ctx, &mut app);
+            assert!(!shows_step(&app, &tree), "{decided:?}");
+            logic(&ctx, &mut app, Some(true), false);
+        }
+        assert_eq!(script.reads.get(), 1, "{decided:?}");
+    }
+}
+
+#[test]
+fn the_button_is_ignored_under_the_refused_quit_dialog() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    let at = centre_of(&ctx, &mut app, STEP_BUTTON);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+    frame(&ctx, vec![button(true)], |ui| app.both(ui));
+    // The tray's Quit opened it in this pass's `logic`.
+    app.refusal = Some(Refusal {
+        text: String::new(),
+        focus_pending: true,
+    });
+    frame(&ctx, vec![button(false)], |ui| app.both(ui));
+    assert_eq!(script.requests.get(), 0, "asked under the dialog");
+}
+
+/// A test-only route: the scripted seam turns the status back to pending
+/// and wakes the window, which no product path does once access was
+/// decided; it stands for a window that enters the step while a loop of
+/// its own runs.
+#[test]
+fn entering_the_step_from_a_running_main_view_ends_the_demand_in_that_pass() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Granted);
+    let (mut app, starts) = stepped(&ctx, &script);
+    pass_of(&ctx, &mut app);
+    assert_eq!(settle(&app, &starts, 1), 1);
+    script.answer(Access::Pending);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    script.answer(Access::Granted);
+    // With no retry, only an end of the demand re-arms the failed start
+    // (`keeper::may_start`), and the rig's lease does not lapse: the main
+    // view's next pass starts again only if the step's pass ended it.
+    assert!(app.keeper.wait_for_turn(GUARD));
+    pass_of(&ctx, &mut app);
+    assert_eq!(settle(&app, &starts, 2), 2);
+}
+
+#[test]
+fn the_step_pass_tells_the_tray_setup_needed_and_the_logic_only_pass_agrees() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    // The drawn step's pass tells the tray.
+    pass_of(&ctx, &mut app);
+    assert_eq!(last(&record), setup_needed(&app));
+    // A logic-only pass, with no drawn one before it, tells it the same.
+    let (mut unseen, _) = stepped(&ctx, &script);
+    let record = tray_on(&mut unseen);
+    logic(&ctx, &mut unseen, Some(true), false);
+    assert_eq!(record.borrow().shown.len(), 1);
+    assert_eq!(last(&record), setup_needed(&unseen));
+    // And the drawn pass after it hands the tray nothing new.
+    pass_of(&ctx, &mut unseen);
+    assert_eq!(record.borrow().shown.len(), 1, "the drawn pass differed");
+}
+
+#[test]
+fn a_hidden_window_at_launch_with_pending_access_tells_the_tray_setup_needed_and_starts_nothing() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    for _ in 0..5 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(last(&record), setup_needed(&app));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn settings_opens_from_the_step_and_back_returns_to_it() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    let at = centre_of(&ctx, &mut app, "window-settings");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(last(&record), setup_needed(&app), "the tray on Settings");
+    let at = centre_of(&ctx, &mut app, "window-back");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn closing_the_window_on_the_step_hides_it_and_showing_draws_the_step_again() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    pass_of(&ctx, &mut app);
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!app.hidden);
+    assert!(shows_step(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_first_tab_stop_after_the_bar_is_the_steps_button() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let script = ScriptedAccess::new(Access::Pending);
+        let (mut app, _) = stepped(&ctx, &script);
+        app.system = system;
+        app.strings = Strings::for_system(Locale::En, system);
+        let mut expected = vec![app.strings.label("window-settings")];
+        if system != System::Macos {
+            expected.push(app.strings.label("window-close"));
+        }
+        expected.push(app.strings.label(STEP_BUTTON));
+        pass_of(&ctx, &mut app);
+        let focused = ctx.memory(|memory| memory.focused());
+        assert_eq!(focused, None, "{system:?}: nothing takes the focus");
+        let mut seen = Vec::new();
+        for _ in 0..expected.len() {
+            frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            let tree = pass_of(&ctx, &mut app);
+            let focus = tree.focus.as_ref().and_then(|node| node.label());
+            seen.push(focus.unwrap_or_default().to_owned());
+        }
+        assert_eq!(seen, expected, "{system:?}");
+    }
+}
+
+#[test]
+fn the_guide_and_the_step_do_not_meet() {
+    let mut run = guided_covered(None);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    let script = ScriptedAccess::new(Access::Granted);
+    run.app.access = script.access();
+    run.app.set_access_wake(waker(&run.ctx));
+    // The test-only route back to a pending status, as above.
+    script.answer(Access::Pending);
+    for _ in 0..3 {
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(shows_step(&run.app, &tree));
+        assert!(!has_guide(&run.app, &tree));
+    }
+    script.answer(Access::Granted);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+}
+
+/// [`run`] gives the window the access its parts carry, after `App::new`,
+/// and wires the wake to the context's repaint; `main` takes the access
+/// from the source's handle before the source moves into the parts. Read
+/// by lines, so it holds for a checkout with either line ending; both are
+/// checked.
+#[test]
+fn run_gives_the_window_its_camera_access_and_the_wake() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let made = body.find("letmutapp=App::new(").expect(body);
+        let given = body.find("app.access=parts.access;").expect(body);
+        let wired = body
+            .find("app.set_access_wake(waker(&cc.egui_ctx));")
+            .expect(body);
+        assert!(made < given && given < wired, "{body}");
+        let main = compact_outside_tests(&with(include_str!("../../main.rs")));
+        let start = main.find("fnopen_window(").expect("open_window");
+        let body = &main[start..];
+        let taken = body
+            .find("access:garim_app::window::CameraAccess::of(source.access_handle()),")
+            .expect(body);
+        let moved = body.find("source:Box::new(source),").expect(body);
+        assert!(taken < moved, "{body}");
+    }
+}
+
+#[test]
+fn the_wake_given_to_the_access_requests_a_repaint() {
+    let ctx = themed();
+    let seen = repaints(&ctx);
+    let script = ScriptedAccess::new(Access::Pending);
+    let (app, _) = stepped(&ctx, &script);
+    let wake = script
+        .wake
+        .borrow()
+        .clone()
+        .expect("the window gave a wake");
+    assert!(!app.access_woken.load(Ordering::SeqCst));
+    let before = seen.lock().expect("the list").len();
+    wake();
+    assert!(seen.lock().expect("the list").len() > before, "no repaint");
+    assert!(app.access_woken.load(Ordering::SeqCst));
+}
+
+#[test]
+fn each_press_passes_on_and_reads_the_status_once() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    let reads = script.reads.get();
+    press_get_started(&ctx, &mut app);
+    // The window passes each press on; the handle folds the second
+    // (`tests/source.rs`). Each press reads the status once.
+    assert_eq!(script.requests.get(), 2);
+    assert_eq!(script.reads.get(), reads + 1);
+}
+
+#[test]
+fn a_press_answered_at_once_leaves_the_step_on_the_same_pass_or_the_next() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    script.answer_at_once.set(Some(Access::Granted));
+    let (mut app, starts) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    assert!(script.wake.borrow().is_some(), "premise: a wake was given");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    assert!(shows_main(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+}
+
+#[test]
+fn the_status_is_read_at_the_first_pass_on_a_wake_and_after_a_press_only() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    let idle = |app: &mut App| {
+        for _ in 0..10 {
+            pass_of(&ctx, app);
+            logic(&ctx, app, Some(true), false);
+        }
+    };
+    idle(&mut app);
+    assert_eq!(script.reads.get(), 1, "the first pass");
+    press_get_started(&ctx, &mut app);
+    idle(&mut app);
+    assert_eq!(script.reads.get(), 2, "after the press");
+    script.answer(Access::Refused);
+    idle(&mut app);
+    assert_eq!(script.reads.get(), 3, "on the wake");
+}
+
+#[test]
+fn a_wake_whose_read_still_says_pending_reads_again_on_the_next_pass() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    pass_of(&ctx, &mut app);
+    assert_eq!(script.reads.get(), 1);
+    // The answer's wake ran, but the status still reads pending.
+    script.answer(Access::Pending);
+    pass_of(&ctx, &mut app);
+    pass_of(&ctx, &mut app);
+    assert_eq!(script.reads.get(), 3, "read on each pass after the wake");
+    // The status catches up, with no further wake.
+    script.status.set(Access::Granted);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+    }
+    assert_eq!(script.reads.get(), 4, "decided: not read again");
+}
+
+/// The real source and its handle: while access is pending, Settings,
+/// opened from the step, lists no camera (`LoopSource::cameras` lists only
+/// while the status reads granted), and nothing is asked.
+#[test]
+fn the_settings_screen_from_step_1_lists_no_cameras() {
+    let ctx = themed();
+    let (mut app, script, _) = on_the_real_handle(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    let tree = settings_listed(&ctx, &mut app);
+    assert!(app.cameras.list.is_none());
+    assert!(!tree.texts().contains(&app.strings.label("settings-camera")));
+    assert_eq!(script.requests(), 0);
+}
+
+/// A source that counts the starts of the one it wraps and passes every
+/// call on.
+struct CountedStarts<S> {
+    inner: S,
+    starts: Arc<AtomicU64>,
+}
+
+impl<S: LoopSource> LoopSource for CountedStarts<S> {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.inner.start(settings)
+    }
+
+    fn attach(&mut self, retry: crate::keeper::RetryHandle) {
+        self.inner.attach(retry);
+    }
+
+    fn access(&self) -> Option<Access> {
+        self.inner.access()
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.inner.readers()
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.inner.set_camera(camera);
+    }
+
+    fn cameras(&self) -> Option<crate::keeper::Listing> {
+        self.inner.cameras()
+    }
+}
+
+/// An app on the real source over the fake camera system, whose access
+/// is pending, with `CameraAccess::of` the source's handle and the wake
+/// wired as `run` wires it; the fake's access script and the start count.
+/// Every start fails at the detector (none is given), before any camera is
+/// asked for.
+fn on_the_real_handle(
+    ctx: &egui::Context,
+) -> (App, garim_capture::fake::FakeAccess, Arc<AtomicU64>) {
+    let capture = garim_capture::fake::FakeCapture::new();
+    let script = capture.access();
+    script.set(Access::Pending);
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        |size| garim_vcam::fake::FakeCamera::new(size).map_err(|_| FATAL);
+    let source = crate::source::Source::from_parts(capture, Err(FATAL), Err(FATAL), make);
+    let access = CameraAccess::of(source.access_handle());
+    let starts = Arc::new(AtomicU64::new(0));
+    let counted = CountedStarts {
+        inner: source,
+        starts: Arc::clone(&starts),
+    };
+    let keeper = spawn(Box::new(counted), settings());
+    let mut app = App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    app.access = access;
+    app.set_access_wake(waker(ctx));
+    (app, script, starts)
+}
+
+/// Through the real handle: the press asks the fake camera system once,
+/// and its answer reaches the window by the handle's own wake.
+#[test]
+fn a_grant_through_the_real_handle_leaves_the_step_and_starts_once() {
+    let ctx = themed();
+    let (mut app, script, starts) = on_the_real_handle(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests(), 1);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the answer");
+    script.answer(true);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !shows_step(&app, &tree),
+        "the answer did not reach the window"
+    );
+    assert!(shows_main(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+#[test]
+fn a_grant_while_the_window_is_hidden_starts_nothing_until_it_is_shown() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    pass_of(&ctx, &mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    script.answer(Access::Granted);
+    for _ in 0..3 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "a hidden window started");
+    assert_ne!(
+        last(&record),
+        setup_needed(&app),
+        "the tray still says setup"
+    );
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!app.hidden);
+    assert!(shows_main(&app, &tree));
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+#[test]
+fn a_grant_while_on_settings_brings_the_main_view_on_back() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let at = centre_of(&ctx, &mut app, "window-settings");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    script.answer(Access::Granted);
+    for _ in 0..3 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "Settings started a loop");
+    let at = centre_of(&ctx, &mut app, "window-back");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_main(&app, &tree));
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
 }
