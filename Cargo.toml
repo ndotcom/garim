@@ -69,6 +69,13 @@ fluent-bundle = "0.16"
 sys-locale = "0.3.2"
 unic-langid = "0.9.6"
 fluent-langneg = "0.13.1"
+# The opt-in update check's signature verification (ADR-0026).
+minisign-verify = "0.3.0"
+# The update check's one HTTPS GET (ADR-0026). Exact pin: its wire test uses
+# `ureq::unversioned`, which may change in a minor release.
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# The TLS provider the update check passes to ureq explicitly (ADR-0026).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # The settings file (ADR-0007, A4 amendment): parsed and written as a
 # `toml::Table`, so no `serde` derive is needed.
 toml = "1.2.3"

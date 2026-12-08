@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The update manifest's reader on arbitrary bytes (ADR-0026): neither half
+//! may panic. `verify` gets the test public key, so a seed that is the
+//! signed fixture reaches the signature check's success path;
+//! `parse_verified` gets the same bytes directly, so the parser is fuzzed
+//! as if they had been verified. The reader's two files are compiled by
+//! path: they use nothing from `garim-app`'s crate root, and depending on
+//! `garim-app` would pull its window and runtime into this build.
+
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use minisign_verify::PublicKey;
+
+#[path = "../../crates/garim-app/src/updater/manifest.rs"]
+mod manifest;
+#[path = "../../crates/garim-app/src/updater/version.rs"]
+mod version;
+
+/// The test public key of `tests/fixtures/updater/test.pub`.
+const TEST_KEY: &str = "RWT10eSkoK0IxMw97goZP9+vjKxv7QEod1zIj0XEeshoFQ9XxBs1PTDn";
+
+fuzz_target!(|data: &[u8]| {
+    let keys: Vec<PublicKey> = PublicKey::from_base64(TEST_KEY).into_iter().collect();
+    if let Ok(signed) = manifest::verify(data, &keys) {
+        let _ = manifest::parse_verified(signed, "0.1.0");
+    }
+    if let Ok(manifest::Verdict::Newer { version, released }) =
+        manifest::parse_verified(data, "0.1.0")
+    {
+        let _ = (version.to_string(), released);
+    }
+    let _ = manifest::read(data, &keys, "0.1.0-dev");
+});

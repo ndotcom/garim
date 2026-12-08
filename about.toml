@@ -9,3 +9,16 @@ accepted = [
   "GPL-3.0-or-later",
 ]
 workarounds = ["ring", "rustls"]
+# The targets Garim builds, the same as deny.toml's `[graph] targets`
+# (a test in garim-core's repo_conventions.rs keeps them equal). Without
+# this list cargo-about resolves every target's dependencies, and
+# `rustls-platform-verifier` pulls `webpki-root-certs` (CDLA-Permissive-2.0)
+# for wasm32 only (ADR-0026).
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
