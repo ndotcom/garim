@@ -17,12 +17,10 @@
 # platform\windows\build\<tree>\Release, ONNX Runtime from
 # $env:GARIM_INSTALLER_ORT_DIR.
 #
-# -Only RuntimeOnRunner prints the Microsoft C++ runtime's registry keys.
-#   On a CI runner only ($env:GITHUB_ACTIONS is true), when none qualifies,
-#   it installs Microsoft's package system-wide, or as a last resort plants
-#   a key at the real path; neither is undone, so by hand it only prints. It
-#   writes which it was (image, microsoft-package, planted, none) to
-#   <OutDir>\runtime-kind.txt for the later test of the real key.
+# -Only RuntimeOnRunner prints the Microsoft C++ runtime's registry keys and
+#   fails when this machine's architecture has none of 14.40 or later: the
+#   tests need a machine (a runner image) with Microsoft's C++ runtime. It
+#   installs nothing and fetches nothing.
 # -Only Compile compiles installer\garim.iss against a stage of stand-in
 #   files, then requires the compile to fail for each missing or spoiled
 #   define.
@@ -34,7 +32,11 @@
 # tests' HKLM\SOFTWARE\GarimTest, so run it only on a test machine. The
 # in-use tests start the test holders the filter build makes
 # (garim-test-holder*.exe, tests/holder.cpp) and release them, and only
-# them, before the next test.
+# them, before the next test. The runtime tests apply Setup's rule for
+# Microsoft's package to files already on the machine and download
+# nothing; on a runner GitHub hosts only ($env:GITHUB_ACTIONS is true and
+# $env:RUNNER_ENVIRONMENT is github-hosted) one of them adds a test root to
+# the machine's trusted roots and removes it again.
 #
 # Every Setup and uninstaller is started with one command line,
 # /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>", and waited for
@@ -63,6 +65,7 @@ $Scripts = Split-Path -Parent $PSScriptRoot
 $WindowsDir = Split-Path -Parent $Scripts
 $Package = Join-Path $Scripts 'package.ps1'
 $CheckInstall = Join-Path $Scripts 'check_install.ps1'
+. (Join-Path $PSScriptRoot 'listener.ps1')
 $Iss = Join-Path $WindowsDir 'installer\garim.iss'
 # package.ps1's functions, in a module of their own so that its parameters
 # do not replace this script's.
@@ -81,7 +84,6 @@ $CopyLimit = 2 * 60 * 1000
 $ProbeLimit = 10 * 60 * 1000
 
 $TrustedRuntimeFloor = @{ Major = 14; Minor = 40 }
-$RuntimeKindFile = Join-Path $OutDir 'runtime-kind.txt'
 $RealRuntimePrefix = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes'
 
 # --- Registry helpers (HKLM, one view) ---
@@ -149,70 +151,16 @@ function Test-RuntimeQualifies([string]$Prefix, [string]$Name, [int]$Major, [int
     return $false
 }
 
-# Downloads Microsoft's package for $Arch, checks its signature and installs
-# it; throws naming the step that failed.
-function Install-MicrosoftRuntime([string]$Arch) {
-    $address = if ($Arch -eq 'arm64') { 'https://aka.ms/vc14/vc_redist.arm64.exe' } else { 'https://aka.ms/vc14/vc_redist.x64.exe' }
-    $file = Join-Path $OutDir "vc_redist.$Arch.exe"
-    $step = 'download'
-    try {
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $address -OutFile $file -UseBasicParsing
-        $step = 'signature'
-        $signature = Get-AuthenticodeSignature -LiteralPath $file
-        $subject = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { '(none)' }
-        Say "Microsoft package: $address"
-        Say "Microsoft package SHA-256: $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
-        Say "Microsoft package file version: $((Get-Item -LiteralPath $file).VersionInfo.FileVersion)"
-        Say "Microsoft package signer subject: $subject"
-        Say "Microsoft package signature status: $($signature.Status)"
-        if ($signature.Status -ne 'Valid' -or $subject -notmatch 'Microsoft Corporation') {
-            throw "the signature is $($signature.Status), signer '$subject'"
-        }
-        $step = 'install'
-        $exit = Wait-Process2 $file @('/install', '/quiet', '/norestart') (10 * 60 * 1000) 'Microsoft''s package'
-        Say "Microsoft package exit code: $exit"
-        if (@(0, 3010, 1638) -notcontains $exit) { throw "exit code $exit" }
-        $step = 'the keys after installing'
-        Show-RuntimeKeys
-        if (-not (Test-RuntimeQualifies $RealRuntimePrefix $Arch $TrustedRuntimeFloor.Major $TrustedRuntimeFloor.Minor)) {
-            throw "no $Arch key of 14.40 or later after installing"
-        }
-    } catch {
-        throw "$step failed: $($_.Exception.Message)"
-    }
-}
-
 function Invoke-RuntimeOnRunner {
     Say 'The Microsoft C++ runtime keys on this machine:'
     Show-RuntimeKeys
     # 14.40 here: the real minimum comes from onnxruntime.dll, which this
     # step runs before.
-    if (Test-RuntimeQualifies $RealRuntimePrefix $Arch $TrustedRuntimeFloor.Major $TrustedRuntimeFloor.Minor) {
-        $kind = 'image'
-    } elseif ($env:GITHUB_ACTIONS -ne 'true') {
-        # Installing system-wide or planting a key at the real path is not
-        # undone, so it is done only on a CI runner, which is thrown away.
-        Say "No qualifying $Arch key, and this is not a CI runner: nothing is installed or planted. Install Microsoft's package yourself."
-        $kind = 'none'
-    } else {
-        try {
-            Install-MicrosoftRuntime $Arch
-            $kind = 'microsoft-package'
-        } catch {
-            # 14.99: above any real minimum, since this step cannot know the
-            # one onnxruntime.dll will need.
-            foreach ($view in '32', '64') {
-                Set-Value $view "$RealRuntimePrefix\$Arch" 'Major' 14
-                Set-Value $view "$RealRuntimePrefix\$Arch" 'Minor' 99
-            }
-            Say "::warning::Installing Microsoft's C++ runtime failed ($($_.Exception.Message)); a key 14.99 was planted at the real path in both views. A planted key proves nothing about what Microsoft's package writes."
-            Show-RuntimeKeys
-            $kind = 'planted'
-        }
+    if (-not (Test-RuntimeQualifies $RealRuntimePrefix $Arch $TrustedRuntimeFloor.Major $TrustedRuntimeFloor.Minor)) {
+        throw ("no $RealRuntimePrefix\$Arch with Major and Minor of $($TrustedRuntimeFloor.Major).$($TrustedRuntimeFloor.Minor) or " +
+            "later in either registry view: the installer tests need a machine image with Microsoft's C++ runtime for $Arch")
     }
-    [IO.File]::WriteAllText($RuntimeKindFile, $kind)
-    Say "runtime on this machine: $kind"
+    Say "runtime on this machine: $Arch, $($TrustedRuntimeFloor.Major).$($TrustedRuntimeFloor.Minor) or later"
 }
 
 # --- Processes ---
@@ -646,6 +594,13 @@ namespace GarimTest {
     [GarimTest.FileSecurity]::SetDacl($Path, $Sddl)
 }
 
+# Whether this process holds SeBackupPrivilege enabled; a Setup it starts
+# inherits its token. whoami's CSV columns are name, description, state.
+function Test-BackupPrivilegeEnabled {
+    $rows = @(& whoami.exe /priv /fo csv /nh | ConvertFrom-Csv -Header Name, Description, State)
+    return @($rows | Where-Object { $_.Name -eq 'SeBackupPrivilege' -and $_.State -eq 'Enabled' }).Count -gt 0
+}
+
 function Assert-LogHas([string]$Log, [string]$Pattern) {
     if (-not (Select-String -LiteralPath $Log -Pattern $Pattern -Quiet)) { throw "no line matching '$Pattern' in $Log" }
 }
@@ -965,7 +920,16 @@ function Invoke-FullRun {
         Set-DirectoryDacl $InstallDir ($listable -replace '^D:AI', 'D:AI(D;;0x1;;;BA)')
         $run = Invoke-Setup $release.Setup
         Assert-Refused 'acl' $run
-        Assert-LogHas $run.Log 'cannot be listed'
+        # A process holding the backup privilege enabled (as an OpenSSH
+        # log-on does) lists a directory whose listing is denied to it;
+        # Setup inherits the privilege and then refuses for what it finds
+        # below instead.
+        if (Test-BackupPrivilegeEnabled) {
+            Say '  the backup privilege is enabled: either reason is accepted'
+            Assert-LogHas $run.Log 'cannot be listed|a directory under Garim: '
+        } else {
+            Assert-LogHas $run.Log 'cannot be listed'
+        }
         # Nothing was written, proved without listing through check_install:
         # with the deny entry gone, the tree is exactly what the test made,
         # and the registration, the uninstall entry and the Start-menu entry
@@ -1152,16 +1116,10 @@ function Invoke-FullRun {
         if ($errors.Count -gt 0) { throw "error lines in $($run.Log): $($errors -join ' | ')" }
     }
 
-    $kind = if (Test-Path -LiteralPath $RuntimeKindFile) { [IO.File]::ReadAllText($RuntimeKindFile) } else { 'unknown (RuntimeOnRunner did not run)' }
-    if ($kind -eq 'planted') {
-        Skip-Test 'the_real_runtime_key_is_accepted' 'the runtime key on this machine was planted by RuntimeOnRunner, so accepting it proves nothing'
-    } else {
-        Invoke-Test 'the_real_runtime_key_is_accepted' {
-            Say "  the runtime on this machine: $kind"
-            $run = Invoke-Setup $release.Setup
-            Select-String -LiteralPath $run.Log -Pattern 'garim-runtime: ' | ForEach-Object { Say "  $($_.Line)" }
-            Assert-ExitCode 0 $run
-        }
+    Invoke-Test 'the_real_runtime_key_is_accepted' {
+        $run = Invoke-Setup $release.Setup
+        Select-String -LiteralPath $run.Log -Pattern 'garim-runtime: ' | ForEach-Object { Say "  $($_.Line)" }
+        Assert-ExitCode 0 $run
     }
 
     Invoke-Test 'a_failed_registration_leaves_nothing' {
@@ -1634,6 +1592,410 @@ function Invoke-FullRun {
         $newUninstallLogs = Get-NewTempLogNames 'Uninstall Log*.txt' $uninstallLogs
         if ($newUninstallLogs.Count -gt 0) { throw "an uninstall without /LOG wrote $($newUninstallLogs -join ', ')" }
         Assert-State Absent
+    }
+
+    # --- Microsoft's runtime package: what runs without the button ---
+    #
+    # Nothing here presses the runtime page's button: a silent run never
+    # shows the page, and the hosted runners give no way to drive an
+    # elevated Setup's window. So no CI test exercises the press itself,
+    # the download page, the download into {tmp}, Exec of Microsoft's
+    # installer, the re-check after it, Next on the page, or the page's
+    # controls; those are rows run by hand on a test machine
+    # (installer\README.md). What runs here: the test build's VerifyOnly
+    # value makes Setup, at start-up, copy a file of the test's choice into
+    # a run directory through the same code the button uses, apply the same
+    # four-part rule there, log the run directory's path and rules, remove
+    # it and end without installing (it never starts the file); with
+    # RuntimeInstallerExitCode also set, it logs what the page would do
+    # after that exit code. No test here downloads anything.
+
+    # The runtime lines of a VerifyOnly run, printed; the run must have
+    # removed its run directory, started nothing, downloaded nothing and
+    # installed nothing.
+    # The names of the run directories in Program Files.
+    function Get-RunDirNames {
+        $names = @(Get-ChildItem -LiteralPath (Split-Path -Parent $InstallDir) -Directory -Force |
+                Where-Object { $_.Name -match '^Garim Setup [0-9A-Fa-f]{16}$' } | ForEach-Object { $_.Name })
+        return , $names
+    }
+
+    function Invoke-VerifyOnly([string]$File, [hashtable]$Values = @{}) {
+        Set-Value '64' 'SOFTWARE\GarimTest' 'VerifyOnly' $File 'String'
+        foreach ($name in $Values.Keys) {
+            $kind = if ($Values[$name] -is [string]) { 'String' } else { 'DWord' }
+            Set-Value '64' 'SOFTWARE\GarimTest' $name $Values[$name] $kind
+        }
+        $before = Get-RunDirNames
+        $run = Invoke-Setup $test.Setup
+        $after = Get-RunDirNames
+        $left = @($after | Where-Object { $before -notcontains $_ })
+        if ($left.Count -gt 0) { throw "a run directory was left: $($left -join ', ')" }
+        $messages = Get-LogMessages $run.Log
+        $lines = @($messages | Where-Object { $_ -match '^garim-(runtime-|test-(run-dir|outcome))' })
+        foreach ($line in $lines) { Say "  $line" }
+        foreach ($line in $lines) {
+            if ($line -match '^garim-test-run-dir-path: (.+)$' -and (Test-Path -LiteralPath $Matches[1])) {
+                throw "the run directory is still there: $($Matches[1])"
+            }
+        }
+        if (@($lines | Where-Object { $_ -match '^garim-runtime-(install|download)' }).Count -gt 0) { throw 'a VerifyOnly run downloaded or started something' }
+        Assert-LogLacks $run.Log 'Downloading temporary file'
+        Assert-State Absent
+        return [pscustomobject]@{ Run = $run; Lines = $lines }
+    }
+
+    function Assert-RuntimeLine($Result, [string]$Pattern) {
+        if (@($Result.Lines | Where-Object { $_ -match $Pattern }).Count -eq 0) {
+            throw "no line matching '$Pattern' (found: $($Result.Lines -join ' | '))"
+        }
+    }
+
+    function Get-SignerName([string]$File) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $File
+        if (-not $signature.SignerCertificate) { return '' }
+        return $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    }
+
+    # An unsigned program of this build: the stand-in for a file that is
+    # nobody's.
+    $unsigned = $nativeHolder
+
+    Invoke-Test 'the_rule_refuses_an_unsigned_file' {
+        $status = (Get-AuthenticodeSignature -LiteralPath $unsigned).Status
+        if ($status -ne 'NotSigned') { throw "the stand-in is $status, not unsigned" }
+        $result = Invoke-VerifyOnly $unsigned
+        Assert-RuntimeLine $result '^garim-runtime-copy: ok$'
+        Assert-RuntimeLine $result '^garim-runtime-signature: invalid '
+        if (@($result.Lines | Where-Object { $_ -match '^garim-runtime-(identity|signature: ok)' }).Count -gt 0) { throw 'the rule went past its first test' }
+    }
+
+    # Inno Setup's compiler: validly signed, by another publisher, under a
+    # public root that is not Microsoft's.
+    $iscc = Find-Iscc
+    $isccStatus = (Get-AuthenticodeSignature -LiteralPath $iscc).Status
+    $isccSigner = Get-SignerName $iscc
+    if ($isccStatus -ne 'Valid' -or $isccSigner -ceq 'Microsoft Corporation') {
+        Skip-Test 'the_rule_refuses_a_file_another_publisher_signed' "ISCC.exe here is $isccStatus, signed by '$isccSigner'"
+    } else {
+        Invoke-Test 'the_rule_refuses_a_file_another_publisher_signed' {
+            Say "  ISCC.exe is signed by $isccSigner"
+            $result = Invoke-VerifyOnly $iscc
+            Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the chain does not end in Microsoft''s application root'
+        }
+    }
+
+    # A Microsoft-signed redistributable the runner image already holds, at
+    # least the runtime the build needs; never downloaded here.
+    $cache = Join-Path $env:ProgramData 'Package Cache'
+    # The newest VC_redist.<Name>.exe under the package cache of at least
+    # the runtime the build needs, or $null.
+    function Find-CachedRedistributable([string]$Name) {
+        $found = New-Object Collections.Generic.List[object]
+        foreach ($directory in @(Get-ChildItem -LiteralPath $cache -Directory -ErrorAction SilentlyContinue)) {
+            $file = Join-Path $directory.FullName "VC_redist.$Name.exe"
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+            $info = (Get-Item -LiteralPath $file).VersionInfo
+            if ($info.FileMajorPart -gt $required.Major -or ($info.FileMajorPart -eq $required.Major -and $info.FileMinorPart -ge $required.Minor)) {
+                $found.Add([pscustomobject]@{ File = $file; Version = [version]$info.FileVersion })
+            }
+        }
+        if ($found.Count -eq 0) { return $null }
+        return @($found | Sort-Object Version -Descending)[0]
+    }
+    $newest = Find-CachedRedistributable $Arch
+    $noCached = "no VC_redist.$Arch.exe of $($required.Major).$($required.Minor) or later under $cache; the real package is checked by hand on a test machine"
+    if (-not $newest) {
+        Skip-Test 'the_rule_accepts_a_microsoft_redistributable_on_this_machine' $noCached
+    } else {
+        Invoke-Test 'the_rule_accepts_a_microsoft_redistributable_on_this_machine' {
+            Say "  $($newest.File), version $($newest.Version), signed by $(Get-SignerName $newest.File)"
+            $result = Invoke-VerifyOnly $newest.File
+            Assert-RuntimeLine $result '^garim-runtime-copy: ok$'
+            Assert-RuntimeLine $result '^garim-runtime-signature: ok$'
+            Assert-RuntimeLine $result '^garim-runtime-identity: ok$'
+        }
+    }
+
+    # A Microsoft redistributable with the test build's ExpectedSigner
+    # naming someone else: the chain passes, the name does not. The name is
+    # checked before the version resource (RuntimeIsMicrosofts), so a
+    # package of any architecture serves when this one's is not cached.
+    $signerCase = $newest
+    if (-not $signerCase) {
+        $signerCase = @(@('x64', 'x86', 'arm64') | Where-Object { $_ -ne $Arch } | ForEach-Object { Find-CachedRedistributable $_ } |
+                Where-Object { $_ }) | Select-Object -First 1
+    }
+    if (-not $signerCase) {
+        Skip-Test 'the_rule_refuses_a_microsoft_root_signer_of_another_name' "no VC_redist of $($required.Major).$($required.Minor) or later of any architecture under $cache"
+    } else {
+        Invoke-Test 'the_rule_refuses_a_microsoft_root_signer_of_another_name' {
+            Say "  $($signerCase.File), version $($signerCase.Version)"
+            $result = Invoke-VerifyOnly $signerCase.File @{ ExpectedSigner = 'Not Microsoft' }
+            Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$'
+        }
+    }
+
+    # A redistributable of another architecture, Microsoft's and new enough:
+    # refused by its version resource.
+    $others = @(@('x86', 'x64', 'arm64') | Where-Object { $_ -ne $Arch } | ForEach-Object { Find-CachedRedistributable $_ } |
+            Where-Object { $_ })
+    if ($others.Count -eq 0) {
+        Skip-Test 'the_rule_refuses_the_other_architecture' "no VC_redist of another architecture, $($required.Major).$($required.Minor) or later, under $cache"
+    } else {
+        $otherFile = $others[0].File
+        Invoke-Test 'the_rule_refuses_the_other_architecture' {
+            Say "  $otherFile, version $($others[0].Version)"
+            $result = Invoke-VerifyOnly $otherFile
+            Assert-RuntimeLine $result '^garim-runtime-signature: ok$'
+            Assert-RuntimeLine $result '^garim-runtime-identity: not-the-redistributable \(another architecture\)$'
+        }
+    }
+
+    # What the copy refuses, before any run directory is made. Each file is
+    # this test's own, removed by its path afterwards.
+    $copyCases = [ordered]@{
+        'the_copy_refuses_a_file_with_two_links' = @('hardlink', 'it has more than one link')
+        'the_copy_refuses_an_empty_file'         = @('empty', 'empty or larger than 64 MB')
+        'the_copy_refuses_a_file_over_64_mb'     = @('large', 'empty or larger than 64 MB')
+        'the_copy_refuses_a_symbolic_link'       = @('symlink', 'a reparse point or a directory')
+    }
+    foreach ($name in $copyCases.Keys) {
+        $case = $copyCases[$name]
+        Invoke-Test $name {
+            $made = New-Object Collections.Generic.List[string]
+            try {
+                $source = Join-Path $OutDir "copy-case-$($case[0]).exe"
+                if (Test-Path -LiteralPath $source) { throw "$source exists before the test" }
+                switch ($case[0]) {
+                    'hardlink' {
+                        $target = Join-Path $OutDir 'copy-case-hardlink-target.exe'
+                        Copy-Item -LiteralPath $unsigned -Destination $target
+                        $made.Add($target)
+                        New-Item -ItemType HardLink -Path $source -Target $target | Out-Null
+                        $made.Add($source)
+                        $links = @(& fsutil.exe hardlink list $source | Where-Object { $_ })
+                        if ($links.Count -ne 2) { throw "the stand-in has $($links.Count) links, not 2" }
+                    }
+                    'empty' {
+                        [IO.File]::WriteAllBytes($source, (New-Object byte[] 0))
+                        $made.Add($source)
+                        if ((Get-Item -LiteralPath $source).Length -ne 0) { throw 'the stand-in is not empty' }
+                    }
+                    'large' {
+                        & fsutil.exe file createnew $source 67108865 | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw "fsutil file createnew failed ($LASTEXITCODE)" }
+                        $made.Add($source)
+                        if ((Get-Item -LiteralPath $source).Length -ne 67108865) { throw 'the stand-in is not 64 MB and one byte' }
+                    }
+                    'symlink' {
+                        $target = Join-Path $OutDir 'copy-case-symlink-target.exe'
+                        Copy-Item -LiteralPath $unsigned -Destination $target
+                        $made.Add($target)
+                        New-Item -ItemType SymbolicLink -Path $source -Target $target | Out-Null
+                        $made.Add($source)
+                        if ((Get-Item -LiteralPath $source -Force).LinkType -ne 'SymbolicLink') { throw 'the stand-in is not a symbolic link' }
+                    }
+                }
+                $result = Invoke-VerifyOnly $source
+                Assert-RuntimeLine $result "^garim-runtime-copy: failed \($([regex]::Escape($case[1]))\)$"
+                if (@($result.Lines | Where-Object { $_ -match '^garim-runtime-(signature|identity)' }).Count -gt 0) { throw 'the rule ran on a refused file' }
+            } finally {
+                # Links first, then what they point to: each by its own path.
+                $made.Reverse()
+                foreach ($path in $made) { Remove-Item -LiteralPath $path -Force }
+            }
+        }
+    }
+
+    # A signer named Microsoft Corporation under a root that is trusted on
+    # this machine but is not Microsoft's: the test makes the root, puts it
+    # into the machine's trusted roots and removes it, and both certificates,
+    # in the finally. Only on a runner GitHub hosts, which is thrown away
+    # after the job (a self-hosted runner sets GITHUB_ACTIONS too); never by
+    # hand. A removal that fails fails the test.
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        Skip-Test 'a_microsoft_named_signer_under_another_trusted_root_is_not_run' 'it adds a trusted root to the machine: GitHub-hosted runners only'
+    } else {
+        Invoke-Test 'a_microsoft_named_signer_under_another_trusted_root_is_not_run' {
+            $made = New-Object Collections.Generic.List[string]
+            $trusted = ''
+            try {
+                $root = New-SelfSignedCertificate -Type Custom -Subject 'CN=Garim Test Root' -KeyUsage CertSign, CRLSign, DigitalSignature `
+                    -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0') -CertStoreLocation 'Cert:\LocalMachine\My' `
+                    -NotAfter (Get-Date).AddDays(2)
+                $made.Add($root.Thumbprint)
+                $leaf = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Microsoft Corporation, O=Microsoft Corporation' `
+                    -Signer $root -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
+                $made.Add($leaf.Thumbprint)
+                $store = New-Object Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+                $store.Open('ReadWrite')
+                try {
+                    # Recorded first: whatever stops the test after this
+                    # line, the finally looks for the root.
+                    $trusted = $root.Thumbprint
+                    $store.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2(, $root.RawData)))
+                } finally { $store.Close() }
+                $signed = Join-Path $OutDir 'microsoft-named.exe'
+                Copy-Item -LiteralPath $unsigned -Destination $signed -Force
+                Set-AuthenticodeSignature -LiteralPath $signed -Certificate $leaf -HashAlgorithm SHA256 | Out-Null
+                # The set-up did what the case needs: a valid signature whose
+                # signer's display name is exactly Microsoft's.
+                $status = (Get-AuthenticodeSignature -LiteralPath $signed).Status
+                $name = Get-SignerName $signed
+                if ($status -ne 'Valid' -or $name -cne 'Microsoft Corporation') { throw "the stand-in is $status, signed by '$name'" }
+                $result = Invoke-VerifyOnly $signed
+                Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the chain does not end in Microsoft''s application root'
+            } finally {
+                $failures = New-Object Collections.Generic.List[string]
+                if ($trusted) {
+                    try {
+                        $store = New-Object Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+                        $store.Open('ReadWrite')
+                        try {
+                            foreach ($certificate in @($store.Certificates.Find('FindByThumbprint', $trusted, $false))) { $store.Remove($certificate) }
+                            if (@($store.Certificates.Find('FindByThumbprint', $trusted, $false)).Count -ne 0) { $failures.Add('the test root is still trusted') }
+                        } finally { $store.Close() }
+                    } catch { $failures.Add("removing the test root failed: $($_.Exception.Message)") }
+                }
+                foreach ($thumbprint in $made) {
+                    try {
+                        Remove-Item -LiteralPath "Cert:\LocalMachine\My\$thumbprint" -DeleteKey -ErrorAction Stop
+                    } catch { $failures.Add("removing certificate $thumbprint failed: $($_.Exception.Message)") }
+                }
+                if ($failures.Count -gt 0) { throw "CLEAN-UP FAILED, the machine keeps them: $($failures -join '; ')" }
+            }
+        }
+    }
+
+    Invoke-Test 'the_run_directory_has_the_install_directorys_rules_and_goes' {
+        $result = Invoke-VerifyOnly $unsigned
+        $paths = @($result.Lines | ForEach-Object { if ($_ -match '^garim-test-run-dir-path: (.+)$') { $Matches[1] } })
+        $sddls = @($result.Lines | ForEach-Object { if ($_ -match '^garim-test-run-dir-sddl: (.+)$') { $Matches[1] } })
+        if ($paths.Count -ne 1 -or $sddls.Count -ne 1) { throw 'the run directory was not logged once' }
+        if ((Split-Path -Parent $paths[0]) -ne (Split-Path -Parent $InstallDir) -or
+            (Split-Path -Leaf $paths[0]) -notmatch '^Garim Setup [0-9A-Fa-f]{16}$') { throw "the run directory is $($paths[0])" }
+        $problem = & { . $CheckInstall; Get-AclProblem $sddls[0] }
+        if ($problem) { throw "the run directory's rules: $problem" }
+    }
+
+    Invoke-Test 'setups_temporary_directory_lets_the_user_read_and_execute_only' {
+        Set-RuntimePrefix $TestRuntimePrefix
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'runtime-missing' $run
+        $messages = Get-LogMessages $run.Log
+        $sddls = @($messages | ForEach-Object { if ($_ -match '^garim-test-tmp-sddl: (.+)$') { $Matches[1] } })
+        if ($sddls.Count -ne 1) { throw "expected one garim-test-tmp-sddl line, found $($sddls.Count)" }
+        $sddl = $sddls[0]
+        if (-not $sddl.StartsWith('O:BA')) { throw "{tmp}'s owner is not Administrators" }
+        $flags = $sddl.Substring($sddl.IndexOf('D:') + 2)
+        if ($flags.IndexOf('(') -ge 0) { $flags = $flags.Substring(0, $flags.IndexOf('(')) }
+        if ($flags -notmatch 'P') { throw "{tmp}'s DACL is not protected" }
+        $others = 0
+        foreach ($entry in (Get-DaclEntries $sddl)) {
+            $fields = $entry.Substring(1, $entry.Length - 2).Split(';')
+            if ($fields[0] -eq 'D' -or $fields[5] -eq 'BA' -or $fields[5] -eq 'SY') { continue }
+            $others++
+            if ($fields[0] -ne 'A' -or @('0x1200a9', 'FRFX', 'FXFR', 'GRGX', 'GXGR') -notcontains $fields[2]) {
+                throw "{tmp} grants another account more than read and execute (type $($fields[0]), rights $($fields[2]))"
+            }
+        }
+        if ($others -eq 0) { throw "{tmp} has no entry for the user" }
+    }
+
+    # Both silent modes: /SILENT shows a progress window but asks nothing;
+    # with /SUPPRESSMSGBOXES it ends by itself.
+    Invoke-Test 'a_silent_run_never_downloads' {
+        $listener = Start-LoopbackListener
+        try {
+            Assert-ListenerDetects $listener
+            Set-RuntimePrefix $TestRuntimePrefix
+            Set-Value '64' 'SOFTWARE\GarimTest' 'RuntimeUrl' $listener.Url 'String'
+            foreach ($mode in '/VERYSILENT', '/SILENT') {
+                $log = New-LogPath 'setup'
+                $exit = Wait-Process2 $test.Setup @($mode, '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") $SetupLimit "Setup $mode"
+                Say "Setup ${mode}: exit $exit, log $log"
+                $run = [pscustomobject]@{ ExitCode = $exit; Log = $log }
+                Assert-Refused 'runtime-missing' $run
+                Assert-LogHas $log '^\S+ \S+\s+garim-test-runtime-page: offered$'
+                if (Test-ListenerHit $listener) { throw "a $mode run connected to the download address" }
+                Assert-LogLacks $log 'Downloading temporary file'
+                Assert-LogLacks $log 'garim-runtime-download'
+                Assert-State Absent
+            }
+        } finally { Stop-LoopbackListener $listener }
+    }
+
+    # The decision to offer the runtime page, as the test build logs it
+    # (in a silent run the page is never shown, so the line is what it
+    # would decide). Offered only when the runtime is the one refusal.
+    function Get-RuntimePageDecision($Run) {
+        $messages = Get-LogMessages $Run.Log
+        $values = @($messages | ForEach-Object { if ($_ -match '^garim-test-runtime-page: (.+)$') { $Matches[1] } })
+        if ($values.Count -ne 1) { throw "expected one garim-test-runtime-page line in $($Run.Log), found $($values.Count)" }
+        return $values[0]
+    }
+
+    Invoke-Test 'the_runtime_page_is_offered_when_the_runtime_alone_is_missing' {
+        Set-RuntimePrefix $TestRuntimePrefix
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'runtime-missing' $run
+        if ((Get-RuntimePageDecision $run) -ne 'offered') { throw 'the page would not be offered' }
+    }
+
+    Invoke-Test 'the_runtime_page_is_not_offered_before_a_downgrade' {
+        Set-RuntimePrefix $RealRuntimePrefix
+        Assert-ExitCode 0 (Invoke-Setup $higher.Setup)
+        Set-RuntimePrefix $TestRuntimePrefix
+        $run = Invoke-Setup $lower.Setup
+        Assert-Refused 'runtime-missing' $run
+        if ((Get-RuntimePageDecision $run) -ne 'not-offered') { throw 'the page would be offered to a run that will refuse the downgrade' }
+    }
+
+    Invoke-Test 'the_runtime_page_is_not_offered_before_a_refused_directory' {
+        New-Item -ItemType Directory -Path $InstallDir | Out-Null
+        & icacls.exe $InstallDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed ($LASTEXITCODE)" }
+        Set-RuntimePrefix $TestRuntimePrefix
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'acl' $run
+        if ((Get-RuntimePageDecision $run) -ne 'not-offered') { throw 'the page would be offered to a run that will refuse the directory' }
+    }
+
+    # A release build does not read VerifyOnly: with it set, it installs and
+    # logs no copy and no test line. (A silent release run with the runtime
+    # present never reaches the signer check, so ExpectedSigner cannot be
+    # proven here; the script-text test
+    # the_test_hook_values_are_read_only_in_test_builds holds every test
+    # value, ExpectedSigner among them, to test builds.)
+    Invoke-Test 'a_release_build_reads_no_verify_only' {
+        Set-Value '64' 'SOFTWARE\GarimTest' 'VerifyOnly' $unsigned 'String'
+        $run = Invoke-Setup $release.Setup
+        Assert-ExitCode 0 $run
+        Assert-LogLacks $run.Log 'garim-runtime-copy'
+        Assert-LogLacks $run.Log 'garim-test-'
+        Assert-State Installed $release.Version $release.FileList
+    }
+
+    # What the page does after Microsoft's installer exits, by its code and
+    # the runtime check that follows; Microsoft's installer is not started
+    # (RuntimeInstallerExitCode stands in for it).
+    Invoke-Test 'the_page_follows_the_installers_exit_code' {
+        $rows = @(
+            @(0, $true, 'done'), @(3010, $true, 'done-restart'), @(1641, $true, 'done-restart'), @(1638, $true, 'done'),
+            @(1618, $false, 'again'), @(1602, $false, 'again'), @(1638, $false, 'failed'), @(1603, $false, 'failed'),
+            @(0, $false, 'failed'), @(1618, $true, 'done'), @(1602, $true, 'done'), @(1603, $true, 'done'),
+            @(3010, $false, 'failed'), @(1641, $false, 'failed'))
+        foreach ($row in $rows) {
+            Remove-Key '32' $TestRuntimePrefix
+            Remove-Key '64' $TestRuntimePrefix
+            Set-RuntimePrefix $TestRuntimePrefix
+            if ($row[1]) { foreach ($v in '32', '64') { Set-TestRuntime $v $Arch $required.Major $required.Minor } }
+            $result = Invoke-VerifyOnly $unsigned @{ RuntimeInstallerExitCode = $row[0] }
+            $outcome = @($result.Lines | ForEach-Object { if ($_ -match '^garim-test-outcome: (.+)$') { $Matches[1] } })
+            $state = if ($row[1]) { 'present' } else { 'missing' }
+            if (($outcome -join '|') -ne $row[2]) { throw "exit $($row[0]) with the runtime $state gave '$($outcome -join '|')', not '$($row[2])'" }
+        }
     }
 }
 

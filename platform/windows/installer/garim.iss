@@ -14,13 +14,24 @@
 ;   TestHooks         (test builds only) lets the tests redirect the runtime
 ;                     check to keys they plant and the Program Files check to
 ;                     a directory they made, stand in for what Restart
-;                     Manager reports, and adds log lines of their own
+;                     Manager reports, point the runtime's download at an
+;                     address of their own, stand in for the exit code of
+;                     Microsoft's installer, run the rule for Microsoft's
+;                     package on a file of their choice, compare the
+;                     signer's name with another (never the root), and
+;                     adds log lines of their own
 ; and names the output with ISCC's /F.
 ;
 ; What it does: installs into C:\Program Files\Garim and nowhere else,
 ; registers both filters through the regsvr32 of their architecture, reads
 ; both registry views back before the installation can no longer be rolled
-; back, adds one Start-menu entry for every user, and starts no program.
+; back, adds one Start-menu entry for every user, and starts no program of
+; Garim's. When Microsoft's C++ runtime is missing, a run with a window
+; offers a button; only after the user presses it does Setup download
+; Microsoft's package from Microsoft's address, copy it into a directory
+; of its own under Program Files, run it there if it is Microsoft's
+; redistributable, and remove that directory (ADR-0010's amendment of
+; 2026-12-08, ADR-0027). A silent run never downloads.
 ; Before it writes anything it refuses, with exit code 7 and a line
 ; "garim-refusal: <token>" in the log the caller asked for: a command line
 ; that asks Setup to close programs (close-applications), a directory other
@@ -168,12 +179,68 @@ const
   RuntimeKeyPrefix = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes';
   RuntimeArch = '{#Arch}';
   // Microsoft's permalinks ("Latest supported Visual C++ Redistributable
-  // downloads"). Setup shows the address; it opens no connection.
+  // downloads"). Setup shows the address, and requests it only from the
+  // runtime page's button (DownloadRuntime). RuntimeArchName is how the
+  // package's version resource names the architecture.
 #if Arch == "arm64"
   RuntimeAddress = 'https://aka.ms/vc14/vc_redist.arm64.exe';
+  RuntimeArchName = 'Arm64';
 #else
   RuntimeAddress = 'https://aka.ms/vc14/vc_redist.x64.exe';
+  RuntimeArchName = 'x64';
 #endif
+  // The downloaded package's name in {tmp} and in the run directory.
+  RuntimeFileName = 'vc_redist.exe';
+  // The run directory: this, then 16 random hex digits, in Program Files.
+  RunDirPrefix = 'Garim Setup ';
+  // Today's packages are 12 and 19 MB.
+  MaxRuntimeBytes = 67108864;
+  CopyChunkBytes = 65536;
+  GENERIC_READ = $80000000;
+  // Read sharing only: while Setup holds the source, nobody can write,
+  // replace or delete it.
+  FILE_SHARE_READ = 1;
+  CREATE_NEW = 1;
+  FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
+  FILE_TYPE_DISK = 1;
+  GPTR = $0040;
+  // WinVerifyTrust (Microsoft, "WINTRUST_DATA structure"): no window, no
+  // revocation check, a file, verify then close. "To ensure the
+  // WinVerifyTrust function does not attempt any network retrieval when
+  // verifying code signatures, WTD_CACHE_ONLY_URL_RETRIEVAL must be set".
+  WTD_UI_NONE = 2;
+  WTD_REVOKE_NONE = 0;
+  WTD_CHOICE_FILE = 1;
+  WTD_STATEACTION_VERIFY = 1;
+  WTD_STATEACTION_CLOSE = 2;
+  WTD_CACHE_ONLY_URL_RETRIEVAL = $1000;
+  WintrustDataBytes = 52;
+  WintrustFileInfoBytes = 16;
+  // CRYPT_PROVIDER_SGNR as a 32-bit process sees it: pChainContext follows
+  // cbStruct, a FILETIME and seven four-byte fields.
+  SignerChainOffset = 40;
+  SignerMinBytes = 44;
+  // Microsoft, "CertVerifyCertificateChainPolicy function": the policy
+  // CERT_CHAIN_POLICY_MICROSOFT_ROOT "checks the last element of the first
+  // simple chain for a Microsoft root public key"; the flag
+  // MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG "causes
+  // this function to instead check for the Microsoft application root
+  // 'Microsoft Root Certificate Authority 2011'", which is the root
+  // Microsoft's package chains to (measured on Windows 11 ARM64, both
+  // packages: without the flag they fail, with it they pass). The flag
+  // that would also accept Microsoft's test roots is never set.
+  CERT_CHAIN_POLICY_MICROSOFT_ROOT = 7;
+  MicrosoftApplicationRoot = $00020000;
+  CERT_NAME_SIMPLE_DISPLAY_TYPE = 4;
+  // Compared exactly, as transgui's script compares it (transgui's
+  // vcredist_authenticode.iss at f592bfc9, L205-210). No issuer is pinned:
+  // a shipped Setup cannot follow Microsoft's renewals.
+  MicrosoftSigner = 'Microsoft Corporation';
+  // The start of the package's ProductName. The rest differs between the
+  // two packages of one release ("2022" in one, "v14" in the other, both
+  // 14.52.37029.0, measured 2026-12-08), so only " Redistributable (" with
+  // the architecture is matched besides.
+  ProductNamePrefix = 'Microsoft Visual C++ ';
   TrustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
   SE_FILE_OBJECT = 1;
   OWNER_SECURITY_INFORMATION = 1;
@@ -212,6 +279,36 @@ type
     AppType, Status, Session, Restartable, ProcessId: Cardinal;
   end;
   THolders = array of THolder;
+  // Windows' structures as this 32-bit program passes them: every field
+  // four bytes. A record given as a var parameter to an external function
+  // arrives as a pointer to its fields laid end to end (Pascal Script at
+  // the commit Inno Setup 6.7.1 builds with, remobjects/pascalscript
+  // d6e25439: Source/uPSRuntime.pas L2552-2563 places each field at the
+  // sum of the sizes before it; Source/x86.inc L323-334 passes a var
+  // record's data pointer), as transgui's script passes its own for the
+  // same calls.
+  TGuidValue = record
+    Part1, Part2, Part3, Part4: Cardinal;
+  end;
+  TWintrustFileInfo = record
+    StructSize, FilePath, FileHandle, KnownSubject: Cardinal;
+  end;
+  // WINTRUST_DATA with pSignatureSettings: 52 bytes.
+  TWintrustData = record
+    StructSize, PolicyCallbackData, SIPClientData, UIChoice, RevocationChecks, UnionChoice,
+      FileInfo, StateAction, StateData, URLReference, ProviderFlags, UIContext, SignatureSettings: Cardinal;
+  end;
+  TChainPolicyPara = record
+    StructSize, Flags, ExtraPolicyPara: Cardinal;
+  end;
+  TChainPolicyStatus = record
+    StructSize, Error, ChainIndex, ElementIndex, ExtraPolicyStatus: Cardinal;
+  end;
+  // BY_HANDLE_FILE_INFORMATION.
+  TFileInformation = record
+    Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh,
+      VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow: Cardinal;
+  end;
 
 var
   // This run's refusal token, for the Preparing page; '' on every other page.
@@ -219,6 +316,23 @@ var
   UninstallKeyAtStart: Boolean;
   CopyStarted: Boolean;
   RuntimeAddressEdit: TNewEdit;
+  // The runtime page and its button, made only in a run with a window
+  // whose first refusal would be runtime-missing; nil otherwise.
+  RuntimePage: TWizardPage;
+  DownloadPage: TDownloadWizardPage;
+  RuntimeButton: TNewButton;
+  RuntimeStatusLabel: TNewStaticText;
+  // The page's state, applied to its controls by ApplyRuntimePageState.
+  // RuntimeBusy holds from the press until the press has ended.
+  RuntimeBusy, RuntimeButtonEnabled: Boolean;
+  RuntimeStatus: String;
+  // The run directory this Setup made, '' when there is none, and whether
+  // the copy in it passed every test of the rule.
+  RunDir: String;
+  RunCopyVerified: Boolean;
+  // A removal of RunDir has failed and none has succeeded since, so the
+  // log says when one does.
+  RunDirRemovalFailed: Boolean;
 
 // Setup is a 32-bit program, so pointers are Cardinal.
 function GetNamedSecurityInfoW(ObjectName: String; ObjectType: Integer; SecurityInfo: Cardinal;
@@ -258,6 +372,52 @@ function RmGetList(Session: Cardinal; var Needed, Count: Cardinal; Buffer: Strin
   external 'RmGetList@rstrtmgr.dll stdcall delayload';
 function RmEndSession(Session: Cardinal): Cardinal;
   external 'RmEndSession@rstrtmgr.dll stdcall delayload';
+// For Microsoft's runtime package. Inno Setup loads these DLLs from
+// System32 only (Components/SafeDLLPath.pas L50-52 at tag is-6_7_1:
+// SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)).
+function CreateDirectoryW(Path: String; Security: Cardinal): Boolean;
+  external 'CreateDirectoryW@kernel32.dll stdcall';
+function GetFileType(Handle: Cardinal): Cardinal;
+  external 'GetFileType@kernel32.dll stdcall';
+function GetFileInformationByHandle(Handle: Cardinal; var Information: TFileInformation): Boolean;
+  external 'GetFileInformationByHandle@kernel32.dll stdcall';
+function GetFinalPathNameByHandleW(Handle: Cardinal; Path: String; Chars, Flags: Cardinal): Cardinal;
+  external 'GetFinalPathNameByHandleW@kernel32.dll stdcall';
+function GetLongPathNameW(ShortPath: String; LongPath: String; Chars: Cardinal): Cardinal;
+  external 'GetLongPathNameW@kernel32.dll stdcall';
+function ReadFile(Handle: Cardinal; Buffer: String; Wanted: Cardinal; var Done: Cardinal; Overlapped: Cardinal): Boolean;
+  external 'ReadFile@kernel32.dll stdcall';
+function WriteFile(Handle: Cardinal; Buffer: String; Wanted: Cardinal; var Done: Cardinal; Overlapped: Cardinal): Boolean;
+  external 'WriteFile@kernel32.dll stdcall';
+function GlobalAlloc(Flags, Bytes: Cardinal): Cardinal;
+  external 'GlobalAlloc@kernel32.dll stdcall';
+function GlobalFree(Memory: Cardinal): Cardinal;
+  external 'GlobalFree@kernel32.dll stdcall';
+function CopyPathInto(Destination: Cardinal; const Source: String; Chars: Integer): Cardinal;
+  external 'lstrcpynW@kernel32.dll stdcall';
+procedure StoreFileInfo(Destination: Cardinal; var Source: TWintrustFileInfo; Count: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall';
+procedure ReadCardinal(var Destination: Cardinal; Source: Cardinal; Count: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall';
+function WinVerifyTrust(Window: Cardinal; var Action: TGuidValue; var Data: TWintrustData): Integer;
+  external 'WinVerifyTrust@wintrust.dll stdcall';
+function WTHelperProvDataFromStateData(State: Cardinal): Cardinal;
+  external 'WTHelperProvDataFromStateData@wintrust.dll stdcall';
+function WTHelperGetProvSignerFromChain(ProviderData, SignerIndex, CounterSigner, CounterSignerIndex: Cardinal): Cardinal;
+  external 'WTHelperGetProvSignerFromChain@wintrust.dll stdcall';
+function WTHelperGetProvCertFromChain(Signer, CertIndex: Cardinal): Cardinal;
+  external 'WTHelperGetProvCertFromChain@wintrust.dll stdcall';
+function CertVerifyCertificateChainPolicy(Policy, Chain: Cardinal; var Para: TChainPolicyPara;
+  var Status: TChainPolicyStatus): Boolean;
+  external 'CertVerifyCertificateChainPolicy@crypt32.dll stdcall';
+function CertGetNameStringW(Certificate, NameType, Flags, TypePara: Cardinal; Name: String; Chars: Cardinal): Cardinal;
+  external 'CertGetNameStringW@crypt32.dll stdcall';
+function GetFileVersionInfoSizeW(Path: String; var Ignored: Cardinal): Cardinal;
+  external 'GetFileVersionInfoSizeW@version.dll stdcall';
+function GetFileVersionInfoW(Path: String; Ignored, Bytes: Cardinal; Block: String): Boolean;
+  external 'GetFileVersionInfoW@version.dll stdcall';
+function VerQueryValueW(Block: String; SubBlock: String; var Value: Cardinal; var ValueChars: Cardinal): Boolean;
+  external 'VerQueryValueW@version.dll stdcall';
 #ifdef TestHooks
 procedure CopyBytes(Destination: String; Source: AnsiString; Count: Cardinal);
   external 'RtlMoveMemory@kernel32.dll stdcall';
@@ -1132,11 +1292,21 @@ begin
   end;
 end;
 
+// Whether a higher version of Garim is installed; Installed is its version.
+function IsDowngrade(var Installed: String): Boolean;
+begin
+  Result := RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Installed) and
+    VersionIsHigher(Installed, '{#AppVersion}');
+end;
+
 // The sentence and token of the first reason to install nothing, or ''.
 // Each is logged as "garim-refusal: <token>" with details that name no
 // user or path; only in-use names programs, those of the user's own
-// session (HolderSentence).
-function Refusal(var Token: String): String;
+// session (HolderSentence). Quiet logs nothing and stops after the runtime
+// check: it only asks whether runtime-missing is the first reason, so the
+// later checks (the in-use probe waits up to four seconds) are left to
+// PrepareToInstall, which asks again with the log.
+function Refusal(var Token: String; Quiet: Boolean): String;
 var
   Problem, Found32, Found64, Installed, Holders: String;
   Qualifies32, Qualifies64: Boolean;
@@ -1145,13 +1315,15 @@ begin
   Result := '';
   if AsksToClosePrograms then begin
     Token := 'close-applications';
-    Log('garim-refusal: close-applications');
+    if not Quiet then
+      Log('garim-refusal: close-applications');
     Result := CustomMessage('NoCloseApplications');
     Exit;
   end;
   if CompareText(RemoveBackslashUnlessRoot(WizardDirValue), RemoveBackslashUnlessRoot(FixedDir)) <> 0 then begin
     Token := 'dir';
-    Log('garim-refusal: dir (a directory other than the fixed one was given)');
+    if not Quiet then
+      Log('garim-refusal: dir (a directory other than the fixed one was given)');
     Result := CustomMessage('WrongDirectory');
     Exit;
   end;
@@ -1160,7 +1332,8 @@ begin
     Problem := TreeProblem(FixedDir, 'Garim');
   if Problem <> '' then begin
     Token := 'acl';
-    Log('garim-refusal: acl (' + Problem + ')');
+    if not Quiet then
+      Log('garim-refusal: acl (' + Problem + ')');
     Result := CustomMessage('DirectoryNotSafe');
     Exit;
   end;
@@ -1168,16 +1341,19 @@ begin
   Qualifies64 := RuntimeQualifies(HKLM64, RuntimeKey, Found64);
   // No continuation line may begin with an opening bracket: Inno Setup
   // reads such a line as a section tag, in [Code] too.
-  Log('garim-runtime: ' + IntToStr(RuntimeMinMajor) + '.' + IntToStr(RuntimeMinMinor) +
-    ' required; 32-bit view ' + Found32 + ', 64-bit view ' + Found64);
+  if not Quiet then
+    Log('garim-runtime: ' + IntToStr(RuntimeMinMajor) + '.' + IntToStr(RuntimeMinMinor) +
+      ' required; 32-bit view ' + Found32 + ', 64-bit view ' + Found64);
   if not Qualifies32 and not Qualifies64 then begin
     Token := 'runtime-missing';
-    Log('garim-refusal: runtime-missing');
+    if not Quiet then
+      Log('garim-refusal: runtime-missing');
     Result := CustomMessage('RuntimeMissing');
     Exit;
   end;
-  if RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Installed) and
-     VersionIsHigher(Installed, '{#AppVersion}') then begin
+  if Quiet then
+    Exit;
+  if IsDowngrade(Installed) then begin
     Token := 'downgrade';
     Log('garim-refusal: downgrade (installed ' + Installed + ', this is {#AppVersion})');
     Result := CustomMessage('Downgrade');
@@ -1194,16 +1370,42 @@ begin
   end;
 end;
 
-// --- The Preparing page's address ---
+// Whether the runtime page is to be offered, a silent run aside: the
+// runtime is the only reason to refuse among close-applications, dir, acl,
+// runtime-missing and downgrade (a machine that will be refused anyway is
+// not first sent to install Microsoft's runtime). The in-use probe, which
+// waits, is not asked: what holds a file can change before the install.
+// Refusal checks runtime-missing before downgrade, so a machine with a
+// newer Garim AND no runtime (rare: a newer Garim was installed with the
+// runtime, which was removed since) is refused with runtime-missing and
+// Microsoft's address, without the page, and would be refused for the
+// downgrade at the next run.
+function RuntimePageWanted: Boolean;
+var
+  Token, Installed: String;
+begin
+  Refusal(Token, True);
+  Result := (Token = 'runtime-missing') and not IsDowngrade(Installed);
+end;
+
+// --- The address ---
+
+// The one place an address box is made: read-only, holding Microsoft's
+// address, on Parent. The Preparing page keeps its own, for a run that
+// reaches the refusal without the runtime page.
+function NewAddressEdit(Parent: TWinControl): TNewEdit;
+begin
+  Result := TNewEdit.Create(WizardForm);
+  Result.Parent := Parent;
+  Result.ReadOnly := True;
+  Result.Text := RuntimeAddress;
+end;
 
 // Made once, hidden; shown by CurPageChanged when this run's refusal is
 // runtime-missing, so Back and Next never add a second one.
 procedure CreateRuntimeControls;
 begin
-  RuntimeAddressEdit := TNewEdit.Create(WizardForm);
-  RuntimeAddressEdit.Parent := WizardForm.PreparingPage;
-  RuntimeAddressEdit.ReadOnly := True;
-  RuntimeAddressEdit.Text := RuntimeAddress;
+  RuntimeAddressEdit := NewAddressEdit(WizardForm.PreparingPage);
   RuntimeAddressEdit.Visible := False;
 end;
 
@@ -1218,22 +1420,810 @@ begin
   RuntimeAddressEdit.Width := WizardForm.PreparingPage.Width - RuntimeAddressEdit.Left;
 end;
 
+// --- Microsoft's runtime package: the run directory ---
+
+function RuntimeIsInstalled: Boolean;
+var
+  Found: String;
+begin
+  Result := RuntimeQualifies(HKLM32, RuntimeKey, Found) or RuntimeQualifies(HKLM64, RuntimeKey, Found);
+end;
+
+function RunDirFile: String;
+begin
+  Result := RunDir + '\' + RuntimeFileName;
+end;
+
+// Removes the run directory this Setup made, if any. No directory is
+// removed by a name pattern: a run directory a killed Setup left stays
+// until an administrator deletes it (README), as Inno Setup's own run
+// directory is never swept by a later Setup (it is named "is-" and a
+// random part, SetupLdrAndSetup.InstFunc.pas L176 at tag is-6_7_1, and
+// nothing in its source enumerates one left behind).
+// When the removal fails (a program holds the file open: users may read
+// it), RunDir is kept, so that the next call, at the latest the one in
+// DeinitializeSetup, tries again.
+procedure RemoveRunDir;
+begin
+  RunCopyVerified := False;
+  if RunDir = '' then
+    Exit;
+  if DelTree(RunDir, True, True, True) then begin
+    RunDir := '';
+    if RunDirRemovalFailed then
+      Log('garim-runtime-copy: the run directory is removed');
+    RunDirRemovalFailed := False;
+  end else begin
+    Log('garim-runtime-copy: the run directory could not be removed yet');
+    RunDirRemovalFailed := True;
+  end;
+end;
+
+// The removal right after Microsoft's installer has ended: something
+// (Microsoft's bundle finishing, a scanner) can hold the file for moments
+// after the exit (seen on Windows 11 ARM64 in two runs of four), so a held
+// file gets DelayDeleteFile's 13 tries before the later removals (Next,
+// the end of Setup) are left to it. 13 is the count Inno Setup itself uses
+// for a file in use (at tag is-6_7_1: Setup.Uninstall.pas L273 and L458,
+// Setup.DownloadFileFunc.pas L433, each DelayDeleteFile(..., 13, 50, 250)).
+// The script's DelayDeleteFile waits 250 ms before every retry
+// (Setup.ScriptFunc.pas L950 passes 250, 250 to the delays that
+// SetupLdrAndSetup.InstFunc.pas L251-266 takes as parameters), so this
+// is about three seconds on the wizard's thread, while the page still
+// says that Microsoft's installer is running and its buttons are off.
+procedure RemoveRunDirAfterInstaller;
+begin
+  RemoveRunDir;
+  if RunDir = '' then
+    Exit;
+  DelayDeleteFile(RunDirFile, 13);
+  RemoveRunDir;
+end;
+
+// The last removal, when Setup ends: RemoveRunDir; if the file is still
+// held, DelayDeleteFile's 13 tries of the file (about three seconds, as in
+// RemoveRunDirAfterInstaller), then the directory again; if it still
+// stands, the file and then the directory are marked for deletion at the
+// next restart. Inno Setup's own uninstaller does the same for a file in
+// use (at tag is-6_7_1): it marks the file with RestartReplace and an
+// empty second name (Setup.UninstallLog.pas L625-642), and later the
+// file's directory with MoveFileEx, no new name and
+// MOVEFILE_DELAY_UNTIL_REBOOT (LoggedRestartDeleteDir,
+// Setup.UninstallLog.pas L273-283). The script's RestartReplace calls
+// MoveFileEx with MOVEFILE_DELAY_UNTIL_REBOOT and MOVEFILE_REPLACE_EXISTING
+// (Setup.InstFunc.pas L228-248), and an empty second name becomes no new
+// name (Setup.RedirFunc.pas L414-417), so it marks a file or a directory
+// for deletion; MOVEFILE_REPLACE_EXISTING has nothing to replace then.
+// Microsoft, "MoveFileExW": "If lpExistingFileName
+// refers to a directory, the system removes the directory at restart only
+// if the directory is empty"; the file is registered first. This needs an
+// administrator, which Setup is.
+procedure RemoveRunDirAtEnd;
+begin
+  RemoveRunDir;
+  if RunDir = '' then
+    Exit;
+  DelayDeleteFile(RunDirFile, 13);
+  RemoveRunDir;
+  if RunDir = '' then
+    Exit;
+  try
+    if FileExists(RunDirFile) then
+      RestartReplace(RunDirFile, '');
+    RestartReplace(RunDir, '');
+    Log('garim-runtime-copy: the run directory is removed at the next restart');
+  except
+    Log('garim-runtime-copy: the run directory could not be removed or marked for removal');
+  end;
+  RunDir := '';
+end;
+
+// Makes a new run directory: a child of Program Files, so only
+// administrators, SYSTEM and TrustedInstaller write it, the same rules
+// ProgramFilesProblem has found in Program Files before the page was
+// offered. CreateDirectoryW fails when the name exists, so no directory or
+// junction made earlier can be taken over; the result is checked as Garim's
+// own directory is. Returns why not, or ''.
+function MakeRunDir: String;
+var
+  Path: String;
+begin
+  // One run directory at a time: one that could not be removed yet is
+  // tried again, and kept track of, rather than forgotten.
+  RemoveRunDir;
+  if RunDir <> '' then begin
+    Result := 'an earlier run directory could not be removed yet';
+    Exit;
+  end;
+  Path := ExpandConstant('{commonpf64}') + '\' + RunDirPrefix +
+    Format('%.4x%.4x%.4x%.4x', [Random($10000), Random($10000), Random($10000), Random($10000)]);
+  if not CreateDirectoryW(Path, 0) then begin
+    Result := 'the run directory could not be made, error ' + IntToStr(DLLGetLastError);
+    Exit;
+  end;
+  RunDir := Path;
+  Result := DirectoryProblem(RunDir, 'the run directory');
+end;
+
+// Path as GetFinalPathNameByHandleW would write it ('\\?\' and the long
+// form), or '' when it cannot be read. {tmp} can hold a short name.
+function ExpectedFinalPath(const Path: String): String;
+var
+  Chars: Cardinal;
+begin
+  Result := StringOfChar(#0, 1024);
+  Chars := GetLongPathNameW(Path, Result, 1024);
+  if (Chars = 0) or (Chars >= 1024) then
+    Result := ''
+  else
+    Result := '\\?\' + Copy(Result, 1, Chars);
+end;
+
+function FinalPath(Handle: Cardinal): String;
+var
+  Chars: Cardinal;
+begin
+  Result := StringOfChar(#0, 1024);
+  Chars := GetFinalPathNameByHandleW(Handle, Result, 1024, 0);
+  if (Chars = 0) or (Chars >= 1024) then
+    Result := ''
+  else
+    Result := Copy(Result, 1, Chars);
+end;
+
+// Why the opened source may not be copied, or ''; Size is its size. A
+// regular file on a disk, not a reparse point, with one link (a hard link
+// to a file the user cannot read is refused), at most MaxRuntimeBytes,
+// read from the handle (as Inno Setup reads a directory it opened with
+// read sharing and FILE_FLAG_OPEN_REPARSE_POINT before it deletes it,
+// Setup.MainFunc.pas L1516-1524 at tag is-6_7_1). The final path is
+// compared too, but it is not what protects: only a copy that passed the
+// rule in the run directory is ever run.
+function SourceProblem(Handle: Cardinal; const Source: String; var Size: Cardinal): String;
+var
+  Information: TFileInformation;
+  Final: String;
+begin
+  Result := '';
+  Size := 0;
+  if GetFileType(Handle) <> FILE_TYPE_DISK then
+    Result := 'not a file on a disk'
+  else if not GetFileInformationByHandle(Handle, Information) then
+    Result := 'its information could not be read, error ' + IntToStr(DLLGetLastError)
+  else if (Information.Attributes and (ReparsePointAttribute or DirectoryAttribute)) <> 0 then
+    Result := 'a reparse point or a directory'
+  else if Information.Links <> 1 then
+    Result := 'it has more than one link'
+  else if (Information.SizeHigh <> 0) or (Information.SizeLow = 0) or (Information.SizeLow > MaxRuntimeBytes) then
+    Result := 'empty or larger than 64 MB'
+  else begin
+    Final := FinalPath(Handle);
+    if (Final = '') or (AnsiLowercase(Final) <> AnsiLowercase(ExpectedFinalPath(Source))) then
+      Result := 'it is not where it was downloaded'
+    else
+      Size := Information.SizeLow;
+  end;
+end;
+
+// Copies exactly Size bytes from the open Source handle into a new file
+// Target, never more; ReadFile ending early is a failure.
+function CopyFromHandle(Source: Cardinal; const Target: String; Size: Cardinal): String;
+var
+  Handle, Copied, Wanted, Done, Written: Cardinal;
+  Buffer: String;
+begin
+  Result := '';
+  Handle := CreateFileW(Target, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+  if Handle = INVALID_HANDLE_VALUE then begin
+    Result := 'the copy could not be made, error ' + IntToStr(DLLGetLastError);
+    Exit;
+  end;
+  try
+    // Two bytes a character: the buffer holds CopyChunkBytes.
+    Buffer := StringOfChar(#0, CopyChunkBytes div 2);
+    Copied := 0;
+    while (Result = '') and (Copied < Size) do begin
+      Wanted := Size - Copied;
+      if Wanted > CopyChunkBytes then
+        Wanted := CopyChunkBytes;
+      if not ReadFile(Source, Buffer, Wanted, Done, 0) or (Done = 0) or (Done > Wanted) then
+        Result := 'reading stopped early'
+      else if not WriteFile(Handle, Buffer, Done, Written, 0) or (Written <> Done) then
+        Result := 'writing the copy failed'
+      else
+        Copied := Copied + Done;
+    end;
+  finally
+    CloseHandle(Handle);
+  end;
+end;
+
+// Copies the downloaded file at Source into a new run directory THROUGH
+// one handle opened with read sharing only, so the bytes in the run
+// directory are those of the file that was checked, whatever the path is
+// made to point at afterwards (WireGuard acts on the opened handle in the
+// same way: WireGuard/wireguard-windows, conf/path_windows.go L64-124 at
+// 6ece77bc). On failure the run directory is removed.
+function CopyIntoRunDir(const Source: String): Boolean;
+var
+  Handle, Size: Cardinal;
+  Why: String;
+begin
+  Handle := CreateFileW(Source, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+  if Handle = INVALID_HANDLE_VALUE then
+    Why := 'the downloaded file could not be opened, error ' + IntToStr(DLLGetLastError)
+  else begin
+    try
+      Why := SourceProblem(Handle, Source, Size);
+      if Why = '' then
+        Why := MakeRunDir;
+      if Why = '' then
+        Why := CopyFromHandle(Handle, RunDirFile, Size);
+    finally
+      CloseHandle(Handle);
+    end;
+  end;
+  Result := Why = '';
+  if Result then
+    Log('garim-runtime-copy: ok')
+  else begin
+    Log('garim-runtime-copy: failed (' + Why + ')');
+    RemoveRunDir;
+  end;
+end;
+
+// --- Microsoft's runtime package: is it Microsoft's redistributable? ---
+
+// The display name the signer must have: Microsoft Corporation.
+function ExpectedSignerName: String;
+#ifdef TestHooks
+var
+  Hooked: String;
+#endif
+begin
+  Result := MicrosoftSigner;
+#ifdef TestHooks
+  // Test builds only: ExpectedSigner replaces the name, so that a test can
+  // see a file refused for its signer's name. It cannot make a file pass
+  // that does not chain to Microsoft's 2011 application root: the chain
+  // test runs first and is not hooked.
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ExpectedSigner', Hooked) then
+    Result := Hooked;
+#endif
+end;
+
+// Why the verified signer of the state is not Microsoft's, or '': the
+// signer's chain ends in Microsoft's 2011 application root, and the
+// signer's display name is exactly Microsoft Corporation. Both read from
+// the state WinVerifyTrust left, so they describe the signature it
+// verified.
+function SignerProblem(State: Cardinal): String;
+var
+  Signer, SignerBytes, Chain, ProviderCert, Certificate, Chars: Cardinal;
+  Para: TChainPolicyPara;
+  Status: TChainPolicyStatus;
+  Name: String;
+begin
+  Result := 'not-microsoft (the signer cannot be read)';
+  Signer := WTHelperGetProvSignerFromChain(WTHelperProvDataFromStateData(State), 0, 0, 0);
+  if Signer = 0 then
+    Exit;
+  ReadCardinal(SignerBytes, Signer, 4);
+  if SignerBytes < SignerMinBytes then
+    Exit;
+  ReadCardinal(Chain, Signer + SignerChainOffset, 4);
+  ProviderCert := WTHelperGetProvCertFromChain(Signer, 0);
+  if (Chain = 0) or (ProviderCert = 0) then
+    Exit;
+  // CRYPT_PROVIDER_CERT: cbStruct, then pCert.
+  ReadCardinal(Certificate, ProviderCert + 4, 4);
+  if Certificate = 0 then
+    Exit;
+  Para.StructSize := 12;
+  Para.Flags := MicrosoftApplicationRoot;
+  Para.ExtraPolicyPara := 0;
+  Status.StructSize := 20;
+  Status.Error := $FFFFFFFF;
+  if not CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, Chain, Para, Status) or
+     (Status.Error <> 0) then begin
+    Result := 'not-microsoft (the chain does not end in Microsoft''s application root, 0x' + Format('%.8x', [Status.Error]) + ')';
+    Exit;
+  end;
+  Name := StringOfChar(#0, 256);
+  Chars := CertGetNameStringW(Certificate, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, 0, Name, 256);
+  if (Chars > 0) and (Chars <= 256) then
+    Name := Copy(Name, 1, Chars - 1)
+  else
+    Name := '';
+  // The signer's name is another party's text: compared, never logged.
+  if Name <> ExpectedSignerName then
+    Result := 'not-microsoft (the signer is not Microsoft Corporation)'
+  else
+    Result := '';
+end;
+
+// The first three tests of the rule on the file at Path, logged as
+// "garim-runtime-signature: ok | invalid (...) | not-microsoft (...)".
+// WinVerifyTrust checks the Authenticode signature with no network
+// retrieval (as Omaha does when no network is allowed,
+// google/omaha signaturevalidator.cc L470-518 at c3e428cc); its state
+// is closed on every path. The file info and its path live in memory
+// of Windows' own (GlobalAlloc), as transgui's script places them.
+function SignedByMicrosoft(const Path: String): Boolean;
+var
+  Action: TGuidValue;
+  Data: TWintrustData;
+  FileInfo: TWintrustFileInfo;
+  FileInfoMemory, PathMemory: Cardinal;
+  Verdict: Integer;
+  Why: String;
+begin
+  // WINTRUST_ACTION_GENERIC_VERIFY_V2, {00AAC56B-CD44-11D0-8CC2-00C04FC295EE}.
+  Action.Part1 := $00AAC56B;
+  Action.Part2 := $11D0CD44;
+  Action.Part3 := $C000C28C;
+  Action.Part4 := $EE95C24F;
+  PathMemory := GlobalAlloc(GPTR, (Length(Path) + 1) * 2);
+  FileInfoMemory := GlobalAlloc(GPTR, WintrustFileInfoBytes);
+  // No Exit inside the try: the memory is always freed.
+  try
+    if (PathMemory = 0) or (FileInfoMemory = 0) or (CopyPathInto(PathMemory, Path, Length(Path) + 1) = 0) then
+      Why := 'invalid (no memory for the check)'
+    else begin
+      FileInfo.StructSize := WintrustFileInfoBytes;
+      FileInfo.FilePath := PathMemory;
+      FileInfo.FileHandle := 0;
+      FileInfo.KnownSubject := 0;
+      StoreFileInfo(FileInfoMemory, FileInfo, WintrustFileInfoBytes);
+      Data.StructSize := WintrustDataBytes;
+      Data.PolicyCallbackData := 0;
+      Data.SIPClientData := 0;
+      Data.UIChoice := WTD_UI_NONE;
+      Data.RevocationChecks := WTD_REVOKE_NONE;
+      Data.UnionChoice := WTD_CHOICE_FILE;
+      Data.FileInfo := FileInfoMemory;
+      Data.StateAction := WTD_STATEACTION_VERIFY;
+      Data.StateData := 0;
+      Data.URLReference := 0;
+      Data.ProviderFlags := WTD_CACHE_ONLY_URL_RETRIEVAL;
+      Data.UIContext := 0;
+      Data.SignatureSettings := 0;
+      Verdict := WinVerifyTrust(INVALID_HANDLE_VALUE, Action, Data);
+      try
+        if Verdict <> 0 then
+          Why := 'invalid (0x' + Format('%.8x', [Verdict]) + ')'
+        else
+          Why := SignerProblem(Data.StateData);
+      finally
+        Data.StateAction := WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(INVALID_HANDLE_VALUE, Action, Data);
+      end;
+    end;
+  finally
+    if FileInfoMemory <> 0 then
+      GlobalFree(FileInfoMemory);
+    if PathMemory <> 0 then
+      GlobalFree(PathMemory);
+  end;
+  Result := Why = '';
+  if Result then
+    Log('garim-runtime-signature: ok')
+  else
+    Log('garim-runtime-signature: ' + Why);
+end;
+
+// The ProductName of the version resource's first translation, or ''.
+function ProductName(const Path: String): String;
+var
+  Ignored, Bytes, Value, ValueChars, Translation, Chars: Cardinal;
+  Block: String;
+begin
+  Result := '';
+  Bytes := GetFileVersionInfoSizeW(Path, Ignored);
+  if (Bytes = 0) or (Bytes > 1048576) then
+    Exit;
+  // Two bytes a character, one more for an odd size.
+  Block := StringOfChar(#0, Bytes div 2 + 1);
+  if not GetFileVersionInfoW(Path, 0, Bytes, Block) then
+    Exit;
+  // For a value that is not text, ValueChars counts bytes.
+  if not VerQueryValueW(Block, '\VarFileInfo\Translation', Value, ValueChars) or (ValueChars < 4) then
+    Exit;
+  ReadCardinal(Translation, Value, 4);
+  if not VerQueryValueW(Block, '\StringFileInfo\' + Format('%.4x%.4x', [Translation and $FFFF, Translation shr 16]) +
+     '\ProductName', Value, ValueChars) or (Value = 0) then
+    Exit;
+  Chars := lstrlenW(Value);
+  if (Chars = 0) or (Chars > ValueChars) then
+    Exit;
+  SetLength(Result, Chars);
+  RtlMoveMemory(Result, Value, Chars * 2);
+end;
+
+// The fourth test, on the version resource the signature covers: the
+// file is the Visual C++ redistributable of this Setup's architecture and
+// at least the runtime Garim needs. Logged as "garim-runtime-identity:
+// ok | not-the-redistributable (...)".
+function IsTheRedistributable(const Path: String): Boolean;
+var
+  Name: String;
+  VersionMS, VersionLS, Major, Minor: Cardinal;
+begin
+  Result := False;
+  Name := ProductName(Path);
+  if Copy(Name, 1, Length(ProductNamePrefix)) <> ProductNamePrefix then
+    Log('garim-runtime-identity: not-the-redistributable (the product name)')
+  else if Pos(Lowercase(' Redistributable (' + RuntimeArchName + ')'), Lowercase(Name)) = 0 then
+    Log('garim-runtime-identity: not-the-redistributable (another architecture)')
+  else if not GetVersionNumbers(Path, VersionMS, VersionLS) then
+    Log('garim-runtime-identity: not-the-redistributable (no version)')
+  else begin
+    Major := VersionMS shr 16;
+    Minor := VersionMS and $FFFF;
+    Result := (Major > RuntimeMinMajor) or ((Major = RuntimeMinMajor) and (Minor >= RuntimeMinMinor));
+    if Result then
+      Log('garim-runtime-identity: ok')
+    else
+      Log('garim-runtime-identity: not-the-redistributable (version ' + IntToStr(Major) + '.' + IntToStr(Minor) + ')');
+  end;
+end;
+
+// The whole rule: the file is Microsoft's redistributable only when all
+// four tests pass (ADR-0010's amendment of 2026-12-08).
+function RuntimeIsMicrosofts(const Path: String): Boolean;
+begin
+  Result := SignedByMicrosoft(Path);
+  if Result then
+    Result := IsTheRedistributable(Path);
+end;
+
+// --- Microsoft's runtime package: the download and the run ---
+
+// The address the button requests: Microsoft's, which the page shows.
+function RuntimeUrl: String;
+#ifdef TestHooks
+var
+  Hooked: String;
+#endif
+begin
+  Result := RuntimeAddress;
+#ifdef TestHooks
+  // Test builds only: the tests point the download at a listener of
+  // their own on the loopback.
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'RuntimeUrl', Hooked) then
+    Result := Hooked;
+#endif
+end;
+
+// The one request Setup makes, through Inno Setup's download page, which
+// processes messages itself and has a working Stop button
+// (Setup.WizardForm.CustomPages.pas L944-1003 and L1135-1160 at tag
+// is-6_7_1; InnoDependencyInstaller downloads the runtime the same way,
+// DomGries/InnoDependencyInstaller CodeDependencies.iss L97, L111-127 and
+// L295-299 at 212f4ab9). Any failure, the Stop button included, raises
+// (Setup.WizardForm.CustomPages.pas L1135-1160: no exception is caught
+// there; Setup.DownloadFileFunc.pas raises on an HTTP status outside 2xx,
+// L245-249, and on a size that does not match, L476-479). The file lands
+// in {tmp}. Called only from the runtime page's button.
+// What the engine sends: for each file added to the page one GET, with
+// the redirects it follows (Setup.DownloadFileFunc.pas L155-180, the GET
+// at L173); no size or date request (those, HEAD at L537, are made only by
+// DownloadTemporaryFileSize and DownloadTemporaryFileDate, which this
+// script does not call). The user agent is the constant "Inno Setup
+// 6.7.1" (L117-121, Shared.Struct.pas L19-20), which a script cannot
+// change. An Authorization header is added only for a user name and
+// password (L164-170), which Add with an address that holds none never
+// gives; this script adds no header.
+function DownloadRuntime: Boolean;
+begin
+  Result := False;
+  DownloadPage.Clear;
+  DownloadPage.Add(RuntimeUrl, RuntimeFileName, '');
+  DownloadPage.Show;
+  try
+    try
+      DownloadPage.Download;
+      Result := True;
+    except
+      Result := False;
+    end;
+  finally
+    DownloadPage.Hide;
+  end;
+  if Result then
+    Log('garim-runtime-download: ok')
+  else if DownloadPage.AbortedByUser then
+    Log('garim-runtime-download: failed (stopped by the user)')
+  else
+    Log('garim-runtime-download: failed');
+end;
+
+// Runs the verified copy and waits for it, from and in the run directory
+// (no file beside it can be planted). /passive shows Microsoft's own
+// progress window and asks nothing; /norestart leaves a restart to the
+// user (Microsoft documents "/install /passive /norestart" for the
+// package; InnoDependencyInstaller passes "/passive /norestart",
+// CodeDependencies.iss L616 at 212f4ab9). Exec is CreateProcess, not the
+// shell. False when it could not be started.
+function RunRuntimeInstaller(var ExitCode: Integer): Boolean;
+#ifdef TestHooks
+var
+  Hooked: Cardinal;
+#endif
+begin
+#ifdef TestHooks
+  // Test builds only: the exit code stands in for Microsoft's installer,
+  // which is then not started.
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'RuntimeInstallerExitCode', Hooked) then begin
+    ExitCode := Hooked;
+    Result := True;
+    Exit;
+  end;
+#endif
+  Result := Exec(RunDir + '\' + RuntimeFileName, '/install /passive /norestart', RunDir, SW_SHOW, ewWaitUntilTerminated, ExitCode);
+end;
+
+// What the page does after Microsoft's installer exited with ExitCode and
+// the runtime check then found Installed or not: 'done', 'done-restart',
+// 'again' (another press runs the same verified copy) or 'failed'. The
+// codes are Windows Installer's (Microsoft, "MsiExec.exe and InstMsi.exe
+// error messages", learn.microsoft.com/windows/win32/msi/error-codes, read
+// 2026-12-08): 0 success; 3010 "A restart is required to complete the
+// install"; 1641 "The installer has initiated a restart"; 1638 "Another
+// version of this product is already installed"; 1618 "Another
+// installation is already in progress"; 1602 "The user canceled
+// installation". The runtime check decides, whatever the code: present is
+// done (with the restart sentence after 3010 or 1641), missing is
+// another try after 1618 or 1602 and a failure otherwise.
+function RuntimeOutcome(ExitCode: Integer; Installed: Boolean): String;
+begin
+  if Installed and ((ExitCode = 3010) or (ExitCode = 1641)) then
+    Result := 'done-restart'
+  else if Installed then
+    Result := 'done'
+  else if (ExitCode = 1618) or (ExitCode = 1602) then
+    Result := 'again'
+  else
+    Result := 'failed';
+end;
+
+// --- The runtime page ---
+
+// Puts the page's state on its controls, when the page is shown. The
+// download page's Hide comes back to the runtime page through SetCurPage,
+// which enables Next and Cancel again (Setup.WizardForm.pas L2320-2378 at
+// tag is-6_7_1), so CurPageChanged calls this too. While busy, Next and
+// Cancel are disabled; the window's close box then does nothing.
+procedure ApplyRuntimePageState;
+begin
+  if (RuntimePage = nil) or (WizardForm.CurPageID <> RuntimePage.ID) then
+    Exit;
+  RuntimeButton.Enabled := RuntimeButtonEnabled and not RuntimeBusy;
+  RuntimeStatusLabel.Caption := RuntimeStatus;
+  RuntimeStatusLabel.AdjustHeight;
+  // DisableReadyPage: Next on this page starts the installation, so it
+  // says so (Inno Setup's help, DisableReadyPage).
+  WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+  WizardForm.NextButton.Enabled := not RuntimeBusy;
+  WizardForm.CancelButton.Enabled := not RuntimeBusy;
+end;
+
+procedure SetRuntimeStatus(const Text: String);
+begin
+  RuntimeStatus := Text;
+  ApplyRuntimePageState;
+end;
+
+// A failed press: the page keeps its address and says to use it; the
+// button stays off, so nothing repeats on its own.
+procedure RuntimeFailed;
+begin
+  RemoveRunDir;
+  RuntimeButtonEnabled := False;
+  RuntimeStatus := CustomMessage('RuntimeFailed');
+end;
+
+// Runs the verified copy and acts on the outcome. After 1618 or 1602 the
+// copy is kept for another press, which makes no second request.
+procedure InstallVerifiedRuntime;
+var
+  ExitCode: Integer;
+  Outcome: String;
+begin
+  SetRuntimeStatus(CustomMessage('RuntimeInstalling'));
+  if not RunRuntimeInstaller(ExitCode) then begin
+    Log('garim-runtime-install: not started, error ' + IntToStr(ExitCode));
+    RuntimeFailed;
+    Exit;
+  end;
+  Log('garim-runtime-install: exit ' + IntToStr(ExitCode));
+  Outcome := RuntimeOutcome(ExitCode, RuntimeIsInstalled);
+  if Outcome = 'again' then begin
+    RuntimeButtonEnabled := True;
+    RuntimeStatus := CustomMessage('RuntimeInstallerBusy');
+  end else if Outcome = 'failed' then begin
+    RemoveRunDirAfterInstaller;
+    RuntimeFailed;
+  end else begin
+    RemoveRunDirAfterInstaller;
+    if Outcome = 'done-restart' then
+      RuntimeStatus := CustomMessage('RuntimeDoneRestart')
+    else
+      RuntimeStatus := CustomMessage('RuntimeDone');
+  end;
+end;
+
+// The button. The only caller of DownloadRuntime. Whatever happens inside,
+// the finally leaves the page usable: Next, Cancel and the close box work
+// again.
+procedure RuntimeButtonClick(Sender: TObject);
+begin
+  try
+    try
+      RuntimeBusy := True;
+      RuntimeButtonEnabled := False;
+      // A runtime installed meanwhile (by hand, or by another program)
+      // needs no request.
+      if RuntimeIsInstalled then begin
+        RemoveRunDir;
+        RuntimeStatus := CustomMessage('RuntimeDone');
+      end else begin
+        if not RunCopyVerified then begin
+          SetRuntimeStatus(CustomMessage('RuntimeDownloading'));
+          // Inno Setup compiles "and" to stop at the first False
+          // (Compiler.ScriptCompiler.pas L478 at tag is-6_7_1).
+          if DownloadRuntime and CopyIntoRunDir(ExpandConstant('{tmp}') + '\' + RuntimeFileName) then
+            RunCopyVerified := RuntimeIsMicrosofts(RunDirFile);
+        end;
+        if RunCopyVerified then
+          InstallVerifiedRuntime
+        else
+          RuntimeFailed;
+      end;
+    except
+      Log('garim-runtime-install: stopped by an error in the script');
+      RuntimeFailed;
+    end;
+  finally
+    RuntimeBusy := False;
+    ApplyRuntimePageState;
+  end;
+end;
+
+// A label across the runtime page's width, its top at Top.
+function NewPageLabel(Top: Integer; const Caption: String): TNewStaticText;
+begin
+  Result := TNewStaticText.Create(WizardForm);
+  Result.AutoSize := False;
+  Result.WordWrap := True;
+  Result.Top := Top;
+  Result.Width := RuntimePage.SurfaceWidth;
+  Result.Caption := Caption;
+  Result.Parent := RuntimePage.Surface;
+  Result.AdjustHeight;
+end;
+
+// The page, from the top: the sentence, Microsoft's address, the button
+// with its note, the status line. Before the Ready page, which this
+// script disables, so its Next starts the installation.
+procedure CreateRuntimePage;
+var
+  Sentence, Note: TNewStaticText;
+  Address: TNewEdit;
+begin
+  RuntimePage := CreateCustomPage(wpWelcome, SetupMessage(msgWizardPreparing), '');
+  DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), '', nil);
+  Sentence := NewPageLabel(0, CustomMessage('RuntimeMissingPage'));
+  Address := NewAddressEdit(RuntimePage.Surface);
+  Address.Top := Sentence.Top + Sentence.Height + ScaleY(8);
+  Address.Width := RuntimePage.SurfaceWidth;
+  RuntimeButton := TNewButton.Create(WizardForm);
+  RuntimeButton.Parent := RuntimePage.Surface;
+  RuntimeButton.Caption := CustomMessage('RuntimeDownloadButton');
+  RuntimeButton.Top := Address.Top + Address.Height + ScaleY(16);
+  RuntimeButton.Width := WizardForm.CalculateButtonWidth([RuntimeButton.Caption]);
+  RuntimeButton.Height := WizardForm.NextButton.Height;
+  RuntimeButton.OnClick := @RuntimeButtonClick;
+  Note := NewPageLabel(RuntimeButton.Top + RuntimeButton.Height + ScaleY(8), CustomMessage('RuntimeDownloadNote'));
+  RuntimeStatusLabel := NewPageLabel(Note.Top + Note.Height + ScaleY(16), '');
+  RuntimeButtonEnabled := True;
+  RuntimeStatus := '';
+end;
+
+#ifdef TestHooks
+// Test builds only: VerifyOnly (a path) makes Setup copy that file into a
+// run directory as the button would, apply the rule there, log the run
+// directory's path and rules, and, with RuntimeInstallerExitCode set, log
+// what the page would do after that code; then remove the run directory
+// and end without installing anything. Nothing is ever started. So CI
+// applies the one rule, this script's, to real files.
+procedure VerifyOnly(const Path: String);
+var
+  Sddl: String;
+  Code: Cardinal;
+begin
+  if CopyIntoRunDir(Path) then begin
+    Log('garim-test-run-dir-path: ' + RunDir);
+    if SecurityDescriptorText(RunDir, Sddl) = 0 then
+      Log('garim-test-run-dir-sddl: ' + Sddl);
+    RuntimeIsMicrosofts(RunDirFile);
+  end;
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'RuntimeInstallerExitCode', Code) then
+    Log('garim-test-outcome: ' + RuntimeOutcome(Code, RuntimeIsInstalled));
+  RemoveRunDir;
+end;
+#endif
+
 // --- Events ---
 
 function InitializeSetup: Boolean;
+#ifdef TestHooks
+var
+  Sddl, Path: String;
+#endif
 begin
   UninstallKeyAtStart := RegKeyExists(HKLM64, UninstallKey);
   Result := True;
+#ifdef TestHooks
+  // Test builds only: {tmp}'s rules, which the tests hold to "the user
+  // reads and executes, nothing more", and the rule run on a file.
+  if SecurityDescriptorText(ExpandConstant('{tmp}'), Sddl) = 0 then
+    Log('garim-test-tmp-sddl: ' + Sddl);
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'VerifyOnly', Path) then begin
+    VerifyOnly(Path);
+    Result := False;
+  end;
+#endif
 end;
 
+// The runtime page is offered once, decided here (RuntimePageWanted), only
+// in a run with a window. PrepareToInstall asks again in every run, so no
+// run installs Garim without the runtime.
 procedure InitializeWizard;
 begin
   CreateRuntimeControls;
+#ifdef TestHooks
+  // Test builds only: what the decision is, also in a silent run, which
+  // never shows the page, so the tests can see it.
+  if RuntimePageWanted then
+    Log('garim-test-runtime-page: offered')
+  else
+    Log('garim-test-runtime-page: not-offered');
+#endif
+  if WizardSilent then
+    Exit;
+  if RuntimePageWanted then
+    CreateRuntimePage;
+end;
+
+// Next on the runtime page: nothing while a press is under way; then
+// Setup goes on only when the runtime check passes now (a runtime
+// installed by hand while the page was open counts).
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (RuntimePage = nil) or (CurPageID <> RuntimePage.ID) then
+    Exit;
+  if RuntimeBusy then begin
+    Result := False;
+    Exit;
+  end;
+  if RuntimeIsInstalled then
+    RemoveRunDir
+  else begin
+    // While the button can be pressed it is offered; after a failed press
+    // only the address is.
+    if RuntimeButtonEnabled then
+      SetRuntimeStatus(CustomMessage('RuntimeStillMissing'))
+    else
+      SetRuntimeStatus(CustomMessage('RuntimeStillMissingManual'));
+    Result := False;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Result := Refusal(RefusalToken);
+  Result := Refusal(RefusalToken, False);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -1248,6 +2238,7 @@ begin
   if WizardSilent then
     Exit;
   ShowRuntimeAddress((CurPageID = wpPreparing) and (RefusalToken = 'runtime-missing'));
+  ApplyRuntimePageState;
 end;
 
 // The file each registry view's filter should be, in this installation.
@@ -1338,6 +2329,8 @@ end;
 // them. An upgrade and a refused run touch no key.
 procedure DeinitializeSetup;
 begin
+  // Also after Cancel or the close box.
+  RemoveRunDirAtEnd;
   if CopyStarted and not UninstallKeyAtStart and not RegKeyExists(HKLM64, UninstallKey) then begin
     RemoveOwnCameraKeys(HKLM32, '32-bit');
     RemoveOwnCameraKeys(HKLM64, '64-bit');

@@ -55,6 +55,17 @@ $InstallerMessageNames = [ordered]@{
     'installer-settings-left'            = 'SettingsLeft'
     'installer-finished-open-from-start' = 'FinishedOpenFromStart'
     'installer-runtime-missing'          = 'RuntimeMissing'
+    'installer-runtime-download-button'  = 'RuntimeDownloadButton'
+    'installer-runtime-download-note'    = 'RuntimeDownloadNote'
+    'installer-runtime-downloading'      = 'RuntimeDownloading'
+    'installer-runtime-installing'       = 'RuntimeInstalling'
+    'installer-runtime-done'             = 'RuntimeDone'
+    'installer-runtime-done-restart'     = 'RuntimeDoneRestart'
+    'installer-runtime-busy'             = 'RuntimeInstallerBusy'
+    'installer-runtime-failed'           = 'RuntimeFailed'
+    'installer-runtime-still-missing'    = 'RuntimeStillMissing'
+    'installer-runtime-still-missing-manual' = 'RuntimeStillMissingManual'
+    'installer-runtime-missing-page'     = 'RuntimeMissingPage'
 }
 
 $PreprocessorKeys = @('installer-registration-failed')
