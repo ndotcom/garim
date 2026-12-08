@@ -9789,3 +9789,88 @@ fn a_list_asked_before_the_launch_step_ended_is_asked_again_once() {
     passes(&ctx, &mut app, 5);
     assert_eq!(lists(), 2, "asked more than once");
 }
+
+// The top bar's lower edge.
+
+/// A drawn pass of the main view, of setup step 1 and of Settings, by name.
+fn bar_views() -> Vec<(&'static str, Tree)> {
+    let ctx = themed();
+    let mut main = app(System::Macos);
+    let main = pass_of(&ctx, &mut main);
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut step, _) = stepped(&ctx, &script);
+    let step = pass_of(&ctx, &mut step);
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let settings = sub_tree(&strings, Screen::Settings, &covered_facts());
+    vec![("main", main), ("setup", step), ("settings", settings)]
+}
+
+/// Every shape `tree` painted, with the shapes inside a `Shape::Vec`.
+fn every_shape(tree: &Tree) -> Vec<&egui::Shape> {
+    fn walk<'s>(shape: &'s egui::Shape, into: &mut Vec<&'s egui::Shape>) {
+        if let egui::Shape::Vec(shapes) = shape {
+            shapes.iter().for_each(|shape| walk(shape, into));
+        }
+        into.push(shape);
+    }
+    let mut found = Vec::new();
+    tree.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+    found
+}
+
+/// The rects `tree` filled with `bg-layer-default` across the window's
+/// whole width.
+fn full_width_default_fills(tree: &Tree) -> Vec<Rect> {
+    let fill = crate::theme::tokens::palette(themed().theme())
+        .bg_layer_default
+        .color32();
+    every_shape(tree)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+            _ => None,
+        })
+        .filter(|rect| rect.left() <= 0.0 && rect.right() >= size::WINDOW_WIDTH)
+        .collect()
+}
+
+#[test]
+fn the_first_block_starts_at_the_bars_bottom() {
+    for (view, tree) in bar_views() {
+        let fills = full_width_default_fills(&tree);
+        assert!(fills.iter().any(|r| r.top() == 0.0), "{view}: no bar fill");
+        let first = fills
+            .iter()
+            .filter(|r| r.top() > 0.0)
+            .map(|r| r.top())
+            .fold(f32::INFINITY, f32::min);
+        assert_eq!(first, size::TOPBAR, "{view}: {fills:?}");
+    }
+}
+
+#[test]
+fn the_bar_paints_no_line_under_itself() {
+    let y = size::TOPBAR - 0.5;
+    for (view, tree) in bar_views() {
+        let lines = every_shape(&tree)
+            .into_iter()
+            .filter(|shape| {
+                matches!(shape, egui::Shape::LineSegment { points, .. }
+                    if points[0].y == y && points[1].y == y)
+            })
+            .count();
+        assert_eq!(lines, 0, "{view}");
+    }
+}
+
+/// Two feathered fills that meet edge to edge over the grey base leave a
+/// hairline of it; the bar's fill reaches under the block, which covers it.
+#[test]
+fn the_bars_fill_reaches_under_its_bottom_edge() {
+    for (view, tree) in bar_views() {
+        let fills = full_width_default_fills(&tree);
+        let bar = fills.iter().find(|r| r.top() == 0.0);
+        let bar = bar.unwrap_or_else(|| panic!("{view}: no bar fill"));
+        assert!(bar.bottom() > size::TOPBAR, "{view}: {bar:?}");
+    }
+}

@@ -179,8 +179,11 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
     // Allocated, and so registered, before the buttons: they are
     // registered later and win the pointer where they overlap. Drag only:
     // no focusable bit, so no Tab stop, and no click, so no click action
-    // for a screen reader.
+    // for a screen reader. No item spacing after it: the first block
+    // starts at the bar's bottom (egui adds the spacing as it allocates).
+    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
     let (bar, drag) = ui.allocate_exact_size(vec2(ui.available_width(), size::TOPBAR), Sense::DRAG);
+    ui.spacing_mut().item_spacing.y = gap;
     move_when_dragged(ui, &drag);
     paint_bar(ui, bar, system, palette);
     let close = system != System::Macos;
@@ -270,8 +273,10 @@ fn move_when_dragged(ui: &Ui, drag: &egui::Response) {
     ui.data_mut(|data| data.insert_temp(drag.id, decided));
 }
 
-/// The bar's fill, its top corners rounded as the window's, and the 1 px
-/// line under it.
+/// The bar's fill, its top corners rounded as the window's, and no line
+/// under it. The fill reaches 1 px below the bar: two feathered fills that
+/// meet edge to edge over the window's base leave a hairline of the base
+/// between them, and the block painted after the bar covers the overlap.
 fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
     let r = corner_radius(system) as u8;
     let corners = CornerRadius {
@@ -280,10 +285,9 @@ fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
         sw: 0,
         se: 0,
     };
-    let painter = ui.painter();
-    painter.rect_filled(bar, corners, palette.bg_layer_default.color32());
-    let line = Stroke::new(1.0, palette.stroke_neutral_muted.color32());
-    painter.hline(bar.x_range(), bar.bottom() - 0.5, line);
+    let fill = bar.with_max_y(bar.bottom() + 1.0);
+    ui.painter()
+        .rect_filled(fill, corners, palette.bg_layer_default.color32());
 }
 
 /// `text` (the app's name, or a sub-screen's title) in `t6-bold`, as
