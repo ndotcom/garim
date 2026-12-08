@@ -21,10 +21,12 @@
 #                        (fetch-licence-page.sh); SOURCE.txt names the tag;
 #                        check-bundle.sh --release on the bundle and on the
 #                        mounted app. Image Garim-<version>-macos-arm64.dmg.
-#   unsigned, at the tag what CI runs on a tag push: the same SOURCE.txt and
-#                        checks; signing, notarising and stapling left out.
+#   unsigned, at the tag the release workflow's run of the tag's push: the
+#                        same SOURCE.txt and checks; signing, notarising and
+#                        stapling left out.
 #                        Image Garim-<version>-macos-arm64-unsigned.dmg.
-#   unsigned, off the tag a pull request's CI or a local try: SOURCE.txt
+#   unsigned, off the tag a manual run of the release workflow, or a local
+#                        try: SOURCE.txt
 #                        names HEAD's full commit id, which check-bundle.sh
 #                        accepts only without --release, so the check runs
 #                        without it and this script requires the licence
@@ -35,19 +37,28 @@
 # The unsigned forms never run security, codesign, xcrun or spctl.
 #
 # The checkout must have no change, no untracked file and no path marked
-# skip-worktree or assume-unchanged. The build still reads what lies beside
-# the tracked files: scripts/fetch_onnxruntime.py downloads the pinned ONNX
-# Runtime, checked against its SHA-256, into the checkout's target/, and
-# ignored build directories there are reused when present; a fresh clone
-# is the releaser's step (README.md, "Release"). The signed form refuses to
-# start under an inherited Rust or Cargo flag variable, and names any Cargo
-# configuration file above the checkout or in CARGO_HOME, which cargo would
-# also read.
+# skip-worktree or assume-unchanged; the signed form also refuses any path
+# hidden by an ignore rule (.gitignore, .git/info/exclude or the global
+# excludes file) other than the build directories target/ and
+# platform/macos/build/, so that no ignored .cargo/config or other input
+# joins the build. Those two directories are reused when present: there
+# scripts/fetch_onnxruntime.py keeps the pinned ONNX Runtime, checked
+# against its SHA-256. A fresh clone is the releaser's step (README.md,
+# "Release"). The signed form refuses to start under an inherited variable
+# that changes what cargo or rustc build (see check_rust_environment), and
+# names any Cargo configuration file above the checkout or in CARGO_HOME,
+# which cargo would also read.
 #
-# The work happens in a new directory under $TMPDIR, removed on exit (left,
-# and said so, only when a mounted volume cannot be detached). Profiles are
-# linked from there, never copied. The identity is printed only as
-# <IDENTITY>, <NAME> and <TEAM> (lib-identity.sh).
+# The work happens in a new directory under $TMPDIR (which must lie outside
+# the checkout), removed on exit (left, and said so, only when a mounted
+# volume cannot be detached). Profiles are linked from there, never copied.
+# The identity is printed only as <IDENTITY>, <NAME> and <TEAM>
+# (lib-identity.sh).
+# A TERM or HUP ends the run at once: the commands it started are ended, a
+# volume it attached is detached and the work directory removed. An INT sent
+# to this script's process alone does not stop it (bash waits for the
+# running command and then goes on); Ctrl-C in a terminal reaches the whole
+# process group and ends both.
 # Exit status: 64 bad usage or a refused argument; 1 a refusal of the
 # checkout or the environment, or a failed step (named on stderr).
 
@@ -122,6 +133,7 @@ parse_arguments() {
 # The signed form takes the tag's own licence page (step 1, below); the
 # unsigned form is given the page CI rendered in the same job.
 check_arguments() {
+    ! inside_checkout "${TMPDIR:-/tmp}" || refuse "TMPDIR lies inside the checkout: ${TMPDIR:-/tmp}"
     if ((unsigned)); then
         [[ -z $app_profile$extension_profile$notary_profile ]] || refuse "--unsigned takes no profile"
         [[ -n $page ]] || usage
@@ -143,21 +155,46 @@ check_arguments() {
 }
 
 # A release is built from the tracked files and nothing else of the tree.
+# git's file-system monitor and untracked cache are not trusted for this.
+GIT_FRESH=(-c core.fsmonitor=false -c core.untrackedCache=false)
 check_checkout() {
     local changes listing
-    changes=$(git status --porcelain --untracked-files=all) || fail "git status failed"
+    changes=$(git "${GIT_FRESH[@]}" status --porcelain --untracked-files=all) || fail "git status failed"
     [[ -z $changes ]] || fail "the checkout has changes or untracked files"
     listing=$(git ls-files -v) || fail "git ls-files failed"
     ! grep -qE '^([a-z]|S) ' <<<"$listing" || fail "the checkout has paths marked skip-worktree or assume-unchanged"
 }
 
-# The signed build takes no flags from the environment. Variables are named,
-# never their values; configuration files are named with $HOME as ~.
+# The signed form: an ignored path outside the two build directories of
+# .gitignore is refused, by name (an ignored .cargo/config would be read by
+# cargo before the tracked .cargo/config.toml).
+check_ignored() {
+    local listing line hidden=""
+    listing=$(git "${GIT_FRESH[@]}" status --porcelain --untracked-files=all --ignored) || fail "git status failed"
+    while IFS= read -r line; do
+        [[ $line == '!! '* ]] || continue
+        case ${line#!! } in
+        target/* | platform/macos/build/*) ;;
+        *) hidden+=" ${line#!! }" ;;
+        esac
+    done <<<"$listing"
+    [[ -z $hidden ]] || fail "the checkout has ignored paths outside the build directories:$hidden"
+}
+
+# The signed build takes nothing from the environment that changes what
+# cargo or rustc build: every CARGO_* and RUSTC* variable, RUSTFLAGS,
+# RUSTDOCFLAGS, RUSTUP_TOOLCHAIN and MACOSX_DEPLOYMENT_TARGET, except
+# CARGO_HOME and RUSTUP_HOME (where the tools live), CARGO_TERM_* (how cargo
+# prints) and CARGO_NET_RETRY (how often a download is tried, which this
+# Mac's shell exports; Cargo.lock's checksums fix what is downloaded).
+# Variables are named, never their values; configuration files are named
+# with $HOME as ~.
 check_rust_environment() {
     local variable inherited="" dir candidates found="" tilde
     for variable in $(compgen -e); do
         case $variable in
-        RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_BUILD_RUSTFLAGS | CARGO_TARGET_*_RUSTFLAGS | RUSTC_WRAPPER | CARGO_PROFILE_RELEASE_*)
+        CARGO_HOME | CARGO_TERM_* | CARGO_NET_RETRY) ;;
+        CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOCFLAGS | RUSTUP_TOOLCHAIN | MACOSX_DEPLOYMENT_TARGET)
             inherited+=" $variable"
             ;;
         esac
@@ -183,6 +220,7 @@ parse_arguments "$@"
 check_arguments
 cd "$repository"
 check_checkout
+((unsigned)) || check_ignored
 version=$("$scripts/workspace-version.sh" "$repository/Cargo.toml") || fail "no usable workspace version in Cargo.toml"
 head=$(git rev-parse HEAD)
 tagged=$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)
@@ -231,19 +269,35 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/garim-release.XXXXXX")
 mounted=0
-# Detaches a volume left attached, then removes the work directory; keeps
-# the exit status, also when a removal fails.
+# end_descendants <pid>: TERM to every process under <pid>, deepest first.
+# A non-interactive bash keeps no job for a foreground command, so `jobs -p`
+# would not list it; the process table does.
+end_descendants() {
+    local pid
+    for pid in $(pgrep -P "$1"); do
+        end_descendants "$pid"
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+}
+# Ends the commands still running (a TERM or HUP runs this at once, while
+# one may still write into $work or be attaching the volume), detaches the
+# volume this run may have attached, removes the work directory; keeps the
+# exit status, also when a removal fails.
 cleanup() {
-    local status=$?
+    local status=$? tries=0
     trap - ERR
-    if ((mounted)) && ! hdiutil detach "$work/mnt" && ! hdiutil detach -force "$work/mnt"; then
+    end_descendants $$
+    while [[ -n $(pgrep -P $$) ]] && ((tries++ < 50)); do /bin/sleep 0.1; done
+    if ((mounted)) && ! hdiutil detach "$work/mnt" >/dev/null 2>&1 &&
+        ! hdiutil detach -force "$work/mnt" >/dev/null 2>&1 &&
+        [[ $(stat -f %d "$work/mnt" 2>/dev/null) != "$(stat -f %d "$work")" ]]; then
         echo "release.sh: the volume at $work/mnt could not be detached; $work is left in place" >&2
         exit "$status"
     fi
     rm -rf "$work" || echo "release.sh: $work could not be removed" >&2
     exit "$status"
 }
-# bash runs it also when a signal such as TERM ends the script.
+# bash runs it also when a TERM or HUP ends the script.
 trap cleanup EXIT
 if ((!unsigned)); then
     mkdir "$work/profiles" "$work/page"
@@ -254,13 +308,15 @@ if ((!unsigned)); then
     "$scripts/fetch-licence-page.sh" "v$version" "$page"
 fi
 
-# check_the_bundle <Garim.app>: check-bundle.sh, with --release at the tag.
+# check_the_bundle <Garim.app>: check-bundle.sh, with the repository's i18n
+# directory (the extension's usage text is the fluent text) and with
+# --release at the tag.
 # Off the tag the plain check only notes a missing page or SOURCE.txt and
 # does not compare CFBundleVersion with the version, so this does.
 check_the_bundle() {
     local licenses=$1/Contents/Resources/licenses plist
     "$scripts/check-bundle.sh" "$1" --manifest "$repository/models/MANIFEST.toml" \
-        --workspace-manifest "$repository/Cargo.toml" ${release_check[@]+"${release_check[@]}"}
+        --workspace-manifest "$repository/Cargo.toml" --i18n "$repository/i18n" ${release_check[@]+"${release_check[@]}"}
     ((!at_tag)) || return 0
     [[ -f $licenses/THIRD_PARTY_LICENSES.html && -s $licenses/THIRD_PARTY_LICENSES.html ]] ||
         fail "the bundle carries no licence page (Contents/Resources/licenses/THIRD_PARTY_LICENSES.html)"
@@ -320,8 +376,10 @@ fi
 
 step="11 (check the mounted image)"
 mkdir "$work/mnt"
-hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mnt" "$image"
+# Set before the attach: a signal during it still detaches (cleanup's
+# detach of a volume not mounted fails quietly).
 mounted=1
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mnt" "$image"
 entries=$(find "$work/mnt" -mindepth 1 -maxdepth 1 ! -name '.*' -exec basename {} \; | sort | tr '\n' ' ')
 [[ $entries == "Applications Garim.app " ]] || fail "the volume holds '$entries', not Applications and Garim.app"
 [[ $(readlink "$work/mnt/Applications") == /Applications ]] || fail "the volume's Applications is not a link to /Applications"

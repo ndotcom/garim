@@ -238,21 +238,29 @@ is not notarised or given to anyone.
 
 The tag `v<version>` is pushed, and so public, before the image is
 published, and it is never moved. The release workflow,
-`.github/workflows/release.yml`, renders the licence page and builds an
-unsigned image on that tag's push, in its job "macOS disk image
-(unsigned)", and uploads the page as its artifact "third-party-licenses";
-`fetch-licence-page.sh` finds both by those names, so a rename in the
-workflow breaks it. The signed image is made here:
+`.github/workflows/release.yml`, runs on that tag's push. Its job "macOS
+disk image (unsigned)", which sits in no matrix, first refuses a tag whose
+version is not the workspace's, renders the licence page outside the
+checkout (`$RUNNER_TEMP`), uploads that file as the artifact
+"third-party-licenses", and builds an unsigned image from it;
+`fetch-licence-page.sh` finds the job and the artifact by those names, so a
+rename in the workflow breaks it. The workflow's `publish` job takes only
+the other systems' archives, never the page or the unsigned image. GitHub
+keeps a run's artifacts for 90 days by default, so the signed image is made
+within 90 days of the tag's push, or the workflow is run again for the tag.
+The signed image is made here:
 
 1. Make a fresh clone and check out the tag `v<x.y.z>` (the releaser's
-   step: `release.sh` refuses changes, untracked files and paths marked
-   skip-worktree or assume-unchanged, but reuses ignored build directories
-   under the clone's `target/`, where `scripts/fetch_onnxruntime.py` keeps
-   the pinned ONNX Runtime, checked against its SHA-256).
-2. Unset any `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
-   `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<triple>_RUSTFLAGS`,
-   `RUSTC_WRAPPER` and `CARGO_PROFILE_RELEASE_*`; `release.sh` refuses to
-   start while one is set, and names it.
+   step: `release.sh` refuses changes, untracked files, paths marked
+   skip-worktree or assume-unchanged, and any path hidden by an ignore
+   rule other than the build directories `target/` and
+   `platform/macos/build/`, which it reuses: there
+   `scripts/fetch_onnxruntime.py` keeps the pinned ONNX Runtime, checked
+   against its SHA-256).
+2. Unset every `CARGO_*` and `RUSTC*` variable, `RUSTFLAGS`,
+   `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN` and `MACOSX_DEPLOYMENT_TARGET`, except
+   `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TERM_*` and `CARGO_NET_RETRY`;
+   `release.sh` refuses to start while one is set, and names it.
 3. `scripts/release.sh --app-profile <file> --extension-profile <file>
    --notary-profile <name> --out <dir>`. Read its line "Cargo
    configuration outside the checkout that cargo reads": a file it names
@@ -265,7 +273,9 @@ release workflow's run of the tag's push (`fetch-licence-page.sh`: the run
 chosen by the tag's commit and ref, and only if its macOS job succeeded).
 It builds in a temporary directory of its own; the bundle's `SOURCE.txt`
 names this repository and the tag (GPL-3.0 section 6). It checks the
-unsigned bundle with `check-bundle.sh --release`, signs it, notarises and
+unsigned bundle with `check-bundle.sh --release`, given the repository's
+`i18n` directory so that the extension's usage text must be the fluent
+text (in all three forms, signed or not), signs it, notarises and
 staples the app, makes `Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`:
 the app and a link to `/Applications`, volume "Garim <version>"), signs,
 notarises and staples the image, then mounts it read-only and checks the
@@ -276,7 +286,7 @@ rendered in the same job) runs the same script without signing,
 notarising or stapling, and its images are named so they cannot pass for
 the release: at the tag `Garim-<version>-macos-arm64-unsigned.dmg`, with
 the same checks and the same `SOURCE.txt` as a release; off the tag (a
-pull request, a local try) `Garim-<version>-macos-arm64-unsigned-<first 12
+manual run of the release workflow, or a local try) `Garim-<version>-macos-arm64-unsigned-<first 12
 of the commit>.dmg`, whose `SOURCE.txt` names HEAD's full commit id. That
 form passes `check-bundle.sh` only without `--release`, so off the tag
 the check runs without it and `release.sh` itself requires the licence
@@ -284,23 +294,27 @@ page, `SOURCE.txt` and the version as `CFBundleVersion`; stderr says
 "not at tag v<version>: this image is not a release" first and last. Both
 unsigned volumes are named "Garim <version> unsigned".
 
-Why one script for both, and an unsigned image off the tag: so that CI
-runs, on every pull request, the steps a release runs, and an image made
-off the tag says it is not one. Precedents:
-Zed's `script/bundle-mac` (L144-260 at 27836118) builds the same bundle
-and image without credentials, says which are missing and signs ad hoc;
-Tauri's bundler (`crates/tauri-bundler/src/bundle/macos/app.rs` L115-132
-at 4d6afebc6b90d1390b136d32b4a527ef019593e4) skips signing with
-`--no-sign` on the same bundling path, with a warning. ripgrep's release
-workflow (`.github/workflows/release.yml` L3-6, L36-42 at
-3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f) runs only on a tag and refuses
-when the tag's version is not `Cargo.toml`'s. They disagree on whether a
-non-release artifact is built at all; Garim builds it, as Zed and Tauri
-do, and names it as not a release; it refuses a signed release off the
-tag, as ripgrep refuses the mismatch, and the workflow refuses a tag
-whose version is not the workspace's before the script runs.
+Why one script for both, and an unsigned image off the tag: the release
+workflow's run of a tag's push runs, without signing, the steps a release
+runs, and a manual run of it (or a local try) makes an image that says it
+is not one. Precedents: Zed's `script/bundle-mac` (L144-320 at 27836118)
+builds the same bundle and image without credentials, says which are
+missing, signs the app ad hoc and skips the image's signing and
+notarisation; Tauri's bundler
+(`crates/tauri-bundler/src/bundle/macos/app.rs` L115-132 at
+4d6afebc6b90d1390b136d32b4a527ef019593e4) skips signing with `--no-sign`
+on the same bundling path, with a warning. ripgrep's release workflow
+(`.github/workflows/release.yml` at
+3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f) runs on a tag push, or by hand
+with a version input (L8-13), and checks the tag's version against
+`Cargo.toml` only on the tag push (L36-42). Garim's signed path always
+requires HEAD at the tag `v<workspace version>`; its unsigned path off the
+tag is the counterpart of ripgrep's manual run, and says in its file name
+and its last line that it is not a release; the workflow's guard step
+refuses a pushed tag whose version is not the workspace's, as ripgrep's
+check does.
 
-Why the signed form refuses inherited Rust flags: Zed's `script/bundle-mac`
+Why the signed form refuses inherited Cargo and Rust variables: Zed's `script/bundle-mac`
 (L110-117 at 27836118) passes its own `--config .cargo/bundle-config.toml`
 and leaves the environment as it is; cargo-dist
 (`cargo-dist/src/build/cargo.rs` L73-104 at
@@ -336,10 +350,8 @@ hdiutil detach <empty dir>
 
 ## Install and remove
 
-Activation works only for an app in `/Applications`:
-
-An installed `Garim.app` is moved out first; the new one is never copied
-over it:
+Activation works only for an app in `/Applications`. An installed
+`Garim.app` is moved out first; the new one is never copied over it:
 
 ```sh
 mkdir <dir outside /Applications> && mv /Applications/Garim.app <that dir>/   # if one is installed

@@ -7,8 +7,10 @@
 # is chosen by its commit SHA, as apple-platform-rs (Justfile L49-66 at
 # 0ebbd2ef3b96d5adccc30b1cad4deea38cd735c4) and PyOxidizer (Justfile
 # L162-178 at 1ceca8664c71f39e849ce4873e00d821504b32bd) choose the run they
-# sign from; neither checks the run's event or outcome, and this script
-# also requires a push of the tag itself and that the workflow's macOS job
+# sign from. Neither checks the run's event; apple-platform-rs filters
+# `--status completed` (L56), so it requires a completed run, not a
+# successful one, and PyOxidizer filters no status. This script also
+# requires a push of the tag itself and that the workflow's macOS job
 # succeeded (the run as a whole may have failed on another system).
 #
 # usage: scripts/fetch-licence-page.sh <tag v<x.y.z>> <out file>

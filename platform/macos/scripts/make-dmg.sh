@@ -34,17 +34,19 @@ refuse() {
 }
 
 # create_image: hdiutil create into $stage/image.dmg, tried again on
-# "Resource busy".
+# "Resource busy". Its output goes to a file in $stage and is read from
+# there: create-dmg (L64 at the commit above) warns that hdiutil read
+# through a pipe can wait for ever on a helper holding the pipe open.
 create_image() {
-    local attempt=1 output
+    local attempt=1 log=$stage/create.log
     while true; do
-        if output=$(hdiutil create -volname "$volume" -srcfolder "$stage/root" -fs HFS+ -format UDZO \
-            "$stage/image.dmg" 2>&1); then
-            printf '%s\n' "$output"
+        if hdiutil create -volname "$volume" -srcfolder "$stage/root" -fs HFS+ -format UDZO \
+            "$stage/image.dmg" >"$log" 2>&1; then
+            cat "$log"
             return 0
         fi
-        printf '%s\n' "$output" >&2
-        [[ $output == *"Resource busy"* && $attempt -lt $ATTEMPTS ]] || return 1
+        cat "$log" >&2
+        grep -q 'Resource busy' "$log" && ((attempt < ATTEMPTS)) || return 1
         rm -f "$stage/image.dmg"
         echo "make-dmg: hdiutil create: Resource busy (attempt $attempt of $ATTEMPTS); trying again in $((2 ** attempt)) s" >&2
         sleep $((2 ** attempt))

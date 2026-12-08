@@ -158,6 +158,10 @@ jobs 12 none
 refused a_missing_macos_job_is_refused 1
 jobs 12 ""
 refused a_running_macos_job_is_refused 1
+# A matrix would add a suffix to the job's name; the name is matched whole.
+printf '{"jobs":[{"name":"macOS disk image (unsigned) (aarch64)","conclusion":"success"}]}\n' \
+    >"$tmp/fixture/jobs-12.json"
+refused a_job_name_with_a_matrix_suffix_is_refused 1
 
 # The run's own conclusion is not read: the jobs fixture has a failed
 # Windows job beside the macOS one in every case.

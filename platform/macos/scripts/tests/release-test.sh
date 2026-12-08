@@ -92,6 +92,7 @@ plutil -insert LSApplicationCategoryType -string public.app-category.video "$con
 plutil -insert NSHumanReadableCopyright -string 'Fixture copyright line.' "$contents/Info.plist"
 plutil -insert NSCameraUsageDescription -string 'Fixture camera text.' "$contents/Info.plist"
 write_plist "$ext/Contents/Info.plist" "$extension_name" "$extension_name"
+plutil -insert NSSystemExtensionUsageDescription -string 'Fixture extension text.' "$ext/Contents/Info.plist"
 cp "$bin/main" "$contents/MacOS/Garim"
 cp "$bin/main" "$ext/Contents/MacOS/$extension_name"
 cp "$bin/runtime" "$contents/Frameworks/libonnxruntime.dylib"
@@ -194,8 +195,15 @@ create)
 verify) ;;
 attach)
     while [[ $# -gt 1 ]]; do [[ $1 != -mountpoint ]] || mount=$2; shift; done
-    tar -xf "$1" -C "$mount"
-    echo "$mount" >"$STUB_STATE/attached" ;;
+    echo "$mount" >"$STUB_STATE/attached"
+    # A signal to release.sh (the parent) while the attach is under way: this
+    # stand-in records its pid and goes on for longer than the case waits.
+    if [[ -n ${STUB_SIGNAL_AT_ATTACH:-} ]]; then
+        echo $$ >"$STUB_STATE/attach.pid"
+        kill "-$STUB_SIGNAL_AT_ATTACH" $PPID
+        /bin/sleep 20
+    fi
+    tar -xf "$1" -C "$mount" ;;
 detach)
     mount=${!#}
     find "$mount" -mindepth 1 -delete
@@ -215,6 +223,10 @@ make_repo() {
     mkdir -p "$macos" "$repo/models" "$repo/scripts"
     printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\n' "$2" >"$repo/Cargo.toml"
     printf '%s\n' "$manifest_text" >"$repo/models/MANIFEST.toml"
+    printf '/target/\n/platform/macos/build/\n' >"$repo/.gitignore"
+    # The extension's usage text, as the fixture bundle carries it.
+    mkdir -p "$repo/i18n/en"
+    echo 'extension-usage-description = Fixture extension text.' >"$repo/i18n/en/macos-extension.ftl"
     echo '# fixture' >"$repo/scripts/fetch_onnxruntime.py"
     cp "$scripts/release.sh" "$scripts/notarize.sh" "$scripts/make-dmg.sh" "$scripts/lib-identity.sh" \
         "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" "$macos/"
@@ -222,13 +234,13 @@ make_repo() {
         "$([[ -L $4 ]] && echo link)" "$(find "$(dirname "$3")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"' \
         "$macos/sign.sh"
     if [[ $4 == real ]]; then
-        cp "$scripts/check-bundle.sh" "$macos/"
+        cp "$scripts/check-bundle.sh" "$scripts/usage-string.sh" "$macos/"
     else
         # Fails, or terminates release.sh (its parent), on a bundle path
         # holding the given text.
         recording_script check-bundle.sh "$url_line
 echo \"page: \$(grep -o 'the tag run page' \"\$1/Contents/Resources/licenses/THIRD_PARTY_LICENSES.html\" 2>/dev/null)\" >>\"\$STUB_SIDE\"
-[[ -z \${STUB_TERM_ON:-}|| \$1 != *\"\$STUB_TERM_ON\"* ]] || kill -TERM \$PPID
+[[ -z \${STUB_SIGNAL_ON:-} || \$1 != *\"\$STUB_SIGNAL_ON\"* ]] || kill \"-\$STUB_SIGNAL\" \$PPID
 [[ -z \${STUB_CHECK_FAILS_ON:-} || \$1 != *\"\$STUB_CHECK_FAILS_ON\"* ]]" "$macos/check-bundle.sh"
     fi
     git -C "$repo" init -q
@@ -255,7 +267,7 @@ make_repo "$tmp/repo-annotated" 0.1.0 annotated stub
 # A git that fails `status` and is the real one otherwise.
 real_git=$(command -v git)
 mkdir "$tmp/failing-git"
-printf '#!/bin/bash\n[[ $1 != status ]] || { echo "git: fixture failure" >&2; exit 128; }\nexec "%s" "$@"\n' \
+printf '#!/bin/bash\nfor a; do [[ $a != status ]] || { echo "git: fixture failure" >&2; exit 128; }; done\nexec "%s" "$@"\n' \
     "$real_git" >"$tmp/failing-git/git"
 chmod +x "$tmp/failing-git/git"
 # A shasum that always fails.
@@ -271,13 +283,13 @@ chmod +x "$tmp/failing-shasum/shasum"
 # directory put first on PATH).
 extra_env=()
 extra_path=""
-# The runner's own Rust flag variables and CARGO_HOME are not passed on: the
-# signed form refuses the first, and the second would name a file outside
-# the fixture.
-inherited=(-u CARGO_HOME)
+# The runner's own Cargo and Rust variables are not passed on: the signed
+# form refuses most of them, and CARGO_HOME would name a file outside the
+# fixture.
+inherited=()
 for variable in $(compgen -e); do
     case $variable in
-    RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_BUILD_RUSTFLAGS | CARGO_TARGET_*_RUSTFLAGS | RUSTC_WRAPPER | CARGO_PROFILE_RELEASE_*)
+    CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOCFLAGS | RUSTUP_TOOLCHAIN | MACOSX_DEPLOYMENT_TARGET)
         inherited+=(-u "$variable")
         ;;
     esac
@@ -291,15 +303,16 @@ run_release() {
     : >"$log.side"
     head=$(git -C "$repo" rev-parse HEAD)
     status=0
-    output=$(env "${inherited[@]}" ${extra_env[@]+"${extra_env[@]}"} PATH="${extra_path:+$extra_path:}$tmp/stubs:$PATH" \
+    output=$(env ${inherited[@]+"${inherited[@]}"} PATH="${extra_path:+$extra_path:}$tmp/stubs:$PATH" \
         HOME="$tmp/home" TMPDIR="$tmp/rtmp" STUB_LOG="$log" STUB_SIDE="$log.side" \
         STUB_OUT="$out_dir" STUB_STATE="$tmp/state" STUB_RUNTIME="$tmp/runtime/osx-arm64" FIXTURE_APP="$fixture_app" \
         STUB_IDENTITY="$fixture_identity" STUB_TEAM="$fixture_team" STUB_IDENTITIES="${STUB_IDENTITIES:-1}" \
         STUB_NO_PAGE="${STUB_NO_PAGE:-}" STUB_NO_SOURCE="${STUB_NO_SOURCE:-}" \
-        STUB_CHECK_FAILS_ON="${STUB_CHECK_FAILS_ON:-}" STUB_TERM_ON="${STUB_TERM_ON:-}" \
+        STUB_CHECK_FAILS_ON="${STUB_CHECK_FAILS_ON:-}" STUB_SIGNAL_ON="${STUB_SIGNAL_ON:-}" \
+        STUB_SIGNAL="${STUB_SIGNAL:-TERM}" STUB_SIGNAL_AT_ATTACH="${STUB_SIGNAL_AT_ATTACH:-}" \
         STUB_NOTARY_STATUS="${STUB_NOTARY_STATUS:-}" STUB_FAILS="${STUB_FAILS:-}" \
         STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
-        "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
+        ${extra_env[@]+"${extra_env[@]}"} "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
     transcript=$(sed -e "s#$tmp/rtmp/garim-release\.[A-Za-z0-9]*#<WORK>#g" \
         -e "s#$tmp/rtmp/garim-dmg\.[A-Za-z0-9]*#<STAGE>#g" \
         -e "s#$tmp/rtmp/garim-notarize\.[A-Za-z0-9]*#<NTMP>#g" \
@@ -318,13 +331,14 @@ left_clean() { [[ -z $(ls -A "$tmp/rtmp") && ! -e $tmp/state/attached ]]; }
 # lines <prefix>: the transcript's lines that start with <prefix>.
 lines() { grep -E "^$1" <<<"$transcript" || true; }
 # check_lines_say <want --release: 1|0>: both check-bundle lines, each with
-# the workspace manifest, and --release as wanted.
+# the manifests and the repository's i18n directory, and --release as wanted.
 check_lines_say() {
     local line count=0
     while IFS= read -r line; do
         [[ -n $line ]] || continue
         count=$((count + 1))
-        [[ $line == *" --workspace-manifest "* && $line == *" --manifest "* ]] || return 1
+        [[ $line == *" --workspace-manifest "* && $line == *" --manifest "* && $line == *" --i18n <TMP>/repo"*"/i18n"* ]] ||
+            return 1
         if (($1)); then [[ $line == *" --release" ]] || return 1; else [[ $line != *--release* ]] || return 1; fi
     done <<<"$(lines check-bundle.sh)"
     ((count == 2))
@@ -418,11 +432,32 @@ ok=0
     -z $(ls -A "$out_dir") ]] && left_clean && ok=1
 report a_failure_while_mounted_detaches_the_volume $ok "status $status"
 
-STUB_TERM_ON=/mnt/ run_release terminated "$tmp/repo" "${signed[@]}"
+# signalled <signal> <exit status>: the last run ended by that signal, the
+# volume detached, nothing in --out and nothing left behind.
+signalled() {
+    [[ $status == "$2" && $(lines 'hdiutil (attach|detach)') == *"attach "*$'\n'"hdiutil detach <WORK>/mnt" &&
+        -z $(ls -A "$out_dir") ]] && left_clean
+}
 ok=0
-[[ $status == 143 && $(lines 'hdiutil (attach|detach)') == *"attach "*$'\n'"hdiutil detach <WORK>/mnt" &&
-    -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+STUB_SIGNAL_ON=/mnt/ STUB_SIGNAL=TERM run_release terminated "$tmp/repo" "${signed[@]}"
+signalled TERM 143 && ok=1
 report a_terminated_run_detaches_and_removes_its_work_directory $ok "status $status"
+ok=0
+STUB_SIGNAL_ON=/mnt/ STUB_SIGNAL=HUP run_release hung-up "$tmp/repo" "${signed[@]}"
+signalled HUP 129 && ok=1
+report a_hangup_detaches_and_removes_its_work_directory $ok "status $status"
+
+# The signal arrives while hdiutil attach still runs: the volume is detached
+# all the same, and the running attach is ended before the work directory is
+# removed (its stand-in would go on for 20 s).
+rm -f "$tmp/state/attach.pid"
+started=$SECONDS
+STUB_SIGNAL_AT_ATTACH=TERM run_release signal-at-attach "$tmp/repo" "${signed[@]}"
+ok=0
+attach_pid=$(cat "$tmp/state/attach.pid" 2>/dev/null || echo none)
+signalled TERM 143 && ((SECONDS - started < 15)) && [[ $attach_pid != none ]] &&
+    ! kill -0 "$attach_pid" 2>/dev/null && ok=1
+report a_signal_during_the_attach_detaches_and_ends_the_attach $ok "status $status, pid $attach_pid"
 
 STUB_NOTARY_STATUS=Invalid run_release rejected "$tmp/repo" "${signed[@]}"
 ok=0
@@ -589,18 +624,76 @@ STUB_IDENTITIES=2 refused two_identities_are_refused_before_building 1 \
 STUB_IDENTITIES=0 refused no_identity_is_refused_before_building 1 \
     "expected one Developer ID Application identity in the keychain, found 0" "$tmp/repo" "${signed[@]}"
 
-ok=1
-for variable in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS RUSTC_WRAPPER CARGO_PROFILE_RELEASE_DEBUG; do
-    assignment=$variable=value-never-printed
-    extra_env=("$assignment")
-    run_release rust-flags "$tmp/repo" "${signed[@]}"
-    rm -r "$out_dir"
-    [[ $status == 1 && $output == *"unset these variables before a release: ${assignment%%=*}"* &&
-        $output != *"${assignment#*=}"* && -z $(lines cargo) ]] && left_clean || ok=0
-done
-extra_env=()
+# refuses_variables <variable>...: each, set alone, refuses a signed release
+# before anything is built, named and its value never printed.
+refuses_variables() {
+    local variable
+    for variable in "$@"; do
+        extra_env=("$variable=value-never-printed")
+        run_release rust-flags "$tmp/repo" "${signed[@]}"
+        rm -r "$out_dir"
+        [[ $status == 1 && $output == *"unset these variables before a release: $variable"* &&
+            $output != *value-never-printed* && -z $(lines cargo) ]] && left_clean || return 1
+    done
+}
+ok=0
+refuses_variables RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS RUSTC_WRAPPER CARGO_PROFILE_RELEASE_DEBUG && ok=1
 report a_signed_release_refuses_inherited_rust_flags $ok "status $status: $output"
+ok=0
+refuses_variables RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN RUSTC RUSTDOCFLAGS MACOSX_DEPLOYMENT_TARGET \
+    CARGO_BUILD_TARGET CARGO_INCREMENTAL && ok=1
+report a_signed_release_refuses_rustc_workspace_wrapper_and_rustup_toolchain $ok "status $status: $output"
+# What an ordinary shell here exports, and CARGO_HOME, are accepted.
+mkdir "$tmp/cargo-home"
+extra_env=(CARGO_HOME="$tmp/cargo-home" CARGO_TERM_COLOR=always CARGO_NET_RETRY=4 RUST_BACKTRACE=1
+    RUSTUP_HOME="$tmp/rustup-home")
+run_release ordinary-variables "$tmp/repo" "${signed[@]}"
+extra_env=()
+ok=0
+[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+report ordinary_cargo_and_rustup_variables_are_accepted $ok "status $status: $output"
+
+# The configuration line: a file under HOME is named with ~, one above the
+# checkout by its path.
+mkdir -p "$tmp/home/.cargo"
+echo '# fixture' >"$tmp/home/.cargo/config.toml"
+run_release home-config "$tmp/repo" "${signed[@]}"
+rm "$tmp/home/.cargo/config.toml"
+ok=0
+[[ $status == 0 && $output == *"cargo reads: ~/.cargo/config.toml"$'\n'* && $output != *"$tmp/home"* ]] && ok=1
+report the_config_line_names_a_home_file_with_a_tilde $ok "status $status: $output"
+mkdir "$tmp/.cargo"
+echo '# fixture' >"$tmp/.cargo/config"
+run_release above-config "$tmp/repo" "${signed[@]}"
+rm "$tmp/.cargo/config"
+ok=0
+[[ $status == 0 && $output == *"cargo reads: $tmp/.cargo/config"$'\n'* ]] && ok=1
+report a_config_above_the_checkout_is_named $ok "status $status: $output"
+
+# Ignored paths: the build directories may be there, anything else hidden
+# by an ignore rule is refused, by name.
+mkdir -p "$tmp/repo/target/release" "$tmp/repo/platform/macos/build"
+echo built >"$tmp/repo/target/release/left-over"
+echo built >"$tmp/repo/platform/macos/build/left-over"
+run_release ignored-build "$tmp/repo" "${signed[@]}"
+ok=0
+[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+report ignored_build_directories_are_accepted $ok "status $status: $output"
+cp "$tmp/repo/.git/info/exclude" "$tmp/exclude.saved"
+echo '.cargo/config' >>"$tmp/repo/.git/info/exclude"
+mkdir "$tmp/repo/.cargo"
+echo '[build]' >"$tmp/repo/.cargo/config"
+refused a_cargo_config_hidden_by_an_ignore_rule_is_refused 1 \
+    "ignored paths outside the build directories: .cargo/config" "$tmp/repo" "${signed[@]}"
+cp "$tmp/exclude.saved" "$tmp/repo/.git/info/exclude"
+rm -r "$tmp/repo/.cargo"
+# The unsigned form (CI) does not look at ignored paths.
+mkdir "$tmp/repo/target/tmp"
+extra_env=(TMPDIR="$tmp/repo/target/tmp")
+refused a_tmpdir_inside_the_checkout_is_refused 64 "TMPDIR lies inside the checkout" "$tmp/repo" "${unsigned[@]}"
+extra_env=()
+rm -r "$tmp/repo/target" "$tmp/repo/platform/macos/build"
 
 run_release sibling "$tmp/repo" "${unsigned[@]}" --third-party-licences "$tmp/repo2/THIRD_PARTY_LICENSES.html"
 ok=0

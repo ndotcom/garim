@@ -49,11 +49,16 @@ run_make() {
     out=$(TMPDIR=$tmp/stage "$make_dmg" "$app" "$1" "${2-Garim Test}" 2>&1) || status=$?
 }
 
+# hdiutil's output is written to a file and read from there, never through
+# a pipe: a helper process of hdiutil can keep a pipe open and the reader
+# waiting (create-dmg L64 at a2b71d0fda6d0df2a86dc7f67082d4d73e84c59f).
+#
 # attach <image> <mount point>: attached read-only; $plist is hdiutil's answer.
 attach() {
     mkdir "$2"
-    plist=$(hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$2" -plist "$1")
+    hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$2" -plist "$1" >"$tmp/attach.plist"
     attached+=("$2")
+    plist=$(cat "$tmp/attach.plist")
 }
 
 stage_is_empty() { [[ -z $(find "$tmp/stage" -mindepth 1 -maxdepth 1) ]]; }
@@ -68,7 +73,8 @@ run_make "$image" "Garim 0.1.0"
 }
 
 ok=0
-format=$(hdiutil imageinfo -plist "$image" | plutil -extract Format raw -o - -)
+hdiutil imageinfo -plist "$image" >"$tmp/imageinfo.plist"
+format=$(plutil -extract Format raw -o - "$tmp/imageinfo.plist")
 attach "$image" "$tmp/mnt"
 hdiutil verify "$image" >/dev/null 2>&1 && [[ $format == UDZO && $plist == *"<string>Apple_HFS</string>"* ]] && ok=1
 report the_image_verifies_is_udzo_and_hfs_plus $ok "format $format"
@@ -152,6 +158,12 @@ if [[ \$1 == create && -s \${BUSY_FILE:-/nonexistent} ]]; then
 fi
 "$real_hdiutil" "\$@" || exit
 if [[ \$1 == verify && -n \${APPEAR_AT:-} ]]; then printf 'appeared\n' >"\$APPEAR_AT"; fi
+# A "create" that leaves a child holding its standard output open for 40 s,
+# as a helper of hdiutil can; its pid goes to \$HOLD_PIDFILE.
+if [[ \$1 == create && -n \${HOLD_PIDFILE:-} ]]; then
+    /bin/sleep 40 &
+    echo \$! >"\$HOLD_PIDFILE"
+fi
 EOF
 chmod +x "$tmp/stubs/hdiutil"
 # A stand-in for sleep that records its argument and waits for nothing.
@@ -201,9 +213,19 @@ ok=0
     stage_is_empty && ok=1
 report an_output_that_appears_during_the_run_is_not_overwritten $ok "status $status: $out"
 
+started=$SECONDS
+status=0
+out=$(PATH="$tmp/stubs:$PATH" HOLD_PIDFILE=$tmp/hold.pid TMPDIR=$tmp/stage \
+    "$make_dmg" "$app" "$tmp/out/held.dmg" "Garim Test" 2>&1) || status=$?
+elapsed=$((SECONDS - started))
+[[ ! -s $tmp/hold.pid ]] || kill "$(cat "$tmp/hold.pid")" 2>/dev/null || true
 ok=0
-info=$(hdiutil info)
-[[ $info != *"$tmp"* ]] && ok=1
+[[ $status == 0 && -f $tmp/out/held.dmg && $elapsed -lt 30 ]] && ok=1
+report hdiutil_create_output_is_not_read_through_a_pipe $ok "status $status after ${elapsed} s: $out"
+
+ok=0
+hdiutil info >"$tmp/info.txt"
+[[ $(cat "$tmp/info.txt") != *"$tmp"* ]] && ok=1
 report no_volume_of_the_test_stays_attached $ok
 
 if ((failures)); then
