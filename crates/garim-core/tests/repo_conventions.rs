@@ -2336,3 +2336,165 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
     assert_cases(tag_guard_problems, &passing, &failing);
     Ok(())
 }
+
+/// The network entry points `clippy.toml` must keep, each with the table
+/// that holds it (privacy invariant 3).
+const NETWORK_ENTRY_POINTS: [(&str, &str); 4] = [
+    ("disallowed-types", "std::net::TcpStream"),
+    ("disallowed-types", "std::net::TcpListener"),
+    ("disallowed-types", "std::net::UdpSocket"),
+    (
+        "disallowed-methods",
+        "std::net::ToSocketAddrs::to_socket_addrs",
+    ),
+];
+
+/// What `clippy.toml`'s `text` is missing of [`NETWORK_ENTRY_POINTS`]: a
+/// path that is not a `path = "…"` value on a non-comment line inside its
+/// own table (from `<table> = [` to the next line whose first non-blank
+/// character is `]`).
+/// CRLF reads as LF.
+fn clippy_network_problems(text: &str) -> Vec<String> {
+    let lines: Vec<String> = text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    NETWORK_ENTRY_POINTS
+        .iter()
+        .filter(|(table, path)| {
+            !block(&lines, &format!("{table} = ["), |l| {
+                l.trim_start().starts_with(']')
+            })
+            .iter()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains(&format!("path = \"{path}\"")))
+        })
+        .map(|(table, path)| format!("{path} is not in {table}"))
+        .collect()
+}
+
+/// `clippy.toml` names the three std socket types and the std name lookup,
+/// each in its own table, so none can be dropped or misplaced silently.
+#[test]
+fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Error>> {
+    let real = repo_lines("clippy.toml")?.join("\n") + "\n";
+    let method = "std::net::ToSocketAddrs::to_socket_addrs";
+    let entry = real
+        .lines()
+        .find(|l| l.contains(&format!("path = \"{method}\"")))
+        .unwrap_or_default()
+        .to_owned();
+    let moved = real.replace(&format!("{entry}\n"), "").replace(
+        "disallowed-types = [\n",
+        &format!("disallowed-types = [\n{entry}\n"),
+    );
+    let missing = format!("{method} is not in disallowed-methods");
+    // Every closing bracket indented (TOML allows it) and a socket type moved
+    // into `disallowed-methods`: a table must still end at its own bracket.
+    let socket = real
+        .lines()
+        .find(|l| l.contains("path = \"std::net::UdpSocket\""))
+        .unwrap_or_default()
+        .to_owned();
+    let indented = real
+        .replace(&format!("{socket}\n"), "")
+        .replace("\n]\n", "\n  ]\n")
+        .replace(
+            "disallowed-methods = [\n",
+            &format!("disallowed-methods = [\n{socket}\n"),
+        );
+    let socket_missing = "std::net::UdpSocket is not in disallowed-types".to_owned();
+    let cases = [
+        (real.clone(), None),
+        (real.replace(&entry, &format!("# {entry}")), Some(&missing)),
+        (
+            real.replace(method, "std::net::ToSocketAdrs::to_socket_addrs"),
+            Some(&missing),
+        ),
+        (moved, Some(&missing)),
+        (indented, Some(&socket_missing)),
+    ];
+    for (text, problem) in cases {
+        for text in [text.clone(), text.replace('\n', "\r\n")] {
+            let found = clippy_network_problems(&text);
+            match problem {
+                None => assert!(found.is_empty(), "{found:?}"),
+                Some(problem) => assert!(found.contains(problem), "{found:?} in {text:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The product lines of the source at `path` that name a name lookup; a
+/// test file is not read. Comment lines are dropped by `product_lines`; a
+/// comment after code on the same line is read. The system's own lookup
+/// is caught only as `getaddrinfo` or `GetAddrInfo`; one spelled otherwise
+/// is review's.
+fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {
+    if is_test_module_file(path) {
+        return Vec::new();
+    }
+    product_lines(text)
+        .into_iter()
+        .filter(|line| {
+            [
+                "to_socket_addrs",
+                "ToSocketAddrs",
+                "lookup_host",
+                "getaddrinfo",
+                "GetAddrInfo",
+            ]
+            .iter()
+            .any(|word| line.contains(word))
+        })
+        .map(|line| format!("{path}: {line}"))
+        .collect()
+}
+
+/// No workspace member's product code looks up a name: the lint in
+/// `clippy.toml` holds the same door by type; this holds it by text, for a
+/// call form the lint might not see. `fuzz/` is a separate workspace that
+/// is not shipped and is not read here (`cargo lint --workspace` does not
+/// reach it either).
+#[test]
+fn no_product_line_looks_up_a_name() -> Result<(), Box<dyn std::error::Error>> {
+    let forms = [
+        "let _ = (\"h\", 80).to_socket_addrs();",
+        "let _ = \"h:80\".to_socket_addrs();",
+        "let _ = String::from(\"h:80\").to_socket_addrs();",
+        "let _ = ToSocketAddrs::to_socket_addrs(&x);",
+        "let _ = <&str as ToSocketAddrs>::to_socket_addrs(&s);",
+        "fn f<A: ToSocketAddrs>(a: A) { let _ = a.to_socket_addrs(); }",
+        "let _: Vec<_> = v.iter().map(ToSocketAddrs::to_socket_addrs).collect();",
+        "let r = unsafe { libc::getaddrinfo(node, service, &hints, &mut res) };",
+        "let r = unsafe { GetAddrInfoW(node, service, &hints, &mut res) };",
+    ];
+    for ending in ["\n", "\r\n"] {
+        for form in forms {
+            let text = format!("{form}{ending}");
+            assert!(
+                !name_lookup_lines("garim-app/src/x.rs", &text).is_empty(),
+                "{text:?}"
+            );
+            assert!(name_lookup_lines("garim-app/src/updater/tests.rs", &text).is_empty());
+        }
+        let comment = format!("// to_socket_addrs is named in a comment{ending}");
+        assert!(name_lookup_lines("garim-app/src/x.rs", &comment).is_empty());
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    for manifest in member_manifests(&root)? {
+        let mut files = Vec::new();
+        rust_files(manifest.parent().unwrap_or(&root), &[], &mut files)?;
+        for file in files {
+            let path = file
+                .strip_prefix(&root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            found.extend(name_lookup_lines(&path, &std::fs::read_to_string(&file)?));
+        }
+    }
+    assert!(found.is_empty(), "a name lookup in product code: {found:?}");
+    Ok(())
+}
