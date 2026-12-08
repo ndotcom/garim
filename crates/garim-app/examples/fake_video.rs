@@ -11,7 +11,8 @@
 //! most once. `--language en` or `--language ko` sets the language the
 //! window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
-//! screen, its seams built from fakes fixed in that state: `access`
+//! screen (the screens are macOS's; on other systems the example draws
+//! them all the same), its seams built from fakes fixed in that state: `access`
 //! (camera access waits for the system's answer), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
 //! `restart-garim`, `restart-mac`, `move` (not run from
@@ -138,8 +139,9 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             _ => return None,
         }
     }
-    // `starting_settings` stays the one judge of the style word, so an
-    // unknown option such as `--colour` is refused there.
+    // A word that is not one of the two options is taken as the style word
+    // and judged by `starting_settings`, the one judge of it; a second such
+    // word was refused in the loop above.
     let user = starting_settings(style.as_deref())?;
     Some(Options {
         user: UserSettings {
@@ -364,7 +366,7 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 7] = [
+        let refused: [&[&str]; 13] = [
             &["--setup", "nope"],
             &["--colour", "red"],
             &["--setup", "install", "--setup", "failed"],
@@ -372,6 +374,12 @@ mod tests {
             &["--language", "system"],
             &["--setup"],
             &["mask", "emoji"],
+            &["bogus"],
+            &["--setup=install"],
+            &[""],
+            &["--colour"],
+            &["--language", "en", "--language", "ko"],
+            &["--language", "ko", "--setup"],
         ];
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");
