@@ -46,7 +46,10 @@ and no status dashboard. The one dialog there is, for a refused Quit
 
 ## 3. States
 
-Four tray glyphs, readable as monochrome silhouettes at 16 px. Precedence,
+Four tray glyphs, readable as monochrome silhouettes at 16 px. The mask
+glyphs are a health mask seen from the front with its two ear loops,
+after the application icon's mask, not a face (maintainer, 2026-12-08).
+Precedence,
 highest first: Normal camera in use > Setup needed > Face covered > Resting.
 
 | Glyph | Label (ko / en) | When |
@@ -314,18 +317,20 @@ Until setup is done the window shows a setup view in steps 1 and 2,
 instead of the preview and the controls; step 3 is one sentence in the
 preview's strip (see the rules below).
 Each screen of steps 1 and 2 has, top to bottom: a progress bar, the
-step label ("1단계", "2단계"), one headline, one sentence, one visual,
+step label ("1단계", "2단계"), one headline, one sentence, one visual
+(in 0.1.0 the mask glyph, on every screen of both steps),
 and one full-width button at the bottom in the accent colour (two of
-step 2's screens have none, see the rules below). It is not a
+step 2's screens have no button, see the rules below). It is not a
 separate wizard: the
 view is computed at every launch from facts (camera permission, Garim
 Camera), so there is nothing to resume for steps 1 and 2; one value is
 stored for the end of step 3 (`guide = done`). The same view is the repair
 screen when Garim Camera goes missing later.
 
-The visual is an illustration only in step 1 (a bare face becoming a masked
-face). Step 2 shows the thing the user has to operate: the System
-Settings switch.
+The visual is meant to be an illustration only in step 1 (a bare face
+becoming a masked face), and in step 2 the thing the user has to operate:
+the System Settings switch. 0.1.0 draws neither; what it shows in their
+place is in the rules below.
 
 | Step | Headline and sentence (ko / en) | Action |
 | --- | --- | --- |
@@ -398,8 +403,16 @@ under the maintainer's delegation; wording to be reviewed by them):
   system's prompt behind the button). An application that reads Garim
   Camera starts the loop as always.
 - In 0.1.0 step 1 shows the mask glyph large in place of the
-  illustration, and step 2 shows the path to the switch in words (fixed
-  sentences per macOS version) in place of a drawn picture. Before the
+  illustration. Step 2 shows the same glyph on each of its screens, the
+  blocked and failed ones included, in the accent colour (maintainer,
+  2026-12-08), and the path to the switch in words (fixed sentences per
+  macOS version) in place of a drawn picture. The glyph is the tray's
+  mask (a health mask seen from the front, with its two ear loops),
+  drawn after the application icon's mask. A mark above the status
+  text of a setup or problem view follows libadwaita's `AdwStatusPage`
+  and the GNOME guidelines' placeholder pages, and Mullvad VPN's launch
+  view; they differ on colour (GNOME's error icon is neutral, Mullvad
+  uses a status badge), and Garim keeps the accent colour. Before the
   extension's first answer the window shows a checking frame: the setup
   frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
   Garim Camera"), no button, and no camera. If nothing settles within
