@@ -80,10 +80,34 @@ signing. What the installer does:
 - **Setup starts no program**: an elevated Setup cannot reliably start one
   as the signed-in user. A Start-menu entry; the last page says to open
   Garim from there.
-- **In use: refuse, name, never close.** Setup and the uninstaller try an
-  exclusive open of the host and each filter; holders are named through
+- **In use: refuse, name, never close.** Setup and the uninstaller probe
+  the host and each filter with an open for write that shares everything,
+  the probe Chromium's installer uses (`chromium/chromium`,
+  `chrome/installer/util/conditional_work_item.cc` at 5478b1c4, L57-85:
+  `FILE_WRITE_DATA` with read, write and delete shared; "A running
+  executable is open with exclusive write access, so attempting to write
+  to it will fail with a sharing violation"). Chromium probes once and
+  counts every failure to open as in use; Garim counts only a sharing
+  violation, and retries for about four seconds, as Inno Setup itself
+  retries a file in use at the copy (`jrsoftware/issrc` at `is-6_7_1`,
+  `Projects/Src/Setup.Install.pas` L505-528 and
+  `PerformFileOperationWithRetries(4, ...)` at L1170 and L1204: four
+  retries a second apart). An exclusive open would refuse on any passing
+  reader (a scanner, the indexer, Explorer). Measured on Windows 11 ARM64 (build 26300, Defender
+  on, 2026-12-08): every loaded image refused the probe on all five
+  tries; an Explorer window, the Properties sheet and 40 of 40 freshly
+  written files passed on the first. One known false refusal: a reader
+  that shares read and delete but not write. Holders are named through
   Restart Manager (read only, never `RmShutdown`); a program of another
-  session is never named, shown or logged.
+  session is never named, shown or logged. A refusal offers no retry
+  inside the run: the page shows the sentence and Cancel, and Setup is
+  run again (exit 7 in an interactive run too). A refused uninstall exits
+  1, which is also the engine's code for "No" at its confirmation, and
+  shows its message only when it is not silent (Windows' quiet uninstall
+  command is `/SILENT` without `/SUPPRESSMSGBOXES`; a box there would
+  hang a deployment tool). The
+  refusal sentence, names included, is written by the engine into a log
+  the caller asked for.
 - **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
   `runtime-missing`, `downgrade`, `in-use`) in a log the caller asked for;
   1 on the wrong machine; 4 or 5 for a failure while installing. No log
