@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The camera extension's own sources (the files CMakeLists.txt lists for
+# the CameraExtension target) name nothing the spike left behind (the
+# counters property, feeder identities, the delay statistics, the block
+# code, the fed or the test picture, a process identifier), and the source
+# stream fills its placeholder with the neutral picture.
+#
+# Only the target's own list (`add_executable(CameraExtension`) is read,
+# not the TestPicture library the extension links: the library still holds
+# the spike's pictures and block code for the tool's feeder, and that the
+# extension links none of them is proved on the built binary by
+# extension-symbols-test.sh.
+#
+# Runs its self-test cases on fixtures it writes into a temporary
+# directory, then the real check on platform/macos. Reads every file line
+# by line with one trailing CR stripped, so a CRLF checkout passes too.
+# Needs bash 3.2 or later and grep; runs on macOS and Linux.
+#
+# usage: scripts/tests/extension-sources-test.sh
+# Prints "ok" or "FAIL" per case; exits 1 if any case failed.
+
+set -euo pipefail
+
+macos=$(cd "$(dirname "$0")/../.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/extension-sources-test.XXXXXX")
+# A case that makes a file unreadable restores it; chmod again in case it
+# stopped half-way. Either step may fail without failing the run (its error
+# still shows): a clean-up error is not a test result.
+cleanup() {
+    local final=$?
+    chmod -R u+rwX "$tmp" || true
+    rm -r "$tmp" || true
+    exit "$final"
+}
+trap cleanup EXIT
+
+failures=0
+forbidden=(gsta Counters addFeeder signingID BlockCode FedPicture DelayStats frameNumber
+    TestPicture.draw drawTestPicture)
+start_line='add_executable(CameraExtension'
+
+# lines_of <file>: the file's lines, each with one trailing CR stripped; a
+# last line without a newline is kept.
+lines_of() {
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        printf '%s\n' "${line%$'\r'}"
+    done <"$1"
+}
+
+# grep_lines <file> <grep arguments...>: grep over lines_of; a run with no
+# match is not an error, a grep error (status 2) is.
+grep_lines() {
+    local status=0
+    lines_of "$1" | grep "${@:2}" || status=$?
+    ((status <= 1)) || return "$status"
+}
+
+# listed_sources <root>: prints the CameraExtension target's source list,
+# one path per line; prints what is wrong and returns 1 when the list
+# cannot be trusted.
+listed_sources() {
+    local root=$1 starts line token found=0 closed=0 failed=0 count=0
+    local tokens=()
+    starts=$(grep_lines "$root/CMakeLists.txt" -cxF "$start_line") || return 2
+    if [[ $starts -ne 1 ]]; then
+        echo "CMakeLists.txt: '$start_line' appears $starts times, wanted once" >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        if ((!found)); then
+            [[ $line == "$start_line" ]] && found=1
+            continue
+        fi
+        tokens=()
+        read -r -a tokens <<<"$line" || true
+        if [[ $line == *')'* ]]; then
+            closed=1
+            if ((${#tokens[@]})); then
+                tokens[${#tokens[@]} - 1]=${tokens[${#tokens[@]} - 1]%)}
+            fi
+        fi
+        for token in ${tokens[@]+"${tokens[@]}"}; do
+            [[ -n $token ]] || continue
+            if [[ ! $token =~ ^CameraExtension/[A-Za-z0-9_]+\.swift$ ]]; then
+                echo "CMakeLists.txt: '$token' is not a CameraExtension/*.swift path" >&2
+                failed=1
+            elif [[ ! -f $root/$token ]]; then
+                echo "CMakeLists.txt: $token is listed but does not exist" >&2
+                failed=1
+            elif [[ ! -r $root/$token ]]; then
+                echo "CMakeLists.txt: $token is listed but cannot be read" >&2
+                failed=1
+            else
+                echo "$token"
+                count=$((count + 1))
+            fi
+        done
+        ((!closed)) || break
+    done < <(lines_of "$root/CMakeLists.txt")
+    if ((!closed)); then
+        echo "CMakeLists.txt: the CameraExtension source list is not closed" >&2
+        return 1
+    fi
+    if ((!failed && !count)); then
+        echo "CMakeLists.txt: the CameraExtension source list is empty" >&2
+        return 1
+    fi
+    return "$failed"
+}
+
+# print_hits <file> <grep -n output>: one "file:line: text" per hit.
+print_hits() {
+    local hit
+    while IFS= read -r hit; do
+        [[ -n $hit ]] && echo "$1:${hit%%:*}: ${hit#*:}"
+    done <<<"$2"
+}
+
+# check_target <root>: the whole check on <root>/CMakeLists.txt and the
+# files it lists. Prints every finding; status 0 only when there is none.
+check_target() {
+    local root=$1 sources file line hits word failed=0 fills calls stream=0
+    local patterns=()
+    sources=$(listed_sources "$root") || return 1
+    for word in "${forbidden[@]}"; do patterns+=(-e "$word"); done
+    while IFS= read -r file; do
+        hits=$(grep_lines "$root/$file" -nF "${patterns[@]}") || return 2
+        [[ -z $hits ]] || failed=1
+        print_hits "$file" "$hits"
+        # Every line, not only logger calls: a logger call can span lines.
+        hits=$(grep_lines "$root/$file" -nw pid) || return 2
+        [[ -z $hits ]] || failed=1
+        print_hits "$file" "$hits"
+    done <<<"$sources"
+    file=CameraExtension/StreamSource.swift
+    while IFS= read -r line; do [[ $line != "$file" ]] || stream=1; done <<<"$sources"
+    if ((!stream)); then
+        echo "$file is not in the CameraExtension source list"
+        return 1
+    fi
+    # Counted in lines: a call that swift-format wraps over two lines
+    # still counts once, and one split so that its text is cut fails here
+    # loudly.
+    fills=$(grep_lines "$root/$file" -cF 'NeutralPicture.fill(') || return 2
+    calls=$(grep_lines "$root/$file" -cF 'fillNeutral(into: ') || return 2
+    if [[ $fills -ne 1 ]]; then
+        echo "$file: 'NeutralPicture.fill(' on $fills lines, wanted 1 (the helper)"
+        failed=1
+    fi
+    if [[ $calls -ne 2 ]]; then
+        echo "$file: 'fillNeutral(into: ' on $calls lines, wanted 2 (the spare and the pool)"
+        failed=1
+    fi
+    return "$failed"
+}
+
+# verdict <name> <wanted status> [pattern...]: as check-bundle-test.sh's;
+# a pattern starting with "!" must not appear in the output.
+verdict() {
+    local name=$1 want=$2 ok=1 p line
+    shift 2
+    [[ $status -eq $want ]] || ok=0
+    for p in "$@"; do
+        if [[ $p == '!'* ]]; then
+            if grep -qF -- "${p#!}" <<<"$out"; then ok=0; fi
+        elif ! grep -qF -- "$p" <<<"$out"; then
+            ok=0
+        fi
+    done
+    if ((ok)); then
+        echo "ok   $name"
+    else
+        echo "FAIL $name (status $status, wanted $want)"
+        [[ -z $out ]] || while IFS= read -r line; do printf '     | %s\n' "$line"; done <<<"$out"
+        failures=$((failures + 1))
+    fi
+}
+
+run_check() {
+    status=0
+    out=$(check_target "$1" 2>&1) || status=$?
+}
+
+# ---- fixtures -------------------------------------------------------------
+
+# fresh <name>: a clean target in $tmp/<name>, its path in $target.
+fresh() {
+    target=$tmp/$1
+    mkdir -p "$target/CameraExtension"
+    cat >"$target/CMakeLists.txt" <<'EOF'
+add_library(TestPicture STATIC
+  CameraExtension/Library.swift)
+
+add_executable(CameraExtension
+  CameraExtension/main.swift
+  CameraExtension/StreamSource.swift)
+target_link_libraries(CameraExtension PRIVATE TestPicture)
+EOF
+    cat >"$target/CameraExtension/main.swift" <<'EOF'
+// A rapid start of the provider.
+let provider = 1
+EOF
+    cat >"$target/CameraExtension/StreamSource.swift" <<'EOF'
+func makeSpare() {
+    guard fillNeutral(into: buffer) else { return }
+}
+func pooled() {
+    guard let buffer, Self.fillNeutral(into: buffer) else { return }
+}
+private static func fillNeutral(into buffer: CVPixelBuffer) -> Bool {
+    return NeutralPicture.fill(
+        into: base)
+}
+EOF
+    echo 'let counters = Counters()' >"$target/CameraExtension/Library.swift"
+}
+
+# to_crlf <file>: rewrites the file with CRLF line ends.
+to_crlf() {
+    local line
+    lines_of "$1" >"$1.lf"
+    while IFS= read -r line; do printf '%s\r\n' "$line"; done <"$1.lf" >"$1"
+    rm "$1.lf"
+}
+
+# ---- cases ----------------------------------------------------------------
+
+fresh a_clean_target_passes
+run_check "$target"
+verdict a_clean_target_passes 0
+
+for word in "${forbidden[@]}"; do
+    fresh "each_forbidden_word_fails_$word"
+    echo "// mentions $word here" >>"$target/CameraExtension/main.swift"
+    run_check "$target"
+    verdict "each_forbidden_word_fails ($word)" 1 "CameraExtension/main.swift:3: // mentions $word here"
+done
+
+fresh pid_in_a_two_line_logger_call_fails
+cat >>"$target/CameraExtension/main.swift" <<'EOF'
+logger.notice(
+    "sink session of pid \(owner) began")
+EOF
+run_check "$target"
+verdict pid_in_a_two_line_logger_call_fails 1 'CameraExtension/main.swift:4:     "sink session of pid'
+
+fresh a_word_containing_pid_passes
+echo 'let rapid = stupid + pidgin + pid_count' >>"$target/CameraExtension/main.swift"
+run_check "$target"
+verdict a_word_containing_pid_passes 0
+
+fresh a_forbidden_word_in_an_unlisted_file_is_ignored
+echo 'let pid = BlockCode.decode(gsta)' >>"$target/CameraExtension/Library.swift"
+run_check "$target"
+verdict a_forbidden_word_in_an_unlisted_file_is_ignored 0
+
+fresh crlf_list_and_sources_are_read
+to_crlf "$target/CMakeLists.txt"
+to_crlf "$target/CameraExtension/main.swift"
+to_crlf "$target/CameraExtension/StreamSource.swift"
+run_check "$target"
+verdict crlf_list_and_sources_are_read 0
+
+fresh crlf_hit_is_found_and_printed_without_the_cr
+echo 'let x = pid' >>"$target/CameraExtension/main.swift"
+to_crlf "$target/CMakeLists.txt"
+to_crlf "$target/CameraExtension/main.swift"
+run_check "$target"
+verdict crlf_hit_is_found_and_printed_without_the_cr 1 'CameraExtension/main.swift:3: let x = pid' \
+    "!$(printf '\r')"
+
+fresh a_missing_list_fails
+printf 'add_library(TestPicture STATIC\n  CameraExtension/Library.swift)\n' >"$target/CMakeLists.txt"
+run_check "$target"
+verdict a_missing_list_fails 1 "'add_executable(CameraExtension' appears 0 times"
+
+fresh a_duplicated_list_fails
+printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >>"$target/CMakeLists.txt"
+run_check "$target"
+verdict a_duplicated_list_fails 1 "'add_executable(CameraExtension' appears 2 times"
+
+fresh an_unclosed_list_fails
+printf 'add_executable(CameraExtension\n  CameraExtension/main.swift\n  CameraExtension/StreamSource.swift\n' \
+    >"$target/CMakeLists.txt"
+run_check "$target"
+verdict an_unclosed_list_fails 1 'source list is not closed'
+
+fresh an_empty_list_fails
+printf 'add_executable(CameraExtension\n  )\n' >"$target/CMakeLists.txt"
+run_check "$target"
+verdict an_empty_list_fails 1 'source list is empty'
+
+fresh a_malformed_entry_fails
+# shellcheck disable=SC2016 # ${EXTRA} is the fixture's CMake variable, written literally
+printf 'add_executable(CameraExtension\n  CameraExtension/main.swift\n  ${EXTRA}\n  CameraExtension/StreamSource.swift)\n' \
+    >"$target/CMakeLists.txt"
+run_check "$target"
+verdict a_malformed_entry_fails 1 "'\${EXTRA}' is not a CameraExtension/*.swift path"
+
+fresh a_listed_file_that_does_not_exist_fails
+rm "$target/CameraExtension/main.swift"
+run_check "$target"
+verdict a_listed_file_that_does_not_exist_fails 1 'CameraExtension/main.swift is listed but does not exist'
+
+if [[ $(id -u) -eq 0 ]]; then
+    echo "ok   an_unreadable_listed_file_fails (skipped as root)"
+else
+    fresh an_unreadable_listed_file_fails
+    chmod 000 "$target/CameraExtension/main.swift"
+    run_check "$target"
+    chmod 644 "$target/CameraExtension/main.swift"
+    verdict an_unreadable_listed_file_fails 1 'CameraExtension/main.swift is listed but cannot be read'
+fi
+
+fresh a_target_without_the_neutral_fill_fails
+lines_of "$target/CameraExtension/StreamSource.swift" | grep -vF 'NeutralPicture.fill(' \
+    >"$target/stream.swift"
+mv "$target/stream.swift" "$target/CameraExtension/StreamSource.swift"
+run_check "$target"
+verdict 'a_target_without_the_neutral_fill_fails (no NeutralPicture.fill)' 1 \
+    "'NeutralPicture.fill(' on 0 lines, wanted 1"
+
+fresh a_target_without_the_neutral_fill_fails_one_call
+lines_of "$target/CameraExtension/StreamSource.swift" | grep -vF 'guard fillNeutral(into: ' \
+    >"$target/stream.swift"
+mv "$target/stream.swift" "$target/CameraExtension/StreamSource.swift"
+run_check "$target"
+verdict 'a_target_without_the_neutral_fill_fails (one fillNeutral call)' 1 \
+    "'fillNeutral(into: ' on 1 lines, wanted 2"
+
+fresh a_target_that_still_draws_the_test_picture_fails
+echo '    _ = TestPicture.draw(into: base)' >>"$target/CameraExtension/StreamSource.swift"
+run_check "$target"
+verdict a_target_that_still_draws_the_test_picture_fails 1 \
+    'CameraExtension/StreamSource.swift:11:     _ = TestPicture.draw(into: base)'
+
+fresh a_target_without_the_stream_source_fails
+printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >"$target/CMakeLists.txt"
+run_check "$target"
+verdict a_target_without_the_stream_source_fails 1 \
+    'CameraExtension/StreamSource.swift is not in the CameraExtension source list'
+
+# ---- the real check -------------------------------------------------------
+
+run_check "$macos"
+verdict the_extension_sources_hold_no_spike_leftover 0
+
+if ((failures)); then
+    echo "$failures case(s) failed"
+    exit 1
+fi
+echo "all cases passed"

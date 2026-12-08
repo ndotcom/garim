@@ -20,6 +20,7 @@
 
 mod device;
 mod reader_watch;
+pub(crate) mod setup;
 mod sink;
 #[cfg(test)]
 mod tests;

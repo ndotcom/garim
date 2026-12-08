@@ -5,9 +5,9 @@ import Foundation
 import IOKit.audio
 import TestPicture
 
-/// The one device, "Garim Camera": a source stream applications read and a
-/// sink stream a feeder writes into, plus two read-only custom properties
-/// for the spike's measurements.
+/// The one device, "Garim Camera": a source stream applications read, a sink
+/// stream a feeder writes into, and one read-only custom property, the
+/// reader count, which the host reads (ADR-0011).
 final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
     private static let streamID = UUID(
         uuid: (
@@ -21,11 +21,9 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
         ))
 
     /// Named as Apple's WWDC22 session 10022 prescribes
-    /// (`4cc_<selector>_<scope>_<element>`); both values are strings.
+    /// (`4cc_<selector>_<scope>_<element>`); the value is a string.
     /// `gclc`: the number of clients reading the source stream, in decimal.
     static let clientCountProperty = CMIOExtensionProperty(rawValue: "4cc_gclc_glob_0000")
-    /// `gsta`: the measurement counters as JSON (`Counters.json()`).
-    static let countersProperty = CMIOExtensionProperty(rawValue: "4cc_gsta_glob_0000")
 
     static func readOnly(_ value: String) -> CMIOExtensionPropertyState<AnyObject> {
         CMIOExtensionPropertyState(value: value as NSString, attributes: .readOnlyPropertyAttribute)
@@ -58,7 +56,7 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
     }
 
     var availableProperties: Set<CMIOExtensionProperty> {
-        [.deviceTransportType, .deviceModel, Self.clientCountProperty, Self.countersProperty]
+        [.deviceTransportType, .deviceModel, Self.clientCountProperty]
     }
 
     /// Reads the published snapshot under its lock; never waits for the
@@ -71,16 +69,12 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
             deviceProperties.transportType = kIOAudioDeviceTransportTypeVirtual
         }
         if properties.contains(.deviceModel) {
-            deviceProperties.model = "Garim Camera (spike S1)"
+            deviceProperties.model = "Garim Camera"
         }
         let snapshot = streamSource.published.withLock { $0 }
         if properties.contains(Self.clientCountProperty) {
             deviceProperties.setPropertyState(
                 Self.readOnly(snapshot.clientCount), forProperty: Self.clientCountProperty)
-        }
-        if properties.contains(Self.countersProperty) {
-            deviceProperties.setPropertyState(
-                Self.readOnly(snapshot.counters.json()), forProperty: Self.countersProperty)
         }
         return deviceProperties
     }

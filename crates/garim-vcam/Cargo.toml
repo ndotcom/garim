@@ -29,6 +29,11 @@ objc2-core-video = { workspace = true, features = ["CVPixelBufferPool"] }
 objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
 block2.workspace = true
 dispatch2.workspace = true
+# The host's read of the camera extension's state and its activation
+# request (ADR-0012), and the delegate class they need.
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-system-extensions.workspace = true
 
 # The Windows transport (ADR-0021): the named sections and event, their
 # security descriptors, and the performance counter for the stamps.
