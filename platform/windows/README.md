@@ -810,7 +810,10 @@ prepare and check it; none builds anything.
   It then checks with `dumpbin` that every static and delay-loaded import of
   the host, `onnxruntime.dll` and the filters is staged beside the host or
   on a short measured list of Windows' own, printing which names of that
-  list each binary used; that the filters import no C++ runtime; and that
+  list each binary used. The host may also import `crypt32.dll`,
+  `bcrypt.dll` and `ws2_32.dll`, for the opt-in update check (ADR-0026);
+  ONNX Runtime and the filters may not. It checks
+  that the filters import no C++ runtime and that
   `onnxruntime.dll` imports none but the installed runtime's
   `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and
   `msvcp140_1.dll`. That check is a tripwire, not the guarantee: a library
