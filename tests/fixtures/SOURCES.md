@@ -56,6 +56,8 @@ two keys.
 | `tests/fixtures/updater/garim-update-other-key.txt` | the same manifest signed with the second key |
 | `tests/fixtures/updater/garim-update-legacy.txt` | the same manifest signed with the test key in the legacy format (`-l`) |
 | `tests/fixtures/updater/test.pub` | the test public key |
+| `fuzz/seeds/update_manifest/{signed,other-key,legacy}` | copies of the three signed files above |
+| `fuzz/seeds/update_manifest/manifest-only`, `cut-after-signature`, `cut-in-signature`, `cut-in-manifest`, `empty` | `garim-update.txt` without its signature, cut after the fourth line, inside the signature's second line, inside the manifest's second line, and nothing |
 
 ## A real redirect chain (`crates/garim-app/src/updater/tests/redirect.rs`, ADR-0026)
 
