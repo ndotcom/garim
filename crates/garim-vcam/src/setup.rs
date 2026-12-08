@@ -189,7 +189,10 @@ impl DriverSetupHandle {
         }
     }
 
-    /// Whether the launch step has ended. Any thread; a short lock; never waits.
+    /// Whether the launch step has ended, or [`LAUNCH_STEP_LIMIT`] has passed
+    /// since the process's driver was made (macOS: a step that hangs must not
+    /// hold the camera system back for ever). Any thread; a short lock and a
+    /// clock read; never waits.
     pub fn launch_step_ended(&self) -> bool {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
@@ -202,9 +205,11 @@ impl DriverSetupHandle {
     }
 
     /// Waits until the launch step has ended, at most [`LAUNCH_STEP_LIMIT`].
-    /// Returns whether it ended. For the keeper's thread only (a start may
-    /// block, `LoopSource::start`); never call it from the window's thread.
-    /// Returns at once where the step does not exist.
+    /// Waits at most what is left of that limit; returns whether the step
+    /// itself ended, so it can be `false` where `launch_step_ended` is `true`.
+    /// For the keeper's thread only (a start may block, `LoopSource::start`);
+    /// never call it from the window's thread. Returns at once where the step
+    /// does not exist.
     pub fn wait_launch_step(&self) -> bool {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
@@ -221,8 +226,10 @@ impl DriverSetupHandle {
 
     /// Takes "camera listed" from `watch`, the process's reader watch, after
     /// each of its looks. Call it once, with the watch made after the step
-    /// has ended. A watch that is not this system's (a fake) and systems
-    /// without the step: nothing.
+    /// has ended or after the launch-step limit has passed (the driver may
+    /// then never see the camera listed, which is true of that process). A
+    /// watch that is not this system's (a fake) and systems without the step:
+    /// nothing.
     pub fn follow_watch(&self, watch: &crate::ReaderWatch) {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
