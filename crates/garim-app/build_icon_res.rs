@@ -26,6 +26,11 @@
 //! writes with `/l 0x409`. The group is number 1 and nothing is named: with
 //! no named group, the shell shows the icon group with the lowest number
 //! (Raymond Chen, The Old New Thing, 2025-02-10 and 2025-04-23).
+//!
+//! The group copies each directory entry's planes and bit count as the
+//! `.ico` states them, and only 1 plane with a bit count above 0 is held
+//! against Microsoft's compiler by the fixture, so an entry that states
+//! anything else is refused rather than written in a way nobody checked.
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
@@ -38,9 +43,10 @@ const ICO_ENTRY: usize = 16;
 /// height, colours, reserved, planes, bit count and size.
 const KEPT_ENTRY: usize = 12;
 
-/// One image of an `.ico` file: its directory entry and its bytes.
+/// One image of an `.ico` file: the part of its directory entry the group
+/// keeps, and its bytes.
 struct Image<'a> {
-    entry: &'a [u8],
+    kept: [u8; KEPT_ENTRY],
     data: &'a [u8],
 }
 
@@ -51,7 +57,8 @@ struct Image<'a> {
 /// A sentence naming the fault when `ico` is not a well-formed icon file:
 /// shorter than its header, a reserved field that is not 0, a type that is
 /// not 1, no image, a directory or an image that passes the end of the
-/// file, or an image of size 0. Never panics, whatever the input.
+/// file, an image of size 0, or a directory entry whose planes are not 1
+/// or whose bit count is 0. Never panics, whatever the input.
 pub fn icon_res(ico: &[u8]) -> Result<Vec<u8>, String> {
     let images = images(ico)?;
     let mut res = Vec::new();
@@ -61,7 +68,7 @@ pub fn icon_res(ico: &[u8]) -> Result<Vec<u8>, String> {
     for (index, image) in images.iter().enumerate() {
         let id = to_u16(index + 1)?;
         push_entry(&mut res, RT_ICON, id, ICON_FLAGS, image.data)?;
-        group.extend_from_slice(image.entry.get(..KEPT_ENTRY).unwrap_or_default());
+        group.extend_from_slice(&image.kept);
         group.extend_from_slice(&id.to_le_bytes());
     }
     push_entry(&mut res, RT_GROUP_ICON, 1, GROUP_FLAGS, &group)?;
@@ -93,15 +100,28 @@ fn images(ico: &[u8]) -> Result<Vec<Image<'_>>, String> {
     Ok(images)
 }
 
-/// Reads image `index` of the directory: its entry and its bytes.
+/// Reads image `index` of the directory: the entry's kept part and the
+/// image's bytes.
 fn image(ico: &[u8], index: usize, count: u16) -> Result<Image<'_>, String> {
     let start = ICO_HEADER + ICO_ENTRY * index;
-    let entry = ico.get(start..start + ICO_ENTRY).ok_or_else(|| {
-        format!("the icon file's directory of {count} entries passes the end of the file.")
-    })?;
-    let (Some(size), Some(offset)) = (u32_at(entry, 8), u32_at(entry, 12)) else {
-        return Err(format!("image {index}'s directory entry cannot be read."));
-    };
+    let entry: &[u8; ICO_ENTRY] = ico
+        .get(start..start + ICO_ENTRY)
+        .and_then(|entry| entry.try_into().ok())
+        .ok_or_else(|| {
+            format!("the icon file's directory of {count} entries passes the end of the file.")
+        })?;
+    let [kept @ .., o0, o1, o2, o3] = *entry;
+    let [_, _, _, _, p0, p1, b0, b1, s0, s1, s2, s3] = kept;
+    let (planes, bits) = (u16::from_le_bytes([p0, p1]), u16::from_le_bytes([b0, b1]));
+    if planes != 1 || bits == 0 {
+        return Err(format!(
+            "image {index} of the icon file states {planes} planes and {bits} bits per pixel in \
+             its directory; this writer copies those fields and takes only 1 plane and a bit \
+             count above 0: regenerate the icon."
+        ));
+    }
+    let size = u32::from_le_bytes([s0, s1, s2, s3]);
+    let offset = u32::from_le_bytes([o0, o1, o2, o3]);
     if size == 0 {
         return Err(format!("image {index} of the icon file has size 0."));
     }
@@ -110,7 +130,7 @@ fn image(ico: &[u8], index: usize, count: u16) -> Result<Image<'_>, String> {
     let range =
         usize::try_from(offset).map_err(|_| past())?..usize::try_from(end).map_err(|_| past())?;
     let data = ico.get(range).ok_or_else(past)?;
-    Ok(Image { entry, data })
+    Ok(Image { kept, data })
 }
 
 /// Appends one entry: its header, `data`, and zero padding to a multiple
@@ -146,9 +166,4 @@ fn to_u16(value: usize) -> Result<u16, String> {
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     let pair = bytes.get(at..at.checked_add(2)?)?;
     Some(u16::from_le_bytes(pair.try_into().ok()?))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    let quad = bytes.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes(quad.try_into().ok()?))
 }

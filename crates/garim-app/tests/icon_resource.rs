@@ -180,9 +180,19 @@ fn one_image(size: u32, offset: u32, tail: usize) -> Vec<u8> {
     ico
 }
 
+/// `ico` with the byte at `at` set to `value`.
+fn patched(mut ico: Vec<u8>, at: usize, value: u8) -> Vec<u8> {
+    ico[at] = value;
+    ico
+}
+
+/// Where the first directory entry's planes and bit count lie.
+const FIRST_PLANES: usize = 6 + 4;
+const FIRST_BIT_COUNT: usize = 6 + 6;
+
 #[test]
 fn a_malformed_icon_is_an_error_not_a_panic() {
-    let cases: [(&str, Vec<u8>, &str); 10] = [
+    let cases: [(&str, Vec<u8>, &str); 12] = [
         ("empty", Vec::new(), "shorter than"),
         ("5 bytes", vec![0; 5], "shorter than"),
         ("reserved 1", header(1, 1, 1), "reserved"),
@@ -201,6 +211,16 @@ fn a_malformed_icon_is_an_error_not_a_panic() {
             "past the end",
         ),
         ("size 0", one_image(0, 22, 4), "size 0"),
+        (
+            "planes 0",
+            patched(one_image(4, 22, 4), FIRST_PLANES, 0),
+            "0 planes",
+        ),
+        (
+            "bit count 0",
+            patched(one_image(4, 22, 4), FIRST_BIT_COUNT, 0),
+            "0 bits per pixel",
+        ),
     ];
     for (what, ico, says) in cases {
         let message = icon_res(&ico).expect_err(what);
@@ -211,9 +231,59 @@ fn a_malformed_icon_is_an_error_not_a_panic() {
     }
 }
 
+/// A 16-byte directory entry: width, height, colours and reserved
+/// arbitrary; planes 1 and a common bit count in most cases, arbitrary in
+/// the rest; a small size and offset.
+fn directory_entry() -> impl Strategy<Value = Vec<u8>> {
+    let planes = prop_oneof![9 => Just(1_u16), 1 => any::<u16>()];
+    let bits = prop_oneof![
+        9 => proptest::sample::select(vec![1_u16, 8, 24, 32]),
+        1 => any::<u16>(),
+    ];
+    (any::<[u8; 4]>(), planes, bits, 0_u32..=64, 0_u32..=200).prop_map(
+        |(head, planes, bits, size, offset)| {
+            let mut entry = head.to_vec();
+            entry.extend_from_slice(&planes.to_le_bytes());
+            entry.extend_from_slice(&bits.to_le_bytes());
+            entry.extend_from_slice(&size.to_le_bytes());
+            entry.extend_from_slice(&offset.to_le_bytes());
+            entry
+        },
+    )
+}
+
+/// An `.ico` with a valid header of 1 to 8 images, its directory, and a
+/// tail of arbitrary bytes; with the number of images.
+fn structured_icon() -> impl Strategy<Value = (usize, Vec<u8>)> {
+    (1_u16..=8)
+        .prop_flat_map(|n| {
+            (
+                Just(n),
+                proptest::collection::vec(directory_entry(), usize::from(n)),
+                proptest::collection::vec(any::<u8>(), 0..=200),
+            )
+        })
+        .prop_map(|(n, entries, tail)| {
+            let mut ico = header(0, 1, n);
+            ico.extend(entries.into_iter().flatten());
+            ico.extend(tail);
+            (usize::from(n), ico)
+        })
+}
+
 proptest! {
     #[test]
     fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
         let _ = icon_res(&bytes);
+    }
+
+    #[test]
+    fn a_structured_icon_never_panics_and_converts_to_n_plus_2_aligned_entries(
+        (n, ico) in structured_icon()
+    ) {
+        if let Ok(res) = icon_res(&ico) {
+            prop_assert_eq!(res.len() % 4, 0);
+            prop_assert_eq!(entries(&res).len(), n + 2);
+        }
     }
 }

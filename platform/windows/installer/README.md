@@ -182,8 +182,11 @@ and was not acted on later). For up to about three seconds after
 Microsoft's installer has ended, while Setup retries the removal of the
 run directory, Setup does not read its window's messages; a click on
 Cancel or the close box in that time may be acted on once the page is
-usable again, with Inno Setup's own question whether to exit (not
-measured). What Microsoft's installer does next (it
+usable again, with Inno Setup's own question whether to exit (measured on
+Windows 11 ARM64, 2026-12-09: a Cancel click posted 60 ms after
+Microsoft's installer exited was acted on 0.2 s later, when the removal
+had succeeded, with that question; answering No returns to the page).
+What Microsoft's installer does next (it
 copies itself under `C:\Windows\Temp` and runs from there) is
 Microsoft's program acting.
 
@@ -217,7 +220,8 @@ still held at that moment, as it was for a moment after the installer's
 exit in two runs of four on Windows 11 ARM64, a moment later (Setup tries
 again for about three seconds, 13 tries, the count Inno Setup itself uses
 for a file in use, while the page still says Microsoft's installer is
-running), and otherwise at the latest when Setup goes
+running; in the runs measured the second removal succeeded 0.25 to 0.6 s
+after the exit), and otherwise at the latest when Setup goes
 on or ends, Cancel and the close box included. A removal that succeeds
 after one that failed logs `garim-runtime-copy: the run directory is
 removed`. A removal that fails (another program holds the file open:
