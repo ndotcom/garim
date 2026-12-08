@@ -1,10 +1,16 @@
 # Sources of the tray glyphs
 
-The four glyphs of `docs/ui-spec.md` section 3, made for Garim (no
-third-party origin), under the project's licence (GPL-3.0-or-later).
-Each is one colour, black, with alpha, so the tray can tint it; the
-masks simplify the idea of `assets/covers/mask/mask.svg` and share one
-outline.
+The four glyphs of `docs/ui-spec.md` section 3, under the project's
+licence (GPL-3.0-or-later). The camera is made for Garim (no
+third-party origin). Each is one colour, black, with alpha, so the tray
+can tint it. The three masks are a health mask with two ear loops, drawn
+as plain geometry and made for Garim: their path coordinates were
+written on 2026-12-08 in a development session, by the project's coding
+assistant (Claude) to the maintainer's choice among sketches; they trace
+no image and use no pixel of another file. The subject is the project's
+own (`docs/design/design-system-research.md`, 2026-11-29: "**Mask
+silhouette**: a rounded trapezoid body with two ear-loop arcs, drawn on
+a 16 px grid."). The masks share one outline.
 
 | Glyph | State |
 | --- | --- |
@@ -20,9 +26,9 @@ Drawn on a 16-unit grid (viewBox `0 0 16 16`), fill `#000` only.
 | File | SHA-256 |
 | --- | --- |
 | `camera.svg` | `9e49f09c13b6811973764bf6d8171e2b0e303268f4721ad82e56969292f430ba` |
-| `mask-dot.svg` | `da2f8e665bdb08879ea81a7b4a3d291409db4bc39fc7b9d5252ce2df7bcbee0d` |
-| `mask-solid.svg` | `993e845d62562a8072fac83e2c61fb8a372c002a90212f7c49d2b5b196577939` |
-| `mask-hollow.svg` | `2c3cd042728ddde48be6b50d5a24d83c8938b04150a7201975c8fb3202d87d84` |
+| `mask-dot.svg` | `1d8d6f4b93574d2ad833c6f575212a9949de3d636ee6d10adaf7bbc4d82fea31` |
+| `mask-solid.svg` | `3fe95dcadfe328247a48cbc502bb15d8e3c84d1933d27a41bb34c10986dac4fc` |
+| `mask-hollow.svg` | `2c9578202c2062c378fe9b8bdc907c5c7674829e472a6a986f6b95940edaa1d1` |
 
 ## Rendered PNGs
 
@@ -32,8 +38,10 @@ Every PNG is rendered from the SVG of the same name, for `n` in 16, 20,
     rsvg-convert -w <n> -h <n> <name>.svg -o <name>-<n>.png
 
 using `rsvg-convert version 2.63.2` (cairo 1.18.6). Edit the SVG and
-re-render; do not edit a PNG by hand. Curves and the lens's diagonals
-are anti-aliased at every size; straight edges are crisp at 16 and 32 px.
+re-render; do not edit a PNG by hand. The body's sides lie on whole
+units and are crisp at 16 and 32 px; the loops' arms are crisp at 32 px;
+the hollow's inner edge, the slopes, the arcs and the lens's diagonals
+are anti-aliased.
 
 | File | SHA-256 |
 | --- | --- |
@@ -42,21 +50,21 @@ are anti-aliased at every size; straight edges are crisp at 16 and 32 px.
 | `camera-24.png` | `2981f758a33f9035e2755564ecabcad676d3950ab4d737a83b59cdf963ce22dd` |
 | `camera-32.png` | `519dd43f031db4c0252acbbc3ed14116c5ed9604bfc5ce7daf609a6650bb22b3` |
 | `camera-44.png` | `2c4c4336e1f3c073193ca4f5f78bd423208a79c0f8267f681c6d85564a128236` |
-| `mask-dot-16.png` | `eded46be40487060675b88728ad295cc414341100dde4fb19aa4c8734ed88b53` |
-| `mask-dot-20.png` | `a911e8863ef7beb308985e327d1c5b736851bc8b14f13c17d6af8a4384174e7b` |
-| `mask-dot-24.png` | `e9fcc9d592a10fa8f8a22841fe613090f97408640520920f0208d0598bdbffb6` |
-| `mask-dot-32.png` | `c875912ccb771336f7d84ccf78460b3f1adfb7d565a2516c905070bdf6e6a7e4` |
-| `mask-dot-44.png` | `3ec61eeeb36e50b69ec440893c083b3be85ce7b6554a8b87c3fa8f26efc0cf10` |
-| `mask-solid-16.png` | `ec08bca81d84821e0234158e2aa358fc59a0ebdd80b5e56af0ea8fa43c0a7323` |
-| `mask-solid-20.png` | `1d2a9c65975581ff1220fddee2f163e1afdf98a83498210c67d58b35e8e4c5fe` |
-| `mask-solid-24.png` | `59f48aa5bcfda731a3c542dddaf2372b558577f513705315b9e2b5c34fa7d873` |
-| `mask-solid-32.png` | `2aee12b9c3b803d93b963d2560d788f9c8202a369d275670a304b3cdeac5487f` |
-| `mask-solid-44.png` | `11b344db28c62fd79ab36996658d59c8a0283b05ed15217852b38e7e844a5ff0` |
-| `mask-hollow-16.png` | `720e0ea24b98df7998259d569458398418566f86ce95525c11109bbf40643fac` |
-| `mask-hollow-20.png` | `c38273044605f97e7f23916e1d0930b34aeb815e04c02832f20a171dc8dfc222` |
-| `mask-hollow-24.png` | `d1aac13f82f41e194bc16ac38941cd7b420158f076307db372dda8578bbe7ced` |
-| `mask-hollow-32.png` | `1b69f41e841dcbc3951d0bfbc46c721179c490ba88a078ea0ddc6907d46c447c` |
-| `mask-hollow-44.png` | `3820950e1450149fcb15917d34284f2c6af380f693112f7f7a0a3598280ed8ae` |
+| `mask-dot-16.png` | `e28de47e27db94649358d9f149af6c55f805fedd33506dc899710cabde613bbb` |
+| `mask-dot-20.png` | `7f3e72ffc3b2c92747c91f69ce40d5ebcdc56c967954f40d3650bd296bdd633e` |
+| `mask-dot-24.png` | `1b45883abc73f0ab1343f1761a0aaceffef3907218c55b30413bd7a319332b07` |
+| `mask-dot-32.png` | `bc756967ba06430d094a60a276e419504ed0e3376a1f269a30f3d6a3a597d6a2` |
+| `mask-dot-44.png` | `50b55b95103e9d640968cc4b89db448d84d2f1ae438bdaac9570ee76eaada18e` |
+| `mask-solid-16.png` | `7fec3f7d852f65b840f39b5643d050e44bfa0fc56913a69634b1d8a834025005` |
+| `mask-solid-20.png` | `b604c614a298a1b1d866384007df6a442a49af3cadd0b31c82abc45a16a4aeff` |
+| `mask-solid-24.png` | `6146fa8d3ca18384003dc6ad5b35545fd98f2dfb427a11f52780bcfd67cf7383` |
+| `mask-solid-32.png` | `8f18e854d062e72a530fb074a7ab1b641f6c9b195e22d2dccedd827ba799120f` |
+| `mask-solid-44.png` | `ad52661d1d42ef37991be54b3fe8357bd17994bd2852c98edb258bcb0773930c` |
+| `mask-hollow-16.png` | `2434ba0485dc2633bbc119914ba7cbc79256dd0ed64c96626d87899371843205` |
+| `mask-hollow-20.png` | `9a6b7490a9e550650538751e6526401bcffb1734788c573c5d3df9ce46226fe4` |
+| `mask-hollow-24.png` | `f84f3f0d7231ae68ab1e4a4553c33480653f5831941351ffa8ac6cc4ea10155e` |
+| `mask-hollow-32.png` | `ce84cf11ea558e9246427e56f4bdeddfdccfbc57b284091d38bfc7d66891af9c` |
+| `mask-hollow-44.png` | `15d4cb7073b73ebb54a714e30826d4d61d6d22fa23d7bb123176bcfb912a8421` |
 
 The licence of the rendering tool (LGPL-2.1-or-later) does not reach the
 PNGs; the reasoning and its source are in `assets/covers/SOURCES.md`,
