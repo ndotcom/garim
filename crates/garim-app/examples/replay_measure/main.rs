@@ -3824,6 +3824,7 @@ mod tests {
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,
+            detector_gone: None,
             output: None,
             running: false,
             sent,

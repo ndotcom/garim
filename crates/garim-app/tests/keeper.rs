@@ -50,6 +50,7 @@ use garim_capture::{Access, Device, DeviceId};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
 };
+use garim_vcam::fake::{FakeCamera, FakeDriver};
 use garim_vcam::{ReaderCount, SessionState};
 use support::*;
 
@@ -6277,4 +6278,317 @@ fn reader_lately_is_false_while_a_readers_start_is_under_way() {
     }
     rig.gate.open();
     rig.running(2);
+}
+
+// The detector given up: a loop whose detector failed on 30 frames in a
+// row is stopped by the keeper and recorded as a loop that ended by itself
+// with the detector's error, once a reader took the neutral frame or, with
+// nothing taken, a second after the keeper first saw it.
+
+/// What the view says of a loop stopped because its detector was given up.
+const STOPPED_ON_DETECTOR: StartError = ended_by_itself(DETECT_RETRY);
+
+/// The last loop's virtual camera driver, once it was made.
+type DriverSlot = Arc<Mutex<Option<FakeDriver>>>;
+
+/// A loop whose detector finds face A on frames up to `found` and fails
+/// every later run; its virtual camera's driver is scripted by `driver` as
+/// it is made, then kept in `slot`.
+fn failing_detector(found: u32, slot: &DriverSlot, driver: fn(&FakeDriver)) -> Setup {
+    let slot = Arc::clone(slot);
+    Setup {
+        detect: script(move |n| {
+            if n <= found {
+                one(face_a())
+            } else {
+                Step::Fail(DETECT_RETRY)
+            }
+        }),
+        camera: Box::new(move |camera: &mut FakeCamera| {
+            let made = camera.driver();
+            driver(&made);
+            *slot.lock().unwrap() = Some(made);
+        }),
+        ..Setup::default()
+    }
+}
+
+/// Setups of [`failing_detector`] for every loop, and the slot.
+fn failing_detectors(found: u32, driver: fn(&FakeDriver)) -> (Setups, DriverSlot) {
+    let slot = DriverSlot::default();
+    let kept = Arc::clone(&slot);
+    let setups: Setups = Arc::new(move |_| failing_detector(found, &kept, driver));
+    (setups, slot)
+}
+
+/// A shown rig whose loops' detectors fail every run and whose frames are
+/// taken.
+fn gone_rig() -> Rig {
+    let (setups, _) = failing_detectors(0, |_| {});
+    let rig = rig_of(setups);
+    rig.show();
+    rig
+}
+
+/// A never-shown rig with a reader (`Known(1)`) whose loops' detectors fail
+/// every run, whose signals report `session`, and whose virtual camera
+/// takes no frame.
+fn gone_reader_rig(session: SessionState) -> Rig {
+    let (setups, _) = failing_detectors(0, |driver| driver.set_room(false));
+    reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        setups,
+        ReaderCount::Known(1),
+        session,
+        Faults::default(),
+    )
+}
+
+impl Rig {
+    /// Takes the feed of loop `generation` once it runs, and waits until
+    /// its first frame (the neutral start-up frame) reached the transport.
+    fn begin(&mut self, generation: u64) {
+        self.running(generation);
+        self.feed();
+        self.wait(|view| {
+            view.status
+                .is_some_and(|status| status.composed_frames >= 1)
+        });
+    }
+
+    /// Delivers each of `frames` to the last loop, 100 ms apart by capture,
+    /// each once the frame before it reached the transport, so none is
+    /// dropped at the capture's one-frame pool.
+    fn compose_each(&mut self, frames: std::ops::RangeInclusive<u32>) {
+        for n in frames {
+            let composed = self
+                .view()
+                .status
+                .map_or(0, |status| status.composed_frames);
+            self.last_feed().deliver(n, 100 * u64::from(n));
+            self.wait(|view| {
+                view.status
+                    .is_some_and(|status| status.composed_frames > composed)
+            });
+        }
+    }
+
+    /// Delivers the 30 failing frames that give the last loop's detector
+    /// up (frames 1 to 30), the last without waiting for it.
+    fn give_up(&mut self) {
+        self.compose_each(1..=29);
+        self.last_feed().deliver(30, 3_000);
+    }
+
+    /// Waits until the last loop's status says its detector was given up,
+    /// then for a turn that began after it: the keeper has seen it.
+    fn gone_seen(&self) {
+        self.wait(|view| {
+            view.status
+                .is_some_and(|status| status.detector_gone.is_some())
+        });
+        self.wait_turn();
+    }
+
+    /// Waits for the stop with a record, then for a turn after it (a record
+    /// rewritten within a turn is read as the turn left it).
+    fn stopped_with_record(&self) -> Option<StartError> {
+        self.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+        self.wait_turn();
+        self.view().start_error
+    }
+
+    /// Starts loop `generation`, gives its detector up and waits for the
+    /// stop the keeper makes of it.
+    fn stopped_on_detector(&mut self, generation: u64) {
+        self.begin(generation);
+        self.give_up();
+        assert_eq!(self.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+    }
+}
+
+#[test]
+fn a_loop_whose_detector_is_gone_is_stopped_once_neutral_is_published() {
+    let mut rig = gone_rig();
+    rig.stopped_on_detector(1);
+    assert_eq!(rig.view().phase, Phase::Idle);
+    assert_eq!(rig.closed(), 1);
+    assert!(rig.capture_closed());
+}
+
+#[test]
+fn a_loop_whose_detector_is_gone_runs_on_until_neutral_or_the_bound() {
+    // Frames 1 and 2 find face A and are taken; then the camera takes
+    // nothing, so the last frame a reader took stays covered.
+    let (setups, driver) = failing_detectors(2, |_| {});
+    let mut rig = rig_of(setups);
+    rig.show();
+    rig.begin(1);
+    rig.compose_each(1..=2);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.published == Some(PolicyOutput::Covered))
+    });
+    driver.lock().unwrap().as_ref().unwrap().set_room(false);
+    rig.compose_each(3..=32);
+    rig.gone_seen();
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "stopped before the bound");
+    // The bound is one second from the turn that first saw it; the
+    // keeper's clock has stood still since.
+    rig.advance(Duration::from_millis(999));
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "stopped before the bound");
+    rig.advance(Duration::from_millis(1));
+    assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+    assert_eq!(rig.closed(), 1);
+}
+
+#[test]
+fn the_detectors_error_is_recorded_even_with_an_output_error_standing() {
+    // Frames 1 to 28 fail and are taken (the neutral frame); the driver
+    // then goes, so frame 29's send fails and its error stands when frame
+    // 30 gives the detector up.
+    let (setups, driver) = failing_detectors(0, |_| {});
+    let mut rig = rig_of(setups);
+    rig.show();
+    rig.begin(1);
+    rig.compose_each(1..=28);
+    driver.lock().unwrap().as_ref().unwrap().set_present(false);
+    rig.compose_each(29..=29);
+    let status = rig.view().status.unwrap();
+    assert!(status.output.is_some(), "premise: an output error stands");
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    rig.last_feed().deliver(30, 3_000);
+    assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+}
+
+#[test]
+fn a_loop_that_ended_by_itself_with_the_detector_gone_keeps_the_detectors_reason() {
+    // The driver is gone from the start: nothing is taken, every send
+    // fails, so the keeper waits for the bound; then the output thread
+    // ends (its clock panics on frame 31's age) with its own error.
+    let slot = DriverSlot::default();
+    let setup_slot = Arc::clone(&slot);
+    let mut rig = rig_of(Arc::new(move |_| Setup {
+        clock_panics_at: Some(100_000),
+        ..failing_detector(0, &setup_slot, |driver| driver.set_present(false))
+    }));
+    rig.show();
+    rig.begin(1);
+    rig.give_up();
+    rig.gone_seen();
+    let status = rig.view().status.unwrap();
+    assert!(status.output.is_some(), "premise: an output error stands");
+    assert_eq!(rig.view().phase, Phase::Running);
+    rig.last_feed().deliver(31, 100_000);
+    assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+}
+
+#[test]
+fn a_reader_does_not_restart_a_loop_stopped_on_its_detector() {
+    let (setups, _) = failing_detectors(0, |_| {});
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        setups,
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.stopped_on_detector(1);
+    rig.turns(3);
+    rig.readers_now(ReaderCount::Known(0));
+    rig.readers_now(ReaderCount::Known(1));
+    rig.advance(PAST);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a reader restarted it");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+#[test]
+fn try_again_after_a_detector_stop_makes_exactly_one_start() {
+    let mut rig = gone_rig();
+    rig.stopped_on_detector(1);
+    rig.retry(RetryCause::User);
+    rig.stopped_on_detector(2);
+    rig.turns(5);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn the_windows_return_after_a_detector_stop_starts_once() {
+    let mut rig = gone_rig();
+    rig.stopped_on_detector(1);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.show();
+    rig.stopped_on_detector(2);
+    rig.turns(5);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn lock_and_unlock_with_the_window_shown_starts_once() {
+    let mut rig = gone_rig();
+    rig.stopped_on_detector(1);
+    rig.lock();
+    rig.wait_turn();
+    rig.unlock();
+    // The window counts again from its next drawn pass.
+    rig.show();
+    rig.stopped_on_detector(2);
+    rig.turns(5);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn no_start_follows_a_detector_stop_without_a_rearm() {
+    let mut rig = gone_rig();
+    rig.stopped_on_detector(1);
+    rig.turns(5);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.lock();
+    rig.wait_turn();
+    rig.unlock();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+#[test]
+fn a_detector_stop_and_a_stall_in_the_same_turn_end_by_itself() {
+    // Nothing is taken, so the detector's stop waits for its bound; the
+    // clock then jumps past it and past the start allowance at once.
+    let mut rig = gone_reader_rig(SessionState::NotFeeding);
+    rig.begin(1);
+    rig.give_up();
+    rig.gone_seen();
+    assert_eq!(rig.view().phase, Phase::Running);
+    rig.advance(PAST);
+    assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a reader restarted it");
+}
+
+#[test]
+fn a_detector_stop_that_meets_a_release_is_recorded_as_the_detectors() {
+    // The detector is first seen gone 9.5 s after the start: 0.6 s later
+    // the start allowance is over (a release) and the detector's bound is
+    // not.
+    let mut rig = gone_reader_rig(SessionState::NotFeeding);
+    rig.begin(1);
+    rig.advance(Duration::from_millis(9_500));
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "released too early");
+    rig.give_up();
+    rig.gone_seen();
+    rig.advance(Duration::from_millis(600));
+    assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a reader restarted it");
 }

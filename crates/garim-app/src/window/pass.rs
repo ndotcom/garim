@@ -89,6 +89,9 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>)
         garim_camera_app: None,
         normal_camera_app: None,
         start_failure: start_failure_of(view.start_error),
+        stopped_on_detector: view
+            .start_error
+            .is_some_and(|start| start.ended_by_itself && start.error.stage == Stage::Detect),
         // The kinds the camera row names: busy, gone, or no usable picture
         // (`Other`, and `FormatNotOffered`: pictures of a size with no
         // centred crop to the output; both also pick the row's own strip
@@ -562,6 +565,7 @@ mod tests {
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,
+            detector_gone: None,
             output: None,
             running: true,
             sent: 0,
@@ -1519,6 +1523,33 @@ mod tests {
     fn a_loop_that_died_after_its_detector_failed_does_not_say_no_camera_was_opened() {
         let view = after(ended(fatal(Stage::Detect)));
         assert_eq!(row_of(&view), Row::Stopped);
+    }
+
+    /// A loop the keeper stopped because its detector was given up ends by
+    /// itself with the detector's error, of any recovery: the row is
+    /// `Stopped` and the facts say why. Any other end, and a failed start at
+    /// the detector, do not.
+    #[test]
+    fn a_loop_stopped_on_its_detector_is_stopped_on_detector() {
+        for recovery in [Recovery::Retry, Recovery::Restart, Recovery::Fatal] {
+            let gone = StageError {
+                stage: Stage::Detect,
+                recovery,
+            };
+            let view = after(ended(gone));
+            assert_eq!(row_of(&view), Row::Stopped, "{recovery:?}");
+            let read = facts(&view, Liveness::NotStarted, None);
+            assert!(read.stopped_on_detector, "{recovery:?}");
+        }
+        for view in [
+            after(ended(fatal(Stage::Output))),
+            after(ended(StageError::capture(CaptureErrorKind::Busy))),
+            after(failed_start(fatal(Stage::Detect))),
+            running(),
+        ] {
+            let read = facts(&view, Liveness::NotStarted, None);
+            assert!(!read.stopped_on_detector, "{view:?}");
+        }
     }
 
     #[test]

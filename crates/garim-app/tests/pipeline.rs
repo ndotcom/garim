@@ -1779,6 +1779,57 @@ fn a_detector_that_restarts_on_every_frame_is_rebuilt_at_most_once_per_capture_t
 }
 
 #[test]
+fn a_detector_that_fails_every_run_is_given_up_and_every_frame_is_neutral() {
+    let mut harness = Setup {
+        detect: script(|_| Step::Fail(DETECT_RETRY)),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    // Frame n is the n-th failure; no later frame is delivered before the
+    // status is read, so a copy read after frame 29 was sent cannot hold a
+    // 30th.
+    for n in 1..30 {
+        assert!(
+            is_neutral(&harness.send(n, 100 * u64::from(n))),
+            "frame {n}"
+        );
+        assert_eq!(harness.status_now().detector_gone, None, "frame {n}");
+    }
+    assert!(is_neutral(&harness.send(30, 3_000)));
+    let status = harness.wait_status(|status| status.detector_gone.is_some());
+    assert_eq!(status.detector_gone, Some(DETECT_RETRY));
+    assert_eq!(status.inference, InferenceState::Failed(DETECT_RETRY));
+    for n in 31..=40 {
+        assert!(
+            is_neutral(&harness.send(n, 100 * u64::from(n))),
+            "frame {n}"
+        );
+    }
+    let status = harness.status_now();
+    assert_eq!(status.detector_gone, Some(DETECT_RETRY));
+    assert!(status.running, "the loop itself stopped");
+}
+
+#[test]
+fn a_loop_standing_on_a_gone_camera_is_not_given_up() {
+    // Real capture timeouts every 50 ms, then a camera not found: no frame
+    // reaches the detector, and none of it counts.
+    let mut harness = Setup {
+        limits: TIMING_OUT,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.wait_status(|status| status.capture_timeouts >= 40);
+    harness.fail(NOT_FOUND);
+    harness.wait_status(|status| status.capture_standing == Some(CaptureErrorKind::NotFound));
+    let status = harness.wait_status(|status| status.capture_timeouts >= 45);
+    assert_eq!(status.detector_gone, None);
+    assert!(status.running);
+}
+
+#[test]
 fn a_cover_that_fails_to_build_is_rebuilt_at_most_once_per_capture_timeout() {
     let mut harness = Setup {
         cover_builds: script(|_| Some(RENDER_RESTART)),
