@@ -49,9 +49,10 @@ signing. What the installer does:
   filter and its native one. The wrong machine is refused.
 - **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
   resolved from the registry's 64-bit view and compared before anything is
-  written; a `/DIR=` or a `/LOADINF=` directory that differs, or an existing
-  directory with a foreign owner or a non-inherited allow entry, is
-  refused, and no earlier directory is remembered.
+  written; a `/DIR=` or a `/LOADINF=` directory that differs is refused,
+  and so is an existing directory with foreign rules (the section "An
+  existing directory with foreign rules" below lists them); no earlier
+  directory is remembered.
 - **The installer registers Garim Camera**: each filter through the
   `regsvr32` of its bitness, and Setup reads both registry views back
   before the point of no rollback, so a registration that reports success
@@ -131,12 +132,15 @@ machine that never had Visual Studio; a second account).
 ### An existing directory with foreign rules: refuse, do not reset
 
 Setup refuses (`acl`) when `Program Files\Garim`, or ANY existing
-directory below it, is a reparse point, cannot be listed, has no DACL, is
-owned by anyone but Administrators, SYSTEM or TrustedInstaller, carries a
-non-inherited entry that is not a deny, or carries an allow entry,
-inherited or not, that grants more than read and execute to anyone but
-Administrators, SYSTEM, TrustedInstaller, or CREATOR OWNER on an
-inherit-only entry. The last rule is applied to Program Files itself too.
+directory below it, is a reparse point, cannot be listed or has
+attributes that cannot be read, has no DACL, an empty DACL or a protected
+one, is owned by anyone but Administrators, SYSTEM or TrustedInstaller,
+carries a non-inherited entry that is not a deny, a conditional allow
+entry (inherited or not) or any quoted string in its DACL's text, or
+carries an allow entry, inherited or not, that grants more than read and
+execute to anyone but Administrators, SYSTEM, TrustedInstaller, or
+CREATOR OWNER on an inherit-only entry. The owner rule and the rights
+rule are applied to Program Files itself too.
 It states what ADR-0021 means (only an administrator writes the
 directory) and not how an entry got there: a directory an administrator
 moved from elsewhere keeps entries that are flagged inherited. This is
@@ -153,9 +157,10 @@ stricter than every precedent read, and none refuses on owner or entries:
   is not open to Garim, whose filters are registered by a fixed path
   (ADR-0021).
 - Mozilla (`mozilla-firefox/firefox`,
-  `toolkit/mozapps/update/common/commonupdatedir.cpp` at dbe4d1b8, L39-46)
-  moved its update directory to a new FIXED name with a UUID in it, so
-  that its code creates the directory with the right permissions and no
+  `toolkit/mozapps/update/common/commonupdatedir.cpp` at dbe4d1b8, L39-46,
+  L448-453, L707-722)
+  moved its update directory to a new FIXED name with a UUID in it, to
+  try to ensure that its code creates the directory with the right permissions and no
   longer meets one made by older versions; a directory that already
   exists under the new name is accepted as it is.
 - Inno Setup's `[Dirs] Permissions` (`jrsoftware/issrc`,
