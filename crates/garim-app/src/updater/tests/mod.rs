@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The updater's tests. Nothing here opens a socket or sleeps; time is a
+//! clock the test moves itself.
+
+mod check;
+mod fixtures;
+mod handle;
+mod reader;
+mod recorder;
+mod redirect;
+mod wire;

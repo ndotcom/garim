@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The reader's tests: signed fixtures for ADR-0026's steps 1 to 3, plain
+//! manifests handed to `parse_verified` for steps 4 to 6.
+
+use minisign_verify::{PublicKey, Signature};
+
+use super::fixtures::{GOOD, LEGACY, OTHER_KEY, TEST_KEY};
+use crate::updater::manifest::{MAX_BODY, ReadError, Verdict, parse_verified, read, verify};
+use crate::updater::version::Version;
+
+fn test_key() -> PublicKey {
+    PublicKey::from_base64(TEST_KEY).unwrap()
+}
+
+fn version(text: &str) -> Version {
+    Version::parse(text).unwrap()
+}
+
+fn manifest(version: &str, min_reader: &str) -> String {
+    format!(
+        "format = 1\nversion = \"{version}\"\nreleased = \"2026-12-08\"\nmin_reader = \"{min_reader}\"\n"
+    )
+}
+
+/// The four signature lines of [`GOOD`], followed by `manifest`.
+fn good_signature_then(manifest: &[u8]) -> Vec<u8> {
+    let end = GOOD
+        .split_inclusive(|b| *b == b'\n')
+        .take(4)
+        .map(<[u8]>::len)
+        .sum();
+    [&GOOD[..end], manifest].concat()
+}
+
+#[test]
+fn the_pinned_fixture_verifies_and_is_newer_than_0_1_0() {
+    assert_eq!(
+        read(GOOD, &[test_key()], "0.1.0"),
+        Ok(Verdict::Newer {
+            version: version("0.1.1"),
+            released: "2026-12-08".to_owned()
+        })
+    );
+}
+
+#[test]
+fn a_body_over_4_kib_is_refused() {
+    let mut body = GOOD.to_vec();
+    body.resize(MAX_BODY + 1, b'\n');
+    assert_eq!(verify(&body, &[test_key()]), Err(ReadError::TooLong));
+    body.truncate(MAX_BODY);
+    // At the bound the body is read (and refused for its padding, not its size).
+    assert_ne!(verify(&body, &[test_key()]), Err(ReadError::TooLong));
+}
+
+#[test]
+fn three_line_feeds_are_malformed() {
+    assert_eq!(
+        verify(b"a\nb\nc\n", &[test_key()]),
+        Err(ReadError::Malformed)
+    );
+    assert_eq!(verify(b"", &[test_key()]), Err(ReadError::Malformed));
+}
+
+#[test]
+fn an_unsigned_body_is_refused() {
+    let body = format!("a\nb\nc\nd\n{}", manifest("9.9.9", "0.0.0"));
+    assert_eq!(
+        verify(body.as_bytes(), &[test_key()]),
+        Err(ReadError::Signature)
+    );
+}
+
+#[test]
+fn an_unsigned_body_reports_the_signature_not_the_manifest() {
+    // The manifest is not TOML at all; the answer is about the signature.
+    assert_eq!(
+        read(b"a\nb\nc\nd\n= = =\n", &[test_key()], "0.1.0"),
+        Err(ReadError::Signature)
+    );
+}
+
+#[test]
+fn a_tampered_manifest_is_refused() {
+    let body = good_signature_then(manifest("0.1.2", "0.1.0").as_bytes());
+    assert_eq!(verify(&body, &[test_key()]), Err(ReadError::Signature));
+}
+
+#[test]
+fn a_truncated_signature_is_refused() {
+    let at = GOOD.iter().position(|b| *b == b'\n').unwrap() + 20;
+    let body = [&GOOD[..at], b"\n", &GOOD[at..]].concat();
+    assert_eq!(verify(&body, &[test_key()]), Err(ReadError::Signature));
+}
+
+#[test]
+fn a_signature_by_an_unknown_key_is_refused() {
+    assert_eq!(verify(OTHER_KEY, &[test_key()]), Err(ReadError::Signature));
+}
+
+#[test]
+fn a_legacy_signature_is_refused() {
+    // The fixture is a genuine legacy signature: it verifies when legacy
+    // signatures are allowed, and the reader does not allow them.
+    let text = std::str::from_utf8(LEGACY).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let signature = Signature::decode(&lines[..4].join("\n")).unwrap();
+    let signed = &LEGACY[lines[..4].iter().map(|l| l.len() + 1).sum::<usize>()..];
+    assert!(test_key().verify(signed, &signature, true).is_ok());
+    assert!(test_key().verify(signed, &signature, false).is_err());
+    assert_eq!(verify(LEGACY, &[test_key()]), Err(ReadError::Signature));
+}
+
+#[test]
+fn no_keys_refuse_every_file() {
+    assert_eq!(verify(GOOD, &[]), Err(ReadError::Signature));
+}
+
+#[test]
+fn either_of_two_keys_is_accepted() {
+    let other =
+        PublicKey::from_base64("RWTj9AuBLXEeBWNSsfygvOphEK1v54pl4rrscwE/D5AJRp6L9TiaFOhY").unwrap();
+    assert!(verify(GOOD, &[other.clone(), test_key()]).is_ok());
+    assert!(verify(OTHER_KEY, &[test_key(), other]).is_ok());
+}
+
+#[test]
+fn format_2_is_refused() {
+    for format in ["2", "1.0", "\"1\""] {
+        let text = format!(
+            "format = {format}\nversion = \"1.0.0\"\nreleased = \"2026-12-08\"\nmin_reader = \"0.0.0\"\n"
+        );
+        assert_eq!(
+            parse_verified(text.as_bytes(), "0.1.0"),
+            Err(ReadError::Format),
+            "{format}"
+        );
+    }
+    let missing = "version = \"1.0.0\"\nreleased = \"2026-12-08\"\nmin_reader = \"0.0.0\"\n";
+    assert_eq!(
+        parse_verified(missing.as_bytes(), "0.1.0"),
+        Err(ReadError::Format)
+    );
+}
+
+#[test]
+fn a_leading_zero_a_sign_a_fourth_field_and_a_30_digit_field_are_malformed() {
+    for bad in [
+        "01.0.0",
+        "+1.0.0",
+        "-1.0.0",
+        "1.0.0.0",
+        "1.0",
+        "1..0",
+        "1.0.0-rc1",
+        " 1.0.0",
+        "1.0.123456789012345678901234567890",
+        "4294967296.0.0",
+    ] {
+        assert_eq!(Version::parse(bad), None, "{bad}");
+        assert_eq!(
+            parse_verified(manifest(bad, "0.0.0").as_bytes(), "0.1.0"),
+            Err(ReadError::Malformed),
+            "{bad}"
+        );
+    }
+    assert_eq!(Version::parse("0.0.0"), Some(version("0.0.0")));
+    assert_eq!(
+        Version::parse("4294967295.10.0").map(|v| v.to_string()),
+        Some("4294967295.10.0".to_owned())
+    );
+}
+
+#[test]
+fn min_reader_above_the_running_version_is_too_old_to_read() {
+    assert_eq!(
+        parse_verified(manifest("0.3.0", "0.2.0").as_bytes(), "0.1.9"),
+        Err(ReadError::TooOldToRead)
+    );
+}
+
+#[test]
+fn an_equal_or_lower_version_is_up_to_date() {
+    for newest in ["0.2.0", "0.1.9"] {
+        assert_eq!(
+            parse_verified(manifest(newest, "0.0.0").as_bytes(), "0.2.0"),
+            Ok(Verdict::UpToDate)
+        );
+    }
+}
+
+#[test]
+fn version_0_10_0_is_above_0_9_0() {
+    assert!(version("0.10.0") > version("0.9.0"));
+    assert!(matches!(
+        parse_verified(manifest("0.10.0", "0.0.0").as_bytes(), "0.9.0"),
+        Ok(Verdict::Newer { .. })
+    ));
+}
+
+#[test]
+fn a_running_dev_build_reads_its_own_release_and_sees_it_as_newer() {
+    assert!(matches!(
+        parse_verified(manifest("0.2.0", "0.2.0").as_bytes(), "0.2.0-dev"),
+        Ok(Verdict::Newer { .. })
+    ));
+}
+
+#[test]
+fn a_running_0_0_0_cannot_read_a_file_with_min_reader_0_1_0() {
+    assert_eq!(
+        parse_verified(manifest("0.1.1", "0.1.0").as_bytes(), "0.0.0"),
+        Err(ReadError::TooOldToRead)
+    );
+}
+
+#[test]
+fn a_released_date_of_another_shape_is_malformed() {
+    for released in [
+        "\"2026-1-08\"",
+        "\"2026/12/08\"",
+        "\"2026-12-08 \"",
+        "2026-12-08",
+        "1",
+    ] {
+        let text = format!(
+            "format = 1\nversion = \"1.0.0\"\nreleased = {released}\nmin_reader = \"0.0.0\"\n"
+        );
+        assert_eq!(
+            parse_verified(text.as_bytes(), "0.1.0"),
+            Err(ReadError::Malformed),
+            "{released}"
+        );
+    }
+}
+
+#[test]
+fn unknown_keys_are_ignored() {
+    let text = format!("{}later = \"anything\"\n", manifest("1.0.0", "0.0.0"));
+    assert!(matches!(
+        parse_verified(text.as_bytes(), "0.1.0"),
+        Ok(Verdict::Newer { .. })
+    ));
+}
+
+#[test]
+fn the_fixture_constants_match_the_recorded_files() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/updater");
+    for (file, bytes) in [
+        ("garim-update.txt", GOOD),
+        ("garim-update-other-key.txt", OTHER_KEY),
+        ("garim-update-legacy.txt", LEGACY),
+    ] {
+        // A Windows checkout may hold the file with CRLF.
+        let text = std::fs::read_to_string(dir.join(file))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(text.as_bytes(), bytes, "{file}");
+    }
+    let public = std::fs::read_to_string(dir.join("test.pub")).unwrap();
+    assert_eq!(public.lines().nth(1), Some(TEST_KEY));
+}
+
+#[test]
+fn a_running_version_with_build_metadata_reads_as_its_release() {
+    let file = manifest("0.1.1", "0.1.0");
+    assert!(matches!(
+        parse_verified(file.as_bytes(), "0.1.0+build.5"),
+        Ok(Verdict::Newer { .. })
+    ));
+    assert_eq!(
+        parse_verified(file.as_bytes(), "0.1.1+abc"),
+        Ok(Verdict::UpToDate)
+    );
+    // `+` comes first: `-y` after it is metadata, not a pre-release.
+    assert_eq!(
+        parse_verified(file.as_bytes(), "0.1.1+x-y"),
+        Ok(Verdict::UpToDate)
+    );
+    assert!(matches!(
+        parse_verified(file.as_bytes(), "0.1.1-dev+abc"),
+        Ok(Verdict::Newer { .. })
+    ));
+}
+
+#[test]
+fn the_signed_fuzz_seed_is_the_good_fixture() {
+    let seed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fuzz/seeds/update_manifest/signed");
+    assert_eq!(std::fs::read(seed).unwrap(), GOOD);
+}

@@ -31,6 +31,9 @@ sha2.workspace = true
 toml.workspace = true
 dirs.workspace = true
 zune-jpeg.workspace = true
+minisign-verify.workspace = true
+ureq.workspace = true
+rustls.workspace = true
 
 # The start-up calls that switch off core dumps (ADR-0018, `harden`); on
 # macOS also the call that raises a loop thread's class (`platform::macos`).
