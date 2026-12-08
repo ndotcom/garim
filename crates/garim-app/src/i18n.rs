@@ -999,6 +999,41 @@ mod tests {
         }
     }
 
+    /// The camera extension's usage description, meant for a line reader in
+    /// the macOS build; the app never shows it, so it is in no bundle the app
+    /// loads and is held here alone.
+    const EN_MACOS_EXTENSION: &str = include_str!("../../../i18n/en/macos-extension.ftl");
+    const EXTENSION_USAGE_ID: &str = "extension-usage-description";
+
+    /// One message on one line with no placeable, so a line reader can take
+    /// it as it is. Read by lines, so a CRLF checkout reads the same.
+    #[test]
+    fn the_extension_usage_text_is_one_plain_message() {
+        if let Err((_, errors)) = FluentResource::try_new(EN_MACOS_EXTENSION.to_owned()) {
+            panic!("{errors:?}");
+        }
+        let lines: Vec<&str> = EN_MACOS_EXTENSION
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = lines[0]
+            .strip_prefix(EXTENSION_USAGE_ID)
+            .and_then(|rest| rest.strip_prefix(" = "))
+            .expect("the message line");
+        assert!(!text.trim().is_empty(), "{text:?}");
+        assert!(!text.contains(['{', '}']), "{text:?}");
+        assert!(!text.starts_with([' ', '\t']), "{text:?}");
+        assert!(!text.contains(char::is_control), "{text:?}");
+    }
+
+    /// The description is a draft. When the maintainer confirms the
+    /// wording, the mark and this test change together.
+    #[test]
+    fn the_extension_usage_text_carries_its_draft_mark() {
+        assert!(marked_draft(EN_MACOS_EXTENSION, EXTENSION_USAGE_ID));
+    }
+
     /// The Windows installer's sentences, read only when the installer is
     /// built (`platform/windows/scripts/installer_messages.ps1`, which also
     /// refuses anything but one-line messages); the app never shows them,
@@ -1519,27 +1554,23 @@ mod tests {
         }
     }
 
-    /// Step 1's three strings are ui-spec 4.1's table, character for
-    /// character, and each is a draft in both files, its mark on the line
+    /// Step 1's three strings are ui-spec 4.1's table, and step 2's and the
+    /// checking frame's are its table of step 2's screens, character for
+    /// character (the Korean particles after "Garim Camera", "가림" and
+    /// "Mac" included); each is a draft in both files, its mark on the line
     /// directly above its entry. Read by lines, so LF and CRLF alike.
     #[test]
     fn the_setup_strings_are_the_specs_and_marked_drafts() {
-        let expected = [
-            (
-                "setup-access-title",
-                "No need to put on a mask yourself",
-                "이제 마스크를 직접 쓰지 않아도 돼요",
-            ),
-            (
-                "setup-access-body",
-                "Allow camera access and Garim puts a mask on your face on screen.",
-                "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
-            ),
-            ("setup-access-button", "Get started", "시작하기"),
-        ];
+        let fr2 = "# draft (FR-2): not yet confirmed by the maintainer";
+        let fr3 = "# draft (FR-3): not yet confirmed by the maintainer";
+        let expected = SETUP_STEP_1_TEXTS
+            .iter()
+            .map(|row| (row, fr2))
+            .chain(SETUP_STEP_2_TEXTS.iter().map(|row| (row, fr3)));
         let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
-        let mark = "# draft (FR-2): not yet confirmed by the maintainer";
-        for (id, en, ko) in expected {
+        let mut ids = Vec::new();
+        for (&(id, en, ko), mark) in expected {
+            ids.push(id);
             assert_eq!(english.label(id), en, "{id}");
             assert_eq!(korean.label(id), ko, "{id}");
             for source in [EN_SETUP, KO_SETUP] {
@@ -1552,8 +1583,124 @@ mod tests {
                 assert!(at > 0 && lines[at - 1] == mark, "{id}");
             }
         }
-        assert_eq!(SETUP_IDS.len(), expected.len());
+        assert_eq!(ids, SETUP_IDS);
     }
+
+    /// Step 1's strings: id, English, Korean.
+    const SETUP_STEP_1_TEXTS: [(&str, &str, &str); 3] = [
+        (
+            "setup-access-title",
+            "No need to put on a mask yourself",
+            "이제 마스크를 직접 쓰지 않아도 돼요",
+        ),
+        (
+            "setup-access-body",
+            "Allow camera access and Garim puts a mask on your face on screen.",
+            "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
+        ),
+        ("setup-access-button", "Get started", "시작하기"),
+    ];
+
+    /// The progress, the checking frame and step 2's strings: id,
+    /// English, Korean.
+    const SETUP_STEP_2_TEXTS: [(&str, &str, &str); 24] = [
+        ("setup-step-1", "Step 1", "1단계"),
+        ("setup-step-2", "Step 2", "2단계"),
+        ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
+        ("setup-progress-2", "Step 2 of 2", "2단계 중 2단계"),
+        (
+            "setup-checking",
+            "Checking Garim Camera",
+            "Garim Camera를 확인하고 있어요",
+        ),
+        (
+            "setup-install-title",
+            "Install Garim Camera",
+            "Garim Camera를 설치해 주세요",
+        ),
+        (
+            "setup-install-body-15",
+            "Turn on Garim Camera in System Settings > General > Login Items & Extensions > Camera Extensions to finish. A \"blocked\" alert is fine.",
+            "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.",
+        ),
+        (
+            "setup-install-body-14",
+            "Allow Garim Camera in System Settings > Privacy & Security > Security to finish. A \"blocked\" alert is fine.",
+            "시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.",
+        ),
+        (
+            "setup-open-settings",
+            "Open System Settings",
+            "시스템 설정 열기",
+        ),
+        (
+            "setup-switch-on-title",
+            "Garim Camera is still off",
+            "Garim Camera가 아직 꺼져 있어요",
+        ),
+        (
+            "setup-switch-on-body-15",
+            "Turn it on in System Settings > General > Login Items & Extensions > Camera Extensions.",
+            "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요.",
+        ),
+        (
+            "setup-switch-on-body-14",
+            "Allow it in System Settings > Privacy & Security > Security.",
+            "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요.",
+        ),
+        (
+            "setup-restart-garim-title",
+            "Restart Garim",
+            "가림을 다시 시작해 주세요",
+        ),
+        (
+            "setup-restart-garim-body",
+            "Garim Camera is on. Quit Garim and open it again.",
+            "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요.",
+        ),
+        ("setup-quit", "Quit Garim", "가림 종료"),
+        (
+            "setup-restart-mac-title",
+            "Restart your Mac",
+            "Mac을 다시 시작해 주세요",
+        ),
+        (
+            "setup-restart-mac-body",
+            "Garim Camera finishes installing after a restart.",
+            "다시 시작하면 Garim Camera 설치가 끝나요.",
+        ),
+        (
+            "setup-move-title",
+            "Move Garim to the Applications folder",
+            "가림을 응용 프로그램 폴더로 옮겨 주세요",
+        ),
+        (
+            "setup-move-body",
+            "Then open Garim again to install Garim Camera.",
+            "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요.",
+        ),
+        (
+            "setup-blocked-title",
+            "Garim Camera can't be installed on this Mac",
+            "이 Mac에서는 설치할 수 없어요",
+        ),
+        (
+            "setup-blocked-body",
+            "An administrator has blocked it.",
+            "관리자가 Garim Camera 설치를 막아 두었어요.",
+        ),
+        (
+            "setup-failed-title",
+            "Couldn't install Garim Camera",
+            "Garim Camera를 설치하지 못했어요",
+        ),
+        (
+            "setup-failed-body",
+            "If trying again doesn't help, install Garim again.",
+            "다시 시도해도 안 되면 가림을 다시 설치해 주세요.",
+        ),
+        ("setup-try-again", "Try again", "다시 시도"),
+    ];
 
     #[test]
     fn the_app_name_is_not_transformed() {

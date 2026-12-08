@@ -9,3 +9,58 @@ setup-access-title = No need to put on a mask yourself
 setup-access-body = Allow camera access and Garim puts a mask on your face on screen.
 # draft (FR-2): not yet confirmed by the maintainer
 setup-access-button = Get started
+
+# The step label and the progress bar's accessible name.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-step-1 = Step 1
+# draft (FR-3): not yet confirmed by the maintainer
+setup-step-2 = Step 2
+# draft (FR-3): not yet confirmed by the maintainer
+setup-progress-1 = Step 1 of 2
+# draft (FR-3): not yet confirmed by the maintainer
+setup-progress-2 = Step 2 of 2
+
+# The frame shown while Garim Camera's state is not known yet.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-checking = Checking Garim Camera
+
+# Step 2 (macOS): one headline and sentence per screen; where the path in
+# System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-install-title = Install Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-install-body-15 = Turn on Garim Camera in System Settings > General > Login Items & Extensions > Camera Extensions to finish. A "blocked" alert is fine.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-install-body-14 = Allow Garim Camera in System Settings > Privacy & Security > Security to finish. A "blocked" alert is fine.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-open-settings = Open System Settings
+# draft (FR-3): not yet confirmed by the maintainer
+setup-switch-on-title = Garim Camera is still off
+# draft (FR-3): not yet confirmed by the maintainer
+setup-switch-on-body-15 = Turn it on in System Settings > General > Login Items & Extensions > Camera Extensions.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-switch-on-body-14 = Allow it in System Settings > Privacy & Security > Security.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-garim-title = Restart Garim
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-garim-body = Garim Camera is on. Quit Garim and open it again.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-quit = Quit Garim
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-mac-title = Restart your Mac
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-mac-body = Garim Camera finishes installing after a restart.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-move-title = Move Garim to the Applications folder
+# draft (FR-3): not yet confirmed by the maintainer
+setup-move-body = Then open Garim again to install Garim Camera.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-blocked-title = Garim Camera can't be installed on this Mac
+# draft (FR-3): not yet confirmed by the maintainer
+setup-blocked-body = An administrator has blocked it.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-failed-title = Couldn't install Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-failed-body = If trying again doesn't help, install Garim again.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-try-again = Try again

@@ -915,7 +915,13 @@ mod tests {
 
     #[test]
     fn the_wide_address_ends_in_one_nul_and_round_trips() {
-        for address in [Address::Homepage, Address::Email, Address::CameraSettings] {
+        let addresses = [
+            Address::Homepage,
+            Address::Email,
+            Address::CameraSettings,
+            Address::CameraExtensionSettings,
+        ];
+        for address in addresses {
             let text = address.text();
             let built = wide(text);
             assert_eq!(built.last(), Some(&0), "{text}");
