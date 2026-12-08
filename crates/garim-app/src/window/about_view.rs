@@ -495,22 +495,17 @@ fn external_link(painter: &Painter, centre: Pos2, stroke: Stroke) {
 mod tests {
     use super::*;
     use crate::i18n::Locale;
-    use crate::window::test_support::{Tree, frame, themed};
+    use crate::window::test_support::{Tree, each_shape, frame, themed};
     use egui::epaint::{Shape, TextShape};
 
     /// The one text shape painted in `tree`.
     fn one_text(tree: &Tree) -> TextShape {
-        fn walk(shape: &Shape, found: &mut Vec<TextShape>) {
-            match shape {
-                Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, found)),
-                Shape::Text(text) => found.push(text.clone()),
-                _ => {}
-            }
-        }
         let mut found = Vec::new();
-        for clipped in &tree.shapes {
-            walk(&clipped.shape, &mut found);
-        }
+        each_shape(tree, &mut |shape| {
+            if let Shape::Text(text) = shape {
+                found.push(text.clone());
+            }
+        });
         assert_eq!(found.len(), 1, "{} text shapes", found.len());
         found.remove(0)
     }

@@ -4,8 +4,10 @@
 //! shapes painted. Nothing here is written anywhere.
 
 use egui::accesskit::{Node, NodeId, Role};
-use egui::epaint::{ClippedShape, ImageData};
-use egui::{ColorImage, Event, OutputCommand, Pos2, RawInput, Rect, TextureId, Ui, pos2, vec2};
+use egui::epaint::{ClippedShape, ImageData, TextShape};
+use egui::{
+    ColorImage, Event, OutputCommand, Pos2, RawInput, Rect, Shape, TextureId, Ui, pos2, vec2,
+};
 
 use crate::theme::{self, tokens};
 
@@ -149,4 +151,82 @@ pub(crate) fn key(key: egui::Key) -> Vec<Event> {
             modifiers: egui::Modifiers::NONE,
         })
         .collect()
+}
+
+/// Every painted shape of the pass, depth first, the members of a
+/// `Shape::Vec` in its place and the `Vec` itself not given.
+pub(crate) fn each_shape<'t>(tree: &'t Tree, each: &mut impl FnMut(&'t Shape)) {
+    fn inner<'s>(shape: &'s Shape, each: &mut impl FnMut(&'s Shape)) {
+        if let Shape::Vec(shapes) = shape {
+            shapes.iter().for_each(|shape| inner(shape, each));
+        } else {
+            each(shape);
+        }
+    }
+    for clipped in &tree.shapes {
+        inner(&clipped.shape, each);
+    }
+}
+
+/// The text shapes whose galley reads `text`, in painting order.
+pub(crate) fn painted_texts<'t>(tree: &'t Tree, text: &str) -> Vec<&'t TextShape> {
+    let mut found = Vec::new();
+    each_shape(tree, &mut |shape| {
+        if let Shape::Text(shape) = shape
+            && shape.galley.job.text == text
+        {
+            found.push(shape);
+        }
+    });
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Color32;
+
+    #[test]
+    fn each_shape_yields_the_leaves_inside_a_vec_in_order() {
+        let first = Shape::rect_filled(
+            Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
+            0.0,
+            Color32::RED,
+        );
+        let nested = Shape::circle_filled(pos2(5.0, 5.0), 2.0, Color32::GREEN);
+        let last = Shape::rect_filled(
+            Rect::from_min_size(pos2(9.0, 9.0), vec2(1.0, 1.0)),
+            0.0,
+            Color32::BLUE,
+        );
+        let tree = Tree {
+            nodes: Vec::new(),
+            ids: Vec::new(),
+            uploads: Vec::new(),
+            focus: None,
+            shapes: vec![ClippedShape::new(
+                Rect::EVERYTHING,
+                Shape::Vec(vec![
+                    first.clone(),
+                    Shape::Vec(vec![nested.clone()]),
+                    last.clone(),
+                ]),
+            )],
+            commands: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        each_shape(&tree, &mut |shape| seen.push(shape));
+        assert_eq!(seen, [&first, &nested, &last]);
+    }
+
+    #[test]
+    fn painted_texts_finds_a_text_by_exactly_what_it_reads() {
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            ui.label("Blue");
+            ui.label("Blu");
+        });
+        assert_eq!(painted_texts(&tree, "Blue").len(), 1);
+        assert_eq!(painted_texts(&tree, "Blu").len(), 1);
+        assert!(painted_texts(&tree, "Bl").is_empty());
+    }
 }
