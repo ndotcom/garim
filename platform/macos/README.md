@@ -25,7 +25,9 @@ build for macOS 12.3 and have not been run below 14.
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
 | `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
 
-The usage description macOS shows for the extension is set in one place,
+The usage description macOS shows for the extension comes from
+`i18n/en/macos-extension.ftl` in the host bundle (`bundle-host.sh` sets
+it); the development tool's bundle carries the development sentence of
 `GARIM_SYSEXT_USAGE_DESCRIPTION` in `CMakeLists.txt`.
 
 ## Build and test
@@ -72,12 +74,12 @@ cmake -S . -B build -DGARIM_HOST_EXECUTABLE=<path to garim-app> \
     -DGARIM_ONNXRUNTIME_DIR=<directory with libonnxruntime.dylib, LICENSE, ThirdPartyNotices.txt>
 xcodebuild -project build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release \
     CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
-scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml
+scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml --i18n ../../i18n
 scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
 ```
 
 The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,
-and writes only the camera usage description (below); it prints each
+and writes only the camera usage description and the extension's (below); it prints each
 input's path and SHA-256. `check-bundle.sh` prints one
 line per violation and exits 1. A fresh build directory is configured by
 `scripts/build.sh` first, which sets the deployment target; the `cmake`
@@ -173,6 +175,15 @@ languages and the plist's text equal to the English one. Two limits:
   system's language order, or the app's language in System Settings), not
   Garim's own language setting. With `ko.lproj` present, that text is
   Korean on a Korean system whatever Garim's setting says.
+
+The extension's usage description (what System Settings shows where it
+lists camera extensions) is English only: `bundle-host.sh` sets
+`NSSystemExtensionUsageDescription` in the bundle's copy of the extension
+to the message `extension-usage-description` of
+`i18n/en/macos-extension.ftl`, read by `usage-string.sh --message`.
+`check-bundle.sh` requires it not to be empty and, given
+`--i18n <the repository's i18n directory>` (as `sign.sh --host` gives it),
+to equal that text.
 
 ## Sign and notarise (maintainer's Mac)
 

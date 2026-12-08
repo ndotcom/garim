@@ -5,9 +5,10 @@
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
 # two models (YuNet and the face landmarks) with their model cards, the
-# licences and the camera usage description
-# (i18n/<language>/macos.ftl, read by usage-string.sh) come from this
-# repository. Builds nothing, signs nothing, runs nothing of what it copies.
+# licences, the camera usage description (i18n/<language>/macos.ftl) and
+# the extension's usage description (i18n/en/macos-extension.ftl), both
+# read by usage-string.sh, come from this repository. Builds nothing, signs
+# nothing, runs nothing of what it copies.
 # Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
 # target.
 #
@@ -77,11 +78,18 @@ models=("$repository"/models/face_landmarks_detector/*.onnx)
 [[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
     { echo "bundle-host: models/face_landmarks_detector must hold exactly one .onnx file" >&2; exit 1; }
 landmark_model=${models[0]}
+# The extension's usage text (what System Settings shows where it lists
+# camera extensions), English only, read before anything is written: a
+# missing or refused fluent file fails here, with the reader's message,
+# and a previous bundle at --out stays as it was.
+extension_text=$("$(dirname "$0")/usage-string.sh" --message extension-usage-description \
+    "$repository/i18n/en/macos-extension.ftl")
 
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
 for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model" \
-    "$landmark_model" "$repository"/i18n/{en,ko}/macos.ftl ${page:+"$page"}; do
+    "$landmark_model" "$repository"/i18n/{en,ko}/macos.ftl "$repository/i18n/en/macos-extension.ftl" \
+    ${page:+"$page"}; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
 [[ -z $source ]] || echo "bundle-host: source: $source"
@@ -122,6 +130,12 @@ cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxru
 # That script reads assets/ relative to the working directory.
 (cd "$repository" && bash scripts/package_asset_licences.sh "$licenses")
 ditto "$extension" "$contents/Library/SystemExtensions/$(basename "$extension")"
+
+# The extension's usage text, set in this bundle's own copy: the build's
+# extension, which the development tool's bundle embeds too, keeps its
+# development sentence.
+embedded=$contents/Library/SystemExtensions/$(basename "$extension")
+plutil -replace NSSystemExtensionUsageDescription -string "$extension_text" "$embedded/Contents/Info.plist"
 
 # The camera usage description, from the fluent files: one InfoPlist.strings
 # per language, and the English text in the plist. usage-string.sh refuses
