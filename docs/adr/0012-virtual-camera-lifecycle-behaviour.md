@@ -771,6 +771,11 @@ The wording is to be reviewed by the maintainer.
   process that had listed devices before its request did not see the
   replaced camera within 10 s; one that had not, saw it after 2 to 3 s.
   No new approval prompt appeared on a replacement.
+  One call is exempt: reading the camera-access status (it lists and
+  opens nothing; measured on macOS 26.6.2 on 2026-12-08, a process that
+  read the status before its request saw the replaced camera as one
+  that had not). Asking for camera access is not exempt and waits for
+  the answer.
 - **Replacing an installed copy.** The replacement callback answers
   "replace" when the version strings differ and "cancel" when they are
   equal, so two builds of one version do not replace each other; a fix
