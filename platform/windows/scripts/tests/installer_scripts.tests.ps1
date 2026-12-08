@@ -1023,6 +1023,19 @@ Test-Case 'no_code_line_begins_with_a_bracket' {
     }
 }
 
+# The addresses on a line that are not on $Allowed and not the loopback
+# listener's. An address is every run that starts with the scheme http
+# or https, its colon and two slashes, and goes on over the characters an
+# address may hold, so two addresses
+# joined by "|", or one in quotes or parentheses, are read apart.
+function Get-ForeignAddresses([string]$Line, [string[]]$Allowed) {
+    $foreign = New-Object Collections.Generic.List[string]
+    foreach ($address in [regex]::Matches($Line, '(?i)https?://[A-Za-z0-9._~:/?#@!$&*+,;=%-]*')) {
+        if (-not ($address.Value.StartsWith('http://127.0.0.1:') -or $Allowed -ccontains $address.Value)) { $foreign.Add($address.Value) }
+    }
+    return , $foreign.ToArray()
+}
+
 Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
     # The names are joined here so that this file does not hold them.
     $fetchers = @(('Invoke-' + 'WebRequest'), ('Invoke-' + 'RestMethod'), ('Start-' + 'BitsTransfer'), ('cu' + 'rl'), ('Web' + 'Client'))
@@ -1030,16 +1043,23 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
     # reserved name that never resolves (RFC 2606), given to package.ps1 as
     # the source address; and the usage text's placeholder.
     $allowed = @('https://aka.ms/vc14/vc_redist.x64.exe', 'https://aka.ms/vc14/vc_redist.arm64.exe', 'https://example.invalid/garim', 'https://...')
+    # The rule itself: a foreign address beside an allowed one, joined as
+    # an expected list would be, is found and nothing else is; an allowed
+    # address with more after it is foreign. The foreign name is joined so
+    # that this file does not hold it.
+    $foreignSample = 'https:' + '//example.com/x'
+    $found = Get-ForeignAddresses "'$($allowed[0])|$foreignSample' (`"$($allowed[1])`")" $allowed
+    Assert-Equal $foreignSample ($found -join ',') 'the rule on a sample line'
+    Assert-Equal "$($allowed[0])x" ((Get-ForeignAddresses "'$($allowed[0])x'" $allowed) -join ',') 'the rule on a longer address'
+    Assert-Equal 0 (Get-ForeignAddresses "'$($allowed[0])|$($allowed[1])' http://127.0.0.1:80/a" $allowed).Count 'the rule on allowed addresses'
     foreach ($name in 'installer.tests.ps1', 'installer_scripts.tests.ps1', 'listener.ps1') {
         $lines = Read-SourceLines (Join-Path $PSScriptRoot $name)
         for ($i = 0; $i -lt $lines.Count; $i++) {
             foreach ($word in $fetchers) {
                 Assert-True ($lines[$i] -notmatch "(?i)\b$([regex]::Escape($word))\b") "${name}:$($i + 1) holds ${word}: $($lines[$i])"
             }
-            foreach ($address in [regex]::Matches($lines[$i], '(?i)\bhttps?://[^''"\s<>]*')) {
-                $ok = $address.Value.StartsWith('http://127.0.0.1:') -or $allowed -contains $address.Value
-                Assert-True $ok "${name}:$($i + 1) holds the address $($address.Value)"
-            }
+            $foreign = Get-ForeignAddresses $lines[$i] $allowed
+            Assert-Equal 0 $foreign.Count "${name}:$($i + 1) holds the address(es) $($foreign -join ', ')"
         }
     }
 }
