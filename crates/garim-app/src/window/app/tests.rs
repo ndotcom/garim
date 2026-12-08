@@ -15,7 +15,7 @@ use crate::updater::{FailureKind, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{
-    Tree, bounds, click, each_shape, frame, frame_high, key, themed,
+    Tree, bounds, click, each_shape, frame, frame_high, key, painted_texts, themed,
 };
 use crate::window::tray::recording::{Record, Recording};
 use egui::accesskit::{Live, Node, NodeId, Role};
@@ -5538,7 +5538,7 @@ fn about_shows_the_builds_own_version() {
 }
 
 /// ui-spec 7.1's Korean, character for character.
-const ABOUT_KOREAN: [(&str, &str); 10] = [
+const ABOUT_KOREAN: [(&str, &str); 11] = [
     ("about-story", "가림을 만든 이야기"),
     (
         "about-story-1",
@@ -5561,6 +5561,7 @@ const ABOUT_KOREAN: [(&str, &str); 10] = [
     ("about-homepage", "홈페이지"),
     ("about-email", "이메일"),
     ("about-version", "버전"),
+    ("about-copyright", "Copyright © 2026 Netwalk Studio"),
 ];
 
 #[test]
@@ -5642,13 +5643,14 @@ fn nothing_on_about_can_be_selected_or_copied() {
 /// The licences row's value as the workspace's manifest gives it.
 const LICENCE: &str = "GPL-3.0-or-later";
 
-/// The licences row's name, its value and the sentence under it, in
-/// `app`'s language.
-fn licences_texts(app: &App) -> [String; 3] {
+/// The licences row's name, its value, the sentence under it and the
+/// copyright line under that, in `app`'s language.
+fn licences_texts(app: &App) -> [String; 4] {
     [
         app.strings.label("about-licences"),
         LICENCE.to_owned(),
         app.strings.label("about-licences-note"),
+        app.strings.label("about-copyright"),
     ]
 }
 
@@ -5725,7 +5727,7 @@ fn the_licences_row_is_the_same_on_every_system() {
             "{locale:?} {shown:?}"
         );
         // The texts themselves: the same message for every system.
-        let texts: Vec<[String; 3]> = SYSTEMS
+        let texts: Vec<[String; 4]> = SYSTEMS
             .iter()
             .map(|&system| {
                 let mut app = app(system);
@@ -5734,6 +5736,49 @@ fn the_licences_row_is_the_same_on_every_system() {
             })
             .collect();
         assert!(texts.iter().all(|one| *one == texts[0]), "{locale:?}");
+    }
+}
+
+/// The copyright line is the maintainer's own text, the same in English
+/// and Korean, drawn once directly under the licences sentence and muted
+/// as that sentence is.
+#[test]
+fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app) = on_about(system, locale);
+            let case = format!("{system:?} {locale:?}");
+            let copyright = app.strings.label("about-copyright");
+            assert_eq!(copyright, "Copyright © 2026 Netwalk Studio", "{case}");
+            let note = app.strings.label("about-licences-note");
+            // A label paints only while it is inside the window.
+            wheel_until_shown_inside(&ctx, &mut app, &copyright);
+            let tree = pass_of(&ctx, &mut app);
+            let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &copyright)).collect();
+            assert_eq!(nodes.len(), 1, "{case}");
+            let line = bounds(nodes[0]);
+            let above = bounds(showing(&tree, &note).expect("no licences sentence")).bottom();
+            assert!(line.top() >= above - 0.5, "{case}: above the sentence");
+            let between = tree.nodes.iter().filter(|node| {
+                let rect = bounds(node);
+                node.role() == Role::Label
+                    && rect.top() >= above - 0.5
+                    && rect.bottom() <= line.top() + 0.5
+            });
+            assert_eq!(between.count(), 0, "{case}: a Label between");
+            let colours = |text: &str| -> Vec<egui::Color32> {
+                painted_texts(&tree, text)
+                    .iter()
+                    .flat_map(|shape| shape.galley.job.sections.iter())
+                    .map(|section| section.format.color)
+                    .collect()
+            };
+            let muted = tokens::palette(ctx.theme()).fg_neutral_muted.color32();
+            let line_colours = colours(&copyright);
+            assert!(!line_colours.is_empty(), "{case}: not painted");
+            assert_eq!(line_colours, colours(&note), "{case}");
+            assert!(line_colours.iter().all(|c| *c == muted), "{case}");
+        }
     }
 }
 
@@ -6201,16 +6246,16 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
     }
 }
 
-/// About scrolls to its last line, the licences sentence, in every
+/// About scrolls to its last line, the copyright line, in every
 /// language; in the pseudo-locale the text is taller than the window, so
 /// the scrolling is proved there.
 #[test]
 fn about_scrolls_in_the_pseudo_locale() {
     for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
         let (ctx, mut app) = on_about(System::Windows, locale);
-        let last = app.strings.label("about-licences-note");
+        let last = app.strings.label("about-copyright");
         let inside = |tree: &Tree| {
-            let rect = bounds(showing(tree, &last).expect("no licences sentence"));
+            let rect = bounds(showing(tree, &last).expect("no copyright line"));
             rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
         };
         let mut tree = pass_of(&ctx, &mut app);
@@ -6230,7 +6275,7 @@ fn about_scrolls_in_the_pseudo_locale() {
             tree = pass_of(&ctx, &mut app);
         }
         assert!(inside(&tree), "{locale:?}: the last line cannot be reached");
-        let bottom = |tree: &Tree| bounds(showing(tree, &last).expect("no sentence")).bottom();
+        let bottom = |tree: &Tree| bounds(showing(tree, &last).expect("no line")).bottom();
         let lowest = tree
             .nodes
             .iter()
@@ -10776,7 +10821,8 @@ fn each_result_shows_its_line() {
 
 /// With the update row shown, idle and with a newer release, the licences
 /// row comes after the whole update block: once, as Labels, below the
-/// update sentence and the releases row, and nothing below its sentence.
+/// update sentence and the releases row, its copyright line under its
+/// sentence, and nothing below that line.
 #[test]
 fn the_licences_row_follows_the_update_block() {
     for system in SYSTEMS {
@@ -10811,12 +10857,19 @@ fn the_licences_row_follows_the_update_block() {
                     "{case}: above the releases row"
                 );
             }
-            wheel_until_shown_inside(&ctx, &mut app, &note);
+            let copyright = app.strings.label("about-copyright");
+            let note_bottom = bounds(lines_showing(&tree, &note)[0].1).bottom();
+            let copyright_top = bounds(lines_showing(&tree, &copyright)[0].1).top();
+            assert!(
+                copyright_top >= note_bottom - 0.5,
+                "{case}: the copyright line above the licences sentence"
+            );
+            wheel_until_shown_inside(&ctx, &mut app, &copyright);
             for _ in 0..10 {
                 frame(&ctx, wheel(-120.0), |ui| app.both(ui));
             }
             let tree = pass_of(&ctx, &mut app);
-            let bottom = bounds(lines_showing(&tree, &note)[0].1).bottom();
+            let bottom = bounds(lines_showing(&tree, &copyright)[0].1).bottom();
             let lowest = tree
                 .nodes
                 .iter()
@@ -10825,7 +10878,7 @@ fn the_licences_row_follows_the_update_block() {
                 .fold(f32::MIN, f32::max);
             assert!(
                 bottom >= lowest - 0.5,
-                "{case}: a Label below the licences sentence"
+                "{case}: a Label below the copyright line"
             );
         }
     }

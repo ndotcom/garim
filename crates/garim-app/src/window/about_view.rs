@@ -64,6 +64,7 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     UPDATE_RELEASES_ID,
     LICENCES_ID,
     LICENCES_NOTE_ID,
+    COPYRIGHT_ID,
 ];
 
 const UPDATE_CHECK_ID: &str = "about-update-check";
@@ -128,6 +129,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const LICENCES_ID: &str = "about-licences";
 const LICENCES_NOTE_ID: &str = "about-licences-note";
+const COPYRIGHT_ID: &str = "about-copyright";
 
 /// Garim's licence as the manifest declares it, so the row cannot drift
 /// from what the crate is published under.
@@ -217,8 +219,9 @@ fn body(
 }
 
 /// 오픈소스 라이선스: the licence's SPDX id on one line and, under it, the
-/// sentence naming it, as the update row's sentence is drawn. Plain text
-/// on every system: it opens and reads nothing, so it asks for nothing.
+/// sentence naming it, as the update row's sentence is drawn, and the
+/// copyright line under that. Plain text on every system: it opens and
+/// reads nothing, so it asks for nothing.
 fn licences_row(ui: &mut Ui, strings: &Strings) {
     row(ui, &strings.label(LICENCES_ID), |ui| plain(ui, LICENCE));
     padded(ui, ROW, |ui| {
@@ -228,6 +231,8 @@ fn licences_row(ui: &mut Ui, strings: &Strings) {
             &tokens::T3_REGULAR,
             true,
         );
+        ui.add_space(DETAIL_GAP);
+        text(ui, &strings.label(COPYRIGHT_ID), &tokens::T3_REGULAR, true);
     });
 }
 
