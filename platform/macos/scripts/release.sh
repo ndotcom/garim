@@ -21,12 +21,13 @@
 #                        (fetch-licence-page.sh); SOURCE.txt names the tag;
 #                        check-bundle.sh --release on the bundle and on the
 #                        mounted app. Image Garim-<version>-macos-arm64.dmg.
-#   unsigned, at the tag the release workflow's run of the tag's push: the
+#   unsigned, at the tag the release workflow's run of the tag's push (or a
+#                        manual run of it started on the tag's ref): the
 #                        same SOURCE.txt and checks; signing, notarising and
 #                        stapling left out.
 #                        Image Garim-<version>-macos-arm64-unsigned.dmg.
-#   unsigned, off the tag a manual run of the release workflow, or a local
-#                        try: SOURCE.txt
+#   unsigned, off the tag a manual run of the release workflow started on
+#                        another ref, or a local try: SOURCE.txt
 #                        names HEAD's full commit id, which check-bundle.sh
 #                        accepts only without --release, so the check runs
 #                        without it and this script requires the licence

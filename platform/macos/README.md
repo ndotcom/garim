@@ -239,16 +239,22 @@ is not notarised or given to anyone.
 The tag `v<version>` is pushed, and so public, before the image is
 published, and it is never moved. The release workflow,
 `.github/workflows/release.yml`, runs on that tag's push, and can also be
-run by hand (`workflow_dispatch`), which is the off-the-tag case below. Its
+run by hand (`workflow_dispatch`): a manual run is the off-the-tag form
+below unless it is started on the tag's ref, where HEAD is at the tag and
+the image gets the at-the-tag unsigned name (it publishes nothing, and
+`fetch-licence-page.sh` still takes the page only from the tag's push). Its
 job "macOS disk image (unsigned)", which sits in no matrix, checks the
 commit out without changing `ref:` or the fetch refspec (the script needs
 the tag `refs/tags/v<version>` in its clone); on a tag push only, a guard
 step refuses a tag whose version is not the workspace's. The job renders
-the licence page outside the checkout (`$RUNNER_TEMP`), uploads that file
-as the artifact "third-party-licenses", and builds an unsigned image from
-it; `fetch-licence-page.sh` finds the job and the artifact by those names,
-so a rename in the workflow breaks it. The workflow's `publish` job takes
-only the other systems' archives, never the page or the unsigned image.
+the licence page outside the checkout (`$RUNNER_TEMP`), builds the
+unsigned image from it, and uploads the page as the artifact
+"third-party-licenses" and the image as the artifact
+"garim-macos-arm64-unsigned-dmg"; `fetch-licence-page.sh` finds the job
+and the page's artifact by those names, so a rename in the workflow breaks
+it. The workflow's `publish` job runs only on a tag's push, never on a
+manual run, and takes only the other systems' archives, never the page or
+the unsigned image.
 
 The signed image is made within 90 days of the tag's push, the default
 time GitHub keeps a run's artifacts. After that the page is gone, and the
@@ -302,7 +308,8 @@ rendered in the same job) runs the same script without signing,
 notarising or stapling, and its images are named so they cannot pass for
 the release: at the tag `Garim-<version>-macos-arm64-unsigned.dmg`, with
 the same checks and the same `SOURCE.txt` as a release; off the tag (a
-manual run of the release workflow, or a local try) `Garim-<version>-macos-arm64-unsigned-<first 12
+manual run of the release workflow started on a ref other than the tag's,
+or a local try) `Garim-<version>-macos-arm64-unsigned-<first 12
 of the commit>.dmg`, whose `SOURCE.txt` names HEAD's full commit id. That
 form passes `check-bundle.sh` only without `--release`, so off the tag
 the check runs without it and `release.sh` itself requires the licence
@@ -312,8 +319,8 @@ unsigned volumes are named "Garim <version> unsigned".
 
 Why one script for both, and an unsigned image off the tag: the release
 workflow's run of a tag's push runs, without signing, the steps a release
-runs, and a manual run of it (or a local try) makes an image that says it
-is not one. Precedents: Zed's `script/bundle-mac` (L144-320 at 27836118)
+runs, and a manual run of it on another ref (or a local try) makes an
+image that says it is not one. Precedents: Zed's `script/bundle-mac` (L144-320 at 27836118)
 builds the same bundle and image without credentials, says which are
 missing, signs the app ad hoc and skips the image's signing and
 notarisation; Tauri's bundler
