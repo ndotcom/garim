@@ -460,9 +460,10 @@ mod tests {
     use super::*;
     use crate::i18n::Locale;
     use crate::platform::System;
-    use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
+    use crate::window::test_support::{
+        Tree, bounds, click, each_shape, frame, key, painted_texts, themed,
+    };
     use egui::accesskit::{Action, Live, Node};
-    use egui::epaint::ClippedShape;
 
     const STEP: SetupStep = SetupStep::CameraAccess;
     const LAYOUTS: [SettingsLayout; 2] = [SettingsLayout::SequoiaOrLater, SettingsLayout::Sonoma];
@@ -928,10 +929,10 @@ mod tests {
                             assert!(screen.contains_rect(button), "{case}: {button:?}");
                             assert!(button.top() >= size::TOPBAR, "{case}");
                             // The label on one row inside the button.
-                            let label = galleys(&tree.shapes, &strings.label(id));
+                            let label = painted_texts(&tree, &strings.label(id));
                             assert_eq!(label.len(), 1, "{case}");
-                            assert_eq!(label[0].rows.len(), 1, "{case}");
-                            assert!(label[0].size().x <= button.width(), "{case}");
+                            assert_eq!(label[0].galley.rows.len(), 1, "{case}");
+                            assert!(label[0].galley.size().x <= button.width(), "{case}");
                             button.top()
                         }
                         None => screen.bottom(),
@@ -947,37 +948,13 @@ mod tests {
         }
     }
 
-    /// Every galley painted with `text`.
-    fn galleys(shapes: &[ClippedShape], text: &str) -> Vec<Arc<Galley>> {
-        let mut found = Vec::new();
-        each_shape(shapes, &mut |shape| {
-            if let Shape::Text(shape) = shape
-                && shape.galley.job.text == text
-            {
-                found.push(Arc::clone(&shape.galley));
-            }
-        });
-        found
-    }
-
-    fn each_shape(shapes: &[ClippedShape], each: &mut impl FnMut(&Shape)) {
-        fn walk(shape: &Shape, each: &mut impl FnMut(&Shape)) {
-            if let Shape::Vec(shapes) = shape {
-                shapes.iter().for_each(|shape| walk(shape, each));
-            } else {
-                each(shape);
-            }
-        }
-        shapes.iter().for_each(|clipped| walk(&clipped.shape, each));
-    }
-
     /// Whether a rect is stroked in the focus ring's colour.
     fn ring_painted(tree: &Tree) -> bool {
         let ring = tokens::palette(egui::Theme::Light)
             .stroke_focus_ring
             .color32();
         let mut found = false;
-        each_shape(&tree.shapes, &mut |shape| {
+        each_shape(tree, &mut |shape| {
             if let Shape::Rect(rect) = shape {
                 found |= rect.stroke.color == ring && rect.stroke.width > 0.0;
             }
@@ -1040,7 +1017,7 @@ mod tests {
     /// ink's bounds, which end higher).
     fn painted_bottom(tree: &Tree, text: &str) -> f32 {
         let mut bottom = None;
-        each_shape(&tree.shapes, &mut |shape| {
+        each_shape(tree, &mut |shape| {
             if let Shape::Text(shape) = shape
                 && shape.galley.job.text == text
             {
@@ -1053,7 +1030,7 @@ mod tests {
     fn drawing(tree: &Tree) -> Drawing {
         let brand = tokens::palette(egui::Theme::Light).bg_brand_solid.color32();
         let mut found = Drawing::default();
-        each_shape(&tree.shapes, &mut |shape| {
+        each_shape(tree, &mut |shape| {
             let Shape::Path(path) = shape else { return };
             let stroked =
                 matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == brand);
@@ -1165,7 +1142,7 @@ mod tests {
         let background = tokens::palette(egui::Theme::Light)
             .bg_layer_default
             .color32();
-        each_shape(&tree.shapes, &mut |shape| match shape {
+        each_shape(&tree, &mut |shape| match shape {
             Shape::Rect(rect) if rect.fill == background => {
                 assert!(!all.intersects(rect.rect), "a hole in the mask: {rect:?}");
             }

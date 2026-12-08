@@ -5,7 +5,7 @@
 use super::*;
 use crate::i18n::Locale;
 use crate::theme::tokens::{DARK, LIGHT};
-use crate::window::test_support::{Tree, bounds, click, frame, themed};
+use crate::window::test_support::{Tree, bounds, click, each_shape, frame, painted_texts, themed};
 use egui::accesskit::{Node, Role, Toggled};
 use egui::epaint::{CircleShape, RectShape, TextShape};
 use egui::{Shape, pos2};
@@ -93,38 +93,13 @@ fn toggled<'t>(tree: &'t Tree, group: &Node) -> Vec<&'t str> {
         .collect()
 }
 
-fn walk<'t>(tree: &'t Tree, each: &mut impl FnMut(&'t Shape)) {
-    fn inner<'s>(shape: &'s Shape, each: &mut impl FnMut(&'s Shape)) {
-        if let Shape::Vec(shapes) = shape {
-            shapes.iter().for_each(|shape| inner(shape, each));
-        } else {
-            each(shape);
-        }
-    }
-    for clipped in &tree.shapes {
-        inner(&clipped.shape, each);
-    }
-}
-
-fn texts<'t>(tree: &'t Tree, text: &str) -> Vec<&'t TextShape> {
-    let mut found = Vec::new();
-    walk(tree, &mut |shape| {
-        if let Shape::Text(shape) = shape
-            && shape.galley.job.text == text
-        {
-            found.push(shape);
-        }
-    });
-    found
-}
-
 fn painted_rect(text: &TextShape) -> Rect {
     text.galley.rect.translate(text.pos.to_vec2())
 }
 
 fn textured(tree: &Tree) -> Vec<&RectShape> {
     let mut found = Vec::new();
-    walk(tree, &mut |shape| {
+    each_shape(tree, &mut |shape| {
         if let Shape::Rect(rect) = shape
             && rect.brush.is_some()
         {
@@ -136,7 +111,7 @@ fn textured(tree: &Tree) -> Vec<&RectShape> {
 
 fn circles(tree: &Tree) -> Vec<&CircleShape> {
     let mut found = Vec::new();
-    walk(tree, &mut |shape| {
+    each_shape(tree, &mut |shape| {
         if let Shape::Circle(circle) = shape {
             found.push(circle);
         }
@@ -236,8 +211,11 @@ fn a_mode_change_shows_the_new_middle_control_in_the_same_pass() {
 #[test]
 fn the_chosen_name_follows_the_choice_in_the_same_pass() {
     let tree = clicked_tree(&english(), &user(CoverStyle::Mask), "Blue");
-    assert_eq!(texts(&tree, "Blue").len(), 1);
-    assert!(texts(&tree, "White").is_empty(), "the old name is painted");
+    assert_eq!(painted_texts(&tree, "Blue").len(), 1);
+    assert!(
+        painted_texts(&tree, "White").is_empty(),
+        "the old name is painted"
+    );
 }
 
 #[test]
@@ -269,7 +247,7 @@ fn every_chosen_name_fits_uncut_in_english_and_korean() {
         for (settings, id) in cases {
             let name = strings.label(id);
             let (tree, _) = shown(&strings, &settings);
-            let painted = texts(&tree, &name);
+            let painted = painted_texts(&tree, &name);
             let [text] = painted[..] else {
                 panic!("{locale:?} {name}: painted {} times", painted.len());
             };
@@ -359,7 +337,7 @@ fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
         ),
     ] {
         let (tree, whole) = shown(&strings, &settings);
-        let painted = texts(&tree, name);
+        let painted = painted_texts(&tree, name);
         let [text] = painted[..] else {
             panic!("{name} painted {} times", painted.len());
         };
@@ -380,7 +358,7 @@ fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
     }
     // No chosen name for the segmented controls.
     let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
-    assert_eq!(texts(&tree, "Medium").len(), 1);
+    assert_eq!(painted_texts(&tree, "Medium").len(), 1);
 }
 
 /// WCAG 2's relative luminance of an sRGB colour.
@@ -427,7 +405,7 @@ fn the_dark_tick_is_dark_in_both_themes() {
         &mut EmojiPictures::new(),
     );
     let mut ticks = Vec::new();
-    walk(&tree, &mut |shape| {
+    each_shape(&tree, &mut |shape| {
         if let Shape::Path(path) = shape {
             ticks.push(path.stroke.color.clone());
         }
@@ -542,7 +520,7 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
         let segments = segment_texts(&tree);
         assert_eq!(segments.len(), 7, "{locale:?}");
         for (name, room) in segments {
-            let painted = texts(&tree, &name);
+            let painted = painted_texts(&tree, &name);
             let [text] = painted[..] else {
                 panic!("{locale:?} {name}: painted {} times", painted.len());
             };
@@ -561,7 +539,7 @@ fn a_label_too_long_is_cut_with_an_ellipsis_inside_its_segment_and_keeps_its_ful
     let tree = frame(&themed(), Vec::new(), |ui| {
         segmented(ui, Id::unique("too-long"), track, "Label", &names, 1);
     });
-    let painted = texts(&tree, long);
+    let painted = painted_texts(&tree, long);
     let [text] = painted[..] else {
         panic!("painted {} times", painted.len());
     };

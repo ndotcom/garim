@@ -14,7 +14,9 @@ use crate::settings::FaceLost;
 use crate::updater::{FailureKind, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
-use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
+use crate::window::test_support::{
+    Tree, bounds, click, each_shape, frame, frame_high, key, themed,
+};
 use crate::window::tray::recording::{Record, Recording};
 use egui::accesskit::{Live, Node, NodeId, Role};
 use egui::{
@@ -8763,22 +8765,23 @@ impl ScriptedAccess {
     }
 }
 
-/// An app on a [`NoCamera`] source whose starts fail with `kind`, its
-/// camera access `script`'s with the wake wired as `run` wires it; the
-/// source's start count.
+/// An app on `system` on a [`NoCamera`] source whose starts fail with
+/// `kind`, its camera access `script`'s with the wake wired as `run` wires
+/// it; the source's start count.
 fn stepped_with(
+    system: System,
     ctx: &egui::Context,
     kind: CaptureErrorKind,
     script: &ScriptedAccess,
 ) -> (App, Arc<AtomicU64>) {
-    let (mut app, starts) = counted_with(System::Macos, kind);
+    let (mut app, starts) = counted_with(system, kind);
     app.access = script.access();
     app.set_access_wake(waker(ctx));
     (app, starts)
 }
 
 fn stepped(ctx: &egui::Context, script: &ScriptedAccess) -> (App, Arc<AtomicU64>) {
-    stepped_with(ctx, CaptureErrorKind::Other, script)
+    stepped_with(System::Macos, ctx, CaptureErrorKind::Other, script)
 }
 
 /// Whether `tree` draws step 1 (its headline).
@@ -8894,7 +8897,8 @@ fn a_grant_brings_the_main_view_and_its_start() {
 fn a_refusal_brings_the_main_view_whose_start_shows_the_permission_panel() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
-    let (mut app, starts) = stepped_with(&ctx, CaptureErrorKind::Permission, &script);
+    let (mut app, starts) =
+        stepped_with(System::Macos, &ctx, CaptureErrorKind::Permission, &script);
     press_get_started(&ctx, &mut app);
     script.answer(Access::Refused);
     let title = app.strings.label("state-panel-permission-title");
@@ -10116,16 +10120,14 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
     let mut main_app = app(system);
     let main = pass_of(&ctx, &mut main_app);
     assert!(shows_main(&main_app, &main), "main: not the main view");
-    // As `stepped`, on `system`.
     let script = ScriptedAccess::new(Access::Pending);
-    let (mut step_app, _) = counted_with(system, CaptureErrorKind::Other);
-    step_app.access = script.access();
-    step_app.set_access_wake(waker(&ctx));
+    let (mut step_app, _) = stepped_with(system, &ctx, CaptureErrorKind::Other, &script);
     let step = pass_of(&ctx, &mut step_app);
     let is_step = shows_step(&step_app, &step) && !shows_main(&step_app, &step);
     assert!(is_step, "setup: not setup step 1");
     let strings = Strings::for_system(Locale::En, system);
-    // As `sub_tree`, on `system`.
+    // As `sub_tree`, on `system`, but on the same context as the passes
+    // above.
     let settings = frame(&ctx, Vec::new(), |ui| {
         paint_sub(
             ui,
@@ -10142,16 +10144,11 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
     vec![("main", main), ("setup", step), ("settings", settings)]
 }
 
-/// Every shape `tree` painted, with the shapes inside a `Shape::Vec`.
+/// Every shape `tree` painted, the members of a `Shape::Vec` in its place
+/// and the `Vec` itself not given (`test_support::each_shape`).
 fn every_shape(tree: &Tree) -> Vec<&egui::Shape> {
-    fn walk<'s>(shape: &'s egui::Shape, into: &mut Vec<&'s egui::Shape>) {
-        if let egui::Shape::Vec(shapes) = shape {
-            shapes.iter().for_each(|shape| walk(shape, into));
-        }
-        into.push(shape);
-    }
     let mut found = Vec::new();
-    tree.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+    each_shape(tree, &mut |shape| found.push(shape));
     found
 }
 
@@ -10257,7 +10254,7 @@ fn block_under_bar(tree: &Tree) -> Option<&egui::epaint::RectShape> {
 /// The rig's window is `tokens::WINDOW_HEIGHT` high (`test_support::frame`).
 #[test]
 fn the_last_block_reaches_the_windows_bottom() {
-    for system in [System::Macos, System::Windows, System::Linux] {
+    for system in SYSTEMS {
         for (view, tree) in bar_views(system) {
             let block = block_under_bar(&tree);
             let block = block.unwrap_or_else(|| panic!("{system:?} {view}: no block"));
@@ -10272,7 +10269,7 @@ fn the_last_block_reaches_the_windows_bottom() {
 /// window's rounded base leaves clear.
 #[test]
 fn the_block_keeps_the_windows_bottom_corners() {
-    for system in [System::Macos, System::Windows, System::Linux] {
+    for system in SYSTEMS {
         let r = chrome::corner_radius(system) as u8;
         let expected = egui::CornerRadius {
             nw: 0,
