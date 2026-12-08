@@ -166,7 +166,7 @@ signature's strength, so their key runs code on every copy; here it does not (ru
 | Crate | Version, licence, features | Why |
 | --- | --- | --- |
 | `minisign-verify` | 0.3.0, MIT | Verification only, no dependencies, by minisign's author; Tauri uses it |
-| `ureq` | 3.6.0, MIT OR Apache-2.0; `default-features = false`, `["rustls-no-provider", "platform-verifier"]` | One blocking GET; 33 crates on macOS against 133 for blocking `reqwest` |
+| `ureq` | exactly 3.6.0 (`=3.6.0`: the agent is built through its `unversioned` module, which may change in any release), MIT OR Apache-2.0; `default-features = false`, `["rustls-no-provider", "platform-verifier"]` | One blocking GET; 33 crates on macOS against 133 for blocking `reqwest` |
 | `rustls` | 0.23, Apache-2.0 OR ISC OR MIT; `default-features = false`, `["ring", "std"]` | `ureq` needs the provider passed in (with none it panics, `src/tls/rustls.rs`) |
 
 They bring `ring` 0.17.14 (Apache-2.0 AND ISC) and `rustls-platform-verifier` 0.7.1 (MIT OR
@@ -178,7 +178,8 @@ Apache-2.0); `ureq`'s defaults (`aws-lc-rs`; `webpki-roots`, CDLA-Permissive-2.0
 these crates, or a `garim-app` file outside `src/updater` names `ureq` or `rustls`; `clippy.toml`'s
 entries for `ureq`'s request functions are a second signal only (`Agent::from(Config)` escapes them).
 **Fuzzing**: a target `update_manifest` in the fuzz workspace (ADR-0014) feeds arbitrary bytes to steps
-1 to 6 and must never panic; seeds: a fixture signed with a test key by a pinned minisign version
+1 to 6 and must never panic (to the whole reader, and to the parser alone, since a fuzzer cannot
+forge the signature that stands before it); seeds: a fixture signed with a test key by a pinned minisign version
 (recorded in `tests/fixtures/SOURCES.md`) and its truncations. How it reaches the reader is the design's.
 
 ### Consequences
@@ -191,8 +192,8 @@ entries for `ureq`'s request functions are a second signal only (`Agent::from(Co
 
 ### Confirmation
 
-Tests: `may_check` false but for a press; against a local server, exactly the listed headers, no
-redirect off the list or to `http`; the pinned fixture verifies; refused: over 4 KiB, unsigned, legacy,
+Tests: `may_check` false but for a press; through a recording connector in place of the socket (no
+listener, no name resolved), exactly the listed headers, no redirect off the list or to `http`; the pinned fixture verifies; refused: over 4 KiB, unsigned, legacy,
 unknown key, bad `format`, `min_reader` above the running version, a redirect to
 `evilgithubusercontent.com`, `githubusercontent.com.evil.example`, `github.com@evil.example` or
 `http://`, a leading zero, a 30-digit field, an equal or lower version; `0.10.0` beats `0.9.0`, `0.2.0`
