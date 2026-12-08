@@ -41,13 +41,16 @@
 # hidden by an ignore rule (.gitignore, .git/info/exclude or the global
 # excludes file) other than the build directories target/ and
 # platform/macos/build/, so that no ignored .cargo/config or other input
-# joins the build. Those two directories are reused when present: there
+# joins the build. Those two are tolerated; only target/ is reused, where
 # scripts/fetch_onnxruntime.py keeps the pinned ONNX Runtime, checked
-# against its SHA-256. A fresh clone is the releaser's step (README.md,
-# "Release"). The signed form refuses to start under an inherited variable
-# that changes what cargo or rustc build (see check_rust_environment), and
-# names any Cargo configuration file above the checkout or in CARGO_HOME,
-# which cargo would also read.
+# against its SHA-256 (the build configures fresh directories under the
+# work directory). A fresh clone is the releaser's step (README.md,
+# "Release"). The signed form refuses to start under the Cargo and Rust
+# variables that check_rust_environment names, prints the active Rust
+# toolchain, and names any Cargo configuration file above the checkout or
+# in CARGO_HOME, which cargo would also read. C toolchain variables (CC,
+# CFLAGS, SDKROOT, DEVELOPER_DIR and the like) are not checked; keeping
+# them unset is the releaser's part.
 #
 # The work happens in a new directory under $TMPDIR (which must lie outside
 # the checkout), removed on exit (left, and said so, only when a mounted
@@ -170,7 +173,10 @@ check_checkout() {
 # cargo before the tracked .cargo/config.toml).
 check_ignored() {
     local listing line hidden=""
-    listing=$(git "${GIT_FRESH[@]}" status --porcelain --untracked-files=all --ignored) || fail "git status failed"
+    # -z: paths unquoted (a path with a space is not "quoted"); a newline in
+    # a path splits it, and the pieces are refused, not let through.
+    listing=$(git "${GIT_FRESH[@]}" status --porcelain -z --untracked-files=all --ignored | tr '\0' '\n') ||
+        fail "git status failed"
     while IFS= read -r line; do
         [[ $line == '!! '* ]] || continue
         case ${line#!! } in
@@ -190,11 +196,11 @@ check_ignored() {
 # Variables are named, never their values; configuration files are named
 # with $HOME as ~.
 check_rust_environment() {
-    local variable inherited="" dir candidates found="" tilde
+    local variable inherited="" dir candidates found="" tilde toolchain
     for variable in $(compgen -e); do
         case $variable in
         CARGO_HOME | CARGO_TERM_* | CARGO_NET_RETRY) ;;
-        CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOCFLAGS | RUSTUP_TOOLCHAIN | MACOSX_DEPLOYMENT_TARGET)
+        CARGO_* | __CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOCFLAGS | RUSTUP_TOOLCHAIN | MACOSX_DEPLOYMENT_TARGET)
             inherited+=" $variable"
             ;;
         esac
@@ -214,6 +220,11 @@ check_rust_environment() {
     tilde='~'
     found=${found//"$HOME"/$tilde}
     echo "release.sh: Cargo configuration outside the checkout that cargo reads:${found:- none}"
+    # A directory override beats rust-toolchain.toml; the line says which won.
+    if command -v rustup >/dev/null; then
+        toolchain=$(rustup show active-toolchain 2>&1 | head -n 1) || toolchain="(rustup failed)"
+        echo "release.sh: Rust toolchain: ${toolchain//"$HOME"/$tilde}"
+    fi
 }
 
 parse_arguments "$@"
@@ -288,6 +299,7 @@ cleanup() {
     trap - ERR
     end_descendants $$
     while [[ -n $(pgrep -P $$) ]] && ((tries++ < 50)); do /bin/sleep 0.1; done
+    [[ -z $(pgrep -P $$) ]] || echo "release.sh: a command did not end on TERM" >&2
     if ((mounted)) && ! hdiutil detach "$work/mnt" >/dev/null 2>&1 &&
         ! hdiutil detach -force "$work/mnt" >/dev/null 2>&1 &&
         [[ $(stat -f %d "$work/mnt" 2>/dev/null) != "$(stat -f %d "$work")" ]]; then

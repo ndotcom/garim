@@ -1,3 +1,4 @@
+rustup show active-toolchain
 security find-identity -v -p codesigning
 gh run list --repo ndotcom/garim --workflow release.yml --commit <SHA> --event push --limit 100 --json databaseId\,headSha\,headBranch\,event --jq .\[\]\ \|\ select\(.event\ ==\ \"push\"\ and\ .headSha\ ==\ \"<SHA>\"\ and\ .headBranch\ ==\ \"v0.1.0\"\)\ \|\ .databaseId
 gh run view 12 --repo ndotcom/garim --json jobs --jq .jobs\[\]\ \|\ select\(.name\ ==\ \"macOS\ disk\ image\ \(unsigned\)\"\)\ \|\ .conclusion

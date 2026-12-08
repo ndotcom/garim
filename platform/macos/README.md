@@ -238,29 +238,45 @@ is not notarised or given to anyone.
 
 The tag `v<version>` is pushed, and so public, before the image is
 published, and it is never moved. The release workflow,
-`.github/workflows/release.yml`, runs on that tag's push. Its job "macOS
-disk image (unsigned)", which sits in no matrix, first refuses a tag whose
-version is not the workspace's, renders the licence page outside the
-checkout (`$RUNNER_TEMP`), uploads that file as the artifact
-"third-party-licenses", and builds an unsigned image from it;
-`fetch-licence-page.sh` finds the job and the artifact by those names, so a
-rename in the workflow breaks it. The workflow's `publish` job takes only
-the other systems' archives, never the page or the unsigned image. GitHub
-keeps a run's artifacts for 90 days by default, so the signed image is made
-within 90 days of the tag's push, or the workflow is run again for the tag.
-The signed image is made here:
+`.github/workflows/release.yml`, runs on that tag's push, and can also be
+run by hand (`workflow_dispatch`), which is the off-the-tag case below. Its
+job "macOS disk image (unsigned)", which sits in no matrix, checks the
+commit out without changing `ref:` or the fetch refspec (the script needs
+the tag `refs/tags/v<version>` in its clone); on a tag push only, a guard
+step refuses a tag whose version is not the workspace's. The job renders
+the licence page outside the checkout (`$RUNNER_TEMP`), uploads that file
+as the artifact "third-party-licenses", and builds an unsigned image from
+it; `fetch-licence-page.sh` finds the job and the artifact by those names,
+so a rename in the workflow breaks it. The workflow's `publish` job takes
+only the other systems' archives, never the page or the unsigned image.
+
+The signed image is made within 90 days of the tag's push, the default
+time GitHub keeps a run's artifacts. After that the page is gone, and the
+run cannot be repeated: GitHub re-runs a workflow run only up to 30 days
+after it first ran (github/docs
+`content/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs.md`
+L4 at aa63ff5b39f345f56e80e018bbae6b6e668db174), and a manual run is not
+the push of the tag that `fetch-licence-page.sh` requires. A later signed
+image is a new version. The signed image is made here:
 
 1. Make a fresh clone and check out the tag `v<x.y.z>` (the releaser's
    step: `release.sh` refuses changes, untracked files, paths marked
    skip-worktree or assume-unchanged, and any path hidden by an ignore
    rule other than the build directories `target/` and
-   `platform/macos/build/`, which it reuses: there
-   `scripts/fetch_onnxruntime.py` keeps the pinned ONNX Runtime, checked
-   against its SHA-256).
-2. Unset every `CARGO_*` and `RUSTC*` variable, `RUSTFLAGS`,
-   `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN` and `MACOSX_DEPLOYMENT_TARGET`, except
-   `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TERM_*` and `CARGO_NET_RETRY`;
-   `release.sh` refuses to start while one is set, and names it.
+   `platform/macos/build/`. It tolerates those two; of them only
+   `target/` is reused, where `scripts/fetch_onnxruntime.py` keeps the
+   pinned ONNX Runtime, checked against its SHA-256. The build itself
+   configures fresh directories under its own work directory).
+2. Unset the Cargo and Rust variables that `check_rust_environment` in
+   `release.sh` names (every `CARGO_*`, `__CARGO_*` and `RUSTC*` variable,
+   `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN` and
+   `MACOSX_DEPLOYMENT_TARGET`, except `CARGO_HOME`, `RUSTUP_HOME`,
+   `CARGO_TERM_*` and `CARGO_NET_RETRY`); `release.sh` refuses to start
+   while one is set, and names it. C toolchain variables (`CC`, `CFLAGS`,
+   `SDKROOT`, `DEVELOPER_DIR` and the like) are not checked: keeping them
+   unset is the releaser's part. `release.sh` prints the active Rust
+   toolchain (`rustup show active-toolchain`), which a directory override
+   would change from the one `rust-toolchain.toml` names.
 3. `scripts/release.sh --app-profile <file> --extension-profile <file>
    --notary-profile <name> --out <dir>`. Read its line "Cargo
    configuration outside the checkout that cargo reads": a file it names

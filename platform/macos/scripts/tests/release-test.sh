@@ -151,6 +151,9 @@ stub xcrun 'case "$1 $2" in
 *) exit 1 ;;
 esac'
 stub spctl ':'
+# rustup answers as a directory override would, naming a path under HOME.
+stub rustup '[[ $* == "show active-toolchain" ]] || exit 1
+echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)"'
 stub cargo ':'
 stub python3 '[[ ${STUB_FAILS:-} != python3 ]] || exit 1
 echo "$STUB_RUNTIME/libonnxruntime.dylib"'
@@ -200,6 +203,7 @@ attach)
     # stand-in records its pid and goes on for longer than the case waits.
     if [[ -n ${STUB_SIGNAL_AT_ATTACH:-} ]]; then
         echo $$ >"$STUB_STATE/attach.pid"
+        [[ -z ${STUB_IGNORE_TERM:-} ]] || trap "" TERM
         kill "-$STUB_SIGNAL_AT_ATTACH" $PPID
         /bin/sleep 20
     fi
@@ -289,7 +293,7 @@ extra_path=""
 inherited=()
 for variable in $(compgen -e); do
     case $variable in
-    CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOCFLAGS | RUSTUP_TOOLCHAIN | MACOSX_DEPLOYMENT_TARGET)
+    CARGO_* | __CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOCFLAGS | RUSTUP_TOOLCHAIN | MACOSX_DEPLOYMENT_TARGET)
         inherited+=(-u "$variable")
         ;;
     esac
@@ -310,6 +314,7 @@ run_release() {
         STUB_NO_PAGE="${STUB_NO_PAGE:-}" STUB_NO_SOURCE="${STUB_NO_SOURCE:-}" \
         STUB_CHECK_FAILS_ON="${STUB_CHECK_FAILS_ON:-}" STUB_SIGNAL_ON="${STUB_SIGNAL_ON:-}" \
         STUB_SIGNAL="${STUB_SIGNAL:-TERM}" STUB_SIGNAL_AT_ATTACH="${STUB_SIGNAL_AT_ATTACH:-}" \
+        STUB_IGNORE_TERM="${STUB_IGNORE_TERM:-}" \
         STUB_NOTARY_STATUS="${STUB_NOTARY_STATUS:-}" STUB_FAILS="${STUB_FAILS:-}" \
         STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
         ${extra_env[@]+"${extra_env[@]}"} "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
@@ -421,6 +426,10 @@ done
 [[ $signed_output == *"sha256 "* && $signed_output == *"Cargo configuration outside the checkout that cargo reads:"* ]] || ok=0
 report no_identity_or_home_path_is_printed $ok
 
+ok=0
+[[ $signed_output == *$'\n'"release.sh: Rust toolchain: stable-aarch64-apple-darwin (overridden by ~/elsewhere)"$'\n'* ]] &&
+    ok=1
+report the_active_toolchain_is_printed_with_home_as_a_tilde $ok
 run_release annotated "$tmp/repo-annotated" "${signed[@]}"
 ok=0
 [[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
@@ -458,6 +467,16 @@ attach_pid=$(cat "$tmp/state/attach.pid" 2>/dev/null || echo none)
 signalled TERM 143 && ((SECONDS - started < 15)) && [[ $attach_pid != none ]] &&
     ! kill -0 "$attach_pid" 2>/dev/null && ok=1
 report a_signal_during_the_attach_detaches_and_ends_the_attach $ok "status $status, pid $attach_pid"
+
+# A command that ignores TERM: after its 5 s wait cleanup says so, and goes on.
+rm -f "$tmp/state/attach.pid"
+STUB_SIGNAL_AT_ATTACH=TERM STUB_IGNORE_TERM=1 run_release term-ignored "$tmp/repo" "${signed[@]}"
+attach_pid=$(cat "$tmp/state/attach.pid" 2>/dev/null || echo none)
+[[ $attach_pid == none ]] || kill -KILL "$attach_pid" 2>/dev/null || true
+ok=0
+[[ $status == 143 && $(grep -c '^release.sh: a command did not end on TERM$' <<<"$output") == 1 ]] && ok=1
+rm -f "$tmp/state/attached"
+report a_command_that_ignores_term_is_named_after_the_wait $ok "status $status: $output"
 
 STUB_NOTARY_STATUS=Invalid run_release rejected "$tmp/repo" "${signed[@]}"
 ok=0
@@ -642,7 +661,7 @@ refuses_variables RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
 report a_signed_release_refuses_inherited_rust_flags $ok "status $status: $output"
 ok=0
 refuses_variables RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN RUSTC RUSTDOCFLAGS MACOSX_DEPLOYMENT_TARGET \
-    CARGO_BUILD_TARGET CARGO_INCREMENTAL && ok=1
+    CARGO_BUILD_TARGET CARGO_INCREMENTAL __CARGO_FIX_PLZ && ok=1
 report a_signed_release_refuses_rustc_workspace_wrapper_and_rustup_toolchain $ok "status $status: $output"
 # What an ordinary shell here exports, and CARGO_HOME, are accepted.
 mkdir "$tmp/cargo-home"
@@ -673,8 +692,9 @@ report a_config_above_the_checkout_is_named $ok "status $status: $output"
 
 # Ignored paths: the build directories may be there, anything else hidden
 # by an ignore rule is refused, by name.
-mkdir -p "$tmp/repo/target/release" "$tmp/repo/platform/macos/build"
+mkdir -p "$tmp/repo/target/release" "$tmp/repo/platform/macos/build" "$tmp/repo/target/a b"
 echo built >"$tmp/repo/target/release/left-over"
+echo built >"$tmp/repo/target/a b/left over"
 echo built >"$tmp/repo/platform/macos/build/left-over"
 run_release ignored-build "$tmp/repo" "${signed[@]}"
 ok=0
@@ -686,9 +706,28 @@ mkdir "$tmp/repo/.cargo"
 echo '[build]' >"$tmp/repo/.cargo/config"
 refused a_cargo_config_hidden_by_an_ignore_rule_is_refused 1 \
     "ignored paths outside the build directories: .cargo/config" "$tmp/repo" "${signed[@]}"
+# The unsigned form (CI, a fresh checkout) does not look at ignored paths.
+run_release unsigned-ignored "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64-unsigned.dmg && ok=1
+report the_unsigned_form_accepts_an_ignored_file $ok "status $status: $output"
 cp "$tmp/exclude.saved" "$tmp/repo/.git/info/exclude"
 rm -r "$tmp/repo/.cargo"
-# The unsigned form (CI) does not look at ignored paths.
+
+# A file-system monitor that reports nothing changed would hide a change
+# from a plain git status; release.sh asks git without it.
+printf '#!/bin/bash\nprintf "fixture-token\\0"\n' >"$tmp/fsmonitor-hook"
+chmod +x "$tmp/fsmonitor-hook"
+git -C "$tmp/repo" config core.fsmonitor "$tmp/fsmonitor-hook"
+git -C "$tmp/repo" config core.fsmonitorHookVersion 2
+git -C "$tmp/repo" status --porcelain >/dev/null
+echo '# changed' >>"$tmp/repo/models/MANIFEST.toml"
+hidden=$(git -C "$tmp/repo" status --porcelain)
+refused a_change_hidden_by_fsmonitor_is_refused 1 "changes or untracked files" "$tmp/repo" "${signed[@]}"
+[[ -z $hidden ]] || echo "     (this git does not hide the change through the hook: '$hidden')"
+git -C "$tmp/repo" config --unset core.fsmonitor
+git -C "$tmp/repo" config --unset core.fsmonitorHookVersion
+git -C "$tmp/repo" checkout -q -- models/MANIFEST.toml
 mkdir "$tmp/repo/target/tmp"
 extra_env=(TMPDIR="$tmp/repo/target/tmp")
 refused a_tmpdir_inside_the_checkout_is_refused 64 "TMPDIR lies inside the checkout" "$tmp/repo" "${unsigned[@]}"
