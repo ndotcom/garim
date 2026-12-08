@@ -199,24 +199,28 @@ mod tests {
             0.0,
             Color32::BLUE,
         );
+        let second_top = Shape::circle_filled(pos2(20.0, 20.0), 3.0, Color32::YELLOW);
         let tree = Tree {
             nodes: Vec::new(),
             ids: Vec::new(),
             uploads: Vec::new(),
             focus: None,
-            shapes: vec![ClippedShape::new(
-                Rect::EVERYTHING,
-                Shape::Vec(vec![
-                    first.clone(),
-                    Shape::Vec(vec![nested.clone()]),
-                    last.clone(),
-                ]),
-            )],
+            shapes: vec![
+                ClippedShape::new(
+                    Rect::EVERYTHING,
+                    Shape::Vec(vec![
+                        first.clone(),
+                        Shape::Vec(vec![nested.clone()]),
+                        last.clone(),
+                    ]),
+                ),
+                ClippedShape::new(Rect::EVERYTHING, second_top.clone()),
+            ],
             commands: Vec::new(),
         };
         let mut seen = Vec::new();
         each_shape(&tree, &mut |shape| seen.push(shape));
-        assert_eq!(seen, [&first, &nested, &last]);
+        assert_eq!(seen, [&first, &nested, &last, &second_top]);
     }
 
     #[test]

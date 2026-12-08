@@ -8765,9 +8765,9 @@ impl ScriptedAccess {
     }
 }
 
-/// An app on a [`NoCamera`] source whose starts fail with `kind`, its
-/// camera access `script`'s with the wake wired as `run` wires it; the
-/// source's start count.
+/// An app on `system` on a [`NoCamera`] source whose starts fail with
+/// `kind`, its camera access `script`'s with the wake wired as `run` wires
+/// it; the source's start count.
 fn stepped_with(
     system: System,
     ctx: &egui::Context,
@@ -10144,7 +10144,8 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
     vec![("main", main), ("setup", step), ("settings", settings)]
 }
 
-/// Every shape `tree` painted, with the shapes inside a `Shape::Vec`.
+/// Every shape `tree` painted, the members of a `Shape::Vec` in its place
+/// and the `Vec` itself not given (`test_support::each_shape`).
 fn every_shape(tree: &Tree) -> Vec<&egui::Shape> {
     let mut found = Vec::new();
     each_shape(tree, &mut |shape| found.push(shape));
