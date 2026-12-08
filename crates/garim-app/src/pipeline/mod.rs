@@ -233,9 +233,12 @@ pub struct Settings {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// How long the inference thread waits for each camera frame before it
-    /// hands a capture timeout to the output. Also how long it pauses after
-    /// a capture error that retrying cannot fix, and the capture time
-    /// between two attempts to build a detector that failed with `Restart`.
+    /// hands a capture timeout to the output: for every loop the product
+    /// starts, through [`Pipeline::start`], the real wait is this value.
+    /// Also how long it pauses after a capture error that retrying cannot
+    /// fix; and, in capture time, the gap between two frames after which
+    /// the followed faces are cleared, and the time between two attempts to
+    /// build a detector, a landmarker or a cover that failed with `Restart`.
     pub capture_timeout: Duration,
     /// How long the output thread waits, after its last attempt to send,
     /// for a frame-and-plan before it sends the neutral frame itself, when
@@ -289,7 +292,9 @@ pub struct Pipeline {
     shared: Arc<Shared>,
     output: Option<JoinHandle<()>>,
     inference: Option<JoinHandle<()>>,
-    capture_timeout: Duration,
+    /// The inference thread's real wait for a frame; `stop` waits twice
+    /// this for that thread, since nothing but the feed's close wakes it.
+    frame_wait: Duration,
     preview: Option<PreviewReader>,
 }
 
@@ -327,6 +332,9 @@ impl Pipeline {
     /// [`Limits::hold_bound`] passes), when [`Limits::refresh`] is zero,
     /// when the preview's pictures cannot be allocated, and when a thread
     /// cannot be spawned.
+    ///
+    /// The inference thread waits `limits.capture_timeout` of real time for
+    /// each camera frame.
     #[expect(
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
@@ -352,6 +360,57 @@ impl Pipeline {
         C: Cover + 'static,
         V: VirtualCamera + 'static,
     {
+        Self::start_with_frame_wait(
+            receiver,
+            size,
+            make_camera,
+            make_detector,
+            make_landmarker,
+            gate,
+            make_cover,
+            settings,
+            limits,
+            policy,
+            clock,
+            preview,
+            limits.capture_timeout,
+        )
+    }
+
+    /// [`Pipeline::start`], with the inference thread's real wait for each
+    /// camera frame given apart from `limits.capture_timeout`, which stays
+    /// the bound in capture time of the gap rule and the back-offs, the
+    /// pause after a capture error, and the start check. For tests that
+    /// must meet no capture timeout they did not publish themselves; the
+    /// product starts its loops through [`Pipeline::start`]. Fails as
+    /// `start` does; `frame_wait` itself is not checked.
+    #[doc(hidden)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`start`'s arguments and the wait; a struct would only rename them"
+    )]
+    pub fn start_with_frame_wait<D, L, M, C, V>(
+        receiver: FrameReceiver,
+        size: FrameSize,
+        make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
+        make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+        make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
+        gate: M,
+        make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+        settings: Settings,
+        limits: Limits,
+        policy: PolicyConfig,
+        clock: Clock,
+        preview: Preview,
+        frame_wait: Duration,
+    ) -> Result<Pipeline, StageError>
+    where
+        D: Detect + 'static,
+        L: Landmarks + 'static,
+        M: MaskGate + Send + 'static,
+        C: Cover + 'static,
+        V: VirtualCamera + 'static,
+    {
         if limits.capture_timeout >= limits.output_limit || limits.refresh().is_zero() {
             return Err(START_FAILED);
         }
@@ -363,7 +422,7 @@ impl Pipeline {
             shared: Arc::clone(&shared),
             output: None,
             inference: None,
-            capture_timeout: limits.capture_timeout,
+            frame_wait,
             preview: reader,
         };
         let context = Context {
@@ -372,6 +431,7 @@ impl Pipeline {
             limits,
             policy,
             clock,
+            frame_wait,
         };
         let for_output = context.clone();
         pipeline.output = Some(spawn("garim-output", move || {
@@ -473,7 +533,8 @@ impl Pipeline {
 
     /// Stops the loop. Joins the output thread, which owns the camera, so
     /// nothing is sent after this returns. Then waits up to twice the
-    /// capture timeout for the inference thread; one still inside a hung
+    /// loop's wait for a frame (the capture timeout for a loop started
+    /// through [`Pipeline::start`]) for the inference thread; one still inside a hung
     /// `detect` is left detached (logged) and exits when the run returns,
     /// without handing anything over.
     pub fn stop(mut self) {
@@ -494,7 +555,7 @@ impl Pipeline {
         let halt = lock(&shared.halt);
         let (halt, _) = shared
             .halt_changed
-            .wait_timeout_while(halt, self.capture_timeout.saturating_mul(2), |halt| {
+            .wait_timeout_while(halt, self.frame_wait.saturating_mul(2), |halt| {
                 !halt.inference_done
             })
             .unwrap_or_else(PoisonError::into_inner);
@@ -576,6 +637,9 @@ struct Context {
     limits: Limits,
     policy: PolicyConfig,
     clock: Clock,
+    /// How long, in real time, the inference thread waits for each camera
+    /// frame before it hands a capture timeout over.
+    frame_wait: Duration,
 }
 
 /// State shared by the handle and the two threads. Each lock is held only
@@ -992,5 +1056,40 @@ mod tests {
         });
         assert!(text.contains("inference state changed"), "{text}");
         assert!(text.contains("capture_timeouts=3"), "{text}");
+    }
+
+    /// The loop the product starts waits exactly its capture timeout for a
+    /// frame. Every factory fails, so nothing is built or sent; the two
+    /// limits differ from each other and from every other test's.
+    #[test]
+    fn start_gives_the_loop_the_capture_timeout_as_its_wait() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let limits = Limits {
+            capture_timeout: Duration::from_millis(123),
+            output_limit: Duration::from_millis(456),
+        };
+        let failed = super::START_FAILED;
+        let pipeline = super::Pipeline::start(
+            receivers.remove(0),
+            size,
+            move || Err::<garim_vcam::fake::FakeCamera, _>(failed),
+            move || Err::<garim_vision::YunetDetector, _>(failed),
+            move || Err::<garim_vision::Landmarker, _>(failed),
+            MaskReady::dental(),
+            move |_| Err::<garim_render::FrameCover, _>(failed),
+            crate::settings::UserSettings::default().pipeline(false),
+            limits,
+            garim_core::PolicyConfig::default(),
+            std::sync::Arc::new(|| garim_core::CaptureTime::from_duration(Duration::ZERO)),
+            super::Preview::Off,
+        )
+        .unwrap();
+        assert_eq!(pipeline.frame_wait, limits.capture_timeout);
+        // The feed's close wakes the loop's wait, so the stop joins at once.
+        drop(camera);
+        pipeline.stop();
     }
 }
