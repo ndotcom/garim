@@ -5637,16 +5637,116 @@ fn nothing_on_about_can_be_selected_or_copied() {
     }
 }
 
+/// The licences row's value as the workspace's manifest gives it.
+const LICENCE: &str = "GPL-3.0-or-later";
+
+/// The licences row's name, its value and the sentence under it, in
+/// `app`'s language.
+fn licences_texts(app: &App) -> [String; 3] {
+    [
+        app.strings.label("about-licences"),
+        LICENCE.to_owned(),
+        app.strings.label("about-licences-note"),
+    ]
+}
+
+/// Scrolls About until the node showing `text` lies inside the window.
+fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
+    for _ in 0..40 {
+        let tree = pass_of(ctx, app);
+        let rect = bounds(showing(&tree, text).expect("no node"));
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            return;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    panic!("{text} never came inside the window");
+}
+
 #[test]
-fn about_has_no_licences_or_diagnostics_row() {
-    for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app) = on_about(System::Macos, locale);
-        let tree = pass_of(&ctx, &mut app);
-        for text in tree.texts() {
-            let lower = text.to_lowercase();
-            for absent in ["오픈소스 라이선스", "문제 진단", "licen", "diagnos"] {
-                assert!(!lower.contains(absent), "{locale:?}: {text}");
+fn about_has_a_licences_row_and_no_diagnostics_row() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app) = on_about(system, locale);
+            let asked = opener_on(&mut app);
+            let tree = pass_of(&ctx, &mut app);
+            for text in licences_texts(&app) {
+                assert_ne!(text, "", "{system:?} {locale:?}");
+                let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
+                assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
+                assert_eq!(nodes[0].role(), Role::Label, "{system:?} {locale:?} {text}");
             }
+            for text in tree.texts() {
+                let lower = text.to_lowercase();
+                for absent in ["문제 진단", "diagnos"] {
+                    assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+                }
+            }
+            // A click on the value, the name or the sentence asks for
+            // nothing and moves nothing.
+            for text in licences_texts(&app) {
+                wheel_until_shown_inside(&ctx, &mut app, &text);
+                let tree = pass_of(&ctx, &mut app);
+                let at = bounds(showing(&tree, &text).expect("no node")).center();
+                let trees = click_all(&ctx, &mut app, at);
+                assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
+                assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
+                assert_eq!(app.screen, Screen::About, "{system:?} {text}");
+                let focus = trees.last().and_then(|tree| tree.focus.clone());
+                let focus = focus.filter(|node| node.role() != Role::Window);
+                assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_licences_row_is_the_same_on_every_system() {
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let shown: Vec<Vec<(Role, f32, f32)>> = SYSTEMS
+            .iter()
+            .map(|&system| {
+                let (ctx, mut app) = on_about(system, locale);
+                let tree = pass_of(&ctx, &mut app);
+                licences_texts(&app)
+                    .iter()
+                    .map(|text| {
+                        let node = showing(&tree, text).expect("no node");
+                        let rect = bounds(node);
+                        (node.role(), rect.width(), rect.height())
+                    })
+                    .collect()
+            })
+            .collect();
+        assert!(
+            shown.iter().all(|one| *one == shown[0]),
+            "{locale:?} {shown:?}"
+        );
+        // The texts themselves: the same message for every system.
+        let texts: Vec<[String; 3]> = SYSTEMS
+            .iter()
+            .map(|&system| {
+                let mut app = app(system);
+                app.strings = Strings::for_system(locale, system);
+                licences_texts(&app)
+            })
+            .collect();
+        assert!(texts.iter().all(|one| *one == texts[0]), "{locale:?}");
+    }
+}
+
+#[test]
+fn the_licence_value_is_one_line_in_every_language_and_the_pseudo_locale() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            let (ctx, mut app) = on_about(system, locale);
+            let tree = pass_of(&ctx, &mut app);
+            let value = bounds(showing(&tree, LICENCE).expect("no value"));
+            let line = tokens::T4_REGULAR.line_height;
+            assert!(
+                (value.height() - line).abs() < 1.0,
+                "{system:?} {locale:?}: {value:?}"
+            );
         }
     }
 }
@@ -6099,29 +6199,47 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
     }
 }
 
+/// About scrolls to its last line, the licences sentence, in every
+/// language; in the pseudo-locale the text is taller than the window, so
+/// the scrolling is proved there.
 #[test]
 fn about_scrolls_in_the_pseudo_locale() {
-    let (ctx, mut app) = on_about(System::Windows, Locale::Pseudo);
-    let version = env!("CARGO_PKG_VERSION");
-    let inside = |tree: &Tree| {
-        let rect = bounds(showing(tree, version).expect("no version"));
-        rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
-    };
-    let mut tree = pass_of(&ctx, &mut app);
-    assert!(!inside(&tree), "the text fits: this test proves nothing");
-    let width = tokens::size::WINDOW_WIDTH;
-    for node in &tree.nodes {
-        let rect = bounds(node);
-        assert!(rect.right() <= width + 0.5, "{:?} {rect:?}", node.label());
-    }
-    for _ in 0..40 {
-        if inside(&tree) {
-            break;
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let (ctx, mut app) = on_about(System::Windows, locale);
+        let last = app.strings.label("about-licences-note");
+        let inside = |tree: &Tree| {
+            let rect = bounds(showing(tree, &last).expect("no licences sentence"));
+            rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
+        };
+        let mut tree = pass_of(&ctx, &mut app);
+        if locale == Locale::Pseudo {
+            assert!(!inside(&tree), "the text fits: this test proves nothing");
         }
-        frame(&ctx, wheel(-120.0), |ui| app.both(ui));
-        tree = pass_of(&ctx, &mut app);
+        let width = tokens::size::WINDOW_WIDTH;
+        for node in &tree.nodes {
+            let rect = bounds(node);
+            assert!(rect.right() <= width + 0.5, "{:?} {rect:?}", node.label());
+        }
+        for _ in 0..40 {
+            if inside(&tree) {
+                break;
+            }
+            frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+            tree = pass_of(&ctx, &mut app);
+        }
+        assert!(inside(&tree), "{locale:?}: the last line cannot be reached");
+        let bottom = |tree: &Tree| bounds(showing(tree, &last).expect("no sentence")).bottom();
+        let lowest = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::Label)
+            .map(|node| bounds(node).bottom())
+            .fold(f32::MIN, f32::max);
+        assert!(
+            bottom(&tree) >= lowest - 0.5,
+            "{locale:?}: not the last line"
+        );
     }
-    assert!(inside(&tree), "the last line cannot be reached");
 }
 
 #[test]
@@ -6156,8 +6274,8 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let after = frame(&ctx, Vec::new(), &mut paint);
     let moved = bounds(showing(&after, &warning).expect("no warning"));
     assert_eq!(moved, strip, "the strip scrolled");
-    let last = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
-    assert!(last(&after) < last(&before), "nothing scrolled");
+    let probe = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
+    assert!(probe(&after) < probe(&before), "nothing scrolled");
 }
 
 // 다시 시도 on the rows of a failed start.
@@ -10655,6 +10773,63 @@ fn each_result_shows_its_line() {
             }
             let newer_text = result_text(&app, &newer()).expect("a line");
             assert!(newer_text.contains("0.2.0") && newer_text.contains("2026-12-31"));
+        }
+    }
+}
+
+/// With the update row shown, idle and with a newer release, the licences
+/// row comes after the whole update block: once, as Labels, below the
+/// update sentence and the releases row, and nothing below its sentence.
+#[test]
+fn the_licences_row_follows_the_update_block() {
+    for system in SYSTEMS {
+        for is_newer in [false, true] {
+            let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+            if is_newer {
+                click_check(&ctx, &mut app);
+                script.set(newer());
+            }
+            let case = format!("{system:?} newer: {is_newer}");
+            let tree = pass_of(&ctx, &mut app);
+            for text in licences_texts(&app) {
+                let lines = lines_showing(&tree, &text);
+                assert_eq!(lines.len(), 1, "{case} {text}");
+                let all = tree.nodes.iter().filter(|node| shows(node, &text)).count();
+                assert_eq!(all, 1, "{case} {text}: not only a Label");
+            }
+            let note = app.strings.label("about-licences-note");
+            let top = bounds(lines_showing(&tree, &note)[0].1).top();
+            let sentence = app.strings.label("about-update-sentence");
+            let [(_, update)] = lines_showing(&tree, &sentence)[..] else {
+                panic!("{case}: the update sentence is not one Label");
+            };
+            assert!(
+                top >= bounds(update).bottom(),
+                "{case}: above the update sentence"
+            );
+            if is_newer {
+                let releases = showing(&tree, about_view::RELEASES_SHOWN).expect("no releases");
+                assert!(
+                    top >= bounds(releases).bottom(),
+                    "{case}: above the releases row"
+                );
+            }
+            wheel_until_shown_inside(&ctx, &mut app, &note);
+            for _ in 0..10 {
+                frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+            }
+            let tree = pass_of(&ctx, &mut app);
+            let bottom = bounds(lines_showing(&tree, &note)[0].1).bottom();
+            let lowest = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Label)
+                .map(|node| bounds(node).bottom())
+                .fold(f32::MIN, f32::max);
+            assert!(
+                bottom >= lowest - 0.5,
+                "{case}: a Label below the licences sentence"
+            );
         }
     }
 }
