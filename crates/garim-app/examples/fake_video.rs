@@ -125,6 +125,10 @@ fn main() -> ExitCode {
         fallback_theme: egui::Theme::Light,
         // The scripted covers (`pipeline/support.rs`) hold no picture.
         whole_frame_picture: false,
+        // A development window shows no first-run sentence.
+        guide: garim_app::settings::Guide::Done,
+        // The fake camera system never asks.
+        access: garim_app::window::CameraAccess::granted(),
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,

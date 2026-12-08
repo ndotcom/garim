@@ -2,8 +2,9 @@
 //! The user's settings and the file that keeps them between launches.
 //!
 //! The file is `settings.toml` in [`default_path`]'s directory. It holds the
-//! user's choices and nothing else: never a frame, a crop or a landmark
-//! (privacy invariants, "no persistence"). No key may ever hold a path, an
+//! user's choices and one thing Garim saw: that an application read Garim
+//! Camera once (`guide`; no name of it, no time). Never a frame, a crop or a
+//! landmark (privacy invariants, "no persistence"). No key may ever hold a path, an
 //! application name or a device id either: an older build carries unknown
 //! keys forward unread, so such a value would outlive the build that wrote
 //! it. Every key is optional and, but for `camera`, its value is a name.
@@ -40,6 +41,7 @@
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `language` | `system`, `en`, `ko` |
+//! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
 //! `language` is read once, at start, to choose the window's locale; a
@@ -83,6 +85,7 @@
 //! `tempfile` crate): setting a mode needs Unix-only code, which this module
 //! does not have, and the file holds only the choices above.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -101,6 +104,9 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// The key that holds the chosen camera.
 const CAMERA_KEY: &str = "camera";
+
+/// The key that says whether the guide's sentence may still be shown.
+const GUIDE_KEY: &str = "guide";
 
 /// The most bytes the stored camera's `id`, and its `name`, may each hold.
 pub const MAX_CAMERA_BYTES: usize = 512;
@@ -316,6 +322,13 @@ pub fn save(path: &Path, settings: &UserSettings, camera: &CameraChoice) -> io::
     fs::create_dir_all(dir)?;
     let mut table = read_table(path).ok().flatten().unwrap_or_default();
     write_keys(&mut table, settings, camera);
+    replace_table(path, dir, name, &table)
+}
+
+/// Replaces the file at `path` (named `name`, in the existing directory
+/// `dir`) by `table` atomically, with the existing file's permissions. On
+/// any error the old file is left as it was and no temp file is left.
+fn replace_table(path: &Path, dir: &Path, name: &OsStr, table: &Table) -> io::Result<()> {
     let permissions = fs::metadata(path).ok().map(|it| it.permissions());
     let temp = dir.join(format!(
         "{}.{}.tmp",
@@ -341,6 +354,60 @@ pub fn save(path: &Path, settings: &UserSettings, camera: &CameraChoice) -> io::
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+/// Whether the guide's sentence may still be shown (key `guide`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Guide {
+    /// No application has been seen reading Garim Camera yet (also: key
+    /// absent, or an unknown value).
+    #[default]
+    Pending,
+    /// One was seen once.
+    Done,
+}
+
+/// The key `guide` of the file at `path`. Never fails: a missing or
+/// unreadable file, or no key, gives [`Guide::Pending`] silently ([`load`]
+/// has already said what is wrong with a file it could not read); a value
+/// of the wrong type or an unknown name gives it with one warning naming
+/// the key, never the value. Removes no temp files.
+pub fn load_guide(path: &Path) -> Guide {
+    match read_table(path) {
+        Ok(Some(table)) => read_key(&table, GUIDE_KEY, &ALL_GUIDES, guide_name, Guide::Pending),
+        Ok(None) | Err(()) => Guide::Pending,
+    }
+}
+
+/// Writes `guide = "done"` into the file at `path` and nothing else: re-reads
+/// the file's table, sets that one key, and replaces the file atomically as
+/// [`save`] does (creating its directory, keeping the existing file's
+/// permissions); with no file, the new file holds that key alone. The other
+/// keys' defaults are not written, so a user who chose nothing keeps
+/// following the defaults of later builds.
+///
+/// # Errors
+///
+/// As [`save`]; and [`io::ErrorKind::InvalidData`], with nothing written,
+/// when the file exists but cannot be read, is longer than 64 KiB, or is
+/// not UTF-8 TOML. This write happens with no action by the user, so it
+/// never replaces a file the user could still repair; the user's own
+/// choice in Settings does ([`save`]). On any error the old file is left
+/// as it was and no temp file is left.
+pub fn save_guide_done(path: &Path) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    let Ok(table) = read_table(path) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    };
+    let mut table = table.unwrap_or_default();
+    table.insert(
+        GUIDE_KEY.to_owned(),
+        Value::String(guide_name(Guide::Done).to_owned()),
+    );
+    fs::create_dir_all(dir)?;
+    replace_table(path, dir, name, &table)
 }
 
 /// `Ok(None)` for a missing file, `Err` for one that cannot be read, is
@@ -597,6 +664,15 @@ const fn language_name(language: LanguageChoice) -> &'static str {
         LanguageChoice::System => "system",
         LanguageChoice::En => "en",
         LanguageChoice::Ko => "ko",
+    }
+}
+
+const ALL_GUIDES: [Guide; 2] = [Guide::Pending, Guide::Done];
+
+const fn guide_name(guide: Guide) -> &'static str {
+    match guide {
+        Guide::Pending => "pending",
+        Guide::Done => "done",
     }
 }
 
