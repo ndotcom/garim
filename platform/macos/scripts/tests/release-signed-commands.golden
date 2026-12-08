@@ -1,0 +1,30 @@
+rustup show active-toolchain
+security find-identity -v -p codesigning
+gh run list --repo ndotcom/garim --workflow release.yml --commit <SHA> --event push --limit 100 --json databaseId\,headSha\,headBranch\,event --jq .\[\]\ \|\ select\(.event\ ==\ \"push\"\ and\ .headSha\ ==\ \"<SHA>\"\ and\ .headBranch\ ==\ \"v0.1.0\"\)\ \|\ .databaseId
+gh run view 12 --repo ndotcom/garim --json jobs --jq .jobs\[\]\ \|\ select\(.name\ ==\ \"macOS\ disk\ image\ \(unsigned\)\"\)\ \|\ .conclusion
+gh run download 12 --repo ndotcom/garim --name third-party-licenses --dir <PAGEDL>
+cargo build --release --locked --target aarch64-apple-darwin -p garim-app --target-dir <WORK>/target
+python3 <TMP>/repo/scripts/fetch_onnxruntime.py --rid osx-arm64
+cmake -G Xcode -S <TMP>/repo/platform/macos -B <WORK>/build -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 -DCMAKE_OSX_SYSROOT=macosx -DGARIM_RELEASE=ON -DGARIM_HOST_EXECUTABLE=<WORK>/target/aarch64-apple-darwin/release/garim-app -DGARIM_ONNXRUNTIME_DIR=<TMP>/runtime/osx-arm64 -DGARIM_THIRD_PARTY_LICENCES=<WORK>/page/THIRD_PARTY_LICENSES.html -DGARIM_SOURCE=https://github.com/ndotcom/garim\ v0.1.0
+xcodebuild -project <WORK>/build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
+check-bundle.sh <WORK>/build/HostBundle/Garim.app --manifest <TMP>/repo/models/MANIFEST.toml --workspace-manifest <TMP>/repo/Cargo.toml --i18n <TMP>/repo/i18n --release
+sign.sh --host <WORK>/build/HostBundle/Garim.app <WORK>/profiles/app.provisionprofile <WORK>/profiles/extension.provisionprofile
+codesign -d --verbose=2 <WORK>/build/HostBundle/Garim.app
+xcrun notarytool submit <NTMP>/Garim.zip --keychain-profile fixture-notary --wait --output-format plist
+xcrun stapler staple <WORK>/build/HostBundle/Garim.app
+xcrun stapler validate <WORK>/build/HostBundle/Garim.app
+spctl -a -vv -t exec <WORK>/build/HostBundle/Garim.app
+hdiutil create -volname Garim\ 0.1.0 -srcfolder <STAGE>/root -fs HFS+ -format UDZO <STAGE>/image.dmg
+hdiutil verify <STAGE>/image.dmg
+codesign --sign <IDENTITY> --timestamp -i me.netwalk.garim.dmg <WORK>/Garim-0.1.0-macos-arm64.dmg
+codesign --verify --strict --verbose=2 <WORK>/Garim-0.1.0-macos-arm64.dmg
+codesign -d --verbose=2 <WORK>/Garim-0.1.0-macos-arm64.dmg
+xcrun notarytool submit <WORK>/Garim-0.1.0-macos-arm64.dmg --keychain-profile fixture-notary --wait --output-format plist
+xcrun stapler staple <WORK>/Garim-0.1.0-macos-arm64.dmg
+xcrun stapler validate <WORK>/Garim-0.1.0-macos-arm64.dmg
+spctl -a -vv -t open --context context:primary-signature <WORK>/Garim-0.1.0-macos-arm64.dmg
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint <WORK>/mnt <WORK>/Garim-0.1.0-macos-arm64.dmg
+check-bundle.sh <WORK>/mnt/Garim.app --manifest <TMP>/repo/models/MANIFEST.toml --workspace-manifest <TMP>/repo/Cargo.toml --i18n <TMP>/repo/i18n --release
+codesign --verify --deep --strict --verbose=2 <WORK>/mnt/Garim.app
+xcrun stapler validate <WORK>/mnt/Garim.app
+hdiutil detach <WORK>/mnt

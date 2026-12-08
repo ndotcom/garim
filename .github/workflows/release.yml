@@ -1,5 +1,9 @@
 # Release skeleton: tag v* -> build per OS -> attach archives + checksums to a
-# GitHub Release. Everything marked TODO is intentionally unfinished.
+# draft GitHub Release. macOS is not archived: a job builds the UNSIGNED
+# disk image and the licence page, and the signed image is made from them on
+# the maintainer's Mac (ADR-0003, platform/macos/README.md "Release"). A
+# manual run builds and uploads artifacts and never publishes. Everything
+# marked TODO is intentionally unfinished.
 #
 # Why not cargo-dist: it targets CLI tarballs/installers and does not produce
 # a signed macOS .app with an embedded system extension; see
@@ -7,8 +11,7 @@
 #
 # Secrets this workflow will eventually need (names are placeholders, decide
 # and document them in docs/release.md before adding them):
-#   - macOS Developer ID certificate + password, notarization API key
-#     (used by rcodesign on Linux or codesign/notarytool on macOS)
+#   - (none for macOS: it is signed and notarised on the maintainer's Mac)
 #   - Windows Authenticode certificate or Azure Trusted Signing credentials
 #   - minisign secret key for update-metadata signatures
 # No secret is referenced below yet.
@@ -19,8 +22,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Read-only for every job; publish alone writes (its own permissions).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,7 +38,9 @@ jobs:
         include:
           - { os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest,     target: aarch64-apple-darwin }
+          # No macOS row: macOS ships as the disk image of the job below,
+          # signed on the maintainer's Mac (ADR-0003); no macOS archive is
+          # published.
           - { os: windows-latest,   target: x86_64-pc-windows-msvc }
           - { os: windows-11-arm,   target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
@@ -65,7 +71,6 @@ jobs:
       # being left off the page (cargo-about 0.9.3, src/licenses/resolution.rs).
       - name: Third-party license bundle (GPL compliance)
         run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
-      # TODO(macos): build platform/macos extension, assemble Garim.app, sign + notarize, dmg
       # TODO(windows): build x86, x64 and Arm64X DirectShow DLLs (ADR-0009), sign, build installer (NSIS/MSI)
       # TODO(linux): AppImage/deb; document v4l2loopback dependency
       # TODO(linux): the Linux rows need the apt step of ci.yml; this workflow is
@@ -75,7 +80,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          name="garim-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # A branch's `/` (a manual run) would make the name a path.
+          ref=${GITHUB_REF_NAME//\//-}
+          name="garim-$ref-${{ matrix.target }}"
           bin=target/${{ matrix.target }}/release/garim-app
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html dist/
@@ -90,16 +97,87 @@ jobs:
           (cd dist && tar czf "../$name.tar.gz" .)
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: archive-${{ matrix.target }}
           path: "*.tar.gz"
+
+  # The UNSIGNED macOS disk image and the licence page of this commit. The
+  # signed image is made on the maintainer's Mac (ADR-0003), which fetches
+  # the page from this job by the job's and the artifact's names
+  # (platform/macos/scripts/fetch-licence-page.sh: keep the two in step; a
+  # test in garim-core's repo_conventions.rs ties them).
+  macos-dmg:
+    name: macOS disk image (unsigned)
+    runs-on: macos-26
+    # The job took 4 min 13 s in the manual run 48003747551 of 2026-12-08.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      # A tag that is not this workspace's version fails here instead of
+      # building an image the release procedure would refuse later.
+      - name: the tag is the workspace's version
+        if: github.event_name == 'push'
+        run: |
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v$version (the workspace's version)"
+            exit 1
+          fi
+      # The image (macos-26) and Xcode are pinned as ci.yml's macOS job pins
+      # them, as OBS pins them (obsproject/obs-studio,
+      # .github/workflows/build-project.yaml: runs-on macos-26, Xcode 26.5).
+      # Signed builds are made on the maintainer's Mac with a newer Xcode, so
+      # the code must build clean on both; this proves 26.5 only.
+      # The Rust build in release.sh runs after this switch and links with
+      # this Xcode.
+      - run: sudo xcode-select --switch /Applications/Xcode_26.5.app
+      - run: xcodebuild -version
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: about.hbs is this version's default template (THIRD_PARTY.md).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      # Outside the checkout: release.sh refuses a checkout with untracked
+      # files and a page that lies inside it. --fail as in the build job.
+      - name: Third-party license bundle (GPL compliance)
+        run: cargo about generate --fail about.hbs -o "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html"
+      - name: the unsigned disk image
+        run: |
+          mkdir "$RUNNER_TEMP/dmg"
+          platform/macos/scripts/release.sh --unsigned \
+            --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" \
+            --out "$RUNNER_TEMP/dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: third-party-licenses
+          path: ${{ runner.temp }}/THIRD_PARTY_LICENSES.html
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: garim-macos-arm64-unsigned-dmg
+          path: ${{ runner.temp }}/dmg/*.dmg
+          if-no-files-found: error
 
   publish:
     needs: build
+    # Only a tag's push may create a release; a manual run builds and
+    # uploads artifacts and never publishes (a manual run started on a tag
+    # ref does not publish either).
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
+      # Only the archives: the licence page and the unsigned image are not
+      # archives and never reach the draft.
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: archive-*
           merge-multiple: true
       - name: Checksums
         run: (cd artifacts && sha256sum -- * > SHA256SUMS)
