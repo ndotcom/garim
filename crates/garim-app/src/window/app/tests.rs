@@ -9789,3 +9789,183 @@ fn a_list_asked_before_the_launch_step_ended_is_asked_again_once() {
     passes(&ctx, &mut app, 5);
     assert_eq!(lists(), 2, "asked more than once");
 }
+
+// The top bar's lower edge.
+
+/// A drawn pass on `system` of the main view, of setup step 1 and of
+/// Settings, by name; each checked to be the view it is named for.
+fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
+    let ctx = themed();
+    let mut main_app = app(system);
+    let main = pass_of(&ctx, &mut main_app);
+    assert!(shows_main(&main_app, &main), "main: not the main view");
+    // As `stepped`, on `system`.
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut step_app, _) = counted_with(system, CaptureErrorKind::Other);
+    step_app.access = script.access();
+    step_app.set_access_wake(waker(&ctx));
+    let step = pass_of(&ctx, &mut step_app);
+    let is_step = shows_step(&step_app, &step) && !shows_main(&step_app, &step);
+    assert!(is_step, "setup: not setup step 1");
+    let strings = Strings::for_system(Locale::En, system);
+    // As `sub_tree`, on `system`.
+    let settings = frame(&ctx, Vec::new(), |ui| {
+        paint_sub(
+            ui,
+            system,
+            (&strings, &english_start()),
+            Screen::Settings,
+            &covered_facts(),
+            (&UserSettings::default(), None),
+        );
+    });
+    let title = strings.label("settings-title");
+    assert!(settings.texts().contains(&title), "settings: no title");
+    vec![("main", main), ("setup", step), ("settings", settings)]
+}
+
+/// Every shape `tree` painted, with the shapes inside a `Shape::Vec`.
+fn every_shape(tree: &Tree) -> Vec<&egui::Shape> {
+    fn walk<'s>(shape: &'s egui::Shape, into: &mut Vec<&'s egui::Shape>) {
+        if let egui::Shape::Vec(shapes) = shape {
+            shapes.iter().for_each(|shape| walk(shape, into));
+        }
+        into.push(shape);
+    }
+    let mut found = Vec::new();
+    tree.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+    found
+}
+
+/// The rects `tree` filled with `bg-layer-default` across the window's
+/// whole width.
+fn full_width_default_fills(tree: &Tree) -> Vec<Rect> {
+    let fill = crate::theme::tokens::palette(themed().theme())
+        .bg_layer_default
+        .color32();
+    every_shape(tree)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+            _ => None,
+        })
+        .filter(|rect| rect.left() <= 0.0 && rect.right() >= size::WINDOW_WIDTH)
+        .collect()
+}
+
+#[test]
+fn the_first_block_starts_at_the_bars_bottom() {
+    for (view, tree) in bar_views(System::Macos) {
+        let fills = full_width_default_fills(&tree);
+        assert!(fills.iter().any(|r| r.top() == 0.0), "{view}: no bar fill");
+        let first = fills
+            .iter()
+            .filter(|r| r.top() > 0.0)
+            .map(|r| r.top())
+            .fold(f32::INFINITY, f32::min);
+        assert_eq!(first, size::TOPBAR, "{view}: {fills:?}");
+    }
+}
+
+/// The colours `shape` paints with: its fill and its stroke.
+fn colours_of(shape: &egui::Shape) -> Vec<egui::Color32> {
+    use egui::epaint::ColorMode;
+    let solid = |mode: &ColorMode| match mode {
+        ColorMode::Solid(colour) => Some(*colour),
+        ColorMode::UV(_) => None,
+    };
+    match shape {
+        egui::Shape::LineSegment { stroke, .. } => vec![stroke.color],
+        egui::Shape::Rect(rect) => vec![rect.fill, rect.stroke.color],
+        egui::Shape::Path(path) => [Some(path.fill), solid(&path.stroke.color)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// However it is drawn (a segment, a rect, a path), nothing in the
+/// dividing line's colour spans the window's width at the bar's bottom.
+#[test]
+fn the_bar_paints_no_line_under_itself() {
+    let line = crate::theme::tokens::palette(themed().theme())
+        .stroke_neutral_muted
+        .color32();
+    for (view, tree) in bar_views(System::Macos) {
+        let lines: Vec<Rect> = every_shape(&tree)
+            .into_iter()
+            .filter(|shape| colours_of(shape).contains(&line))
+            .map(egui::Shape::visual_bounding_rect)
+            .filter(|r| r.left() <= 0.0 && r.right() >= size::WINDOW_WIDTH)
+            .filter(|r| r.top() <= size::TOPBAR + 1.0 && r.bottom() >= size::TOPBAR - 1.0)
+            .collect();
+        assert!(lines.is_empty(), "{view}: {lines:?}");
+    }
+}
+
+/// Two feathered fills that meet edge to edge over the grey base leave a
+/// hairline of it; the bar's fill reaches under the block, which covers it.
+#[test]
+fn the_bars_fill_reaches_under_its_bottom_edge() {
+    for (view, tree) in bar_views(System::Macos) {
+        let fills = full_width_default_fills(&tree);
+        let bar = fills.iter().find(|r| r.top() == 0.0);
+        let bar = bar.unwrap_or_else(|| panic!("{view}: no bar fill"));
+        assert_eq!(bar.bottom(), size::TOPBAR + 1.0, "{view}: {bar:?}");
+    }
+}
+
+// The block under the bar.
+
+/// The full-width `bg-layer-default` fill that starts at the bar's bottom.
+fn block_under_bar(tree: &Tree) -> Option<&egui::epaint::RectShape> {
+    let fill = crate::theme::tokens::palette(themed().theme())
+        .bg_layer_default
+        .color32();
+    every_shape(tree).into_iter().find_map(|shape| match shape {
+        egui::Shape::Rect(rect)
+            if rect.fill == fill
+                && rect.rect.top() == size::TOPBAR
+                && rect.rect.left() <= 0.0
+                && rect.rect.right() >= size::WINDOW_WIDTH =>
+        {
+            Some(rect)
+        }
+        _ => None,
+    })
+}
+
+/// The rig's window is `tokens::WINDOW_HEIGHT` high (`test_support::frame`).
+#[test]
+fn the_last_block_reaches_the_windows_bottom() {
+    for system in [System::Macos, System::Windows, System::Linux] {
+        for (view, tree) in bar_views(system) {
+            let block = block_under_bar(&tree);
+            let block = block.unwrap_or_else(|| panic!("{system:?} {view}: no block"));
+            let bottom = block.rect.bottom();
+            let rect = block.rect;
+            assert_eq!(bottom, tokens::WINDOW_HEIGHT, "{system:?} {view}: {rect:?}");
+        }
+    }
+}
+
+/// A block that reaches the window's bottom leaves the corners the
+/// window's rounded base leaves clear.
+#[test]
+fn the_block_keeps_the_windows_bottom_corners() {
+    for system in [System::Macos, System::Windows, System::Linux] {
+        let r = chrome::corner_radius(system) as u8;
+        let expected = egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: r,
+            se: r,
+        };
+        for (view, tree) in bar_views(system) {
+            let block = block_under_bar(&tree);
+            let block = block.unwrap_or_else(|| panic!("{system:?} {view}: no block"));
+            assert_eq!(block.corner_radius, expected, "{system:?} {view}");
+        }
+    }
+}
