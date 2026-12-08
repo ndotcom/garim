@@ -1,6 +1,6 @@
 # Release skeleton: tag v* -> check that the tag is the workspace's version
-# -> build per OS -> attach archives + checksums to a
-# draft GitHub Release. macOS is not archived: a job builds the UNSIGNED
+# -> build per OS, sign the update manifest -> attach archives, the signed
+# manifest and checksums to a draft GitHub Release. macOS is not archived: a job builds the UNSIGNED
 # disk image and the licence page, and the signed image is made from them on
 # the maintainer's Mac (ADR-0003, platform/macos/README.md "Release"). A
 # manual run builds and uploads artifacts and never publishes. Everything
@@ -10,12 +10,12 @@
 # a signed macOS .app with an embedded system extension; see
 # docs/adr/0003-direct-distribution.md and reports/*.md §6. Revisit if that changes.
 #
-# Secrets this workflow will eventually need (names are placeholders, decide
-# and document them in docs/release.md before adding them):
-#   - (none for macOS: it is signed and notarised on the maintainer's Mac)
-#   - Windows Authenticode certificate or Azure Trusted Signing credentials
-#   - minisign secret key for update-metadata signatures
-# No secret is referenced below yet.
+# What this workflow reads beyond its own token:
+#   - the update key of the environment `release`, in the job `sign` alone
+#     (ADR-0026; a test in garim-core's repo_conventions.rs holds it there)
+#   - nothing for macOS: it is signed and notarised on the maintainer's Mac
+#   - later, Windows Authenticode or Azure Trusted Signing credentials:
+#     decide and document them in docs/release.md before adding them
 name: Release
 
 on:
@@ -29,6 +29,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   # A tag that is not this workspace's version builds nothing and makes no
@@ -39,7 +40,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Runs on every run, so the script is exercised on this runner's awk
       # before a tag depends on it.
       - name: the workspace's version
@@ -71,13 +72,14 @@ jobs:
           - { os: windows-11-arm,   target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rustup itself, not an action by a moving ref (as uv and ruff do):
+      # the toolchain is rust-toolchain.toml's, installed first.
+      - run: rustup toolchain install
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Pinned: about.hbs is this version's default template (THIRD_PARTY.md).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-about@0.9.3
       - run: cargo build --release --locked --target ${{ matrix.target }} -p garim-app
@@ -121,7 +123,7 @@ jobs:
           bash scripts/package_asset_licences.sh dist
           cp "$bin" dist/
           (cd dist && tar czf "../$name.tar.gz" .)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.target }}
           path: "*.tar.gz"
@@ -140,7 +142,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # A tag that is not this workspace's version fails here instead of
       # building an image the release procedure would refuse later.
       - name: the tag is the workspace's version
@@ -160,12 +162,12 @@ jobs:
       # this Xcode.
       - run: sudo xcode-select --switch /Applications/Xcode_26.5.app
       - run: xcodebuild -version
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       # Pinned: about.hbs is this version's default template (THIRD_PARTY.md).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-about@0.9.3
       # Outside the checkout: release.sh refuses a checkout with untracked
@@ -178,19 +180,81 @@ jobs:
           platform/macos/scripts/release.sh --unsigned \
             --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" \
             --out "$RUNNER_TEMP/dmg"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: third-party-licenses
           path: ${{ runner.temp }}/THIRD_PARTY_LICENSES.html
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: garim-macos-arm64-unsigned-dmg
           path: ${{ runner.temp }}/dmg/*.dmg
           if-no-files-found: error
 
+  # Signs the update manifest (ADR-0026). The only job that names the
+  # environment `release` and its update key. No key: it fails, and nothing
+  # is published (Tauri's bundler fails when a public key is set and the
+  # private key is missing).
+  sign:
+    name: update manifest
+    needs: tag
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The file the app compiles in (garim-app's updater): the job verifies
+      # with the same bytes.
+      - name: the update key is in the repository
+        run: |
+          set -euo pipefail
+          test -s crates/garim-app/src/updater/keys/garim-update-1.pub || { echo "::error::no update key in the repository: nothing is signed, nothing is published"; exit 1; }
+      # The archive and its SHA-256 that ADR-0026 pins.
+      - name: minisign 2.0.0
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" \
+            https://github.com/jedisct1/minisign/releases/download/2.0.0/minisign-2.0.0-linux.tar.gz
+          echo "4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/minisign"
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign"
+      # released: the UTC day this job signs (as Tauri's and electron-builder's
+      # update files take the run's clock). min_reader: the first version a
+      # reader with keys can be; raised by hand with a format change. The key
+      # file lives only inside this step; the verify reads the file back the
+      # way the app splits it.
+      - name: write, sign and check garim-update.txt
+        env:
+          GARIM_UPDATE_KEY: ${{ secrets.GARIM_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign"
+          test -n "$GARIM_UPDATE_KEY" || { echo "::error::the update key's secret is empty"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/garim-update.key"
+          trap 'rm -f "$key"' EXIT
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 > garim-update.toml
+          printf 'untrusted comment: garim\n%s\n' "$GARIM_UPDATE_KEY" > "$key"
+          "$MINISIGN" -S -s "$key" -m garim-update.toml -t "garim-update $version"
+          rm -f "$key"
+          cat garim-update.toml.minisig garim-update.toml > garim-update.txt
+          test "$(wc -c < garim-update.txt)" -le 4096
+          head -n 4 garim-update.txt > check.minisig
+          tail -n +5 garim-update.txt > check.toml
+          cmp check.toml garim-update.toml
+          "$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-manifest
+          path: garim-update.txt
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, sign]
     # Only a tag's push may create a release; a manual run builds and
     # uploads artifacts and never publishes (a manual run started on a tag
     # ref does not publish either).
@@ -199,19 +263,24 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      # Only the archives: the licence page and the unsigned image are not
-      # archives and never reach the draft.
-      - uses: actions/download-artifact@v8
+      # The archives and the signed manifest: the licence page and the
+      # unsigned image never reach the draft.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: archive-*
           merge-multiple: true
+      # Before the sums, so SHA256SUMS lists it. The manifest carries its own
+      # signature; the app fetches it by name and does not read the sums,
+      # which are not signed.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-manifest
+          path: artifacts
       - name: Checksums
         run: (cd artifacts && sha256sum -- * > SHA256SUMS)
-      # TODO(update): minisign SHA256SUMS and the update manifest once the
-      # updater format is decided (ADR pending).
       - name: GitHub Release (draft)
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           generate_release_notes: true
