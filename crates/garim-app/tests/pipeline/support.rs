@@ -71,11 +71,33 @@ pub const PACED: Limits = Limits {
     output_limit: Duration::from_secs(60),
 };
 
-/// Watchdog tests: neutral frames come by themselves.
+/// Watchdog tests: neutral frames come by themselves. Under these limits
+/// the loop also times out for real every 50 ms while no frame comes, and
+/// a timeout's pair can replace a wanted pair still waiting for the output
+/// thread; a test that does not want those frames asks for
+/// [`FrameWait::Quiet`].
 pub const WATCHDOG: Limits = Limits {
     capture_timeout: Duration::from_millis(50),
     output_limit: Duration::from_millis(100),
 };
+
+/// How long the loop really waits for each camera frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameWait {
+    /// As the product: the capture timeout, through `Pipeline::start`
+    /// itself.
+    #[default]
+    Real,
+    /// [`QUIET_WAIT`]: no capture timeout comes unless the test publishes
+    /// one (`Harness::fail`). Read by [`Setup::start`] and its
+    /// `start_with_*` siblings only.
+    Quiet,
+}
+
+/// The wait of [`FrameWait::Quiet`]: `PACED`'s capture timeout, six times
+/// the guard. A test ends promptly all the same, since the harness closes
+/// the capture, which wakes the wait, before it stops the pipeline.
+pub const QUIET_WAIT: Duration = Duration::from_secs(30);
 
 pub fn size() -> FrameSize {
     FrameSize::new(WIDTH, HEIGHT).unwrap()
@@ -1286,6 +1308,8 @@ pub struct Setup {
     pub camera: Box<dyn FnOnce(&mut VirtualCamera) + Send>,
     pub settings: Settings,
     pub limits: Limits,
+    /// How long the loop really waits for each frame; `Real` by default.
+    pub frame_wait: FrameWait,
     /// The pipeline's frame size.
     pub size: FrameSize,
     /// Frames the virtual camera's ring keeps for the observer.
@@ -1342,6 +1366,7 @@ impl Default for Setup {
             camera: Box::new(|_| {}),
             settings: settings(FaceLostSetting::StrongBlur),
             limits: PACED,
+            frame_wait: FrameWait::Real,
             size: size(),
             ring: 64,
             capture_size: size(),
@@ -1530,21 +1555,41 @@ impl Setup {
             make_camera()
         };
         let (gate, gate_record) = scripted_gate(self.verdicts, &landmarker);
-        let mut pipeline = Pipeline::start(
-            receivers.remove(0),
-            self.size,
-            make_camera,
-            make_detector,
-            make_landmarker,
-            gate,
-            make_cover,
-            self.settings,
-            self.limits,
-            PolicyConfig::default(),
-            read_clock,
-            self.preview,
-        )
-        .unwrap();
+        let receiver = receivers.remove(0);
+        // `Real` goes through `Pipeline::start` itself, not the other entry
+        // with the same value, so a test under it starts the product's loop.
+        let started = match self.frame_wait {
+            FrameWait::Real => Pipeline::start(
+                receiver,
+                self.size,
+                make_camera,
+                make_detector,
+                make_landmarker,
+                gate,
+                make_cover,
+                self.settings,
+                self.limits,
+                PolicyConfig::default(),
+                read_clock,
+                self.preview,
+            ),
+            FrameWait::Quiet => Pipeline::start_with_frame_wait(
+                receiver,
+                self.size,
+                make_camera,
+                make_detector,
+                make_landmarker,
+                gate,
+                make_cover,
+                self.settings,
+                self.limits,
+                PolicyConfig::default(),
+                read_clock,
+                self.preview,
+                QUIET_WAIT,
+            ),
+        };
+        let mut pipeline = started.unwrap();
         let preview = pipeline.take_preview();
         if let Some(reader) = preview.as_ref().filter(|_| !self.preview_wanted_late) {
             reader.want(true);
@@ -1770,6 +1815,11 @@ impl Setup {
     /// where `camera` scripts it; only then do its signals and observer go
     /// into [`Feed::made`]. The preview's reader stays in the pipeline.
     pub fn start_loop(self) -> Result<(Pipeline, Feed), StageError> {
+        assert_eq!(
+            self.frame_wait,
+            FrameWait::Real,
+            "FrameWait::Quiet is read by Setup::start only"
+        );
         let detector = Probe::new(None);
         let make_detector = detector_factory(
             &detector,
