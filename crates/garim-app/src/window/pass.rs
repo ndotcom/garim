@@ -799,9 +799,9 @@ mod tests {
 
     // The guide's sentence.
 
-    /// A live loop that nobody reads: the tray rests, and the window shows
-    /// its picture's row.
-    fn resting() -> LoopView {
+    /// A live loop that nobody reads (a known count of none); the window
+    /// shows its picture's row.
+    fn nobody_reads() -> LoopView {
         LoopView {
             readers: ReaderCount::Known(0),
             ..running()
@@ -820,7 +820,7 @@ mod tests {
         let guide = Some(view_model::GUIDE_STRIP_ID);
         for shown in [false, true, false] {
             preview.set_guide(shown);
-            let output = preview.output(&resting(), Liveness::Live, false, Instant::now());
+            let output = preview.output(&nobody_reads(), Liveness::Live, false, Instant::now());
             assert_eq!(output.view.row, Row::FaceCovered, "{shown}");
             assert_eq!(output.facts.guide, shown);
             let strip = output.view.strip().map(view_model::Message::id);
@@ -858,7 +858,7 @@ mod tests {
                     composed_frames,
                     ..status()
                 }),
-                ..resting()
+                ..nobody_reads()
             };
             let now = start + since;
             let liveness = preview.settle(&view, (now, SystemTime::UNIX_EPOCH + since));

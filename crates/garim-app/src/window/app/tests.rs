@@ -245,9 +245,10 @@ impl LoopSignals for CountSignals {
 enum Found {
     /// No face.
     NoFaces,
-    /// One face, fixed in the frame's middle. The loop's style must ask
-    /// for no landmarks; `landmarker_asked` is set if a landmarker is ever
-    /// asked for all the same.
+    /// One face, fixed in the frame's middle. The mask hold is off in
+    /// these tests (`UserSettings::pipeline` sets `mask_hold: false`), so
+    /// no style asks for landmarks and the landmarker is never asked for;
+    /// `landmarker_asked` is set if it is all the same.
     OneFace { landmarker_asked: Arc<AtomicBool> },
 }
 
@@ -8293,10 +8294,11 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
     let count = Arc::new(Mutex::new(ReaderCount::Unknown));
     let owner = Arc::new(AtomicBool::new(false));
     let (camera, clock) = (CameraSlot::default(), Arc::new(AtomicU64::new(0)));
+    let asked = Arc::new(AtomicBool::new(false));
     let source = Box::new(Fed(
         ReadingSource {
             found: Found::OneFace {
-                landmarker_asked: Arc::new(AtomicBool::new(false)),
+                landmarker_asked: Arc::clone(&asked),
             },
             count: Arc::clone(&count),
             camera: Arc::clone(&camera),
@@ -8340,6 +8342,7 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
     *run.count.lock().expect("the count") = ReaderCount::Known(0);
     owner.store(true, Ordering::SeqCst);
     drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
 }
 
 /// [`run`] hands the window the guide its parts carry, after `App::new`,

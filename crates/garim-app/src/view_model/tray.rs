@@ -1349,6 +1349,21 @@ mod tests {
         }
     }
 
+    /// A setup step outranks the tray's resting: with a picture nobody reads
+    /// and the step shown, the tray says setup is needed.
+    #[test]
+    fn a_setup_step_outranks_nobody_reads() {
+        for (row, input) in pictures_nobody_reads() {
+            assert_eq!(window_row(&input), row, "premise");
+            for wanted in [false, true] {
+                let shown = tray_view(&input, wanted, STEP);
+                assert_eq!(shown.glyph, Glyph::MaskWithDot, "{row:?} {wanted}");
+                let setup = Message::plain(SETUP);
+                assert_eq!(shown.sentence, setup, "{row:?} {wanted}");
+            }
+        }
+    }
+
     /// A count that is not known never rests the tray by that rule (ui-spec
     /// section 3): a shown window with a covered picture gives the solid
     /// mask, each row its own glyph and badge.
@@ -1410,6 +1425,8 @@ mod tests {
             let before = tray_with_the_resting_rule(&input, wanted, None);
             if as_is_composed_with_no_picture_nobody_reads(&input) && shown != before {
                 assert_eq!(shown.glyph, Glyph::Camera, "{input:?} {wanted}");
+                let warning = Message::plain("state-strip-as-is-not-sent");
+                assert_eq!(shown.sentence, warning, "{input:?} {wanted}");
                 exempt += 1;
                 continue;
             }
