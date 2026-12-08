@@ -363,6 +363,10 @@ fn nothing_outside_the_crates_unit_tests_builds_the_products_handle() {
 
     let main = std::fs::read_to_string(crate_dir.join("src/main.rs")).unwrap();
     let (product, tests) = product_and_test_parts(&main);
+    assert!(
+        !tests.is_empty(),
+        "main.rs's test module was not found: the split looks for a line that is exactly #[cfg(test)]"
+    );
     assert_eq!(product.matches("UpdateHandle::new()").count(), 1);
     assert!(!names_update_handle(&tests), "main.rs's tests");
 }
