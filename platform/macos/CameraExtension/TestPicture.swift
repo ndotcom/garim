@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/// The synthetic picture the spike's camera extension sends: a dark grey
-/// field, a white vertical bar that moves `barStep` px per frame, and the
-/// low eight bits of the frame index as blocks along the bottom edge (bit 7
-/// leftmost; drawn last, so they win over the bar). No text, so the picture
-/// is checkable byte by byte; no allocation.
+/// The synthetic picture the spike's camera extension sent; `BlockCode`
+/// keeps its block geometry. A dark grey field, a white vertical bar that
+/// moves `barStep` px per frame, and the low eight bits of the frame index
+/// as blocks along the bottom edge (bit 7 leftmost; drawn last, so they win
+/// over the bar). No text, so the picture is checkable byte by byte; no
+/// allocation.
 ///
 /// Pixels are 32-bit BGRA; the colours are the pixel read as a little-endian
 /// `UInt32` (0xAARRGGBB).

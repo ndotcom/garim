@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The measurement modes of spike S1, part 2: feed the Garim Camera sink,
-// watch the client count, read the counters (README.md, "Feed and
-// measure"). Only Core Media I/O properties are read to find the device and
-// its sink; no stream of any other device is started, and no camera is
-// opened. The device lookup and the sink start follow the C API usage of
-// OBS's virtual camera output (obsproject/obs-studio@6b658101,
+// The measurement modes of spike S1, part 2: feed the Garim Camera sink and
+// watch the client count (README.md, "Feed and measure"). Only Core Media
+// I/O properties are read to find the device and its sink; no stream of any
+// other device is started, and no camera is opened. The device lookup and
+// the sink start follow the C API usage of OBS's virtual camera output
+// (obsproject/obs-studio@6b658101,
 // plugins/mac-virtualcam/src/obs-plugin/plugin-main.mm L370-445), except
 // that the sink is chosen by its direction, not by its place in the list.
 
@@ -36,7 +36,6 @@ private func fourCharCode(_ code: String) -> Int {
 }
 
 private let clientCountSelector = fourCharCode("gclc")
-private let countersSelector = fourCharCode("gsta")
 
 /// An array of object IDs (devices, streams); nil when a call fails.
 private func readObjectIDs(of object: CMIOObjectID, _ selector: Int) -> [CMIOObjectID]? {
@@ -434,16 +433,4 @@ func watchClients(seconds: Int?) -> Never {
         }
     }
     withExtendedLifetime(poller) { dispatchMain() }
-}
-
-// MARK: - Reading the counters
-
-/// Prints `gsta` (JSON) on stdout, so that it can be piped.
-func readCounters() -> Never {
-    let device = findGarimCamera()
-    report("reading gsta")
-    let (counters, status) = readString(of: device, countersSelector)
-    guard let counters else { failCall("reading gsta", status) }
-    print(counters)
-    finish(.completed)
 }
