@@ -303,3 +303,58 @@ entitlement (spike S1).
 - **Amendment, 2026-12-02: one portal call, for the system's colour scheme.** winit 0.30 reports no system theme on Linux, and the maintainer wants Garim to follow it. On the session bus the start-up check permitted, and only there, Garim asks the desktop portal once, at start, before the window opens: `org.freedesktop.portal.Settings.ReadOne("org.freedesktop.appearance", "color-scheme")` at `/org/freedesktop/portal/desktop` on `org.freedesktop.portal.Desktop`, and the deprecated `Read` only when the portal answers `UnknownMethod` (interface version 1; xdg-desktop-portal `data/org.freedesktop.portal.Settings.xml` at tag 1.20.0: `ReadOne` "was added in version 2"). After the bus's own handshake (authentication and `Hello`, as for the accessibility query; the call may start the portal by bus activation) it sends those two fixed strings and receives one unsigned number (0 no preference, 1 dark, 2 light; unknown values are treated as 0). Nothing of the user, the camera or the window is sent. The read is bounded; with no permitted session bus, on an error or a time-out the call is not made or its answer not used, and the window is light. No new dependency: `zbus`, as ADR-0007 already allows. The read is made before the window opens and the window waits for it, as Qt 6.8 reads the setting on its GUI thread before showing (the maintainer's choice of 2026-12-02 over opening light and switching on arrival, which Zed and dark-light do): measured in the Linux guest, 6 to 35 ms warm, about 1.5 s with a cold portal, once 4.3 s right after a heavy build. There is no `SettingChanged` subscription: a theme changed while Garim runs is followed at the next start (sctk-adwaita reads once; dark-light 3.0.0, Zed through ashpd and Qt 6.8 subscribe; a subscription would keep a second bus connection and an executor thread for the life of the process). This is the one portal call ADR-0010 allows so far; another needs its own amendment.
 - **Note, 2026-12-02: the Windows filter starts the host and reads one machine-wide value.** Garim Camera's DirectShow filter, which runs inside the programs that read the camera, starts Garim's host when a reader streams and no host runs (ADR-0012 item 2; ADR-0021, amendment "the filter starts the host"). That is a process start, not a channel: one fixed argument (`--started-by-camera`), no handle inherited, an environment built for the user and not taken from the reader, and nothing sent or received afterwards; it falls under the table's row for Garim's own helper or second instance, with nothing carried. What the start cannot hide is the parent: the host's parent process is the reader, so the reader's process id can be read by the host, and the host never looks at it (the virtual camera's row forbids anything that names a reader from crossing; nothing is passed, and this is not read). The filter also reads one value from the machine's registry, `HostPath` under `HKEY_LOCAL_MACHINE\SOFTWARE\Garim`, which only the installer writes: the host's own path, read to start it and used for nothing else. It accepts only a path on a fixed local disk, since a path on a network share would make the reader's process open a network connection.
 - Relates to ADR-0002, ADR-0007, ADR-0008. Amends invariant 3.
+
+## Amendment, 2026-12-08: the Windows setup program may fetch Microsoft's C++ runtime
+
+Approved by the maintainer on 2026-12-08, who asked for it ("런타임이 없으면
+자동으로 다운받아서 설치되게는 못해?") and then answered "응" to the exception
+with the conditions below. It is the second IP user after the update check,
+and it is not the app: the host, the filters and every crate stay as this
+ADR says.
+
+The Windows setup program (ADR-0027) may make ONE kind of request:
+
+- to Microsoft's documented address for the C++ runtime of the machine's
+  architecture (`https://aka.ms/vc14/vc_redist.x64.exe` or `.arm64.exe`,
+  which redirect within Microsoft's hosts), and to nothing else;
+- only when Setup's runtime check has failed;
+- only after the user pressed the button that says so, with the address
+  visible and a sentence that the software is Microsoft's under Microsoft's
+  terms; never in a silent run, which refuses with `runtime-missing` as
+  before;
+- sending nothing but the request itself (no identifier, no machine or user
+  data; the engine's user-agent string names Setup, and is made generic if
+  the engine allows);
+- the downloaded file is run (elevated, quietly) only when its Authenticode
+  signature verifies with Microsoft as the signer; otherwise it is deleted
+  and nothing is run;
+- any failure (offline, a proxy, a bad signature, a non-zero exit) falls
+  back to the sentence and the address, and changes nothing.
+
+Garim conveys nothing of Microsoft's by this: the user's machine fetches
+Microsoft's package from Microsoft, as when the user does it by hand.
+
+Precedent, read at the sources by the Windows lane on 2026-12-08:
+InnoDependencyInstaller (`DomGries/InnoDependencyInstaller` at 212f4ab9,
+`CodeDependencies.iss` L605-625) downloads the runtime through Inno Setup's
+download page and runs it; by default from fixed links with a SHA-256
+each, and in its opt-in mode from the same permalinks with no check.
+UniGetUI, VapourSynth and Power Tab Editor (GPL-3.0) use it with the
+permalink and an empty checksum. None of those read verifies Microsoft's
+signature; Garim does, since the file is run elevated. Where they
+disagree: the fixed link with a pinned hash is checked by the engine
+itself and needs no signature code, at the cost of a link and hash kept
+current by hand; Garim takes the documented permalink and the signature.
+
+Considered and not taken: carrying Microsoft's package inside Garim's
+installer (no network; Wireshark and ProtonVPN do it), because conveying
+Microsoft's binaries reopens the licence question the maintainer closed by
+choosing to ship none (ADR-0027); and showing only the address (the first
+installer's behaviour, which stays the fallback).
+
+Confirmation: a script-text test that the installer script holds exactly
+that address pair and one download call; a test of the refusal in a silent
+run; the signature check tested against an unsigned and a wrongly signed
+file; the hands-on rows (offline; a proxy; a standard user elevating).
+Built in its own change after the first installer; until then Setup opens
+no connection.
