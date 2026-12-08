@@ -116,15 +116,21 @@ function Get-AceProblem([string]$Ace, [bool]$Inheritance = $true) {
 }
 
 # Why the DACL part of an SDDL text (from $DaclAt, the index of D:) is not
-# acceptable, or '' (garim.iss, DaclProblem): a DACL (not
-# NO_ACCESS_CONTROL) with at least one entry and no double quote (a
-# condition's string; conditions are not read); with $Inheritance not
-# protected; every entry passes Get-AceProblem. Entries are found by their
-# parentheses, counting nested ones; a SACL part after the entries ends
-# the DACL.
+# acceptable, or '' (garim.iss, DaclProblem), in this order: the DACL's
+# flags (the text between D: and the first entry) are not
+# NO_ACCESS_CONTROL, nor protected when $Inheritance is set; no double
+# quote (a condition's string; conditions are not read); every entry
+# passes Get-AceProblem; the parentheses balance; there is at least one
+# entry. The flags come first so that a protected DACL is reported as
+# protected, whatever its entries. Entries are found by their parentheses,
+# counting nested ones; a SACL part after the entries ends the DACL.
 function Get-DaclProblem([string]$Sddl, [int]$DaclAt, [bool]$Inheritance) {
+    $flags = $Sddl.Substring($DaclAt + 2)
+    $firstEntry = $flags.IndexOf('(')
+    if ($firstEntry -ge 0) { $flags = $flags.Substring(0, $firstEntry) }
+    if ($flags.Contains('NO_ACCESS_CONTROL')) { return 'no DACL (NO_ACCESS_CONTROL): everyone has full access' }
+    if ($Inheritance -and $flags.Contains('P')) { return "protected DACL ($flags)" }
     if ($Sddl.Substring($DaclAt).Contains('"')) { return 'a conditional entry holds a string' }
-    $flags = ''
     $entries = 0
     $depth = 0
     $start = 0
@@ -141,14 +147,11 @@ function Get-DaclProblem([string]$Sddl, [int]$DaclAt, [bool]$Inheritance) {
                 $problem = Get-AceProblem $Sddl.Substring($start, $i - $start) $Inheritance
                 if ($problem) { return $problem }
             }
-        } elseif ($depth -eq 0) {
-            if ($entries -gt 0 -and $c -eq 'S' -and $i + 1 -lt $Sddl.Length -and $Sddl[$i + 1] -eq ':') { break }
-            if ($entries -eq 0) { $flags += $c }
+        } elseif ($depth -eq 0 -and $entries -gt 0 -and $c -eq 'S' -and $i + 1 -lt $Sddl.Length -and $Sddl[$i + 1] -eq ':') {
+            break
         }
     }
     if ($depth -ne 0) { return 'the DACL cannot be read' }
-    if ($flags.Contains('NO_ACCESS_CONTROL')) { return 'no DACL (NO_ACCESS_CONTROL): everyone has full access' }
-    if ($Inheritance -and $flags.Contains('P')) { return "protected DACL ($flags)" }
     if ($entries -eq 0) { return 'the DACL has no entries' }
     return ''
 }

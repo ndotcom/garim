@@ -346,26 +346,37 @@ begin
 end;
 
 // Why the DACL part of an SDDL text (from DaclAt, the position of D:) is
-// not acceptable, or ''. There must be a DACL (not NO_ACCESS_CONTROL,
-// which lets everyone do anything) with at least one entry, and no double
-// quote (a condition's string, which could hold parentheses; conditions
-// are not read). With Inheritance (Garim's directories) it must not be
-// protected (P among its flags, the text between D: and the first entry),
-// and AceProblem applies the inheritance rule too; without it (Program
-// Files, whose DACL is protected) only the rights are read. Entries are
-// found by their parentheses, counting nested ones (a condition holds
-// some).
+// not acceptable, or ''. In this order: the DACL's flags (the text between
+// D: and the first entry) must not be NO_ACCESS_CONTROL (no DACL: everyone
+// may do anything), nor, with Inheritance (Garim's directories), hold P
+// (protected); without Inheritance (Program Files, whose DACL is
+// protected) only the rights are read. Then no double quote (a
+// condition's string, which could hold parentheses; conditions are not
+// read). Then each entry (AceProblem), found by its parentheses, counting
+// nested ones (a condition holds some); then the parentheses must balance
+// and there must be at least one entry. The flags come first so that a
+// protected DACL is reported as protected, whatever its entries.
 function DaclProblem(const Sddl: String; DaclAt: Integer; Inheritance: Boolean): String;
 var
   I, Depth, Start, Entries: Integer;
   Flags: String;
 begin
   Result := '';
+  Flags := Copy(Sddl, DaclAt + 2, Length(Sddl));
+  if Pos('(', Flags) > 0 then
+    Flags := Copy(Flags, 1, Pos('(', Flags) - 1);
+  if Pos('NO_ACCESS_CONTROL', Flags) > 0 then begin
+    Result := 'there is no DACL, so everyone has full access';
+    Exit;
+  end;
+  if Inheritance and (Pos('P', Flags) > 0) then begin
+    Result := 'the DACL is protected';
+    Exit;
+  end;
   if Pos('"', Copy(Sddl, DaclAt, Length(Sddl))) > 0 then begin
     Result := 'a conditional entry holds a string';
     Exit;
   end;
-  Flags := '';
   Entries := 0;
   Depth := 0;
   Start := 0;
@@ -387,16 +398,11 @@ begin
         if Result <> '' then
           Exit;
       end;
-    end else if (Depth = 0) and (Entries = 0) then
-      Flags := Flags + Sddl[I];
+    end;
     I := I + 1;
   end;
   if Depth <> 0 then
     Result := 'the DACL cannot be read'
-  else if Pos('NO_ACCESS_CONTROL', Flags) > 0 then
-    Result := 'there is no DACL, so everyone has full access'
-  else if Inheritance and (Pos('P', Flags) > 0) then
-    Result := 'the DACL is protected'
   else if Entries = 0 then
     // Nobody could write it; it is not how a directory under Program
     // Files is made, and the copy would fail later with a vaguer error.
