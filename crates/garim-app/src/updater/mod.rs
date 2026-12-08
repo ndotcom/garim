@@ -293,12 +293,13 @@ impl UpdateHandle {
         let shared = Arc::clone(&self.shared);
         let job = Box::new(move || {
             let state = run_check(&shared);
-            tracing::info!("update check: {}", outcome(&state));
+            tracing::info!(outcome = outcome(&state), "update check finished");
             shared.set(state);
         });
         if (self.shared.spawn)(job).is_err() {
-            tracing::info!("update check: {:?}", FailureKind::Spawn);
-            self.shared.set(UpdateState::Failed(FailureKind::Spawn));
+            let state = UpdateState::Failed(FailureKind::Spawn);
+            tracing::info!(outcome = outcome(&state), "update check finished");
+            self.shared.set(state);
         }
     }
 
@@ -329,12 +330,29 @@ fn run_check(shared: &Shared) -> UpdateState {
     }
 }
 
-/// What the log says of a finished check: the outcome or the kind only.
-fn outcome(state: &UpdateState) -> String {
+/// What the log says of a finished check: the outcome or the kind only,
+/// as a fixed word (the app's log lines format no value's text).
+fn outcome(state: &UpdateState) -> &'static str {
     match state {
-        UpdateState::Newer { .. } => "newer release".to_owned(),
-        UpdateState::Failed(kind) => format!("{kind:?}"),
-        other => format!("{other:?}"),
+        UpdateState::Unavailable => "unavailable",
+        UpdateState::Idle => "idle",
+        UpdateState::Checking => "checking",
+        UpdateState::UpToDate => "up to date",
+        UpdateState::Newer { .. } => "newer release",
+        UpdateState::Failed(kind) => match kind {
+            FailureKind::Connect => "failed: connect",
+            FailureKind::Tls => "failed: tls",
+            FailureKind::Timeout => "failed: timeout",
+            FailureKind::Status => "failed: status",
+            FailureKind::Redirect => "failed: redirect",
+            FailureKind::TooLong => "failed: too long",
+            FailureKind::Malformed => "failed: malformed",
+            FailureKind::Signature => "failed: signature",
+            FailureKind::Format => "failed: format",
+            FailureKind::TooOldToRead => "failed: too old to read",
+            FailureKind::Panicked => "failed: panicked",
+            FailureKind::Spawn => "failed: spawn",
+        },
     }
 }
 
