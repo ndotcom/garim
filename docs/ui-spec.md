@@ -744,9 +744,11 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   see which site is asked.") Under it one result line, announced politely:
   while the check runs "새 버전을 확인하고 있어요…" ("Checking for
   updates…"), the button disabled, no cancel; then "최신 버전이에요"
-  ("You have the latest version"), or "새 버전 <x.y.z>이 나왔어요"
-  ("Version <x.y.z> is available") with the release's date in
-  parentheses as the signed file gives it, or "확인하지 못했어요" ("Could
+  ("You have the latest version"), or "새 버전이 나왔어요: <x.y.z>
+  (<date>)" ("A new version is available: <x.y.z> (<date>)"; the number
+  stands after the sentence, since a Korean particle on it would have to
+  change with the last digit; the date is the release's, as the signed
+  file gives it), or "확인하지 못했어요" ("Could
   not check"). With a newer version a link row appears in the form of
   the 홈페이지 row: "릴리스 페이지 열기" ("Open the releases page"), the
   destination shown at its end (`github.com/ndotcom/garim/releases`), so
