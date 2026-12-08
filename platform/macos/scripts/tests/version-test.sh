@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Tests for the bundles' one version source: Config/Version.cmake (what the
+# build reads) and scripts/workspace-version.sh (what check-bundle.sh reads)
+# both take `version` from the [workspace.package] table of a Cargo.toml.
+# Every manifest case runs through both, and a case fails when the two
+# disagree, so that the build and its check cannot drift apart.
+#
+# CMake runs on a throwaway project, `project(VersionTest LANGUAGES NONE)`,
+# with the default generator: no Xcode and no compiler, but CMake's real
+# cache, which the release and development cases depend on.
+#
+# usage: scripts/tests/version-test.sh     (macOS or Linux with cmake)
+# Prints "ok" or "FAIL" per case; exits 1 if any case failed.
+
+set -euo pipefail
+
+macos=$(cd "$(dirname "$0")/../.." && pwd)
+repository=$(cd "$macos/../.." && pwd)
+reader=$macos/scripts/workspace-version.sh
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/version-test.XXXXXX")
+cleanup() {
+    local final=$?
+    rm -r "$tmp" || true
+    exit "$final"
+}
+trap cleanup EXIT
+
+failures=0
+mkdir "$tmp/project" "$tmp/manifests" "$tmp/build" "$tmp/stubs"
+cat >"$tmp/project/CMakeLists.txt" <<EOF
+cmake_minimum_required(VERSION 3.28)
+project(VersionTest LANGUAGES NONE)
+include("$macos/Config/Version.cmake")
+message(STATUS "garim-version marketing=\${GARIM_MARKETING_VERSION} build=\${GARIM_BUILD_NUMBER}")
+EOF
+
+# configure <build dir> <manifest> [-D...]: $status, $out, and $marketing
+# and $build from the project's message (empty when it was not printed).
+configure() {
+    local line
+    status=0 marketing="" build=""
+    out=$(cmake -S "$tmp/project" -B "$1" -DGARIM_WORKSPACE_MANIFEST="$2" "${@:3}" 2>&1) || status=$?
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        if [[ $line =~ garim-version\ marketing=([^ ]*)\ build=(.*)$ ]]; then
+            marketing=${BASH_REMATCH[1]}
+            build=${BASH_REMATCH[2]}
+        fi
+    done <<<"$out"
+}
+
+# manifest <name> <printf format> [arguments...]: $tmp/manifests/<name>.toml.
+manifest() {
+    local name=$1
+    shift
+    # shellcheck disable=SC2059 # the format is the fixture's text
+    printf "$@" >"$tmp/manifests/$name.toml"
+    path=$tmp/manifests/$name.toml
+}
+
+# report <case> <ok 0|1> [detail]
+report() {
+    if (($2)); then
+        echo "ok   $1"
+    else
+        echo "FAIL $1${3:+ ($3)}"
+        failures=$((failures + 1))
+    fi
+}
+
+# parse_both <case> <manifest>: $by_cmake and $by_shell, each the version
+# read or "!refused".
+parse_both() {
+    local shell_status=0 value
+    configure "$tmp/build/$1" "$2" -DGARIM_BUILD_NUMBER=1
+    if ((status == 0)); then by_cmake=$marketing; else by_cmake='!refused'; fi
+    value=$("$reader" "$2" 2>/dev/null) || shell_status=$?
+    value=${value%$'\r'}
+    if ((shell_status == 0)); then by_shell=$value; else by_shell='!refused'; fi
+    # A refusal is exit 1; anything else (64, a missing script) is no answer.
+    if ((shell_status != 0 && shell_status != 1)); then by_shell="exit $shell_status"; fi
+}
+
+# both <case> <manifest> <want | !refused>: CMake and workspace-version.sh
+# must each give <want>.
+both() {
+    parse_both "$1" "$2"
+    ok=0
+    [[ $by_cmake == "$3" && $by_shell == "$3" ]] && ok=1
+    report "$1" $ok "wanted $3; cmake: $by_cmake; workspace-version.sh: $by_shell"
+}
+
+# ---- cases: both parsers --------------------------------------------------
+
+manifest plain '[workspace]\nmembers = ["crates/a"]\n\n[workspace.package]\nversion = "1.2.3"\nedition = "2024"\n'
+both reads_the_workspace_version "$path" 1.2.3
+
+manifest crlf '[workspace]\r\nmembers = []\r\n\r\n[workspace.package]\r\nversion = "1.2.3"\r\nedition = "2024"\r\n'
+both crlf_lines_read_the_same "$path" 1.2.3
+
+manifest bom '\357\273\277[workspace.package]\nversion = "0.1.0"\n'
+both a_bom_reads_the_same "$path" 0.1.0
+
+manifest non_ascii '[workspace.package]\n# 가림: the façade covers the face\nversion = "0.2.0"\n'
+both non_ascii_text_in_the_table_reads_the_same "$path" 0.2.0
+
+manifest header '[workspace]\n  [ workspace.package ]  # the shared version\n\tversion\t=  "2.0.0"   # bumped at a release\n'
+both a_header_with_spaces_and_a_comment_is_the_table "$path" 2.0.0
+
+manifest another '[package]\nname = "x"\nversion = "9.9.9"\n\n[workspace.package]\nedition = "2024"\nversion = "1.0.0"\n'
+both another_tables_version_before_it_is_ignored "$path" 1.0.0
+
+manifest commented '[workspace.package]\n# version = "9.9.9"\nversion = "1.0.0"\n'
+both a_commented_version_inside_the_table_is_ignored "$path" 1.0.0
+
+manifest after '[workspace.package]\nedition = "2024"\n\n[package]\nversion = "1.0.0"\n'
+both a_version_after_the_table_is_not_taken "$path" '!refused'
+
+manifest suffix '[workspace.package]\nversion = "1.0.0-beta.1"\n'
+both a_suffix_is_refused "$path" '!refused'
+manifest fourth '[workspace.package]\nversion = "1.0.0.1"\n'
+both a_fourth_part_is_refused "$path" '!refused'
+manifest two '[workspace.package]\nversion = "1.0"\n'
+both two_parts_are_refused "$path" '!refused'
+manifest zero '[workspace.package]\nversion = "01.0.0"\n'
+both a_leading_zero_is_refused "$path" '!refused'
+
+manifest missing '[workspace]\nmembers = []\n\n[package]\nversion = "1.0.0"\n'
+both a_missing_table_is_refused "$path" '!refused'
+
+manifest single "[workspace.package]\nversion = '1.0.0'\n"
+both a_single_quoted_value_is_refused "$path" '!refused'
+
+# CMake's file(STRINGS) returns a list, so a ';' would split a line; both
+# parsers refuse it anywhere, also after the table they read.
+manifest semicolon_header '[workspace.package]\nversion = "1.0.0"\n\n[a;b]\n'
+both "a_semicolon_on_a_header_or_version_line_is_refused (header)" "$path" '!refused'
+manifest semicolon_version '[workspace.package]\nversion = "1.0.0"\n\n[other]\nversion = "1;2"\n'
+both "a_semicolon_on_a_header_or_version_line_is_refused (version line)" "$path" '!refused'
+
+# awk takes an argument with '=' for a variable assignment and would then
+# read stdin; check-bundle.sh passes --workspace-manifest through as given.
+manifest 'v=1' '[workspace.package]\nversion = "1.0.0"\n'
+configure "$tmp/build/equals" "$path" -DGARIM_BUILD_NUMBER=1
+by_cmake='!refused'
+((status != 0)) || by_cmake=$marketing
+by_shell=$(cd "$tmp/manifests" && "$reader" v=1.toml </dev/null 2>/dev/null) || by_shell='!refused'
+ok=0
+[[ $by_cmake == 1.0.0 && $by_shell == 1.0.0 ]] && ok=1
+report a_relative_manifest_named_with_an_equals_sign_reads_the_same $ok \
+    "cmake: $by_cmake; workspace-version.sh: $by_shell"
+
+parse_both the_repository_manifest_reads_as_x_y_z "$repository/Cargo.toml"
+ok=0
+[[ $by_cmake == "$by_shell" && $by_cmake =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] && ok=1
+report the_repository_manifest_reads_as_x_y_z $ok "cmake: $by_cmake; workspace-version.sh: $by_shell"
+
+# ---- cases: workspace-version.sh only -------------------------------------
+
+manifest usage '[workspace.package]\nversion = "1.0.0"\n'
+s1=0 s2=0
+"$reader" >/dev/null 2>&1 || s1=$?
+"$reader" "$path" "$path" >/dev/null 2>&1 || s2=$?
+ok=0
+[[ $s1 == 64 && $s2 == 64 ]] && ok=1
+report no_argument_is_bad_usage $ok "no argument: exit $s1; two: exit $s2"
+
+s1=0 s2=0
+e1=$("$reader" "$tmp/manifests/absent.toml" 2>&1 >/dev/null) || s1=$?
+e2=$("$reader" "$tmp/manifests" 2>&1 >/dev/null) || s2=$?
+ok=0
+[[ $s1 == 1 && $s2 == 1 && $e1 == *'cannot be read'* && $e2 == *'cannot be read'* ]] && ok=1
+report an_unreadable_file_is_refused $ok "absent: exit $s1; a directory: exit $s2"
+
+# ---- cases: Version.cmake's build number ----------------------------------
+
+manifest release '[workspace.package]\nversion = "1.2.3"\n'
+release=$path
+manifest zeros '[workspace.package]\nversion = "0.0.0"\n'
+zeros=$path
+
+configure "$tmp/build/release" "$release" -DGARIM_RELEASE=ON
+ok=0
+[[ $status == 0 && $marketing == 1.2.3 && $build == 1.2.3 ]] && ok=1
+report release_makes_the_build_number_the_version $ok "status $status, $marketing/$build"
+
+configure "$tmp/build/release-zeros" "$zeros" -DGARIM_RELEASE=ON
+ok=0
+[[ $status == 0 && $marketing == 0.0.0 && $build == 0.0.0 ]] && ok=1
+report release_accepts_0_0_0 $ok "status $status, $marketing/$build"
+
+configure "$tmp/build/development" "$release" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER=42
+ok=0
+[[ $status == 0 && $marketing == 1.2.3 && $build == 42 ]] && ok=1
+report development_keeps_the_number_passed $ok "status $status, $marketing/$build"
+
+ok=1 detail=""
+for number in 7 7.1 7.1.2; do
+    configure "$tmp/build/development-$number" "$release" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER="$number"
+    [[ $status == 0 && $build == "$number" ]] || { ok=0 detail+=" $number: status $status, build '$build';"; }
+done
+report development_accepts_one_to_three_integers $ok "$detail"
+
+ok=1 detail=""
+for number in 1.2.3.4 1a ''; do
+    configure "$tmp/build/development-refused-${number:-empty}" "$release" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER="$number"
+    [[ $status != 0 ]] || { ok=0 detail+=" '$number' was accepted;"; }
+done
+report development_refuses_four_parts_letters_and_empty $ok "$detail"
+
+# A release configured over a build.sh directory would carry its cached number.
+configure "$tmp/build/stale" "$release" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER=5
+first=$status
+configure "$tmp/build/stale" "$release" -DGARIM_RELEASE=ON
+ok=0
+[[ $first == 0 && $status != 0 ]] && ok=1
+report release_over_a_cached_build_number_is_refused $ok "first status $first, then $status"
+
+# The release's build number is not cached, so a development configure in
+# the same directory needs its own number and keeps the one it is given.
+configure "$tmp/build/after-release" "$release" -DGARIM_RELEASE=ON
+first=$status
+configure "$tmp/build/after-release" "$release" -DGARIM_RELEASE=OFF
+second=$status
+configure "$tmp/build/after-release" "$release" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER=5
+ok=0
+[[ $first == 0 && $second != 0 && $status == 0 && $build == 5 ]] && ok=1
+report off_after_release_in_the_same_directory_does_not_inherit $ok \
+    "release $first, off without a number $second, off with 5: $status, build '$build'"
+
+# ---- cases: build.sh ------------------------------------------------------
+
+# Stand-ins that record their arguments, one per line, and do nothing else.
+for program in cmake xcodebuild; do
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >>"%s/%s.log"\n' "$tmp" "$program" >"$tmp/stubs/$program"
+    chmod +x "$tmp/stubs/$program"
+done
+status=0
+PATH="$tmp/stubs:$PATH" "$macos/scripts/build.sh" 7 >/dev/null 2>&1 || status=$?
+release_off=0 number=0
+: >>"$tmp/cmake.log"
+while IFS= read -r line; do
+    line=${line%$'\r'}
+    [[ $line != -DGARIM_RELEASE=OFF ]] || release_off=1
+    [[ $line != -DGARIM_BUILD_NUMBER=7 ]] || number=1
+done <"$tmp/cmake.log"
+ok=0
+[[ $status == 0 && $release_off == 1 && $number == 1 ]] && ok=1
+report build_sh_passes_release_off_explicitly $ok "status $status, release off $release_off, number $number"
+
+if ((failures)); then
+    echo "$failures case(s) failed"
+    exit 1
+fi
+echo "all cases passed"
