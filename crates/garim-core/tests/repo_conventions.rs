@@ -2276,7 +2276,8 @@ const NETWORK_ENTRY_POINTS: [(&str, &str); 4] = [
 
 /// What `clippy.toml`'s `text` is missing of [`NETWORK_ENTRY_POINTS`]: a
 /// path that is not a `path = "…"` value on a non-comment line inside its
-/// own table (from `<table> = [` to the next line starting with `]`).
+/// own table (from `<table> = [` to the next line whose first non-blank
+/// character is `]`).
 /// CRLF reads as LF.
 fn clippy_network_problems(text: &str) -> Vec<String> {
     let lines: Vec<String> = text
@@ -2287,11 +2288,11 @@ fn clippy_network_problems(text: &str) -> Vec<String> {
     NETWORK_ENTRY_POINTS
         .iter()
         .filter(|(table, path)| {
-            !block(&lines, &format!("{table} = ["), |l| l.starts_with(']'))
-                .iter()
-                .any(|l| {
-                    !l.trim_start().starts_with('#') && l.contains(&format!("path = \"{path}\""))
-                })
+            !block(&lines, &format!("{table} = ["), |l| {
+                l.trim_start().starts_with(']')
+            })
+            .iter()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains(&format!("path = \"{path}\"")))
         })
         .map(|(table, path)| format!("{path} is not in {table}"))
         .collect()
@@ -2313,6 +2314,21 @@ fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Err
         &format!("disallowed-types = [\n{entry}\n"),
     );
     let missing = format!("{method} is not in disallowed-methods");
+    // Every closing bracket indented (TOML allows it) and a socket type moved
+    // into `disallowed-methods`: a table must still end at its own bracket.
+    let socket = real
+        .lines()
+        .find(|l| l.contains("path = \"std::net::UdpSocket\""))
+        .unwrap_or_default()
+        .to_owned();
+    let indented = real
+        .replace(&format!("{socket}\n"), "")
+        .replace("\n]\n", "\n  ]\n")
+        .replace(
+            "disallowed-methods = [\n",
+            &format!("disallowed-methods = [\n{socket}\n"),
+        );
+    let socket_missing = "std::net::UdpSocket is not in disallowed-types".to_owned();
     let cases = [
         (real.clone(), None),
         (real.replace(&entry, &format!("# {entry}")), Some(&missing)),
@@ -2321,6 +2337,7 @@ fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Err
             Some(&missing),
         ),
         (moved, Some(&missing)),
+        (indented, Some(&socket_missing)),
     ];
     for (text, problem) in cases {
         for text in [text.clone(), text.replace('\n', "\r\n")] {
@@ -2336,7 +2353,9 @@ fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Err
 
 /// The product lines of the source at `path` that name a name lookup; a
 /// test file is not read. Comment lines are dropped by `product_lines`; a
-/// comment after code on the same line is read.
+/// comment after code on the same line is read. The system's own lookup
+/// is caught only as `getaddrinfo` or `GetAddrInfo`; one spelled otherwise
+/// is review's.
 fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {
     if is_test_module_file(path) {
         return Vec::new();
@@ -2344,9 +2363,15 @@ fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {
     product_lines(text)
         .into_iter()
         .filter(|line| {
-            ["to_socket_addrs", "ToSocketAddrs", "lookup_host"]
-                .iter()
-                .any(|word| line.contains(word))
+            [
+                "to_socket_addrs",
+                "ToSocketAddrs",
+                "lookup_host",
+                "getaddrinfo",
+                "GetAddrInfo",
+            ]
+            .iter()
+            .any(|word| line.contains(word))
         })
         .map(|line| format!("{path}: {line}"))
         .collect()
@@ -2354,7 +2379,9 @@ fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {
 
 /// No workspace member's product code looks up a name: the lint in
 /// `clippy.toml` holds the same door by type; this holds it by text, for a
-/// call form the lint might not see.
+/// call form the lint might not see. `fuzz/` is a separate workspace that
+/// is not shipped and is not read here (`cargo lint --workspace` does not
+/// reach it either).
 #[test]
 fn no_product_line_looks_up_a_name() -> Result<(), Box<dyn std::error::Error>> {
     let forms = [
@@ -2365,6 +2392,8 @@ fn no_product_line_looks_up_a_name() -> Result<(), Box<dyn std::error::Error>> {
         "let _ = <&str as ToSocketAddrs>::to_socket_addrs(&s);",
         "fn f<A: ToSocketAddrs>(a: A) { let _ = a.to_socket_addrs(); }",
         "let _: Vec<_> = v.iter().map(ToSocketAddrs::to_socket_addrs).collect();",
+        "let r = unsafe { libc::getaddrinfo(node, service, &hints, &mut res) };",
+        "let r = unsafe { GetAddrInfoW(node, service, &hints, &mut res) };",
     ];
     for ending in ["\n", "\r\n"] {
         for form in forms {
