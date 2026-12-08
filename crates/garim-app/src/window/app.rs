@@ -118,6 +118,7 @@ use crate::view_model::{
 use crate::window::about_view::{self, AboutAction, UpdateLook, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
+use crate::window::help_view::{self, help_view};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::settings_view::{
@@ -598,6 +599,7 @@ fn tray_labels(strings: &Strings) -> TrayLabels {
     TrayLabels {
         open: strings.label("tray-open"),
         settings: strings.label("tray-settings"),
+        help: strings.label("tray-help"),
         quit: strings.label("tray-quit"),
     }
 }
@@ -650,6 +652,8 @@ enum Screen {
     Settings,
     /// About, reached from Settings.
     About,
+    /// Help, reached from the main screen's Help button and the tray.
+    Help,
 }
 
 impl Screen {
@@ -657,7 +661,7 @@ impl Screen {
     fn back(self) -> Option<Screen> {
         match self {
             Screen::Main => None,
-            Screen::Settings => Some(Screen::Main),
+            Screen::Settings | Screen::Help => Some(Screen::Main),
             Screen::About => Some(Screen::Settings),
         }
     }
@@ -1158,6 +1162,9 @@ impl App {
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
+        if bar.help_clicked && self.refusal.is_none() {
+            self.set_screen(ui.ctx(), Screen::Help);
+        }
         shown
     }
 
@@ -1374,7 +1381,9 @@ impl App {
                     self.driver_shown = false;
                     self.draw_main(ui, now, reported);
                 }
-                (Screen::Settings | Screen::About, _) => self.draw_sub(ui, now.0),
+                (Screen::Settings | Screen::About | Screen::Help, _) => {
+                    self.draw_sub(ui, now.0);
+                }
             }
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
@@ -1428,6 +1437,9 @@ impl App {
         }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
+        }
+        if bar.help_clicked && self.refusal.is_none() {
+            self.set_screen(ui.ctx(), Screen::Help);
         }
         if !self.dialog_open() {
             if step_output.primary_clicked {
@@ -1505,7 +1517,7 @@ impl App {
         }
     }
 
-    /// A drawn pass of Settings or About at `now`, which towards the keeper
+    /// A drawn pass of Settings, About or Help at `now`, which towards the keeper
     /// is a hidden window's: the first such pass after the main screen
     /// ends the window's demand, and every pass paints from the facts with
     /// no picture. The tray is told those facts with the window asking for
@@ -1665,8 +1677,8 @@ impl App {
 
     /// Whether the window asks for a loop: exactly when it shows the main
     /// screen with no setup step and is shown, which is when its passes
-    /// renew the keeper's lease. Settings, About and a setup step ask for
-    /// none.
+    /// renew the keeper's lease. Settings, About, Help and a setup step ask
+    /// for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
         self.screen == Screen::Main
             && self.setup().is_none()
@@ -1744,6 +1756,7 @@ impl App {
             match event {
                 TrayEvent::Open => self.show_on(ctx, Screen::Main),
                 TrayEvent::Settings => self.show_on(ctx, Screen::Settings),
+                TrayEvent::Help => self.show_on(ctx, Screen::Help),
                 TrayEvent::Quit => self.quit_from_tray(ctx, now),
             }
         }
@@ -2175,6 +2188,7 @@ fn paint_sub(
     chrome::frame(ui, system);
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
+        Screen::Help => help_view::TITLE_ID,
         Screen::About | Screen::Main => about_view::TITLE_ID,
     };
     let title = strings.label(title_id);
@@ -2202,6 +2216,11 @@ fn paint_sub(
                     SettingsOutput::default(),
                     about_view(ui, strings, system, warning.as_deref(), update),
                 ),
+                // Help returns nothing: it opens no address and asks nothing.
+                Screen::Help => {
+                    help_view(ui, strings, warning.as_deref());
+                    (SettingsOutput::default(), None)
+                }
                 Screen::Main => (SettingsOutput::default(), None),
             }
         })

@@ -45,9 +45,11 @@ const EN_ABOUT: &str = include_str!("../../../i18n/en/about.ftl");
 const KO_ABOUT: &str = include_str!("../../../i18n/ko/about.ftl");
 const EN_SETUP: &str = include_str!("../../../i18n/en/setup.ftl");
 const KO_SETUP: &str = include_str!("../../../i18n/ko/setup.ftl");
+const EN_HELP: &str = include_str!("../../../i18n/en/help.ftl");
+const KO_HELP: &str = include_str!("../../../i18n/ko/help.ftl");
 
 /// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 8] = [
+const EN_FILES: [&str; 9] = [
     EN_STATE,
     EN_START,
     EN_WINDOW,
@@ -56,8 +58,9 @@ const EN_FILES: [&str; 8] = [
     EN_SETTINGS,
     EN_ABOUT,
     EN_SETUP,
+    EN_HELP,
 ];
-const KO_FILES: [&str; 8] = [
+const KO_FILES: [&str; 9] = [
     KO_STATE,
     KO_START,
     KO_WINDOW,
@@ -66,6 +69,7 @@ const KO_FILES: [&str; 8] = [
     KO_SETTINGS,
     KO_ABOUT,
     KO_SETUP,
+    KO_HELP,
 ];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
@@ -76,6 +80,7 @@ const KO_FILES: [&str; 8] = [
 pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-open",
     "tray-settings",
+    "tray-help",
     "tray-quit",
     "tray-quit-refused",
     "tray-quit-refused-no-app",
@@ -407,13 +412,14 @@ mod tests {
     use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
+    use crate::window::help_view::HELP_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 16] = [
+    const FILES: [(&str, &str, &[&str]); 18] = [
         ("en/state", EN_STATE, STATE_IDS),
         ("ko/state", KO_STATE, STATE_IDS),
         ("en/start", EN_START, START_IDS),
@@ -430,6 +436,8 @@ mod tests {
         ("ko/about", KO_ABOUT, ABOUT_IDS),
         ("en/setup", EN_SETUP, SETUP_IDS),
         ("ko/setup", KO_SETUP, SETUP_IDS),
+        ("en/help", EN_HELP, HELP_IDS),
+        ("ko/help", KO_HELP, HELP_IDS),
     ];
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -597,7 +605,13 @@ mod tests {
     }
 
     #[test]
+    fn every_help_id_exists_in_en_and_ko() {
+        assert_every_id_exists(HELP_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
+        assert_eq!(ids_in(EN_HELP), ids_in(KO_HELP));
         assert_eq!(ids_in(EN_SETUP), ids_in(KO_SETUP));
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
         assert_eq!(ids_in(EN_START), ids_in(KO_START));
@@ -850,7 +864,8 @@ mod tests {
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
             let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
             let ids = ids.chain(SETTINGS_IDS).chain(SETTINGS_NAME_IDS);
-            for id in ids.chain(ABOUT_IDS).chain(SETUP_IDS) {
+            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS);
+            for id in ids.chain(HELP_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -945,6 +960,7 @@ mod tests {
         );
         // ui-spec section 5's menu items.
         assert_eq!(korean.label("tray-open"), "가림 열기");
+        assert_eq!(korean.label("tray-help"), "도움말");
         assert_eq!(korean.label("tray-quit"), "가림 종료");
     }
 
@@ -1281,6 +1297,228 @@ mod tests {
         }
     }
 
+    /// The draft mark every Help message carries, in both languages: the
+    /// Korean is not the maintainer's own text either.
+    const HELP_DRAFT: &str = "# draft (help): not yet confirmed by the maintainer";
+
+    /// Every Help message is a draft in both locales, the mark on the line
+    /// directly above it. Read by lines from text with either line ending,
+    /// so a CRLF checkout reads the same.
+    #[test]
+    fn the_help_strings_are_drafts_in_both_locales() {
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_HELP), ("ko", KO_HELP)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                for id in HELP_IDS {
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(mark, Some(HELP_DRAFT), "{tag} {id} {ending:?}");
+                }
+            }
+        }
+    }
+
+    /// The bar's Help button and the tray's Help item are marked as their
+    /// neighbours are: `window-help` a draft in both languages, as
+    /// `window-settings`; `tray-help` a draft in English and, as
+    /// `tray-settings`, not in Korean, whose 도움말 is ui-spec section 5's.
+    #[test]
+    fn the_help_button_and_item_are_marked_as_their_neighbours() {
+        for source in [EN_WINDOW, KO_WINDOW] {
+            assert!(marked_draft(source, "window-help"));
+            assert!(marked_draft(source, "window-settings"));
+        }
+        assert!(marked_draft(EN_TRAY, "tray-help"));
+        assert!(!marked_draft(KO_TRAY, "tray-help"));
+        assert!(!marked_draft(KO_TRAY, "tray-settings"));
+        assert_eq!(Strings::new(Locale::Ko).label("window-help"), "도움말");
+        assert_eq!(Strings::new(Locale::En).label("window-help"), "Help");
+        assert_eq!(Strings::new(Locale::En).label("tray-help"), "Help");
+    }
+
+    /// Help's text, character for character, in Korean and English.
+    #[test]
+    fn the_help_text_is_the_designs() {
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in HELP_TEXT {
+            assert_eq!(korean.label(id), ko, "ko {id}");
+            assert_eq!(english.label(id), en, "en {id}");
+        }
+        let listed: BTreeSet<&str> = HELP_TEXT.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(listed, HELP_IDS.iter().copied().collect());
+    }
+
+    const HELP_TEXT: [(&str, &str, &str); 21] = [
+        ("help-title", "도움말", "Help"),
+        (
+            "help-choose-title",
+            "Garim Camera 고르기",
+            "Choosing Garim Camera",
+        ),
+        (
+            "help-choose-1",
+            "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요.",
+            "Choose Garim Camera in your meeting app's camera settings.",
+        ),
+        (
+            "help-choose-2",
+            "브라우저에서 하는 회의라면, 사이트나 브라우저가 어떤 카메라를 쓸지 물을 때 Garim Camera를 고르면 돼요.",
+            "In a meeting in a browser, choose Garim Camera when the site or the browser asks which camera to use.",
+        ),
+        (
+            "help-missing-title",
+            "목록에 Garim Camera가 없어요",
+            "Garim Camera is not in the list",
+        ),
+        (
+            "help-missing-1",
+            "회의 앱을 완전히 껐다가 다시 열어 주세요.",
+            "Quit the meeting app completely and open it again.",
+        ),
+        (
+            "help-grey-title",
+            "상대방에게 회색 화면만 보여요",
+            "Others see only a grey picture",
+        ),
+        (
+            "help-grey-1",
+            "가림이 보낼 수 있는 화면이 없으면 Garim Camera로 회색 화면이 나가요.",
+            "When Garim has no picture it can send, Garim Camera sends a grey one.",
+        ),
+        (
+            "help-grey-2",
+            "가림이 실행 중인지 보고, 가림 창을 열어 지금 상태를 확인해 주세요.",
+            "Check that Garim is running, then open its window and read the state it shows.",
+        ),
+        (
+            "help-blurred-title",
+            "화면 전체가 흐려요",
+            "The whole picture is blurred",
+        ),
+        (
+            "help-blurred-1",
+            "화면 전체가 흐리다면 가림이 얼굴을 못 찾은 거예요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요.",
+            "If the whole picture is blurred, Garim did not find your face. Face the screen and light your face.",
+        ),
+        (
+            "help-blurred-2",
+            "얼굴을 못 찾을 때 무엇을 보여 줄지는 설정의 '영상에서 얼굴을 못 찾을 때'에서 바꿀 수 있어요.",
+            "What is shown when no face is found can be changed in Settings, under \"When no face is found\".",
+        ),
+        (
+            "help-bare-title",
+            "얼굴이 그대로 보여요",
+            "My face shows as it is",
+        ),
+        (
+            "help-bare-1",
+            "회의 앱이 Garim Camera가 아닌 다른 카메라를 쓰고 있을 수 있어요. 회의 앱의 카메라 설정을 확인해 주세요.",
+            "The meeting app may be using a camera other than Garim Camera. Check its camera settings.",
+        ),
+        (
+            "help-bare-2",
+            "설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 화면이 가려지지 않고 그대로 나가요.",
+            "If \"Show as is\" is chosen in Settings, the picture goes out uncovered while no face is found.",
+        ),
+        (
+            "help-show-title",
+            "일부러 얼굴을 보여 주려면",
+            "Showing my face on purpose",
+        ),
+        (
+            "help-show-1",
+            "회의 앱에서 원래 쓰던 카메라를 고르면 돼요.",
+            "Choose your usual camera in the meeting app.",
+        ),
+        ("help-stop-title", "영상을 끄려면", "Stopping video"),
+        (
+            "help-stop-1",
+            "회의 앱에 있는 비디오 끄기 버튼을 눌러 주세요.",
+            "Use the meeting app's own stop-video button.",
+        ),
+        (
+            "help-exam-title",
+            "시험 감독 프로그램",
+            "Exam and proctoring software",
+        ),
+        (
+            "help-exam-1",
+            "시험 감독 프로그램은 가상 카메라를 받아들이지 않을 수 있고, 가상 카메라를 쓰는 것을 규정 위반으로 볼 수도 있어요. 그런 프로그램에서 가림이 동작한다고 보장하지는 않아요.",
+            "Exam and proctoring software may refuse virtual cameras, and may treat using one as breaking its rules. Garim does not promise to work with such software.",
+        ),
+    ];
+
+    /// The labels Help quotes are the Settings strings they name, in each
+    /// language: 영상에서 얼굴을 못 찾을 때 (the group) and 그대로 보여주기
+    /// (its option). The Korean quotes with `'`, the English with `"`.
+    #[test]
+    fn the_quoted_settings_labels_in_help_are_the_settings_strings() {
+        for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
+            let strings = Strings::new(locale);
+            for (help, settings) in [
+                ("help-blurred-2", "settings-face-lost"),
+                ("help-bare-2", "settings-face-lost-as-is"),
+            ] {
+                let text = strings.label(help);
+                let quoted: Vec<&str> = text.split(quote).collect();
+                assert_eq!(quoted.len(), 3, "{locale:?} {help}: {text}");
+                assert_eq!(quoted[1], strings.label(settings), "{locale:?} {help}");
+            }
+        }
+    }
+
+    /// Wording rule (`privacy-invariants.md`): Garim "covers" faces and
+    /// never claims anonymity, protection or privacy. Help, in both
+    /// languages, holds none of these words: English as whole words, Korean
+    /// as parts of words.
+    #[test]
+    fn help_ftl_has_no_forbidden_wording() {
+        const ENGLISH: [&str; 18] = [
+            "anonymous",
+            "anonymity",
+            "protect",
+            "protection",
+            "protected",
+            "privacy",
+            "private",
+            "identity",
+            "safe",
+            "safely",
+            "safety",
+            "secure",
+            "security",
+            "secret",
+            "hide",
+            "hides",
+            "hidden",
+            "untraceable",
+        ];
+        const KOREAN: [&str; 8] = [
+            "익명",
+            "보호",
+            "프라이버시",
+            "개인정보",
+            "신원",
+            "안전",
+            "숨기",
+            "감시",
+        ];
+        for source in [EN_HELP, KO_HELP] {
+            let text = source.replace("\r\n", "\n");
+            for line in text.lines().filter(|line| scanned_id(line).is_some()) {
+                let lower = line.to_lowercase();
+                let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+                for word in ENGLISH {
+                    assert!(!words.contains(&word), "{word}: {line}");
+                }
+                for part in KOREAN {
+                    assert!(!line.contains(part), "{part}: {line}");
+                }
+            }
+        }
+    }
+
     /// ui-spec section 4's row "Garim Camera cannot be fed": the Korean is
     /// the accepted text, the English a draft.
     #[test]
@@ -1583,6 +1821,17 @@ mod tests {
         let pseudo = Strings::new(Locale::Pseudo);
         let english = Strings::new(Locale::En);
         for id in CONTROLS_IDS {
+            let source = english.label(id);
+            assert_ne!(source, *id, "{id} is missing in en");
+            assert_one_pseudo_unit(id, &pseudo.label(id), &source);
+        }
+    }
+
+    #[test]
+    fn every_help_string_is_pseudo_localised_as_one_unit() {
+        let pseudo = Strings::new(Locale::Pseudo);
+        let english = Strings::new(Locale::En);
+        for id in HELP_IDS {
             let source = english.label(id);
             assert_ne!(source, *id, "{id} is missing in en");
             assert_one_pseudo_unit(id, &pseudo.label(id), &source);

@@ -338,9 +338,9 @@ fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook, presses: u64) 
 }
 
 /// `.row`'s padding: 12 above and below, 16 at the sides.
-const ROW: Margin = Margin::symmetric(space::X4 as i8, space::X3 as i8);
+pub(crate) const ROW: Margin = Margin::symmetric(space::X4 as i8, space::X3 as i8);
 /// `.list-header`'s padding: 16 above and at the sides, 8 below.
-const HEADER: Margin = Margin {
+pub(crate) const HEADER: Margin = Margin {
     left: space::X4 as i8,
     right: space::X4 as i8,
     top: space::X4 as i8,
@@ -350,7 +350,7 @@ const HEADER: Margin = Margin {
 const DETAIL_GAP: f32 = 2.0;
 
 /// `add` inside `margin`, as wide as the list.
-fn padded(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn padded(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
@@ -361,7 +361,7 @@ fn padded(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui)) {
 /// stock label would be, but with a heading's node whose name is the text:
 /// egui gives a stock label's text as its value, and AccessKit names a
 /// node from its value only for the label role.
-fn header(ui: &mut Ui, label: &str) {
+pub(crate) fn header(ui: &mut Ui, label: &str) {
     padded(ui, HEADER, |ui| {
         let width = ui.available_width();
         let wrap = TextWrapMode::Wrap;
@@ -375,7 +375,7 @@ fn header(ui: &mut Ui, label: &str) {
 
 /// `label` in `token`'s style, wrapped to the list's width, in
 /// `fg-neutral`, or `fg-neutral-muted` when `muted`; not selectable.
-fn text(ui: &mut Ui, label: &str, token: &TextToken, muted: bool) {
+pub(crate) fn text(ui: &mut Ui, label: &str, token: &TextToken, muted: bool) {
     let palette = tokens::palette(ui.ctx().theme());
     let colour = if muted {
         palette.fg_neutral_muted
