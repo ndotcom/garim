@@ -1375,6 +1375,11 @@ end;
 // runtime-missing and downgrade (a machine that will be refused anyway is
 // not first sent to install Microsoft's runtime). The in-use probe, which
 // waits, is not asked: what holds a file can change before the install.
+// Refusal checks runtime-missing before downgrade, so a machine with a
+// newer Garim AND no runtime (rare: a newer Garim was installed with the
+// runtime, which was removed since) is refused with runtime-missing and
+// Microsoft's address, without the page, and would be refused for the
+// downgrade at the next run.
 function RuntimePageWanted: Boolean;
 var
   Token, Installed: String;
@@ -1457,28 +1462,39 @@ end;
 // The removal right after Microsoft's installer has ended: something
 // (Microsoft's bundle finishing, a scanner) can hold the file for moments
 // after the exit (seen on Windows 11 ARM64 in two runs of four), so a held
-// file gets about a second (DelayDeleteFile: four tries, 250 ms apart,
-// SetupLdrAndSetup.InstFunc.pas L251-266 at tag is-6_7_1) before the later
-// removals (Next, the end of Setup) are left to it.
+// file gets DelayDeleteFile's 13 tries before the later removals (Next,
+// the end of Setup) are left to it. 13 is the count Inno Setup itself uses
+// for a file in use (at tag is-6_7_1: Setup.Uninstall.pas L273 and L458,
+// Setup.DownloadFileFunc.pas L433, each DelayDeleteFile(..., 13, 50, 250)).
+// The script's DelayDeleteFile waits 250 ms before every retry
+// (Setup.ScriptFunc.pas L950 passes 250, 250 to the delays that
+// SetupLdrAndSetup.InstFunc.pas L251-266 takes as parameters), so this
+// is about three seconds on the wizard's thread, while the page still
+// says that Microsoft's installer is running and its buttons are off.
 procedure RemoveRunDirAfterInstaller;
 begin
   RemoveRunDir;
   if RunDir = '' then
     Exit;
-  DelayDeleteFile(RunDirFile, 4);
+  DelayDeleteFile(RunDirFile, 13);
   RemoveRunDir;
 end;
 
 // The last removal, when Setup ends: RemoveRunDir; if the file is still
-// held, a few delayed tries of the file (DelayDeleteFile, 250 ms apart,
-// SetupLdrAndSetup.InstFunc.pas L251-266 at tag is-6_7_1), then the
-// directory again; if it still stands, the file and then the directory are
-// marked for deletion at the next restart. That is how Inno Setup's own
-// uninstaller handles a file in use (Setup.UninstallLog.pas L625-642 and
-// L273-283: RestartReplace with an empty second name, which becomes
-// MoveFileEx with no new name and MOVEFILE_DELAY_UNTIL_REBOOT,
-// Setup.RedirFunc.pas L414-417 and Setup.InstFunc.pas L228-248; then the
-// directory the same way). Microsoft, "MoveFileExW": "If lpExistingFileName
+// held, DelayDeleteFile's 13 tries of the file (about three seconds, as in
+// RemoveRunDirAfterInstaller), then the directory again; if it still
+// stands, the file and then the directory are marked for deletion at the
+// next restart. Inno Setup's own uninstaller does the same for a file in
+// use (at tag is-6_7_1): it marks the file with RestartReplace and an
+// empty second name (Setup.UninstallLog.pas L625-642), and later the
+// file's directory with MoveFileEx, no new name and
+// MOVEFILE_DELAY_UNTIL_REBOOT (LoggedRestartDeleteDir,
+// Setup.UninstallLog.pas L273-283). The script's RestartReplace calls
+// MoveFileEx with MOVEFILE_DELAY_UNTIL_REBOOT and MOVEFILE_REPLACE_EXISTING
+// (Setup.InstFunc.pas L228-248), and an empty second name becomes no new
+// name (Setup.RedirFunc.pas L414-417), so it marks a file or a directory
+// for deletion; MOVEFILE_REPLACE_EXISTING has nothing to replace then.
+// Microsoft, "MoveFileExW": "If lpExistingFileName
 // refers to a directory, the system removes the directory at restart only
 // if the directory is empty"; the file is registered first. This needs an
 // administrator, which Setup is.
@@ -1956,15 +1972,16 @@ end;
 // install"; 1641 "The installer has initiated a restart"; 1638 "Another
 // version of this product is already installed"; 1618 "Another
 // installation is already in progress"; 1602 "The user canceled
-// installation". Whatever the code, Setup goes on only when the runtime
-// check passes.
+// installation". The runtime check decides, whatever the code: present is
+// done (with the restart sentence after 3010 or 1641), missing is
+// another try after 1618 or 1602 and a failure otherwise.
 function RuntimeOutcome(ExitCode: Integer; Installed: Boolean): String;
 begin
   if Installed and ((ExitCode = 3010) or (ExitCode = 1641)) then
     Result := 'done-restart'
-  else if Installed and ((ExitCode = 0) or (ExitCode = 1638)) then
+  else if Installed then
     Result := 'done'
-  else if not Installed and ((ExitCode = 1618) or (ExitCode = 1602)) then
+  else if (ExitCode = 1618) or (ExitCode = 1602) then
     Result := 'again'
   else
     Result := 'failed';

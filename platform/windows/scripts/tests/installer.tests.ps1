@@ -1707,7 +1707,6 @@ function Invoke-FullRun {
     $noCached = "no VC_redist.$Arch.exe of $($required.Major).$($required.Minor) or later under $cache; the real package is checked by hand on a test machine"
     if (-not $newest) {
         Skip-Test 'the_rule_accepts_a_microsoft_redistributable_on_this_machine' $noCached
-        Skip-Test 'the_rule_refuses_a_microsoft_root_signer_of_another_name' $noCached
     } else {
         Invoke-Test 'the_rule_accepts_a_microsoft_redistributable_on_this_machine' {
             Say "  $($newest.File), version $($newest.Version), signed by $(Get-SignerName $newest.File)"
@@ -1716,10 +1715,23 @@ function Invoke-FullRun {
             Assert-RuntimeLine $result '^garim-runtime-signature: ok$'
             Assert-RuntimeLine $result '^garim-runtime-identity: ok$'
         }
-        # The same file, with the test build's ExpectedSigner naming someone
-        # else: the chain passes, the name does not.
+    }
+
+    # A Microsoft redistributable with the test build's ExpectedSigner
+    # naming someone else: the chain passes, the name does not. The name is
+    # checked before the version resource (RuntimeIsMicrosofts), so a
+    # package of any architecture serves when this one's is not cached.
+    $signerCase = $newest
+    if (-not $signerCase) {
+        $signerCase = @(@('x64', 'x86', 'arm64') | Where-Object { $_ -ne $Arch } | ForEach-Object { Find-CachedRedistributable $_ } |
+                Where-Object { $_ }) | Select-Object -First 1
+    }
+    if (-not $signerCase) {
+        Skip-Test 'the_rule_refuses_a_microsoft_root_signer_of_another_name' "no VC_redist of $($required.Major).$($required.Minor) or later of any architecture under $cache"
+    } else {
         Invoke-Test 'the_rule_refuses_a_microsoft_root_signer_of_another_name' {
-            $result = Invoke-VerifyOnly $newest.File @{ ExpectedSigner = 'Not Microsoft' }
+            Say "  $($signerCase.File), version $($signerCase.Version)"
+            $result = Invoke-VerifyOnly $signerCase.File @{ ExpectedSigner = 'Not Microsoft' }
             Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$'
         }
     }
@@ -1950,10 +1962,14 @@ function Invoke-FullRun {
         if ((Get-RuntimePageDecision $run) -ne 'not-offered') { throw 'the page would be offered to a run that will refuse the directory' }
     }
 
-    # A release build reads none of the test values.
+    # A release build does not read VerifyOnly: with it set, it installs and
+    # logs no copy and no test line. (A silent release run with the runtime
+    # present never reaches the signer check, so ExpectedSigner cannot be
+    # proven here; the script-text test
+    # the_test_hook_values_are_read_only_in_test_builds holds every test
+    # value, ExpectedSigner among them, to test builds.)
     Invoke-Test 'a_release_build_reads_no_verify_only' {
         Set-Value '64' 'SOFTWARE\GarimTest' 'VerifyOnly' $unsigned 'String'
-        Set-Value '64' 'SOFTWARE\GarimTest' 'ExpectedSigner' 'Not Microsoft' 'String'
         $run = Invoke-Setup $release.Setup
         Assert-ExitCode 0 $run
         Assert-LogLacks $run.Log 'garim-runtime-copy'
@@ -1968,7 +1984,7 @@ function Invoke-FullRun {
         $rows = @(
             @(0, $true, 'done'), @(3010, $true, 'done-restart'), @(1641, $true, 'done-restart'), @(1638, $true, 'done'),
             @(1618, $false, 'again'), @(1602, $false, 'again'), @(1638, $false, 'failed'), @(1603, $false, 'failed'),
-            @(0, $false, 'failed'), @(1618, $true, 'failed'))
+            @(0, $false, 'failed'), @(1618, $true, 'done'), @(1602, $true, 'done'), @(1603, $true, 'done'))
         foreach ($row in $rows) {
             Remove-Key '32' $TestRuntimePrefix
             Remove-Key '64' $TestRuntimePrefix

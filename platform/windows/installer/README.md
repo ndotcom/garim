@@ -182,10 +182,10 @@ Install), and a success code without it does not.
 
 | Exit code | The page says |
 | --- | --- |
-| 0, or 1638 (another version is already installed) | The runtime is installed; press Install. |
-| 3010 (a restart is needed), 1641 | The same, and restart Windows before you open Garim. Setup restarts nothing. |
-| 1618 (another installation is running), 1602 (Microsoft's window was closed) | Wait and press the button again: the same verified copy is run again, with no second download. |
-| any other, or the runtime check fails after any code | The automatic way did not work: install the runtime from the address, then press Install. The button stays off. Install still goes on if the runtime is there by then. |
+| any code but 3010 and 1641, with the runtime check passing | The runtime is installed; press Install. |
+| 3010 (a restart is needed) or 1641, with the runtime check passing | The same, and restart Windows before you open Garim. Setup restarts nothing. |
+| 1618 (another installation is running) or 1602 (Microsoft's window was closed), with the runtime check failing | Wait and press the button again: the same verified copy is run again, with no second download. |
+| any other, with the runtime check failing | The automatic way did not work: install the runtime from the address, then press Install. The button stays off. Install still goes on if the runtime is there by then. |
 
 Any failure (offline, a proxy, a file that is not Microsoft's, a non-zero
 exit) leaves the page as it was, with the address and a line saying so.
@@ -198,7 +198,9 @@ Windows' Installed apps removes it.
 ended (kept only after 1618 or 1602, for the next press); if the file is
 still held at that moment, as it was for a moment after the installer's
 exit in two runs of four on Windows 11 ARM64, a moment later (Setup tries
-again for about a second), and otherwise at the latest when Setup goes
+again for about three seconds, 13 tries, the count Inno Setup itself uses
+for a file in use, while the page still says Microsoft's installer is
+running), and otherwise at the latest when Setup goes
 on or ends, Cancel and the close box included. A removal that succeeds
 after one that failed logs `garim-runtime-copy: the run directory is
 removed`. A removal that fails (another program holds the file open:
@@ -376,10 +378,21 @@ and exits with 1.
 - A machine whose Microsoft C++ runtime wrote no registry key (installed by a
   means other than Microsoft's package) is refused until Microsoft's package
   is installed.
-- On Windows on ARM the `arm64` runtime key is required. A key does not
-  prove that its own architecture's package is installed: on Windows 11
-  ARM64 build 26300 (one machine, 2026-12-08) Microsoft's x64 package had
-  written the `arm64` key, and the Arm64 package writes the `x64` key too.
+- On Windows on ARM the `arm64` runtime key is required, and it is enough
+  whichever package wrote it. Measured on Windows 11 ARM64 build 26300
+  (2026-12-08, runtime 14.52.37029; one version, one machine): Microsoft's
+  x64 package alone installs the same runtime files into System32 as the
+  Arm64 package (`vcruntime140.dll`, `msvcp140.dll`, `msvcp140_1.dll`, of
+  machine type 0xAA64) and writes the `arm64` key; with only it Setup's
+  check passes and the installed ARM64 `onnxruntime.dll` loads; with
+  neither package the load fails with error 126. Microsoft's page
+  (learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist):
+  "The X64 Redistributable package contains both ARM64 and X64 binaries."
+- A machine with a newer Garim installed AND no runtime (rare: the newer
+  Garim was installed with the runtime, and the runtime was removed since)
+  is refused with `runtime-missing` and Microsoft's address, without the
+  runtime page, since Setup checks the runtime before the version; once the
+  runtime is there, the next run is refused with `downgrade`.
 - A first install that fails removes Garim Camera's registration from a
   registry view only when it names this installation's filter; a
   registration naming another file (one a developer made with

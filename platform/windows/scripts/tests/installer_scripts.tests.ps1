@@ -957,9 +957,10 @@ Test-Case 'the_press_always_leaves_the_page_usable' {
     # A removal that succeeds after a failed one says so, so a log never
     # ends on a failure for a directory that is gone.
     Assert-True ($remove -ccontains "Log('garim-runtime-copy: the run directory is removed');") 'a later removal is logged'
-    # Right after Microsoft's installer: a second chance of about a second.
+    # Right after Microsoft's installer: the engine's own 13 tries for a
+    # file in use, then the directory again.
     $after = Get-IssFunction $lines 'procedure RemoveRunDirAfterInstaller;'
-    Assert-Equal 'RemoveRunDir;|DelayDeleteFile(RunDirFile, 4);|RemoveRunDir;' `
+    Assert-Equal 'RemoveRunDir;|DelayDeleteFile(RunDirFile, 13);|RemoveRunDir;' `
         (@($after | Where-Object { $_ -match '^(RemoveRunDir|DelayDeleteFile)' }) -join '|') 'RemoveRunDirAfterInstaller'
     $installs = Get-IssFunction $lines 'procedure InstallVerifiedRuntime;'
     Assert-Equal 2 @($installs | Where-Object { $_ -ceq 'RemoveRunDirAfterInstaller;' }).Count 'both endings after the installer get the second chance'
