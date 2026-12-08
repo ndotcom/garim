@@ -1244,6 +1244,75 @@ mod tests {
         assert!(body.contains(expected), "{body}");
     }
 
+    /// Where `pattern` occurs in the code of every `.rs` file under `src`,
+    /// as the file's path from `src` (with `/`) and the count. Read by lines
+    /// (so a CRLF checkout reads as LF), with everything after `//` dropped
+    /// (doc comments `///` and `//!` too). An occurrence counts when no
+    /// identifier character comes before it, nor after it when `pattern`
+    /// ends in one, so a name never matches inside a longer name.
+    fn occurrences_in_src(pattern: &str) -> std::collections::BTreeMap<String, usize> {
+        let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let open_end = pattern.chars().next_back().is_some_and(identifier);
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![src.clone()];
+        let mut counts = std::collections::BTreeMap::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            let count: usize = text
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .map(|code| {
+                    code.match_indices(pattern)
+                        .filter(|&(at, _)| {
+                            let before = code[..at].chars().next_back();
+                            let after = code[at + pattern.len()..].chars().next();
+                            !before.is_some_and(identifier)
+                                && !(open_end && after.is_some_and(identifier))
+                        })
+                        .count()
+                })
+                .sum();
+            if count > 0 {
+                let relative = path.strip_prefix(&src).unwrap();
+                let parts: Vec<_> = relative.iter().map(|p| p.to_string_lossy()).collect();
+                counts.insert(parts.join("/"), count);
+            }
+        }
+        counts
+    }
+
+    /// Every load of ONNX Runtime goes through the function that narrows
+    /// where its imports are searched: that function is defined in `harden`
+    /// and handed to the vision crate in one place, `loaded_runtime`, the
+    /// one call of the entry that takes it; the entry without it is never
+    /// called. The names are assembled with `concat!` so this test's own
+    /// text does not count.
+    #[test]
+    fn the_import_search_function_is_named_only_in_harden_and_once_in_loaded_runtime() {
+        let narrowing = occurrences_in_src(concat!("narrow_library", "_import_search"));
+        assert_eq!(
+            narrowing.get("pipeline/yunet.rs"),
+            Some(&1),
+            "{narrowing:?}"
+        );
+        assert!(narrowing.contains_key("harden.rs"), "{narrowing:?}");
+        assert_eq!(narrowing.len(), 2, "{narrowing:?}");
+        let with_hook = occurrences_in_src(concat!("onnx_runtime", "_before_load"));
+        let once_in_loaded_runtime = [(String::from("pipeline/yunet.rs"), 1)];
+        assert_eq!(with_hook, once_in_loaded_runtime.into(), "{with_hook:?}");
+        let without_hook = occurrences_in_src(concat!("onnx_runtime", "("));
+        assert!(without_hook.is_empty(), "{without_hook:?}");
+    }
+
     #[test]
     fn the_systems_scheme_becomes_the_windows_fallback_theme() {
         use garim_app::platform::Scheme;

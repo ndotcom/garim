@@ -14,15 +14,18 @@
 //! (`calculator_graph.h` L216-217); `docs/roadmap.md`, section 9, P2.2a.
 //!
 //! ONNX Runtime is initialised only through
-//! [`garim_vision::runtime::onnx_runtime`] (ADR-0007). A failure logs a
-//! kind chosen here, never an error's text: that text may hold the
-//! installation's path, which under a home directory contains the user's
-//! name, or another library's words.
+//! [`garim_vision::runtime::onnx_runtime_before_load`] (ADR-0007), which
+//! first hands the library's path to `harden`'s function that loads it
+//! with its own imports searched only beside it and in the system
+//! directory (Windows; a no-op elsewhere). A failure logs a kind chosen
+//! here, and for that step the system's error code, never an error's text:
+//! that text may hold the installation's path, which under a home
+//! directory contains the user's name, or another library's words.
 
 use std::path::{Path, PathBuf};
 
 use garim_core::{Frame, Recovery, Stage, StageError};
-use garim_vision::runtime::{OnnxRuntime, RuntimeError, onnx_runtime};
+use garim_vision::runtime::{OnnxRuntime, RuntimeError};
 use garim_vision::{Detection, DetectionRule, DetectorLoadError, YunetDetector};
 use sha2::{Digest, Sha256};
 
@@ -90,18 +93,29 @@ pub fn yunet_factory(
 /// # Errors
 ///
 /// `fatal`, the caller's stage, for every [`RuntimeError`], after logging
-/// its kind (and the switch's name for `TelemetrySwitch`), never its text.
+/// its kind (and the switch's name for `TelemetrySwitch`, the system's
+/// error code for a `BeforeLoad` that has one), never its text.
 pub(super) fn loaded_runtime(
     library: &Path,
     fatal: StageError,
 ) -> Result<&'static OnnxRuntime, StageError> {
-    onnx_runtime(library).map_err(|error| {
+    garim_vision::runtime::onnx_runtime_before_load(
+        library,
+        crate::harden::narrow_library_import_search,
+    )
+    .map_err(|error| {
         let variable = match &error {
             RuntimeError::TelemetrySwitch { variable } => Some(*variable),
             _ => None,
         };
+        // 126: a module not found (the library or one of its imports);
+        // 193: a file for another architecture. A refused path has none.
+        let code = match &error {
+            RuntimeError::BeforeLoad { source, .. } => source.raw_os_error(),
+            _ => None,
+        };
         let kind = runtime_failure_kind(&error);
-        tracing::error!(kind, variable, "ONNX Runtime could not be loaded");
+        tracing::error!(kind, variable, code, "ONNX Runtime could not be loaded");
         load_failed(&error, fatal)
     })
 }
@@ -154,6 +168,7 @@ fn load_failed(error: &RuntimeError, fatal: StageError) -> StageError {
         RuntimeError::RelativePath(_)
         | RuntimeError::Missing(_)
         | RuntimeError::Load { .. }
+        | RuntimeError::BeforeLoad { .. }
         | RuntimeError::Environment(_)
         | RuntimeError::TelemetrySwitch { .. } => fatal,
     }
@@ -168,6 +183,7 @@ fn runtime_failure_kind(error: &RuntimeError) -> &'static str {
         RuntimeError::RelativePath(_) => "relative-path",
         RuntimeError::Missing(_) => "missing",
         RuntimeError::Load { .. } => "load",
+        RuntimeError::BeforeLoad { .. } => "before-load",
         RuntimeError::Environment(_) => "environment",
         RuntimeError::TelemetrySwitch { .. } => "telemetry-switch",
     }
@@ -217,6 +233,23 @@ mod tests {
         for error in errors {
             assert_eq!(load_failed(&error, DETECT_FATAL), EXPECTED, "{error:?}");
         }
+    }
+
+    fn before_load_failure() -> RuntimeError {
+        RuntimeError::BeforeLoad {
+            path: PathBuf::from(r"C:\Users\someone\onnxruntime.dll"),
+            source: std::io::Error::from_raw_os_error(126),
+        }
+    }
+
+    #[test]
+    fn a_before_load_failure_is_the_fatal_detect_error() {
+        assert_eq!(load_failed(&before_load_failure(), DETECT_FATAL), EXPECTED);
+    }
+
+    #[test]
+    fn the_before_load_kind_is_logged_as_before_load() {
+        assert_eq!(runtime_failure_kind(&before_load_failure()), "before-load");
     }
 
     #[test]
