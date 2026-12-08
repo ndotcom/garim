@@ -176,7 +176,10 @@ fn an_unplugged_camera_is_neutral_on_the_next_send_without_the_watchdog() {
 
 #[test]
 fn a_capture_timeout_sends_neutral() {
+    // The capture timeout must expire for real here. Frame 2 waits in the
+    // detector while pair 1 is sent, so no timeout's pair can replace it.
     let mut harness = Setup {
+        detect: script(held_frames),
         limits: Limits {
             capture_timeout: Duration::from_millis(50),
             output_limit: Duration::from_secs(60),
@@ -184,10 +187,12 @@ fn a_capture_timeout_sends_neutral() {
         ..Setup::default()
     }
     .start();
-    harness.deliver(1, 0);
-    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
-    // Nothing more is delivered: the camera's silence times out.
-    assert!(is_neutral(&harness.next()));
+    hold_frame_one(&mut harness);
+    harness.detector.release();
+    // Nothing more is delivered: after frame 2 (which a timeout's pair may
+    // replace) the camera's silence times out.
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) != Some(2));
+    assert!(is_neutral(&sent), "{sent:?}");
     let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
     assert_ne!(status.inference, InferenceState::Unavailable);
 }
@@ -215,6 +220,104 @@ fn the_status_counts_the_capture_timeouts_handed_over() {
     assert!(handle.status().capture_timeouts >= seen);
 }
 
+/// A loop started through `Pipeline::start` with the product's limits
+/// (`source.rs`'s `LIMITS`, copied: 167 ms and 333 ms) waits for its frames
+/// no longer than its capture timeout, so a camera that goes silent becomes
+/// a capture timeout. Only the harness's guard bounds the wait: this shows
+/// the timeout comes, not that it comes at 167 ms.
+#[test]
+fn the_products_loop_times_out_a_silent_camera() {
+    let mut harness = Setup {
+        limits: Limits {
+            capture_timeout: Duration::from_millis(167),
+            output_limit: Duration::from_millis(333),
+        },
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.wait_status(|status| status.capture_timeouts >= 1);
+}
+
+/// Under `WATCHDOG` with `FrameWait::Quiet`, no capture timeout comes by
+/// itself. Real time is shown to have passed by the output thread's own
+/// frames: its refresh is 45 ms, and a resend and then the hold's end (at
+/// least one more refresh) come after the inference thread began to wait,
+/// more than the 50 ms capture timeout in all.
+#[test]
+fn a_quiet_loop_makes_no_capture_timeout() {
+    let mut harness = Setup {
+        limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    let (sent, resent) = harness.next_resent();
+    assert!(resent, "{sent:?}");
+    harness.set_clock(1001);
+    harness.skip_sent();
+    expect_hold_ended(&mut harness);
+    let status = harness.status_now();
+    assert_eq!(status.capture_timeouts, 0);
+    assert_ne!(status.inference, InferenceState::Stopped);
+}
+
+/// Face A in frames 1 and 2, then a capture timeout (`fire`), then face B
+/// in frame 3, held in the detector until frame 4 is there so that no
+/// timeout's pair can replace frame 3's: frame 3 as sent.
+fn frame_three_after_a_timeout(frame_wait: FrameWait, fire: impl FnOnce(&mut Harness)) -> Sent {
+    let mut harness = Setup {
+        detect: script(|n| match n {
+            1 | 2 => one(face_a()),
+            _ => Step::Hold([Some(face_b()), None]),
+        }),
+        limits: Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        },
+        frame_wait,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.detector.wait_frame(1);
+    harness.deliver(2, 100);
+    harness.detector.wait_frame(2);
+    // Every timeout before frame 2 was counted before its detection began.
+    let before = harness.status_now().capture_timeouts;
+    fire(&mut harness);
+    harness.wait_status(|status| status.capture_timeouts > before);
+    // A waited timeout's capture time is the clock's, still frame 2's, so
+    // frame 3 at 200 is inside the grace period either way.
+    harness.deliver(3, 200);
+    harness.detector.wait_held(1);
+    harness.deliver(4, 210);
+    harness.detector.release();
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(3));
+    // `Holding` while face A is remembered, `Covered` once it is forgotten.
+    assert_eq!(bare_pixels(&sent, 3, face_b()), 0, "{sent:?}");
+    sent
+}
+
+/// A capture timeout the test publishes (`Harness::fail`) is not one the
+/// loop waited for: the publisher starts a new capture generation, which
+/// forgets the faces the policy remembered, while a waited timeout keeps
+/// them. So a test that fires its timeout by hand must not depend on that.
+#[test]
+fn a_published_timeout_starts_afresh_and_a_waited_one_keeps_what_it_remembered() {
+    let waited = frame_three_after_a_timeout(FrameWait::Real, |_| {});
+    assert_eq!(bare_pixels(&waited, 3, face_a()), 0, "face A was forgotten");
+    let published = frame_three_after_a_timeout(FrameWait::Quiet, |harness| harness.fail(TIMEOUT));
+    assert_eq!(
+        bare_pixels(&published, 3, face_a()),
+        144,
+        "face A was remembered"
+    );
+}
+
 /// Finds face A once in every frame but frame `crowded`, where it finds
 /// one face more than the tracker takes, so the tracker refuses that frame,
 /// and says on `seen` that it got there.
@@ -222,6 +325,22 @@ struct Crowd {
     crowded: u32,
     seen: mpsc::Sender<()>,
     out: Vec<Detection>,
+}
+
+/// [`Crowd`], with frames 3 and 4 waiting at a gate each first.
+struct GatedCrowd {
+    crowd: Crowd,
+    gates: [Gate; 2],
+}
+
+impl Detect for GatedCrowd {
+    fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+        let n = frame.row(0).and_then(frame_number).unwrap_or(0);
+        if let Some(gate) = n.checked_sub(3).and_then(|k| self.gates.get(k as usize)) {
+            gate.wait();
+        }
+        self.crowd.detect(frame)
+    }
 }
 
 impl Detect for Crowd {
@@ -245,18 +364,22 @@ fn a_capture_timeout_keeps_the_neutral_window_of_a_refused_frame() {
     // Catches a timeout that resets the policy: the window would end and
     // frame 3's face be covered at once.
     let (seen, refused) = mpsc::channel();
+    let gates = [Gate::default(), Gate::default()];
+    let held = gates.clone();
     let make = move || {
-        Ok(Crowd {
-            crowded: 2,
-            seen: seen.clone(),
-            out: Vec::with_capacity(garim_core::CoverPolicy::MAX_FACES + 1),
+        Ok(GatedCrowd {
+            crowd: Crowd {
+                crowded: 2,
+                seen: seen.clone(),
+                out: Vec::with_capacity(garim_core::CoverPolicy::MAX_FACES + 1),
+            },
+            gates: held.clone(),
         })
     };
     let mut harness = Setup {
-        // Long enough that a timeout's pair cannot replace frame 3's in the
-        // mailbox unless the output thread stalls a quarter of a second. The
-        // window itself is in scripted capture time, so this value moves it
-        // not at all.
+        // Real timeouts, which keep the generation, are what the test waits
+        // for after frame 2. The window itself is in scripted capture time,
+        // so this value moves it not at all.
         limits: Limits {
             capture_timeout: Duration::from_millis(250),
             output_limit: Duration::from_secs(60),
@@ -277,12 +400,17 @@ fn a_capture_timeout_keeps_the_neutral_window_of_a_refused_frame() {
     for _ in 0..3 {
         harness.next_matching(|sent| sent.fallback.is_none() && is_neutral(sent));
     }
-    // The same generation, inside the window.
+    // The same generation, inside the window. Frame 4 waits in the
+    // detector while pair 3 is sent, so no timeout's pair can replace it.
     harness.deliver(3, 300);
+    gates[0].wait_entered();
+    harness.deliver(4, 310);
+    gates[0].open();
     let sent = harness.next_matching(|sent| {
         sent.fallback == Some(Fallback::NeutralPolicy) || frame_number(&sent.bytes) == Some(3)
     });
     assert!(is_neutral(&sent), "{sent:?}");
+    gates[1].open();
 }
 
 #[test]
@@ -448,6 +576,7 @@ fn a_gap_between_two_sent_pairs_is_counted_in_its_bucket() {
             }
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -469,6 +598,7 @@ fn a_gap_between_two_sent_pairs_is_counted_in_its_bucket() {
 fn an_open_gap_is_counted_at_stop() {
     let mut harness = Setup {
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -560,6 +690,7 @@ fn a_no_person_plan_is_not_reused_after_the_inference_timeout() {
         }),
         settings: settings(FaceLostSetting::ShowAsIs),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -591,6 +722,7 @@ fn a_panic_in_inference_sends_neutral_and_the_detector_is_rebuilt() {
     let mut harness = Setup {
         detect: script(|n| if n == 2 { Step::Panic } else { one(face_a()) }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -1893,6 +2025,7 @@ fn the_preview_of_a_timeout_is_the_neutral_frame() {
             }
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..previewed()
     }
     .start();
@@ -2092,11 +2225,15 @@ fn a_capture_error_stands_across_the_timeouts_that_follow() {
 
 #[test]
 fn a_camera_frame_clears_the_standing_capture_error() {
-    let mut harness = standing_not_found(Setup::default());
-    harness.deliver(1, 0);
-    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
-    assert!(covered(&sent, 1, face_a()));
-    // Timeouts follow the frame and must not bring the error back.
+    // Real timeouts are the point here. Frame 2 waits in the detector
+    // while pair 1 is sent, so no timeout's pair can replace it.
+    let mut harness = standing_not_found(Setup {
+        detect: script(held_frames),
+        ..Setup::default()
+    });
+    hold_frame_one(&mut harness);
+    harness.detector.release();
+    // Timeouts follow the frames and must not bring the error back.
     harness.wait_status(|status| status.capture_standing.is_none());
     let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
     assert_eq!(status.capture_standing, None);
@@ -2768,6 +2905,7 @@ fn a_detector_restart_is_neutral_at_once_and_ends_the_hold() {
     );
     let mut harness = Setup {
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start_with_detector(make);
@@ -2792,12 +2930,16 @@ fn a_detector_restart_is_neutral_at_once_and_ends_the_hold() {
 fn a_device_reopen_gap_sends_neutral_at_the_first_capture_error() {
     let mut harness = Setup {
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
     harness.deliver(1, 0);
     harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
-    // Nothing more is delivered: the capture times out.
+    // Nothing more is delivered: the capture times out (published here, as
+    // the claim reads neither the generation nor the hook; nothing waits to
+    // be displaced once frame 1 was sent).
+    harness.fail(TIMEOUT);
     let sent = harness.next_composed();
     assert!(is_neutral(&sent), "{sent:?}");
     assert!(
@@ -2872,6 +3014,7 @@ fn a_resend_that_panics_ends_the_hold_and_the_loop_runs_on() {
         Setup {
             detect: script(held_frames),
             limits: WATCHDOG,
+            frame_wait: FrameWait::Quiet,
             ..Setup::default()
         },
     );
@@ -3005,6 +3148,7 @@ fn nothing_is_held_after_a_cover_panic() {
     let mut harness = Setup {
         detect: script(held_frames),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start_with_cover(|render| {
@@ -3127,6 +3271,7 @@ fn nothing_is_held_after_a_cover_error() {
             }
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -3394,6 +3539,7 @@ fn a_pair_drawn_under_another_setting_is_sent_but_not_held() {
             }
         }),
         limits: PATIENT,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
@@ -3430,6 +3576,7 @@ fn a_pair_made_before_an_inference_panic_is_sent_but_not_held() {
             }
         }),
         limits: PATIENT,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start_with_detector(make);
@@ -3485,16 +3632,19 @@ fn a_dead_inference_thread_ends_the_hold() {
     let mut harness = Setup {
         detect: script(held_frames),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         inference_clock_panics: Arc::clone(&panics),
         ..Setup::default()
     }
     .start();
     hold_frame_one(&mut harness);
-    // Frame 2 is sent and held; the capture timeout after it reads the
-    // clock on the inference thread, which ends that thread.
+    // Frame 2 is sent and held; the capture timeout after it (published
+    // once frame 2 was sent, so it displaces nothing) reads the clock on
+    // the inference thread, which ends that thread.
     panics.store(true, Ordering::SeqCst);
     harness.detector.release();
     harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
+    harness.fail(TIMEOUT);
     harness.wait_status(|status| status.inference == InferenceState::Stopped);
     harness.skip_sent();
     expect_hold_ended(&mut harness);
@@ -3599,7 +3749,14 @@ fn a_dropped_resend_sends_neutral_one_limit_after_the_attempt() {
 
 #[test]
 fn a_resend_followed_at_once_by_the_real_pair_sends_the_pair() {
-    let (mut harness, _) = holding(WATCHDOG);
+    let mut harness = Setup {
+        detect: script(held_frames),
+        limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    hold_frame_one(&mut harness);
     assert!(harness.next_resent().1);
     harness.detector.release();
     let sent = harness.next_composed();
@@ -3810,6 +3967,7 @@ fn mask_hold_sends_neutral_frame_when_landmarks_error_or_time_out() {
             _ => LandmarkStep::Present,
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     });
     for n in 1..FIRST_RUN {
@@ -3855,6 +4013,7 @@ fn a_held_frame_behind_a_hung_landmark_run_ends_at_the_bound() {
         }),
         landmarks: script(|_| LandmarkStep::Hold),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     });
     for n in 1..=2 {
@@ -4134,6 +4293,7 @@ fn a_panic_does_not_retry_a_fatal_landmark_build() {
         detect: script(|n| if n == 2 { Step::Panic } else { one(face_a()) }),
         landmarker_builds: script(|_| Some(POSE_FATAL)),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     });
     harness.deliver(1, time_of(1));
@@ -4901,6 +5061,7 @@ fn assert_a_panic_sends_neutral_and_the_landmarker_is_rebuilt(panic: LandmarkSte
             }
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     });
     for n in 1..FIRST_RUN {
@@ -5236,6 +5397,7 @@ fn a_panic_in_the_gate_sends_neutral_and_the_loop_goes_on() {
             }
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     });
     for n in 1..FIRST_RUN {
@@ -5733,6 +5895,7 @@ fn nose_test_sends_neutral_frame_when_model_errors_or_times_out() {
             _ => LandmarkStep::Generated(0),
         }),
         limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
         ..real_gate_setup(&faces, |_| 0)
     }
     .start();
@@ -5957,6 +6120,7 @@ fn a_late_pair_is_still_drawn_with_a_pose() {
             }
         }),
         limits: PATIENT,
+        frame_wait: FrameWait::Quiet,
         ..ready_face_setup()
     });
     harness.deliver(late, time_of(late));
