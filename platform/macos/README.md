@@ -54,7 +54,9 @@ the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
 model in `Contents/Resources/models/face_landmarks_detector`, the licence files
 and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
-`Contents/Library/SystemExtensions`. It is assembled unsigned, and it is
+`Contents/Library/SystemExtensions`. The bundle's icon is
+`Contents/Resources/Garim.icns`, the app icon of `assets/icon/` (see its
+`SOURCES.md`), named by `CFBundleIconFile`. It is assembled unsigned, and it is
 not what is installed today; that is still `build/Release/Garim.app`. The
 target is not part of `scripts/build.sh`. Do not copy the host bundle over
 `/Applications/Garim.app`: it would replace the tool bundle, and with it

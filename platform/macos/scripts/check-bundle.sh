@@ -17,7 +17,8 @@
 #                 Contents/Frameworks holds only the runtime library and the
 #                 files an accepted @rpath dependency names; no library
 #                 (Mach-O type DYLIB or BUNDLE, or a name ending in .dylib or
-#                 .so) outside Contents/Frameworks
+#                 .so) outside Contents/Frameworks;
+#                 Contents/Resources/Garim.icns, the app icon, not empty
 #   runtime-once  no other file has the runtime library's SHA-256 or a name
 #                 starting with libonnxruntime in any case (the extension
 #                 included)
@@ -32,7 +33,8 @@
 #                 separated by periods; the host's and each extension's plist
 #                 parse, hold no unexpanded $( and have the same CFBundleVersion;
 #                 the host's LSApplicationCategoryType is public.app-category.video
-#                 and its NSHumanReadableCopyright not empty
+#                 and its NSHumanReadableCopyright not empty; its
+#                 CFBundleIconFile is Garim
 #   version       with --workspace-manifest: CFBundleShortVersionString of the
 #                 host and the extension is the workspace version
 #                 (scripts/workspace-version.sh); with --release also their
@@ -255,6 +257,8 @@ rule_layout() {
         fail layout "the executable $(rel "$host_executable") is not a regular Mach-O file"
     fi
     is_macho "$runtime" || fail layout "Contents/Frameworks/libonnxruntime.dylib is missing or not a Mach-O file"
+    [[ -f $contents/Resources/Garim.icns && -s $contents/Resources/Garim.icns ]] ||
+        fail layout "Contents/Resources/Garim.icns is missing or empty"
     while IFS= read -r -d '' path; do
         if [[ $(dirname "$path") == "$contents/Library/SystemExtensions" ]]; then
             EXTENSIONS+=("$path")
@@ -349,6 +353,9 @@ rule_plist() {
     [[ -n $(plist_value "$host_plist" NSHumanReadableCopyright) ]] || fail plist "NSHumanReadableCopyright is missing or empty"
     [[ $(plist_value "$host_plist" LSApplicationCategoryType) == public.app-category.video ]] ||
         fail plist "LSApplicationCategoryType is not public.app-category.video"
+    # Garim is the one value HostApp/Info.plist.in writes; macOS would also
+    # resolve Garim.icns, but the check pins the template's form.
+    [[ $(plist_value "$host_plist" CFBundleIconFile) == Garim ]] || fail plist "CFBundleIconFile is not Garim"
     for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
         if ! plist_parses "$plist"; then
             fail plist "$(rel "$plist") is missing or cannot be read"
