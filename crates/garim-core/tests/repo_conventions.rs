@@ -915,9 +915,12 @@ fn windows_builds_link_the_c_runtime_statically_in_config_and_ci()
     Ok(())
 }
 
-/// The one line that generates the licence page in `release.yml`.
-const LICENCE_PAGE_RUN: &str =
-    "run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html";
+/// The two lines that generate the licence page in `release.yml`: the
+/// archives' copy, and the macOS disk image job's, outside the checkout.
+const ALLOWED_GENERATE_LINES: [&str; 2] = [
+    r#"run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html"#,
+    r#"run: cargo about generate --fail about.hbs -o "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html""#,
+];
 
 /// A YAML line's code: the text before ` #`, or `None` for a comment line.
 fn yaml_code(line: &str) -> Option<&str> {
@@ -932,29 +935,44 @@ fn indent(line: &str) -> usize {
 }
 
 /// What is wrong with how `release.yml` generates the licence page; empty
-/// when nothing is. The generate line must be exactly [`LICENCE_PAGE_RUN`]
-/// (which rules out `|| true`, `; true` and a missing `--fail`), and its step
-/// must carry no `if:` or `continue-on-error:`. The step must open with a
-/// key other than `run` (the real one opens with `- name:`), so
-/// `- run: cargo about generate …` is rejected. Not checked: a job-level
-/// `if:` or `continue-on-error:` on the job that holds the step.
+/// when nothing is. Every generate line must be exactly one of
+/// [`ALLOWED_GENERATE_LINES`] (which rules out `|| true`, `; true` and a
+/// missing `--fail`), each of them must appear exactly once, and each one's
+/// step must carry no `if:` or `continue-on-error:`. The step must open with
+/// a key other than `run` (the real ones open with `- name:`), so
+/// `- run: cargo about generate …` is rejected. Not checked here: a
+/// job-level `if:` or `continue-on-error:` on the job that holds the step
+/// (the disk image job's is checked by
+/// `the_release_workflow_names_what_the_macos_scripts_fetch`).
 fn licence_page_step_problems(workflow: &str) -> Vec<String> {
     let text = workflow.replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
     let generate: Vec<usize> = (0..lines.len())
         .filter(|&i| yaml_code(lines[i]).is_some_and(|c| c.contains("cargo about generate")))
         .collect();
-    let [at] = generate[..] else {
-        return vec![format!(
-            "expected exactly one `cargo about generate` line, found {}",
-            generate.len()
-        )];
-    };
+    let mut problems = Vec::new();
+    for allowed in ALLOWED_GENERATE_LINES {
+        let count = generate
+            .iter()
+            .filter(|&&i| yaml_code(lines[i]).is_some_and(|c| c.trim() == allowed))
+            .count();
+        if count != 1 {
+            problems.push(format!("`{allowed}` appears {count} times, not once"));
+        }
+    }
+    for &at in &generate {
+        problems.extend(generate_step_problems(&lines, at));
+    }
+    problems
+}
+
+/// What is wrong with the generate line at `at` and its step.
+fn generate_step_problems(lines: &[&str], at: usize) -> Vec<String> {
     let mut problems = Vec::new();
     let code = yaml_code(lines[at]).unwrap_or_default().trim();
-    if code != LICENCE_PAGE_RUN {
+    if !ALLOWED_GENERATE_LINES.contains(&code) {
         problems.push(format!(
-            "the generate line is `{code}`, not `{LICENCE_PAGE_RUN}`"
+            "the generate line is `{code}`, not one of {ALLOWED_GENERATE_LINES:?}"
         ));
     }
     let Some(start) = (0..=at)
@@ -1010,8 +1028,11 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
     let next_job = format!(
         "jobs:\n  build:\n    steps:\n{good}  other:\n    if: false\n    steps:\n      - run: true\n"
     );
-    let passing = [good.to_owned(), earlier_if, next_job];
-    let failing = [
+    // The disk image job's line; the shape fixtures carry it so that each
+    // fails, or passes, for its own reason.
+    let image = "      - name: image page\n        run: cargo about generate --fail about.hbs -o \"$RUNNER_TEMP/THIRD_PARTY_LICENSES.html\"\n";
+    let passing = [good.to_owned(), earlier_if, next_job].map(|f| format!("{image}{f}"));
+    let shapes = [
         "      - name: page\n        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
         "      - name: page\n        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html # --fail\n".to_owned(),
         format!("{good}{good}"),
@@ -1022,7 +1043,17 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
         format!("{good}        continue-on-error: true\n"),
         "      - name: page\n        if: false\n        env:\n          X: >-\n            - a\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
         "      - run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
-    ];
+    ]
+    .map(|f| format!("{image}{f}"));
+    let failing = shapes.into_iter().chain([
+        // One job lost its page.
+        good.to_owned(),
+        image.to_owned(),
+        format!("{image}{good}      - name: third\n        run: cargo about generate --fail about.hbs -o other.html\n"),
+        format!("{good}      - name: image page\n        run: cargo about generate --fail about.hbs -o x.html||true\n"),
+        format!("{good}      - name: image page\n        run: cargo about generate --fail about.hbs -o \"x\";true\n"),
+    ]);
+    let failing: Vec<String> = failing.collect();
     for (lf, expect_ok) in passing
         .iter()
         .map(|f| (f, true))
@@ -1030,6 +1061,285 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
     {
         for fixture in [lf.clone(), lf.replace('\n', "\r\n")] {
             let problems = licence_page_step_problems(&fixture);
+            assert_eq!(problems.is_empty(), expect_ok, "{fixture:?}: {problems:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Whether a YAML line holds code (not blank, not only a comment).
+fn is_code(line: &str) -> bool {
+    yaml_code(line).is_some_and(|c| !c.trim().is_empty())
+}
+
+/// The trimmed code of a line.
+fn code_of(line: &str) -> &str {
+    yaml_code(line).unwrap_or_default().trim()
+}
+
+/// The blocks of `lines` that open with a code line at exactly `indent`;
+/// each runs to before the next code line at `indent` or less.
+fn blocks_at<'b, 'a>(lines: &'b [&'a str], indent: usize) -> Vec<&'b [&'a str]> {
+    let mut blocks = Vec::new();
+    let mut start = None;
+    for (i, line) in lines.iter().enumerate() {
+        if !is_code(line) || self::indent(line) > indent {
+            continue;
+        }
+        if let Some(s) = start.take() {
+            blocks.push(&lines[s..i]);
+        }
+        if self::indent(line) == indent {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        blocks.push(&lines[s..]);
+    }
+    blocks
+}
+
+/// The trimmed code of `block`'s lines (its first one excluded) at exactly
+/// `indent`: the keys of a mapping at that level.
+fn keys_at<'a>(block: &[&'a str], indent: usize) -> Vec<&'a str> {
+    block[1..]
+        .iter()
+        .filter(|l| is_code(l) && self::indent(l) == indent)
+        .map(|l| code_of(l))
+        .collect()
+}
+
+/// The block under `block` whose first line is `key`, at `indent`.
+fn child<'b, 'a>(block: &'b [&'a str], indent: usize, key: &str) -> Option<&'b [&'a str]> {
+    blocks_at(&block[1..], indent)
+        .into_iter()
+        .find(|b| code_of(b[0]) == key)
+}
+
+/// A workflow's jobs: each block under `jobs:`, with its key's indentation.
+fn workflow_jobs<'b, 'a>(lines: &'b [&'a str]) -> Vec<(usize, &'b [&'a str])> {
+    let Some(at) = lines.iter().position(|l| l.trim_end() == "jobs:") else {
+        return Vec::new();
+    };
+    let rest = &lines[at + 1..];
+    let Some(first) = rest.iter().find(|l| is_code(l)) else {
+        return Vec::new();
+    };
+    let job_indent = indent(first);
+    blocks_at(rest, job_indent)
+        .into_iter()
+        .map(|b| (job_indent, b))
+        .collect()
+}
+
+/// The steps of a job block whose key is at `job_indent`.
+fn job_steps<'b, 'a>(job: &'b [&'a str], job_indent: usize) -> Vec<&'b [&'a str]> {
+    let Some(steps) = child(job, job_indent + 2, "steps:") else {
+        return Vec::new();
+    };
+    let Some(first) = steps[1..].iter().find(|l| is_code(l)) else {
+        return Vec::new();
+    };
+    blocks_at(&steps[1..], indent(first))
+}
+
+/// The value of the script's one line that starts with `<name>=`, single
+/// quotes stripped; a comment or an indented line does not count.
+fn script_value(script: &[&str], name: &str) -> Result<String, String> {
+    let prefix = format!("{name}=");
+    let values: Vec<&str> = script
+        .iter()
+        .filter_map(|l| l.strip_prefix(prefix.as_str()))
+        .collect();
+    let [value] = values[..] else {
+        return Err(format!(
+            "the script has {} lines starting `{prefix}`, not one",
+            values.len()
+        ));
+    };
+    let value = value.trim();
+    Ok(value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .unwrap_or(value)
+        .to_owned())
+}
+
+/// Whether a step uploads `${{ runner.temp }}/<page>` as `<artifact>`.
+fn uploads_page(step: &[&str], artifact: &str, page: &str) -> bool {
+    let step_indent = indent(step[0]);
+    let first = code_of(step[0]).strip_prefix("- ").unwrap_or_default();
+    let mut keys = keys_at(step, step_indent + 2);
+    keys.push(first);
+    let uploads = keys
+        .iter()
+        .any(|k| k.starts_with("uses: actions/upload-artifact@"));
+    let Some(with) = child(step, step_indent + 2, "with:") else {
+        return false;
+    };
+    let with = keys_at(with, step_indent + 4);
+    let path = format!("path: ${{{{ runner.temp }}}}/{page}");
+    uploads && with.contains(&format!("name: {artifact}").as_str()) && with.contains(&path.as_str())
+}
+
+/// What is wrong with how `release.yml` publishes what
+/// `fetch-licence-page.sh` fetches (its `JOB`, `ARTIFACT` and `PAGE`);
+/// empty when nothing is. The job whose `name:` is `JOB` must be one, must
+/// have no job-level `if:` or `continue-on-error:` (a skipped job on a tag
+/// push cannot be redone: a pushed tag is never moved), and must hold
+/// exactly one step that uploads `${{ runner.temp }}/PAGE` as `ARTIFACT`.
+fn fetched_names_problems(workflow: &str, script: &str) -> Vec<String> {
+    let workflow = workflow.replace("\r\n", "\n");
+    let script = script.replace("\r\n", "\n");
+    let script: Vec<&str> = script.lines().collect();
+    let (job_name, artifact, page) = match (
+        script_value(&script, "JOB"),
+        script_value(&script, "ARTIFACT"),
+        script_value(&script, "PAGE"),
+    ) {
+        (Ok(j), Ok(a), Ok(p)) => (j, a, p),
+        (j, a, p) => return [j, a, p].into_iter().filter_map(Result::err).collect(),
+    };
+    let lines: Vec<&str> = workflow.lines().collect();
+    let jobs: Vec<_> = workflow_jobs(&lines)
+        .into_iter()
+        .filter(|(at, job)| keys_at(job, at + 2).contains(&format!("name: {job_name}").as_str()))
+        .collect();
+    let [(job_indent, job)] = jobs[..] else {
+        return vec![format!(
+            "{} jobs are named `{job_name}`, not one",
+            jobs.len()
+        )];
+    };
+    let mut problems = Vec::new();
+    for key in keys_at(job, job_indent + 2) {
+        if key.starts_with("if:") || key.starts_with("continue-on-error:") {
+            problems.push(format!("the job `{job_name}` has `{key}`"));
+        }
+    }
+    let uploads = job_steps(job, job_indent)
+        .into_iter()
+        .filter(|s| uploads_page(s, &artifact, &page))
+        .count();
+    if uploads != 1 {
+        problems.push(format!(
+            "the job `{job_name}` has {uploads} steps uploading `{page}` as `{artifact}`, not one"
+        ));
+    }
+    problems
+}
+
+/// `fetch-licence-page.sh` fetches the licence page from release.yml's run
+/// by the job's display name and the artifact's name; a rename on one side
+/// alone breaks the signed release, so the two are tied here.
+#[test]
+fn the_release_workflow_names_what_the_macos_scripts_fetch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let script = repo_lines("platform/macos/scripts/fetch-licence-page.sh")?.join("\n");
+    let problems = fetched_names_problems(&workflow, &script);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let script = "set -e\nJOB='macOS disk image (unsigned)'\nARTIFACT=third-party-licenses\nPAGE=THIRD_PARTY_LICENSES.html\n";
+    let upload = "      - uses: actions/upload-artifact@v7\n        with:\n          name: third-party-licenses\n          path: ${{ runner.temp }}/THIRD_PARTY_LICENSES.html\n          if-no-files-found: error\n";
+    let other = "  other:\n    name: other\n    steps:\n      - run: true\n";
+    let image_job = |name: &str, extra: &str, steps: &str| {
+        format!(
+            "jobs:\n{other}  macos-dmg:\n    name: {name}\n{extra}    steps:\n      - uses: actions/checkout@v7\n{steps}{other}"
+        )
+    };
+    let good = image_job("macOS disk image (unsigned)", "", upload);
+    let wrong = [
+        image_job("macOS disk image", "", upload),
+        format!(
+            "jobs:\n  other:\n    name: other\n    steps:\n{upload}  macos-dmg:\n    name: macOS disk image (unsigned)\n    steps:\n      - run: true\n"
+        ),
+        image_job(
+            "macOS disk image (unsigned)",
+            "",
+            "      - name: third-party-licenses\n        uses: actions/upload-artifact@v7\n        with:\n          path: ${{ runner.temp }}/THIRD_PARTY_LICENSES.html\n",
+        ),
+        image_job(
+            "macOS disk image (unsigned)",
+            "",
+            &upload.replace("upload-artifact", "download-artifact"),
+        ),
+        image_job(
+            "macOS disk image (unsigned)",
+            "",
+            &upload.replace("${{ runner.temp }}/", ""),
+        ),
+        image_job("macOS disk image (unsigned)", "    if: false\n", upload),
+        image_job(
+            "macOS disk image (unsigned)",
+            "    continue-on-error: true\n",
+            upload,
+        ),
+    ];
+    let cases = std::iter::once((good.clone(), script.to_owned(), true))
+        .chain(wrong.into_iter().map(|w| (w, script.to_owned(), false)))
+        .chain([(good, script.replace("JOB=", "# JOB="), false)]);
+    for (workflow, script, expect_ok) in cases {
+        for (w, s) in [
+            (workflow.clone(), script.clone()),
+            (workflow.replace('\n', "\r\n"), script.replace('\n', "\r\n")),
+        ] {
+            let problems = fetched_names_problems(&w, &s);
+            assert_eq!(problems.is_empty(), expect_ok, "{w:?} {s:?}: {problems:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The one condition under which `publish` runs: a tag's push.
+const PUBLISH_IF: &str = "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+
+/// What is wrong with `publish`'s job-level `if:`; empty when it is exactly
+/// [`PUBLISH_IF`] and the job's only `if:`.
+fn publish_guard_problems(workflow: &str) -> Vec<String> {
+    let workflow = workflow.replace("\r\n", "\n");
+    let lines: Vec<&str> = workflow.lines().collect();
+    let jobs = workflow_jobs(&lines);
+    let Some((at, job)) = jobs.iter().find(|(_, j)| code_of(j[0]) == "publish:") else {
+        return vec!["no job `publish`".to_owned()];
+    };
+    let ifs: Vec<&str> = keys_at(job, at + 2)
+        .into_iter()
+        .filter(|k| k.starts_with("if:"))
+        .collect();
+    if ifs == [PUBLISH_IF] {
+        Vec::new()
+    } else {
+        vec![format!(
+            "publish's job-level `if:` lines are {ifs:?}, not [`{PUBLISH_IF}`]"
+        )]
+    }
+}
+
+/// Only a tag's push may make the draft release: a manual run builds and
+/// uploads artifacts and never publishes.
+#[test]
+fn the_release_workflow_publishes_only_on_a_tag_push() -> Result<(), Box<dyn std::error::Error>> {
+    let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let problems = publish_guard_problems(&workflow);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let job = |guard: &str, step: &str| {
+        format!(
+            "jobs:\n  build:\n    steps:\n      - run: true\n  publish:\n    needs: build\n{guard}    steps:\n      - run: true\n{step}"
+        )
+    };
+    let line = format!("    {PUBLISH_IF}\n");
+    let cases = [
+        (job(&line, ""), true),
+        (job("", ""), false),
+        (job("", &format!("      {PUBLISH_IF}\n")), false),
+        (job(&format!("    {PUBLISH_IF} || always()\n"), ""), false),
+        (job(&format!("{line}{line}"), ""), false),
+    ];
+    for (lf, expect_ok) in cases {
+        for fixture in [lf.clone(), lf.replace('\n', "\r\n")] {
+            let problems = publish_guard_problems(&fixture);
             assert_eq!(problems.is_empty(), expect_ok, "{fixture:?}: {problems:?}");
         }
     }
