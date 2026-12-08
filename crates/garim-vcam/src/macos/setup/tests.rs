@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The setup driver without the system: the pure functions, the machine with
 //! timers as events, and the shell over a fake `System`. No test constructs
-//! `Apple`, submits anything, opens a camera, sleeps or reads the clock; the
-//! one bounded real wait is `wait_launch_step_returns_false_when_the_step_never_ends`.
+//! `Apple`, submits anything, opens a camera or sleeps, and no test reads the
+//! clock itself (the driver's shell does, for its launch-step limit). The
+//! bounded real waits are two: the 10 ms condition-variable timeout of
+//! `wait_launch_step_returns_false_when_the_step_never_ends`, and the 2 s
+//! `recv_timeout` of `wait_launch_step_is_woken_when_the_step_ends`.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
@@ -1045,12 +1048,13 @@ fn a_failed_refresh_keeps_the_last_entries() {
 
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// Bounds no test reaches: every timer stays pending for the test's life.
+/// Bounds no test reaches: every timer stays pending for the test's life,
+/// and the launch-step limit does not pass.
 const NEVER: Bounds = Bounds {
     read: HOUR,
     cap: HOUR,
     settle: HOUR,
-    wait: Duration::ZERO,
+    wait: HOUR,
 };
 
 /// A `System` that records each submit and never answers. Its `InFlight`
@@ -1224,8 +1228,8 @@ define_class!(
     struct Versions;
 
     // The two getters of `OSSystemExtensionProperties` the replacement
-    // callback reads, so a test can ask it without the framework's objects
-    // (design I-3).
+    // callback reads, so a test can ask it without the framework's objects,
+    // whose getters could not be relied on outside a callback.
     impl Versions {
         #[unsafe(method_id(bundleVersion))]
         fn bundle_version(&self) -> Retained<NSString> {
@@ -1254,9 +1258,9 @@ fn the_delegate_routes_each_method_to_its_fact() {
     let weak = Arc::downgrade(&driver.shared);
     let activation = Delegate::new(Reply::new(weak.clone(), 7, Kind::Activation));
     let read = Delegate::new(Reply::new(weak, 8, Kind::Read));
-    // Plain objects stand in for the request (design I-2) and, through the
-    // two getters the callback reads, for the properties (I-3): no object of
-    // the framework is made.
+    // Plain objects stand in for the request and, through the two getters
+    // the callback reads, for the properties: no object of the framework is
+    // made, so nothing can reach the system daemon.
     let request = NSObject::new();
     let old = Versions::new("12", "0.1.0");
     let new = Versions::new("13", "0.1.0");
@@ -1508,4 +1512,66 @@ fn a_panicking_wake_does_not_end_the_process() {
     send(&driver, found(1, &[]));
     assert_eq!(driver.state(), DriverSetup::NotRequested);
     assert_eq!(calls.load(Ordering::Relaxed), 2, "the next change wakes");
+}
+
+/// A `System` whose submits panic, as a fault inside a step would.
+struct Panicking;
+
+impl System for Panicking {
+    fn submit_read(&self, _: &DispatchQueue, _: Reply) -> Option<InFlight> {
+        panic!("a submit that panics");
+    }
+
+    fn submit_activation(&self, _: &DispatchQueue, _: Reply) -> Option<InFlight> {
+        panic!("a submit that panics");
+    }
+}
+
+#[test]
+fn a_launch_step_that_panicked_ends_at_the_limit() {
+    // The launch read's submit panics: the step's own flag never comes.
+    // Only the launch-step limit ends it, never the panic itself, which
+    // may come while the system's answer is still to come.
+    let limit_passed = Bounds {
+        wait: Duration::ZERO,
+        ..NEVER
+    };
+    let at_once = Driver::new(Box::new(Panicking), limit_passed, || true);
+    let within = Driver::new(Box::new(Panicking), NEVER, || true);
+    barrier(&at_once);
+    barrier(&within);
+    assert!(at_once.launch_step_ended(), "the limit has passed");
+    assert!(!at_once.wait_launch_step(), "the step itself did not end");
+    assert!(!within.launch_step_ended(), "within the limit");
+}
+
+/// Held by the test that holds the setup queue up; `held_installed` waits
+/// for it, as a bundle check stuck in a system call would.
+static HELD: Mutex<()> = Mutex::new(());
+
+fn held_installed() -> bool {
+    drop(lock(&HELD));
+    true
+}
+
+#[test]
+fn a_launch_step_held_up_on_its_queue_ends_at_the_limit() {
+    let held = lock(&HELD);
+    let (system, _) = fake(false);
+    let limit_passed = Bounds {
+        wait: Duration::ZERO,
+        ..NEVER
+    };
+    let at_once = Driver::new(system, limit_passed, held_installed);
+    let (system, _) = fake(false);
+    let within = Driver::new(system, NEVER, held_installed);
+    assert!(at_once.launch_step_ended(), "the limit has passed");
+    assert!(
+        !at_once.wait_launch_step(),
+        "its return says whether the step itself ended"
+    );
+    assert!(!within.launch_step_ended(), "held, and within the limit");
+    drop(held);
+    barrier(&at_once);
+    barrier(&within);
 }

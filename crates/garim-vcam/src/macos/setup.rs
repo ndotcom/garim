@@ -17,7 +17,9 @@
 //! from an installed bundle in `/Applications` (not even the read); an
 //! activation is submitted at launch only after the read, and only when a
 //! switched-on copy exists; every read is bounded and every activation's
-//! first answer is capped, so the launch step always ends; the delegate
+//! first answer is capped, so the launch step always ends, and the shell
+//! counts it ended once the launch-step limit has passed even if its queue
+//! is held up; the delegate
 //! never steps the machine inline; the wake is called once per change of
 //! the face, from the queue, with no lock held. Logs carry numbers and
 //! fixed text only: no version string, path, device name or id.
@@ -27,7 +29,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use objc2::rc::{Retained, autoreleasepool};
@@ -52,17 +54,17 @@ const EXTENSION_IN_BUNDLE: &str =
     "Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension";
 /// DFG's PROPERTIES_TIMEOUT (system_extension.rs:21 at 2a250dae); DDG uses 10 s.
 pub(super) const READ_BOUND: Duration = Duration::from_secs(5);
-/// Garim's own number: no precedent bounds the request itself. Measured on
-/// macOS 26.6.2 (probe, 2026-12-08): the first answer came 38 ms (identical
-/// build) to 139 ms (a replacement) after the request; 5 s is 35 times the
-/// slowest. It bounds every activation's FIRST answer, the button's too.
+/// Garim's own number: no precedent bounds the request itself. The answers
+/// measured on macOS 26.6.2 came within 0.14 s (ADR-0012, amendment of
+/// 2026-12-08); 5 s is about 35 times that. It bounds every activation's
+/// FIRST answer, the button's too.
 pub(super) const REQUEST_CAP: Duration = Duration::from_secs(5);
-/// Garim's own number, from the reader watch's cadence and the probe: three
-/// periods of the watch's 5 s backstop, so that with no listener event and a
-/// device listed but not yet alive at +5 s, two more looks come before it
-/// fires. Still above the measured 2.1 to 3.2 s from "completed" to listed
-/// after a replacement (same probe). STL's 10 s (DEVICE_APPEARS_WITHIN,
-/// mod.rs:55) is the nearest precedent.
+/// Garim's own number, from the reader watch's cadence: three periods of
+/// the watch's 5 s backstop, so that with no listener event and a device
+/// listed but not yet alive at +5 s, two more looks come before it fires.
+/// Still above the 2 to 3 s the same amendment measured before a replaced
+/// camera was listed. STL's 10 s (DEVICE_APPEARS_WITHIN, mod.rs:55) is the
+/// nearest precedent.
 pub(super) const SETTLE: Duration = Duration::from_secs(15);
 /// The longest `wait_launch_step` waits: the read's bound plus the request's
 /// cap plus 1 s for the queue's latency.
@@ -137,7 +139,7 @@ pub(super) struct Inputs<'a> {
     pub settled: bool,
 }
 
-/// The value the guide draws; the first row that applies wins (design B).
+/// The value the guide draws; the first row that applies wins.
 pub(super) fn fold(i: &Inputs<'_>) -> DriverSetup {
     if !i.launch_ended || i.listed.is_none() {
         return DriverSetup::Unknown;
@@ -196,7 +198,8 @@ pub(super) enum Replacement {
 }
 
 /// (bundleVersion, bundleShortVersion) of the installed and the new copy:
-/// two builds of one version do not replace each other (plan, hard call 2).
+/// two copies with the same pair of version strings do not replace each
+/// other (ADR-0012, amendment of 2026-12-08, "Replacing an installed copy").
 pub(super) fn replacement_answer(existing: (&str, &str), new: (&str, &str)) -> Replacement {
     if existing == new {
         Replacement::Cancel
@@ -274,8 +277,7 @@ pub(super) fn failure_of(
 
 /// The `.app` that holds `exe`, when `exe` is
 /// `/Applications/**/<X>.app/Contents/MacOS/<file>`. `~/Applications` is not
-/// counted: Apple asks for "one of the system's Applications directories"
-/// (hands-on row 6 may widen this).
+/// counted: Apple asks for "one of the system's Applications directories".
 pub(super) fn bundle_of(exe: &Path) -> Option<&Path> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
@@ -629,7 +631,7 @@ impl Machine {
         }
     }
 
-    /// Judges an answer of the alive activation (design B's table). The
+    /// Judges an answer of the alive activation. The
     /// latest answer replaces any earlier one.
     fn request_answered_with(&mut self, id: u64, event: &Event, out: &mut Vec<Effect>) {
         let (answer, last) = match *event {
@@ -823,6 +825,11 @@ pub(super) struct Shared {
     wake: Mutex<Option<Wake>>,
     ended: Mutex<bool>,
     ended_changed: Condvar,
+    /// When the driver was made: the launch step counts as ended once
+    /// `bounds.wait` has passed since, even if its own flag never comes
+    /// (the queue held up in a system call). The machine reads no clock;
+    /// only these two methods of the shell do.
+    made: Instant,
     /// What `handle` received, for the tests.
     #[cfg(test)]
     seen: Mutex<Vec<Event>>,
@@ -920,6 +927,7 @@ impl Driver {
             wake: Mutex::new(None),
             ended: Mutex::new(false),
             ended_changed: Condvar::new(),
+            made: Instant::now(),
             #[cfg(test)]
             seen: Mutex::new(Vec::new()),
         });
@@ -952,16 +960,25 @@ impl Driver {
         *lock(&self.shared.wake) = Some(wake);
     }
 
+    /// Whether the launch step has ended by its own flag, or the
+    /// launch-step limit (`bounds.wait`) has passed since the driver was
+    /// made. The second keeps a step whose queue is held up (a blocking
+    /// system call; its own bounds are timers on that queue) from holding
+    /// the camera system back for ever. A short lock and one clock read.
     pub(crate) fn launch_step_ended(&self) -> bool {
-        *lock(&self.shared.ended)
+        *lock(&self.shared.ended) || self.shared.made.elapsed() >= self.shared.bounds.wait
     }
 
+    /// Waits for the step's own flag, at most for what is left of the
+    /// launch-step limit since the driver was made. Returns the flag: whether
+    /// the step itself ended, not whether the limit passed.
     pub(crate) fn wait_launch_step(&self) -> bool {
         let shared = &self.shared;
+        let left = shared.bounds.wait.saturating_sub(shared.made.elapsed());
         let ended = lock(&shared.ended);
         let (ended, _) = shared
             .ended_changed
-            .wait_timeout_while(ended, shared.bounds.wait, |ended| !*ended)
+            .wait_timeout_while(ended, left, |ended| !*ended)
             .unwrap_or_else(PoisonError::into_inner);
         *ended
     }
@@ -995,7 +1012,11 @@ impl Shared {
             // machine could panic. After a caught panic the driver stays as
             // it is: the face atomics keep their last stored value, the
             // machine whatever the step left (its lock is taken through the
-            // poison), and the effects not yet carried out are dropped.
+            // poison), and the effects not yet carried out are dropped. A
+            // launch step that panicked is not ended here, since the
+            // system's answer may still be to come: the launch-step limit
+            // ends it for the gate (`Driver::launch_step_ended`), and the
+            // guide's value stays `Unknown`.
             if catch_unwind(AssertUnwindSafe(|| self.handle_unguarded(event))).is_err() {
                 tracing::error!("the setup driver's step panicked");
             }
