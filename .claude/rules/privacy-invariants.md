@@ -175,10 +175,16 @@ that weakens one needs an ADR and explicit user approval.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
-  HTTP clients), gated behind a user-visible opt-in. Local IPC is allowed
+  HTTP clients), gated behind a user-visible opt-in: one press of the
+  button that checks once. The updater never downloads or installs
+  anything and never checks without a press; a change to either needs its
+  own ADR, under which the updater first stops trusting the CI-held key (a
+  new key, held offline by the maintainer, compiled in; the CI key removed
+  from the accepted list) (ADR-0026; maintainer, 2026-12-08). Local IPC is allowed
   only in the forms ADR-0010 names, each with what it may carry; a display
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
-  types elsewhere; do not widen that list.
+  types elsewhere, and the HTTP client's entry points from the change that
+  adds the client; do not widen that list.
 - ONNX Runtime's own telemetry is off: the one function that may
   initialise it (the CI control `scripts/ort_create_env.py` aside,
   ADR-0007) loads the library only when `ORT_DISABLE_TELEMETRY` and
@@ -207,7 +213,9 @@ that weakens one needs an ADR and explicit user approval.
    covered (the limit ADR-0025
    records for a mask kept on a turned face aside), or be older than its bound? Name the state transition.
 2. Does any new dependency open an IP socket, use local IPC outside the
-   forms ADR-0010 names, or open files outside the config dir? (The host
+   forms ADR-0010 names, or open files outside the config dir? (The
+   updater's TLS verifier reading the system's certificate store (on
+   Linux, `rustls-native-certs`) is allowed (ADR-0026). The host
    reading the ONNX Runtime library and the model from its own
    installation, at the places ADR-0019 fixes, is allowed; so is opening
    camera and virtual-camera device nodes and reading the system's
