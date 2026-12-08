@@ -735,8 +735,18 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 2. **만든이**: 윤성훈. "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요.
    개발 문의는 언제든 환영해요." Two rows: 홈페이지 (`netwalk.me`) and
    이메일 (`sh@netwalk.me`).
-3. 버전 · 오픈소스 라이선스 · 문제 진단. The 버전 row carries the update
-   check of ADR-0026 (below).
+3. 버전 · 오픈소스 라이선스. The 버전 row carries the update check of
+   ADR-0026 (below). After it, 오픈소스 라이선스: a plain row whose value
+   is GPL-3.0-or-later (the workspace's own licence field), and under it
+   one sentence, the same on every system: "가림은 GNU General Public
+   License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에
+   포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은
+   가림과 함께 들어 있어요." ("Garim is released under the GNU General
+   Public License, version 3 or later, and comes with no warranty. The
+   parts it includes keep their own licences; the licence texts come
+   with Garim.") Both are drafts. It names no folder, opens nothing and
+   reads nothing; showing the licences folder through the system is a
+   later change on the maintainer's word. 문제 진단 is not in 0.1.0.
 
 - The update check (ADR-0026; Garim never checks by itself, and never
   downloads or installs). At the end of the 버전 row stands one button,

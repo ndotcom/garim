@@ -66,9 +66,17 @@ signing. What the installer does:
   (14.44 for ONNX Runtime 1.31.0; packaging fails below 14.40, since
   Microsoft does not say the header always holds the newest tools'
   version). `Installed`, a value Microsoft does not document, is not
-  read. On ARM64 the `arm64` key is required (whether a machine with only
-  the x64 package has it is not measured: such a machine is refused and
-  sent to the ARM64 package). The uninstaller never refuses for the runtime.
+  read. On ARM64 the `arm64` key is required, whichever package wrote
+  it: Microsoft's x64 redistributable also installs the ARM64 runtime on
+  an ARM64 device and writes that key ("The X64 Redistributable package
+  contains both ARM64 and X64 binaries",
+  learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist, read
+  2026-12-08; measured for 14.52.37029 on Windows 11 ARM64 build 26300:
+  with only the x64 package, the same `System32` runtime files as with
+  the ARM64 package, Setup's check passes and the ARM64
+  `onnxruntime.dll` loads; with neither package the key is absent and
+  the load fails with error 126; one version, one machine). The
+  uninstaller never refuses for the runtime.
   When it is missing the first installer says so and shows
   Microsoft's address as text; it opens no connection and starts no
   browser. In a change of its own Setup gains one button that fetches
