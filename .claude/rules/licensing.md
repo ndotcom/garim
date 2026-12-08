@@ -1,6 +1,7 @@
 ---
 paths:
   - "models/**"
+  - "assets/**"
   - "deny.toml"
   - "about.toml"
   - "THIRD_PARTY.md"

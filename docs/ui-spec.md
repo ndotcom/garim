@@ -740,7 +740,11 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   match and falls back to English. No language question in first run.
 - All strings live in Fluent files, `i18n/<locale>/*.ftl`, with `en` as
   source and fallback. No literal UI text or string concatenation in code.
-  "Garim Camera" and app names are not translated.
+  "Garim Camera" is not translated, and neither is the name the system
+  shows for the application (the bundle's name, "Garim", in Finder, the
+  Dock, the privacy lists and the login items; the maintainer,
+  2026-12-08). The window's own texts use the localised name
+  (`window-app-name`: "가림" in Korean).
 - Built for many languages: Fluent plurals, layouts tolerant of 40% longer
   text, right-to-left kept possible, fonts loaded per script, a
   pseudo-locale in CI.
