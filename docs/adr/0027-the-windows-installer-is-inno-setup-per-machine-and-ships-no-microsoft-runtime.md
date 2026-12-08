@@ -128,6 +128,42 @@ machine that never had Visual Studio; a second account).
 - **One-window engines**: per-user only, or MS-RL; a window of Garim's own over the silent engine is parked as later work.
 - **Inno Setup**: on all four Windows runner images, ARM64-aware, `regserver` per bitness, documented exit codes, dark mode since 6.6; Setup itself is a 32-bit program. Used by WezTerm, Zed, espanso, Chatterino.
 
+### An existing directory with foreign rules: refuse, do not reset
+
+Setup refuses (`acl`) when `Program Files\Garim`, or a directory below it
+that Setup installs into, already exists and is a reparse point, has no
+DACL, is owned by anyone but Administrators, SYSTEM or TrustedInstaller,
+or carries a non-inherited entry that is not a deny. This is stricter than
+every precedent read, and none refuses on owner or entries:
+
+- WireGuard for Windows (`conf/path_windows.go` at 6ece77bc, L64-124)
+  accepts its top directory as it is, refuses its data directory only when
+  that is a reparse point or resolves elsewhere, and otherwise FORCES
+  owner and a protected DACL on it.
+- Chromium's `mini_installer.cc` (at 269cfc2f, L566-590, L645-672) and
+  Mozilla's update directory (`commonupdatedir.cpp` at dbe4d1b8, L39-45)
+  avoid reuse by an unguessable name, so that the code is the directory's
+  creator; that is not open to Garim, whose filters are registered by a
+  fixed path (ADR-0021).
+- Inno Setup's `[Dirs] Permissions` only adds entries, and Windows
+  Installer's LockPermissions "attempts to preserve the security on
+  objects that already exist".
+
+Garim refuses because the directory holds code that other programs load:
+only an administrator or other software can have made a directory with
+foreign rules under Program Files, Garim cannot know what else was put
+into it, and forcing the rules would bless whatever already sits beside
+the host and the filters. A refusal changes nothing, says why, and the
+remedy is one step (remove or rename the directory). The cost looked for
+and not produced: on Windows 11 ARM64 (build 26300) a directory an
+administrator creates under Program Files was owned by Administrators
+with the policy `nodefaultadminowner` set or not and with UAC on or off
+(measured in the guest on 2026-12-08 over an SSH log-on; an interactive
+elevation, a domain policy and Windows 10 were not measured). If a user
+is ever refused on a directory an earlier Garim made, the rule changes to
+WireGuard's (refuse a reparse point and a non-empty unknown directory;
+force the rules on what Setup creates or finds empty).
+
 ## More Information
 
 Sources, re-read at the primary pages on 2026-12-08 by this ADR's red team
