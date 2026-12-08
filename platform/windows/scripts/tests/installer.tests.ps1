@@ -777,6 +777,10 @@ function Invoke-FullRun {
     # Program Files itself is never changed: the test build reads the rules
     # of a stand-in directory the test made instead (the TestHooks value
     # ProgramFilesPath), given Program Files' own DACL and then one change.
+    # Removing the stand-in before the next case works whoever owns it: its
+    # DACL gives Administrators 0x1301bf on the directory itself, which holds
+    # DELETE and list-directory, and it holds no file; the directory it lies
+    # in grants Administrators full control (delete-child) as well.
     $standIn = Join-Path $OutDir 'program files stand-in'
     $programFilesSddl = (Get-Acl -LiteralPath (Split-Path -Parent $InstallDir)).Sddl
     $programFilesDacl = $programFilesSddl.Substring($programFilesSddl.IndexOf('D:'))
@@ -789,14 +793,30 @@ function Invoke-FullRun {
         Invoke-Test $name {
             if (Test-Path -LiteralPath $standIn) { Remove-Item -LiteralPath $standIn -Recurse -Force }
             New-Item -ItemType Directory -Path $standIn | Out-Null
+            $dacl = $programFilesDacl
+            $owner = 'BA'
             if ($case[0] -eq 'grant') {
-                Set-DirectoryDacl $standIn ($programFilesDacl + '(A;OICI;0x1301bf;;;BU)')
+                $dacl += '(A;OICI;0x1301bf;;;BU)'
             } else {
-                Set-DirectoryDacl $standIn $programFilesDacl
+                # The owner first, while the directory still has the rules it
+                # was made with (Administrators full control, so WRITE_OWNER);
+                # Program Files' DACL gives Administrators only modify. The
+                # DACL is written after: Set-DirectoryDacl writes the DACL
+                # alone (security information 4), so the owner stays, and
+                # Administrators still hold WRITE_DAC from the first rules.
                 & icacls.exe $standIn /setowner '*S-1-5-32-545' | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed ($LASTEXITCODE)" }
+                $owner = 'BU'
             }
-            Say "  the stand-in's descriptor: $((Get-Acl -LiteralPath $standIn).Sddl)"
+            Set-DirectoryDacl $standIn $dacl
+            $sddl = (Get-Acl -LiteralPath $standIn).Sddl
+            Say "  the stand-in's descriptor: $sddl"
+            # The set-up did what the case needs; else the refusal could have
+            # another cause. The entries are compared, not the DACL's flags.
+            if (-not $sddl.StartsWith("O:$owner")) { throw "the stand-in's owner is not $owner" }
+            $entries = $sddl.Substring($sddl.IndexOf('D:'))
+            $entries = $entries.Substring($entries.IndexOf('('))
+            if ($entries -cne $dacl.Substring($dacl.IndexOf('('))) { throw "the stand-in's DACL is not the one the case sets" }
             Set-Value '64' 'SOFTWARE\GarimTest' 'ProgramFilesPath' $standIn 'String'
             $run = Invoke-Setup $test.Setup
             Assert-Refused 'acl' $run
