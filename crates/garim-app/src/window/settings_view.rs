@@ -31,7 +31,7 @@
 use std::sync::Arc;
 
 use egui::TextWrapMode;
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::{
     Color32, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Sense, Stroke,
     Ui, WidgetInfo, WidgetText, pos2, vec2,
@@ -636,7 +636,10 @@ fn chevron(painter: &Painter, centre: Pos2, stroke: Stroke) {
 
 /// `text` in the look of the main view's strip (`bg-layer-floating`,
 /// `t4-regular` in `fg-neutral`, 12 by 16 of padding, wrapped and never
-/// cut), 16 in from each side; a label node, with no close button.
+/// cut), 16 in from each side; a label node, with no close button. The
+/// node is a polite live region, as the main view's strip: the warning is
+/// announced when it appears, and again each time Settings or About opens
+/// while a bare face is sent.
 pub(crate) fn warning_strip(ui: &mut Ui, text: &str) {
     let palette = tokens::palette(ui.ctx().theme());
     let side = space::X4 as i8;
@@ -648,7 +651,9 @@ pub(crate) fn warning_strip(ui: &mut Ui, text: &str) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let rich = fonts::rich(text, &tokens::T4_REGULAR).color(palette.fg_neutral.color32());
-            ui.add(egui::Label::new(rich).wrap());
+            let label = ui.add(egui::Label::new(rich).wrap());
+            ui.ctx()
+                .accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
         });
 }
 

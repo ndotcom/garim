@@ -157,9 +157,20 @@ fn padded(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// `.list-header`, as Settings' group names.
+/// `.list-header`, as Settings' group names, laid out and placed as a
+/// stock label would be, but with a heading's node whose name is the text:
+/// egui gives a stock label's text as its value, and AccessKit names a
+/// node from its value only for the label role.
 fn header(ui: &mut Ui, label: &str) {
-    padded(ui, HEADER, |ui| text(ui, label, &tokens::T4_BOLD, false));
+    padded(ui, HEADER, |ui| {
+        let width = ui.available_width();
+        let wrap = TextWrapMode::Wrap;
+        let galley = settings_view::text(ui, label, &tokens::T4_BOLD, width, wrap, false);
+        let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        ui.painter()
+            .galley(rect.left_top(), galley, Color32::PLACEHOLDER);
+        response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, label));
+    });
 }
 
 /// `label` in `token`'s style, wrapped to the list's width, in

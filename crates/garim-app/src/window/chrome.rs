@@ -31,6 +31,7 @@
 //! - Every text drawn here, the window's title included, comes from
 //!   `window.ftl` through [`Strings`].
 
+use egui::accesskit::Live;
 use egui::{
     Color32, CornerRadius, CursorIcon, FontSelection, Painter, PointerButton, Pos2, Rangef, Rect,
     ResizeDirection, Role, Sense, Stroke, StrokeKind, TextWrapMode, Ui, ViewportBuilder,
@@ -229,7 +230,8 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
             let start = leading_inset(system, space::X4);
             let slot = u8::from(close);
             let name = strings.label(APP_NAME_ID);
-            title(ui, bar, (start, trailing_inset(slot + 1)), &name, palette);
+            let inset = (start, trailing_inset(slot + 1));
+            title(ui, (bar, inset), (&name, false), palette);
             let centre = trailing_centre(bar, slot);
             output.settings_clicked = painted.button(ui, centre, SETTINGS_ID, gear);
         }
@@ -240,7 +242,7 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
             output.back_clicked = painted.button(ui, centre, BACK_ID, back_arrow);
             let start = left + size::BUTTON_SMALL + space::X2;
             let end = if close { trailing_inset(1) } else { space::X4 };
-            title(ui, bar, (start, end), text, palette);
+            title(ui, (bar, (start, end)), (text, true), palette);
         }
     }
     if close {
@@ -325,8 +327,13 @@ fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
 
 /// `text` (the app's name, or a sub-screen's title) in `t6-bold`, as
 /// `.topbar .title`: `inset.0` from the bar's left edge, cut with an
-/// ellipsis to end `inset.1` before its right edge, with a label node.
-fn title(ui: &Ui, bar: Rect, inset: (f32, f32), text: &str, palette: &Palette) {
+/// ellipsis to end `inset.1` before its right edge. Its node is a plain
+/// label for the app's name (the window's name, not a section) and, for a
+/// sub-screen's title, a heading that is a polite live region: going from
+/// the main screen to Settings or About changes this one node's name, so
+/// a screen reader announces the screen that opened. The node keeps one id
+/// in both bars for that reason.
+fn title(ui: &Ui, (bar, inset): (Rect, (f32, f32)), (text, sub): (&str, bool), palette: &Palette) {
     let rich = fonts::rich(text, &tokens::T6_BOLD).color(palette.fg_neutral.color32());
     let width = (bar.width() - inset.0 - inset.1).max(0.0);
     let galley = WidgetText::from(rich).into_galley(
@@ -339,7 +346,12 @@ fn title(ui: &Ui, bar: Rect, inset: (f32, f32), text: &str, palette: &Palette) {
     let rect = Rect::from_min_size(pos, galley.size());
     ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
     let response = ui.interact(rect, ui.scope_id().with("garim-bar-title"), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    let role = if sub { Role::Heading } else { Role::Label };
+    response.widget_info(|| WidgetInfo::labeled(role, true, text));
+    if sub {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
+    }
 }
 
 /// What every icon button of the bar is drawn with.
@@ -501,6 +513,40 @@ mod tests {
         (tree, output)
     }
 
+    /// A sub-screen's title is a polite heading (its text the name, not a
+    /// value), so opening the screen is announced; the main bar's app name
+    /// is the window's name, a plain label that is not live. One node id in
+    /// both bars, so going from one to the other renames that node.
+    #[test]
+    fn the_sub_bars_title_is_a_heading_and_the_main_bars_is_not() {
+        use egui::accesskit::Live;
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let (tree, _) = bar(&ctx, Vec::new(), system, &strings);
+            let name = strings.label(APP_NAME_ID);
+            let at = tree
+                .nodes
+                .iter()
+                .position(|node| node.value() == Some(name.as_str()));
+            let main = at.unwrap_or_else(|| panic!("{system:?}: no app name"));
+            assert_eq!(tree.nodes[main].role(), Role::Label, "{system:?}");
+            assert_eq!(tree.nodes[main].live(), None, "{system:?}");
+            assert!(tree.of_role(Role::Heading).is_none(), "{system:?}");
+            let title = "Settings";
+            let (sub, _) = sub_bar(&ctx, Vec::new(), system, &strings, Bar::Sub { title });
+            let at = sub
+                .nodes
+                .iter()
+                .position(|node| node.role() == Role::Heading);
+            let heading = at.unwrap_or_else(|| panic!("{system:?}: no heading"));
+            assert_eq!(sub.nodes[heading].label(), Some(title), "{system:?}");
+            assert_eq!(sub.nodes[heading].value(), None, "{system:?}");
+            assert_eq!(sub.nodes[heading].live(), Some(Live::Polite), "{system:?}");
+            assert_eq!(tree.ids[main], sub.ids[heading], "{system:?}: one node id");
+        }
+    }
+
     /// The label of the node keyboard focus is on.
     fn focused(tree: &Tree) -> Option<String> {
         tree.focus
@@ -622,10 +668,14 @@ mod tests {
             let ctx = themed();
             let kind = Bar::Sub { title: "Settings" };
             let (tree, _) = sub_bar(&ctx, Vec::new(), system, &strings, kind);
-            assert!(
-                tree.named(&strings.label(SETTINGS_ID)).is_none(),
-                "{system:?}"
-            );
+            // No Settings button; the title, a heading, carries the same
+            // name.
+            let settings = strings.label(SETTINGS_ID);
+            let button = tree
+                .nodes
+                .iter()
+                .find(|node| node.role() == Role::Button && node.label() == Some(&settings));
+            assert!(button.is_none(), "{system:?}");
             let back = tree.named(&strings.label(BACK_ID)).expect("no back button");
             assert_eq!(back.role(), Role::Button, "{system:?}");
             let back = bounds(back);
@@ -634,10 +684,11 @@ mod tests {
                 System::Windows | System::Linux => space::X2,
             };
             assert_eq!(back.left(), leading, "{system:?}");
+            // A sub-screen's title is a heading: its text is its name.
             let title = tree
                 .nodes
                 .iter()
-                .find(|node| node.value() == Some("Settings"));
+                .find(|node| node.label() == Some("Settings"));
             let title = bounds(title.expect("no title"));
             assert_eq!(title.left(), back.right() + space::X2, "{system:?}");
             let close = tree.named(&strings.label(CLOSE_ID)).map(bounds);
@@ -684,7 +735,7 @@ mod tests {
                 let kind = Bar::Sub { title: &text };
                 let (tree, _) = sub_bar(&themed(), Vec::new(), system, &strings, kind);
                 assert_eq!(elided(&tree, &text), [cut], "{system:?} {text}");
-                let title = tree.nodes.iter().find(|node| node.value() == Some(&text));
+                let title = tree.nodes.iter().find(|node| node.label() == Some(&text));
                 let title = bounds(title.expect("no title node"));
                 let limit = tree
                     .named(&strings.label(CLOSE_ID))

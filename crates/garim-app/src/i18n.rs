@@ -65,7 +65,8 @@ const KO_FILES: [&str; 8] = [
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
 /// same list. `tray-quit-refused` takes `$app`; the others take no
-/// argument.
+/// argument. `tray-quit-refused-name` is the refusal dialog's name for a
+/// screen reader and is not drawn.
 #[cfg(test)]
 pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-open",
@@ -74,6 +75,7 @@ pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-quit-refused",
     "tray-quit-refused-no-app",
     "tray-quit-refused-ok",
+    "tray-quit-refused-name",
 ];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.

@@ -316,6 +316,11 @@ fn strip(
     let pos = rect.min + vec2(space::X4, space::X3 + (inner - text_height) / 2.0);
     let key = ui.scope_id().with("garim-strip");
     let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Label, text);
+    // Polite, as the badge: a strip that appears or changes (a bare face
+    // sent, a camera lost) is announced without taking the focus. It stays
+    // a label; the badge is the one status node.
+    ui.ctx()
+        .accesskit_node_builder(id, |node| node.set_live(Live::Polite));
     let mut output = MainOutput::default();
     match trailing {
         Trailing::Nothing => {}
@@ -452,8 +457,8 @@ fn panel_button(
 
 /// The panel's title, body and, when given, its button (name and label)
 /// [`ACTION_GAP`] under the body: one group centred in the frame, the texts
-/// clipped to it. Returns the two text nodes' ids and whether the button
-/// was pressed.
+/// clipped to it; the title's node is a heading. Returns the two text
+/// nodes' ids and whether the button was pressed.
 fn panel(
     ui: &Ui,
     frame: Rect,
@@ -477,13 +482,14 @@ fn panel(
     let x = frame.center().x;
     let clipped = ui.painter().with_clip_rect(frame);
     let mut ids = [Id::NULL; 2];
-    for (index, (galley, text)) in [(title_galley, title), (body_galley, body)]
-        .into_iter()
-        .enumerate()
-    {
+    let texts = [
+        (title_galley, title, Role::Heading),
+        (body_galley, body, Role::Label),
+    ];
+    for (index, (galley, text, role)) in texts.into_iter().enumerate() {
         let height = galley.size().y;
         let key = (ui.scope_id().with(("garim-panel", index)), pos2(x, y));
-        ids[index] = text_node(ui, &clipped, key, galley, Role::Label, text);
+        ids[index] = text_node(ui, &clipped, key, galley, role, text);
         y += height + TEXT_GAP;
     }
     let pressed = button.zip(size).is_some_and(|((name, label), size)| {
@@ -691,6 +697,105 @@ mod tests {
             assert_eq!(status.label(), Some(strings.text(&view.badge).as_str()));
             assert_eq!(status.live(), Some(Live::Polite), "{:?}", view.row);
         }
+    }
+
+    /// The strip's sentence is a polite live region, a label (the badge
+    /// keeps the one status role), in every row that shows a strip.
+    #[test]
+    fn the_strip_is_a_polite_live_region_in_every_row_that_shows_one() {
+        let strings = english();
+        let mut seen = 0;
+        for view in one_view_per_row() {
+            let Some(message) = view.strip() else {
+                continue;
+            };
+            let sentence = strings.text(message);
+            let tree = shown(&view, &strings);
+            let node = tree
+                .nodes
+                .iter()
+                .find(|node| text_of(node) == Some(sentence.as_str()))
+                .unwrap_or_else(|| panic!("{:?}: no strip node", view.row));
+            assert_eq!(node.role(), Role::Label, "{:?}", view.row);
+            assert_eq!(node.live(), Some(Live::Polite), "{:?}", view.row);
+            seen += 1;
+        }
+        assert!(seen > 0, "no row with a strip was visited");
+    }
+
+    #[test]
+    fn the_badge_stays_the_only_status_node() {
+        let strings = english();
+        for view in one_view_per_row() {
+            let tree = shown(&view, &strings);
+            let statuses = tree.nodes.iter().filter(|node| node.role() == Role::Status);
+            assert_eq!(statuses.count(), 1, "{:?}", view.row);
+        }
+    }
+
+    /// The panel's title is a heading whose text is its name, not a value.
+    #[test]
+    fn the_permission_panels_title_is_a_heading() {
+        let strings = english();
+        let view = permission();
+        let Picture::Panel { title, .. } = view.picture else {
+            panic!("not a panel: {view:?}");
+        };
+        let title = strings.label(title);
+        let tree = shown(&view, &strings);
+        let heading = tree.of_role(Role::Heading).expect("no heading");
+        assert_eq!(heading.label(), Some(title.as_str()));
+        assert_eq!(heading.value(), None);
+    }
+
+    /// Each live node with its text, in one tree.
+    fn live_nodes(tree: &Tree) -> Vec<(NodeId, String)> {
+        tree.ids
+            .iter()
+            .zip(&tree.nodes)
+            .filter(|(_, node)| node.live().is_some())
+            .filter_map(|(id, node)| text_of(node).map(|text| (*id, text.to_owned())))
+            .collect()
+    }
+
+    /// A view drawn twice gives its live nodes the same ids and texts, so
+    /// an adapter has nothing to announce in the second pass.
+    #[test]
+    fn the_live_nodes_keep_their_id_and_text_between_passes() {
+        let strings = english();
+        let shown = pass(&blurred(), None, true);
+        let ctx = themed();
+        let (first, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        let (second, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        let first = live_nodes(&first);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first, live_nodes(&second));
+    }
+
+    /// Across a state change the badge and the strip are renamed in place,
+    /// each once: the same two ids, each with its new text.
+    #[test]
+    fn a_state_change_renames_the_badge_and_the_strip_once() {
+        let strings = english();
+        let (before, after) = (blurred(), other_feeder());
+        let ctx = themed();
+        let (first, _) = draw(&ctx, Vec::new(), &pass(&before, None, true), &strings);
+        let (second, _) = draw(&ctx, Vec::new(), &pass(&after, None, true), &strings);
+        // Sorted: the tree's order is not the drawing order.
+        let (mut first, mut second) = (live_nodes(&first), live_nodes(&second));
+        first.sort_unstable();
+        second.sort_unstable();
+        let ids = |nodes: &[(NodeId, String)]| nodes.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        assert_eq!(ids(&first), ids(&second), "{first:?} {second:?}");
+        let mut texts: Vec<String> = second.into_iter().map(|(_, text)| text).collect();
+        texts.sort_unstable();
+        let badge = strings.text(&after.badge);
+        let sentence = strings.text(after.strip().expect("a strip"));
+        let mut expected = [badge, sentence];
+        expected.sort_unstable();
+        assert_eq!(texts, expected);
+        let old: Vec<&String> = first.iter().map(|(_, text)| text).collect();
+        assert!(texts.iter().all(|text| !old.contains(&text)), "{old:?}");
     }
 
     /// A covered picture nobody reads, with the guide pending: the badge
@@ -913,9 +1018,10 @@ mod tests {
         galleys.remove(0)
     }
 
-    /// The bounds of the node whose value is `text` (a label node).
+    /// The bounds of the node whose text is `text`: a label's value, or a
+    /// heading's name (the panel's title).
     fn label_bounds(tree: &Tree, text: &str, case: &str) -> Rect {
-        let node = tree.nodes.iter().find(|n| n.value() == Some(text));
+        let node = tree.nodes.iter().find(|n| text_of(n) == Some(text));
         bounds(node.unwrap_or_else(|| panic!("{case}: no node for {text:?}")))
     }
 

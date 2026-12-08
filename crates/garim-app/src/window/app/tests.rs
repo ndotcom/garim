@@ -15,7 +15,7 @@ use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use crate::window::tray::recording::{Record, Recording};
-use egui::accesskit::{Node, NodeId, Role};
+use egui::accesskit::{Live, Node, NodeId, Role};
 use egui::{
     Event, Key, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, pos2,
     vec2,
@@ -1907,6 +1907,162 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     // The warning's strip still has no close control (ui-spec 6).
     let close = app.strings.label(STRIP_CLOSE_ID);
     assert!(tree.named(&close).is_none(), "the warning can be closed");
+}
+
+/// The refusal shows a sentence and no title, so its Dialog node is named
+/// by a short string not shown on screen and described by the sentence, in
+/// both its forms (with and without the reading app's name).
+#[test]
+fn the_refusal_dialog_is_named_and_described_by_its_sentence() {
+    let zoom = AppName("Zoom".to_owned());
+    for reader in [Some(&zoom), None] {
+        let mut app = app(System::Macos);
+        let reason = app.strings.quit_refused(reader);
+        app.refusal = Some(Refusal {
+            text: reason.clone(),
+            focus_pending: true,
+        });
+        let tree = shown_twice(&themed(), |ui| app.refusal_dialog(ui.ctx()));
+        let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
+        let name = app.strings.label("tray-quit-refused-name");
+        assert_eq!(dialog.label(), Some(name.as_str()), "{reader:?}");
+        assert_eq!(dialog.description(), Some(reason.as_str()), "{reader:?}");
+    }
+}
+
+/// The confirmation's Dialog node is named by its visible title and
+/// described by its sentence.
+#[test]
+fn the_confirmation_dialog_is_named_by_its_title_and_described_by_its_sentence() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    app.confirm = Some(Confirm {
+        focus_pending: true,
+        shown_at: None,
+    });
+    let tree = shown_twice(&ctx, |ui| app.both(ui));
+    let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
+    let title = app.strings.label(settings_view::CONFIRM_TITLE_ID);
+    let body = app.strings.label(settings_view::CONFIRM_BODY_ID);
+    assert_eq!(dialog.label(), Some(title.as_str()));
+    assert_eq!(dialog.description(), Some(body.as_str()));
+}
+
+/// On Windows and Linux the strip's close button and the window's are both
+/// on the main screen; a screen reader tells them apart by name.
+#[test]
+fn the_strips_close_button_is_not_named_like_the_windows() {
+    for system in [System::Windows, System::Linux] {
+        for locale in [Locale::En, Locale::Ko] {
+            let mut app = app(system);
+            app.strings = Strings::for_system(locale, system);
+            let feeder = output_of(
+                Facts {
+                    session: SessionState::NotOwner,
+                    ..covered_facts()
+                },
+                true,
+            );
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                let choices = (&app.saved.user, &mut app.pictures);
+                paint(ui, system, &app.strings, &feeder, choices);
+            });
+            let strip = app.strings.label(STRIP_CLOSE_ID);
+            let window = app.strings.label("window-close");
+            assert_ne!(strip, window, "{system:?} {locale:?}");
+            for name in [&strip, &window] {
+                let buttons = tree
+                    .nodes
+                    .iter()
+                    .filter(|node| node.role() == Role::Button && node.label() == Some(name));
+                assert_eq!(buttons.count(), 1, "{system:?} {locale:?} {name}");
+            }
+        }
+    }
+}
+
+/// The bar's title node keeps one id from the main screen to Settings to
+/// About and back; it is a polite heading named by the screen's title on a
+/// sub-screen, so opening one is announced, and a plain label, not live,
+/// on the main screen.
+#[test]
+fn opening_settings_and_about_announces_their_title() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let name = app.strings.label("window-app-name");
+    let settings = app.strings.label(settings_view::TITLE_ID);
+    let about = app.strings.label(about_view::TITLE_ID);
+    let mut ids = Vec::new();
+    for (screen, text, live) in [
+        (Screen::Main, &name, None),
+        (Screen::Settings, &settings, Some(Live::Polite)),
+        (Screen::About, &about, Some(Live::Polite)),
+        (Screen::Main, &name, None),
+    ] {
+        app.set_screen(&ctx, screen);
+        let tree = frame(&ctx, Vec::new(), |ui| app.both(ui));
+        let at = tree
+            .nodes
+            .iter()
+            .position(|node| node.label().or(node.value()) == Some(text.as_str()))
+            .unwrap_or_else(|| panic!("{screen:?}: no title"));
+        let node = &tree.nodes[at];
+        assert_eq!(node.live(), live, "{screen:?}");
+        let role = if live.is_some() {
+            Role::Heading
+        } else {
+            Role::Label
+        };
+        assert_eq!(node.role(), role, "{screen:?}");
+        ids.push(tree.ids[at]);
+    }
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+}
+
+/// The bare-face warning on Settings and About is a polite live region.
+#[test]
+fn the_bare_face_warning_is_a_polite_live_region() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    for screen in [Screen::Settings, Screen::About] {
+        for (row, facts) in bare_facts() {
+            let view = window_view(&facts);
+            let warning = strings.text(view.bare_output_warning().expect("a warning"));
+            let tree = sub_tree(&strings, screen, &facts);
+            // A stock label's node, not the text run egui adds under it.
+            let node = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Label)
+                .find(|node| node.value() == Some(warning.as_str()))
+                .unwrap_or_else(|| panic!("{screen:?} {row:?}: no warning"));
+            assert_eq!(node.live(), Some(Live::Polite), "{screen:?} {row:?}");
+        }
+    }
+}
+
+/// About's two section headers are headings, their text the name.
+#[test]
+fn abouts_section_headers_are_headings() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let tree = sub_tree(&strings, Screen::About, &covered_facts());
+    let headings: Vec<&Node> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Heading)
+        .collect();
+    let about = strings.label(about_view::TITLE_ID);
+    let story = strings.label("about-story");
+    let author = strings.label("about-author");
+    // The tree's order is not the drawing order.
+    let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
+    labels.sort_unstable();
+    let mut expected = [
+        Some(about.as_str()),
+        Some(story.as_str()),
+        Some(author.as_str()),
+    ];
+    expected.sort_unstable();
+    assert_eq!(labels, expected);
+    assert!(headings.iter().all(|node| node.value().is_none()));
 }
 
 #[test]

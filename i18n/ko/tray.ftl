@@ -10,3 +10,6 @@ tray-quit-refused = { $app }에서 Garim Camera를 쓰고 있어요. 그 앱에�
 tray-quit-refused-no-app = 어떤 앱에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요.
 # draft (M6): not yet confirmed by the maintainer
 tray-quit-refused-ok = 확인
+# The refusal dialog's name for a screen reader; not shown on screen.
+# draft (a11y): not yet confirmed by the maintainer
+tray-quit-refused-name = 아직 가림을 종료할 수 없어요
