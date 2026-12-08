@@ -5,10 +5,11 @@
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
 # two models (YuNet and the face landmarks) with their model cards, the
-# licences, the camera usage description (i18n/<language>/macos.ftl) and
-# the extension's usage description (i18n/en/macos-extension.ftl), both
-# read by usage-string.sh, come from this repository. Builds nothing, signs
-# nothing, runs nothing of what it copies.
+# licences, the app icon (assets/icon/, see its SOURCES.md), the camera
+# usage description (i18n/<language>/macos.ftl) and the extension's usage
+# description (i18n/en/macos-extension.ftl), both read by usage-string.sh,
+# come from this repository. Builds nothing, signs nothing, runs nothing of
+# what it copies.
 # Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
 # target.
 #
@@ -78,6 +79,8 @@ models=("$repository"/models/face_landmarks_detector/*.onnx)
 [[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
     { echo "bundle-host: models/face_landmarks_detector must hold exactly one .onnx file" >&2; exit 1; }
 landmark_model=${models[0]}
+icon=$repository/assets/icon/Garim.icns
+[[ -f $icon && -s $icon ]] || { echo "bundle-host: $icon is missing or empty" >&2; exit 1; }
 # The extension's usage text (what System Settings shows where it lists
 # camera extensions), English only, read before anything is written: a
 # missing or refused fluent file fails here, with the reader's message,
@@ -88,7 +91,7 @@ extension_text=$("$(dirname "$0")/usage-string.sh" --message extension-usage-des
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
 for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model" \
-    "$landmark_model" "$repository"/i18n/{en,ko}/macos.ftl "$repository/i18n/en/macos-extension.ftl" \
+    "$landmark_model" "$icon" "$repository"/i18n/{en,ko}/macos.ftl "$repository/i18n/en/macos-extension.ftl" \
     ${page:+"$page"}; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
@@ -120,6 +123,7 @@ cp "$host" "$contents/MacOS/Garim"
 cp "$runtime_dir/libonnxruntime.dylib" "$contents/Frameworks/libonnxruntime.dylib"
 cp "$model" "$contents/Resources/models/yunet/"
 cp "$landmark_model" "$contents/Resources/models/face_landmarks_detector/"
+cp "$icon" "$contents/Resources/Garim.icns"
 cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"
 for bundled in yunet face_landmarks_detector; do
     cp "$repository/models/$bundled/LICENSE" "$repository/models/$bundled/MODEL_CARD.md" "$licenses/models/$bundled/"
