@@ -13,7 +13,8 @@
 ;   MessagesFile      the sentences, generated from i18n/*/installer.ftl
 ;   TestHooks         (test builds only) lets the tests redirect the runtime
 ;                     check to keys they plant and the Program Files check to
-;                     a directory they made
+;                     a directory they made, stand in for what Restart
+;                     Manager reports, and adds log lines of their own
 ; and names the output with ISCC's /F.
 ;
 ; What it does: installs into C:\Program Files\Garim and nowhere else,
@@ -25,8 +26,12 @@
 ; than the fixed one (dir), a directory, or one under it, that someone
 ; other than an administrator could have made or that is a junction or a
 ; link (acl), a missing or older Microsoft C++
-; runtime (runtime-missing), and a version lower than the installed one
-; (downgrade). No log is written unless /LOG is given.
+; runtime (runtime-missing), a version lower than the installed one
+; (downgrade), and the host or a filter held by a running program
+; (in-use), with a line "garim-holders: <value>" that names the holding
+; programs of the user's own session. The uninstaller refuses in-use the
+; same way, before it removes anything, with exit code 1. No program is
+; ever closed. No log is written unless /LOG is given.
 
 #if VER < EncodeVer(6,7,1)
   #error Inno Setup 6.7.1 or later is required
@@ -131,9 +136,14 @@ en.ErrorRegSvr32Failed=RegSvr32 failed with exit code %1. {#RegistrationFailed_e
 ko.ErrorRegSvr32Failed=종료 코드 %1로 인해 RegSvr32가 실패했습니다. {#RegistrationFailed_ko}
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\filters\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The filters first: the copy walks this list in order, so a filter loaded
+; after the in-use check meets Inno Setup's own in-use handling before the
+; host and ONNX Runtime are replaced. Registrations run after every copy,
+; in this order (x86 first): at tag is-6_7_1, Setup.Install.pas
+; L1283-1301.
 Source: "{#StageDir}\filters\garim-camera-x86.dll"; DestDir: "{app}\filters"; Flags: ignoreversion regserver 32bit
 Source: "{#StageDir}\filters\{#NativeFilter}"; DestDir: "{app}\filters"; Flags: ignoreversion regserver 64bit
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\filters\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{commonprograms}\Garim"; Filename: "{app}\garim-app.exe"
@@ -170,6 +180,36 @@ const
   INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
   ReparsePointAttribute = $400;
   DirectoryAttribute = $10;
+  // The host's file name in the installation (package.ps1 stages it so).
+  HostFile = 'garim-app.exe';
+  GENERIC_WRITE = $40000000;
+  // FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE.
+  ShareEverything = 7;
+  OPEN_EXISTING = 3;
+  INVALID_HANDLE_VALUE = $FFFFFFFF;
+  ERROR_SHARING_VIOLATION = 32;
+  ERROR_MORE_DATA = 234;
+  // One RM_PROCESS_INFO record (668 bytes) in a String's two-byte
+  // characters.
+  RecordChars = 334;
+  RmService = 3;
+  RmCritical = 1000;
+  // RM_INVALID_TS_SESSION: Restart Manager could not tell the session.
+  UnknownSession = $FFFFFFFF;
+  // Inno Setup's own copy tries a held file once and retries four times,
+  // a second apart (at tag is-6_7_1, Setup.Install.pas L1170 and
+  // L505-528).
+  ProbeRounds = 5;
+  ShownNames = 3;
+
+type
+  // One program Restart Manager lists as holding a file, as
+  // RecordsFromBuffer reads it.
+  THolder = record
+    Name: String;
+    AppType, Status, Session, Restartable, ProcessId: Cardinal;
+  end;
+  THolders = array of THolder;
 
 var
   // This run's refusal token, for the Preparing page; '' on every other page.
@@ -193,6 +233,33 @@ procedure RtlMoveMemory(Destination: String; Source: Cardinal; Count: Cardinal);
   external 'RtlMoveMemory@kernel32.dll stdcall';
 function GetFileAttributesW(Path: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
+function CreateFileW(Name: String; Access, Share, Security, Disposition, Flags, Template: Cardinal): Cardinal;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseHandle(Handle: Cardinal): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+function GetCurrentProcessId: Cardinal;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(ProcessId: Cardinal; var SessionId: Cardinal): Boolean;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
+// Restart Manager, delay-loaded so that Setup and the uninstaller start
+// without it: a call then raises an exception, which ReadHolders catches.
+// A String passed by value hands over its characters, which the callee
+// may write into (as RtlMoveMemory above); FileName is the one pointer of
+// the array of file names.
+function RmStartSession(var Session: Cardinal; Flags: Cardinal; Key: String): Cardinal;
+  external 'RmStartSession@rstrtmgr.dll stdcall delayload';
+function RmRegisterResources(Session, FileCount: Cardinal; var FileName: Cardinal;
+  AppCount, Apps, ServiceCount, Services: Cardinal): Cardinal;
+  external 'RmRegisterResources@rstrtmgr.dll stdcall delayload';
+function RmGetList(Session: Cardinal; var Needed, Count: Cardinal; Buffer: String;
+  var Reasons: Cardinal): Cardinal;
+  external 'RmGetList@rstrtmgr.dll stdcall delayload';
+function RmEndSession(Session: Cardinal): Cardinal;
+  external 'RmEndSession@rstrtmgr.dll stdcall delayload';
+#ifdef TestHooks
+procedure CopyBytes(Destination: String; Source: AnsiString; Count: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall';
+#endif
 
 function FixedDir: String;
 begin
@@ -633,14 +700,365 @@ begin
   end;
 end;
 
+// --- Programs that hold Garim's files ---
+
+// The directory this run replaces files in or removes: the fixed one for
+// Setup (Refusal has refused any other before it asks), the uninstaller's
+// own {app}.
+function GuardedDir: String;
+begin
+  if IsUninstaller then
+    Result := ExpandConstant('{app}')
+  else
+    Result := FixedDir;
+end;
+
+// The files whose holder must let go first: 0 the host, 1 the x86 filter,
+// 2 the native filter; '' beyond.
+function GuardedFile(Index: Integer): String;
+begin
+  case Index of
+    0: Result := GuardedDir + '\' + HostFile;
+    1: Result := GuardedDir + '\filters\garim-camera-x86.dll';
+    2: Result := GuardedDir + '\filters\' + NativeFilter;
+  else
+    Result := '';
+  end;
+end;
+
+// Whether Path exists and a running program holds it. The probe is
+// Chromium's installer's (chrome/installer/util/conditional_work_item.cc
+// L57-85 at 5478b1c4, ConditionFileInUse): an open for write that shares
+// everything, so only a handle that refuses write sharing, or a mapped
+// image, makes it fail with a sharing violation (Microsoft's FAT sample,
+// filesys/fastfat/create.c L3573-3592 at bc620750, refuses a write open
+// of a file mapped as an image). OPEN_EXISTING, nothing written; the
+// handle is closed at once. Only error 32 counts: a file that cannot be
+// opened for another reason is left to the copy's own error handling.
+function IsHeld(const Path: String): Boolean;
+var
+  Handle: Cardinal;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  Handle := CreateFileW(Path, GENERIC_WRITE, ShareEverything, 0, OPEN_EXISTING, 0, 0);
+  if Handle <> INVALID_HANDLE_VALUE then
+    CloseHandle(Handle)
+  else
+    Result := DLLGetLastError = ERROR_SHARING_VIOLATION;
+end;
+
+// Whether any guarded file stays held over the rounds Inno Setup's own
+// copy would wait, all three probed each round: a reader that shares no
+// write access and lets go within them is waited out, a loaded image is
+// not. The page does not repaint while it waits (a script cannot process
+// messages), about four seconds at most.
+function AnyHeld: Boolean;
+var
+  Attempt, I: Integer;
+begin
+  Result := False;
+  for Attempt := 1 to ProbeRounds do begin
+    Result := False;
+    for I := 0 to 2 do
+      if IsHeld(GuardedFile(I)) then
+        Result := True;
+#ifdef TestHooks
+    if Result then
+      Log('garim-test-probe: round ' + IntToStr(Attempt) + ' held')
+    else
+      Log('garim-test-probe: round ' + IntToStr(Attempt) + ' free');
+#endif
+    if not Result then
+      Exit;
+    if Attempt < ProbeRounds then
+      Sleep(1000);
+  end;
+end;
+
+// The 32-bit little-endian value in Buffer's characters CharIndex and
+// CharIndex + 1 (1-based).
+function DWordAt(const Buffer: String; CharIndex: Integer): Cardinal;
+var
+  LowPart, HighPart: Cardinal;
+begin
+  LowPart := Ord(Buffer[CharIndex]);
+  HighPart := Ord(Buffer[CharIndex + 1]);
+  Result := LowPart or (HighPart shl 16);
+end;
+
+// The one reader of Restart Manager's RM_PROCESS_INFO records (Microsoft's
+// restartmanager.h; Inno Setup's Components/RestartManager.pas L60-76 at
+// tag is-6_7_1): per record of 668 bytes, the process id at byte 0, the
+// name at 12 (256 characters, ended by #0), the application type at 652,
+// the status at 656, the session at 660, restartable at 664. False, and
+// no holders, when Buffer is shorter than Count records.
+function RecordsFromBuffer(const Buffer: String; Count: Integer; var Holders: THolders): Boolean;
+var
+  I, Start, NameEnd: Integer;
+  Holder: THolder;
+begin
+  SetArrayLength(Holders, 0);
+  Result := (Count >= 0) and (Length(Buffer) >= Count * RecordChars);
+  if not Result then
+    Exit;
+  SetArrayLength(Holders, Count);
+  for I := 0 to Count - 1 do begin
+    Start := I * RecordChars + 1;
+    Holder.ProcessId := DWordAt(Buffer, Start);
+    Holder.Name := Copy(Buffer, Start + 6, 256);
+    NameEnd := Pos(#0, Holder.Name);
+    if NameEnd > 0 then
+      Holder.Name := Copy(Holder.Name, 1, NameEnd - 1);
+    Holder.AppType := DWordAt(Buffer, Start + 326);
+    Holder.Status := DWordAt(Buffer, Start + 328);
+    Holder.Session := DWordAt(Buffer, Start + 330);
+    Holder.Restartable := DWordAt(Buffer, Start + 332);
+    Holders[I] := Holder;
+  end;
+end;
+
+#ifdef TestHooks
+// Test builds only: the tests stand in for what Restart Manager reports.
+// HoldersFail (1) makes the read fail; HolderRecords holds raw records,
+// copied byte for byte into the String the real list arrives in and read
+// by the same parser. True when a hook decided; Found is then the read's
+// result.
+function HookedHolders(var Holders: THolders; var Found: Boolean): Boolean;
+var
+  Fail: Cardinal;
+  Bytes: AnsiString;
+  Buffer: String;
+begin
+  Result := True;
+  Found := False;
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'HoldersFail', Fail) and (Fail = 1) then
+    Exit;
+  if not RegQueryBinaryValue(HKLM64, 'SOFTWARE\GarimTest', 'HolderRecords', Bytes) then begin
+    Result := False;
+    Exit;
+  end;
+  if Length(Bytes) mod (RecordChars * 2) <> 0 then
+    Exit;
+  SetLength(Buffer, Length(Bytes) div 2);
+  if Length(Bytes) > 0 then
+    CopyBytes(Buffer, Bytes, Length(Bytes));
+  Found := RecordsFromBuffer(Buffer, Length(Bytes) div (RecordChars * 2), Holders);
+end;
+
+// Test builds only: each record as numbers, so the tests can check the
+// layout against holders whose process ids they know.
+procedure LogRecords(var Holders: THolders);
+var
+  I: Integer;
+begin
+  for I := 0 to GetArrayLength(Holders) - 1 do
+    Log('garim-test-record: pid=' + IntToStr(Holders[I].ProcessId) + ' type=' + IntToStr(Holders[I].AppType) +
+      ' status=' + IntToStr(Holders[I].Status) + ' session=' + IntToStr(Holders[I].Session) +
+      ' restartable=' + IntToStr(Holders[I].Restartable));
+end;
+#endif
+
+// The programs Restart Manager lists as holding a guarded file (as Inno
+// Setup reads them for its own close-applications step, which Garim does
+// not use: Setup.WizardForm.pas at tag is-6_7_1). False, with no holders,
+// when the list cannot be read or names nobody. It only decides what the
+// refusal says, never whether to refuse.
+function ReadHolders(var Holders: THolders): Boolean;
+var
+  Session, Needed, Count, Reasons, FilePointer, Error: Cardinal;
+  Key, Path, Buffer: String;
+  I, Calls: Integer;
+#ifdef TestHooks
+  Found: Boolean;
+#endif
+begin
+  Result := False;
+  SetArrayLength(Holders, 0);
+#ifdef TestHooks
+  if HookedHolders(Holders, Found) then begin
+    Result := Found;
+    Exit;
+  end;
+#endif
+  try
+    // CCH_RM_SESSION_KEY + 1 characters, all #0: RmStartSession does not
+    // always end the key (Setup.MainFunc.pas L3705-3709 at is-6_7_1).
+    Key := StringOfChar(#0, 33);
+    if RmStartSession(Session, 0, Key) <> 0 then
+      Exit;
+    try
+      for I := 0 to 2 do begin
+        Path := GuardedFile(I);
+        if FileExists(Path) then begin
+          // A pointer to Path's characters; Path is not changed until the
+          // call has returned.
+          FilePointer := CastStringToInteger(Path);
+          if RmRegisterResources(Session, 1, FilePointer, 0, 0, 0, 0) <> 0 then
+            Exit;
+        end;
+      end;
+      // With no room, the answer is ERROR_MORE_DATA and how many there
+      // are when anyone holds a file; anything else names nobody.
+      Count := 0;
+      Buffer := '';
+      if RmGetList(Session, Needed, Count, Buffer, Reasons) <> ERROR_MORE_DATA then
+        Exit;
+      // A program may start or end between calls: at most three more.
+      Calls := 0;
+      repeat
+        Calls := Calls + 1;
+        Count := Needed;
+        SetLength(Buffer, Needed * RecordChars);
+        Error := RmGetList(Session, Needed, Count, Buffer, Reasons);
+      until (Error <> ERROR_MORE_DATA) or (Calls = 3);
+      // Count is what this call filled; the rest of the buffer is not.
+      if Error = 0 then
+        Result := RecordsFromBuffer(Buffer, Count, Holders);
+    finally
+      RmEndSession(Session);
+    end;
+  except
+    SetArrayLength(Holders, 0);
+    Result := False;
+  end;
+end;
+
+// This process's session, or False when it cannot be read (every holder
+// then counts as another session's, so nobody is named).
+function OwnSession(var Session: Cardinal): Boolean;
+#ifdef TestHooks
+var
+  Fail: Cardinal;
+#endif
+begin
+  Result := ProcessIdToSessionId(GetCurrentProcessId, Session);
+#ifdef TestHooks
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'SessionReadFails', Fail) and (Fail = 1) then
+    Result := False;
+  if Result then
+    Log('garim-test-own-session: ' + IntToStr(Session));
+#endif
+end;
+
+// A holder's name as it may be shown and logged: another program's text,
+// so never used as a path, a command or a format. Only what follows the
+// last backslash (no path is shown); a control character (it would start
+// a new log line), ";" (it separates names in the log), "%" (a message
+// argument) and "&" (a label's shortcut mark) become spaces; at most 60
+// characters, trimmed. May be ''.
+function CleanName(const Raw: String): String;
+var
+  I, Start: Integer;
+  C: Char;
+begin
+  Result := '';
+  I := Length(Raw);
+  while (I > 0) and (Raw[I] <> '\') do
+    I := I - 1;
+  Start := I + 1;
+  for I := Start to Length(Raw) do begin
+    C := Raw[I];
+    if (Ord(C) < 32) or (C = ';') or (C = '%') or (C = '&') then
+      Result := Result + ' '
+    else
+      Result := Result + C;
+  end;
+  Result := Trim(Copy(Result, 1, 60));
+end;
+
+// Whether Name is Garim's host as Restart Manager names it: the host has
+// no version resource, so it is named by its file name without ".exe"
+// (measured on Windows 11). The list changes when the host gains a
+// description.
+function IsGarim(const Name: String): Boolean;
+begin
+  Result := (CompareText(Name, HostFile) = 0) or (CompareText(Name, ChangeFileExt(HostFile, '')) = 0);
+end;
+
+function NameListed(var Names: TArrayOfString; Count: Integer; const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to Count - 1 do
+    if CompareText(Names[I], Name) = 0 then
+      Result := True;
+end;
+
+// The in-use sentence, and in LogValue what the log says of the holders:
+// "garim" when Garim itself holds a file; else up to three names of the
+// user's own session, joined by "; "; else "other-account" when a holder
+// is in another session or its session is unknown; else "unknown".
+// Services and critical processes are not counted. A name of another
+// session is never read: the session is decided first.
+function HolderSentence(var LogValue: String): String;
+var
+  Holders: THolders;
+  Names: TArrayOfString;
+  Mine: Cardinal;
+  MineKnown, Elsewhere: Boolean;
+  Name, Shown: String;
+  I, Count: Integer;
+begin
+  if not ReadHolders(Holders) then
+    SetArrayLength(Holders, 0);
+#ifdef TestHooks
+  LogRecords(Holders);
+#endif
+  MineKnown := OwnSession(Mine);
+  Elsewhere := False;
+  Count := 0;
+  SetArrayLength(Names, GetArrayLength(Holders));
+  for I := 0 to GetArrayLength(Holders) - 1 do begin
+    if (Holders[I].AppType <> RmService) and (Holders[I].AppType <> RmCritical) then begin
+      if not MineKnown or (Holders[I].Session = UnknownSession) or (Holders[I].Session <> Mine) then
+        Elsewhere := True
+      else begin
+        Name := CleanName(Holders[I].Name);
+        if IsGarim(Name) then begin
+          LogValue := 'garim';
+          Result := CustomMessage('InUseGarim');
+          Exit;
+        end;
+        if (Name <> '') and not NameListed(Names, Count, Name) then begin
+          Names[Count] := Name;
+          Count := Count + 1;
+        end;
+      end;
+    end;
+  end;
+  if Count > 0 then begin
+    LogValue := Names[0];
+    Shown := Names[0];
+    for I := 1 to Count - 1 do
+      if I < ShownNames then begin
+        LogValue := LogValue + '; ' + Names[I];
+        Shown := Shown + ', ' + Names[I];
+      end;
+    if Count > ShownNames then
+      Result := FmtMessage(CustomMessage('InUseNamedMore'), [Shown])
+    else
+      Result := FmtMessage(CustomMessage('InUseNamed'), [Shown]);
+  end else if Elsewhere then begin
+    LogValue := 'other-account';
+    Result := CustomMessage('InUseOtherAccount');
+  end else begin
+    LogValue := 'unknown';
+    Result := CustomMessage('InUseGeneric');
+  end;
+end;
+
 // --- Refusals ---
 
 // The sentence and token of the first reason to install nothing, or ''.
 // Each is logged as "garim-refusal: <token>" with details that name no
-// user, path or program.
+// user or path; only in-use names programs, those of the user's own
+// session (HolderSentence).
 function Refusal(var Token: String): String;
 var
-  Problem, Found32, Found64, Installed: String;
+  Problem, Found32, Found64, Installed, Holders: String;
   Qualifies32, Qualifies64: Boolean;
 begin
   Token := '';
@@ -678,6 +1096,15 @@ begin
     Log('garim-refusal: downgrade (installed ' + Installed + ', this is {#AppVersion})');
     Result := CustomMessage('Downgrade');
     Exit;
+  end;
+  // Last: the only check that waits, and the others do not need the
+  // files to be free. The holders' names reach the log the caller asked
+  // for, and Inno Setup logs the sentence too ("PrepareToInstall failed").
+  if AnyHeld then begin
+    Token := 'in-use';
+    Log('garim-refusal: in-use');
+    Result := HolderSentence(Holders);
+    Log('garim-holders: ' + Holders);
   end;
 end;
 
@@ -829,6 +1256,25 @@ begin
     RemoveOwnCameraKeys(HKLM32, '32-bit');
     RemoveOwnCameraKeys(HKLM64, '64-bit');
   end;
+end;
+
+// The uninstaller refuses as Setup does, before its confirmation and
+// before anything is removed (at tag is-6_7_1, Setup.Uninstall.pas
+// L685-692: False aborts, and the exit code stays 1). A silent uninstall
+// shows no box; Windows' "Uninstall" runs it with a window, so the user
+// sees the sentence there.
+function InitializeUninstall: Boolean;
+var
+  Sentence, Holders: String;
+begin
+  Result := not AnyHeld;
+  if Result then
+    Exit;
+  Log('garim-refusal: in-use');
+  Sentence := HolderSentence(Holders);
+  Log('garim-holders: ' + Holders);
+  if not UninstallSilent then
+    SuppressibleMsgBox(Sentence, mbError, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

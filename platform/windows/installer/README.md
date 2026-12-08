@@ -51,7 +51,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed). |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -75,27 +75,83 @@ new directory under the temporary directory and runs that copy (Inno Setup
 6.7.1, `Setup.Uninstall.pas`, `RunFirstPhase`). A caller that checks the
 result waits until that process has ended and `unins000.exe` is gone.
 
-## When another program holds a filter
+The uninstaller's exit codes: 0 removed; 1 not removed, which is a refusal
+because a program holds Garim's files (the log, if one was asked for, has
+`garim-refusal: in-use` and `garim-holders: <value>`, below), and is also
+what "No" at its confirmation gives, and the code of a second Setup
+started while one runs. Only the log tells them apart. A refused uninstall removes nothing: the
+directory, the registration and the uninstall entry stay.
+
+## When another program holds Garim's files
 
 A browser or a meeting app that has listed cameras keeps Garim Camera loaded
-until its last window closes. Setup does not yet look for that itself, so
-what happens is Inno Setup's own behaviour (it never closes the program):
+until its last window closes, and a running Garim holds its own host.
+Before it writes anything, Setup (and the uninstaller, before it removes
+anything) checks the host (`garim-app.exe`) and both filters: it opens
+each for write, sharing everything, writing nothing (the probe of
+Chromium's installer). A sharing violation means held. It probes all
+three once a second, up to five times, as Inno Setup's own copy retries
+a held file; a program that lets go within those four seconds is waited
+out. If a file is still held, the run is refused with `in-use`, and
+Setup closes no program, ever.
 
-- a silent upgrade cannot replace the held file, aborts and rolls back
-  (exit 5);
-- an upgrade in its window shows Inno Setup's box, whose "Skip" keeps the old
-  filter while Setup ends with exit 0: host and filter may then be of
-  different versions until Setup runs again;
-- the uninstaller removes the registration, leaves the held filter file and
-  its directory, and ends with exit 0.
+The sentence names what holds the files, read with Windows' Restart
+Manager:
 
-Close every browser and meeting app before installing, upgrading or
-uninstalling.
+| `garim-holders:` | What the sentence says |
+| --- | --- |
+| `garim` | Garim is open: quit it from its tray icon. |
+| up to three names, joined by `; ` | The programs of this user's session, by the names Windows gives them; "and others" when there are more than three. |
+| `other-account` | A program of another account (or of a session Windows cannot tell) holds them. |
+| `unknown` | Nobody could be named: Restart Manager did not answer, listed only services, or listed a program with no usable name. |
+
+What is read, shown and logged: the display names of programs that hold
+those three files in the installing user's own session. They are shown
+to that user, and written to the log only when the caller asked for one
+with `/LOG`; Inno Setup itself logs the sentence too (`PrepareToInstall
+failed: ...`), so the names appear there a second time. A program of
+another session is never named, shown or logged. No process id, path or
+session is logged; a name is cut to what follows its last backslash,
+control characters and `;`, `%` and `&` become spaces, and it is cut to
+60 characters. Nothing is sent and nothing is kept. Garim is recognised
+by its host's file name (`garim-app`, as Windows names a program without
+a version resource).
+
+In a window the refusal is the Preparing page with Cancel only; there is
+no retry inside the run: close the programs and run Setup again. The
+uninstaller shows the sentence in a message box when it runs with a
+window (from Windows' Installed apps); a silent uninstall (`/SILENT` or
+`/VERYSILENT`, as Windows' quiet uninstall runs it) shows nothing, logs
+and exits with 1.
 
 ## Known limits
 
 - Nothing of Garim has been run on Windows 10; the x64 setup program
   allows it from build 19044 on.
+- The in-use check was measured with Microsoft Defender on Windows 11
+  ARM64 build 26300: a loaded filter, the running host and a reader that
+  shares no write access were found held; an Explorer window on the
+  folder, a Properties sheet on a filter and a file just written were
+  not. No measurement exists for Windows 10 or for another scanner. A
+  scanner that holds a file without write sharing for longer than about
+  four seconds gives a refusal that running Setup again clears.
+- A reader that shares read and delete but not write, and holds a file
+  longer than about four seconds, is refused although its file could
+  have been deleted (its delete succeeded on Windows 11).
+- While it probes, the Preparing page does not repaint, for about four
+  seconds at most; Cancel pressed then is acted on afterwards (exit 7).
+  There is no retry inside a run: close the programs and run Setup again.
+  After Garim is closed, a second run may name another program that still
+  holds a filter: each run names what holds the files then.
+- Between the check and the copy a program can still load a filter. It
+  then meets Inno Setup's own handling of a file in use: with
+  `/SUPPRESSMSGBOXES` a silent run exits 5 (without it, Inno Setup's own
+  in-use box is shown even in a silent run); a first install is then
+  removed; an upgrade can leave the files already copied beside older
+  ones; run Setup again. In a window Inno Setup's box offers "Skip",
+  which keeps the old filter beside the new host until Setup is run
+  again. The filters are copied first, so a silent run that fails there
+  has not yet replaced the host or ONNX Runtime.
 - A failed upgrade is not undone: Inno Setup does not restore files that
   existed before the run. Every registry key still names a file that exists,
   and running Setup again repairs it.

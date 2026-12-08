@@ -119,13 +119,24 @@ function Write-FakePe([string]$Path, [int]$Major, [int]$Minor) {
     return , $bytes
 }
 
-# The eight messages as fluent lines, joined by $Newline.
+# The text Get-FluentText writes for $Key, and what the reader makes of it:
+# the keys of $PlaceableKeys carry their one placeable, read as %1.
+function Get-FluentSample([string]$Key) {
+    if ($PlaceableKeys -contains $Key) { return "Text of ${Key}: { `$names }." }
+    return "Text of $Key."
+}
+function Get-ReadSample([string]$Key) {
+    if ($PlaceableKeys -contains $Key) { return "Text of ${Key}: %1." }
+    return "Text of $Key."
+}
+
+# The twelve messages as fluent lines, joined by $Newline.
 function Get-FluentText([string]$Newline, [string[]]$Skip = @()) {
     $lines = @('# a comment', '')
     foreach ($key in $InstallerMessageNames.Keys) {
         if ($Skip -contains $key) { continue }
         $lines += '# draft (test): not yet confirmed'
-        $lines += "$key = Text of $key."
+        $lines += "$key = $(Get-FluentSample $key)"
     }
     return ($lines -join $Newline) + $Newline
 }
@@ -283,27 +294,54 @@ Test-Case 'messages_need_equal_keys' {
     Assert-Throws { ConvertTo-InnoMessages $korean $english 'en.ftl' 'ko.ftl' } '^en\.ftl: key installer-settings-left is missing'
     $extra = @((Get-FluentText "`n") -split "`n") + 'installer-something-else = More.'
     Assert-Throws { Read-InstallerMessages $extra 'ko.ftl' } '^ko\.ftl:\d+: unknown key installer-something-else'
-    $twice = @((Get-FluentText "`n") -split "`n") + 'installer-in-use = Again.'
+    $twice = @((Get-FluentText "`n") -split "`n") + 'installer-downgrade = Again.'
     Assert-Throws { Read-InstallerMessages $twice 'ko.ftl' } 'appears twice'
 }
 
 Test-Case 'messages_refuse_a_placeable' {
-    Assert-Throws { Read-InstallerMessages @('# c', 'installer-in-use = { $app } is open.') 'en.ftl' } '^en\.ftl:2: a placeable'
-    Assert-Throws { Read-InstallerMessages @('installer-in-use = closing } brace') 'en.ftl' } '^en\.ftl:1: a placeable'
-    Assert-Throws { Read-InstallerMessages @('installer-in-use = Text', '    .title = Title') 'en.ftl' } '^en\.ftl:2: a continuation or attribute'
-    Assert-Throws { Read-InstallerMessages @('installer-in-use =', '    Text on the next line') 'en.ftl' } '^en\.ftl:1: not a one-line'
-    Assert-Throws { Read-InstallerMessages @('installer-in-use = 100% sure') 'en.ftl' } '^en\.ftl:1: a percent sign'
+    Assert-Throws { Read-InstallerMessages @('# c', 'installer-downgrade = { $app } is open.') 'en.ftl' } '^en\.ftl:2: a placeable'
+    Assert-Throws { Read-InstallerMessages @('installer-downgrade = closing } brace') 'en.ftl' } '^en\.ftl:1: a placeable'
+    Assert-Throws { Read-InstallerMessages @('installer-downgrade = Text', '    .title = Title') 'en.ftl' } '^en\.ftl:2: a continuation or attribute'
+    Assert-Throws { Read-InstallerMessages @('installer-downgrade =', '    Text on the next line') 'en.ftl' } '^en\.ftl:1: not a one-line'
+    Assert-Throws { Read-InstallerMessages @('installer-downgrade = 100% sure') 'en.ftl' } '^en\.ftl:1: a percent sign'
     Assert-Throws { Read-InstallerMessages @('-term = Garim') 'en.ftl' } '^en\.ftl:1: not a one-line'
 }
 
+Test-Case 'messages_take_one_names_placeable_only_in_the_marked_keys' {
+    Assert-Equal 'installer-in-use-named|installer-in-use-named-more' ($PlaceableKeys -join '|') 'the marked keys'
+    foreach ($key in $PlaceableKeys) {
+        Assert-Equal 'Programs: %1. Close them.' (Read-InstallerMessages @("$key = Programs: { `$names }. Close them.") 'en.ftl')[$key] "$key, spaced"
+        Assert-Equal 'Programs: %1.' (Read-InstallerMessages @("$key = Programs: {`$names}.") 'en.ftl')[$key] "$key, unspaced"
+        Assert-Throws { Read-InstallerMessages @("$key = Programs are open.") 'en.ftl' } "^en\.ftl:1: $key needs exactly one \{ \`$names \}"
+        Assert-Throws { Read-InstallerMessages @("$key = { `$names } and { `$names }.") 'en.ftl' } "^en\.ftl:1: $key needs exactly one"
+        Assert-Throws { Read-InstallerMessages @("$key = { `$Names } are open.") 'en.ftl' } "^en\.ftl:1: $key needs exactly one"
+        Assert-Throws { Read-InstallerMessages @("$key = { `$names } in { `$app }.") 'en.ftl' } '^en\.ftl:1: a placeable'
+        Assert-Throws { Read-InstallerMessages @("$key = { `$names } at 100%.") 'en.ftl' } '^en\.ftl:1: a percent sign'
+        Assert-Throws { Read-InstallerMessages @("$key = { `$names }, written %1.") 'en.ftl' } '^en\.ftl:1: a percent sign'
+    }
+    # The placeable in a key that does not take it.
+    Assert-Throws { Read-InstallerMessages @('installer-in-use-generic = { $names } is open.') 'en.ftl' } '^en\.ftl:1: a placeable'
+    Assert-Throws { Read-InstallerMessages @('installer-in-use-garim = { $names } is open.') 'en.ftl' } '^en\.ftl:1: a placeable'
+    # Both languages are held to it.
+    $english = Read-InstallerMessages ((Get-FluentText "`n") -split "`n") 'en.ftl'
+    $koreanLines = @((Get-FluentText "`n") -split "`n" | ForEach-Object { $_ -replace '\{ \$names \}', 'names' })
+    Assert-Throws { Read-InstallerMessages $koreanLines 'ko.ftl' } '^ko\.ftl:\d+: installer-in-use-named needs exactly one'
+    $include = ConvertTo-InnoMessages $english $english 'en.ftl' 'ko.ftl'
+    $percent = @($include -split '\r?\n' | Where-Object { $_.Contains('%') })
+    Assert-Equal 4 $percent.Count "lines with a percent sign: $($percent -join ' | ')"
+    foreach ($line in $percent) {
+        Assert-True ($line -match '^(en|ko)\.InUseNamed(More)?=[^%]*%1[^%]*$') "one %1 in a marked message only: $line"
+    }
+}
+
 Test-Case 'messages_refuse_a_control_character' {
-    Assert-Throws { Read-InstallerMessages @("installer-in-use = Close it`rand try again.") 'en.ftl' } '^en\.ftl:1: a control character'
-    Assert-Throws { Read-InstallerMessages @("installer-in-use = Close it`tand try again.") 'en.ftl' } '^en\.ftl:1: a control character'
-    Assert-Throws { Read-InstallerMessages @('# c', "installer-in-use = Trailing carriage return`r") 'en.ftl' } '^en\.ftl:2: a control character'
+    Assert-Throws { Read-InstallerMessages @("installer-downgrade = Close it`rand try again.") 'en.ftl' } '^en\.ftl:1: a control character'
+    Assert-Throws { Read-InstallerMessages @("installer-downgrade = Close it`tand try again.") 'en.ftl' } '^en\.ftl:1: a control character'
+    Assert-Throws { Read-InstallerMessages @('# c', "installer-downgrade = Trailing carriage return`r") 'en.ftl' } '^en\.ftl:2: a control character'
 }
 
 Test-Case 'messages_refuse_a_tab_indented_line' {
-    Assert-Throws { Read-InstallerMessages @('installer-in-use = Text', "`t.title = Title") 'en.ftl' } '^en\.ftl:2: a continuation or attribute'
+    Assert-Throws { Read-InstallerMessages @('installer-downgrade = Text', "`t.title = Title") 'en.ftl' } '^en\.ftl:2: a continuation or attribute'
 }
 
 Test-Case 'messages_read_crlf_and_lf_alike' {
@@ -313,22 +351,22 @@ Test-Case 'messages_read_crlf_and_lf_alike' {
     [IO.File]::WriteAllText($crlf, (Get-FluentText "`r`n"), $utf8)
     $fromLf = Read-InstallerMessages (Read-SourceLines $lf) $lf
     $fromCrlf = Read-InstallerMessages (Read-SourceLines $crlf) $crlf
-    Assert-Equal 8 $fromLf.Count 'messages from LF'
+    Assert-Equal 12 $fromLf.Count 'messages from LF'
     foreach ($key in $InstallerMessageNames.Keys) {
         Assert-Equal $fromLf[$key] $fromCrlf[$key] $key
-        Assert-Equal "Text of $key." $fromCrlf[$key] "$key from CRLF"
+        Assert-Equal (Get-ReadSample $key) $fromCrlf[$key] "$key from CRLF"
     }
 }
 
 Test-Case 'messages_read_a_file_that_starts_with_a_byte_order_mark' {
     $path = Join-Path $scratch 'bom.ftl'
     # The first line is a message, so a mark left in the text would break it.
-    $text = "installer-in-use = First.`r`n" + (Get-FluentText "`r`n" @('installer-in-use'))
+    $text = "installer-downgrade = First.`r`n" + (Get-FluentText "`r`n" @('installer-downgrade'))
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($true)))
     Assert-Equal 0xEF ([IO.File]::ReadAllBytes($path)[0]) 'the file starts with the mark'
     $messages = Read-InstallerMessages (Read-SourceLines $path) $path
-    Assert-Equal 'First.' $messages['installer-in-use'] 'first message'
-    Assert-Equal 8 $messages.Count 'messages'
+    Assert-Equal 'First.' $messages['installer-downgrade'] 'first message'
+    Assert-Equal 12 $messages.Count 'messages'
 }
 
 Test-Case 'a_relative_out_lands_under_the_current_location' {
@@ -343,13 +381,16 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_eight_messages_each' {
+Test-Case 'the_real_fluent_files_produce_twelve_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
         $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 8 $own.Count "$language messages"
+        Assert-Equal 12 $own.Count "$language messages"
+        foreach ($name in 'InUseNamed', 'InUseNamedMore') {
+            Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
+        }
         foreach ($name in $InstallerMessageNames.Values) {
             Assert-True (@($own | Where-Object { $_.StartsWith("$language.$name=") }).Count -eq 1) "$language.$name once"
         }
@@ -570,22 +611,47 @@ Test-Case 'program_files_may_grant_only_read_and_execute' {
     Assert-True ((Get-ProgramFilesProblem 'O:S-1-5-21-1-2-3-1001D:PAI(A;;0x1200a9;;;BU)(A;;FA;;;BA)') -match '^owner') 'owned by a user'
 }
 
-Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
-    # Every line of garim.iss that names SOFTWARE\GarimTest lies between
-    # `#ifdef TestHooks` and its `#endif`, so a release build reads none.
-    $lines = Read-SourceLines $issPath
+# The hook lines of a script's text: each line that names SOFTWARE\GarimTest
+# or a log line of the tests' own (garim-test-...), with whether it lies
+# between `#ifdef TestHooks` and the next `#else`, `#elif` or `#endif`. A
+# nested #if inside a hook region ends it early, which can only make a
+# line count as outside.
+function Get-HookLines([string[]]$Lines) {
+    $found = New-Object Collections.Generic.List[object]
     $inHooks = $false
-    $named = 0
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $line = $lines[$i].Trim()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i].Trim()
         if ($line -eq '#ifdef TestHooks') { $inHooks = $true; continue }
-        if ($inHooks -and $line -match '^#endif') { $inHooks = $false; continue }
-        if ($line.Contains('GarimTest')) {
-            $named++
-            Assert-True $inHooks "garim.iss:$($i + 1) names GarimTest outside #ifdef TestHooks: $line"
+        if ($inHooks -and $line -match '^#(endif|else|elif)') { $inHooks = $false; continue }
+        if ($line.Contains('GarimTest') -or $line.Contains('garim-test-')) {
+            $found.Add([pscustomobject]@{ Number = $i + 1; Text = $line; InHooks = $inHooks })
         }
     }
-    Assert-True ($named -ge 2) "the runtime and the Program Files hooks are found ($named lines)"
+    return , $found.ToArray()
+}
+
+Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
+    # So a release build reads no hook and logs no process id or session.
+    $hookLines = Get-HookLines (Read-SourceLines $issPath)
+    $named = New-Object Collections.Generic.List[string]
+    $testLines = 0
+    foreach ($hook in $hookLines) {
+        Assert-True $hook.InHooks "garim.iss:$($hook.Number) is a test hook outside #ifdef TestHooks: $($hook.Text)"
+        if ($hook.Text.Contains('garim-test-')) { $testLines++ }
+        foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
+    }
+    foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails') {
+        Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
+    }
+    Assert-True ($testLines -ge 3) "the probe, record and own-session lines are found ($testLines lines)"
+}
+
+Test-Case 'a_hook_region_ends_at_else_as_at_endif' {
+    $text = @('#ifdef TestHooks', "  Log('garim-test-probe: x');", '#else', "  Log('garim-test-probe: y');", '#endif',
+        "Log('garim-test-record: z');", '#ifdef TestHooks', "RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'A', V);", '#endif')
+    $hookLines = Get-HookLines $text
+    $outside = @($hookLines | Where-Object { -not $_.InHooks } | ForEach-Object { $_.Number })
+    Assert-Equal '4|6' ($outside -join '|') 'the lines outside a hook region'
 }
 
 Test-Case 'a_directory_without_a_usable_dacl_fails' {
@@ -702,6 +768,46 @@ Test-Case 'no_program_is_closed_or_shut_down' {
                 }
             }
         }
+    }
+}
+
+Test-Case 'the_filters_are_listed_first_x86_before_native' {
+    # The copy walks [Files] in order, so a filter loaded between the
+    # in-use check and the copy fails the run before the host and ONNX
+    # Runtime are replaced; the registration order (x86 first) is what the
+    # failed-first-install test relies on.
+    $lines = Get-IssLines
+    $start = [Array]::IndexOf($lines, '[Files]')
+    Assert-True ($start -gt 0) 'a [Files] section'
+    $sources = New-Object Collections.Generic.List[string]
+    for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -notmatch '^\s*\['; $i++) {
+        if ($lines[$i] -match '^Source: "([^"]+)"') { $sources.Add($Matches[1]) }
+    }
+    Assert-Equal '{#StageDir}\filters\garim-camera-x86.dll|{#StageDir}\filters\{#NativeFilter}|{#StageDir}\*' ($sources -join '|') 'sources in order'
+    Assert-True (@($lines | Where-Object { $_ -like 'Source: "{#StageDir}\*";*Excludes: "\filters\*";*' }).Count -eq 1) 'the stage entry leaves out the filters'
+}
+
+Test-Case 'garim_is_recognised_by_the_hosts_staged_file_name' {
+    $staged = @((Read-SourceLines (Join-Path $scripts 'package.ps1')) | ForEach-Object { [regex]::Match($_, "New-StageEntry \`$HostExe '([^']+)'") } |
+            Where-Object { $_.Success } | ForEach-Object { $_.Groups[1].Value })
+    Assert-Equal 1 $staged.Count 'one host entry in the stage list'
+    $issLines = Get-IssLines
+    $named = @($issLines | ForEach-Object { [regex]::Match($_, "^\s*HostFile = '([^']+)';") } |
+            Where-Object { $_.Success } | ForEach-Object { $_.Groups[1].Value })
+    Assert-Equal 1 $named.Count 'one HostFile constant in garim.iss'
+    Assert-Equal $staged[0] $named[0] 'the host file garim.iss recognises and the one package.ps1 stages'
+}
+
+Test-Case 'every_custom_message_the_script_reads_is_generated' {
+    # CustomMessage with an unknown name fails only when Setup runs.
+    $issLines = Get-IssLines
+    $used = @($issLines | ForEach-Object { [regex]::Matches($_, "CustomMessage\('([A-Za-z]+)'\)") } | ForEach-Object { $_.Groups[1].Value } |
+            Sort-Object -Unique)
+    foreach ($name in $used) {
+        Assert-True (@($InstallerMessageNames.Values) -contains $name) "garim.iss reads $name, which installer_messages.ps1 does not write"
+    }
+    foreach ($name in 'InUseGarim', 'InUseNamed', 'InUseNamedMore', 'InUseOtherAccount', 'InUseGeneric') {
+        Assert-True ($used -contains $name) "garim.iss does not read $name"
     }
 }
 

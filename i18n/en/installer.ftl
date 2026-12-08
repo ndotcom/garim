@@ -1,11 +1,21 @@
 # The sentences of Garim's Windows installer. The app never shows them:
 # platform/windows/scripts/installer_messages.ps1 turns them into the
 # installer's messages when it is built, and accepts only one-line
-# messages: no placeable, no attribute, no percent sign.
+# messages: no attribute, no percent sign, and no placeable except
+# { $names } (the programs found holding Garim's files) in
+# installer-in-use-named and installer-in-use-named-more, once each.
 # installer-registration-failed is appended to the installer's own error.
 
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-in-use = Garim, or an app that is using Garim Camera, is open. Close it and try again. Garim may also be running in another account.
+installer-in-use-garim = Garim is open. Quit it from its tray icon and try again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-named = Programs using Garim Camera: { $names }. Close all windows of each one and try again. If this message comes back, wait a minute and try again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-named-more = Programs using Garim Camera: { $names } and others. Close all windows of each one and try again. If this message comes back, wait a minute and try again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-other-account = A program in another account is using Garim Camera. Sign that account out, or close its browser and meeting apps, and try again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-generic = Garim, or an app that has used a camera since it was opened (a browser or a meeting app), is still open. Close all of its windows and try again. If this message comes back, wait a minute and try again. Garim may also be running in another account.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-downgrade = A newer version of Garim is already installed. Remove it first to install this version.
 # draft (Windows installer): not yet confirmed by the maintainer

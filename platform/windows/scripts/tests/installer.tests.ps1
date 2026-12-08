@@ -31,7 +31,10 @@
 # is forced to the state where no Garim is installed; this removes C:\Program
 # Files\Garim, Garim Camera's registration in both registry views,
 # HKLM\SOFTWARE\Garim, Garim's uninstall entry, its Start-menu entry and the
-# tests' HKLM\SOFTWARE\GarimTest, so run it only on a test machine.
+# tests' HKLM\SOFTWARE\GarimTest, so run it only on a test machine. The
+# in-use tests start the test holders the filter build makes
+# (garim-test-holder*.exe, tests/holder.cpp) and release them, and only
+# them, before the next test.
 #
 # Every Setup and uninstaller is started with one command line,
 # /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>", and waited for
@@ -283,8 +286,12 @@ function Wait-UninstallCopy([int]$ParentId, [string]$Uninstaller) {
 }
 
 # Runs the installed uninstaller silently and waits for its copy; returns
-# (ExitCode, Log).
-function Invoke-Uninstall([switch]$NoLog) {
+# (ExitCode, Log). With -ExpectRefusal it returns when the uninstaller's
+# process ends: a refusal leaves unins000.exe in place, and that process
+# ends only after the copy that refused has ended (RunFirstPhase waits for
+# it). A silent uninstall that showed a box would wait for a click; the
+# time limit here is what fails it.
+function Invoke-Uninstall([switch]$NoLog, [switch]$ExpectRefusal) {
     $uninstaller = Join-Path $InstallDir 'unins000.exe'
     if (-not (Test-Path -LiteralPath $uninstaller)) { throw "no uninstaller at $uninstaller" }
     $log = if ($NoLog) { '' } else { New-LogPath 'uninstall' }
@@ -296,9 +303,148 @@ function Invoke-Uninstall([switch]$NoLog) {
         $process | Stop-Process -Force
         throw "the uninstaller did not end within $($SetupLimit / 1000) s and was killed"
     }
-    Wait-UninstallCopy $processId $uninstaller
+    if (-not $ExpectRefusal) { Wait-UninstallCopy $processId $uninstaller }
     Say "uninstaller: exit $($process.ExitCode)$(if ($log) { ", log $log" })"
     return [pscustomobject]@{ ExitCode = $process.ExitCode; Log = $log }
+}
+
+# Starts a setup program silently without waiting; returns (Process, Log).
+function Start-Setup([string]$Setup) {
+    $log = New-LogPath 'setup'
+    $process = Start-Process -FilePath $Setup -ArgumentList (Get-SilentArguments $log) -PassThru -NoNewWindow
+    $null = $process.Handle
+    return [pscustomobject]@{ Process = $process; Log = $log }
+}
+
+# Waits for a Setup from Start-Setup; returns (ExitCode, Log).
+function Wait-Setup($Started) {
+    if (-not $Started.Process.WaitForExit($SetupLimit)) {
+        $Started.Process | Stop-Process -Force
+        throw "Setup did not end within $($SetupLimit / 1000) s and was killed"
+    }
+    Say "Setup: exit $($Started.Process.ExitCode), log $($Started.Log)"
+    return [pscustomobject]@{ ExitCode = $Started.Process.ExitCode; Log = $Started.Log }
+}
+
+# A file another process is still writing (a running Setup's log): opened
+# for reading, sharing write with that process.
+function Read-SharedText([string]$Path) {
+    $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $reader = New-Object IO.StreamReader($stream)
+        return $reader.ReadToEnd()
+    } finally { $stream.Dispose() }
+}
+
+# The first line of a running Setup's log that matches $Pattern, waited for
+# at most $SetupLimit; throws when Setup ends or the time passes first.
+function Wait-LogLine([string]$Log, [string]$Pattern, $Process) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($SetupLimit)
+    while ($true) {
+        $ended = $Process.HasExited
+        if (Test-Path -LiteralPath $Log) {
+            $lines = @((Read-SharedText $Log) -split '\r?\n')
+            $found = @($lines | Where-Object { $_ -match $Pattern })
+            if ($found.Count -gt 0) { return $found[0] }
+        }
+        if ($ended) { throw "Setup ended without a line matching '$Pattern' in $Log" }
+        if ([DateTime]::UtcNow -gt $deadline) { throw "no line matching '$Pattern' in $Log within $($SetupLimit / 1000) s" }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+# --- Holders (platform/windows/tests/holder.cpp) ---
+
+# The holders this script started, each with the event that releases it:
+# only these are ever stopped.
+$script:Holders = New-Object Collections.Generic.List[object]
+$HolderLimit = 30 * 1000
+
+# Starts a holder and returns its process once it has printed "ready", that
+# is once it holds the file.
+function Start-Holder([string]$Exe, [string]$Mode, [string]$Path, [int]$Seconds = 0) {
+    $name = 'garim-test-holder-' + [guid]::NewGuid().ToString('N')
+    $event = New-Object Threading.EventWaitHandle($false, ([Threading.EventResetMode]::ManualReset), $name)
+    $arguments = "$Mode `"$Path`" $name"
+    if ($Seconds -gt 0) { $arguments += " $Seconds" }
+    $info = New-Object Diagnostics.ProcessStartInfo($Exe, $arguments)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $script:Holders.Add([pscustomobject]@{ Process = $process; Event = $event })
+    $line = $process.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait($HolderLimit)) { throw "holder $Mode ${Path}: not ready within $($HolderLimit / 1000) s" }
+    if ($line.Result -ne 'ready') { throw "holder $Mode ${Path}: '$($line.Result)' instead of ready" }
+    Say "  holder $(Split-Path -Leaf $Exe) ${Mode}: process $($process.Id), session $($process.SessionId)"
+    return $process
+}
+
+# Releases every holder this script started, and kills one that does not
+# end within the limit (by its own process object, never by a looked-up id).
+function Stop-Holders {
+    foreach ($holder in $script:Holders) {
+        $holder.Event.Set() | Out-Null
+        if (-not $holder.Process.WaitForExit($HolderLimit)) {
+            $holder.Process.Kill()
+            $holder.Process.WaitForExit($HolderLimit) | Out-Null
+        }
+        $holder.Event.Dispose()
+        $holder.Process.Dispose()
+    }
+    $script:Holders.Clear()
+}
+
+# One RM_PROCESS_INFO record's values for Set-HolderRecords.
+function New-HolderRecord([string]$Name, [uint32]$Session, [uint32]$Type = 5, [uint32]$ProcessId = 4242) {
+    return [pscustomobject]@{ Name = $Name; Session = $Session; Type = $Type; ProcessId = $ProcessId; Status = 1; Restartable = 0 }
+}
+
+# Writes the test build's HolderRecords value: the records as Restart
+# Manager returns them, laid out here from Microsoft's RM_PROCESS_INFO
+# (restartmanager.h), not by the script's parser: the process id and a
+# start time (12 bytes), 256 UTF-16 characters of name, 64 of service
+# name, then four 32-bit values, type at 652, status at 656, session at
+# 660, restartable at 664; 668 bytes a record.
+function Set-HolderRecords([object[]]$Records) {
+    $bytes = New-Object byte[] (668 * $Records.Count)
+    for ($i = 0; $i -lt $Records.Count; $i++) {
+        $record = $Records[$i]
+        $at = 668 * $i
+        $name = [Text.Encoding]::Unicode.GetBytes($record.Name)
+        if ($name.Length -gt 510) { throw 'a record name is longer than 255 characters' }
+        [BitConverter]::GetBytes([uint32]$record.ProcessId).CopyTo($bytes, $at)
+        $name.CopyTo($bytes, $at + 12)
+        [BitConverter]::GetBytes([uint32]$record.Type).CopyTo($bytes, $at + 652)
+        [BitConverter]::GetBytes([uint32]$record.Status).CopyTo($bytes, $at + 656)
+        [BitConverter]::GetBytes([uint32]$record.Session).CopyTo($bytes, $at + 660)
+        [BitConverter]::GetBytes([uint32]$record.Restartable).CopyTo($bytes, $at + 664)
+    }
+    Set-Value '64' 'SOFTWARE\GarimTest' 'HolderRecords' $bytes 'Binary'
+}
+
+# The value of a run's one "garim-holders:" line.
+function Get-HoldersValue($Run) {
+    $values = @(Get-Content -LiteralPath $Run.Log | ForEach-Object { if ($_ -match 'garim-holders: (.*)$') { $Matches[1] } })
+    if ($values.Count -ne 1) { throw "expected one garim-holders line in $($Run.Log), found $($values.Count)" }
+    return $values[0]
+}
+
+function Assert-Holders($Run, [string]$Expected) {
+    $value = Get-HoldersValue $Run
+    if ($value -cne $Expected) { throw "garim-holders: expected '$Expected', got '$value'" }
+}
+
+# The test build's "garim-test-record:" lines of a run, printed and parsed.
+function Get-HolderRecords($Run) {
+    $records = New-Object Collections.Generic.List[object]
+    foreach ($line in @(Get-Content -LiteralPath $Run.Log)) {
+        if ($line -match 'garim-test-record: pid=(\d+) type=(\d+) status=(\d+) session=(\d+) restartable=(\d+)$') {
+            Say "  record: $($line.Substring($line.IndexOf('garim-test-record: ')))"
+            $records.Add([pscustomobject]@{ ProcessId = [uint64]$Matches[1]; Type = [uint64]$Matches[2]; Status = [uint64]$Matches[3]
+                    Session = [uint64]$Matches[4]; Restartable = [uint64]$Matches[5] })
+        }
+    }
+    return , $records.ToArray()
 }
 
 # --- The machine's state ---
@@ -346,10 +492,12 @@ function Clear-TreeForRemoval([string]$Path) {
 }
 
 # Forces the machine to the state with no Garim, whatever an earlier test
-# left: ends leftover copies of the uninstallers this script started, makes
-# the directory's tree safe to remove, runs an installed uninstaller, then
-# removes what remains directly.
+# left: releases the holders this script started (first, so nothing it
+# removes is held), ends leftover copies of the uninstallers this script
+# started, makes the directory's tree safe to remove, runs an installed
+# uninstaller, then removes what remains directly.
 function Reset-Machine {
+    Stop-Holders
     foreach ($parent in $script:UninstallerIds) {
         Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp' AND ParentProcessId = $parent" | ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -594,10 +742,12 @@ function New-FiltersDir([string]$ForArch) {
 
 # Builds one variant into <OutDir>\<Name>; returns its setup program, file
 # list and installed version.
-function New-Variant([string]$Name, [string]$ForArch, [string]$Version, [switch]$TestHooks, [string]$ReplaceNative = '') {
+function New-Variant([string]$Name, [string]$ForArch, [string]$Version, [switch]$TestHooks, [string]$ReplaceNative = '',
+    [string]$WithHost = '') {
     $dir = Join-Path $OutDir $Name
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
-    $arguments = @{ Arch = $ForArch; Version = $Version; HostExe = $HostExe; OnnxRuntime = $OnnxRuntime
+    $hostFile = if ($WithHost) { $WithHost } else { $HostExe }
+    $arguments = @{ Arch = $ForArch; Version = $Version; HostExe = $hostFile; OnnxRuntime = $OnnxRuntime
         Filters = (New-FiltersDir $ForArch); OutDir = $dir; SourceUrl = $SourceUrl }
     if ($TestHooks) { $arguments.TestHooks = $true }
     if ($ReplaceNative) { $arguments.ReplaceNative = $ReplaceNative }
@@ -648,10 +798,22 @@ function Invoke-FullRun {
     $textFile = Join-Path $OutDir 'not-a-dll.txt'
     [IO.File]::WriteAllText($textFile, 'This is not a DLL.')
     $stub = Join-Path $FiltersBuild "$nativeTree\Release\registers_nothing.dll"
+    # The holders (CMakeLists.txt): the native ones of this machine's tree
+    # and the x86 one; the one without a version resource stands in for the
+    # host, so that it runs as {app}\garim-app.exe.
+    $nativeHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder.exe"
+    $blankHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder-blank.exe"
+    $bareHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder-bare.exe"
+    $x86Holder = Join-Path $FiltersBuild 'x86\Release\garim-test-holder.exe'
+    $nativeFilter = Join-Path $InstallDir "filters\$(Get-NativeFilterName $Arch)"
+    $x86Filter = Join-Path $InstallDir 'filters\garim-camera-x86.dll'
+    $installedHost = Join-Path $InstallDir 'garim-app.exe'
+    $ownSession = [uint32](Get-Process -Id $PID).SessionId
 
     Say '::group::build the variants'
     $release = New-Variant 'release' $Arch $version
     $test = New-Variant 'test' $Arch $version -TestHooks
+    $holderHost = New-Variant 'test-holder-host' $Arch $version -TestHooks -WithHost $bareHolder
     $lower = New-Variant 'test-lower' $Arch '0.9.0' -TestHooks
     $higher = New-Variant 'test-higher' $Arch '0.10.0' -TestHooks
     $failing = New-Variant 'test-failing-registration' $Arch $version -TestHooks -ReplaceNative $textFile
@@ -1067,6 +1229,228 @@ function Invoke-FullRun {
         Skip-Test 'the_other_architectures_installer_is_refused' "$otherNative was not built"
     }
 
+    # --- A program that holds Garim's files ---
+
+    Invoke-Test 'a_held_filter_refuses_an_upgrade_and_names_the_holder' {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        # Two different images on the same filter: two records, so their
+        # process ids pin where each record starts (the stride), compared as
+        # a set since Restart Manager documents no order. The blank one's
+        # name is a space, so only the other is named.
+        $named = Start-Holder $nativeHolder 'load' $nativeFilter
+        $blank = Start-Holder $blankHolder 'load' $nativeFilter
+        $snapshot = Join-Path $OutDir 'snapshot-held-filter.txt'
+        if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot }
+        Assert-State Unchanged -Snapshot $snapshot
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'in-use' $run
+        Assert-State Unchanged -Snapshot $snapshot
+        Assert-Holders $run 'Garim Test Holder'
+        $records = Get-HolderRecords $run
+        $found = @($records | ForEach-Object { [string]$_.ProcessId } | Sort-Object)
+        $started = @(([string]$named.Id), ([string]$blank.Id) | Sort-Object)
+        if (($found -join ',') -ne ($started -join ',')) { throw "record process ids $($found -join ',') are not the holders' $($started -join ',')" }
+        foreach ($record in $records) {
+            if ($record.Status -ne 1 -or $record.Type -ne 5 -or $record.Restartable -ne 0) {
+                throw "record of $($record.ProcessId): status $($record.Status), type $($record.Type), restartable $($record.Restartable); expected 1, 5, 0"
+            }
+            if ($record.Session -ne $named.SessionId) { throw "record of $($record.ProcessId): session $($record.Session), the holder's is $($named.SessionId)" }
+        }
+        # Status is 1 and restartable 0, so the session field is told apart
+        # from a neighbour only when the session differs from it.
+        $pin = switch ($named.SessionId) {
+            0 { 'pinned against status (1)' }
+            1 { 'pinned against restartable (0)' }
+            default { 'pinned against status and restartable' }
+        }
+        Say "  this run's session is $($named.SessionId): the session field is $pin"
+        if ($named.HasExited -or $blank.HasExited) { throw 'a holder ended during the run: Setup must close nothing' }
+        Stop-Holders
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+    }
+
+    Invoke-Test 'a_held_x86_filter_refuses_an_upgrade' {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        $holder = Start-Holder $x86Holder 'load' $x86Filter
+        $snapshot = Join-Path $OutDir 'snapshot-held-x86-filter.txt'
+        if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot }
+        Assert-State Unchanged -Snapshot $snapshot
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'in-use' $run
+        Assert-State Unchanged -Snapshot $snapshot
+        # On Windows on ARM the x86 translation cache service may be listed
+        # too (type 3); it is printed, never required, and never named.
+        Assert-Holders $run 'Garim Test Holder'
+        $records = Get-HolderRecords $run
+        $own = @($records | Where-Object { $_.ProcessId -eq $holder.Id })
+        if ($own.Count -ne 1 -or $own[0].Type -ne 5 -or $own[0].Status -ne 1) { throw "no record of type 5, status 1 for the x86 holder $($holder.Id)" }
+    }
+
+    Invoke-Test 'a_running_garim_refuses_an_upgrade_as_garim' {
+        Assert-ExitCode 0 (Invoke-Setup $holderHost.Setup)
+        Start-Holder $installedHost 'image' $installedHost | Out-Null
+        $run = Invoke-Setup $holderHost.Setup
+        Assert-Refused 'in-use' $run
+        Assert-Holders $run 'garim'
+    }
+
+    Invoke-Test 'a_held_filter_refuses_the_uninstall' {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        Start-Holder $nativeHolder 'load' $nativeFilter | Out-Null
+        # Exit 1 is also what "No" and a second running uninstaller give;
+        # only the log tells them apart.
+        $run = Invoke-Uninstall -ExpectRefusal
+        Assert-ExitCode 1 $run
+        Assert-LogHas $run.Log 'garim-refusal: in-use'
+        Assert-Holders $run 'Garim Test Holder'
+        Assert-State Installed $test.Version $test.FileList
+        Stop-Holders
+        Assert-ExitCode 0 (Invoke-Uninstall)
+        Assert-State Absent
+    }
+
+    Invoke-Test 'a_held_host_refuses_the_uninstall' {
+        Assert-ExitCode 0 (Invoke-Setup $holderHost.Setup)
+        Start-Holder $installedHost 'image' $installedHost | Out-Null
+        $run = Invoke-Uninstall -ExpectRefusal
+        Assert-ExitCode 1 $run
+        Assert-LogHas $run.Log 'garim-refusal: in-use'
+        Assert-Holders $run 'garim'
+        Assert-State Installed $holderHost.Version $holderHost.FileList
+        Stop-Holders
+        Assert-ExitCode 0 (Invoke-Uninstall)
+        Assert-State Absent
+    }
+
+    # The cases below set what Restart Manager is taken to have said (the
+    # test build's values HolderRecords, HoldersFail, SessionReadFails); a
+    # real holder makes the probe find the native filter held. They prove
+    # the choice of sentence and what is logged, not the record layout,
+    # which the two real holders above pin.
+    function Invoke-HookedRefusal([object[]]$Records, [hashtable]$Values = @{}) {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        if ($Records) { Set-HolderRecords $Records }
+        foreach ($name in $Values.Keys) { Set-Value '64' 'SOFTWARE\GarimTest' $name $Values[$name] }
+        Start-Holder $nativeHolder 'load' $nativeFilter | Out-Null
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'in-use' $run
+        return $run
+    }
+
+    function Assert-LogLacks([string]$Log, [string]$Text) {
+        if (Select-String -LiteralPath $Log -SimpleMatch -Pattern $Text -Quiet) { throw "'$Text' is in $Log" }
+    }
+
+    # A marker name that must never reach the log.
+    $marker = 'GarimMarkerNotShown'
+
+    Invoke-Test 'holders_unknown_gives_the_generic_refusal' {
+        $run = Invoke-HookedRefusal @() @{ HoldersFail = 1 }
+        Assert-Holders $run 'unknown'
+    }
+
+    Invoke-Test 'a_holder_in_another_session_is_not_named' {
+        $run = Invoke-HookedRefusal @((New-HolderRecord $marker ($ownSession + 1)))
+        Assert-Holders $run 'other-account'
+        Assert-LogLacks $run.Log $marker
+    }
+
+    Invoke-Test 'a_holder_here_is_named_and_one_elsewhere_is_not' {
+        $run = Invoke-HookedRefusal @((New-HolderRecord 'Holder Here' $ownSession), (New-HolderRecord $marker ($ownSession + 1)))
+        Assert-Holders $run 'Holder Here'
+        Assert-LogLacks $run.Log $marker
+    }
+
+    Invoke-Test 'an_unknown_session_names_nobody' {
+        $run = Invoke-HookedRefusal @((New-HolderRecord $marker ([uint32]::MaxValue)))
+        Assert-Holders $run 'other-account'
+        Assert-LogLacks $run.Log $marker
+    }
+
+    Invoke-Test 'session_read_failure_names_nobody' {
+        $run = Invoke-HookedRefusal @((New-HolderRecord $marker $ownSession)) @{ SessionReadFails = 1 }
+        Assert-Holders $run 'other-account'
+        Assert-LogLacks $run.Log $marker
+    }
+
+    Invoke-Test 'a_service_holder_is_dropped' {
+        $run = Invoke-HookedRefusal @((New-HolderRecord 'XtaCache' $ownSession 3))
+        Assert-Holders $run 'unknown'
+    }
+
+    Invoke-Test 'more_than_three_holders_use_the_more_sentence' {
+        $records = @('Holder A', 'Holder B', 'Holder C', $marker) | ForEach-Object { New-HolderRecord $_ $ownSession }
+        $run = Invoke-HookedRefusal @($records)
+        Assert-Holders $run 'Holder A; Holder B; Holder C'
+        Assert-LogHas $run.Log 'PrepareToInstall failed: .*Holder A, Holder B, Holder C'
+        Assert-LogLacks $run.Log $marker
+    }
+
+    Invoke-Test 'duplicate_names_are_shown_once' {
+        $run = Invoke-HookedRefusal @((New-HolderRecord 'Holder Twice' $ownSession), (New-HolderRecord 'holder twice' $ownSession),
+            (New-HolderRecord 'Holder Other' $ownSession))
+        Assert-Holders $run 'Holder Twice; Holder Other'
+    }
+
+    Invoke-Test 'holder_records_with_high_bytes_parse_alike' {
+        # Each byte at 0x80 or above: a conversion through a code page
+        # would change them.
+        $type = [BitConverter]::ToUInt32([byte[]](0x80, 0xA5, 0xC3, 0xFF), 0)
+        $session = [BitConverter]::ToUInt32([byte[]](0xFE, 0x81, 0x9B, 0xD4), 0)
+        $processId = [BitConverter]::ToUInt32([byte[]](0x81, 0x92, 0xE3, 0x84), 0)
+        $run = Invoke-HookedRefusal @((New-HolderRecord 'Holder High' $session $type $processId))
+        $records = Get-HolderRecords $run
+        if ($records.Count -ne 1) { throw "expected one record, got $($records.Count)" }
+        $record = $records[0]
+        if ($record.Type -ne $type -or $record.Session -ne $session -or $record.ProcessId -ne $processId) {
+            throw "read type $($record.Type), session $($record.Session), pid $($record.ProcessId); written $type, $session, $processId"
+        }
+    }
+
+    Invoke-Test 'a_holder_with_an_empty_description_is_not_named' {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        Start-Holder $blankHolder 'load' $nativeFilter | Out-Null
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'in-use' $run
+        Assert-Holders $run 'unknown'
+    }
+
+    Invoke-Test 'a_name_is_cleaned_before_it_is_logged' {
+        # A path, a line break and the characters the script replaces; Inno
+        # Setup also logs the refusal sentence, which holds the name.
+        $raw = "C:\Program Files\Other\Bad`r`ngarim-refusal: forged;%1&x"
+        $run = Invoke-HookedRefusal @((New-HolderRecord $raw $ownSession))
+        Assert-Holders $run 'Bad  garim-refusal: forged  1 x'
+        $messages = @(Get-Content -LiteralPath $run.Log | ForEach-Object { ($_ -replace '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}', '').Trim() })
+        $refusals = @($messages | Where-Object { $_.StartsWith('garim-refusal:') })
+        if (($refusals -join '|') -ne 'garim-refusal: in-use') { throw "refusal lines: $($refusals -join ' | ')" }
+        $sentences = @($messages | Where-Object { $_.StartsWith('PrepareToInstall failed:') })
+        if ($sentences.Count -ne 1) { throw "expected one PrepareToInstall line, got $($sentences.Count)" }
+        Assert-LogLacks $run.Log 'Other\Bad'
+    }
+
+    Invoke-Test 'a_reader_sharing_read_only_is_waited_out' {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        # The reader lets go only once the first round has found the file
+        # held, so the test proves the wait, not a reader that was gone.
+        Start-Holder $nativeHolder 'read' $nativeFilter 30 | Out-Null
+        $started = Start-Setup $test.Setup
+        $first = Wait-LogLine $started.Log 'garim-test-probe: round 1 ' $started.Process
+        Stop-Holders
+        $run = Wait-Setup $started
+        if ($first -notmatch 'round 1 held') { throw "not exercised: $first" }
+        Assert-ExitCode 0 $run
+        Assert-LogHas $run.Log 'garim-test-probe: round [2-5] free'
+    }
+
+    Invoke-Test 'a_long_reader_refuses' {
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        Start-Holder $nativeHolder 'read' $nativeFilter 12 | Out-Null
+        $run = Invoke-Setup $test.Setup
+        Assert-Refused 'in-use' $run
+        Assert-LogHas $run.Log 'garim-test-probe: round 5 held'
+    }
+
     Invoke-Test 'a_silent_uninstall_leaves_nothing' {
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
         [IO.File]::WriteAllText((Join-Path $InstallDir 'x.tmp'), 'left by an interrupted copy')
@@ -1080,6 +1464,12 @@ function Invoke-FullRun {
         $newSetupLogs = Get-NewTempLogNames 'Setup Log*.txt' $setupLogs
         if ($newSetupLogs.Count -gt 0) { throw "a refused run without /LOG wrote $($newSetupLogs -join ', ')" }
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        Start-Holder $nativeHolder 'load' $nativeFilter | Out-Null
+        $setupLogs = Get-TempLogNames 'Setup Log*.txt'
+        Assert-ExitCode 7 (Invoke-Setup $release.Setup @() -NoLog)
+        $newSetupLogs = Get-NewTempLogNames 'Setup Log*.txt' $setupLogs
+        if ($newSetupLogs.Count -gt 0) { throw "a run refused by a held file without /LOG wrote $($newSetupLogs -join ', ')" }
+        Stop-Holders
         $uninstallLogs = Get-TempLogNames 'Uninstall Log*.txt'
         Invoke-Uninstall -NoLog | Out-Null
         $newUninstallLogs = Get-NewTempLogNames 'Uninstall Log*.txt' $uninstallLogs

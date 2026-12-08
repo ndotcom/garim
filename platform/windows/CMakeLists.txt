@@ -94,6 +94,18 @@ garim_flags(load_dll)
 add_library(registers_nothing SHARED tests/registers_nothing.cpp src/garim-camera.def)
 garim_flags(registers_nothing)
 
+# A program that holds an installed file, for the installer's in-use tests:
+# one source, three images (a version resource naming it, one whose
+# description is a space, and none, so it can stand in for the host).
+enable_language(RC)
+add_executable(garim-test-holder tests/holder.cpp tests/holder.rc)
+add_executable(garim-test-holder-blank tests/holder.cpp tests/holder.rc)
+target_compile_definitions(garim-test-holder-blank PRIVATE GARIM_HOLDER_BLANK)
+add_executable(garim-test-holder-bare tests/holder.cpp)
+foreach(holder garim-test-holder garim-test-holder-blank garim-test-holder-bare)
+  garim_flags(${holder})
+endforeach()
+
 # The seed corpus of garim-vcam's header check (ADR-0014), replayed by
 # section_check_test so both sides give each seed the same verdict.
 set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH

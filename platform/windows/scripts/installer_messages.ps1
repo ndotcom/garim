@@ -18,6 +18,12 @@
 # the other lacks is an error naming the file and line. A sentence that
 # needs more is rewritten, not supported here.
 #
+# One exception: each key of $PlaceableKeys must hold the placeable
+# { $names } exactly once, and no other; it is written as %1, which
+# garim.iss fills with FmtMessage (Inno Setup substitutes %1 once and does
+# not read the names it puts in). The placeable in any other key is still
+# an error.
+#
 # Both files must hold exactly the keys of $InstallerMessageNames, which maps
 # each to the name garim.iss uses.
 #
@@ -36,7 +42,11 @@ $ErrorActionPreference = 'Stop'
 
 # Fluent key -> Inno Setup custom-message name. The one table of the keys.
 $InstallerMessageNames = [ordered]@{
-    'installer-in-use'                   = 'InUse'
+    'installer-in-use-garim'             = 'InUseGarim'
+    'installer-in-use-named'             = 'InUseNamed'
+    'installer-in-use-named-more'        = 'InUseNamedMore'
+    'installer-in-use-other-account'     = 'InUseOtherAccount'
+    'installer-in-use-generic'           = 'InUseGeneric'
     'installer-downgrade'                = 'Downgrade'
     'installer-wrong-directory'          = 'WrongDirectory'
     'installer-directory-not-safe'       = 'DirectoryNotSafe'
@@ -47,6 +57,23 @@ $InstallerMessageNames = [ordered]@{
 }
 
 $PreprocessorKeys = @('installer-registration-failed')
+
+# The keys whose text names the programs that hold Garim's files.
+$PlaceableKeys = @('installer-in-use-named', 'installer-in-use-named-more')
+
+# $Text of $Key with its one { $names } written as %1, for a key of
+# $PlaceableKeys; else $Text as it is. Throws, prefixed with $Where, on a
+# placeable or a percent sign the key may not hold.
+function ConvertFrom-Placeable([string]$Key, [string]$Text, [string]$Where) {
+    if ($Text.Contains('%')) { throw "${Where}: a percent sign is not allowed (Inno Setup reads it)" }
+    if ($PlaceableKeys -contains $Key) {
+        $found = [regex]::Matches($Text, '\{\s*\$names\s*\}')
+        if ($found.Count -ne 1) { throw "${Where}: $Key needs exactly one { `$names }" }
+        $Text = $Text.Remove($found[0].Index, $found[0].Length).Insert($found[0].Index, '%1')
+    }
+    if ($Text.IndexOfAny([char[]]'{}') -ge 0) { throw "${Where}: a placeable ({ or }) is not allowed" }
+    return $Text
+}
 
 # A file's lines, the same whether it was checked out with LF or CRLF.
 function Read-SourceLines([string]$Path) {
@@ -68,9 +95,7 @@ function Read-InstallerMessages([string[]]$Lines, [string]$File) {
             throw "${where}: not a one-line 'key = text' message"
         }
         $key = $Matches[1]
-        $text = $Matches[2].TrimEnd(' ')
-        if ($text.IndexOfAny([char[]]'{}') -ge 0) { throw "${where}: a placeable ({ or }) is not allowed" }
-        if ($text.Contains('%')) { throw "${where}: a percent sign is not allowed (Inno Setup reads it)" }
+        $text = ConvertFrom-Placeable $key $Matches[2].TrimEnd(' ') $where
         if (-not $InstallerMessageNames.Contains($key)) { throw "${where}: unknown key $key" }
         if ($messages.Contains($key)) { throw "${where}: key $key appears twice" }
         if ($PreprocessorKeys -contains $key -and $text.Contains('"')) {
