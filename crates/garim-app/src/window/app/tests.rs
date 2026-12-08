@@ -10463,37 +10463,65 @@ fn accessibility_click(ctx: &egui::Context, app: &mut App, target: NodeId) {
     });
 }
 
-/// With no key compiled in (the product today), over the default seam and
-/// over the product's own handle: no text of the row, the version a plain
-/// label, no button below the bar, and as many nodes over either seam.
-/// That the rest of About is as it was is held by About's other tests,
-/// which run unchanged over the default seam.
+/// Over the default seam (no update check): no text of the row, the
+/// version a plain label, no button below the bar. That the rest of About
+/// is as it was is held by About's other tests, which run over this seam.
 #[test]
-fn about_without_an_update_key_is_todays_about() {
+fn about_over_an_unavailable_seam_is_todays_about() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app) = on_about(system, locale);
-            let today = pass_of(&ctx, &mut app);
-            // The product's own seam: no key, so `Unavailable`.
+            let tree = pass_of(&ctx, &mut app);
+            for id in UPDATE_IDS {
+                let text = app.strings.label(id);
+                let found = tree.nodes.iter().any(|node| shows(node, &text));
+                assert!(!found, "{system:?} {locale:?} {id}");
+            }
+            for text in every_result_text(&app) {
+                assert!(!tree.texts().contains(&text), "{system:?} {text}");
+            }
+            let version = showing(&tree, env!("CARGO_PKG_VERSION")).expect("no version");
+            assert_eq!(version.role(), Role::Label, "{system:?}");
+            let buttons = tree.nodes.iter().filter(|node| {
+                node.role() == Role::Button && bounds(node).bottom() > tokens::size::TOPBAR
+            });
+            assert_eq!(buttons.count(), 0, "{system:?} {locale:?}");
+        }
+    }
+}
+
+/// Each node's role and the texts it carries, in drawing order.
+fn roles_and_texts(tree: &Tree) -> Vec<(Role, Option<String>, Option<String>)> {
+    tree.nodes
+        .iter()
+        .map(|node| {
+            let text = |text: Option<&str>| text.map(str::to_owned);
+            (node.role(), text(node.label()), text(node.value()))
+        })
+        .collect()
+}
+
+/// The product's handle over its compiled-in keys draws the idle row, as
+/// a seam that answers `Idle` does. It draws and never presses: in a test
+/// build a press on the product's handle panics before any client exists.
+#[test]
+fn about_over_the_products_keys_shows_the_idle_update_row() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app) = on_about(system, locale);
             app.updates = UpdateSeam::of(UpdateHandle::new());
             let product = pass_of(&ctx, &mut app);
-            for tree in [&today, &product] {
-                for id in UPDATE_IDS {
-                    let text = app.strings.label(id);
-                    let found = tree.nodes.iter().any(|node| shows(node, &text));
-                    assert!(!found, "{system:?} {locale:?} {id}");
-                }
-                for text in every_result_text(&app) {
-                    assert!(!tree.texts().contains(&text), "{system:?} {text}");
-                }
-                let version = showing(tree, env!("CARGO_PKG_VERSION")).expect("no version");
-                assert_eq!(version.role(), Role::Label, "{system:?}");
-                let buttons = tree.nodes.iter().filter(|node| {
-                    node.role() == Role::Button && bounds(node).bottom() > tokens::size::TOPBAR
-                });
-                assert_eq!(buttons.count(), 0, "{system:?} {locale:?}");
+            check_button(&product, &app);
+            for text in every_result_text(&app) {
+                assert!(!product.texts().contains(&text), "{system:?} {text}");
             }
-            assert_eq!(today.nodes.len(), product.nodes.len(), "{system:?}");
+            app.updates = UpdateSeam::answering(UpdateState::Idle);
+            let idle = pass_of(&ctx, &mut app);
+            assert_eq!(
+                roles_and_texts(&product),
+                roles_and_texts(&idle),
+                "{system:?} {locale:?}"
+            );
         }
     }
 }
