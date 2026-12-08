@@ -22,7 +22,12 @@ use fluent_langneg::{NegotiationStrategy, negotiate_languages};
 use unic_langid::LanguageIdentifier;
 
 use crate::platform::{SYSTEM, System};
+use crate::updater::Version;
 use crate::view_model::{AppName, Message};
+
+/// About's sentence for a newer release ([`Strings::update_newer`]), the
+/// one message that takes `$version` and `$date`.
+pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
 
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
@@ -226,7 +231,16 @@ impl Strings {
     /// argument it is shown as given (the pseudo locale does not transform
     /// it). Falls back as [`Strings::text`] does.
     pub fn with_camera_name(&self, id: &str, name: &str) -> String {
-        self.format_with(id, Some(("name", name)))
+        self.format_with(id, &[("name", name)])
+    }
+
+    /// About's sentence for a newer release, with `version` as `$version`
+    /// and its release date `date`, as the signed file wrote it, as
+    /// `$date`; both enter only as arguments and are shown as given. Falls
+    /// back as [`Strings::text`] does.
+    pub(crate) fn update_newer(&self, version: &Version, date: &str) -> String {
+        let version = version.to_string();
+        self.format_with(UPDATE_NEWER_ID, &[("version", &version), ("date", date)])
     }
 
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
@@ -246,14 +260,17 @@ impl Strings {
     }
 
     fn format(&self, id: &str, app: Option<&str>) -> String {
-        self.format_with(id, app.map(|app| ("app", app)))
+        match app {
+            Some(app) => self.format_with(id, &[("app", app)]),
+            None => self.format_with(id, &[]),
+        }
     }
 
-    /// `id` formatted with `argument` (its Fluent name and value), if any.
-    fn format_with(&self, id: &str, argument: Option<(&str, &str)>) -> String {
+    /// `id` formatted with `arguments` (each a Fluent name and value).
+    fn format_with(&self, id: &str, arguments: &[(&str, &str)]) -> String {
         let system = system_value(self.system);
-        let text = format_in(&self.chosen, id, argument, system)
-            .or_else(|| format_in(&self.english, id, argument, system))
+        let text = format_in(&self.chosen, id, arguments, system)
+            .or_else(|| format_in(&self.english, id, arguments, system))
             .unwrap_or_else(|| {
                 // Once per id: the window formats every frame it repaints.
                 if self.missed.borrow_mut().insert(id.to_owned()) {
@@ -281,19 +298,19 @@ fn system_value(system: System) -> &'static str {
     }
 }
 
-/// `id` formatted in `bundle` with `argument` (`$app` or `$name`), or
-/// `None` when it is missing or any error occurred (a missing argument
-/// would otherwise show as `{$app}`).
+/// `id` formatted in `bundle` with `arguments` (`$app`, `$name`, or
+/// `$version` and `$date`), or `None` when it is missing or any error
+/// occurred (a missing argument would otherwise show as `{$app}`).
 fn format_in(
     bundle: &FluentBundle<FluentResource>,
     id: &str,
-    argument: Option<(&str, &str)>,
+    arguments: &[(&str, &str)],
     system: &str,
 ) -> Option<String> {
     let pattern = bundle.get_message(id)?.value()?;
     let mut args = FluentArgs::new();
-    if let Some((name, value)) = argument {
-        args.set(name, value);
+    for (name, value) in arguments {
+        args.set(*name, *value);
     }
     // Per-system wording lives inside one message, selected on this
     // variable; a message that does not use it ignores it. Firefox selects
@@ -429,14 +446,25 @@ mod tests {
         SETTINGS_NAME_IDS.contains(&id)
     }
 
-    /// The argument `id` takes, with the tests' value for it.
-    fn argument(id: &str) -> Option<(&'static str, &'static str)> {
+    /// The version and the date the tests format into the newer-version
+    /// sentence.
+    const VERSION: &str = "0.2.0";
+    const DATE: &str = "2026-12-31";
+
+    fn takes_version(id: &str) -> bool {
+        id == UPDATE_NEWER_ID
+    }
+
+    /// The arguments `id` takes, with the tests' values for them.
+    fn argument(id: &str) -> &'static [(&'static str, &'static str)] {
         if takes_app(id) {
-            Some(("app", "Zoom"))
+            &[("app", "Zoom")]
         } else if takes_name(id) {
-            Some(("name", CAMERA_NAME))
+            &[("name", CAMERA_NAME)]
+        } else if takes_version(id) {
+            &[("version", VERSION), ("date", DATE)]
         } else {
-            None
+            &[]
         }
     }
 
@@ -462,8 +490,9 @@ mod tests {
     }
 
     /// Formats `id` straight from `source`'s bundle, with errors; `$app`
-    /// (and with it `$name`, set to [`CAMERA_NAME`]) and `$system` are set
-    /// only when given.
+    /// (and with it `$name`, set to [`CAMERA_NAME`], `$version` and
+    /// `$date`, set to [`VERSION`] and [`DATE`]) and `$system` are set only
+    /// when given.
     fn format_raw(
         source: &str,
         id: &str,
@@ -477,6 +506,8 @@ mod tests {
         if let Some(app) = app {
             args.set("app", app);
             args.set("name", CAMERA_NAME);
+            args.set("version", VERSION);
+            args.set("date", DATE);
         }
         if let Some(system) = system {
             args.set("system", system);
@@ -608,8 +639,9 @@ mod tests {
     }
 
     /// The fixed argument list: `$app` for the messages that name an
-    /// application, `$name` for the two that name a camera, and nothing
-    /// for any other.
+    /// application, `$name` for the two that name a camera, `$version`
+    /// and `$date` for About's newer-version sentence, and nothing for any
+    /// other.
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
         for (name, source, _) in FILES {
@@ -618,8 +650,11 @@ mod tests {
                 assert_eq!(errors, 0, "{name} {id}");
                 assert_eq!(with.contains("Zoom"), takes_app(id), "{name} {id}");
                 assert_eq!(with.contains(CAMERA_NAME), takes_name(id), "{name} {id}");
+                let dated = with.contains(VERSION) && with.contains(DATE);
+                assert_eq!(dated, takes_version(id), "{name} {id}");
                 let (_, errors) = format_raw(source, id, None, Some("linux"));
-                assert_eq!(errors > 0, takes_app(id) || takes_name(id), "{name} {id}");
+                let takes = takes_app(id) || takes_name(id) || takes_version(id);
+                assert_eq!(errors > 0, takes, "{name} {id}");
             }
         }
     }
@@ -1411,7 +1446,7 @@ mod tests {
     #[test]
     fn korean_strings_fall_back_to_the_english_file() {
         let korean = Strings::new(Locale::Ko);
-        let fallback = format_in(&korean.english, "state-badge-resting", None, "macos");
+        let fallback = format_in(&korean.english, "state-badge-resting", &[], "macos");
         assert_eq!(fallback.as_deref(), Some("Resting"));
     }
 

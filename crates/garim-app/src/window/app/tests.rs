@@ -11,6 +11,7 @@ use crate::i18n::{LanguageChoice, Locale};
 use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
+use crate::updater::{FailureKind, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
@@ -823,6 +824,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             guide: crate::settings::Guide::Done,
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
+            updates: UpdateSeam::unavailable(),
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -3018,6 +3020,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             screen,
             facts,
             (&UserSettings::default(), None),
+            None,
         );
     })
 }
@@ -4278,6 +4281,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             Screen::Settings,
             &facts,
             (&user, None),
+            None,
         );
     };
     frame(&ctx, Vec::new(), &mut paint);
@@ -6137,6 +6141,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             Screen::About,
             &facts,
             (&user, None),
+            None,
         );
     };
     let before = frame(&ctx, Vec::new(), &mut paint);
@@ -10009,6 +10014,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             Screen::Settings,
             &covered_facts(),
             (&UserSettings::default(), None),
+            None,
         );
     });
     let title = strings.label("settings-title");
@@ -10159,5 +10165,873 @@ fn the_block_keeps_the_windows_bottom_corners() {
             let block = block.unwrap_or_else(|| panic!("{system:?} {view}: no block"));
             assert_eq!(block.corner_radius, expected, "{system:?} {view}");
         }
+    }
+}
+
+// The update check's row on About (ADR-0026).
+
+/// A scripted update check: the state the test sets, every trigger the
+/// window asked with, and the wake the window gave. An ask moves the state
+/// to `Checking`, as the handle's `check` does on the caller's thread.
+#[derive(Clone)]
+struct ScriptedUpdates {
+    state: Rc<RefCell<UpdateState>>,
+    asked: Rc<RefCell<Vec<Trigger>>>,
+    wake: Rc<RefCell<Option<Wake>>>,
+}
+
+impl ScriptedUpdates {
+    fn new(state: UpdateState) -> ScriptedUpdates {
+        ScriptedUpdates {
+            state: Rc::new(RefCell::new(state)),
+            asked: Rc::default(),
+            wake: Rc::default(),
+        }
+    }
+
+    /// The window's seam over this script.
+    fn seam(&self) -> UpdateSeam {
+        let (state, asked) = (Rc::clone(&self.state), Rc::clone(&self.asked));
+        let (now, wake) = (Rc::clone(&self.state), Rc::clone(&self.wake));
+        UpdateSeam {
+            state: Box::new(move || now.borrow().clone()),
+            ask_update: Box::new(move |trigger| {
+                asked.borrow_mut().push(trigger);
+                *state.borrow_mut() = UpdateState::Checking;
+            }),
+            set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
+        }
+    }
+
+    fn set(&self, state: UpdateState) {
+        *self.state.borrow_mut() = state;
+    }
+
+    /// How many times the window asked.
+    fn asks(&self) -> usize {
+        self.asked.borrow().len()
+    }
+
+    /// Calls the wake the window gave, as the check's thread would.
+    fn wake(&self) {
+        let wake = self.wake.borrow().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// An app on About on `system` in `locale` over a scripted check in
+/// `state`, its wake given as `run` gives it, after one drawn pass.
+fn about_updating(
+    system: System,
+    locale: Locale,
+    state: UpdateState,
+) -> (egui::Context, App, ScriptedUpdates) {
+    let ctx = themed();
+    let mut app = app(system);
+    app.strings = Strings::for_system(locale, system);
+    let script = ScriptedUpdates::new(state);
+    app.updates = script.seam();
+    (app.updates.set_wake)(Arc::from(waker(&ctx)));
+    app.set_screen(&ctx, Screen::About);
+    pass_of(&ctx, &mut app);
+    (ctx, app, script)
+}
+
+/// The version the scripted newer release has.
+fn newer_version() -> Version {
+    Version::parse("0.2.0").expect("a version")
+}
+
+fn newer() -> UpdateState {
+    UpdateState::Newer {
+        version: newer_version(),
+        released: "2026-12-31".to_owned(),
+    }
+}
+
+const FAILURE_KINDS: [FailureKind; 12] = [
+    FailureKind::Connect,
+    FailureKind::Tls,
+    FailureKind::Timeout,
+    FailureKind::Status,
+    FailureKind::Redirect,
+    FailureKind::TooLong,
+    FailureKind::Malformed,
+    FailureKind::Signature,
+    FailureKind::Format,
+    FailureKind::TooOldToRead,
+    FailureKind::Panicked,
+    FailureKind::Spawn,
+];
+
+/// The messages of the row, the newer-version sentence aside.
+const UPDATE_IDS: [&str; 6] = [
+    "about-update-check",
+    "about-update-sentence",
+    "about-update-checking",
+    "about-update-latest",
+    "about-update-failed",
+    "about-update-releases",
+];
+
+/// The name of the check button.
+fn check_name(app: &App) -> String {
+    app.strings.label("about-update-check")
+}
+
+/// The check button's node in `tree`, and its id.
+fn check_button<'a>(tree: &'a Tree, app: &App) -> (NodeId, &'a Node) {
+    node_of(tree, Role::Button, &check_name(app)).expect("no check button")
+}
+
+/// The text nodes (not the button it describes) that show `text`.
+fn lines_showing<'a>(tree: &'a Tree, text: &str) -> Vec<(NodeId, &'a Node)> {
+    tree.ids
+        .iter()
+        .zip(&tree.nodes)
+        .filter(|(_, node)| node.role() == Role::Label && shows(node, text))
+        .map(|(id, node)| (*id, node))
+        .collect()
+}
+
+/// The result line `look` shows, in `app`'s language.
+fn result_text(app: &App, look: &UpdateState) -> Option<String> {
+    let id = match look {
+        UpdateState::Checking => "about-update-checking",
+        UpdateState::UpToDate => "about-update-latest",
+        UpdateState::Failed(_) => "about-update-failed",
+        UpdateState::Newer { version, released } => {
+            return Some(app.strings.update_newer(version, released));
+        }
+        UpdateState::Unavailable | UpdateState::Idle => return None,
+    };
+    Some(app.strings.label(id))
+}
+
+/// Every result line the row can show, in `app`'s language.
+fn every_result_text(app: &App) -> Vec<String> {
+    let looks = [
+        UpdateState::Checking,
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Connect),
+    ];
+    looks
+        .iter()
+        .filter_map(|look| result_text(app, look))
+        .collect()
+}
+
+/// Scrolls the check button into the window and clicks it.
+fn click_check(ctx: &egui::Context, app: &mut App) {
+    let name = check_name(app);
+    wheel_until_node_inside(ctx, app, Role::Button, &name);
+    let tree = pass_of(ctx, app);
+    let at = bounds_of(&tree, Role::Button, &name).center();
+    click(ctx, at, |ui| app.both(ui));
+}
+
+/// One pass in which an assistive client clicks the node `target`.
+fn accessibility_click(ctx: &egui::Context, app: &mut App, target: NodeId) {
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: target,
+        data: None,
+    };
+    frame(ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+        app.both(ui)
+    });
+}
+
+/// With no key compiled in (the product today) About is exactly as it was:
+/// no text of the row, the version a plain label, no button below the bar.
+#[test]
+fn about_without_an_update_key_is_todays_about() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app) = on_about(system, locale);
+            let today = pass_of(&ctx, &mut app);
+            // The product's own seam: no key, so `Unavailable`.
+            app.updates = UpdateSeam::of(UpdateHandle::new());
+            let product = pass_of(&ctx, &mut app);
+            for tree in [&today, &product] {
+                for id in UPDATE_IDS {
+                    let text = app.strings.label(id);
+                    let found = tree.nodes.iter().any(|node| shows(node, &text));
+                    assert!(!found, "{system:?} {locale:?} {id}");
+                }
+                for text in every_result_text(&app) {
+                    assert!(!tree.texts().contains(&text), "{system:?} {text}");
+                }
+                let version = showing(tree, env!("CARGO_PKG_VERSION")).expect("no version");
+                assert_eq!(version.role(), Role::Label, "{system:?}");
+                let buttons = tree.nodes.iter().filter(|node| {
+                    node.role() == Role::Button && bounds(node).bottom() > tokens::size::TOPBAR
+                });
+                assert_eq!(buttons.count(), 0, "{system:?} {locale:?}");
+            }
+            assert_eq!(today.nodes.len(), product.nodes.len(), "{system:?}");
+        }
+    }
+}
+
+/// ui-spec 7.1's Korean and its English, character for character.
+#[test]
+fn the_update_strings_are_the_specifications() {
+    let korean = Strings::for_system(Locale::Ko, System::Macos);
+    let english = Strings::for_system(Locale::En, System::Macos);
+    let pairs = [
+        ("about-update-check", "지금 확인", "Check now"),
+        (
+            "about-update-sentence",
+            "누르면 GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요.",
+            "Pressing this asks GitHub once whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked.",
+        ),
+        (
+            "about-update-checking",
+            "새 버전을 확인하고 있어요…",
+            "Checking for updates…",
+        ),
+        (
+            "about-update-latest",
+            "최신 버전이에요",
+            "You have the latest version",
+        ),
+        (
+            "about-update-failed",
+            "확인하지 못했어요",
+            "Could not check",
+        ),
+        (
+            "about-update-releases",
+            "릴리스 페이지 열기",
+            "Open the releases page",
+        ),
+    ];
+    for (id, ko, en) in pairs {
+        assert_eq!(korean.label(id), ko, "{id}");
+        assert_eq!(english.label(id), en, "{id}");
+    }
+    let version = newer_version();
+    assert_eq!(
+        korean.update_newer(&version, "2026-12-31"),
+        "새 버전이 나왔어요: 0.2.0 (2026-12-31)"
+    );
+    assert_eq!(
+        english.update_newer(&version, "2026-12-31"),
+        "A new version is available: 0.2.0 (2026-12-31)"
+    );
+}
+
+#[test]
+fn the_idle_row_shows_the_sentence_and_an_enabled_button_and_no_result() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, button) = check_button(&tree, &app);
+        assert!(!button.is_disabled(), "{system:?}");
+        let sentence = app.strings.label("about-update-sentence");
+        assert_eq!(lines_showing(&tree, &sentence).len(), 1, "{system:?}");
+        for text in every_result_text(&app) {
+            assert!(!tree.texts().contains(&text), "{system:?} {text}");
+        }
+        assert!(showing(&tree, env!("CARGO_PKG_VERSION")).is_some());
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+#[test]
+fn the_check_button_is_described_by_what_a_press_reveals() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
+            let tree = pass_of(&ctx, &mut app);
+            let sentence = app.strings.label("about-update-sentence");
+            let (_, button) = check_button(&tree, &app);
+            assert_eq!(button.description(), Some(sentence.as_str()), "{locale:?}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_check_now_asks_once() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        assert_eq!(*script.asked.borrow(), [Trigger::Press], "{system:?}");
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(script.asks(), 1, "{system:?}");
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+    }
+}
+
+#[test]
+fn enter_and_space_ask_once_each() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let name = check_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(script.asks(), 1, "{system:?} Enter");
+        // The answer, so the button is enabled again.
+        script.set(UpdateState::UpToDate);
+        frame(&ctx, key(Key::Space), |ui| app.both(ui));
+        assert_eq!(script.asks(), 2, "{system:?} Space");
+    }
+}
+
+#[test]
+fn a_held_enter_across_a_fast_failure_asks_once() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let name = check_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+        assert_eq!(script.asks(), 1, "{system:?}");
+        frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+        script.set(UpdateState::Failed(FailureKind::Connect));
+        for _ in 0..3 {
+            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+        }
+        assert_eq!(script.asks(), 1, "{system:?}");
+        let failed = app.strings.label("about-update-failed");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(lines_showing(&tree, &failed).len(), 1, "{system:?}");
+    }
+}
+
+#[test]
+fn an_accessibility_click_asks_once() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        // No scrolling: an assistive client acts on a node out of view too.
+        let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
+        accessibility_click(&ctx, &mut app, target);
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(*script.asked.borrow(), [Trigger::Press], "{system:?}");
+    }
+}
+
+/// Passes, wakes, a change of state, the focus, the pointer over the
+/// button and every screen ask nothing: only a press does.
+#[test]
+fn nothing_is_asked_without_input() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        for pass in 0..200 {
+            if pass % 10 == 0 {
+                script.wake();
+            }
+            if pass == 100 {
+                script.set(UpdateState::UpToDate);
+            }
+            pass_of(&ctx, &mut app);
+        }
+        let name = check_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        let at = bounds_of(&pass_of(&ctx, &mut app), Role::Button, &name).center();
+        frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+        shown_twice(&ctx, |ui| app.both(ui));
+        for screen in [Screen::Settings, Screen::Main, Screen::About] {
+            app.set_screen(&ctx, screen);
+            shown_twice(&ctx, |ui| app.both(ui));
+        }
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+#[test]
+fn nothing_is_asked_under_a_dialog() {
+    let mut run = reading();
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    run.app.updates = script.seam();
+    run.app.set_screen(&run.ctx, Screen::About);
+    let name = check_name(&run.app);
+    wheel_until_node_inside(&run.ctx, &mut run.app, Role::Button, &name);
+    let at = bounds_of(&pass_of(&run.ctx, &mut run.app), Role::Button, &name).center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // A click whose release falls in the pass the dialog opens.
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(script.asks(), 0, "the dialog's pass");
+    // A click on the button while the dialog is open.
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(script.asks(), 0, "a click");
+    // Enter on the focused button in the pass the dialog opens, then while
+    // it is open.
+    run.app.refusal = None;
+    tab_to(&run.ctx, &mut run.app, &name);
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(script.asks(), 0, "Enter, the dialog's pass");
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(script.asks(), 0, "Enter");
+}
+
+#[test]
+fn the_button_is_disabled_while_checking_and_a_press_asks_nothing() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Checking);
+        let tree = pass_of(&ctx, &mut app);
+        // Its name stays, so a screen reader still finds it.
+        let (target, button) = check_button(&tree, &app);
+        assert!(button.is_disabled(), "{system:?}");
+        let checking = app.strings.label("about-update-checking");
+        assert_eq!(lines_showing(&tree, &checking).len(), 1, "{system:?}");
+        click_check(&ctx, &mut app);
+        accessibility_click(&ctx, &mut app, target);
+        let name = check_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        frame(&ctx, key(Key::Space), |ui| app.both(ui));
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+#[test]
+fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothing() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let name = check_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(script.asks(), 1, "{system:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let focus = tree.focus.as_ref().expect("no focus");
+        assert_eq!(focus.label(), Some(name.as_str()), "{system:?}");
+        assert!(focus.is_disabled(), "{system:?}");
+        let (target, _) = check_button(&tree, &app);
+        accessibility_click(&ctx, &mut app, target);
+        assert_eq!(script.asks(), 1, "{system:?}");
+        script.set(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focused_name(&tree), Some(name.clone()), "{system:?}");
+    }
+}
+
+#[test]
+fn each_result_shows_its_line() {
+    for locale in [Locale::En, Locale::Ko] {
+        for system in SYSTEMS {
+            let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+            click_check(&ctx, &mut app);
+            let mut answers = vec![UpdateState::UpToDate, newer()];
+            answers.extend(FAILURE_KINDS.map(UpdateState::Failed));
+            for answer in answers {
+                script.set(answer.clone());
+                let tree = pass_of(&ctx, &mut app);
+                let text = result_text(&app, &answer).expect("a line");
+                assert_eq!(lines_showing(&tree, &text).len(), 1, "{answer:?}");
+                for other in every_result_text(&app) {
+                    let shown = tree.texts().contains(&other);
+                    assert_eq!(shown, other == text, "{locale:?} {answer:?} {other}");
+                }
+                if let UpdateState::Failed(kind) = answer {
+                    let kind = format!("{kind:?}").to_lowercase();
+                    for text in tree.texts() {
+                        assert!(!text.to_lowercase().contains(&kind), "{text}");
+                    }
+                }
+            }
+            let newer_text = result_text(&app, &newer()).expect("a line");
+            assert!(newer_text.contains("0.2.0") && newer_text.contains("2026-12-31"));
+        }
+    }
+}
+
+#[test]
+fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_on_linux() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let name = app.strings.label("about-update-releases");
+        click_check(&ctx, &mut app);
+        script.set(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        assert!(
+            !tree.nodes.iter().any(|node| shows(node, &name)),
+            "{system:?}"
+        );
+        script.set(newer());
+        let tree = pass_of(&ctx, &mut app);
+        let links = tree.nodes.iter().filter(|node| node.role() == Role::Link);
+        if system == System::Linux {
+            assert_eq!(links.count(), 0);
+            assert!(node_of(&tree, Role::Link, &name).is_none());
+            let shown = showing(&tree, about_view::RELEASES_SHOWN).expect("no address");
+            assert_eq!(shown.role(), Role::Label);
+        } else {
+            assert_eq!(links.count(), 3, "{system:?}");
+            let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+            assert_eq!(link.description(), Some(about_view::RELEASES_SHOWN));
+        }
+    }
+}
+
+#[test]
+fn the_releases_link_asks_for_the_releases_address_once() {
+    for system in LINKING {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        script.set(newer());
+        let asked = opener_on(&mut app);
+        let name = app.strings.label("about-update-releases");
+        wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        let trees = click_all(&ctx, &mut app, rect.center());
+        assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?}");
+        assert_eq!(*asked.borrow(), [Address::Releases], "{system:?}");
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::Releases], "{system:?}");
+        assert_eq!(script.asks(), 1, "{system:?}");
+    }
+}
+
+#[test]
+fn a_press_while_a_result_is_shown_goes_to_checking() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        script.set(newer());
+        let newer_text = result_text(&app, &newer()).expect("a line");
+        assert!(pass_of(&ctx, &mut app).texts().contains(&newer_text));
+        click_check(&ctx, &mut app);
+        assert_eq!(script.asks(), 2, "{system:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let checking = app.strings.label("about-update-checking");
+        assert_eq!(lines_showing(&tree, &checking).len(), 1, "{system:?}");
+        assert!(!tree.texts().contains(&newer_text), "{system:?}");
+        let releases = app.strings.label("about-update-releases");
+        assert!(!tree.nodes.iter().any(|node| shows(node, &releases)));
+    }
+}
+
+#[test]
+fn a_check_in_flight_on_return_shows_checking_then_its_answer() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        app.go_back(&ctx);
+        pass_of(&ctx, &mut app);
+        app.set_screen(&ctx, Screen::About);
+        let checking = app.strings.label("about-update-checking");
+        assert_eq!(lines_showing(&pass_of(&ctx, &mut app), &checking).len(), 1);
+        script.set(UpdateState::UpToDate);
+        script.wake();
+        let latest = app.strings.label("about-update-latest");
+        assert_eq!(lines_showing(&pass_of(&ctx, &mut app), &latest).len(), 1);
+    }
+}
+
+#[test]
+fn an_answer_that_arrived_while_away_is_not_shown_on_return() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        app.go_back(&ctx);
+        pass_of(&ctx, &mut app);
+        script.set(UpdateState::UpToDate);
+        script.wake();
+        pass_of(&ctx, &mut app);
+        app.set_screen(&ctx, Screen::About);
+        let tree = pass_of(&ctx, &mut app);
+        for text in every_result_text(&app) {
+            assert!(!tree.texts().contains(&text), "{system:?} {text}");
+        }
+        let (_, button) = check_button(&tree, &app);
+        assert!(!button.is_disabled(), "{system:?}");
+        assert_eq!(script.asks(), 1, "{system:?}");
+    }
+}
+
+#[test]
+fn a_dialog_over_about_does_not_end_the_visit() {
+    let mut run = reading();
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    run.app.updates = script.seam();
+    run.app.set_screen(&run.ctx, Screen::About);
+    click_check(&run.ctx, &mut run.app);
+    script.set(UpdateState::UpToDate);
+    let latest = run.app.strings.label("about-update-latest");
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(lines_showing(&tree, &latest).len(), 1, "under the dialog");
+    run.app.refusal = None;
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert_eq!(lines_showing(&tree, &latest).len(), 1, "after the dialog");
+}
+
+/// Hiding the window ends the visit; the wake that arrives while it is
+/// hidden only asks for a pass.
+#[test]
+fn hiding_the_window_ends_the_visit() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let seen = repaints(&ctx);
+        click_check(&ctx, &mut app);
+        app.hide(&ctx);
+        script.set(UpdateState::UpToDate);
+        script.wake();
+        assert!(!seen.lock().expect("the list").is_empty(), "{system:?}");
+        pass_of(&ctx, &mut app);
+        assert_eq!(script.asks(), 1, "{system:?}");
+        app.show_window(&ctx);
+        let tree = pass_of(&ctx, &mut app);
+        let latest = app.strings.label("about-update-latest");
+        assert!(lines_showing(&tree, &latest).is_empty(), "{system:?}");
+        assert!(!check_button(&tree, &app).1.is_disabled(), "{system:?}");
+    }
+}
+
+/// Each look of the result line is a node of its own, polite, so every
+/// change of look is a removal and an addition, which screen readers
+/// announce; the bar's title and that line are the only live nodes.
+#[test]
+fn each_look_of_the_result_line_is_its_own_live_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let title = app.strings.label(about_view::TITLE_ID);
+        let live = |tree: &Tree| -> Vec<String> {
+            let mut live: Vec<String> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.live().is_some())
+                .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+                .collect();
+            live.sort();
+            live
+        };
+        assert_eq!(live(&pass_of(&ctx, &mut app)), std::slice::from_ref(&title));
+        click_check(&ctx, &mut app);
+        let mut ids = Vec::new();
+        // Latest twice, with a press between: a result shown again is a new
+        // addition too.
+        let answers = [
+            UpdateState::Checking,
+            UpdateState::UpToDate,
+            newer(),
+            UpdateState::Failed(FailureKind::Tls),
+            UpdateState::UpToDate,
+        ];
+        for answer in answers {
+            script.set(answer.clone());
+            let tree = pass_of(&ctx, &mut app);
+            let text = result_text(&app, &answer).expect("a line");
+            let [(id, node)] = lines_showing(&tree, &text)[..] else {
+                panic!("{system:?} {answer:?}: not one line");
+            };
+            assert_eq!(node.live(), Some(Live::Polite), "{answer:?}");
+            let mut expected = vec![title.clone(), text.clone()];
+            expected.sort();
+            assert_eq!(live(&tree), expected, "{system:?} {answer:?}");
+            ids.push(id);
+        }
+        for (at, id) in ids[..4].iter().enumerate() {
+            let others = ids[..4]
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != at);
+            assert!(others.map(|(_, other)| other).all(|other| other != id));
+        }
+    }
+}
+
+/// Tab goes through the bar's buttons, the two address links, the check
+/// button and, with a newer version, the releases link, in that order.
+#[test]
+fn tab_reaches_the_bar_the_links_the_button_and_the_releases_link_in_order() {
+    for system in LINKING {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        script.set(newer());
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        let mut order = Vec::new();
+        for _ in 0..12 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+                continue;
+            };
+            if bounds(&node).bottom() <= tokens::size::TOPBAR {
+                continue;
+            }
+            let name = node.label().map(str::to_owned).unwrap_or_default();
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+        let expected = [
+            "about-homepage",
+            "about-email",
+            "about-update-check",
+            "about-update-releases",
+        ]
+        .map(|id| app.strings.label(id));
+        assert_eq!(order, expected, "{system:?}");
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+    }
+}
+
+#[test]
+fn tab_on_about_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
+    let (ctx, mut app, _) = about_updating(System::Linux, Locale::En, UpdateState::Idle);
+    let name = check_name(&app);
+    let mut reached = false;
+    for _ in 0..12 {
+        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+            continue;
+        };
+        assert_eq!(node.role(), Role::Button, "{:?}", node.label());
+        let in_bar = bounds(&node).bottom() <= tokens::size::TOPBAR;
+        let is_check = node.label() == Some(name.as_str());
+        assert!(in_bar || is_check, "{:?}", node.label());
+        reached |= is_check;
+    }
+    assert!(reached, "Tab never reached {name}");
+}
+
+/// In the pseudo locale the row starts below the window; Tab to the
+/// button brings it and its sentence into view together.
+#[test]
+fn focusing_the_check_button_brings_its_sentence_into_view() {
+    for system in SYSTEMS {
+        let (ctx, mut app, _) = about_updating(system, Locale::Pseudo, UpdateState::Idle);
+        let name = check_name(&app);
+        let sentence = app.strings.label("about-update-sentence");
+        let rects = |tree: &Tree| {
+            let [(_, line)] = lines_showing(tree, &sentence)[..] else {
+                panic!("not one sentence");
+            };
+            (bounds_of(tree, Role::Button, &name), bounds(line))
+        };
+        let (button, _) = rects(&pass_of(&ctx, &mut app));
+        assert!(
+            !in_view(button),
+            "{system:?}: in view already, this proves nothing"
+        );
+        tab_to(&ctx, &mut app, &name);
+        let (button, line) = rects(&pass_of(&ctx, &mut app));
+        assert!(in_view(button), "{system:?} {button:?}");
+        assert!(in_view(line), "{system:?} {line:?}");
+    }
+}
+
+/// Every look fits the window's width in English, Korean and the pseudo
+/// locale: the button, the version beside it and the result line, and the
+/// version is not drawn under the button.
+#[test]
+fn every_update_state_fits_in_every_language() {
+    let width = tokens::size::WINDOW_WIDTH + 0.5;
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+            click_check(&ctx, &mut app);
+            let version = env!("CARGO_PKG_VERSION");
+            for answer in [UpdateState::Checking, UpdateState::UpToDate, newer()] {
+                script.set(answer.clone());
+                let tree = pass_of(&ctx, &mut app);
+                for node in &tree.nodes {
+                    let rect = bounds(node);
+                    assert!(
+                        rect.right() <= width,
+                        "{locale:?} {:?} {rect:?}",
+                        node.label()
+                    );
+                }
+                let button = bounds_of(&tree, Role::Button, &check_name(&app));
+                let shown = bounds(showing(&tree, version).expect("no version"));
+                assert!(
+                    shown.right() <= button.left(),
+                    "{locale:?} {shown:?} {button:?}"
+                );
+                let text = result_text(&app, &answer).expect("a line");
+                assert_eq!(lines_showing(&tree, &text).len(), 1, "{locale:?}");
+            }
+        }
+    }
+}
+
+/// The examples' seam is `Idle` (or `Checking`) until it is asked, then
+/// shows its answer and wakes the window; it asks nothing by itself.
+#[test]
+fn the_answering_seam_answers_only_after_it_is_asked() {
+    let woken = Arc::new(AtomicU64::new(0));
+    for answer in [
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Tls),
+    ] {
+        let seam = UpdateSeam::answering(answer.clone());
+        let count = Arc::clone(&woken);
+        (seam.set_wake)(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!((seam.state)(), UpdateState::Idle);
+        let before = woken.load(Ordering::SeqCst);
+        (seam.ask_update)(Trigger::Press);
+        assert_eq!((seam.state)(), answer);
+        assert_eq!(woken.load(Ordering::SeqCst), before + 1);
+    }
+    let checking = UpdateSeam::answering(UpdateState::Checking);
+    assert_eq!((checking.state)(), UpdateState::Checking);
+}
+
+/// The examples' newer answer parses its version and takes the date as
+/// given; a version that does not parse gives no seam.
+#[test]
+fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
+    let seam = UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam");
+    assert_eq!((seam.state)(), UpdateState::Idle);
+    (seam.ask_update)(Trigger::Press);
+    assert_eq!((seam.state)(), newer());
+    for refused in ["0.2", "v0.2.0", "", "0.02.0"] {
+        assert!(
+            UpdateSeam::answering_newer(refused, "2026-12-31").is_none(),
+            "{refused}"
+        );
+    }
+}
+
+/// `run` gives the window the parts' update seam and wires its wake to the
+/// context's repaint; `main` builds it over the product's handle. Read by
+/// lines, for either line ending.
+#[test]
+fn run_gives_the_window_its_update_seam_and_the_wake() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let made = body.find("letmutapp=App::new(").expect(body);
+        let given = body.find("app.updates=parts.updates;").expect(body);
+        let wired = body
+            .find("(app.updates.set_wake)(Arc::from(waker(&cc.egui_ctx)));")
+            .expect(body);
+        assert!(made < given && given < wired, "{body}");
+        let main = compact_outside_tests(&with(include_str!("../../main.rs")));
+        let start = main.find("fnopen_window(").expect("open_window");
+        let built =
+            "updates:garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),";
+        assert!(main[start..].contains(built), "{}", &main[start..]);
     }
 }

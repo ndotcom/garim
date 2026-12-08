@@ -131,6 +131,9 @@ fn open_window(
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
+        // Decodes the compiled-in keys and nothing else: no client, no
+        // connection; with no key About draws no row (ADR-0026).
+        updates: garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),
         source: Box::new(source),
         user,
         camera,

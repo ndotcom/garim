@@ -20,7 +20,12 @@
 //! loop runs behind a setup screen, so the picture stands still. A click
 //! there changes no state: the fakes count a request and stay as they
 //! are; "Open System Settings" opens the real pane; "Quit Garim" quits
-//! the example. Any other argument, a repeat or a missing value prints
+//! the example. `--update <look>` draws About's update check row, which
+//! the product shows only once a key is compiled in, over a seam that
+//! answers without a network (`UpdateSeam::answering`): `idle`, `checking`
+//! (shown at once), and `uptodate`, `newer` (0.2.0, released 2026-12-31)
+//! and `failed` (shown after a click on the row's button). Any other
+//! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
 //!
@@ -58,7 +63,8 @@ use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::platform::{self, StartEnvironment};
 use garim_app::settings::{Swatch, UserSettings};
 use garim_app::source::Source;
-use garim_app::window::{CameraAccess, DriverSetupSeam};
+use garim_app::updater::{FailureKind, UpdateState};
+use garim_app::window::{CameraAccess, DriverSetupSeam, UpdateSeam};
 use garim_capture::Access;
 use garim_capture::fake::FakeCapture;
 use garim_core::{CaptureErrorKind, CoverStyle, StageError};
@@ -71,7 +77,20 @@ const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed] \
-    [--language en | ko]";
+    [--language en | ko] [--update idle | checking | uptodate | newer | failed]";
+
+/// The newer release `--update newer` answers with.
+const NEWER: (&str, &str) = ("0.2.0", "2026-12-31");
+
+/// What `--update` makes the update check answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Idle,
+    Checking,
+    UpToDate,
+    Newer,
+    Failed,
+}
 
 /// The settings the window starts with for the command line's one optional
 /// `argument`; `None` when it names no cover style.
@@ -118,15 +137,19 @@ enum Screen {
 struct Options {
     user: UserSettings,
     setup: Option<Screen>,
+    /// What the update check answers; `None` draws no row, as the product
+    /// without a key.
+    update: Option<Answer>,
 }
 
 /// The command line's options, in any order, each at most once; `None`
 /// for anything else, which `main` answers with [`USAGE`].
 fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
-    let (mut style, mut setup, mut language) = (None, None, None);
+    let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
+            "--update" if update.is_none() => update = Some(answer_named(&arguments.next()?)?),
             "--language" if language.is_none() => {
                 language = Some(match arguments.next()?.as_str() {
                     "en" => LanguageChoice::En,
@@ -134,7 +157,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                     _ => return None,
                 });
             }
-            "--setup" | "--language" => return None,
+            "--setup" | "--language" | "--update" => return None,
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
@@ -149,7 +172,35 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
             ..user
         },
         setup,
+        update,
     })
+}
+
+/// What the update check answers for `--update`'s value.
+fn answer_named(name: &str) -> Option<Answer> {
+    Some(match name {
+        "idle" => Answer::Idle,
+        "checking" => Answer::Checking,
+        "uptodate" => Answer::UpToDate,
+        "newer" => Answer::Newer,
+        "failed" => Answer::Failed,
+        _ => return None,
+    })
+}
+
+/// The window's update seam for `answer`: unavailable (no row) without
+/// one. `None` only if [`NEWER`]'s version does not parse, a fault of
+/// this example that `main` reports as a usage error.
+fn update_seam(answer: Option<Answer>) -> Option<UpdateSeam> {
+    let state = match answer {
+        None => return Some(UpdateSeam::unavailable()),
+        Some(Answer::Newer) => return UpdateSeam::answering_newer(NEWER.0, NEWER.1),
+        Some(Answer::Idle) => UpdateState::Idle,
+        Some(Answer::Checking) => UpdateState::Checking,
+        Some(Answer::UpToDate) => UpdateState::UpToDate,
+        Some(Answer::Failed) => UpdateState::Failed(FailureKind::Connect),
+    };
+    Some(UpdateSeam::answering(state))
 }
 
 fn screen_named(name: &str) -> Option<Screen> {
@@ -209,8 +260,10 @@ fn seams(setup: Option<Screen>) -> (CameraAccess, DriverSetupSeam) {
 }
 
 fn main() -> ExitCode {
-    let Options { user, setup } = match parse(std::env::args().skip(1)) {
-        Some(options) => options,
+    let parsed = parse(std::env::args().skip(1))
+        .and_then(|options| Some((update_seam(options.update)?, options)));
+    let (updates, Options { user, setup, .. }) = match parsed {
+        Some(parsed) => parsed,
         None => {
             // As `main` writes its start lines: to standard error, with
             // nothing to do if even that fails.
@@ -261,6 +314,7 @@ fn main() -> ExitCode {
         guide: garim_app::settings::Guide::Done,
         access,
         driver,
+        updates,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -380,6 +434,35 @@ mod tests {
             &["--colour"],
             &["--language", "en", "--language", "ko"],
             &["--language", "ko", "--setup"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn the_update_option_names_each_answer_and_draws_no_row_without_it() {
+        assert_eq!(parsed(&[]).unwrap().update, None);
+        assert!(update_seam(None).is_some());
+        let names = [
+            ("idle", Answer::Idle),
+            ("checking", Answer::Checking),
+            ("uptodate", Answer::UpToDate),
+            ("newer", Answer::Newer),
+            ("failed", Answer::Failed),
+        ];
+        for (name, answer) in names {
+            let options = parsed(&["emoji", "--update", name, "--language", "ko"]).unwrap();
+            assert_eq!(options.update, Some(answer), "{name}");
+            assert_eq!(options.user.style, CoverStyle::Emoji, "{name}");
+            // `newer`'s fixed version parses: the seam is built.
+            assert!(update_seam(Some(answer)).is_some(), "{name}");
+        }
+        let refused: [&[&str]; 4] = [
+            &["--update", "later"],
+            &["--update"],
+            &["--update", "idle", "--update", "failed"],
+            &["--update=idle"],
         ];
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");
