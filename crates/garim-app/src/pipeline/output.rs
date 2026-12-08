@@ -1116,6 +1116,8 @@ mod tests {
             },
             policy: PolicyConfig::default(),
             clock: Arc::new(|| at(0)),
+            // The capture timeout, as `Pipeline::start` gives it.
+            frame_wait: ms(50),
         }
     }
 
