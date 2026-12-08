@@ -345,9 +345,15 @@ The Windows setup program (ADR-0027) may make ONE kind of request:
   application root (Windows' Microsoft-root chain policy with its
   application-root flag); the signer's name is exactly "Microsoft
   Corporation"; and the file's version resource says it is the Visual C++
-  redistributable (its product-name string is to be measured on the
-  guest before this is built; the version number was: 14.52.37029.0 on
-  2026-12-08), at least as new as the runtime Garim needs. Measured
+  redistributable of the installer's own architecture: its product name
+  begins with "Microsoft Visual C++ " and holds " Redistributable
+  (<architecture>)" (Arm64 or x64, without case), and its version
+  numbers are at least the runtime Garim needs; nothing else of the name
+  is matched, because the two packages of one release name themselves
+  differently (measured on the guest on 2026-12-08: "Microsoft Visual
+  C++ 2022 Redistributable (Arm64) - 14.52.37029" and "Microsoft Visual
+  C++ v14 Redistributable (x64) - 14.52.37029", both 14.52.37029.0).
+  A package of the other architecture is not run. Measured
   on the guest: the first test alone also passes files of other signers;
   the second, without its flag, rejects the real package. No issuer's
   name is pinned (a shipped installer cannot be updated). The file is
