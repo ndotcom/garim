@@ -1244,6 +1244,54 @@ mod tests {
         assert!(body.contains(expected), "{body}");
     }
 
+    /// The function that narrows where ONNX Runtime's imports are searched
+    /// is defined in `harden` and handed to the vision crate in one place,
+    /// `loaded_runtime`, so every load of the runtime goes through it and
+    /// nothing else calls it. Every `.rs` file under `src`, read by lines
+    /// (so a CRLF checkout reads as LF), without `//` comments; the name is
+    /// assembled with `concat!` so this test's own text does not count.
+    #[test]
+    fn the_import_search_function_is_named_only_in_harden_and_once_in_loaded_runtime() {
+        let name = concat!("narrow_library", "_import_search");
+        let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![src.clone()];
+        let mut counts = std::collections::BTreeMap::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            let count: usize = text
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .map(|code| {
+                    code.match_indices(name)
+                        .filter(|&(at, _)| {
+                            let before = code[..at].chars().next_back();
+                            let after = code[at + name.len()..].chars().next();
+                            !before.is_some_and(identifier) && !after.is_some_and(identifier)
+                        })
+                        .count()
+                })
+                .sum();
+            if count > 0 {
+                let relative = path.strip_prefix(&src).unwrap();
+                let parts: Vec<_> = relative.iter().map(|p| p.to_string_lossy()).collect();
+                counts.insert(parts.join("/"), count);
+            }
+        }
+        assert_eq!(counts.get("pipeline/yunet.rs"), Some(&1), "{counts:?}");
+        assert!(counts.contains_key("harden.rs"), "{counts:?}");
+        assert_eq!(counts.len(), 2, "{counts:?}");
+    }
+
     #[test]
     fn the_systems_scheme_becomes_the_windows_fallback_theme() {
         use garim_app::platform::Scheme;
