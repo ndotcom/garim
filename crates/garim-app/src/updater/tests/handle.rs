@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The handle: the gate, the state, the one thread per check and the wake.
+//! Tests wait on channels fed by the scripted `Get` and the wake, never on a
+//! sleep.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use minisign_verify::PublicKey;
+use ureq::http::Uri;
+
+use super::fixtures::{GOOD, TEST_KEY};
+use crate::updater::{
+    FailureKind, Get, KEYS, Reply, Trigger, UpdateHandle, UpdateState, Version, may_check,
+};
+
+/// Replies with `body` as a 200, after `gate` lets it go when there is one.
+struct Answer {
+    body: &'static [u8],
+    gate: Option<Arc<Mutex<Receiver<()>>>>,
+}
+
+impl Get for Answer {
+    fn get(&mut self, _uri: &Uri, _remaining: Duration) -> Result<Reply, FailureKind> {
+        if let Some(gate) = &self.gate {
+            gate.lock().unwrap().recv().unwrap();
+        }
+        Ok(Reply {
+            status: 200,
+            location: None,
+            body: self.body.to_vec(),
+        })
+    }
+}
+
+struct Panics;
+
+impl Get for Panics {
+    fn get(&mut self, _uri: &Uri, _remaining: Duration) -> Result<Reply, FailureKind> {
+        panic!("a check that panics");
+    }
+}
+
+fn keys() -> Vec<PublicKey> {
+    vec![PublicKey::from_base64(TEST_KEY).unwrap()]
+}
+
+fn spawn_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(job).map(drop)
+}
+
+fn cannot_spawn(_job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    Err(std::io::Error::other("no thread"))
+}
+
+/// A handle whose every check makes one `get()` from `make`, and the count
+/// of those calls.
+fn handle_with(
+    keys: Vec<PublicKey>,
+    make: impl Fn() -> Box<dyn Get> + Send + Sync + 'static,
+    spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> (UpdateHandle, Arc<AtomicUsize>) {
+    let made = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&made);
+    let handle = UpdateHandle::with(
+        keys,
+        "0.1.0",
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            make()
+        }),
+        spawn,
+    );
+    (handle, made)
+}
+
+/// Sends the state the wake reads on every wake.
+fn states_on_wake(handle: &UpdateHandle) -> Receiver<UpdateState> {
+    let (send, receive): (Sender<UpdateState>, _) = channel();
+    let reader = handle.clone();
+    handle.set_wake(Arc::new(move || {
+        let _ = send.send(reader.state());
+    }));
+    receive
+}
+
+#[test]
+fn only_a_press_may_check() {
+    assert!(may_check(Trigger::Press));
+}
+
+#[test]
+fn with_no_keys_the_state_is_unavailable_and_nothing_is_asked() {
+    let (handle, made) = handle_with(
+        Vec::new(),
+        || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: None,
+            })
+        },
+        spawn_thread,
+    );
+    let woken = states_on_wake(&handle);
+    assert_eq!(handle.state(), UpdateState::Unavailable);
+    handle.check(Trigger::Press);
+    assert_eq!(handle.state(), UpdateState::Unavailable);
+    assert_eq!(made.load(Ordering::SeqCst), 0);
+    assert!(woken.try_recv().is_err());
+}
+
+#[test]
+fn the_wake_is_called_once_per_change_with_no_lock_held() {
+    let (handle, made) = handle_with(
+        keys(),
+        || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: None,
+            })
+        },
+        spawn_thread,
+    );
+    let woken = states_on_wake(&handle);
+    assert_eq!(handle.state(), UpdateState::Idle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+    let newer = UpdateState::Newer {
+        version: Version::parse("0.1.1").unwrap(),
+        released: "2026-12-08".to_owned(),
+    };
+    assert_eq!(woken.recv().unwrap(), newer);
+    // The check's thread has dropped its sender's last use: no third wake.
+    assert!(woken.try_recv().is_err());
+    assert_eq!(handle.state(), newer);
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_second_check_while_one_is_in_flight_does_nothing() {
+    let (release, gate) = channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let (handle, made) = handle_with(
+        keys(),
+        move || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: Some(Arc::clone(&gate)),
+            })
+        },
+        spawn_thread,
+    );
+    let woken = states_on_wake(&handle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+    handle.check(Trigger::Press);
+    release.send(()).unwrap();
+    assert!(matches!(woken.recv().unwrap(), UpdateState::Newer { .. }));
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+    assert!(woken.try_recv().is_err());
+}
+
+#[test]
+fn a_panic_in_the_check_becomes_failed_panicked() {
+    let (handle, _) = handle_with(keys(), || Box::new(Panics), spawn_thread);
+    let woken = states_on_wake(&handle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+    assert_eq!(
+        woken.recv().unwrap(),
+        UpdateState::Failed(FailureKind::Panicked)
+    );
+}
+
+#[test]
+fn a_thread_that_cannot_start_is_a_failure_not_a_stuck_check() {
+    let (handle, made) = handle_with(
+        keys(),
+        || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: None,
+            })
+        },
+        cannot_spawn,
+    );
+    let woken = states_on_wake(&handle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+    assert_eq!(
+        woken.recv().unwrap(),
+        UpdateState::Failed(FailureKind::Spawn)
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 0);
+    // Not stuck: the next press starts a check again.
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+}
+
+#[test]
+fn a_failed_check_may_be_asked_again() {
+    let (handle, made) = handle_with(
+        keys(),
+        || {
+            Box::new(Answer {
+                body: b"",
+                gate: None,
+            })
+        },
+        spawn_thread,
+    );
+    let woken = states_on_wake(&handle);
+    for _ in 0..2 {
+        handle.check(Trigger::Press);
+        assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+        assert_eq!(
+            woken.recv().unwrap(),
+            UpdateState::Failed(FailureKind::Malformed)
+        );
+    }
+    assert_eq!(made.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_products_handle_is_unavailable_while_the_key_list_is_empty() {
+    if KEYS.is_empty() {
+        assert_eq!(UpdateHandle::new().state(), UpdateState::Unavailable);
+    } else {
+        assert_eq!(UpdateHandle::new().state(), UpdateState::Idle);
+    }
+}
+
+#[test]
+fn the_products_key_list_does_not_hold_the_test_key() {
+    assert!(!KEYS.contains(&TEST_KEY));
+}
+
+/// The log targets of the HTTP client and TLS, which may write a server's
+/// or a certificate's words; `start.rs` must switch them off before any key
+/// lets a check connect (ADR-0026's transitional note).
+const QUIET_TARGETS: [&str; 3] = ["rustls", "rustls_platform_verifier", "ureq"];
+
+#[test]
+fn the_key_list_is_empty_or_holds_exactly_two_keys_that_decode() {
+    if KEYS.is_empty() {
+        return;
+    }
+    assert_eq!(KEYS.len(), 2, "ADR-0026: two keys");
+    for key in KEYS {
+        assert!(PublicKey::from_base64(key).is_ok(), "{key}");
+    }
+    let start = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/start.rs"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    for target in QUIET_TARGETS {
+        assert!(
+            start.contains(&format!("{target}=off")),
+            "start.rs does not switch off the log target {target}"
+        );
+    }
+}

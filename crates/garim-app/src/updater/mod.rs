@@ -1,12 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The opt-in update check (ADR-0026).
+//! The opt-in update check (ADR-0026): one signed file asked for when the
+//! user presses a button, and nothing else.
+//!
+//! Invariant: nothing here connects unless [`UpdateHandle::check`] is
+//! called with a trigger [`may_check`] allows, and only after the key list
+//! holds keys; there is no timer, no setting and no "last checked". A
+//! check sends one GET of a fixed address (no version, no id) and follows
+//! redirects only to GitHub's hosts; the file is verified with a
+//! compiled-in minisign key before anything of it is parsed. The module
+//! reaches nothing of the camera, frames or landmarks; what a check logs is
+//! its outcome or a [`FailureKind`], never an address, a body or a
+//! server's words. The client, the TLS provider and the certificate
+//! verifier are built on the check's own thread, never at start-up.
 
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
+use fetch::Fetch;
 use manifest::{ReadError, Verdict};
+pub use version::Version;
 
 mod fetch;
 mod manifest;
@@ -105,4 +123,233 @@ pub(crate) fn check_once(
         }
     }
     Err(FailureKind::Redirect)
+}
+/// The product's public keys, base64 as minisign prints them. Empty until
+/// the release keys exist (ADR-0026's preconditions): with no key the state
+/// is [`UpdateState::Unavailable`] and no connection is ever made. Two keys
+/// are entered together with the log filter `start.rs` must carry (a test
+/// holds both).
+pub(crate) const KEYS: &[&str] = &[];
+
+/// How long one check may take, redirects included.
+const CHECK_BUDGET: Duration = Duration::from_secs(30);
+
+/// What asked for a check. One variant: nothing but a press may ask
+/// (ADR-0026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// The user pressed the button that asks.
+    Press,
+}
+
+/// Whether `trigger` may start a check. Every attempt passes this one
+/// function.
+pub fn may_check(trigger: Trigger) -> bool {
+    matches!(trigger, Trigger::Press)
+}
+
+/// What the window shows about updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateState {
+    /// No key is compiled in: nothing can be verified, so nothing is asked.
+    /// No row is shown.
+    Unavailable,
+    /// Nothing asked yet.
+    Idle,
+    /// A check is in flight.
+    Checking,
+    /// The newest release is not above the running version.
+    UpToDate,
+    /// A newer release exists; `released` is its date as the signed file
+    /// wrote it (`YYYY-MM-DD`).
+    Newer {
+        /// The newer release's version.
+        version: Version,
+        /// Its release date, as written.
+        released: String,
+    },
+    /// The check gave no answer, for this kind of reason.
+    Failed(FailureKind),
+}
+
+impl From<Verdict> for UpdateState {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::UpToDate => UpdateState::UpToDate,
+            Verdict::Newer { version, released } => UpdateState::Newer { version, released },
+        }
+    }
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+type MakeGet = Box<dyn Fn() -> Box<dyn Get> + Send + Sync>;
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+struct Shared {
+    state: Mutex<UpdateState>,
+    wake: Mutex<Option<Wake>>,
+    keys: Vec<PublicKey>,
+    running: String,
+    make_get: MakeGet,
+    spawn: Spawn,
+}
+
+impl Shared {
+    fn set(&self, state: UpdateState) {
+        *lock(&self.state) = state;
+        self.wake();
+    }
+
+    fn wake(&self) {
+        let wake = lock(&self.wake).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The app's handle on the update check. Cheap to clone; every clone sees
+/// the same state.
+#[derive(Clone)]
+pub struct UpdateHandle {
+    shared: Arc<Shared>,
+}
+
+impl Default for UpdateHandle {
+    fn default() -> Self {
+        UpdateHandle::new()
+    }
+}
+
+impl UpdateHandle {
+    /// The product's handle: the compiled-in keys and the running version.
+    /// Decodes the keys and nothing else: no client, provider or verifier is
+    /// built until a check runs. A key that does not decode makes the
+    /// handle [`UpdateState::Unavailable`], as no key does.
+    pub fn new() -> UpdateHandle {
+        UpdateHandle::build(
+            product_keys(),
+            env!("CARGO_PKG_VERSION"),
+            Box::new(|| Box::new(Fetch::new())),
+            spawn_check_thread,
+        )
+    }
+
+    /// A handle over scripted requests and a scripted thread start.
+    #[cfg(test)]
+    pub(crate) fn with(
+        keys: Vec<PublicKey>,
+        running: &str,
+        make_get: MakeGet,
+        spawn: Spawn,
+    ) -> UpdateHandle {
+        UpdateHandle::build(keys, running, make_get, spawn)
+    }
+
+    fn build(keys: Vec<PublicKey>, running: &str, make_get: MakeGet, spawn: Spawn) -> UpdateHandle {
+        let state = if keys.is_empty() {
+            UpdateState::Unavailable
+        } else {
+            UpdateState::Idle
+        };
+        let shared = Shared {
+            state: Mutex::new(state),
+            wake: Mutex::new(None),
+            keys,
+            running: running.to_owned(),
+            make_get,
+            spawn,
+        };
+        UpdateHandle {
+            shared: Arc::new(shared),
+        }
+    }
+
+    /// The current state. Never blocks for long and never fails.
+    pub fn state(&self) -> UpdateState {
+        lock(&self.shared.state).clone()
+    }
+
+    /// Starts one check on a thread of its own and returns at once. Does
+    /// nothing when [`may_check`] says no, while a check is in flight, or
+    /// when the state is [`UpdateState::Unavailable`]. A check in flight at
+    /// quit is abandoned, never joined.
+    pub fn check(&self, trigger: Trigger) {
+        if !may_check(trigger) {
+            return;
+        }
+        {
+            let mut state = lock(&self.shared.state);
+            if matches!(*state, UpdateState::Checking | UpdateState::Unavailable) {
+                return;
+            }
+            *state = UpdateState::Checking;
+        }
+        self.shared.wake();
+        let shared = Arc::clone(&self.shared);
+        let job = Box::new(move || {
+            let state = run_check(&shared);
+            tracing::info!("update check: {}", outcome(&state));
+            shared.set(state);
+        });
+        if (self.shared.spawn)(job).is_err() {
+            tracing::info!("update check: {:?}", FailureKind::Spawn);
+            self.shared.set(UpdateState::Failed(FailureKind::Spawn));
+        }
+    }
+
+    /// `wake` is called once per change of state, from any thread, with no
+    /// lock held, so it may read [`UpdateHandle::state`].
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.shared.wake) = Some(wake);
+    }
+}
+
+/// One check on the current thread, a panic in it caught.
+fn run_check(shared: &Shared) -> UpdateState {
+    let deadline = Instant::now() + CHECK_BUDGET;
+    let checked = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut get = (shared.make_get)();
+        check_once(
+            &shared.keys,
+            &shared.running,
+            &mut *get,
+            deadline,
+            &Instant::now,
+        )
+    }));
+    match checked {
+        Ok(Ok(verdict)) => verdict.into(),
+        Ok(Err(kind)) => UpdateState::Failed(kind),
+        Err(_) => UpdateState::Failed(FailureKind::Panicked),
+    }
+}
+
+/// What the log says of a finished check: the outcome or the kind only.
+fn outcome(state: &UpdateState) -> String {
+    match state {
+        UpdateState::Newer { .. } => "newer release".to_owned(),
+        UpdateState::Failed(kind) => format!("{kind:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn product_keys() -> Vec<PublicKey> {
+    let keys: Result<Vec<PublicKey>, _> =
+        KEYS.iter().map(|key| PublicKey::from_base64(key)).collect();
+    keys.unwrap_or_else(|_| {
+        tracing::warn!("update check: a compiled-in key does not decode");
+        Vec::new()
+    })
+}
+
+fn spawn_check_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("garim-update-check".to_owned())
+        .spawn(job)
+        .map(drop)
 }

@@ -35,7 +35,10 @@ pub(crate) fn next_uri(location: &str) -> Result<Uri, ()> {
         && host.split('.').all(|label| !label.is_empty())
         && (host == "github.com" || host.ends_with(".githubusercontent.com"));
     let https = uri.scheme_str() == Some("https");
-    if https && plain && host_ok && uri.to_string() == location {
+    // The printed form, not `Uri`'s own `PartialEq<str>`, which compares
+    // part by part and would let a normalised spelling through.
+    let printed = uri.to_string();
+    if https && plain && host_ok && printed == location {
         Ok(uri)
     } else {
         Err(())

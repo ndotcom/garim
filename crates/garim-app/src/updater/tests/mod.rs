@@ -4,6 +4,7 @@
 
 mod check;
 mod fixtures;
+mod handle;
 mod reader;
 mod recorder;
 mod redirect;
