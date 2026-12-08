@@ -234,6 +234,16 @@ jobs:
           if (-not $env:GARIM_ONNXRUNTIME_TEST_LIBRARY) { throw 'GARIM_ONNXRUNTIME_TEST_LIBRARY is not set: the control cannot run' }
           ./scripts/check_no_vc_runtime.ps1 target\debug\garim-app.exe -MustImport $env:GARIM_ONNXRUNTIME_TEST_LIBRARY
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # The host does not reach the updater yet, so `ring`'s C and
+          # assembly are not in it; garim-app's library test binary links
+          # them (the updater's wire tests build its TLS configuration) and
+          # must import no runtime either (ADR-0026).
+          $messages = @(cargo test --locked -p garim-app --lib --all-features --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $lib = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'garim_app' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+          if ($lib.Count -ne 1) { throw "expected garim-app's one library test binary, found $($lib.Count)" }
+          ./scripts/check_no_vc_runtime.ps1 $lib[0]
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       # A release build is the only one that makes the process not dumpable
       # (ADR-0018), and no other job runs tests in that profile.
       - if: matrix.os == 'ubuntu-24.04'
