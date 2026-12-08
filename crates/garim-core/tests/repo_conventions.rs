@@ -2354,10 +2354,51 @@ const UPDATE_KEY_READS: [&str; 2] = [
 /// The `sign` job's one verify line, with the app's key file.
 const VERIFY_LINE: &str = r#""$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig"#;
 
-/// The signing step's script from the join to its end: the manifest is
-/// joined, bounded, split the way the app splits it, and verified, and
-/// nothing follows the verify.
-const SIGN_TAIL: [&str; 6] = [
+/// The `sign` job's steps, in order: each step's first line (`uses:` by
+/// the action's name alone), and for the three scripts every code line
+/// after `run: |`, comments dropped and indentation trimmed. A script must
+/// equal its list, so no spelling of a skip, a trace or a leak can be
+/// added to it.
+const SIGN_STEPS: [(&str, &[&str]); 5] = [
+    ("- uses: actions/checkout@", &[]),
+    (
+        "- name: the update key is in the repository",
+        &KEY_CHECK_SCRIPT,
+    ),
+    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT),
+    (
+        "- name: write, sign and check garim-update.txt",
+        &SIGN_SCRIPT,
+    ),
+    ("- uses: actions/upload-artifact@", &[]),
+];
+
+const KEY_CHECK_SCRIPT: [&str; 2] = [
+    "set -euo pipefail",
+    r#"test -s crates/garim-app/src/updater/keys/garim-update-1.pub || { echo "::error::no update key in the repository: nothing is signed, nothing is published"; exit 1; }"#,
+];
+
+const MINISIGN_SCRIPT: [&str; 6] = [
+    "set -euo pipefail",
+    r#"curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" \"#,
+    "https://github.com/jedisct1/minisign/releases/download/2.0.0/minisign-2.0.0-linux.tar.gz",
+    r#"echo "4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -"#,
+    r#"mkdir "$RUNNER_TEMP/minisign""#,
+    r#"tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign""#,
+];
+
+const SIGN_SCRIPT: [&str; 17] = [
+    "set -euo pipefail",
+    MINISIGN_LINE,
+    UPDATE_KEY_READS[0],
+    "umask 077",
+    r#"key="$RUNNER_TEMP/garim-update.key""#,
+    r#"trap 'rm -f "$key"' EXIT"#,
+    "version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)",
+    r#"scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 > garim-update.toml"#,
+    UPDATE_KEY_READS[1],
+    r#""$MINISIGN" -S -s "$key" -m garim-update.toml -t "garim-update $version""#,
+    r#"rm -f "$key""#,
     "cat garim-update.toml.minisig garim-update.toml > garim-update.txt",
     r#"test "$(wc -c < garim-update.txt)" -le 4096"#,
     "head -n 4 garim-update.txt > check.minisig",
@@ -2365,6 +2406,11 @@ const SIGN_TAIL: [&str; 6] = [
     "cmp check.toml garim-update.toml",
     VERIFY_LINE,
 ];
+
+/// The signing script from the join to its end: the manifest is joined,
+/// bounded, split the way the app splits it, and verified, and nothing
+/// follows the verify.
+const SIGN_TAIL: &[&str] = SIGN_SCRIPT.split_at(11).1;
 
 /// Where the signing step finds minisign: the archive's x86_64 binary.
 const MINISIGN_LINE: &str = r#"MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign""#;
@@ -2501,8 +2547,9 @@ fn environment_problems(release: &str, others: &[String]) -> Vec<String> {
 /// failing fixtures are edits of it.
 fn release_fixture() -> String {
     let sha = "0123456789abcdef0123456789abcdef01234567";
-    let [key_test, key_write] = UPDATE_KEY_READS;
-    let tail = SIGN_TAIL.join("\n          ");
+    let [key_check, minisign, script] =
+        [KEY_CHECK_SCRIPT.as_slice(), &MINISIGN_SCRIPT, &SIGN_SCRIPT]
+            .map(|s| s.join("\n          "));
     format!(
         "jobs:
   tag:
@@ -2523,21 +2570,15 @@ fn release_fixture() -> String {
           persist-credentials: false
       - name: the update key is in the repository
         run: |
-          set -euo pipefail
-          test -s {UPDATE_KEY_FILE} || {{ echo \"::error::no update key\"; exit 1; }}
+          {key_check}
+      - name: minisign 2.0.0
+        run: |
+          {minisign}
       - name: write, sign and check garim-update.txt
         env:
           {UPDATE_KEY_ENV}
         run: |
-          set -euo pipefail
-          {MINISIGN_LINE}
-          {key_test}
-          umask 077
-          key=\"$RUNNER_TEMP/garim-update.key\"
-          trap 'rm -f \"$key\"' EXIT
-          {key_write}
-          \"$MINISIGN\" -S -s \"$key\" -m garim-update.toml -t \"garim-update 1.0.0\"
-          {tail}
+          {script}
       - uses: actions/upload-artifact@{sha} # v7.0.2
         with:
           name: update-manifest
@@ -3069,12 +3110,44 @@ fn sign_job_problems(workflow: &str) -> Vec<String> {
     for step in &steps {
         problems.extend(sign_step_problems(step));
     }
+    problems.extend(sign_steps_problems(&steps));
     let setters = job
         .iter()
         .filter(|l| code_of(l).starts_with("MINISIGN="))
         .count();
     if setters != 1 {
         problems.push(format!("`sign` sets MINISIGN {setters} times, not once"));
+    }
+    problems
+}
+
+/// Whether `sign`'s steps are [`SIGN_STEPS`]: as many, in order, each
+/// opening with its line and each script exactly its list.
+fn sign_steps_problems(steps: &[&[&str]]) -> Vec<String> {
+    if steps.len() != SIGN_STEPS.len() {
+        return vec![format!(
+            "`sign` has {} steps, not {}",
+            steps.len(),
+            SIGN_STEPS.len()
+        )];
+    }
+    let mut problems = Vec::new();
+    for (step, (first, script)) in steps.iter().zip(SIGN_STEPS) {
+        let code: Vec<&str> = step
+            .iter()
+            .filter(|l| is_code(l))
+            .map(|l| code_of(l))
+            .collect();
+        let found = code
+            .iter()
+            .position(|c| *c == "run: |")
+            .map_or(&[][..], |at| &code[at + 1..]);
+        if !code[0].starts_with(first) || found != script {
+            problems.push(format!(
+                "the step `{}` is not `{first}` with the script {script:?}",
+                code[0]
+            ));
+        }
     }
     problems
 }
@@ -3163,6 +3236,21 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
                 "      - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567 # v7.0.2\n        with:\n          name: key\n          path: ${{ runner.temp }}\n          if-no-files-found: error\n  publish:\n",
             ),
             "`sign` has 2 upload steps, not one",
+        ),
+        (
+            good.replace("          umask 077\n", "          umask 077\n          set\n"),
+            "is not `- name: write, sign and check garim-update.txt` with the script",
+        ),
+        (
+            good.replace(
+                "          umask 077\n",
+                "          umask 077\n          export MINISIGN=/bin/true\n",
+            ),
+            "is not `- name: write, sign and check garim-update.txt` with the script",
+        ),
+        (
+            good.replace("  publish:\n", "      - run: true\n  publish:\n"),
+            "`sign` has 6 steps, not 5",
         ),
         (
             good.replace("persist-credentials: false", "fetch-depth: 1"),
