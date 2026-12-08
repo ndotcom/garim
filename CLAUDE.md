@@ -132,9 +132,10 @@ Platform drivers are built separately and only on their OS:
   and Linux a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
   second runtime (ADR-0007). Never hard-require a GPU.
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (eleven
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (thirteen
   exceptions, in `main`, in a test-only counting allocator, in
-  `garim-app`'s `harden` module, and in its `platform` module one
+  `garim-app`'s `harden` module (with two calls that narrow where
+  Windows looks for libraries), and in its `platform` module one
   registry read, one call that opens an address, one message box,
   one call that raises a loop thread's scheduling class, one query
   of whether the session is locked, one handler for the system's
