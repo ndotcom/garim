@@ -126,7 +126,7 @@ OBS sets no category at
 (none in `frontend/cmake/macos/Info.plist.in`, `frontend/cmake/os-macos.cmake`
 or `cmake/macos/*.cmake`).
 
-It carries the line `Copyright © 2026 the Garim contributors. GPL-3.0-or-later.`
+It carries the line `Copyright © 2026 Netwalk Studio. GPL-3.0-or-later.`
 (`NSHumanReadableCopyright`, Apple's
 [documentation](https://developer.apple.com/documentation/bundleresources/information-property-list/nshumanreadablecopyright)).
 The year is fixed text, because a release is a tagged, reproducible input
@@ -146,8 +146,9 @@ on three lines), "Copyright (c) @COPYRIGHT_YEARS@ VLC authors and VideoLAN"
 and "Copyright (c) 2020 Objective-See. All rights reserved." (LuLu,
 [`LuLu/App/Info.plist` L28](https://github.com/objective-see/LuLu/blob/e6ebfb9a26bd7bf64e2eda4eeccbd0d0da871025/LuLu/App/Info.plist#L28)).
 Garim's line follows IINA's form (the © sign, the holders, then the
-licence) with a single year, and names its holders as VLC does, as the
-project's authors rather than one person or company.
+licence) with a single year. The holder it names is Netwalk Studio, the
+maintainer's own brand, by the maintainer's decision of 2026-12-09; one
+named holder is also what Rectangle's and LuLu's lines above have.
 
 The bundle's plist declares macOS 14.0 (`GARIM_HOST_MINIMUM_SYSTEM_VERSION`
 in `CMakeLists.txt`), set apart from the deployment target the Swift code
