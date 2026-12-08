@@ -5,7 +5,9 @@
 //! [`picture`] turns a preview picture into an egui texture, [`pass`]
 //! decides on every pass what may be shown, and [`main_view`] draws it.
 //! Settings and About replace the main view in the same window
-//! (`settings_view`, `about_view`).
+//! (`settings_view`, `about_view`), and while first run has a required
+//! step, the setup view replaces the preview and the controls under the
+//! main screen's bar (`setup_view`).
 //!
 //! Invariants:
 //! - The picture on screen is built only from a
@@ -30,8 +32,9 @@ pub mod main_view;
 pub mod pass;
 pub mod picture;
 pub(crate) mod settings_view;
+pub(crate) mod setup_view;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tray;
 
-pub use app::{Failed, Parts, run};
+pub use app::{CameraAccess, Failed, Parts, run};

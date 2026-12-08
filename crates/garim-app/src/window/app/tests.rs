@@ -745,6 +745,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             fallback_theme: theme,
             whole_frame_picture: false,
             guide: crate::settings::Guide::Done,
+            access: CameraAccess::granted(),
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -6731,7 +6732,7 @@ fn unseen_facts_carry_a_silent_camera() {
         .preview
         .unseen_facts(&rig.run.app.keeper, Instant::now());
     assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
-    let shown = crate::view_model::tray::tray_view(&facts, false);
+    let shown = crate::view_model::tray::tray_view(&facts, false, None);
     assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
@@ -6747,7 +6748,7 @@ fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
         .preview
         .unseen_facts(&rig.run.app.keeper, Instant::now());
     assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
-    let shown = crate::view_model::tray::tray_view(&facts, false);
+    let shown = crate::view_model::tray::tray_view(&facts, false, None);
     assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
@@ -8184,4 +8185,703 @@ fn the_guide_reaches_the_window_from_the_settings_file() {
         let handed = body.find("save_path,guide,").expect(body);
         assert!(loaded < handed, "{body}");
     }
+}
+
+// Step 1 of the setup view: camera access behind a button.
+
+use crate::window::controls::CONTROLS_IDS;
+
+const STEP_TITLE: &str = "setup-access-title";
+const STEP_BUTTON: &str = "setup-access-button";
+const SETUP_NEEDED: &str = "state-badge-setup-needed";
+
+/// The system's camera access as a test scripts it: the status, how often
+/// it was read and asked, what a request turns it into at once (a system
+/// that answers inside the request, with no wake), and the wake the window
+/// gave it.
+#[derive(Clone)]
+struct ScriptedAccess {
+    status: Rc<Cell<Access>>,
+    reads: Rc<Cell<u32>>,
+    requests: Rc<Cell<u32>>,
+    answer_at_once: Rc<Cell<Option<Access>>>,
+    wake: Rc<RefCell<Option<Wake>>>,
+}
+
+impl ScriptedAccess {
+    fn new(status: Access) -> ScriptedAccess {
+        ScriptedAccess {
+            status: Rc::new(Cell::new(status)),
+            reads: Rc::default(),
+            requests: Rc::default(),
+            answer_at_once: Rc::default(),
+            wake: Rc::default(),
+        }
+    }
+
+    /// The seam the window holds.
+    fn access(&self) -> CameraAccess {
+        let (status, reads) = (Rc::clone(&self.status), Rc::clone(&self.reads));
+        let asked = self.clone();
+        let kept = Rc::clone(&self.wake);
+        CameraAccess {
+            status: Box::new(move || {
+                reads.set(reads.get() + 1);
+                status.get()
+            }),
+            request: Box::new(move || {
+                asked.requests.set(asked.requests.get() + 1);
+                if let Some(answer) = asked.answer_at_once.get() {
+                    asked.status.set(answer);
+                }
+            }),
+            set_wake: Box::new(move |wake| *kept.borrow_mut() = Some(wake)),
+        }
+    }
+
+    /// The system's answer arrives: the status changes, then the wake the
+    /// window gave runs, as the handle calls it.
+    fn answer(&self, access: Access) {
+        self.status.set(access);
+        let wake = self.wake.borrow().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// An app on a [`NoCamera`] source whose starts fail with `kind`, its
+/// camera access `script`'s with the wake wired as `run` wires it; the
+/// source's start count.
+fn stepped_with(
+    ctx: &egui::Context,
+    kind: CaptureErrorKind,
+    script: &ScriptedAccess,
+) -> (App, Arc<AtomicU64>) {
+    let (mut app, starts) = counted_with(System::Macos, kind);
+    app.access = script.access();
+    app.set_access_wake(waker(ctx));
+    (app, starts)
+}
+
+fn stepped(ctx: &egui::Context, script: &ScriptedAccess) -> (App, Arc<AtomicU64>) {
+    stepped_with(ctx, CaptureErrorKind::Other, script)
+}
+
+/// Whether `tree` draws step 1 (its headline).
+fn shows_step(app: &App, tree: &Tree) -> bool {
+    tree.texts().contains(&app.strings.label(STEP_TITLE))
+}
+
+/// Whether `tree` draws the preview block or any of the controls.
+fn shows_main(app: &App, tree: &Tree) -> bool {
+    let texts = tree.texts();
+    tree.of_role(Role::Image).is_some()
+        || CONTROLS_IDS
+            .iter()
+            .any(|id| texts.contains(&app.strings.label(id)))
+}
+
+/// Clicks 시작하기 (three passes, after the one that finds it).
+fn press_get_started(ctx: &egui::Context, app: &mut App) {
+    let at = centre_of(ctx, app, STEP_BUTTON);
+    click(ctx, at, |ui| app.both(ui));
+}
+
+fn setup_needed(app: &App) -> Option<(Glyph, String)> {
+    Some((Glyph::MaskWithDot, app.strings.label(SETUP_NEEDED)))
+}
+
+#[test]
+fn a_pending_access_draws_step_1_and_neither_preview_nor_controls() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    for _ in 0..3 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(shows_step(&app, &tree));
+        assert!(!shows_main(&app, &tree));
+        assert!(tree.texts().contains(&app.strings.label(STEP_BUTTON)));
+    }
+}
+
+#[test]
+fn step_1_asks_the_keeper_for_no_loop_and_no_start_is_made() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    for _ in 0..10 {
+        pass_of(&ctx, &mut app);
+        logic(&ctx, &mut app, Some(true), false);
+        assert!(!app.wanted(Some(true)), "the drawn path");
+        assert!(!app.wanted(None), "the logic-only path");
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(app.keeper.view().start_error, None);
+}
+
+#[test]
+fn pressing_get_started_asks_for_access_once_and_starts_no_loop() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    pass_of(&ctx, &mut app);
+    assert_eq!(
+        script.requests.get(),
+        0,
+        "nothing is asked before the press"
+    );
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests.get(), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+    }
+    assert_eq!(script.requests.get(), 1);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn step_1_stays_while_the_answer_is_pending() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    for _ in 0..10 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(shows_step(&app, &tree));
+        logic(&ctx, &mut app, Some(true), false);
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_grant_brings_the_main_view_and_its_start() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the grant");
+    script.answer(Access::Granted);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_main(&app, &tree));
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+#[test]
+fn a_refusal_brings_the_main_view_whose_start_shows_the_permission_panel() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped_with(&ctx, CaptureErrorKind::Permission, &script);
+    press_get_started(&ctx, &mut app);
+    script.answer(Access::Refused);
+    let title = app.strings.label("state-panel-permission-title");
+    let mut panel = None;
+    for _ in 0..100 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(!shows_step(&app, &tree));
+        if tree.texts().contains(&title) {
+            panel = Some(tree);
+            break;
+        }
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert!(panel.is_some(), "no permission panel");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_granted_access_never_draws_the_step() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Granted);
+    let (mut app, _) = stepped(&ctx, &script);
+    for _ in 0..10 {
+        let tree = pass_of(&ctx, &mut app);
+        assert!(!shows_step(&app, &tree));
+        assert!(shows_main(&app, &tree));
+        logic(&ctx, &mut app, Some(true), false);
+    }
+    assert_eq!(script.reads.get(), 1, "read once, at the first pass");
+}
+
+#[test]
+fn a_decided_status_is_not_read_again() {
+    for decided in [Access::Granted, Access::Refused] {
+        let ctx = themed();
+        let script = ScriptedAccess::new(decided);
+        let (mut app, _) = stepped(&ctx, &script);
+        pass_of(&ctx, &mut app);
+        // Changed with no answer to a request of this window's: not seen.
+        script.status.set(Access::Pending);
+        for _ in 0..10 {
+            let tree = pass_of(&ctx, &mut app);
+            assert!(!shows_step(&app, &tree), "{decided:?}");
+            logic(&ctx, &mut app, Some(true), false);
+        }
+        assert_eq!(script.reads.get(), 1, "{decided:?}");
+    }
+}
+
+#[test]
+fn the_button_is_ignored_under_the_refused_quit_dialog() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    let at = centre_of(&ctx, &mut app, STEP_BUTTON);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+    frame(&ctx, vec![button(true)], |ui| app.both(ui));
+    // The tray's Quit opened it in this pass's `logic`.
+    app.refusal = Some(Refusal {
+        text: String::new(),
+        focus_pending: true,
+    });
+    frame(&ctx, vec![button(false)], |ui| app.both(ui));
+    assert_eq!(script.requests.get(), 0, "asked under the dialog");
+}
+
+/// A test-only route: the scripted seam turns the status back to pending
+/// and wakes the window, which no product path does once access was
+/// decided; it stands for a window that enters the step while a loop of
+/// its own runs.
+#[test]
+fn entering_the_step_from_a_running_main_view_ends_the_demand_in_that_pass() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Granted);
+    let (mut app, starts) = stepped(&ctx, &script);
+    pass_of(&ctx, &mut app);
+    assert_eq!(settle(&app, &starts, 1), 1);
+    script.answer(Access::Pending);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    script.answer(Access::Granted);
+    // With no retry, only an end of the demand re-arms the failed start
+    // (`keeper::may_start`), and the rig's lease does not lapse: the main
+    // view's next pass starts again only if the step's pass ended it.
+    assert!(app.keeper.wait_for_turn(GUARD));
+    pass_of(&ctx, &mut app);
+    assert_eq!(settle(&app, &starts, 2), 2);
+}
+
+#[test]
+fn the_step_pass_tells_the_tray_setup_needed_and_the_logic_only_pass_agrees() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    // The drawn step's pass tells the tray.
+    pass_of(&ctx, &mut app);
+    assert_eq!(last(&record), setup_needed(&app));
+    // A logic-only pass, with no drawn one before it, tells it the same.
+    let (mut unseen, _) = stepped(&ctx, &script);
+    let record = tray_on(&mut unseen);
+    logic(&ctx, &mut unseen, Some(true), false);
+    assert_eq!(record.borrow().shown.len(), 1);
+    assert_eq!(last(&record), setup_needed(&unseen));
+    // And the drawn pass after it hands the tray nothing new.
+    pass_of(&ctx, &mut unseen);
+    assert_eq!(record.borrow().shown.len(), 1, "the drawn pass differed");
+}
+
+#[test]
+fn a_hidden_window_at_launch_with_pending_access_tells_the_tray_setup_needed_and_starts_nothing() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    for _ in 0..5 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(last(&record), setup_needed(&app));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn settings_opens_from_the_step_and_back_returns_to_it() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    let at = centre_of(&ctx, &mut app, "window-settings");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(last(&record), setup_needed(&app), "the tray on Settings");
+    let at = centre_of(&ctx, &mut app, "window-back");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn closing_the_window_on_the_step_hides_it_and_showing_draws_the_step_again() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    pass_of(&ctx, &mut app);
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!app.hidden);
+    assert!(shows_step(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_first_tab_stop_after_the_bar_is_the_steps_button() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let script = ScriptedAccess::new(Access::Pending);
+        let (mut app, _) = stepped(&ctx, &script);
+        app.system = system;
+        app.strings = Strings::for_system(Locale::En, system);
+        let mut expected = vec![app.strings.label("window-settings")];
+        if system != System::Macos {
+            expected.push(app.strings.label("window-close"));
+        }
+        expected.push(app.strings.label(STEP_BUTTON));
+        pass_of(&ctx, &mut app);
+        let focused = ctx.memory(|memory| memory.focused());
+        assert_eq!(focused, None, "{system:?}: nothing takes the focus");
+        let mut seen = Vec::new();
+        for _ in 0..expected.len() {
+            frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            let tree = pass_of(&ctx, &mut app);
+            let focus = tree.focus.as_ref().and_then(|node| node.label());
+            seen.push(focus.unwrap_or_default().to_owned());
+        }
+        assert_eq!(seen, expected, "{system:?}");
+    }
+}
+
+#[test]
+fn the_guide_and_the_step_do_not_meet() {
+    let mut run = guided_resting(None);
+    drawn_until(&mut run, has_guide);
+    let script = ScriptedAccess::new(Access::Granted);
+    run.app.access = script.access();
+    run.app.set_access_wake(waker(&run.ctx));
+    // The test-only route back to a pending status, as above.
+    script.answer(Access::Pending);
+    for _ in 0..3 {
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(shows_step(&run.app, &tree));
+        assert!(!has_guide(&run.app, &tree));
+    }
+    script.answer(Access::Granted);
+    drawn_until(&mut run, has_guide);
+}
+
+/// [`run`] gives the window the access its parts carry, after `App::new`,
+/// and wires the wake to the context's repaint; `main` takes the access
+/// from the source's handle before the source moves into the parts. Read
+/// by lines, so it holds for a checkout with either line ending; both are
+/// checked.
+#[test]
+fn run_gives_the_window_its_camera_access_and_the_wake() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let made = body.find("letmutapp=App::new(").expect(body);
+        let given = body.find("app.access=parts.access;").expect(body);
+        let wired = body
+            .find("app.set_access_wake(waker(&cc.egui_ctx));")
+            .expect(body);
+        assert!(made < given && given < wired, "{body}");
+        let main = compact_outside_tests(&with(include_str!("../../main.rs")));
+        let start = main.find("fnopen_window(").expect("open_window");
+        let body = &main[start..];
+        let taken = body
+            .find("access:garim_app::window::CameraAccess::of(source.access_handle()),")
+            .expect(body);
+        let moved = body.find("source:Box::new(source),").expect(body);
+        assert!(taken < moved, "{body}");
+    }
+}
+
+#[test]
+fn the_wake_given_to_the_access_requests_a_repaint() {
+    let ctx = themed();
+    let seen = repaints(&ctx);
+    let script = ScriptedAccess::new(Access::Pending);
+    let (app, _) = stepped(&ctx, &script);
+    let wake = script
+        .wake
+        .borrow()
+        .clone()
+        .expect("the window gave a wake");
+    assert!(!app.access_woken.load(Ordering::SeqCst));
+    let before = seen.lock().expect("the list").len();
+    wake();
+    assert!(seen.lock().expect("the list").len() > before, "no repaint");
+    assert!(app.access_woken.load(Ordering::SeqCst));
+}
+
+#[test]
+fn each_press_passes_on_and_reads_the_status_once() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    let reads = script.reads.get();
+    press_get_started(&ctx, &mut app);
+    // The window passes each press on; the handle folds the second
+    // (`tests/source.rs`). Each press reads the status once.
+    assert_eq!(script.requests.get(), 2);
+    assert_eq!(script.reads.get(), reads + 1);
+}
+
+#[test]
+fn a_press_answered_at_once_leaves_the_step_on_the_same_pass_or_the_next() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    script.answer_at_once.set(Some(Access::Granted));
+    let (mut app, starts) = stepped(&ctx, &script);
+    press_get_started(&ctx, &mut app);
+    assert!(script.wake.borrow().is_some(), "premise: a wake was given");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    assert!(shows_main(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+}
+
+#[test]
+fn the_status_is_read_at_the_first_pass_on_a_wake_and_after_a_press_only() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    let idle = |app: &mut App| {
+        for _ in 0..10 {
+            pass_of(&ctx, app);
+            logic(&ctx, app, Some(true), false);
+        }
+    };
+    idle(&mut app);
+    assert_eq!(script.reads.get(), 1, "the first pass");
+    press_get_started(&ctx, &mut app);
+    idle(&mut app);
+    assert_eq!(script.reads.get(), 2, "after the press");
+    script.answer(Access::Refused);
+    idle(&mut app);
+    assert_eq!(script.reads.get(), 3, "on the wake");
+}
+
+#[test]
+fn a_wake_whose_read_still_says_pending_reads_again_on_the_next_pass() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    pass_of(&ctx, &mut app);
+    assert_eq!(script.reads.get(), 1);
+    // The answer's wake ran, but the status still reads pending.
+    script.answer(Access::Pending);
+    pass_of(&ctx, &mut app);
+    pass_of(&ctx, &mut app);
+    assert_eq!(script.reads.get(), 3, "read on each pass after the wake");
+    // The status catches up, with no further wake.
+    script.status.set(Access::Granted);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+    }
+    assert_eq!(script.reads.get(), 4, "decided: not read again");
+}
+
+/// The real source and its handle: while access is pending, Settings,
+/// opened from the step, lists no camera (`LoopSource::cameras` lists only
+/// while the status reads granted), and nothing is asked.
+#[test]
+fn the_settings_screen_from_step_1_lists_no_cameras() {
+    let ctx = themed();
+    let (mut app, script, _) = on_the_real_handle(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    let tree = settings_listed(&ctx, &mut app);
+    assert!(app.cameras.list.is_none());
+    assert!(!tree.texts().contains(&app.strings.label("settings-camera")));
+    assert_eq!(script.requests(), 0);
+}
+
+/// A source that counts the starts of the one it wraps and passes every
+/// call on.
+struct CountedStarts<S> {
+    inner: S,
+    starts: Arc<AtomicU64>,
+}
+
+impl<S: LoopSource> LoopSource for CountedStarts<S> {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.inner.start(settings)
+    }
+
+    fn attach(&mut self, retry: crate::keeper::RetryHandle) {
+        self.inner.attach(retry);
+    }
+
+    fn access(&self) -> Option<Access> {
+        self.inner.access()
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.inner.readers()
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.inner.set_camera(camera);
+    }
+
+    fn cameras(&self) -> Option<crate::keeper::Listing> {
+        self.inner.cameras()
+    }
+}
+
+/// An app on the real source over the fake camera system, whose access
+/// is pending, with `CameraAccess::of` the source's handle and the wake
+/// wired as `run` wires it; the fake's access script and the start count.
+/// Every start fails at the detector (none is given), before any camera is
+/// asked for.
+fn on_the_real_handle(
+    ctx: &egui::Context,
+) -> (App, garim_capture::fake::FakeAccess, Arc<AtomicU64>) {
+    let capture = garim_capture::fake::FakeCapture::new();
+    let script = capture.access();
+    script.set(Access::Pending);
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        |size| garim_vcam::fake::FakeCamera::new(size).map_err(|_| FATAL);
+    let source = crate::source::Source::from_parts(capture, Err(FATAL), Err(FATAL), make);
+    let access = CameraAccess::of(source.access_handle());
+    let starts = Arc::new(AtomicU64::new(0));
+    let counted = CountedStarts {
+        inner: source,
+        starts: Arc::clone(&starts),
+    };
+    let keeper = spawn(Box::new(counted), settings());
+    let mut app = App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    app.access = access;
+    app.set_access_wake(waker(ctx));
+    (app, script, starts)
+}
+
+/// Through the real handle: the press asks the fake camera system once,
+/// and its answer reaches the window by the handle's own wake.
+#[test]
+fn a_grant_through_the_real_handle_leaves_the_step_and_starts_once() {
+    let ctx = themed();
+    let (mut app, script, starts) = on_the_real_handle(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests(), 1);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the answer");
+    script.answer(true);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !shows_step(&app, &tree),
+        "the answer did not reach the window"
+    );
+    assert!(shows_main(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+#[test]
+fn a_grant_while_the_window_is_hidden_starts_nothing_until_it_is_shown() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let record = tray_on(&mut app);
+    pass_of(&ctx, &mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    script.answer(Access::Granted);
+    for _ in 0..3 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "a hidden window started");
+    assert_ne!(
+        last(&record),
+        setup_needed(&app),
+        "the tray still says setup"
+    );
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!app.hidden);
+    assert!(shows_main(&app, &tree));
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+#[test]
+fn a_grant_while_on_settings_brings_the_main_view_on_back() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let at = centre_of(&ctx, &mut app, "window-settings");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    script.answer(Access::Granted);
+    for _ in 0..3 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "Settings started a loop");
+    let at = centre_of(&ctx, &mut app, "window-back");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_main(&app, &tree));
+    assert!(!shows_step(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
 }

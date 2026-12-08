@@ -29,6 +29,21 @@ use crate::settings::MAX_CAMERA_BYTES;
 
 pub mod tray;
 
+/// A required step of first run, shown in place of the preview and the
+/// controls (ui-spec section 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    /// Step 1: camera access has not been decided.
+    CameraAccess,
+}
+
+/// The setup step for `access`, the system's answer now: step 1 while it
+/// is pending; none once it is granted or refused (a refusal keeps the
+/// main view and its permission panel). Pure.
+pub fn setup_step(access: Access) -> Option<SetupStep> {
+    (access == Access::Pending).then_some(SetupStep::CameraAccess)
+}
+
 /// Every Fluent identifier this module returns, and only those, so the files
 /// that hold the strings can be checked against it. The identifiers ending in
 /// `-with-app`, and `state-strip-normal-camera`, take the argument `$app`;
@@ -5077,8 +5092,8 @@ mod tests {
                 assert_eq!(shown.tone, without.tone, "{input:?}");
                 assert_eq!(shown.action, without.action, "{input:?}");
                 for wanted in [false, true] {
-                    let tray = tray::tray_view(&with, wanted);
-                    assert_eq!(tray, tray::tray_view(&input, wanted), "{input:?}");
+                    let tray = tray::tray_view(&with, wanted, None);
+                    assert_eq!(tray, tray::tray_view(&input, wanted, None), "{input:?}");
                 }
                 if without.row == Row::FaceCovered {
                     let strip = Message::plain(note.strip_id());
@@ -5092,5 +5107,13 @@ mod tests {
         for row in ROWS {
             assert!(rows.contains(&row), "{row:?} is not reached");
         }
+    }
+
+    #[test]
+    fn setup_step_is_step_1_only_while_access_is_pending() {
+        assert_eq!(setup_step(Access::Pending), Some(SetupStep::CameraAccess));
+        assert_eq!(setup_step(Access::Granted), None);
+        // A refusal keeps the main view, whose start shows the panel.
+        assert_eq!(setup_step(Access::Refused), None);
     }
 }
