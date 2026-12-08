@@ -6274,8 +6274,8 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let after = frame(&ctx, Vec::new(), &mut paint);
     let moved = bounds(showing(&after, &warning).expect("no warning"));
     assert_eq!(moved, strip, "the strip scrolled");
-    let last = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
-    assert!(last(&after) < last(&before), "nothing scrolled");
+    let probe = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
+    assert!(probe(&after) < probe(&before), "nothing scrolled");
 }
 
 // 다시 시도 on the rows of a failed start.
@@ -10773,6 +10773,63 @@ fn each_result_shows_its_line() {
             }
             let newer_text = result_text(&app, &newer()).expect("a line");
             assert!(newer_text.contains("0.2.0") && newer_text.contains("2026-12-31"));
+        }
+    }
+}
+
+/// With the update row shown, idle and with a newer release, the licences
+/// row comes after the whole update block: once, as Labels, below the
+/// update sentence and the releases row, and nothing below its sentence.
+#[test]
+fn the_licences_row_follows_the_update_block() {
+    for system in SYSTEMS {
+        for is_newer in [false, true] {
+            let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+            if is_newer {
+                click_check(&ctx, &mut app);
+                script.set(newer());
+            }
+            let case = format!("{system:?} newer: {is_newer}");
+            let tree = pass_of(&ctx, &mut app);
+            for text in licences_texts(&app) {
+                let lines = lines_showing(&tree, &text);
+                assert_eq!(lines.len(), 1, "{case} {text}");
+                let all = tree.nodes.iter().filter(|node| shows(node, &text)).count();
+                assert_eq!(all, 1, "{case} {text}: not only a Label");
+            }
+            let note = app.strings.label("about-licences-note");
+            let top = bounds(lines_showing(&tree, &note)[0].1).top();
+            let sentence = app.strings.label("about-update-sentence");
+            let [(_, update)] = lines_showing(&tree, &sentence)[..] else {
+                panic!("{case}: the update sentence is not one Label");
+            };
+            assert!(
+                top >= bounds(update).bottom(),
+                "{case}: above the update sentence"
+            );
+            if is_newer {
+                let releases = showing(&tree, about_view::RELEASES_SHOWN).expect("no releases");
+                assert!(
+                    top >= bounds(releases).bottom(),
+                    "{case}: above the releases row"
+                );
+            }
+            wheel_until_shown_inside(&ctx, &mut app, &note);
+            for _ in 0..10 {
+                frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+            }
+            let tree = pass_of(&ctx, &mut app);
+            let bottom = bounds(lines_showing(&tree, &note)[0].1).bottom();
+            let lowest = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Label)
+                .map(|node| bounds(node).bottom())
+                .fold(f32::MIN, f32::max);
+            assert!(
+                bottom >= lowest - 0.5,
+                "{case}: a Label below the licences sentence"
+            );
         }
     }
 }
