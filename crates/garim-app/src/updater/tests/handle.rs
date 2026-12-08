@@ -300,10 +300,25 @@ fn a_press_on_the_products_handle_in_a_test_panics() {
 
 /// Whether `text` names `UpdateHandle` anywhere, comments and strings
 /// included: read by lines, CRLF as LF.
+/// `UpdateSeam::of` is named too: `UpdateSeam::of(Default::default())`
+/// builds the product's handle without naming it.
 fn names_update_handle(text: &str) -> bool {
     text.replace("\r\n", "\n")
         .lines()
-        .any(|line| line.contains("UpdateHandle"))
+        .any(|line| line.contains("UpdateHandle") || line.contains("UpdateSeam::of"))
+}
+
+/// `main.rs` split at its first `#[cfg(test)]` line: the product part
+/// above it and the test part from it on (empty when there is none).
+/// Read by lines, CRLF as LF.
+fn product_and_test_parts(text: &str) -> (String, String) {
+    let text = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let split = lines
+        .iter()
+        .position(|line| line.trim() == "#[cfg(test)]")
+        .unwrap_or(lines.len());
+    (lines[..split].join("\n"), lines[split..].join("\n"))
 }
 
 /// Every `.rs` file under `dir`, at any depth.
@@ -321,23 +336,35 @@ fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Integration tests, examples and benches build the library without
-/// `cfg(test)`, so the product's handle there would hold the real client.
+/// Integration tests, examples, benches and the binary's own tests build
+/// the library without its test guard, so the product's handle there
+/// would hold the real client: none of them may build it.
 #[test]
-fn no_integration_test_or_example_builds_an_update_handle() {
+fn nothing_outside_the_crates_unit_tests_builds_the_products_handle() {
     assert!(names_update_handle("a\r\nlet h = UpdateHandle::new();\r\n"));
     assert!(names_update_handle("// UpdateHandle\n"));
-    assert!(!names_update_handle("UpdateSeam::unavailable()\n"));
+    assert!(names_update_handle("UpdateSeam::of(Default::default())\n"));
+    assert!(!names_update_handle(
+        "UpdateSeam::unavailable()\nUpdateSeam::answering(Idle)\n"
+    ));
+    let (product, tests) = product_and_test_parts("a\r\n#[cfg(test)]\r\nb\r\n");
+    assert_eq!((product.as_str(), tests.as_str()), ("a", "#[cfg(test)]\nb"));
+
     let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
     for dir in ["tests", "examples", "benches"] {
+        let mut files = Vec::new();
         rust_files(&crate_dir.join(dir), &mut files);
+        assert!(!files.is_empty(), "no .rs file under {dir}");
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!names_update_handle(&text), "{}", file.display());
+        }
     }
-    assert!(!files.is_empty());
-    for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!names_update_handle(&text), "{}", file.display());
-    }
+
+    let main = std::fs::read_to_string(crate_dir.join("src/main.rs")).unwrap();
+    let (product, tests) = product_and_test_parts(&main);
+    assert_eq!(product.matches("UpdateHandle::new()").count(), 1);
+    assert!(!names_update_handle(&tests), "main.rs's tests");
 }
 
 /// Whether `start.rs`'s code names `updater::QUIET_LOG_TARGETS`: the
