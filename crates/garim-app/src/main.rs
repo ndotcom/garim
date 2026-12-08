@@ -130,6 +130,7 @@ fn open_window(
         whole_frame_picture: source.has_whole_frame_picture(),
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
+        driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
         source: Box::new(source),
         user,
         camera,

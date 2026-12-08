@@ -26,19 +26,72 @@ use egui::{
 };
 
 use crate::i18n::Strings;
+use crate::platform::SettingsLayout;
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, Rgba, TextToken, radius, size, space};
-use crate::view_model::SetupStep;
+use crate::view_model::{DriverStep, SetupStep};
 use crate::window::group::{focus_ring, pressed};
 
 const ACCESS_TITLE_ID: &str = "setup-access-title";
 const ACCESS_BODY_ID: &str = "setup-access-body";
 const ACCESS_BUTTON_ID: &str = "setup-access-button";
+const STEP_1_ID: &str = "setup-step-1";
+const STEP_2_ID: &str = "setup-step-2";
+const PROGRESS_1_ID: &str = "setup-progress-1";
+const PROGRESS_2_ID: &str = "setup-progress-2";
+const CHECKING_ID: &str = "setup-checking";
+const INSTALL_TITLE_ID: &str = "setup-install-title";
+const INSTALL_BODY_15_ID: &str = "setup-install-body-15";
+const INSTALL_BODY_14_ID: &str = "setup-install-body-14";
+const OPEN_SETTINGS_ID: &str = "setup-open-settings";
+const SWITCH_ON_TITLE_ID: &str = "setup-switch-on-title";
+const SWITCH_ON_BODY_15_ID: &str = "setup-switch-on-body-15";
+const SWITCH_ON_BODY_14_ID: &str = "setup-switch-on-body-14";
+const RESTART_GARIM_TITLE_ID: &str = "setup-restart-garim-title";
+const RESTART_GARIM_BODY_ID: &str = "setup-restart-garim-body";
+const QUIT_ID: &str = "setup-quit";
+const RESTART_MAC_TITLE_ID: &str = "setup-restart-mac-title";
+const RESTART_MAC_BODY_ID: &str = "setup-restart-mac-body";
+const MOVE_TITLE_ID: &str = "setup-move-title";
+const MOVE_BODY_ID: &str = "setup-move-body";
+const BLOCKED_TITLE_ID: &str = "setup-blocked-title";
+const BLOCKED_BODY_ID: &str = "setup-blocked-body";
+const FAILED_TITLE_ID: &str = "setup-failed-title";
+const FAILED_BODY_ID: &str = "setup-failed-body";
+const TRY_AGAIN_ID: &str = "setup-try-again";
 
-/// The identifiers of `setup.ftl`, for the tests that hold the files and
-/// the code to the same list.
+/// The identifiers of `setup.ftl`, in the files' order, for the tests that
+/// hold the files and the code to the same list.
 #[cfg(test)]
-pub(crate) const SETUP_IDS: &[&str] = &[ACCESS_TITLE_ID, ACCESS_BODY_ID, ACCESS_BUTTON_ID];
+pub(crate) const SETUP_IDS: &[&str] = &[
+    ACCESS_TITLE_ID,
+    ACCESS_BODY_ID,
+    ACCESS_BUTTON_ID,
+    STEP_1_ID,
+    STEP_2_ID,
+    PROGRESS_1_ID,
+    PROGRESS_2_ID,
+    CHECKING_ID,
+    INSTALL_TITLE_ID,
+    INSTALL_BODY_15_ID,
+    INSTALL_BODY_14_ID,
+    OPEN_SETTINGS_ID,
+    SWITCH_ON_TITLE_ID,
+    SWITCH_ON_BODY_15_ID,
+    SWITCH_ON_BODY_14_ID,
+    RESTART_GARIM_TITLE_ID,
+    RESTART_GARIM_BODY_ID,
+    QUIT_ID,
+    RESTART_MAC_TITLE_ID,
+    RESTART_MAC_BODY_ID,
+    MOVE_TITLE_ID,
+    MOVE_BODY_ID,
+    BLOCKED_TITLE_ID,
+    BLOCKED_BODY_ID,
+    FAILED_TITLE_ID,
+    FAILED_BODY_ID,
+    TRY_AGAIN_ID,
+];
 
 /// What the user did in the step in one pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,48 +106,168 @@ const MASK: f32 = 120.0;
 /// The tray glyph's viewBox side; the mask is drawn at `MASK / GLYPH`.
 const GLYPH: f32 = 16.0;
 
+/// What one screen of the setup view shows, by message identifier.
+struct Content {
+    /// The headline; the checking frame has none.
+    title: Option<&'static str>,
+    /// The sentence.
+    body: &'static str,
+    /// The button's label; two screens of step 2 and the checking frame
+    /// have none.
+    button: Option<&'static str>,
+    /// Step 1's visual, the mask; no other screen has one in 0.1.0.
+    mask: bool,
+}
+
+/// The content of `step`, with the sentence of System Settings' `settings`
+/// layout where the path to the switch differs (ui-spec 4.1, step 2).
+fn content(step: SetupStep, settings: SettingsLayout) -> Content {
+    use DriverStep as S;
+    let by_layout = |newer, sonoma| match settings {
+        SettingsLayout::Sonoma => sonoma,
+        SettingsLayout::SequoiaOrLater => newer,
+    };
+    let screen = |title, body, button| Content {
+        title: Some(title),
+        body,
+        button,
+        mask: false,
+    };
+    match step {
+        SetupStep::CameraAccess => Content {
+            mask: true,
+            ..screen(ACCESS_TITLE_ID, ACCESS_BODY_ID, Some(ACCESS_BUTTON_ID))
+        },
+        SetupStep::Checking => Content {
+            title: None,
+            body: CHECKING_ID,
+            button: None,
+            mask: false,
+        },
+        SetupStep::Driver(step) => match step {
+            S::Install => screen(
+                INSTALL_TITLE_ID,
+                by_layout(INSTALL_BODY_15_ID, INSTALL_BODY_14_ID),
+                Some(OPEN_SETTINGS_ID),
+            ),
+            S::SwitchOn => screen(
+                SWITCH_ON_TITLE_ID,
+                by_layout(SWITCH_ON_BODY_15_ID, SWITCH_ON_BODY_14_ID),
+                Some(OPEN_SETTINGS_ID),
+            ),
+            S::RestartGarim => screen(RESTART_GARIM_TITLE_ID, RESTART_GARIM_BODY_ID, Some(QUIT_ID)),
+            S::RestartMac => screen(RESTART_MAC_TITLE_ID, RESTART_MAC_BODY_ID, None),
+            S::MoveToApplications => screen(MOVE_TITLE_ID, MOVE_BODY_ID, Some(QUIT_ID)),
+            S::Blocked => screen(BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None),
+            S::Failed => screen(FAILED_TITLE_ID, FAILED_BODY_ID, Some(TRY_AGAIN_ID)),
+        },
+    }
+}
+
 /// Draws `step` into `ui`, whose whole rect is the block under the top bar
-/// less its side margins: from the top, 24 points down, the mask, the
-/// headline and the sentence centred as one column, and the step's button
-/// the block's width at its bottom, 16 points up. Never fails.
-pub(crate) fn setup_view(ui: &mut Ui, step: SetupStep, strings: &Strings) -> SetupOutput {
-    let SetupStep::CameraAccess = step;
+/// less its side margins: from the top, 24 points down, the progress bar
+/// and the step label when `progress` is given, then the visual (step 1's
+/// mask; an empty place of the same height on every other screen, so the
+/// text does not jump between screens), the headline and the sentence
+/// centred as one column, and the step's button, if it has one, the
+/// block's width at its bottom, 16 points up. Where the path in System
+/// Settings differs, the sentence is `settings`'. Never fails.
+pub(crate) fn setup_view(
+    ui: &mut Ui,
+    step: SetupStep,
+    progress: Option<(u8, u8)>,
+    settings: SettingsLayout,
+    strings: &Strings,
+) -> SetupOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let area = ui.max_rect();
-    let mask_at = pos2(area.center().x - MASK / 2.0, area.top() + space::X6);
-    mask(
-        ui.painter(),
-        Rect::from_min_size(mask_at, vec2(MASK, MASK)),
-        palette,
+    let content = content(step, settings);
+    let top = match progress {
+        Some(progress) => progress_bar(ui, area, progress, strings, palette) + space::X6,
+        None => area.top() + space::X6,
+    };
+    if content.mask {
+        let mask_at = pos2(area.center().x - MASK / 2.0, top);
+        mask(
+            ui.painter(),
+            Rect::from_min_size(mask_at, vec2(MASK, MASK)),
+            palette,
+        );
+    }
+    let mut y = top + MASK + space::X6;
+    let title = content
+        .title
+        .map(|id| (id, &tokens::T8_BOLD, palette.fg_neutral, Role::Heading));
+    let body = (
+        content.body,
+        &tokens::T5_REGULAR,
+        palette.fg_neutral_muted,
+        Role::Label,
     );
-    let mut y = mask_at.y + MASK + space::X6;
-    let texts = [
-        (
-            ACCESS_TITLE_ID,
-            &tokens::T8_BOLD,
-            palette.fg_neutral,
-            Role::Heading,
-        ),
-        (
-            ACCESS_BODY_ID,
-            &tokens::T5_REGULAR,
-            palette.fg_neutral_muted,
-            Role::Label,
-        ),
-    ];
-    for (id, token, colour, role) in texts {
+    for (id, token, colour, role) in title.into_iter().chain([body]) {
         let text = strings.label(id);
         let galley = layout(ui, &text, token, colour, area.width());
         y = text_node(ui, (id, pos2(area.center().x, y)), galley, role, &text) + space::X2;
     }
+    let Some(button_id) = content.button else {
+        return SetupOutput::default();
+    };
     let button = Rect::from_min_max(
         pos2(area.left(), area.bottom() - space::X4 - size::BUTTON_LARGE),
         pos2(area.right(), area.bottom() - space::X4),
     );
-    let name = strings.label(ACCESS_BUTTON_ID);
+    let name = strings.label(button_id);
     SetupOutput {
         primary_clicked: brand_button(ui, button, &name, palette),
     }
+}
+
+/// `.step-progress` at the top of `area`, 24 points down: `total` segments
+/// one `space-x1` high and apart, the `reached` ones in `bg-brand-solid`
+/// and the rest in the segmented control's track (`bg-neutral-weak-alpha`),
+/// with one accessible node (a progress indicator named "Step n of 2",
+/// never a focus stop), then the step label under it. Returns the bottom
+/// of the label.
+fn progress_bar(
+    ui: &Ui,
+    area: Rect,
+    (reached, total): (u8, u8),
+    strings: &Strings,
+    palette: &Palette,
+) -> f32 {
+    let top = area.top() + space::X6;
+    let count = f32::from(total.max(1));
+    let width = (area.width() - space::X1 * (count - 1.0)) / count;
+    let corners = CornerRadius::same((space::X1 / 2.0) as u8);
+    for index in 0..total {
+        let left = area.left() + f32::from(index) * (width + space::X1);
+        let segment = Rect::from_min_size(pos2(left, top), vec2(width, space::X1));
+        let fill = if index < reached {
+            palette.bg_brand_solid
+        } else {
+            palette.bg_neutral_weak_alpha
+        };
+        ui.painter().rect_filled(segment, corners, fill.color32());
+    }
+    let (name_id, label_id) = if reached <= 1 {
+        (PROGRESS_1_ID, STEP_1_ID)
+    } else {
+        (PROGRESS_2_ID, STEP_2_ID)
+    };
+    let bar = Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + space::X1));
+    let name = strings.label(name_id);
+    let response = ui.interact(bar, ui.scope_id().with(name_id), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, &name));
+    let text = strings.label(label_id);
+    let galley = layout(
+        ui,
+        &text,
+        &tokens::T4_MEDIUM,
+        palette.fg_neutral_muted,
+        area.width(),
+    );
+    let at = pos2(area.center().x, top + space::X1 + space::X2);
+    text_node(ui, (label_id, at), galley, Role::Label, &text)
 }
 
 /// `text` in `token` and `colour`, wrapped to `width` and centred on its
@@ -197,19 +370,231 @@ mod tests {
     use egui::epaint::ClippedShape;
 
     const STEP: SetupStep = SetupStep::CameraAccess;
+    const LAYOUTS: [SettingsLayout; 2] = [SettingsLayout::SequoiaOrLater, SettingsLayout::Sonoma];
 
     /// The block as the app lays it out under the bar: the window's width
     /// less its side margins, from below the bar to the window's bottom.
     fn block(ui: &mut Ui, strings: &Strings) -> SetupOutput {
+        showing(ui, strings, (STEP, None, SettingsLayout::SequoiaOrLater))
+    }
+
+    /// [`block`] showing `step` with `progress` in `layout`.
+    fn showing(
+        ui: &mut Ui,
+        strings: &Strings,
+        (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
+    ) -> SetupOutput {
         let full = ui.max_rect();
         let inner = Rect::from_min_max(
             pos2(full.left() + space::X4, full.top() + size::TOPBAR),
             pos2(full.right() - space::X4, full.bottom()),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            setup_view(ui, STEP, strings)
+            setup_view(ui, step, progress, layout, strings)
         })
         .inner
+    }
+
+    /// The tree of one pass showing `step` in step 2's progress and
+    /// `layout`.
+    fn tree_of(strings: &Strings, step: SetupStep, layout: SettingsLayout) -> Tree {
+        frame(&themed(), Vec::new(), |ui| {
+            showing(ui, strings, (step, Some((2, 2)), layout));
+        })
+    }
+
+    /// The nodes that take the keyboard focus.
+    fn focusable(tree: &Tree) -> Vec<&Node> {
+        tree.nodes
+            .iter()
+            .filter(|node| node.supports_action(Action::Focus))
+            .collect()
+    }
+
+    /// `step` draws `title` as its heading, `body` as its sentence and
+    /// `button` as its one focusable control, or none.
+    fn assert_screen(step: DriverStep, title: &str, body: &str, button: Option<&str>) {
+        let strings = english();
+        let tree = tree_of(
+            &strings,
+            SetupStep::Driver(step),
+            SettingsLayout::SequoiaOrLater,
+        );
+        assert_eq!(
+            node(&tree, &strings, title).role(),
+            Role::Heading,
+            "{step:?}"
+        );
+        assert_eq!(node(&tree, &strings, body).role(), Role::Label, "{step:?}");
+        let focusable = focusable(&tree);
+        let names: Vec<_> = focusable.iter().filter_map(|node| node.label()).collect();
+        let expected: Vec<String> = button.map(|id| strings.label(id)).into_iter().collect();
+        assert_eq!(names, expected, "{step:?}");
+        if let Some(id) = button {
+            assert_eq!(node(&tree, &strings, id).role(), Role::Button, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn install_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(
+            DriverStep::Install,
+            INSTALL_TITLE_ID,
+            INSTALL_BODY_15_ID,
+            Some(OPEN_SETTINGS_ID),
+        );
+    }
+
+    #[test]
+    fn switch_on_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(
+            DriverStep::SwitchOn,
+            SWITCH_ON_TITLE_ID,
+            SWITCH_ON_BODY_15_ID,
+            Some(OPEN_SETTINGS_ID),
+        );
+    }
+
+    #[test]
+    fn restart_garim_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(
+            DriverStep::RestartGarim,
+            RESTART_GARIM_TITLE_ID,
+            RESTART_GARIM_BODY_ID,
+            Some(QUIT_ID),
+        );
+    }
+
+    #[test]
+    fn restart_mac_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(
+            DriverStep::RestartMac,
+            RESTART_MAC_TITLE_ID,
+            RESTART_MAC_BODY_ID,
+            None,
+        );
+    }
+
+    #[test]
+    fn move_to_applications_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(
+            DriverStep::MoveToApplications,
+            MOVE_TITLE_ID,
+            MOVE_BODY_ID,
+            Some(QUIT_ID),
+        );
+    }
+
+    #[test]
+    fn blocked_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(DriverStep::Blocked, BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None);
+    }
+
+    #[test]
+    fn failed_shows_its_headline_sentence_and_its_button_or_none() {
+        assert_screen(
+            DriverStep::Failed,
+            FAILED_TITLE_ID,
+            FAILED_BODY_ID,
+            Some(TRY_AGAIN_ID),
+        );
+    }
+
+    #[test]
+    fn each_layout_has_its_own_sentence() {
+        let strings = english();
+        let cases = [
+            (DriverStep::Install, INSTALL_BODY_15_ID, INSTALL_BODY_14_ID),
+            (
+                DriverStep::SwitchOn,
+                SWITCH_ON_BODY_15_ID,
+                SWITCH_ON_BODY_14_ID,
+            ),
+        ];
+        for (step, newer, sonoma) in cases {
+            let step = SetupStep::Driver(step);
+            let texts = tree_of(&strings, step, SettingsLayout::SequoiaOrLater).texts();
+            assert!(texts.contains(&strings.label(newer)), "{step:?}");
+            assert!(!texts.contains(&strings.label(sonoma)), "{step:?}");
+            let texts = tree_of(&strings, step, SettingsLayout::Sonoma).texts();
+            assert!(texts.contains(&strings.label(sonoma)), "{step:?}");
+            assert!(!texts.contains(&strings.label(newer)), "{step:?}");
+        }
+        assert_ne!(
+            strings.label(INSTALL_BODY_15_ID),
+            strings.label(INSTALL_BODY_14_ID)
+        );
+    }
+
+    #[test]
+    fn the_progress_is_named_and_not_a_focus_stop() {
+        let strings = english();
+        for (progress, name, label, step) in [
+            ((1, 2), PROGRESS_1_ID, STEP_1_ID, STEP),
+            (
+                (2, 2),
+                PROGRESS_2_ID,
+                STEP_2_ID,
+                SetupStep::Driver(DriverStep::Install),
+            ),
+        ] {
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                showing(
+                    ui,
+                    &strings,
+                    (step, Some(progress), SettingsLayout::SequoiaOrLater),
+                );
+            });
+            let bar = node(&tree, &strings, name);
+            assert_eq!(bar.role(), Role::ProgressIndicator, "{progress:?}");
+            assert!(!bar.supports_action(Action::Focus), "{progress:?}");
+            assert_eq!(node(&tree, &strings, label).role(), Role::Label);
+            // Above the headline.
+            let title = match step {
+                SetupStep::CameraAccess => ACCESS_TITLE_ID,
+                _ => INSTALL_TITLE_ID,
+            };
+            let title = bounds(node(&tree, &strings, title));
+            assert!(bounds(bar).bottom() <= title.top(), "{progress:?}");
+            let others = focusable(&tree);
+            assert_eq!(others.len(), 1, "{progress:?}: only the button");
+        }
+        // Without progress, no bar and no label.
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            block(ui, &strings);
+        });
+        let texts = tree.texts();
+        for id in [PROGRESS_1_ID, PROGRESS_2_ID, STEP_1_ID, STEP_2_ID] {
+            assert!(!texts.contains(&strings.label(id)), "{id}");
+        }
+        assert!(tree.of_role(Role::ProgressIndicator).is_none());
+    }
+
+    #[test]
+    fn the_checking_frame_has_one_sentence_and_no_button() {
+        let strings = english();
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            showing(
+                ui,
+                &strings,
+                (SetupStep::Checking, None, SettingsLayout::SequoiaOrLater),
+            );
+        });
+        assert_eq!(
+            node(&tree, &strings, CHECKING_ID).role(),
+            Role::Label,
+            "the sentence"
+        );
+        assert!(focusable(&tree).is_empty(), "no button");
+        assert!(tree.of_role(Role::Heading).is_none(), "no headline");
+        let texts: Vec<String> = SETUP_IDS
+            .iter()
+            .filter(|id| **id != CHECKING_ID)
+            .map(|id| strings.label(id))
+            .collect();
+        for text in tree.texts() {
+            assert!(!texts.contains(&text), "{text}");
+        }
     }
 
     fn english() -> Strings {
@@ -278,32 +663,122 @@ mod tests {
         }
     }
 
+    /// A screen as painted (step, progress, layout) and the ids of its
+    /// headline, sentence and button.
+    type Screen = (
+        SetupStep,
+        Option<(u8, u8)>,
+        SettingsLayout,
+        [Option<&'static str>; 3],
+    );
+
+    /// Every screen with its headline, sentence and button ids, in both
+    /// layouts; step 1 and step 2 with their progress, checking without.
+    fn every_screen() -> Vec<Screen> {
+        let mut all = Vec::new();
+        for layout in LAYOUTS {
+            let sonoma = layout == SettingsLayout::Sonoma;
+            let pick = |newer, older| if sonoma { older } else { newer };
+            let driver = [
+                (
+                    DriverStep::Install,
+                    INSTALL_TITLE_ID,
+                    pick(INSTALL_BODY_15_ID, INSTALL_BODY_14_ID),
+                    Some(OPEN_SETTINGS_ID),
+                ),
+                (
+                    DriverStep::SwitchOn,
+                    SWITCH_ON_TITLE_ID,
+                    pick(SWITCH_ON_BODY_15_ID, SWITCH_ON_BODY_14_ID),
+                    Some(OPEN_SETTINGS_ID),
+                ),
+                (
+                    DriverStep::RestartGarim,
+                    RESTART_GARIM_TITLE_ID,
+                    RESTART_GARIM_BODY_ID,
+                    Some(QUIT_ID),
+                ),
+                (
+                    DriverStep::RestartMac,
+                    RESTART_MAC_TITLE_ID,
+                    RESTART_MAC_BODY_ID,
+                    None,
+                ),
+                (
+                    DriverStep::MoveToApplications,
+                    MOVE_TITLE_ID,
+                    MOVE_BODY_ID,
+                    Some(QUIT_ID),
+                ),
+                (DriverStep::Blocked, BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None),
+                (
+                    DriverStep::Failed,
+                    FAILED_TITLE_ID,
+                    FAILED_BODY_ID,
+                    Some(TRY_AGAIN_ID),
+                ),
+            ];
+            for (step, title, body, button) in driver {
+                let ids = [Some(title), Some(body), button];
+                all.push((SetupStep::Driver(step), Some((2, 2)), layout, ids));
+            }
+            let access = [
+                Some(ACCESS_TITLE_ID),
+                Some(ACCESS_BODY_ID),
+                Some(ACCESS_BUTTON_ID),
+            ];
+            all.push((STEP, Some((1, 2)), layout, access));
+            all.push((STEP, None, layout, access));
+            all.push((
+                SetupStep::Checking,
+                None,
+                layout,
+                [None, Some(CHECKING_ID), None],
+            ));
+        }
+        all
+    }
+
     #[test]
-    fn the_step_fits_the_window_in_the_pseudo_locale() {
+    fn every_step_fits_the_window_in_the_pseudo_locale() {
         let screen =
             Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
         assert_eq!(screen.size(), vec2(420.0, 588.0));
         for system in [System::Macos, System::Windows, System::Linux] {
             for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
                 let strings = Strings::for_system(locale, system);
-                // As the window paints it: the frame, the bar, the block.
-                let tree = frame(&themed(), Vec::new(), |ui| {
-                    crate::window::app::paint_setup(ui, system, &strings, STEP);
-                });
-                let case = format!("{locale:?} {system:?}");
-                let button = bounds(node(&tree, &strings, ACCESS_BUTTON_ID));
-                assert!(screen.contains_rect(button), "{case}: {button:?}");
-                assert!(button.top() >= size::TOPBAR, "{case}");
-                for id in [ACCESS_TITLE_ID, ACCESS_BODY_ID] {
-                    let text = bounds(node(&tree, &strings, id));
-                    assert!(screen.contains_rect(text), "{case} {id}: {text:?}");
-                    assert!(text.bottom() <= button.top(), "{case} {id}");
+                for (step, progress, layout, [title, body, button]) in every_screen() {
+                    // As the window paints it: the frame, the bar, the block.
+                    let tree = frame(&themed(), Vec::new(), |ui| {
+                        crate::window::app::paint_setup(
+                            ui,
+                            system,
+                            &strings,
+                            (step, progress, layout),
+                        );
+                    });
+                    let case = format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?}");
+                    let bottom = match button {
+                        Some(id) => {
+                            let button = bounds(node(&tree, &strings, id));
+                            assert!(screen.contains_rect(button), "{case}: {button:?}");
+                            assert!(button.top() >= size::TOPBAR, "{case}");
+                            // The label on one row inside the button.
+                            let label = galleys(&tree.shapes, &strings.label(id));
+                            assert_eq!(label.len(), 1, "{case}");
+                            assert_eq!(label[0].rows.len(), 1, "{case}");
+                            assert!(label[0].size().x <= button.width(), "{case}");
+                            button.top()
+                        }
+                        None => screen.bottom(),
+                    };
+                    for id in [title, body].into_iter().flatten() {
+                        let text = bounds(node(&tree, &strings, id));
+                        assert!(screen.contains_rect(text), "{case} {id}: {text:?}");
+                        assert!(text.top() >= size::TOPBAR, "{case} {id}");
+                        assert!(text.bottom() <= bottom, "{case} {id}");
+                    }
                 }
-                // The label on one row inside the button.
-                let label = galleys(&tree.shapes, &strings.label(ACCESS_BUTTON_ID));
-                assert_eq!(label.len(), 1, "{case}");
-                assert_eq!(label[0].rows.len(), 1, "{case}");
-                assert!(label[0].size().x <= button.width(), "{case}");
             }
         }
     }
