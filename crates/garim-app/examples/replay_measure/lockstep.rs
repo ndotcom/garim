@@ -68,6 +68,56 @@ pub(crate) struct Signals {
     counts: Mutex<Snapshot>,
     changed: Condvar,
     stalled: AtomicBool,
+    /// A test's hold on the reader before it reports a row.
+    #[cfg(test)]
+    hold: (Mutex<ReaderHold>, Condvar),
+}
+
+/// Where a test holds the reader, and whether it got there.
+#[cfg(test)]
+#[derive(Default)]
+struct ReaderHold {
+    at: Option<u64>,
+    reached: bool,
+}
+
+#[cfg(test)]
+impl Signals {
+    /// Makes the reader stop after reading row `row` and before reporting
+    /// it, until [`Signals::release_reader`].
+    pub(crate) fn hold_reader_at(&self, row: u64) {
+        crate::locked(&self.hold.0).at = Some(row);
+    }
+
+    /// Called by the reader before it reports row `row`.
+    pub(crate) fn reader_hold_point(&self, row: u64) {
+        let mut hold = crate::locked(&self.hold.0);
+        if hold.at != Some(row) {
+            return;
+        }
+        hold.reached = true;
+        self.hold.1.notify_all();
+        let _hold = self
+            .hold
+            .1
+            .wait_while(hold, |hold| hold.at == Some(row))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    /// Blocks until the reader is held.
+    pub(crate) fn wait_reader_held(&self) {
+        let hold = crate::locked(&self.hold.0);
+        let _hold = self
+            .hold
+            .1
+            .wait_while(hold, |hold| !hold.reached)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    pub(crate) fn release_reader(&self) {
+        crate::locked(&self.hold.0).at = None;
+        self.hold.1.notify_all();
+    }
 }
 
 impl Signals {
@@ -104,15 +154,19 @@ impl Signals {
 /// Bumps its count when dropped during a panic's unwind: held by a stage
 /// wrapper across the call, so a stage that panics finishes its frame for
 /// the feeder without a row.
+/// The signals are `None` in a paced run, which then pays one `Option`
+/// check per call and nothing else.
 pub(crate) struct OnPanic<'a> {
-    pub(crate) signals: &'a Signals,
+    pub(crate) signals: Option<&'a Signals>,
     pub(crate) count: fn(&mut Snapshot) -> &mut u64,
 }
 
 impl Drop for OnPanic<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.signals.bump(self.count);
+        if let Some(signals) = self.signals
+            && std::thread::panicking()
+        {
+            signals.bump(self.count);
         }
     }
 }
@@ -214,14 +268,17 @@ impl LockstepFeeder {
     /// Runs the clip; a stall or a drop ends it early, in `feed`.
     pub(crate) fn run(mut self) -> crate::Fed {
         let mut delivered = vec![0; self.clip.frames];
-        let mut feed = Feed::default();
+        let mut feed = Feed {
+            lockstep: true,
+            ..Feed::default()
+        };
         let mut pixels = Vec::with_capacity(crate::FRAME_BYTES);
         // The start-up row, sent before any frame, is no frame's row.
         if wait_completion(&self.signals, Snapshot::default(), GUARD).is_err() {
             feed.lockstep_end = Some(LockstepEnd::Stalled(None));
         }
         for chosen in 0..self.offsets.len() {
-            if feed.lockstep_end.is_some() {
+            if feed.lockstep_end.is_some() || self.stage_stopped() {
                 break;
             }
             let index = self.start_at + chosen;
@@ -253,6 +310,14 @@ impl LockstepFeeder {
         }
     }
 
+    /// Whether a stage stopped the run (a fatal error, which ends it with
+    /// exit 5 as in a paced run): no frame is delivered after it, since
+    /// none would be finished, and the run would read as a stall.
+    fn stage_stopped(&self) -> bool {
+        let status = self.status.status();
+        crate::keep_fatal(None, status.inference, status.output).is_some()
+    }
+
     /// Sets the clock to frame `index`'s stamp, delivers it stamped with
     /// the same value, and waits for its completion.
     fn step(&mut self, pixels: &[u8], index: usize, offset: Duration) -> Option<LockstepEnd> {
@@ -279,62 +344,6 @@ impl LockstepFeeder {
     }
 }
 
-/// The report of a lockstep run: `text` as the paced report prints it,
-/// with the mode and its limits named after the first header line, and
-/// every value that is about real time printed `-`. `gaps` is
-/// [`clip_gaps`]'s count.
-pub(crate) fn lockstep_report(text: &str, gaps: usize) -> String {
-    let mut out = String::with_capacity(text.len() + 1024);
-    for line in text.lines() {
-        out.push_str(&lockstep_line(line));
-        out.push('\n');
-        if line == "# replay_measure" {
-            out.push_str(&mode_lines(gaps));
-        }
-    }
-    out
-}
-
-/// What a lockstep header says of the mode, after its first line.
-fn mode_lines(gaps: usize) -> String {
-    format!(
-        "# mode lockstep\n\
-         # lockstep: each clip frame is stamped with its recorded time on the tool's clock and the next is \
-         delivered once the reader has finished the row of the one before (or a stage panicked on it): the rule on \
-         every frame, what the product decides on a machine that never falls behind; a paced run measures what a \
-         given machine does\n\
-         # lockstep: seen_ms, age_ms, the f lines' delivered ms and the stand lines' times are on the tool's clock, \
-         which stands at the delivered frame's recorded time until the next delivery; the capture is closed after \
-         the last row, so no tail after the last frame is sent\n\
-         # late pairs, hold bound, output limit: not exercised in lockstep\n\
-         # clip gaps longer than the capture timeout: {gaps} (not replayed as capture timeouts)\n"
-    )
-}
-
-/// `line` with what is about real time printed `-`.
-fn lockstep_line(line: &str) -> String {
-    if line.starts_with("# end wait:") {
-        return "# end wait: none in lockstep".to_owned();
-    }
-    if line.starts_with("# load check:") {
-        return "# load check: not applicable in lockstep".to_owned();
-    }
-    if line.starts_with("# feed:")
-        && let Some((head, _)) = line.split_once(", late max")
-    {
-        return format!("{head}, late -");
-    }
-    if line.starts_with("f\t") {
-        // f <frame> <delivered ms> <late ms> ...: only lateness is real time.
-        let mut fields: Vec<&str> = line.split('\t').collect();
-        if let Some(late) = fields.get_mut(3) {
-            *late = "-";
-        }
-        return fields.join("\t");
-    }
-    line.to_owned()
-}
-
 /// The gaps between consecutive replayed frames longer than `timeout`.
 pub(crate) fn clip_gaps(offsets: &[Duration], timeout: Duration) -> usize {
     offsets
@@ -346,50 +355,6 @@ pub(crate) fn clip_gaps(offsets: &[Duration], timeout: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PACED_TEXT: &str = "# replay_measure\n\
-        # clip: 3 frames, start at 0, fps 30\n\
-        # end wait: 433.0 ms\n\
-        # columns: send seen_ms kind\n\
-        0\t0.0\tneutral\n\
-        f\t0\t0.0\t1.5\t1\t0\t0\t1\n\
-        t\t40.0\n\
-        # feed: delivered 3, skipped 0, unreadable 0, late max 1.5 ms, late mean 1.0 ms, late over a frame period 0\n\
-        # load check: fed late by 1.0 ms on average (max 1.5 ms), 0 of 3 delivered frames never reached the detector\n\
-        # valid\n";
-
-    #[test]
-    fn the_header_names_the_mode() {
-        let text = lockstep_report(PACED_TEXT, 2);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "# replay_measure");
-        assert_eq!(lines[1], "# mode lockstep");
-        assert!(
-            lines.contains(&"# late pairs, hold bound, output limit: not exercised in lockstep")
-        );
-        assert!(lines.contains(
-            &"# clip gaps longer than the capture timeout: 2 (not replayed as capture timeouts)"
-        ));
-        assert!(
-            !PACED_TEXT.contains("# mode"),
-            "the paced report is unchanged"
-        );
-    }
-
-    #[test]
-    fn lockstep_prints_no_real_time_columns() {
-        let text = lockstep_report(PACED_TEXT, 0);
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(lines.contains(&"# end wait: none in lockstep"));
-        // The delivery time is the frame's recorded time: kept; late is real.
-        assert!(lines.contains(&"f\t0\t0.0\t-\t1\t0\t0\t1"));
-        assert!(lines.contains(&"# feed: delivered 3, skipped 0, unreadable 0, late -"));
-        assert!(lines.contains(&"# load check: not applicable in lockstep"));
-        // Rows and t lines carry the tool's clock, not real time: kept.
-        assert!(lines.contains(&"0\t0.0\tneutral"));
-        assert!(lines.contains(&"t\t40.0"));
-        assert_eq!(lines.last(), Some(&"# valid"));
-    }
 
     #[test]
     fn clip_gaps_counts_the_gaps_longer_than_the_timeout() {
@@ -464,13 +429,14 @@ mod runs {
     use crate::{Clip, Measured, Replay, Stages, args, plan, replay_with};
 
     /// What the scripted detector does on one clip frame.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy)]
     enum Step {
         Face,
         Nothing,
         Panic,
         /// Waits until the run declares its stall, then finds nothing.
         Block,
+        Fail(Recovery),
     }
 
     type Script = Arc<dyn Fn(u16) -> Step + Send + Sync>;
@@ -512,6 +478,12 @@ mod runs {
                 Step::Nothing => {}
                 Step::Panic => panic!("scripted detect panic"),
                 Step::Block => self.signals.wait_stalled(),
+                Step::Fail(recovery) => {
+                    return Err(StageError {
+                        stage: Stage::Detect,
+                        recovery,
+                    });
+                }
             }
             Ok(&self.out)
         }
@@ -554,6 +526,12 @@ mod runs {
         script: Script,
         cover_panic_at: Option<u16>,
         guard: Duration,
+        /// The run's signals, so a test can hold the reader.
+        signals: Arc<Signals>,
+        /// The clip frames the detector was given, in order.
+        seen: Arc<Mutex<Vec<u16>>>,
+        /// Words added to the tool's arguments.
+        words: &'static str,
     }
 
     impl Scripted {
@@ -563,6 +541,9 @@ mod runs {
                 script: Arc::new(move |_| step),
                 cover_panic_at: None,
                 guard: GUARD,
+                signals: Arc::default(),
+                seen: Arc::default(),
+                words: "",
             }
         }
     }
@@ -574,12 +555,14 @@ mod runs {
         measured: Measured,
         seen: Vec<u16>,
         detectors_alive: i64,
+        options: args::Options,
     }
 
-    fn lockstep_options() -> args::Options {
-        let words =
-            "--onnxruntime /o --model m --landmarks l --size 1280x720 --fps 30 --lockstep a";
-        let words: Vec<String> = words.split(' ').map(str::to_owned).collect();
+    fn lockstep_options(words: &str) -> args::Options {
+        let words = format!(
+            "--onnxruntime /o --model m --landmarks l --size 1280x720 --fps 30 --lockstep {words} a"
+        );
+        let words: Vec<String> = words.split_whitespace().map(str::to_owned).collect();
         args::parse_args(&words).unwrap()
     }
 
@@ -596,8 +579,8 @@ mod runs {
     }
 
     fn run(setup: Scripted) -> Ran {
-        let signals: Arc<Signals> = Arc::default();
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let signals = setup.signals;
+        let seen = setup.seen;
         let alive = Arc::new(AtomicI64::new(0));
         let detector = {
             let (signals, seen, alive) =
@@ -641,14 +624,20 @@ mod runs {
             signals,
             guard: setup.guard,
         };
-        let Ok(measured) = replay_with(&lockstep_options(), replay, None) else {
+        let options = lockstep_options(setup.words);
+        let Ok(measured) = replay_with(&options, replay, None) else {
             panic!("the replay did not run");
         };
         Ran {
             measured,
             seen: crate::locked(&seen).clone(),
             detectors_alive: alive.load(Ordering::SeqCst),
+            options,
         }
+    }
+
+    fn report_of(ran: &Ran) -> String {
+        crate::report(&ran.options, ran.measured.delivered.len(), &ran.measured)
     }
 
     fn policies(ran: &Ran) -> Vec<Option<PolicyOutput>> {
@@ -661,7 +650,7 @@ mod runs {
 
     /// The report's lines that are not header or totals lines.
     fn rows_of(ran: &Ran) -> Vec<String> {
-        let text = crate::report(&lockstep_options(), ran.seen.len(), &ran.measured);
+        let text = report_of(ran);
         text.lines()
             .filter(|line| !line.starts_with('#'))
             .map(str::to_owned)
@@ -698,8 +687,7 @@ mod runs {
         let ran = run(Scripted {
             offsets_ms: vec![0, 33, 67, 100, 300, 2300],
             script,
-            cover_panic_at: None,
-            guard: GUARD,
+            ..Scripted::every(0, Step::Nothing)
         });
         let found = PolicyOutput::FaceNotFound(ran.measured.face_lost);
         let covered = Some(PolicyOutput::Covered);
@@ -729,8 +717,7 @@ mod runs {
         let setup = || Scripted {
             offsets_ms: (0..20).map(|i| i * 40).collect(),
             script: script(),
-            cover_panic_at: None,
-            guard: GUARD,
+            ..Scripted::every(0, Step::Nothing)
         };
         let first = rows_of(&run(setup()));
         assert_eq!(first.len(), 1 + 20);
@@ -784,7 +771,7 @@ mod runs {
         let end = LockstepEnd::Stalled(Some(0));
         assert_eq!(ran.measured.feed.lockstep_end, Some(end));
         assert_eq!(end.words(), "lockstep stalled at clip frame 0");
-        let text = crate::report(&lockstep_options(), 3, &ran.measured);
+        let text = report_of(&ran);
         assert_eq!(
             text.lines().last(),
             Some("# NOT VALID: lockstep stalled at clip frame 0")
@@ -831,5 +818,171 @@ mod runs {
         };
         assert_eq!(code("Pipeline::start("), 1);
         assert_eq!(code("None => Pipeline::start("), 1);
+    }
+
+    /// While the reader is held after reading a row and before reporting
+    /// it, the next frame is not delivered: completion is the reader's
+    /// report, not the camera's send. Row 3 is clip frame 2's (row 0 is
+    /// the start-up frame).
+    #[test]
+    fn completion_is_keyed_to_the_reader() {
+        let setup = Scripted::every(6, Step::Face);
+        setup.signals.hold_reader_at(3);
+        let (signals, seen) = (Arc::clone(&setup.signals), Arc::clone(&setup.seen));
+        let watcher = std::thread::spawn(move || {
+            signals.wait_reader_held();
+            let seen_while_held = crate::locked(&seen).clone();
+            signals.release_reader();
+            seen_while_held
+        });
+        let ran = run(setup);
+        let seen_while_held = watcher.join().unwrap();
+        assert_eq!(seen_while_held, vec![0, 1, 2]);
+        assert_eq!(ran.seen, (0..6).collect::<Vec<u16>>());
+    }
+
+    /// The lockstep report's frame lines, feed line and frame columns, from
+    /// a real run: what the paced formats and the lockstep choices print
+    /// together.
+    #[test]
+    fn lockstep_report_of_a_real_run_with_frames() {
+        let ran = run(Scripted {
+            words: "--frames",
+            ..Scripted::every(5, Step::Face)
+        });
+        let text = report_of(&ran);
+        let lines: Vec<&str> = text.lines().collect();
+        let frame_lines: Vec<&&str> = lines.iter().filter(|l| l.starts_with("f\t")).collect();
+        assert_eq!(frame_lines.len(), 5);
+        for (i, line) in frame_lines.iter().enumerate() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let offset = crate::rows::ms(Duration::from_millis(i as u64 * 33));
+            assert_eq!(fields[..4], ["f", &i.to_string(), &offset, "-"], "{line}");
+        }
+        let columns = lines.iter().find(|l| l.starts_with("# frame columns:"));
+        assert_eq!(
+            columns.map(|line| line.split(' ').nth(6)),
+            Some(Some("late_ms"))
+        );
+        let feed: Vec<&&str> = lines.iter().filter(|l| l.starts_with("# feed:")).collect();
+        assert_eq!(
+            feed,
+            [&"# feed: delivered 5, skipped 0, unreadable 0, late -"]
+        );
+        let at = lines.iter().position(|l| *l == "# replay_measure").unwrap();
+        assert_eq!(lines[at + 1], "# mode lockstep");
+        assert!(lines.contains(&"# end wait: none in lockstep"));
+        assert!(lines.contains(&"# load check: not applicable in lockstep"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("# ring:") && l.ends_with("sum - ms, max - ms"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("# neutral causes:") && l.contains("cause waits -;"))
+        );
+        for paced_only in crate::rows::PACED_ONLY_CAVEATS {
+            assert!(
+                !lines.iter().any(|l| l.starts_with(paced_only)),
+                "{paced_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn lockstep_counts_frames_that_never_reached_the_detector() {
+        let ran = run(Scripted::every(4, Step::Face));
+        assert!(
+            report_of(&ran)
+                .contains("\n# lockstep: delivered frames that never reached the detector: 0\n")
+        );
+        let feed = crate::rows::Feed {
+            lockstep: true,
+            delivered: 2,
+            ..crate::rows::Feed::default()
+        };
+        let frames = crate::frames::FrameCounts {
+            delivered: 2,
+            not_detected: 1,
+            composed: 1,
+            ..crate::frames::FrameCounts::default()
+        };
+        let verdict = |feed: &crate::rows::Feed, frames: &crate::frames::FrameCounts| {
+            crate::rows::verdict(
+                &[],
+                0,
+                &crate::rows::Counts::default(),
+                feed,
+                &crate::plan::Calls::default(),
+                frames,
+            )
+        };
+        assert_eq!(
+            verdict(&feed, &frames),
+            "# NOT VALID: lockstep: 1 delivered frames never reached the detector"
+        );
+        // After a detect error the frames in its back-off are expected.
+        let after_error = crate::frames::FrameCounts {
+            detect_errors: 1,
+            ..frames
+        };
+        assert!(!verdict(&feed, &after_error).contains("never reached the detector"));
+        // A paced run reads such frames on its load check line instead.
+        let paced = crate::rows::Feed {
+            lockstep: false,
+            ..feed
+        };
+        assert!(!verdict(&paced, &frames).contains("never reached the detector"));
+    }
+
+    /// A `Restart` error on clip frame 3: the detector is rebuilt one
+    /// capture timeout (167 ms) of capture time later, so the frames
+    /// stamped inside that time are planned without a detection.
+    #[test]
+    fn lockstep_detect_restart_backs_off_in_clip_time() {
+        let script: Script = Arc::new(|index| match index {
+            3 => Step::Fail(Recovery::Restart),
+            _ => Step::Face,
+        });
+        let ran = run(Scripted {
+            script,
+            ..Scripted::every(14, Step::Face)
+        });
+        assert_eq!(ran.measured.feed.lockstep_end, None);
+        // Frame 3 errs at 99 ms; frames 4 to 8 (132 to 264 ms) lie within
+        // 167 ms of it and are not given to a detector; frame 9 (297 ms)
+        // is, to the rebuilt one.
+        let detected: Vec<u16> = [0, 1, 2, 3].into_iter().chain(9..14).collect();
+        assert_eq!(ran.seen, detected);
+        // Rows: the start-up frame, then frames 0 to 13. The erring frame
+        // and those in the back-off are neutral, none stalls the run.
+        let (neutral, covered) = (Some(PolicyOutput::Neutral), Some(PolicyOutput::Covered));
+        let mut expected = vec![neutral];
+        expected.extend([covered; 3]);
+        expected.extend([neutral; 1 + 5]);
+        expected.extend([covered; 5]);
+        assert_eq!(policies(&ran), expected);
+    }
+
+    #[test]
+    fn lockstep_detect_fatal_reports_stopped_not_stalled() {
+        let script: Script = Arc::new(|index| match index {
+            2 => Step::Fail(Recovery::Fatal),
+            _ => Step::Face,
+        });
+        let ran = run(Scripted {
+            script,
+            guard: Duration::from_secs(5),
+            ..Scripted::every(6, Step::Face)
+        });
+        assert_eq!(ran.measured.feed.lockstep_end, None);
+        assert_eq!(
+            ran.measured.readings.stopped_by.map(|error| error.recovery),
+            Some(Recovery::Fatal)
+        );
+        let text = report_of(&ran);
+        assert!(!text.contains("stalled"), "{text}");
     }
 }

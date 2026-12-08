@@ -581,7 +581,8 @@ struct ReplayGate {
     verdicts: Arc<Mutex<Verdicts>>,
     current: Current,
     product: MaskReady,
-    signals: Arc<Signals>,
+    /// `Some` in a lockstep run only.
+    signals: Option<Arc<Signals>>,
 }
 
 impl MaskGate for ReplayGate {
@@ -592,7 +593,7 @@ impl MaskGate for ReplayGate {
         size: FrameSize,
     ) -> Readiness {
         let _panic = OnPanic {
-            signals: &self.signals,
+            signals: self.signals.as_deref(),
             count: |counts| &mut counts.gate_panics,
         };
         // The product's answer first, then `mask_ready`'s, then every
@@ -633,8 +634,8 @@ struct Seen {
     /// runs for the gate to pair with.
     verdicts: Arc<Mutex<Verdicts>>,
     /// Bumped when a call panics, so a lockstep feeder does not wait for
-    /// a row that never comes.
-    signals: Arc<Signals>,
+    /// a row that never comes; `Some` in a lockstep run only.
+    signals: Option<Arc<Signals>>,
 }
 
 /// The real detector, storing the clip index of each frame it is given for
@@ -652,7 +653,7 @@ struct SeeingDetector<D> {
 impl<D: Detect> Detect for SeeingDetector<D> {
     fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
         let _panic = OnPanic {
-            signals: &self.seen.signals,
+            signals: self.seen.signals.as_deref(),
             count: |counts| &mut counts.inference_panics,
         };
         let read = plan::index_of(frame);
@@ -721,7 +722,8 @@ struct ComposeLog {
     table: Mutex<Composes>,
     faults: Arc<Faults>,
     refusal_failed: AtomicU64,
-    signals: Arc<Signals>,
+    /// `Some` in a lockstep run only.
+    signals: Option<Arc<Signals>>,
 }
 
 /// The real cover, recording each call's plan and writing the call's
@@ -737,10 +739,11 @@ struct MarkingCover<C> {
 
 impl<C: Cover> Cover for MarkingCover<C> {
     fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
-        // A clone, since `refused` borrows the whole wrapper.
-        let log = Arc::clone(&self.log);
+        // A clone (of `None` in a paced run), since `refused` borrows the
+        // whole wrapper.
+        let signals = self.log.signals.clone();
         let _panic = OnPanic {
-            signals: &log.signals,
+            signals: signals.as_deref(),
             count: |counts| &mut counts.cover_panics,
         };
         // Bumped before the inner call, so a call that panics is counted
@@ -834,7 +837,7 @@ impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
         out: &mut [MeshPoint; MESH_POINTS],
     ) -> Result<f32, StageError> {
         let _panic = OnPanic {
-            signals: &self.seen.signals,
+            signals: self.seen.signals.as_deref(),
             count: |counts| &mut counts.inference_panics,
         };
         let counters = &self.seen.counters;
@@ -1151,8 +1154,9 @@ struct Reader {
     /// The clock a row's time is read from: the capture clock, or a
     /// lockstep run's own.
     now: Clock,
-    /// Told of every finished row: what a lockstep feeder waits for.
-    signals: Arc<Signals>,
+    /// Told of every finished row, in a lockstep run only: what its feeder
+    /// waits for. `None` in a paced run, which takes no lock for it.
+    signals: Option<Arc<Signals>>,
     /// Set once `Pipeline::stop` returned: nothing is sent after it.
     stopped: Arc<AtomicBool>,
     capacity: usize,
@@ -1207,6 +1211,22 @@ fn copy_for_row(n: u64, mut copy: impl FnMut() -> Status, tries: u32) -> (Status
     (status, extra)
 }
 
+/// The status copy that serves row `n` in lockstep: `copy` is taken again,
+/// with a yield between, until it has counted the row (`sent > n`) or
+/// `guard` of real time has passed. Returns the last copy and how many
+/// copies were taken beyond the first.
+fn copy_until_counted(n: u64, mut copy: impl FnMut() -> Status, guard: Duration) -> (Status, u64) {
+    let began = Instant::now();
+    let mut status = copy();
+    let mut extra = 0;
+    while status.sent <= n && began.elapsed() < guard {
+        thread::yield_now();
+        status = copy();
+        extra += 1;
+    }
+    (status, extra)
+}
+
 /// Row `n`'s cause, only when `status` counted that row and names it as
 /// the frame its cause belongs to (`Status::neutral_at`); a later frame
 /// can have replaced the cause, and then nothing is said of row `n`.
@@ -1250,7 +1270,14 @@ impl Reader {
             let seen_at = (self.now)()
                 .checked_duration_since(self.t0)
                 .unwrap_or_default();
-            let (status, extra) = copy_for_row(n, || self.status.status(), CAUSE_TRIES);
+            let copy = || self.status.status();
+            let (status, extra) = match self.signals {
+                None => copy_for_row(n, copy, CAUSE_TRIES),
+                // Nothing else is sent before this row is finished, so the
+                // copy that counted it is exactly its own; a bound by tries
+                // could give up first and leave the row's words unknown.
+                Some(_) => copy_until_counted(n, copy, lockstep::GUARD),
+            };
             readings.cause_waits += extra;
             let cause = cause_for(n, &status);
             let record = self.take(
@@ -1262,10 +1289,14 @@ impl Reader {
             );
             readings.records.push(record);
             readings.stopped_by = keep_fatal(readings.stopped_by, status.inference, status.output);
-            n += 1;
             // After the row is whole, so a lockstep feeder's next frame
             // cannot move the status the row was read from.
-            self.signals.bump(|counts| &mut counts.rows_read);
+            if let Some(signals) = &self.signals {
+                #[cfg(test)]
+                signals.reader_hold_point(n);
+                signals.bump(|counts| &mut counts.rows_read);
+            }
+            n += 1;
         }
     }
 
@@ -1325,8 +1356,9 @@ struct Recorders {
     landmark_delay: Delayer,
     cover_delay: Delayer,
     faults: Arc<Faults>,
-    /// What the reader and the wrappers tell a lockstep feeder.
-    signals: Arc<Signals>,
+    /// What the reader and the wrappers tell a lockstep feeder; `None` in
+    /// a paced run.
+    signals: Option<Arc<Signals>>,
 }
 
 impl Recorders {
@@ -1339,7 +1371,7 @@ impl Recorders {
         composes: usize,
         (delays, pause): (Delays, Pause),
         plan: &FaultPlan,
-        signals: Arc<Signals>,
+        signals: Option<Arc<Signals>>,
     ) -> Recorders {
         let delayer = |delay, stage| {
             let slept = Arc::new(Slept::default());
@@ -1353,7 +1385,7 @@ impl Recorders {
                 table: Mutex::new(Composes::with_capacity(composes)),
                 faults: Arc::clone(&faults),
                 refusal_failed: AtomicU64::new(0),
-                signals: Arc::clone(&signals),
+                signals: signals.clone(),
             }),
             verdicts: Arc::new(Mutex::new(Verdicts::with_frames(frames))),
             current: Arc::new(AtomicU32::new(u32::MAX)),
@@ -1376,7 +1408,7 @@ impl Recorders {
             counters: Arc::clone(&self.counters),
             faults: Arc::clone(&self.faults),
             verdicts: Arc::clone(&self.verdicts),
-            signals: Arc::clone(&self.signals),
+            signals: self.signals.clone(),
         }
     }
 
@@ -1471,26 +1503,70 @@ where
         verdicts: Arc::clone(&recorders.verdicts),
         current: Arc::clone(&recorders.current),
         product: MaskReady::dental(),
-        signals: Arc::clone(&recorders.signals),
+        signals: recorders.signals.clone(),
     };
-    let make_camera = move || Ok(virtual_camera);
-    let detector = seeing(
-        stages.detector,
-        recorders.seen(),
-        recorders.detect_delay.clone(),
-    );
-    let landmarker = counted(
-        stages.landmarker,
-        recorders.seen(),
-        recorders.landmark_delay.clone(),
-    );
-    let cover = marking(
-        stages.cover,
-        Arc::clone(&recorders.log),
-        recorders.cover_delay.clone(),
-    );
+    let wrapped = Stages {
+        detector: seeing(
+            stages.detector,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+        ),
+        landmarker: counted(
+            stages.landmarker,
+            recorders.seen(),
+            recorders.landmark_delay.clone(),
+        ),
+        cover: marking(
+            stages.cover,
+            Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
+        ),
+    };
+    let camera_side = (receiver, move || Ok(virtual_camera));
+    let pipeline =
+        start_pipeline(size, camera_side, wrapped, gate, settings, lockstep).map_err(|error| {
+            Failure::Setup(format!(
+                "the pipeline did not start ({})",
+                error_words(error)
+            ))
+        })?;
+    Ok(Started {
+        pipeline,
+        camera,
+        observer,
+        face_lost: settings.face_lost,
+    })
+}
+
+/// The pipeline's start: paced through `Pipeline::start`, lockstep (with
+/// its clock) through the entry that takes the long wait for a frame.
+fn start_pipeline<D, L, C>(
+    size: FrameSize,
+    (receiver, make_camera): (
+        garim_capture::FrameReceiver,
+        impl FnOnce() -> Result<VirtualCamera, StageError> + Send + 'static,
+    ),
+    stages: Stages<
+        impl FnMut() -> Result<D, StageError> + Send + 'static,
+        impl FnMut() -> Result<L, StageError> + Send + 'static,
+        impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+    >,
+    gate: ReplayGate,
+    settings: Settings,
+    lockstep: Option<Clock>,
+) -> Result<Pipeline, StageError>
+where
+    D: Detect + 'static,
+    L: Landmarks + 'static,
+    C: Cover + 'static,
+{
+    let Stages {
+        detector,
+        landmarker,
+        cover,
+    } = stages;
     let policy = PolicyConfig::default();
-    let started = match lockstep {
+    match lockstep {
         None => Pipeline::start(
             receiver,
             size,
@@ -1520,19 +1596,7 @@ where
             Preview::On,
             lockstep::LOCKSTEP_FRAME_WAIT,
         ),
-    };
-    let pipeline = started.map_err(|error| {
-        Failure::Setup(format!(
-            "the pipeline did not start ({})",
-            error_words(error)
-        ))
-    })?;
-    Ok(Started {
-        pipeline,
-        camera,
-        observer,
-        face_lost: settings.face_lost,
-    })
+    }
 }
 
 fn spawn<T: Send + 'static>(
@@ -1591,7 +1655,12 @@ fn frame_part(
     let section = frames::frame_lines(&FrameFacts {
         start_at: options.start_at,
         delivered: &measured.delivered,
-        targets: &measured.targets,
+        // Lateness is real time: with no targets a lockstep frame line
+        // prints `-` for it.
+        targets: match options.mode {
+            Mode::Paced => &measured.targets,
+            Mode::Lockstep => &[],
+        },
         detects: &measured.detects,
         composes: measured.composes.calls(),
         first_sends,
@@ -1622,20 +1691,8 @@ fn timeout_lines(text: &mut String, records: &[Record]) {
 
 /// The header, the rows, the frame section with `--frames`, and the
 /// totals, as one text written after the run.
+/// A lockstep run's header, frame lines and totals print no real time.
 fn report(options: &Options, frames: usize, measured: &Measured) -> String {
-    let text = paced_report(options, frames, measured);
-    match options.mode {
-        Mode::Paced => text,
-        Mode::Lockstep => {
-            let gaps = lockstep::clip_gaps(&measured.targets, LIMITS.capture_timeout);
-            lockstep::lockstep_report(&text, gaps)
-        }
-    }
-}
-
-/// [`report`] as a paced run prints it; a lockstep run's report is made
-/// from it.
-fn paced_report(options: &Options, frames: usize, measured: &Measured) -> String {
     let mut text = String::new();
     rows::header(
         &mut text,
@@ -1649,6 +1706,7 @@ fn paced_report(options: &Options, frames: usize, measured: &Measured) -> String
             end_wait: end_wait(&LIMITS, &options.delays),
             face_lost: measured.face_lost,
             debug: cfg!(debug_assertions),
+            clip_gaps: lockstep::clip_gaps(&measured.targets, LIMITS.capture_timeout),
         },
     );
     let records = &measured.readings.records;
@@ -1713,12 +1771,11 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let frames = paths.len();
     let measured = measure(&options, paths, offsets, export_dir)?;
     out.write_all(report(&options, frames, &measured).as_bytes())?;
-    if let Some(end) = measured.feed.lockstep_end {
-        return Err(Failure::Lockstep(end));
-    }
-    match measured.readings.stopped_by {
-        Some(error) => Err(Failure::Stopped(error)),
-        None => Ok(()),
+    // A stage that stopped the run is its cause, before a stall it led to.
+    match (measured.readings.stopped_by, measured.feed.lockstep_end) {
+        (Some(error), _) => Err(Failure::Stopped(error)),
+        (None, Some(end)) => Err(Failure::Lockstep(end)),
+        (None, None) => Ok(()),
     }
 }
 
@@ -1906,19 +1963,17 @@ where
     // Sends outnumber frames only by the neutral and repeated ones; each
     // cover call is at most one send.
     let capacity = replay.offsets.len() * 2 + 64;
+    let run = (options.mode == Mode::Lockstep).then(|| LockstepRun::new(&replay));
     let pause: Pause = Arc::new(delay::sleep_and_time);
+    let signals = run.as_ref().map(|run| Arc::clone(&run.signals));
     let recorders = Recorders::sized(
         replay.clip.frames,
         capacity,
         (options.delays, pause),
         &options.faults,
-        Arc::clone(&replay.signals),
+        signals.clone(),
     );
-    // Set to the base before the start: the output thread reads the clock
-    // for its start-up frame.
-    let nanos = (options.mode == Mode::Lockstep)
-        .then(|| Arc::new(AtomicU64::new(lockstep::nanos_of(lockstep::LOCKSTEP_BASE))));
-    let clock = nanos.as_ref().map(lockstep::clock_of);
+    let clock = run.as_ref().map(|run| lockstep::clock_of(&run.nanos));
     let started = start(
         options.size,
         replay.settings,
@@ -1931,49 +1986,20 @@ where
         Some(clock) => (CaptureTime::from_duration(lockstep::LOCKSTEP_BASE), clock),
         None => (capture_now(), Arc::new(capture_now)),
     };
-    let stopped = Arc::new(AtomicBool::new(false));
-    let reader = Reader {
-        observer: started.observer.clone(),
-        status: status.clone(),
-        t0,
-        now,
-        signals: Arc::clone(&replay.signals),
-        stopped: Arc::clone(&stopped),
-        capacity,
-        export,
-    };
-    // A closure that cannot start is dropped, and the exporter in it.
-    let reader = spawn("replay-reader", move || reader.run())?;
+    let (reader, stopped) = spawn_reader(&started, (t0, now), signals, capacity, export)?;
     // No return until the reader is joined: a reader left running would
     // keep the export's queue open, and the writer's finish would wait on
     // it for ever.
-    let fed = match nanos {
-        None => feed_paced(
+    let clip = (replay.clip, replay.offsets);
+    let fed = match run {
+        None => feed_paced(options, started.pipeline, started.camera, clip, t0),
+        Some(run) => Ok(feed_lockstep(
             options,
             started.pipeline,
             started.camera,
-            replay.clip,
-            replay.offsets,
-            t0,
-        ),
-        Some(nanos) => {
-            let feeder = lockstep::LockstepFeeder {
-                camera: started.camera,
-                clip: replay.clip,
-                start_at: options.start_at,
-                offsets: replay.offsets,
-                size: options.size,
-                clock: nanos,
-                guard: replay.guard,
-                signals: Arc::clone(&replay.signals),
-                status: status.clone(),
-            };
-            Ok(end_lockstep(
-                started.pipeline,
-                feeder.run(),
-                &replay.signals,
-            ))
-        }
+            clip,
+            run,
+        )),
     };
     stopped.store(true, Ordering::SeqCst);
     let readings = join(reader, "reader");
@@ -1994,8 +2020,7 @@ fn feed_paced(
     options: &Options,
     pipeline: Pipeline,
     camera: CaptureCamera,
-    clip: Clip,
-    offsets: Vec<Duration>,
+    (clip, offsets): (Clip, Vec<Duration>),
     t0: CaptureTime,
 ) -> Result<Fed, Failure> {
     let feeder = Feeder {
@@ -2012,6 +2037,75 @@ fn feed_paced(
         spawn("replay-feeder", move || feeder.run()).and_then(|feeder| join(feeder, "feeder"));
     pipeline.stop();
     fed
+}
+
+/// Starts the reader of `started`'s sends, with row times read from
+/// `now` since `t0`; returns it with the flag that tells it the pipeline
+/// has stopped.
+fn spawn_reader(
+    started: &Started,
+    (t0, now): (CaptureTime, Clock),
+    signals: Option<Arc<Signals>>,
+    capacity: usize,
+    export: Option<Exporter>,
+) -> Result<(JoinHandle<Readings>, Arc<AtomicBool>), Failure> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let reader = Reader {
+        observer: started.observer.clone(),
+        status: started.pipeline.status_handle(),
+        t0,
+        now,
+        signals,
+        stopped: Arc::clone(&stopped),
+        capacity,
+        export,
+    };
+    // A closure that cannot start is dropped, and the exporter in it.
+    let reader = spawn("replay-reader", move || reader.run())?;
+    Ok((reader, stopped))
+}
+
+/// What a lockstep run adds to a replay: the clock's nanoseconds, the
+/// signals the feeder waits on, and its wait per frame.
+struct LockstepRun {
+    nanos: Arc<AtomicU64>,
+    signals: Arc<Signals>,
+    guard: Duration,
+}
+
+impl LockstepRun {
+    /// The clock is set to the base before the pipeline starts: the
+    /// output thread reads it for its start-up frame.
+    fn new<FD, FL, FC>(replay: &Replay<FD, FL, FC>) -> LockstepRun {
+        let base = lockstep::nanos_of(lockstep::LOCKSTEP_BASE);
+        LockstepRun {
+            nanos: Arc::new(AtomicU64::new(base)),
+            signals: Arc::clone(&replay.signals),
+            guard: replay.guard,
+        }
+    }
+}
+
+/// The lockstep feeder on this thread, then the run's end.
+fn feed_lockstep(
+    options: &Options,
+    pipeline: Pipeline,
+    camera: CaptureCamera,
+    (clip, offsets): (Clip, Vec<Duration>),
+    run: LockstepRun,
+) -> Fed {
+    let feeder = lockstep::LockstepFeeder {
+        camera,
+        clip,
+        start_at: options.start_at,
+        offsets,
+        size: options.size,
+        clock: run.nanos,
+        guard: run.guard,
+        signals: Arc::clone(&run.signals),
+        status: pipeline.status_handle(),
+    };
+    end_lockstep(pipeline, feeder.run(), &run.signals)
 }
 
 /// Ends a lockstep run: a stall's flag first (it releases a stage that
@@ -2109,8 +2203,7 @@ mod tests {
     /// Recorders with the faults of `plan` and no delay asked.
     fn faulted_recorders(frames: usize, composes: usize, plan: &FaultPlan) -> Recorders {
         let never: Pause = Arc::new(|_| panic!("no delay was asked"));
-        let signals = Arc::default();
-        Recorders::sized(frames, composes, (Delays::default(), never), plan, signals)
+        Recorders::sized(frames, composes, (Delays::default(), never), plan, None)
     }
 
     /// A frame of `width` x `height` carrying `index` in its corner tags.
@@ -2767,7 +2860,7 @@ mod tests {
             verdicts: Arc::clone(&recorders.verdicts),
             current: Arc::clone(&recorders.current),
             product: MaskReady::dental(),
-            signals: Arc::clone(&recorders.signals),
+            signals: recorders.signals.clone(),
         };
         (detector, landmarker, gate)
     }
