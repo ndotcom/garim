@@ -56,3 +56,13 @@ two keys.
 | `tests/fixtures/updater/garim-update-other-key.txt` | the same manifest signed with the second key |
 | `tests/fixtures/updater/garim-update-legacy.txt` | the same manifest signed with the test key in the legacy format (`-l`) |
 | `tests/fixtures/updater/test.pub` | the test public key |
+
+## A real redirect chain (`crates/garim-app/src/updater/tests/redirect.rs`, ADR-0026)
+
+`REAL_CHAIN` holds the two `Location` values GitHub sent on 2026-12-08 at
+06:19:56 UTC for
+`curl -sIL https://github.com/jedisct1/minisign/releases/latest/download/minisign-2.0.0-macos.zip.minisig`,
+a public asset of another public project (Garim has no release yet): the
+redirect to the tagged release, then to GitHub's signed, time-limited
+asset URL on `release-assets.githubusercontent.com`. They name that public
+asset and hold no user data. Copied as sent.
