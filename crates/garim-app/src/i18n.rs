@@ -999,6 +999,41 @@ mod tests {
         }
     }
 
+    /// The camera extension's usage description, meant for a line reader in
+    /// the macOS build; the app never shows it, so it is in no bundle the app
+    /// loads and is held here alone.
+    const EN_MACOS_EXTENSION: &str = include_str!("../../../i18n/en/macos-extension.ftl");
+    const EXTENSION_USAGE_ID: &str = "extension-usage-description";
+
+    /// One message on one line with no placeable, so a line reader can take
+    /// it as it is. Read by lines, so a CRLF checkout reads the same.
+    #[test]
+    fn the_extension_usage_text_is_one_plain_message() {
+        if let Err((_, errors)) = FluentResource::try_new(EN_MACOS_EXTENSION.to_owned()) {
+            panic!("{errors:?}");
+        }
+        let lines: Vec<&str> = EN_MACOS_EXTENSION
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = lines[0]
+            .strip_prefix(EXTENSION_USAGE_ID)
+            .and_then(|rest| rest.strip_prefix(" = "))
+            .expect("the message line");
+        assert!(!text.trim().is_empty(), "{text:?}");
+        assert!(!text.contains(['{', '}']), "{text:?}");
+        assert!(!text.starts_with([' ', '\t']), "{text:?}");
+        assert!(!text.contains(char::is_control), "{text:?}");
+    }
+
+    /// The description is a draft. When the maintainer confirms the
+    /// wording, the mark and this test change together.
+    #[test]
+    fn the_extension_usage_text_carries_its_draft_mark() {
+        assert!(marked_draft(EN_MACOS_EXTENSION, EXTENSION_USAGE_ID));
+    }
+
     /// The Windows installer's sentences, read only when the installer is
     /// built (`platform/windows/scripts/installer_messages.ps1`, which also
     /// refuses anything but one-line messages); the app never shows them,
