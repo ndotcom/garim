@@ -86,13 +86,20 @@ signing. What the installer does:
   by the same rules as Program Files), copies the downloaded file into it
   through an open, checked handle (a regular disk file, one hard link, at
   most 64 MB, the size read), verifies and runs it there, and removes the
-  directory when that is done; only after Microsoft's installer reported
-  that another installation was running or that the user cancelled it
-  does the verified copy stay for one more press, which makes no second
-  request; it is removed at the latest when Setup ends. A Setup that is KILLED in
-  between leaves that directory (Microsoft's package, readable and not
-  changeable by users); no later Setup sweeps it, and the README says to
-  remove it by hand. Inno Setup's own run directory `is-<random>.tmp` is
+  directory when Microsoft's installer has ended; if the file is still
+  held at that moment (seen in two runs of four on the test machine) it
+  tries again for about a second, then when Setup goes on, and when
+  Setup ends. Only after Microsoft's installer reported that another
+  installation was running or that the user cancelled it does the
+  verified copy stay for one more press, which makes no second request. A Setup that is KILLED in
+  between, or a program that holds the file open when Setup ends, leaves
+  that directory (Microsoft's package, readable and not changeable by
+  users): in the second case Setup marks the file and then the directory
+  for deletion at the next restart, as Inno Setup's uninstaller does for
+  a file in use (`RestartReplace`; this last step is read against the
+  engine's source and not exercised by a test); no later Setup sweeps
+  it, and the README says to remove it by hand. A user's program can also make the press fail by holding
+  the file open while it is verified: a refusal, not a wrong file run. Inno Setup's own run directory `is-<random>.tmp` is
   likewise never swept by a later Setup (`jrsoftware/issrc` at
   `is-6_7_1`, `Projects/Src/SetupLdrAndSetup.InstFunc.pas` L176, read by
   the Windows lane); the difference: Inno's lies in the user's Temp, which
@@ -154,7 +161,9 @@ signing. What the installer does:
   (`platform/windows/installer/README.md`).
 - **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
   `runtime-missing`, `downgrade`, `in-use`, `close-applications`) in a log the caller asked for;
-  1 on the wrong machine; 4 or 5 for a failure while installing. No log
+  1 on the wrong machine; 2 when the user cancels before the installation
+  starts (the engine's code, also on the runtime page); 4 or 5 for a
+  failure while installing. No log
   unless asked. A silent run is `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
   /LOG="<path>"`. The uninstaller's exit codes are the engine's, and it
   returns before its copy in the temporary directory has finished removing
