@@ -368,11 +368,11 @@ fn mask(painter: &Painter, rect: Rect, palette: &Palette) {
 const CURVE_POINTS: usize = 10;
 
 /// The y of the nose's control point: the upper slope's line through
-/// (3.9, 4.18) and (7.15, 3.05), extended to x 8. The file's 2.75 lies a
-/// few thousandths of a unit outside that line, so where the slope meets
-/// the nose the outline would turn the other way for a moment; on the
-/// line it turns one way everywhere, as `Shape::convex_polygon` needs,
-/// and the drawing moves by a few hundredths of a point.
+/// (3.9, 4.18) and (7.15, 3.05), extended to x 8, a few thousandths of a
+/// unit from the file's 2.75. With the control on the slope's line the
+/// curve leaves the slope in the slope's own direction (the join is
+/// tangent-continuous), so the flattened outline stays convex, as
+/// `Shape::convex_polygon` needs, at any number of points per curve.
 const NOSE_Y: f32 = 3.05 - 0.85 * (4.18 - 3.05) / (7.15 - 3.9);
 /// The chin's control point, the nose's mirrored about y 8.
 const CHIN_Y: f32 = GLYPH - NOSE_Y;
@@ -983,6 +983,61 @@ mod tests {
         for (actual, expected) in actual.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 0.01, "{bounds:?}");
         }
+    }
+
+    #[test]
+    fn the_right_loop_is_the_left_loop_mirrored() {
+        let left = loop_centreline(true);
+        let mirrored: Vec<Pos2> = left.iter().map(|p| pos2(GLYPH - p.x, p.y)).collect();
+        assert_eq!(loop_centreline(false), mirrored);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        for point in left {
+            let on_an_arc = [7.5, 8.5]
+                .into_iter()
+                .any(|y| near(point.distance(pos2(2.5, y)), LOOP_RADIUS));
+            let on_the_side = near(point.x, 0.5);
+            let on_an_arm = near(point.y, 5.5) || near(point.y, 10.5);
+            assert!(on_an_arc || on_the_side || on_an_arm, "{point:?}");
+        }
+    }
+
+    /// The drawing spans its place's width, centred on it, and its loops
+    /// are mirror images about the body's centre, one on each side.
+    #[test]
+    fn the_mask_is_centred_with_a_loop_on_each_side() {
+        let strings = english();
+        let mut centre_x = f32::NAN;
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            // The block's side margins are equal, so its centre is this.
+            centre_x = ui.max_rect().center().x;
+            block(ui, &strings);
+        });
+        let drawing = drawing(&tree);
+        let all = drawing.bounds();
+        assert!((all.width() - MASK).abs() < 1.0, "{all:?}");
+        assert!(
+            (all.center().x - centre_x).abs() < 0.5,
+            "{all:?} {centre_x}"
+        );
+        let body = drawing.bodies[0];
+        let mut loops: Vec<Rect> = drawing.loops.iter().map(|(rect, _)| *rect).collect();
+        loops.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let [left, right] = loops[..] else {
+            panic!("two loops: {loops:?}")
+        };
+        assert!(left.center().x < body.left(), "{left:?} {body:?}");
+        assert!(right.center().x > body.right(), "{right:?} {body:?}");
+        let mirror = left.center().x + right.center().x - 2.0 * body.center().x;
+        assert!(mirror.abs() < 0.5, "{left:?} {right:?} {body:?}");
+        assert!(
+            (left.width() - right.width()).abs() < 0.5,
+            "{left:?} {right:?}"
+        );
+        assert!((left.top() - right.top()).abs() < 0.5, "{left:?} {right:?}");
+        assert!(
+            (left.bottom() - right.bottom()).abs() < 0.5,
+            "{left:?} {right:?}"
+        );
     }
 
     #[test]

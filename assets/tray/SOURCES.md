@@ -1,13 +1,16 @@
 # Sources of the tray glyphs
 
-The four glyphs of `docs/ui-spec.md` section 3, made for Garim (no
-third-party origin), under the project's licence (GPL-3.0-or-later).
-Each is one colour, black, with alpha, so the tray can tint it; the
-masks are a health mask with two ear loops, drawn as plain geometry for
-Garim (the subject is the project's own:
-`docs/design/design-system-research.md`, 2026-11-29: "Mask silhouette:
-a rounded trapezoid body with two ear-loop arcs, drawn on a 16 px
-grid."), and share one outline.
+The four glyphs of `docs/ui-spec.md` section 3, under the project's
+licence (GPL-3.0-or-later). The camera is made for Garim (no
+third-party origin). Each is one colour, black, with alpha, so the tray
+can tint it. The three masks are a health mask with two ear loops, drawn
+as plain geometry and made for Garim: their path coordinates were
+written on 2026-12-08 in a development session, by the project's coding
+assistant (Claude) to the maintainer's choice among sketches; they trace
+no image and use no pixel of another file. The subject is the project's
+own (`docs/design/design-system-research.md`, 2026-11-29: "**Mask
+silhouette**: a rounded trapezoid body with two ear-loop arcs, drawn on
+a 16 px grid."). The masks share one outline.
 
 | Glyph | State |
 | --- | --- |

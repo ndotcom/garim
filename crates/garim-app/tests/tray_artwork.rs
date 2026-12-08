@@ -47,6 +47,25 @@ const RING: (u32, u32) = (22, 21);
 const BADGE_CENTRE_32: (f32, f32) = (27.0, 25.0);
 const BEYOND_THE_RING_32: f32 = 7.8;
 
+/// Pixels of the 32 px renders beside the body's tips, above the nose and
+/// below the chin, open in every mask: a body with a flat top and bottom,
+/// or a square one, would fill them.
+const BESIDE_THE_TIPS_32: [(u32, u32); 4] = [(10, 6), (21, 6), (10, 25), (21, 25)];
+
+/// Pixels of the 32 px renders at the body's tips, the nose's and the
+/// chin's centre, filled in every mask.
+const AT_THE_TIPS_32: [(u32, u32); 4] = [(15, 6), (16, 6), (15, 25), (16, 25)];
+
+/// Pixels of the 32 px renders on row 16: just inside the body's left and
+/// right sides (filled in every mask), and two units further in (open in
+/// the hollow mask, filled in the others).
+const HOLLOW_OUTLINE_32: [(u32, u32); 2] = [(7, 16), (24, 16)];
+const HOLLOW_INSIDE_32: [(u32, u32); 2] = [(10, 16), (21, 16)];
+
+/// Pixels of the 32 px renders two units from the badge's centre, above
+/// it and left of it: inside its 2.4-unit radius.
+const BADGE_EDGE_32: [(u32, u32); 2] = [(27, 21), (23, 25)];
+
 /// The box of the hollow mask's inset at 16 px (`[4, 12)` on both axes);
 /// at 32 px it doubles. Outside it the solid and the hollow mask are one
 /// drawing.
@@ -267,6 +286,38 @@ fn only_the_dot_glyph_has_the_badge() {
     assert_eq!((dot(BADGE), solid(BADGE), hollow(BADGE)), (255, 0, 0));
     let (dot, solid) = (alpha_at("mask-dot", 32), alpha_at("mask-solid", 32));
     assert_eq!((dot(RING), solid(RING)), (0, 255));
+}
+
+#[test]
+fn the_body_comes_to_a_point_at_nose_and_chin() {
+    for mask in MASKS {
+        let alpha = alpha_at(mask, 32);
+        for at in BESIDE_THE_TIPS_32 {
+            assert_eq!(alpha(at), 0, "{mask} {at:?}");
+        }
+        for at in AT_THE_TIPS_32 {
+            assert_eq!(alpha(at), 255, "{mask} {at:?}");
+        }
+    }
+}
+
+#[test]
+fn the_hollow_outline_is_thin() {
+    let (hollow, solid) = (alpha_at("mask-hollow", 32), alpha_at("mask-solid", 32));
+    for at in HOLLOW_OUTLINE_32 {
+        assert_eq!((hollow(at), solid(at)), (255, 255), "{at:?}");
+    }
+    for at in HOLLOW_INSIDE_32 {
+        assert_eq!((hollow(at), solid(at)), (0, 255), "{at:?}");
+    }
+}
+
+#[test]
+fn the_badge_has_its_size() {
+    let dot = alpha_at("mask-dot", 32);
+    for at in BADGE_EDGE_32 {
+        assert_eq!(dot(at), 255, "{at:?}");
+    }
 }
 
 #[test]
