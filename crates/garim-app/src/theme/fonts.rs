@@ -93,6 +93,7 @@ mod tests {
     use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
+    use crate::window::help_view::HELP_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use std::collections::BTreeSet;
@@ -209,7 +210,7 @@ mod tests {
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
     /// line, every string of the window's frame, of its controls, of
-    /// Settings, of About and of the setup view, the two Settings messages
+    /// Settings, of About, of the setup view and of Help, the two Settings messages
     /// that take a camera's name (`Strings::with_camera_name`, with an
     /// ASCII name and a Korean one), and every tray string (the refused Quit's as
     /// `Strings::quit_refused` formats it, with the name `Zoom` and without
@@ -223,6 +224,7 @@ mod tests {
             SETTINGS_IDS,
             ABOUT_IDS,
             SETUP_IDS,
+            HELP_IDS,
         ];
         for ids in plain {
             let plain_ids = ids.iter().filter(|id| **id != UPDATE_NEWER_ID);
@@ -293,6 +295,7 @@ mod tests {
             .chain(SETTINGS_NAME_IDS)
             .chain(ABOUT_IDS)
             .chain(SETUP_IDS)
+            .chain(HELP_IDS)
             .copied()
             .collect();
         let locales = [Locale::En, Locale::Ko, Locale::Pseudo];

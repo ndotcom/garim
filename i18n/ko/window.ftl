@@ -1,5 +1,5 @@
-# The window's own frame: the app name in the top bar, its Settings and back
-# buttons, the close button (Windows and Linux), and the message shown
+# The window's own frame: the app name in the top bar, its Settings, Help
+# and back buttons, the close button (Windows and Linux), and the message shown
 # when the window cannot be opened (Windows). One message per
 # identifier in `window::chrome::WINDOW_IDS`.
 
@@ -9,6 +9,8 @@ window-app-name = 가림
 window-close = 닫기
 # draft (A4-6): not yet confirmed by the maintainer
 window-settings = 설정
+# draft (help): not yet confirmed by the maintainer
+window-help = 도움말
 # draft (A4-6): not yet confirmed by the maintainer
 window-back = 뒤로
 # The message shown (on Windows) when the window cannot be opened; its

@@ -317,6 +317,8 @@ pub(crate) struct TrayLabels {
     pub(crate) open: String,
     /// 설정 (`tray-settings`).
     pub(crate) settings: String,
+    /// 도움말 (`tray-help`).
+    pub(crate) help: String,
     /// 가림 종료 (`tray-quit`).
     pub(crate) quit: String,
 }
@@ -332,6 +334,8 @@ pub(crate) enum TrayEvent {
     Open,
     /// 설정: show the window on Settings.
     Settings,
+    /// 도움말: show the window on Help.
+    Help,
     /// 가림 종료: quit, unless an application reads Garim Camera.
     Quit,
 }

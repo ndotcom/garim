@@ -104,10 +104,10 @@ fn build(
     let icons = Icons::decode().ok_or(NoTray::Failed)?;
     let events = listen(wake);
     let state = MenuItem::new("", false, None);
-    let [open, settings, quit] = actions(labels);
+    let [open, settings, help, quit] = actions(labels);
     let menu = Menu::new();
     let separator = PredefinedMenuItem::separator();
-    menu.append_items(&[&state, &separator, &open, &settings, &quit])
+    menu.append_items(&[&state, &separator, &open, &settings, &help, &quit])
         .map_err(|_| NoTray::Failed)?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))

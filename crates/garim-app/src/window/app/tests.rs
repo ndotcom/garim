@@ -2020,11 +2020,12 @@ fn opening_settings_and_about_announces_their_title() {
     assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
 }
 
-/// The bare-face warning on Settings and About is a polite live region.
+/// The bare-face warning on Settings, About and Help is a polite live
+/// region.
 #[test]
 fn the_bare_face_warning_is_a_polite_live_region() {
     let strings = Strings::for_system(Locale::En, System::Macos);
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in [Screen::Settings, Screen::About, Screen::Help] {
         for (row, facts) in bare_facts() {
             let view = window_view(&facts);
             let warning = strings.text(view.bare_output_warning().expect("a warning"));
@@ -2041,15 +2042,16 @@ fn the_bare_face_warning_is_a_polite_live_region() {
     }
 }
 
-/// On Settings and About the live nodes are exactly the bar's title and,
-/// while a bare face is sent, the warning: nothing else is live.
+/// On Settings, About and Help the live nodes are exactly the bar's title
+/// and, while a bare face is sent, the warning: nothing else is live.
 #[test]
 fn only_the_title_and_the_warning_are_live_on_settings_and_about() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let (_, bare) = bare_facts()[0].clone();
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in [Screen::Settings, Screen::About, Screen::Help] {
         let title_id = match screen {
             Screen::Settings => settings_view::TITLE_ID,
+            Screen::Help => help_view::TITLE_ID,
             _ => about_view::TITLE_ID,
         };
         let title = strings.label(title_id);
@@ -6711,7 +6713,7 @@ fn tab_order(run: &mut Reading, tabs: usize) -> Vec<Option<String>> {
 
 /// Nothing takes the focus back when the row returns: the keyboard user
 /// reaches the button again by Tab, as the first stop after the top bar's
-/// last button (Settings on macOS, Close elsewhere).
+/// last button (Help on macOS, Close elsewhere).
 #[test]
 fn after_a_key_press_the_returning_button_is_the_first_tab_stop_after_the_bar() {
     for system in SYSTEMS {
@@ -6743,7 +6745,7 @@ fn after_a_key_press_the_returning_button_is_the_first_tab_stop_after_the_bar() 
         );
         assert_eq!(focused_name(&tree), None, "{system:?}: focus taken back");
         let last = match system {
-            System::Macos => "window-settings",
+            System::Macos => "window-help",
             System::Windows | System::Linux => "window-close",
         };
         let last = Some(run.app.strings.label(last));
@@ -7888,20 +7890,17 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
     assert!(!view_model.contains("Debug for CameraItems"));
 }
 
-/// Tab visits the bar first (on macOS its one stop is Settings; the close
-/// control is the system's) and then the settings button, as for 다시 시도.
+/// Tab visits the bar first (on macOS its stops are Settings and Help;
+/// the close control is the system's) and then the settings button, as for
+/// 다시 시도.
 #[test]
 fn the_settings_button_is_the_first_tab_stop_after_the_bar() {
     let (mut run, _asked) = refused_on_macos();
     let name = Some(settings_button_name(&run.app));
-    let last = Some(run.app.strings.label("window-settings"));
+    let bar = ["window-settings", "window-help"].map(|id| Some(run.app.strings.label(id)));
     let order = tab_order(&mut run, 6);
-    assert_eq!(
-        order.first(),
-        Some(&last),
-        "the bar is not first: {order:?}"
-    );
-    assert_eq!(order.get(1), Some(&name), "{order:?}");
+    assert_eq!(order[..2], bar, "the bar is not first: {order:?}");
+    assert_eq!(order.get(2), Some(&name), "{order:?}");
 }
 
 // The guide's sentence in the preview's strip.
@@ -8954,7 +8953,10 @@ fn the_first_tab_stop_after_the_bar_is_the_steps_button() {
         let (mut app, _) = stepped(&ctx, &script);
         app.system = system;
         app.strings = Strings::for_system(Locale::En, system);
-        let mut expected = vec![app.strings.label("window-settings")];
+        let mut expected = vec![
+            app.strings.label("window-settings"),
+            app.strings.label("window-help"),
+        ];
         if system != System::Macos {
             expected.push(app.strings.label("window-close"));
         }
@@ -11152,5 +11154,460 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
         let built =
             "updates:garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),";
         assert!(main[start..].contains(built), "{}", &main[start..]);
+    }
+}
+
+// Help.
+
+/// An app on `system` in `locale` showing Help, one pass drawn.
+fn on_help(system: System, locale: Locale) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = app(system);
+    app.strings = Strings::for_system(locale, system);
+    app.set_screen(&ctx, Screen::Help);
+    pass_of(&ctx, &mut app);
+    (ctx, app)
+}
+
+/// Help's region in `tree`: the group named by the page's title.
+fn help_region<'a>(tree: &'a Tree, app: &App) -> (NodeId, &'a Node) {
+    let title = app.strings.label(help_view::TITLE_ID);
+    node_of(tree, Role::Group, &title).expect("no Help region")
+}
+
+/// The bounds of the heading of section `index` of Help in `tree`.
+fn help_heading(tree: &Tree, app: &App, index: usize) -> Rect {
+    let name = app.strings.label(help_view::SECTIONS[index].heading);
+    bounds_of(tree, Role::Heading, &name)
+}
+
+/// One pass of `app` with `events`, then one with none; the second's tree,
+/// which shows what the first asked of the scroll area.
+fn key_then_settle(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Tree {
+    frame(ctx, events, |ui| app.both(ui));
+    pass_of(ctx, app)
+}
+
+/// Whether `tree` paints a focus ring round `area` (a stroke in the ring's
+/// colour on a rectangle at least as wide as `area` less the ring's room).
+fn ring_round(tree: &Tree, area: Rect) -> bool {
+    let ring = tokens::palette(egui::Theme::Light)
+        .stroke_focus_ring
+        .color32();
+    every_shape(tree).into_iter().any(|shape| match shape {
+        egui::Shape::Rect(rect) => {
+            rect.stroke.color == ring && rect.rect.width() >= area.width() - 8.0
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn the_help_button_opens_help_and_back_returns_to_main() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        press(&ctx, &mut app, "window-help");
+        assert_eq!(app.screen, Screen::Help, "{system:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(help_view::TITLE_ID);
+        assert!(
+            node_of(&tree, Role::Heading, &title).is_some(),
+            "{system:?}"
+        );
+        assert!(tree.of_role(Role::Image).is_none(), "{system:?}: a preview");
+        let help = app.strings.label("window-help");
+        assert!(node_of(&tree, Role::Button, &help).is_none(), "{system:?}");
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+    }
+}
+
+#[test]
+fn escape_on_help_goes_to_main() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+    }
+}
+
+#[test]
+fn escape_on_the_focused_help_region_unfocuses_then_goes_back() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let title = app.strings.label(help_view::TITLE_ID);
+    tab_to(&ctx, &mut app, &title);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Help);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn help_from_a_setup_step_and_back_returns_to_the_step() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let at = centre_of(&ctx, &mut app, "window-help");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Help);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!shows_step(&app, &tree));
+    let at = centre_of(&ctx, &mut app, "window-back");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn help_is_not_opened_under_the_refusal_dialog() {
+    let mut run = reading();
+    click_as_quit_is_refused(&mut run, "window-help");
+    assert_eq!(run.app.screen, Screen::Main);
+}
+
+/// Help is a screen of its own, as Settings is: leaving the main screen for
+/// it ends the window's demand, and it asks for no loop.
+#[test]
+fn help_asks_for_no_loop() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
+    press(&run.ctx, &mut run.app, "window-help");
+    assert_eq!(run.app.screen, Screen::Help);
+    assert!(!run.app.wanted(Some(true)));
+    // The first pass drawn on Help ends the window's demand.
+    pass_of(&run.ctx, &mut run.app);
+    let idle = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Idle;
+    assert!(
+        run.app.keeper.wait_for_view(idle, 8).is_some(),
+        "still running"
+    );
+    for _ in 0..3 {
+        full(&run.ctx, &mut run.app, Some(true), false);
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(idle(&run.app.keeper.view()), "a loop on Help");
+}
+
+#[test]
+fn tray_help_while_hidden_shows_the_window_on_help() {
+    let (ctx, mut app, record, starts) = started_then_hidden();
+    record.borrow_mut().queued.push(TrayEvent::Help);
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert!(!app.hidden);
+    assert_eq!(app.screen, Screen::Help);
+    let tree = pass_of(&ctx, &mut app);
+    help_region(&tree, &app);
+    for _ in 0..3 {
+        full(&ctx, &mut app, Some(true), false);
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "a loop for Help");
+}
+
+/// The tray's Help from About ends About's visit (its update result is not
+/// kept for a later visit), and Back from Help goes to the main screen.
+#[test]
+fn tray_help_from_about_then_back_goes_to_main() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let record = tray_on(&mut app);
+    app.set_screen(&ctx, Screen::About);
+    app.update_shown_this_visit = true;
+    pass_of(&ctx, &mut app);
+    record.borrow_mut().queued.push(TrayEvent::Help);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Help);
+    assert!(!app.update_shown_this_visit);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn tray_help_under_the_refusal_keeps_the_dialog_focused() {
+    let mut run = reading();
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    run.record.borrow_mut().queued.push(TrayEvent::Help);
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Help);
+    assert!(run.app.refusal.is_some());
+    let ok = run.app.strings.label("tray-quit-refused-ok");
+    assert_eq!(focused_name(&tree), Some(ok));
+}
+
+/// The bar's title node keeps its id from the main screen to Help, where
+/// it is a polite heading named Help; it is the only live node there.
+#[test]
+fn the_help_title_is_announced_and_is_the_only_live_node() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let name = app.strings.label("window-app-name");
+    let tree = pass_of(&ctx, &mut app);
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.value() == Some(&name));
+    let main = tree.ids[at.expect("no app name")];
+    press(&ctx, &mut app, "window-help");
+    let tree = pass_of(&ctx, &mut app);
+    let title = app.strings.label(help_view::TITLE_ID);
+    let live: Vec<(NodeId, Role, Option<&str>)> = tree
+        .ids
+        .iter()
+        .zip(&tree.nodes)
+        .filter(|(_, node)| node.live() == Some(Live::Polite))
+        .map(|(id, node)| (*id, node.role(), node.label()))
+        .collect();
+    assert_eq!(live, [(main, Role::Heading, Some(title.as_str()))]);
+    assert_eq!(tree.nodes.iter().filter(|n| n.live().is_some()).count(), 1);
+}
+
+#[test]
+fn help_shows_its_eight_sections_in_order_in_each_language() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app) = on_help(System::Windows, locale);
+        let tree = pass_of(&ctx, &mut app);
+        let tops: Vec<f32> = (0..8).map(|i| help_heading(&tree, &app, i).top()).collect();
+        assert!(tops.is_sorted_by(|a, b| a < b), "{locale:?}: {tops:?}");
+        for (index, section) in help_view::SECTIONS.iter().enumerate() {
+            let next = tops.get(index + 1).copied().unwrap_or(f32::INFINITY);
+            let mut below = tops[index];
+            for id in section.paragraphs {
+                let text = app.strings.label(id);
+                let node = showing(&tree, &text).unwrap_or_else(|| panic!("{locale:?} {id}"));
+                let top = bounds(node).top();
+                assert!(below < top && top < next, "{locale:?} {id}");
+                below = top;
+            }
+        }
+    }
+}
+
+#[test]
+fn every_help_heading_is_a_heading_named_by_its_label() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let tree = pass_of(&ctx, &mut app);
+    for section in &help_view::SECTIONS {
+        let name = app.strings.label(section.heading);
+        let (_, node) = node_of(&tree, Role::Heading, &name).expect(section.heading);
+        assert_eq!(node.value(), None, "{}", section.heading);
+    }
+}
+
+/// Help opens no address and offers nothing to press below the bar: no
+/// link, no button, no `OpenUrl`, nothing asked of the opener, whatever is
+/// clicked or pressed on it.
+#[test]
+fn help_asks_no_address_and_has_no_link_or_button_below_the_bar() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let asked = opener_on(&mut app);
+        let tree = pass_of(&ctx, &mut app);
+        assert!(tree.of_role(Role::Link).is_none(), "{system:?}");
+        for node in tree.nodes.iter().filter(|node| node.role() == Role::Button) {
+            assert!(bounds(node).bottom() <= tokens::size::TOPBAR, "{system:?}");
+        }
+        let mut trees = Vec::new();
+        for index in 0..8 {
+            let at = help_heading(&pass_of(&ctx, &mut app), &app, index).center();
+            trees.extend(click_all(&ctx, &mut app, at));
+        }
+        let title = app.strings.label(help_view::TITLE_ID);
+        tab_to(&ctx, &mut app, &title);
+        for pressed in [Key::Enter, Key::Space] {
+            trees.push(frame(&ctx, key(pressed), |ui| app.both(ui)));
+        }
+        assert!(opened(&trees).is_empty(), "{system:?}");
+        assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
+        assert_eq!(app.screen, Screen::Help, "{system:?}");
+    }
+}
+
+/// Every text stays inside the window's width in each language, and in the
+/// pseudo-locale, whose page is taller than the area, the wheel reaches the
+/// last section.
+#[test]
+fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let (ctx, mut app) = on_help(System::Windows, locale);
+        let mut tree = pass_of(&ctx, &mut app);
+        for node in &tree.nodes {
+            let rect = bounds(node);
+            let width = tokens::size::WINDOW_WIDTH;
+            assert!(rect.right() <= width + 0.5, "{locale:?} {:?}", node.label());
+        }
+        let area = bounds(help_region(&tree, &app).1);
+        let inside = |tree: &Tree, app: &App| {
+            let rect = help_heading(tree, app, 7);
+            rect.top() >= area.top() && rect.bottom() <= area.bottom()
+        };
+        if locale == Locale::Pseudo {
+            assert!(
+                !inside(&tree, &app),
+                "the page fits: this test proves nothing"
+            );
+        }
+        for _ in 0..40 {
+            if inside(&tree, &app) {
+                break;
+            }
+            tree = key_then_settle(&ctx, &mut app, wheel(-120.0));
+        }
+        assert!(
+            inside(&tree, &app),
+            "{locale:?}: the last section cannot be reached"
+        );
+    }
+}
+
+/// Each heading's node lies inside the region's node, so a screen reader
+/// reads the page as the region's content.
+#[test]
+fn the_help_region_contains_its_headings() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let tree = pass_of(&ctx, &mut app);
+    let (region, _) = help_region(&tree, &app);
+    let parent_of = |child: NodeId| {
+        tree.ids
+            .iter()
+            .zip(&tree.nodes)
+            .find(|(_, node)| node.children().contains(&child))
+            .map(|(id, _)| *id)
+    };
+    for section in &help_view::SECTIONS {
+        let name = app.strings.label(section.heading);
+        let (mut at, _) = node_of(&tree, Role::Heading, &name).expect(section.heading);
+        let mut reached = false;
+        while let Some(parent) = parent_of(at) {
+            if parent == region {
+                reached = true;
+                break;
+            }
+            at = parent;
+        }
+        assert!(reached, "{} is not inside the region", section.heading);
+    }
+}
+
+#[test]
+fn a_wheel_over_help_still_scrolls_it() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let before = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    let tree = key_then_settle(&ctx, &mut app, wheel(-120.0));
+    assert!(help_heading(&tree, &app, 0).top() < before);
+}
+
+#[test]
+fn help_can_be_scrolled_to_its_end_by_keyboard_alone() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let title = app.strings.label(help_view::TITLE_ID);
+    let tree = pass_of(&ctx, &mut app);
+    let area = bounds(help_region(&tree, &app).1);
+    let inside = |rect: Rect| rect.top() >= area.top() && rect.bottom() <= area.bottom();
+    assert!(!inside(help_heading(&tree, &app, 7)), "the page fits");
+    tab_to(&ctx, &mut app, &title);
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..20 {
+        if inside(help_heading(&tree, &app, 7)) {
+            break;
+        }
+        tree = key_then_settle(&ctx, &mut app, key(Key::PageDown));
+    }
+    assert!(
+        inside(help_heading(&tree, &app, 7)),
+        "Page Down never reached the end"
+    );
+    let tree = key_then_settle(&ctx, &mut app, key(Key::Home));
+    assert!(inside(help_heading(&tree, &app, 0)));
+}
+
+/// Design's strict check, in the pseudo-locale whose page is taller than
+/// the area: the arrows move the page by 40 points and Page Up and Down by
+/// the area's height less 40, read one empty pass after each key; Up at the
+/// top does nothing; End shows the last section and Home the first; the
+/// focus stays on the region throughout.
+#[test]
+fn the_arrow_keys_scroll_and_keep_the_focus_on_the_region() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let title = app.strings.label(help_view::TITLE_ID);
+    let tree = pass_of(&ctx, &mut app);
+    let area = bounds(help_region(&tree, &app).1);
+    assert!(
+        help_heading(&tree, &app, 7).bottom() > area.bottom(),
+        "the page fits"
+    );
+    tab_to(&ctx, &mut app, &title);
+    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    let page = area.height() - 40.0;
+    let step = |app: &mut App, pressed: Key| {
+        let tree = key_then_settle(&ctx, app, key(pressed));
+        assert_eq!(focused_name(&tree), Some(title.clone()), "{pressed:?}");
+        (
+            help_heading(&tree, app, 0).top(),
+            help_heading(&tree, app, 7),
+        )
+    };
+    assert_eq!(step(&mut app, Key::ArrowUp).0, top);
+    assert_eq!(step(&mut app, Key::ArrowDown).0, top - 40.0);
+    assert_eq!(step(&mut app, Key::ArrowUp).0, top);
+    assert_eq!(step(&mut app, Key::PageDown).0, top - page);
+    assert_eq!(step(&mut app, Key::ArrowDown).0, top - page - 40.0);
+    assert_eq!(step(&mut app, Key::PageUp).0, top - 40.0);
+    let (_, last) = step(&mut app, Key::End);
+    assert!(
+        last.top() >= area.top() && last.bottom() <= area.bottom(),
+        "{last:?}"
+    );
+    assert_eq!(step(&mut app, Key::Home).0, top);
+}
+
+#[test]
+fn the_arrow_and_paging_keys_do_nothing_on_help_without_focus_on_the_region() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    for pressed in [Key::ArrowDown, Key::PageDown, Key::End] {
+        let tree = key_then_settle(&ctx, &mut app, key(pressed));
+        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{pressed:?}");
+    }
+}
+
+#[test]
+fn the_region_shows_its_ring_only_for_keyboard_focus() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let title = app.strings.label(help_view::TITLE_ID);
+    let tree = pass_of(&ctx, &mut app);
+    let area = bounds(help_region(&tree, &app).1);
+    assert!(!ring_round(&tree, area), "a ring without focus");
+    tab_to(&ctx, &mut app, &title);
+    assert!(
+        ring_round(&pass_of(&ctx, &mut app), area),
+        "no ring after Tab"
+    );
+    let trees = click_all(&ctx, &mut app, area.center());
+    assert!(!trees.iter().skip(1).any(|tree| ring_round(tree, area)));
+    assert!(
+        !ring_round(&pass_of(&ctx, &mut app), area),
+        "a ring after a click"
+    );
+}
+
+#[test]
+fn tab_from_the_help_region_returns_to_the_bar() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let title = app.strings.label(help_view::TITLE_ID);
+        tab_to(&ctx, &mut app, &title);
+        // Tab from the last stop: egui hands the focus to the first stop
+        // that asks for it in the next pass (`Focus::interested_in_focus`).
+        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        let back = app.strings.label("window-back");
+        assert_eq!(focused_name(&tree), Some(back), "{system:?}");
     }
 }

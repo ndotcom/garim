@@ -10,10 +10,10 @@
 //!   one rounded fill, draws its own close button at the bar's right end,
 //!   and gives the window two invisible resize zones, at the top and the
 //!   bottom edge only (the width is fixed).
-//! - The main screen's bar ([`Bar::Main`]) carries the app's name and a
-//!   Settings button at the trailing edge, before Close; a sub-screen's
-//!   ([`Bar::Sub`]) carries a back button at the leading edge, then the
-//!   screen's title, and no Settings button (ui-spec 4.3). Their icons are
+//! - The main screen's bar ([`Bar::Main`]) carries the app's name and the
+//!   Settings and Help buttons at the trailing edge, before Close; a
+//!   sub-screen's ([`Bar::Sub`]) carries a back button at the leading edge,
+//!   then the screen's title, and neither Settings nor Help (ui-spec 4.3). Their icons are
 //!   own drawings, painted as strokes in code: no image file.
 //!
 //! egui clips to rectangles only, so "content clipped to the rounded fill"
@@ -50,6 +50,7 @@ pub(crate) const WINDOW_IDS: &[&str] = &[
     APP_NAME_ID,
     CLOSE_ID,
     SETTINGS_ID,
+    HELP_ID,
     BACK_ID,
     // The text of the message shown when the window cannot be opened
     // (`platform::tell_window_failed`, read by `main`; its title is
@@ -63,6 +64,8 @@ const APP_NAME_ID: &str = "window-app-name";
 const CLOSE_ID: &str = "window-close";
 /// The name of the main bar's Settings button.
 const SETTINGS_ID: &str = "window-settings";
+/// The name of the main bar's Help button.
+const HELP_ID: &str = "window-help";
 /// The name of a sub-screen's back button.
 const BACK_ID: &str = "window-back";
 
@@ -168,7 +171,7 @@ pub(crate) fn block_corners(system: System) -> CornerRadius {
 /// Which top bar to draw.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bar<'a> {
-    /// The main screen's: the app's name and the Settings button.
+    /// The main screen's: the app's name and the Settings and Help buttons.
     Main,
     /// A sub-screen's: the back button and `title`, cut with an ellipsis
     /// when it does not fit.
@@ -187,6 +190,8 @@ pub(crate) struct BarOutput {
     pub(crate) close_clicked: bool,
     /// The Settings button ([`Bar::Main`] only).
     pub(crate) settings_clicked: bool,
+    /// The Help button ([`Bar::Main`] only).
+    pub(crate) help_clicked: bool,
     /// The back button ([`Bar::Sub`] only).
     pub(crate) back_clicked: bool,
 }
@@ -207,7 +212,7 @@ pub(crate) fn frame(ui: &mut Ui, system: System) -> Rect {
 /// Draws the 52 px top bar of kind `kind` at the top of `ui` for `system`
 /// and moves the window when its background is dragged with the primary
 /// button. The buttons are registered in reading order (leading button,
-/// Settings, Close), which is their Tab order. Never fails.
+/// Settings, Help, Close), which is their Tab order. Never fails.
 pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<'_>) -> BarOutput {
     let palette = tokens::palette(ui.ctx().theme());
     // Allocated, and so registered, before the buttons: they are
@@ -227,13 +232,17 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
         Bar::Main => {
             // `.topbar`'s padding: 16 before the name; the buttons sit 8
             // from the right edge and 8 apart.
+            // From the trailing edge: Close (not on macOS), Help, Settings.
+            // Registered left to right, so Tab reaches Settings first.
             let start = leading_inset(system, space::X4);
-            let slot = u8::from(close);
+            let help = u8::from(close);
             let name = strings.label(APP_NAME_ID);
-            let inset = (start, trailing_inset(slot + 1));
+            let inset = (start, trailing_inset(help + 2));
             title(ui, (bar, inset), (&name, false), palette);
-            let centre = trailing_centre(bar, slot);
+            let centre = trailing_centre(bar, help + 1);
             output.settings_clicked = painted.button(ui, centre, SETTINGS_ID, gear);
+            let centre = trailing_centre(bar, help);
+            output.help_clicked = painted.button(ui, centre, HELP_ID, question);
         }
         Bar::Sub { title: text } => {
             // `.topbar.back`: 8 before the back button, 8 after it.
@@ -412,6 +421,27 @@ fn gear(painter: &Painter, centre: Pos2, stroke: Stroke) {
         let along = vec2(angle.cos(), angle.sin());
         painter.line_segment([centre + along * 5.0, centre + along * 8.0], stroke);
     }
+}
+
+/// The Help mark, an own drawing: a question mark in a circle of radius
+/// 8, inside the 18-pt box. The round button with a question mark is the
+/// help button's look Apple's AppKit documents
+/// (`NSButton.BezelStyle.helpButton`), which people know opens help. The
+/// mark is a hook (an arc of radius 2.5 from its left end over the top and
+/// round to the lower right) running into a short stem, and a dot below.
+fn question(painter: &Painter, centre: Pos2, stroke: Stroke) {
+    painter.circle_stroke(centre, 8.0, stroke);
+    let hook_centre = centre + vec2(0.0, -2.0);
+    let (from, to) = (std::f32::consts::PI, 2.25 * std::f32::consts::PI);
+    let mut path: Vec<Pos2> = (0..=8_u8)
+        .map(|step| {
+            let angle = from + (to - from) * f32::from(step) / 8.0;
+            hook_centre + 2.5 * vec2(angle.cos(), angle.sin())
+        })
+        .collect();
+    path.push(centre + vec2(0.0, 1.5));
+    painter.line(path, stroke);
+    painter.circle_filled(centre + vec2(0.0, 4.25), 1.0, stroke.color);
 }
 
 /// The back arrow, an own drawing: a 14-pt shaft pointing to the leading
@@ -622,7 +652,8 @@ mod tests {
             let strings = english(system);
             let ctx = themed();
             bar(&ctx, Vec::new(), system, &strings);
-            // The Settings button comes first.
+            // The Settings and Help buttons come first.
+            bar(&ctx, key(Key::Tab), system, &strings);
             bar(&ctx, key(Key::Tab), system, &strings);
             let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
             assert_eq!(focused(&tree), Some(strings.label(CLOSE_ID)));
@@ -645,9 +676,13 @@ mod tests {
             assert_eq!(rect.width(), size::BUTTON_SMALL, "{system:?}");
             let name = bounds(app_name_node(&tree, &strings).expect("no name"));
             assert!(name.right() <= rect.left(), "{system:?}");
+            // Help sits between Settings and Close, or between Settings and
+            // the edge on macOS.
+            let help = bounds(tree.named(&strings.label(HELP_ID)).expect("no Help"));
+            assert_eq!(rect.right() + space::X2, help.left(), "{system:?}");
             match tree.named(&strings.label(CLOSE_ID)).map(bounds) {
-                Some(close) => assert_eq!(rect.right() + space::X2, close.left(), "{system:?}"),
-                None => assert_eq!(rect.right(), size::WINDOW_WIDTH - space::X2, "{system:?}"),
+                Some(close) => assert_eq!(help.right() + space::X2, close.left(), "{system:?}"),
+                None => assert_eq!(help.right(), size::WINDOW_WIDTH - space::X2, "{system:?}"),
             }
             assert!(tree.named(&strings.label(BACK_ID)).is_none(), "{system:?}");
             // Settings is the first Tab stop; Enter activates it.
@@ -656,6 +691,81 @@ mod tests {
             let (_, output) = bar(&ctx, key(Key::Enter), system, &strings);
             assert!(
                 output.settings_clicked && !output.close_clicked,
+                "{system:?}"
+            );
+        }
+    }
+
+    /// ui-spec 4.3: Settings, Help, then Close (Windows and Linux), left to
+    /// right; each a named button, Tab reaching them in that order, Enter
+    /// on Help reporting Help alone.
+    #[test]
+    fn the_main_bar_has_settings_then_help_then_close() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let (tree, _) = bar(&ctx, Vec::new(), system, &strings);
+            let mut ids = vec![SETTINGS_ID, HELP_ID];
+            if system != System::Macos {
+                ids.push(CLOSE_ID);
+            }
+            let lefts: Vec<f32> = ids
+                .iter()
+                .map(|id| {
+                    let node = tree.named(&strings.label(id)).expect("a button");
+                    assert_eq!(node.role(), Role::Button, "{system:?} {id}");
+                    bounds(node).left()
+                })
+                .collect();
+            assert!(lefts.is_sorted(), "{system:?}: {lefts:?}");
+            for id in &ids {
+                let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
+                assert_eq!(focused(&tree), Some(strings.label(id)), "{system:?}");
+                if *id == HELP_ID {
+                    let (_, output) = bar(&ctx, key(Key::Enter), system, &strings);
+                    let others = output.settings_clicked || output.close_clicked;
+                    assert!(output.help_clicked && !others, "{system:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sub_bar_has_no_help_button() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let kind = Bar::Sub { title: "Help" };
+            let (tree, _) = sub_bar(&themed(), Vec::new(), system, &strings, kind);
+            let buttons: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Button)
+                .map(|node| node.label().map(str::to_owned))
+                .collect();
+            assert!(
+                !buttons.contains(&Some(strings.label(HELP_ID))),
+                "{system:?}"
+            );
+            assert!(
+                buttons.contains(&Some(strings.label(BACK_ID))),
+                "{system:?}"
+            );
+        }
+    }
+
+    /// With three buttons the pseudo-locale's app name is laid out in the
+    /// room the bar leaves it: not cut, and ending before Settings.
+    #[test]
+    fn the_pseudo_app_name_is_whole_and_ends_before_settings_with_three_buttons() {
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            let name = strings.label(APP_NAME_ID);
+            let (tree, _) = bar(&themed(), Vec::new(), system, &strings);
+            assert_eq!(elided(&tree, &name), [false], "{system:?}");
+            let settings = tree.named(&strings.label(SETTINGS_ID)).map(bounds);
+            let shown = app_name_node(&tree, &strings).map(bounds).expect("a name");
+            assert!(
+                shown.right() <= settings.expect("Settings").left(),
                 "{system:?}"
             );
         }
@@ -953,7 +1063,7 @@ mod tests {
                     texts += 1;
                 }
             }
-            let expected = if system == System::Macos { 2 } else { 3 };
+            let expected = if system == System::Macos { 3 } else { 4 };
             assert_eq!(texts, expected, "{system:?}");
         }
     }
@@ -976,8 +1086,8 @@ mod tests {
         for system in SYSTEMS {
             let strings = english(system);
             for (kind, first) in [
-                (Bar::Main, SETTINGS_ID),
-                (Bar::Sub { title: "Settings" }, BACK_ID),
+                (Bar::Main, &[SETTINGS_ID, HELP_ID][..]),
+                (Bar::Sub { title: "Settings" }, &[BACK_ID][..]),
             ] {
                 let (tree, _) = sub_bar(&themed(), Vec::new(), system, &strings, kind);
                 let mut clickable: Vec<_> = tree
@@ -987,7 +1097,7 @@ mod tests {
                     .map(|node| node.label().map(str::to_owned))
                     .collect();
                 clickable.sort();
-                let mut expected = vec![Some(strings.label(first))];
+                let mut expected: Vec<_> = first.iter().map(|id| Some(strings.label(id))).collect();
                 if system != System::Macos {
                     expected.push(Some(strings.label(CLOSE_ID)));
                 }
