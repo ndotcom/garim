@@ -48,6 +48,15 @@ impl ReaderWatch {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn supervisor(&self) -> Option<&crate::macos::Supervisor> {
+        match self.inner {
+            Inner::System(ref s) => Some(s),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fixed(_) => None,
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn windows(watch: crate::windows::Watch) -> ReaderWatch {
         ReaderWatch {

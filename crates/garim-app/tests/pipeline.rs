@@ -2361,12 +2361,83 @@ fn composed_since(harness: &Harness, from: u64) -> Vec<Sent> {
 }
 
 /// Frame 1, captured at 0, held in the detector until the clock reads
-/// `millis`, then released: its pair is that old when taken.
+/// `millis`, then released: its pair is that old when taken. Frame 2,
+/// captured at `millis`, is delivered before the release, so the detector
+/// takes it at once and holds it ([`held_frames`]): no capture timeout's
+/// pair follows pair 1 and replaces it before the output thread takes it.
 fn release_frame_one_at(harness: &mut Harness, millis: u64) {
     harness.deliver(1, 0);
     harness.detector.wait_held(1);
-    harness.set_clock(millis);
+    harness.deliver(2, millis);
     harness.detector.release();
+}
+
+#[test]
+fn next_matching_says_what_was_sent_when_the_wanted_pair_was_displaced() {
+    // Frames 1 and 2 are held in the detector, so no capture timeout fires
+    // before the output thread is blocked drawing pair 1. Pair 2 is then put
+    // behind it and replaced by the next capture timeout's pair before the
+    // output thread can take it: frame 2 is never sent, and the message has
+    // to show the replacement.
+    let mut harness = Setup {
+        detect: script(held_frames),
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.detector.wait_held(1);
+    harness.deliver(2, 10);
+    harness.detector.release();
+    harness.cover.wait_held(1);
+    harness.detector.wait_held(2);
+    let held = harness.status_now();
+    harness.detector.release();
+    harness.wait_status(|status| status.capture_timeouts > held.capture_timeouts);
+    assert!(harness.status_now().dropped_pairs > held.dropped_pairs);
+    // The output thread is still in the cover, so nothing is sent between
+    // this and the release: the list starts with pair 1.
+    harness.skip_sent();
+    harness.cover.release();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2))
+    }));
+    let payload = outcome.expect_err("frame 2 was sent");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap();
+    assert!(message.starts_with("no sent frame matched"), "{message}");
+    assert!(message.contains("dropped_pairs"), "{message}");
+    assert!(message.contains("capture_timeouts"), "{message}");
+    assert!(message.contains("pool_drops"), "{message}");
+    let counter = |name: &str| -> (u64, u64) {
+        let (_, rest) = message.split_once(&format!("{name} ")).unwrap();
+        let (from, rest) = rest.split_once(" -> ").unwrap();
+        let to = rest.split([',', ';']).next().unwrap();
+        (from.parse().unwrap(), to.parse().unwrap())
+    };
+    let (timeouts_from, timeouts_to) = counter("capture_timeouts");
+    assert!(timeouts_to > timeouts_from, "{message}");
+    let (dropped_from, _) = counter("dropped_pairs");
+    assert!(dropped_from >= 1, "{message}");
+    let (_, list) = message.split_once("skipped: [").unwrap();
+    let entries: Vec<&str> = list.trim_end_matches(']').split(", ").collect();
+    let frame_of = |entry: &str| entry.split(' ').next().unwrap_or_default().to_string();
+    assert_eq!(frame_of(entries[0]), "#1", "{message}");
+    assert!(
+        entries[1..].iter().all(|e| frame_of(e) == "none"),
+        "{message}"
+    );
+    assert!(entries.iter().all(|e| frame_of(e) != "#2"), "{message}");
 }
 
 /// 마지막 화면에서 멈추기: the freeze, with the cover told to keep its last
@@ -2509,9 +2580,13 @@ fn a_pair_exactly_at_the_bound_is_sent_and_one_millisecond_older_is_not() {
     release_frame_one_at(&mut harness, 1000);
     let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
     assert!(covered(&sent, 1, face_a()), "{sent:?}");
-    harness.deliver(2, 2000);
+    // Frame 2, captured at 1000, is already held in the detector. Frame 3
+    // is delivered before its release (which moves the clock to one
+    // millisecond past frame 2's bound) and is then taken and held, so no
+    // capture timeout's pair follows pair 2 and replaces it before the
+    // output thread takes it.
     harness.detector.wait_held(2);
-    harness.set_clock(2000 + 1001);
+    harness.deliver(3, 1000 + 1001);
     let from = harness.observer.sent();
     harness.detector.release();
     harness.wait_status(|status| status.late == 2);
@@ -5003,34 +5078,43 @@ fn a_device_switch_under_the_mask_hold_starts_landmarks_from_the_detection() {
 fn a_frame_long_after_the_last_followed_one_starts_from_its_detection() {
     // Frame 6 comes more than one capture timeout (500 ms) after frame 5
     // and within the tracker's lost-track buffer (1 s), so the same track
-    // is listed. The detector holds frames 4 and 5 until the next frame
-    // waits in the capture's mailbox: no capture-timeout frame comes
-    // between frames 4, 5 and 6, so only the gap rule can forget the face.
+    // is listed. The detector holds every frame until the next one waits in
+    // the capture's mailbox, so the inference thread is never idle: no
+    // capture timeout fires, so only the gap rule can forget the face, and
+    // no timeout's pair can replace pair 6 in the hand-off to the output
+    // thread. Frame 7 stays held (the harness releases it when dropped), so
+    // its pair never follows pair 6 either; it is captured 100 ms after
+    // frame 6, which keeps pair 6 inside the output's age bound.
+    // Each pair up to 5 is waited for, while the next frame is held, before
+    // a further frame is delivered: the capture's pool has three slots, and
+    // a frame delivered while they are all held (older frames with the
+    // output thread, a pair waiting for it, a frame in the detector) would
+    // be dropped, leaving the inference thread idle. The wait cannot be
+    // spoilt: with the inference thread held, nothing replaces the pair.
     let mut harness = mask_hold(Setup {
-        detect: script(|n| {
-            if n == FIRST_RUN || n == 5 {
-                Step::Hold([Some(face_a()), None])
-            } else {
-                one(face_a())
-            }
-        }),
+        detect: script(held_frames),
         limits: Limits {
             capture_timeout: Duration::from_millis(500),
             output_limit: Duration::from_secs(60),
         },
         ..Setup::default()
     });
-    for n in 1..FIRST_RUN {
-        sent_frame(&mut harness, n, time_of(n));
-    }
-    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.deliver(1, time_of(1));
     harness.detector.wait_held(1);
-    harness.deliver(5, time_of(5));
-    harness.detector.release();
-    harness.detector.wait_held(2);
+    for n in 2..=5 {
+        harness.deliver(n, time_of(n));
+        harness.detector.release();
+        harness.detector.wait_held(u64::from(n));
+        harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n - 1));
+    }
     let late = time_of(5) + 501;
     harness.deliver(6, late);
     harness.detector.release();
+    harness.detector.wait_held(6);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(5));
+    harness.deliver(7, late + 100);
+    harness.detector.release();
+    harness.detector.wait_held(7);
     let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(6));
     assert!(covered(&sent, 6, face_a()), "{sent:?}");
     assert!(!crop_of(&harness, 5).is_detection_crop_of(face_a()));

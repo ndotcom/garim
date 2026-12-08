@@ -73,53 +73,6 @@ final class FramePolicyTests: XCTestCase {
     }
 }
 
-final class DelayStatsTests: XCTestCase {
-    func test_delay_stats_empty_has_no_summary() {
-        XCTAssertNil(DelayStats().summary)
-    }
-
-    func test_delay_stats_keeps_the_last_300() {
-        var stats = DelayStats()
-        for delay: UInt64 in 1...301 {
-            stats.add(sentAt: 1_000_000 + delay, enqueuedAt: 1_000_000)
-        }
-        let summary = stats.summary
-        XCTAssertEqual(summary?.count, 300)
-        XCTAssertEqual(summary?.min, 2)
-        XCTAssertEqual(summary?.max, 301)
-        XCTAssertEqual(summary?.median, 151)
-    }
-
-    func test_delay_stats_median_of_even_and_odd_counts() {
-        var odd = DelayStats()
-        for delay: UInt64 in [5, 1, 3] { odd.add(sentAt: delay, enqueuedAt: 0) }
-        XCTAssertEqual(odd.summary?.median, 3)
-
-        var even = DelayStats()
-        for delay: UInt64 in [40, 10, 30, 20] { even.add(sentAt: delay, enqueuedAt: 0) }
-        XCTAssertEqual(even.summary?.median, 25)
-        XCTAssertEqual(even.summary?.min, 10)
-        XCTAssertEqual(even.summary?.max, 40)
-
-        var huge = DelayStats()
-        for delay in [UInt64.max, UInt64.max - 2] { huge.add(sentAt: delay, enqueuedAt: 0) }
-        XCTAssertEqual(huge.summary?.median, UInt64.max - 1)
-    }
-
-    func test_delay_of_a_future_or_invalid_timestamp_is_not_recorded() {
-        var stats = DelayStats()
-        stats.add(sentAt: 10, enqueuedAt: 11)
-        stats.add(sentAt: 10, enqueuedAt: nil)
-        stats.add(sentAt: 0, enqueuedAt: UInt64.max)
-        XCTAssertNil(stats.summary)
-        XCTAssertEqual(stats.badTimestamps, 3)
-        stats.add(sentAt: 10, enqueuedAt: 10)
-        XCTAssertEqual(stats.summary?.count, 1)
-        XCTAssertEqual(stats.summary?.max, 0)
-        XCTAssertEqual(stats.badTimestamps, 3)
-    }
-}
-
 final class BufferMatchTests: XCTestCase {
     private func surfaceBuffer(width: Int = 1280, height: Int = 720) throws -> CVPixelBuffer {
         let attributes =
@@ -240,5 +193,16 @@ final class FedAgeTests: XCTestCase {
         XCTAssertEqual(
             FedAge.judge(arrival: 0, hostNow: 0, presented: 0, timeout: timeout),
             .keep(showableFrom: 0))
+    }
+}
+
+final class HostTimeTests: XCTestCase {
+    func test_nanoseconds_of_a_negative_or_invalid_time_is_nil() {
+        XCTAssertNil(HostTime.nanoseconds(.invalid))
+        XCTAssertNil(HostTime.nanoseconds(.indefinite))
+        XCTAssertNil(HostTime.nanoseconds(.positiveInfinity))
+        XCTAssertNil(HostTime.nanoseconds(CMTime(value: -1, timescale: 30)))
+        XCTAssertEqual(HostTime.nanoseconds(CMTime(value: 3, timescale: 2)), 1_500_000_000)
+        XCTAssertEqual(HostTime.nanoseconds(.zero), 0)
     }
 }

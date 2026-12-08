@@ -5,11 +5,13 @@ dependencies are listed separately in the generated `THIRD_PARTY_LICENSES.html`
 (`cargo about generate about.hbs`); model weights in `models/MANIFEST.toml`.
 A model file that Garim changed (a conversion to another format) also has
 a row here, saying what was changed, because this file goes into every
-package and carries that notice with the changed file.
+package and carries that notice with the changed file. Libraries placed
+into packages at packaging time, not stored here, are listed under
+"Bundled at packaging time".
 
 | Path in Garim | Origin (URL @ commit) | License | What was taken |
 | --- | --- | --- | --- |
-| `design/tokens.json`, `design/components.css`, `crates/garim-app/src/theme/tokens.rs` (the same values as Rust constants) | SEED Design 3.5.0, https://github.com/daangn/seed-design | Apache-2.0 | Token values (colour roles, type, spacing and radius scales) and component metrics; no code, logo or brand asset |
+| `design/tokens.json`, `design/components.css`, `crates/garim-app/src/theme/tokens.rs` (the same values as Rust constants) | SEED Design 3.5.0, https://github.com/daangn/seed-design @ tag `@seed-design/css@3.5.0` | Apache-2.0. Attribution from the upstream `NOTICE` at that tag: "SEED Design, Copyright 2025 주식회사 당근마켓"; the licence text ships as `assets/covers/emoji/LICENSE-2.0.txt` | Token values (colour roles, type, spacing and radius scales) and component metrics; no code, logo or brand asset |
 | `assets/fonts/pretendard/*.otf` | Pretendard 1.3.9, https://github.com/orioncactus/pretendard | OFL-1.1 (Reserved Font Name "Pretendard"), text in `assets/fonts/pretendard/OFL.txt` | Regular, Medium and Bold static OTF files, unmodified |
 | `assets/backgrounds/photos/*.jpg` | Wikimedia Commons, five files; pages, authors and hashes in `assets/backgrounds/photos/SOURCES.md` | CC0 1.0 | Photographs, cropped to 16:9 and re-encoded |
 | `assets/covers/emoji/*.svg`, `assets/covers/emoji/*.png` | Noto Emoji, `2D/svg/`, https://github.com/googlefonts/noto-emoji @ 99701e07d3d1fe1bdbcdb14964547f0fd592966f | Apache-2.0, Copyright 2013 Google, Inc.; the folder's notice in `assets/covers/emoji/LICENSE`, full text in `assets/covers/emoji/LICENSE-2.0.txt` | Six emoji SVG files, unmodified, and a 512×512 PNG rendered from each; files and hashes in `assets/covers/SOURCES.md` |
@@ -28,3 +30,11 @@ package and carries that notice with the changed file.
 | `crates/garim-vision/tests/fixtures/landmarks/*.txt`, `*.png` | MediaPipe Face Landmarker (`face_landmarker.task`, float16 v1, SHA-256 in `crates/garim-vision/tests/fixtures/SOURCES.md`) run on Garim's renders of the canonical face mesh from `mediapipe/modules/face_geometry/data/geometry_pipeline_metadata_landmarks.pbtxt`, https://github.com/google-ai-edge/mediapipe @ 3a2602c8410c45c2f2563bf1a5718752d9e89615 | Apache-2.0, Copyright 2020 The MediaPipe Authors | Data: the renders (drawings of the canonical mesh with a texture drawn in code, no person) and MediaPipe's landmarks on them; how they were made is in `SOURCES.md` |
 | `platform/windows/src/reader_record.cpp` (`mix_token`) | splitmix.c, Sebastiano Vigna, https://prng.di.unimi.it/splitmix.c (no version or commit; read 2026-12-02) | Public domain dedication: "To the extent possible under law, the author has dedicated all copyright and related and neighboring rights to this software to the public domain worldwide."; fallback: "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted." | The output function of `next()`: its two xor-shift-multiply steps with their constants and the final xor-shift. The state increment (`x += 0x9e3779b97f4a7c15`) is not taken |
 | `models/face_landmarks_detector/face_landmarks_detector.onnx` | MediaPipe Face Landmarker task bundle, float16 v1, member `face_landmarks_detector.tflite` (SHA-256 `c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5`), https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task (no commit: a published file) | Apache-2.0 (Google's model card); text in `models/face_landmarks_detector/LICENSE`, which every package that carries the model also carries; no NOTICE file upstream; the file's own metadata names its author as "MediaPipe" and holds no licence or copyright text | **Modified by Garim**: converted from TFLite to ONNX with tf2onnx 1.17.0 (opset 18); float16 weights stored as float32; the computation and the weights are otherwise Google's (tf2onnx translated and simplified the operations). The conversion is recorded in `models/face_landmarks_detector/MODEL_CARD.md` |
+
+## Bundled at packaging time
+
+Not in this repository. Placed in the macOS bundle by `platform/macos/scripts/bundle-host.sh`; the Windows and Linux packages do not carry it yet (`release.yml`'s TODOs).
+
+| What | Origin | License | Notes |
+| --- | --- | --- | --- |
+| The ONNX Runtime library 1.31.0 (`libonnxruntime.dylib`, `onnxruntime.dll`, `libonnxruntime.so`), unmodified | The NuGet package `microsoft.ml.onnxruntime.1.31.0.nupkg` (SHA-256 `7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b`; `scripts/fetch_onnxruntime.py`). Its source: https://github.com/microsoft/onnxruntime @ tag `v1.31.0` (commit `402979ac1bef89dcd55add41eaa7277c407599eb`) | MIT | The package's `LICENSE` and `ThirdPartyNotices.txt` are copied into the bundle's `Contents/Resources/licenses/onnxruntime/` (ADR-0007) |

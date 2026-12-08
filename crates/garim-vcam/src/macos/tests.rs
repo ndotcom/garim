@@ -1337,7 +1337,11 @@ fn readers_of_a_present_device_are_what_was_read() {
 /// A `Following` as the tests make it: a real registration on the device
 /// list (no device needed), a `Watch` with no device, so nothing ever
 /// writes the count but this helper, and liveness read from `alive`.
-fn following(signals: &Signals, readers: ReaderCount, alive: &Arc<AtomicBool>) -> Following {
+pub(super) fn following(
+    signals: &Signals,
+    readers: ReaderCount,
+    alive: &Arc<AtomicBool>,
+) -> Following {
     signals.set_readers(readers);
     let watch = Arc::new(Watch::new(signals.clone(), None));
     let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
@@ -1395,7 +1399,7 @@ fn scripted(answers: Vec<Answer>) -> (Follow, Arc<Script>) {
     (follow, script)
 }
 
-fn alive(alive: bool) -> Arc<AtomicBool> {
+pub(super) fn alive(alive: bool) -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(alive))
 }
 
@@ -1406,7 +1410,7 @@ fn drain(watch: &Supervisor) {
 }
 
 /// One look on the work queue, as a tick or a notification runs it.
-fn look(watch: &Supervisor) {
+pub(super) fn look(watch: &Supervisor) {
     let shared = &watch.shared;
     shared.work.exec_sync(|| shared.look());
 }
@@ -1634,6 +1638,46 @@ fn dropping_the_watch_right_after_start_is_clean() {
     drop(script);
     assert_eq!(shared.strong_count(), 0);
     assert_eq!(Arc::strong_count(&device), 1, "the Following was dropped");
+}
+
+/// What the watch's look hook heard, in order.
+fn hooked(watch: &Supervisor) -> Arc<Mutex<Vec<bool>>> {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let for_hook = Arc::clone(&heard);
+    watch.on_look(Box::new(move |present| {
+        for_hook.lock().unwrap().push(present);
+    }));
+    heard
+}
+
+#[test]
+fn the_watch_tells_its_hook_after_each_look() {
+    let device = alive(true);
+    let (follow, _script) = scripted(vec![Answer::Device(
+        ReaderCount::Known(1),
+        Arc::clone(&device),
+    )]);
+    // Built without `start`, so no look and no tick runs but the test's.
+    let watch = Supervisor {
+        shared: Arc::new(Shared::new(follow)),
+    };
+    let heard = hooked(&watch);
+    drain(&watch);
+    assert_eq!(*heard.lock().unwrap(), [] as [bool; 0], "no look yet");
+    look(&watch);
+    assert_eq!(*heard.lock().unwrap(), [true]);
+    device.store(false, Ordering::Release);
+    look(&watch);
+    assert_eq!(*heard.lock().unwrap(), [true, false]);
+}
+
+#[test]
+fn a_hook_set_after_the_first_look_hears_it_at_once() {
+    let (watch, _) = started(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    let heard = hooked(&watch);
+    drain(&watch);
+    // A tick may have looked again meanwhile; the first word is the at-once one.
+    assert_eq!(heard.lock().unwrap().first(), Some(&true));
 }
 
 /// When the watch's last look completed.

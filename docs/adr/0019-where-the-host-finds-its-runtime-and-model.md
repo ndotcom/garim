@@ -134,6 +134,37 @@ check and build the landmark model (only the self-check builds it) and
 changes the packaging with it; the second makes the loop use it. No
 release is cut between the two.
 
+## Amendment, 2026-12-08: where the Windows library's own imports are searched
+
+The host finds the ONNX Runtime library at the place this ADR fixes. The
+library in turn imports Microsoft's C++ runtime (`msvcp140.dll`,
+`msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), which Garim
+does not ship (maintainer, 2026-12-08: the installer checks that it is
+installed). By the standard search order Windows would look for those also
+in the current directory and on `PATH`, so a file of that name planted
+there would run inside Garim. The host therefore loads the library with its
+imports searched only beside it and in the system directory, and removes
+the current directory from the process's search (ADR-0018's and ADR-0007's
+amendments of this day).
+
+Measured in the Windows guest on 2026-12-08 (ONNX Runtime 1.31.0,
+win-arm64, CPU provider, Process Monitor 4.13): after its own load the
+library loads one library by name, `DXCore.dll`, looked up directly in the
+system directory; system libraries it calls bring in a few more, each
+looked for in the program's directory and then found in the system
+directory; creating a session and one run load nothing; nothing was
+searched in the current directory or on `PATH`. Not measured: provider
+libraries (Garim requests the CPU provider only), and a machine whose
+system directory lacks the runtime.
+
+What remains, stated: a module that was loaded into the process earlier (a
+graphics driver, an input method, a camera vendor's component) and brought
+its own `msvcp140.dll` is what ONNX Runtime binds to, whatever the flags;
+the process-wide call would not prevent that either. Loading the runtime
+before the window exists would close most of it and is not done in 0.1.0.
+A machine whose only copy of the runtime is on `PATH` no longer runs
+Garim's inference; the installer's check names the missing runtime.
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:

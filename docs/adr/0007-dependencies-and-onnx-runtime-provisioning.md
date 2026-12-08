@@ -444,3 +444,26 @@ Signal, OBS and Firefox open the same settings pages by address.
   the details are in the macOS lane's design. Self-approved by the
   coordinator under the maintainer's delegation of 2026-12-02 and listed
   for the maintainer.
+
+## Amendment, 2026-12-08: a hook runs before the library is loaded (Windows import search)
+
+"The code loads the library only through `ort::init_from` with an absolute
+path" stays true of `ort`, with one step before it. The one initialising
+function in `garim-vision` takes a hook, a plain function pointer
+(`onnx_runtime_before_load`; `onnx_runtime` passes one that does nothing).
+After the function's own checks (both telemetry switches read `1`, the path
+is absolute, the file exists) and immediately before `ort::init_from`, it
+calls the hook with the same path. A hook that fails is
+`RuntimeError::BeforeLoad`: `ort` is not called, nothing is loaded, and the
+output stays neutral as for any `RuntimeError`.
+
+On Windows the host passes `harden`'s function, which loads the library
+itself once with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+LOAD_LIBRARY_SEARCH_SYSTEM32` and keeps the handle, so `ort::init_from`
+receives a module that is already loaded and whose imports were searched
+only beside it and in the system directory (ADR-0018's and ADR-0019's
+amendments of this day; the `unsafe` exception is `rust.md`'s, approved by
+the maintainer on 2026-12-08). On other systems the hook does nothing.
+`garim-vision` itself stays free of platform code and of `unsafe`. The
+library is still loaded only when both switches are set: the hook runs
+after that check, inside the same lock.
