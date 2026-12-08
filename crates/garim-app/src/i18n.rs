@@ -1073,12 +1073,19 @@ mod tests {
 
     /// The Windows installer's sentences, read only when the installer is
     /// built (`platform/windows/scripts/installer_messages.ps1`, which also
-    /// refuses anything but one-line messages); the app never shows them,
+    /// refuses anything but one-line messages, and any placeable except
+    /// one `{ $names }` in `installer-in-use-named` and
+    /// `installer-in-use-named-more`); the app never shows them,
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 8] = [
-        "installer-in-use",
+    const INSTALLER_IDS: [&str; 13] = [
+        "installer-no-close-applications",
+        "installer-in-use-garim",
+        "installer-in-use-named",
+        "installer-in-use-named-more",
+        "installer-in-use-other-account",
+        "installer-in-use-generic",
         "installer-downgrade",
         "installer-wrong-directory",
         "installer-directory-not-safe",

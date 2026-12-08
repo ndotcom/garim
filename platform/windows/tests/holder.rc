@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The version resource of the test holder (holder.cpp). Restart Manager
+// names a program by this description; GARIM_HOLDER_BLANK gives the
+// variant whose description is one space, which the installer must not
+// show as a name.
+
+#include <winver.h>
+
+#ifdef GARIM_HOLDER_BLANK
+#define GARIM_HOLDER_DESCRIPTION " "
+#else
+#define GARIM_HOLDER_DESCRIPTION "Garim Test Holder"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0, 0, 0, 0
+PRODUCTVERSION 0, 0, 0, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", GARIM_HOLDER_DESCRIPTION
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

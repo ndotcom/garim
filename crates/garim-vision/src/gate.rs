@@ -25,6 +25,12 @@
 //!   mouth corners are guessed by both models, which raises the error.
 //! - A still face whose smaller eye distance lies between 16 and 17.94 px
 //!   keeps a mask it has and never starts one.
+//! - A real face whose detector's score stays between 0.6 and 0.84 keeps
+//!   a mask it has and does not start one: it is blurred, or the picture
+//!   stands. Large, near faces can score lower than small ones
+//!   (`tests/detector.rs` records a 400 px face at 0.81); in the
+//!   measurement of 2026-12-08 at most four of 92 starts on detections
+//!   wider than 120 px scored below 0.84.
 //! - A face whose pose reads beyond 38.44 degrees starts no mask and beyond
 //!   45 keeps none; of the frames masked under turn bounds of 55 / 48.44
 //!   between 38 and 55 degrees of read yaw, about half lose the mask.
@@ -94,9 +100,10 @@ pub struct Readiness {
 /// between the eye corners); the smaller of the detector's and the
 /// landmarks' eye distances at least 16 px (the size floor); the
 /// five-point error at most 0.4845; the yaw against the ray at most 45
-/// degrees either way. `ready_to_start` needs `ready` and, stricter: the
-/// pose's eye distance at least 13.5 px, the smaller eye distance at least
-/// 17.94 px, the error at most 0.283 and the yaw at most 38.44 degrees.
+/// degrees either way. `ready_to_start` needs `ready` and, stricter: a
+/// detector's score of at least 0.84, the pose's eye distance at least
+/// 13.5 px, the smaller eye distance at least 17.94 px, the error at most
+/// 0.283 and the yaw at most 38.44 degrees.
 ///
 /// A measure that cannot be had, or is not finite, fails its term: every
 /// comparison is written `matches!(m, Some(v) if v.is_finite() && ...)`.
@@ -139,8 +146,8 @@ pub(crate) struct Measures {
 }
 
 /// The gate's form on its measures: keep = score, pose, n >= `N_FLOOR`,
-/// error <= `FM_KEEP`, |yaw| <= `YAW_KEEP`; start = keep and the stricter
-/// bounds.
+/// error <= `FM_KEEP`, |yaw| <= `YAW_KEEP`; start = keep, score >=
+/// `SCORE_START` and the stricter bounds.
 pub(crate) fn verdict(m: Measures) -> Readiness {
     let yaw = m.yaw.map(f32::abs);
     let ready = at_least(m.score, SCORE_MIN)
@@ -149,6 +156,7 @@ pub(crate) fn verdict(m: Measures) -> Readiness {
         && at_most(m.error, FM_KEEP)
         && at_most(yaw, YAW_KEEP);
     let ready_to_start = ready
+        && at_least(m.score, SCORE_START)
         && at_least(m.pose_eye_distance, EYE_START)
         && at_least(m.smaller_eye_distance, N_START)
         && at_most(m.error, FM_START)
@@ -172,12 +180,22 @@ fn at_most(measure: Option<f32>, bound: f32) -> bool {
 // summarised in ADR-0004's amendment), named (a) to (g) below, applied to
 // the product's own measures on the in-sample clips. Each other bound's doc
 // says where it came from. The two turn bounds are set where the pose
-// could no longer be trusted on recorded faces. The values are to be
-// recorded in ADR-0025; until it exists they are in ADR-0004's amendment.
+// could no longer be trusted on recorded faces. The values are recorded in
+// ADR-0004's amendments (the gate's values, and the start score of
+// 2026-12-08), to which ADR-0025 points.
 
-/// The detector's score a face needs (part of the gate's base from the
-/// first form of the rules; not refitted by them).
+/// Keep: the detector's score a face needs for its mask to STAY (part of
+/// the gate's base from the first form of the rules; not refitted by
+/// them).
 pub(crate) const SCORE_MIN: f32 = 0.6;
+/// Start: the detector's score a face needs for a mask to START. With one
+/// bound of 0.6 for keeping and starting, a mask started on detections
+/// that were not faces (a toy helmet, a deeply bowed head, a dark shape
+/// behind a person). 0.84 is the lowest of the measured candidates at or
+/// above which none of the looked-at non-face detections could start
+/// (their highest start-eligible scores: 0.816, 0.798, 0.601, 0.824).
+/// Measured 2026-12-08; ADR-0004's amendment of that day.
+pub(crate) const SCORE_START: f32 = 0.84;
 /// Keep: the largest five-point error. Rule (a): the smallest error among
 /// refused frames turned no more than 55 degrees (the turn bound of that
 /// measurement), less the largest per-size

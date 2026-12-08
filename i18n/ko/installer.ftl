@@ -1,11 +1,22 @@
 # The sentences of Garim's Windows installer (see en/installer.ftl): one
-# line each, no placeable, no attribute, no percent sign. The app is
+# line each, no attribute, no percent sign, no placeable except { $names }
+# once in installer-in-use-named and installer-in-use-named-more. The app is
 # "가림"; "Garim Camera" stays in Latin letters; "Garim" in Latin letters
 # only where a sentence names the folder or the Start-menu entry as the
 # system writes it.
 
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-in-use = 가림이나 Garim Camera를 쓰는 앱이 열려 있어요. 닫은 뒤에 다시 시도해 주세요. 다른 계정에서 가림이 실행 중일 수도 있어요.
+installer-no-close-applications = 가림 설치 프로그램은 다른 프로그램을 닫지 않아요. 프로그램을 닫게 하는 옵션(/CLOSEAPPLICATIONS)이나 설정 파일 없이 다시 실행해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-garim = 가림이 열려 있어요. 트레이 아이콘에서 가림을 종료한 뒤에 다시 시도해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-named = Garim Camera를 쓰고 있는 프로그램: { $names }. 각 프로그램의 창을 모두 닫은 뒤에 다시 시도해 주세요. 이 안내가 다시 나오면 1분쯤 기다렸다가 다시 시도해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-named-more = Garim Camera를 쓰고 있는 프로그램: { $names } 등. 각 프로그램의 창을 모두 닫은 뒤에 다시 시도해 주세요. 이 안내가 다시 나오면 1분쯤 기다렸다가 다시 시도해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-other-account = 다른 계정의 프로그램이 Garim Camera를 쓰고 있어요. 그 계정에서 로그아웃하거나, 그 계정의 브라우저와 회의 앱을 닫은 뒤에 다시 시도해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-in-use-generic = 가림이나, 열린 뒤에 카메라를 쓴 적이 있는 앱(브라우저나 회의 앱)이 아직 열려 있어요. 창을 모두 닫은 뒤에 다시 시도해 주세요. 이 안내가 다시 나오면 1분쯤 기다렸다가 다시 시도해 주세요. 다른 계정에서 가림이 실행 중일 수도 있어요.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-downgrade = 더 새로운 버전의 가림이 이미 설치되어 있어요. 이 버전을 설치하려면 먼저 그 버전을 제거해 주세요.
 # draft (Windows installer): not yet confirmed by the maintainer

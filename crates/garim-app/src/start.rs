@@ -79,14 +79,49 @@ pub struct UsageError {
 /// Installs the stderr logger, at level INFO, without colour and without a
 /// writer thread. Reads no environment variable of its own; the `fmt` layer
 /// of `tracing-subscriber` reads `NO_COLOR`, after `main` has set the ONNX
-/// Runtime switches. A second call changes nothing.
+/// Runtime switches. A second call changes nothing. Drops every event of
+/// the HTTP client and TLS (`updater::QUIET_LOG_TARGETS`) and of their
+/// modules: they log error texts, which this log never carries.
 pub fn logging() {
+    use tracing_subscriber::util::SubscriberInitExt as _;
     // An error means a logger is already installed; that one stays.
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(tracing::Level::INFO)
-        .with_ansi(false)
-        .try_init();
+    let _ = subscriber(std::io::stderr).try_init();
+}
+
+/// The subscriber of [`logging`], writing to `writer`, without colour, at
+/// INFO and above, with the quiet targets dropped.
+fn subscriber<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt as _;
+    // The filter is global and is asked when the logger is asked whether a
+    // record is enabled: a record bridged from the `log` crate is asked
+    // about with its own target, so it is refused there and never becomes
+    // an event (whose target would be the generic "log"). The level hint
+    // keeps dependencies' DEBUG and TRACE records from being asked about at
+    // all.
+    let filter = tracing_subscriber::filter::filter_fn(|meta| shown(meta.level(), meta.target()))
+        .with_max_level_hint(tracing::level_filters::LevelFilter::INFO);
+    tracing_subscriber::registry().with(filter).with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .with_ansi(false),
+    )
+}
+
+/// Whether the log shows an event: at INFO or above, and not of a quiet target.
+fn shown(level: &tracing::Level, target: &str) -> bool {
+    *level <= tracing::Level::INFO && !quiet(target)
+}
+
+/// Whether `target` is one of `updater::QUIET_LOG_TARGETS` or a module under one.
+fn quiet(target: &str) -> bool {
+    crate::updater::QUIET_LOG_TARGETS.iter().any(|name| {
+        target
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
 }
 
 /// Logs each step of `hardened`: `info` for one done or skipped, `warn`
@@ -422,6 +457,9 @@ fn self_check_exit(models: Result<(), StageError>, hardened: &Report) -> ExitCod
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    use tracing::Level;
+    use tracing::level_filters::LevelFilter;
 
     use super::*;
     use crate::harden::{Outcome, Step};
@@ -1321,5 +1359,176 @@ mod tests {
         assert_eq!(code, ExitCode::from(OPENED));
         assert_eq!(second, Some(Some(Refusal::Held)));
         assert!(instance::acquire(Some(&dir), 1, &mut || {}).is_ok());
+    }
+
+    // The library names below are built from `updater::QUIET_LOG_TARGETS`
+    // or quoted exactly: the repository's source scan reads test lines too
+    // and exempts only the exact quoted names.
+
+    #[test]
+    fn the_quiet_targets_and_their_modules_are_dropped() {
+        let targets = crate::updater::QUIET_LOG_TARGETS;
+        for name in ["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"] {
+            assert!(targets.contains(&name), "{name}");
+        }
+        for name in targets {
+            assert!(quiet(name), "{name}");
+            assert!(quiet(&format!("{name}::client")), "{name}");
+            assert!(!shown(&Level::ERROR, name), "{name}");
+        }
+    }
+
+    /// A name that only begins like a quiet target is another crate; one
+    /// listed target, `ureq_proto`, begins like another, `ureq`.
+    #[test]
+    fn a_name_that_only_begins_like_a_quiet_target_is_shown() {
+        for name in crate::updater::QUIET_LOG_TARGETS {
+            let other = format!("{name}x");
+            assert!(!quiet(&other), "{other}");
+            assert!(shown(&Level::ERROR, &other), "{other}");
+        }
+    }
+
+    #[test]
+    fn garims_own_events_are_shown_at_info_and_not_below() {
+        assert!(shown(&Level::INFO, "garim_app::keeper"));
+        assert!(shown(&Level::WARN, "garim_app"));
+        assert!(!shown(&Level::DEBUG, "garim_app"));
+    }
+
+    /// A writer that keeps what the subscriber writes, shared with the test.
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Kept {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Covers events of tracing's own macros, and that the lines carry no
+    /// colour; records bridged from the `log` crate are covered by the two
+    /// `a_bridged_log_record_of_a_quiet_target_*` tests.
+    #[test]
+    fn an_event_of_a_quiet_target_does_not_reach_the_writer() {
+        let kept = Kept::default();
+        let writer = kept.clone();
+        tracing::subscriber::with_default(subscriber(move || writer.clone()), || {
+            tracing::error!(target: "rustls", "quiet-x");
+            tracing::info!(target: "garim_app", "shown-y");
+        });
+        let text = kept.text();
+        assert!(text.contains("shown-y"), "{text}");
+        assert!(!text.contains("quiet-x"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+
+    /// The generic callsite a bridged record becomes an event on, as
+    /// tracing-log's `loglevel_to_cs`: target "log", one field "message".
+    struct Bridge;
+
+    static BRIDGE: Bridge = Bridge;
+
+    static BRIDGE_METADATA: tracing::Metadata<'static> = tracing::Metadata::new(
+        "log event",
+        "log",
+        Level::ERROR,
+        None,
+        None,
+        None,
+        tracing::field::FieldSet::new(&["message"], tracing::callsite::Identifier(&BRIDGE)),
+        tracing::metadata::Kind::EVENT,
+    );
+
+    impl tracing::callsite::Callsite for Bridge {
+        fn set_interest(&self, _: tracing::subscriber::Interest) {}
+
+        fn metadata(&self) -> &tracing::Metadata<'_> {
+            &BRIDGE_METADATA
+        }
+    }
+
+    /// A module under each quiet target, as a bridged record names it.
+    fn quiet_modules() -> Vec<String> {
+        crate::updater::QUIET_LOG_TARGETS
+            .iter()
+            .map(|name| format!("{name}::client"))
+            .collect()
+    }
+
+    /// Asks `dispatch` whether a bridged record of `target` at ERROR is
+    /// enabled, with the metadata tracing-log 0.2's `as_trace` builds.
+    fn bridged_enabled(dispatch: &tracing::Dispatch, target: &str) -> bool {
+        let asked = tracing::Metadata::new(
+            "log record",
+            target,
+            Level::ERROR,
+            None,
+            None,
+            None,
+            tracing::field::FieldSet::new(&["message"], tracing::callsite::Identifier(&BRIDGE)),
+            tracing::metadata::Kind::EVENT,
+        );
+        dispatch.enabled(&asked)
+    }
+
+    #[test]
+    fn a_bridged_log_record_of_a_quiet_target_is_not_enabled() {
+        let dispatch = tracing::Dispatch::new(subscriber(std::io::sink));
+        for target in quiet_modules() {
+            assert!(!bridged_enabled(&dispatch, &target), "{target}");
+        }
+        assert!(bridged_enabled(&dispatch, "garim_app::keeper"));
+    }
+
+    /// Makes the calls tracing-log 0.2's `LogTracer::log` and
+    /// `dispatch_record` make for one record: `enabled` with the record's
+    /// own target, twice, and only when both say yes an event on the
+    /// generic callsite.
+    #[test]
+    fn a_bridged_log_record_of_a_quiet_target_does_not_reach_the_writer() {
+        let kept = Kept::default();
+        let writer = kept.clone();
+        let dispatch = tracing::Dispatch::new(subscriber(move || writer.clone()));
+        let bridged = |target: &str| {
+            if bridged_enabled(&dispatch, target) && bridged_enabled(&dispatch, target) {
+                let fields = BRIDGE_METADATA.fields();
+                let message = fields.field("message").unwrap();
+                let values = [(&message, Some(&target as &dyn tracing::Value))];
+                dispatch.event(&tracing::Event::new(
+                    &BRIDGE_METADATA,
+                    &fields.value_set(&values),
+                ));
+            }
+        };
+        let quiet = quiet_modules();
+        for target in &quiet {
+            bridged(target);
+        }
+        bridged("garim_app::keeper");
+        let text = kept.text();
+        assert!(text.contains("garim_app::keeper"), "{text}");
+        for target in &quiet {
+            assert!(!text.contains(target.as_str()), "{target}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_log_asks_for_nothing_below_info() {
+        assert_eq!(
+            tracing::Subscriber::max_level_hint(&subscriber(std::io::sink)),
+            Some(LevelFilter::INFO)
+        );
     }
 }
