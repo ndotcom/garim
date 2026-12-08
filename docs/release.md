@@ -30,6 +30,14 @@ Windows rows and the published-file check land.
 - The secret `GARIM_UPDATE_KEY` in that environment, made as ADR-0026
   says, with `-W` (no password): the job cannot answer a prompt.
 
+As set on 2026-12-09 (on the maintainer's word, by the coordinator with
+the maintainer's `gh` log-in): the environment with one tag rule `v*` and
+no administrator bypass; two tag rulesets on `v*`: creation by a
+repository admin only, and update and deletion by nobody; key 1 (id
+ADA9FF19B9F20B0E) in the environment's secret, its file removed. Key 2
+(id F436E4646D6BC866) is the maintainer's, kept on their Mac behind their
+password; it has signed nothing yet, so it is unproven until used.
+
 ## A tag's run
 
 `tag check` stops everything when the tag is not `v<workspace version>`.
