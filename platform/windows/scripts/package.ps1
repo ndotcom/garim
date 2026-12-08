@@ -20,8 +20,11 @@
 # Steps, each a function below:
 # 1. the list of what is installed, read from the repository and the inputs
 #    (Get-StageList); a missing file is an error naming it;
-# 2. the host's, onnxruntime.dll's and the filters' static and delay-loaded
-#    imports are staged beside the host or on a list of Windows' own; only
+# 2. the repository's scripts\check_no_vc_runtime.ps1 (PowerShell 7) proves
+#    that the host imports no Visual C++ runtime, with onnxruntime.dll as the
+#    control that does (Assert-HostRuntimeStatic); the host's,
+#    onnxruntime.dll's and the filters' static and delay-loaded imports are
+#    staged beside the host or on a list of Windows' own; only
 #    onnxruntime.dll may import the Microsoft C++ runtime, which is not
 #    staged: the installer requires it to be installed (Assert-Imports);
 # 3. the runtime version the installer requires: the linker version of
@@ -57,7 +60,11 @@ $ErrorActionPreference = 'Stop'
 # library loaded at run time or reached through COM is not seen, so this is
 # not the guarantee, which stays with the workspace's lint and dependency
 # checks. A new name is added only after someone has looked at what the
-# import is for.
+# import is for. The api-ms-win-crt-* entries were measured for
+# onnxruntime.dll and for a host that linked the C runtime dynamically; a
+# host linked with the static runtime should use none of them. Assert-Imports
+# prints which names of this list each binary used, so the list can be
+# narrowed from a real run's output.
 $WindowsDlls = @(
     # The host.
     'kernel32.dll', 'shell32.dll', 'ole32.dll', 'user32.dll', 'advapi32.dll', 'gdi32.dll',
@@ -306,7 +313,9 @@ function Get-ImportRule([string]$Destination) {
 
 # Step 2's rule for one binary: the imported modules that are neither
 # staged beside the program nor on the list of Windows' own, by $Rule:
-# - 'host': no C++ runtime at all (it links the C runtime statically);
+# - 'host': no rule of its own; a runtime DLL is neither staged nor on the
+#   list, so it is an offender like any other name (why the host must not
+#   import one is scripts\check_no_vc_runtime.ps1's check, run before this);
 # - 'onnxruntime': the installed Microsoft C++ runtime's four DLLs are
 #   allowed, and no other runtime name;
 # - 'filter': loaded into other programs' processes, so nothing is
@@ -323,11 +332,8 @@ function Get-ImportOffenders([string[]]$Imports, [string[]]$Staged, [string]$Rul
         $isRuntime = $name -like 'vcruntime*' -or $name -like 'msvcp*'
         if ($Rule -eq 'filter') {
             if ($isRuntime -or $name -like 'api-ms-win-crt-*') { $offenders.Add($shown); continue }
-        } elseif ($isRuntime) {
-            if ($Rule -eq 'onnxruntime' -and $InstalledRuntimeDlls -contains $name) { continue }
-            if ($Rule -eq 'host') {
-                $offenders.Add("$shown (the host must be built with the static C runtime (+crt-static))"); continue
-            }
+        } elseif ($Rule -eq 'onnxruntime' -and $isRuntime) {
+            if ($InstalledRuntimeDlls -contains $name) { continue }
             $offenders.Add($shown); continue
         } elseif ($stagedNames -contains $name) { continue }
         if ($windows -contains $name) { continue }
@@ -386,7 +392,36 @@ function Find-Dumpbin {
     return $found[0]
 }
 
-# Step 2.
+# The names of the Windows list that $Imports uses, lower-cased, in the
+# list's order: what a real run prints so the list can be narrowed.
+function Get-UsedWindowsNames([string[]]$Imports) {
+    $imported = @($Imports | ForEach-Object { $_.Trim().ToLowerInvariant() })
+    $used = @($WindowsDlls | Where-Object { $imported -contains $_.ToLowerInvariant() } | ForEach-Object { $_.ToLowerInvariant() })
+    return , $used
+}
+
+# The PowerShell 7 executable: the running one when this script runs under
+# PowerShell 7, else pwsh from the PATH.
+function Find-Pwsh {
+    if ($PSVersionTable.PSVersion.Major -ge 7) { return (Get-Process -Id $PID).Path }
+    $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($pwsh) { return $pwsh.Source }
+    throw 'packaging needs PowerShell 7 (pwsh) to run scripts\check_no_vc_runtime.ps1 on the host; install PowerShell 7'
+}
+
+# Step 2, first part: the repository's own check that the host imports no
+# Visual C++ runtime, with onnxruntime.dll as the control that does. That
+# script holds the matcher; this one only runs it.
+function Assert-HostRuntimeStatic([string]$Repository, [string]$HostFile, [string]$OnnxRuntimeDll) {
+    $pwsh = Find-Pwsh
+    $check = Join-Path $Repository 'scripts\check_no_vc_runtime.ps1'
+    $output = @(& $pwsh -NoProfile -File $check $HostFile -MustImport $OnnxRuntimeDll)
+    $exit = $LASTEXITCODE
+    $output | Write-Output
+    if ($exit -ne 0) { throw "scripts\check_no_vc_runtime.ps1 failed on the host (exit $exit)" }
+}
+
+# Step 2, second part.
 function Assert-Imports($StageList) {
     $dumpbin = Find-Dumpbin
     $besideHost = Get-NamesBesideHost $StageList
@@ -395,6 +430,7 @@ function Assert-Imports($StageList) {
         $imports = Get-Imports $dumpbin $entry.Source
         $offenders = Get-ImportOffenders $imports $besideHost (Get-ImportRule $entry.Destination)
         Write-Output "imports of $($entry.Destination): $($imports -join ', ')"
+        Write-Output "  Windows list names used by $($entry.Destination): $((Get-UsedWindowsNames $imports) -join ', ')"
         if ($offenders.Count -gt 0) { $failed += "$($entry.Destination) imports $($offenders -join ', ')" }
     }
     if ($failed.Count -gt 0) { throw "imports outside the installation and the lists of Windows' own: $($failed -join '; ')" }
@@ -459,6 +495,7 @@ function Invoke-Package {
     }
 
     $stageList = Get-StageList $repository $Arch $hostFile $runtimeDir $filtersDir $innoLicence
+    Assert-HostRuntimeStatic $repository $hostFile (Join-Path $runtimeDir 'onnxruntime.dll')
     Assert-Imports $stageList
     $runtimeMin = Get-RuntimeMin (Join-Path $runtimeDir 'onnxruntime.dll')
     Write-Output "required runtime: $runtimeMin (the linker that built onnxruntime.dll)"

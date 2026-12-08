@@ -788,11 +788,16 @@ Two scripts prepare Garim's installer; neither builds anything.
   statically, and `onnxruntime.dll` needs the Microsoft C++ runtime
   installed on the machine, which the installer is to check. Relative
   paths are taken from PowerShell's current location.
-  It checks with `dumpbin` that every static and delay-loaded import of the
-  host, `onnxruntime.dll` and the filters is staged beside the host or on a
-  short measured list of Windows' own; that the host and the filters import
-  no C++ runtime; and that `onnxruntime.dll` imports none but the installed
-  runtime's `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and
+  It runs the repository's `scripts/check_no_vc_runtime.ps1` on the host
+  (under PowerShell 7, which packaging therefore needs, `-NoCompile` or
+  not), which proves with `dumpbin` that the host imports no Visual C++
+  runtime DLL, with `onnxruntime.dll` as the control that does.
+  It then checks with `dumpbin` that every static and delay-loaded import of
+  the host, `onnxruntime.dll` and the filters is staged beside the host or
+  on a short measured list of Windows' own, printing which names of that
+  list each binary used; that the filters import no C++ runtime; and that
+  `onnxruntime.dll` imports none but the installed runtime's
+  `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and
   `msvcp140_1.dll`. That check is a tripwire, not the guarantee: a library
   loaded at run time or reached through COM is not seen; what the code may
   use is held by the workspace's lint and dependency checks. The runtime

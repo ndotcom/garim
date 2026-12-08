@@ -389,12 +389,14 @@ Test-Case 'imports_outside_the_stage_and_windows_fail' {
 }
 
 Test-Case 'a_host_importing_the_runtime_fails' {
-    $offenders = Get-ImportOffenders @('KERNEL32.dll', 'VCRUNTIME140.dll') @('onnxruntime.dll') 'host'
-    Assert-Equal 1 $offenders.Count "offenders: $($offenders -join ', ')"
-    Assert-True ($offenders[0].StartsWith('VCRUNTIME140.dll')) $offenders[0]
-    Assert-True ($offenders[0].Contains('the host must be built with the static C runtime (+crt-static)')) $offenders[0]
-    $msvcp = Get-ImportOffenders @('MSVCP140.dll') @() 'host'
-    Assert-Equal 1 $msvcp.Count 'an MSVCP import'
+    $offenders = Get-ImportOffenders @('KERNEL32.dll', 'VCRUNTIME140.dll', 'MSVCP140.dll') @('onnxruntime.dll') 'host'
+    Assert-Equal 'VCRUNTIME140.dll,MSVCP140.dll' ($offenders -join ',') 'offenders'
+}
+
+Test-Case 'the_windows_names_used_are_listed' {
+    $used = Get-UsedWindowsNames @('KERNEL32.dll', 'onnxruntime.dll', 'API-MS-WIN-CRT-HEAP-L1-1-0.dll', 'unknown.dll')
+    Assert-Equal 'kernel32.dll,api-ms-win-crt-heap-l1-1-0.dll' ($used -join ',') 'used names'
+    Assert-Equal '' ((Get-UsedWindowsNames @('onnxruntime.dll')) -join ',') 'none used'
 }
 
 Test-Case 'onnxruntime_may_import_only_the_installed_runtime' {
