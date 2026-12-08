@@ -67,6 +67,16 @@ pub enum RuntimeError {
     /// The library loaded but the environment could not be built.
     #[error("could not build the ONNX Runtime environment")]
     Environment(#[source] ort::Error),
+    /// The caller's [`BeforeLoad`] hook failed; the library was not loaded.
+    /// The message names no path: the path is a field for the caller.
+    #[error("the step before loading ONNX Runtime failed")]
+    BeforeLoad {
+        /// The path the library was about to be loaded from.
+        path: PathBuf,
+        /// What the hook reported.
+        #[source]
+        source: std::io::Error,
+    },
     /// A telemetry switch is not set to exactly `1`; the library was not
     /// loaded.
     #[error("environment variable {variable} must be exactly `1` before ONNX Runtime is loaded")]
@@ -106,11 +116,52 @@ static INITIALISING: Mutex<()> = Mutex::new(());
 /// A library that loads but misbehaves can panic inside `ort`; the caller's
 /// thread boundary catches that (track A2).
 pub fn onnx_runtime(library: &Path) -> Result<&'static OnnxRuntime, RuntimeError> {
-    onnx_runtime_with(library, std::env::var_os)
+    onnx_runtime_with(library, std::env::var_os, no_hook)
 }
 
-/// [`onnx_runtime`] with the environment read through `lookup`, so the
-/// switch check can be tested without changing the process environment.
+/// What [`onnx_runtime_before_load`] calls with the library's path just
+/// before the library is loaded.
+///
+/// It exists so that the host can prepare the load in a way only it may:
+/// on Windows, `garim-app` narrows where the library's own imports are
+/// searched before the library is loaded. This crate stays free of platform
+/// code; it only guarantees when the hook runs. A plain function pointer:
+/// it holds no state and is called at most once per attempt.
+pub type BeforeLoad = fn(&Path) -> std::io::Result<()>;
+
+/// [`onnx_runtime`], with `before_load` called on `library` immediately
+/// before the library is loaded.
+///
+/// `before_load` runs under the same initialising lock, after the stored
+/// runtime is checked for and after the telemetry switches, the absolute
+/// path and the file's existence are checked, with the very `&Path` the
+/// library is then loaded from. It is not called when one of those checks
+/// fails, nor when a runtime is already built (that one is returned).
+///
+/// # Errors
+///
+/// As [`onnx_runtime`], and [`RuntimeError::BeforeLoad`] when `before_load`
+/// returns an error: the library is then not loaded, nothing is stored, and
+/// a later call tries again (and calls the hook again).
+///
+/// # Panics
+///
+/// As [`onnx_runtime`]; a panic in `before_load` reaches the caller.
+pub fn onnx_runtime_before_load(
+    library: &Path,
+    before_load: BeforeLoad,
+) -> Result<&'static OnnxRuntime, RuntimeError> {
+    onnx_runtime_with(library, std::env::var_os, before_load)
+}
+
+/// The hook of [`onnx_runtime`], which has nothing to prepare.
+fn no_hook(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// [`onnx_runtime_before_load`] with the environment read through `lookup`,
+/// so the switch check can be tested without changing the process
+/// environment.
 #[expect(
     clippy::disallowed_methods,
     reason = "the one function that may initialise ONNX Runtime (ADR-0007)"
@@ -118,6 +169,7 @@ pub fn onnx_runtime(library: &Path) -> Result<&'static OnnxRuntime, RuntimeError
 fn onnx_runtime_with(
     library: &Path,
     lookup: impl Fn(&'static str) -> Option<OsString>,
+    before_load: BeforeLoad,
 ) -> Result<&'static OnnxRuntime, RuntimeError> {
     let _guard = INITIALISING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(runtime) = RUNTIME.get() {
@@ -134,6 +186,10 @@ fn onnx_runtime_with(
     if !library.is_file() {
         return Err(RuntimeError::Missing(library.to_path_buf()));
     }
+    before_load(library).map_err(|source| RuntimeError::BeforeLoad {
+        path: library.to_path_buf(),
+        source,
+    })?;
     let environment = ort::init_from(library)
         .map_err(|source| RuntimeError::Load {
             path: library.to_path_buf(),
@@ -188,7 +244,7 @@ mod tests {
     #[test]
     fn a_missing_switch_is_refused_before_the_loader() {
         for name in TELEMETRY_SWITCHES {
-            match onnx_runtime_with(&not_a_library(), switches_with(name, None)) {
+            match onnx_runtime_with(&not_a_library(), switches_with(name, None), no_hook) {
                 Err(RuntimeError::TelemetrySwitch { variable }) => assert_eq!(variable, name),
                 other => panic!("{name} missing: expected TelemetrySwitch, got {other:?}"),
             }
@@ -198,7 +254,11 @@ mod tests {
     #[test]
     fn a_missing_switch_is_refused_before_the_path_checks() {
         for name in TELEMETRY_SWITCHES {
-            match onnx_runtime_with(Path::new("libonnxruntime.dylib"), switches_with(name, None)) {
+            match onnx_runtime_with(
+                Path::new("libonnxruntime.dylib"),
+                switches_with(name, None),
+                no_hook,
+            ) {
                 Err(RuntimeError::TelemetrySwitch { variable }) => assert_eq!(variable, name),
                 other => panic!("{name} missing: expected TelemetrySwitch, got {other:?}"),
             }
@@ -209,7 +269,8 @@ mod tests {
     fn only_the_exact_value_1_passes() {
         for name in TELEMETRY_SWITCHES {
             for value in ["", "0", "true", "1 ", " 1", "11"] {
-                match onnx_runtime_with(&not_a_library(), switches_with(name, Some(value))) {
+                match onnx_runtime_with(&not_a_library(), switches_with(name, Some(value)), no_hook)
+                {
                     Err(RuntimeError::TelemetrySwitch { variable }) => assert_eq!(variable, name),
                     other => panic!("{name}={value:?}: expected TelemetrySwitch, got {other:?}"),
                 }
@@ -220,9 +281,103 @@ mod tests {
     #[test]
     fn both_switches_set_reach_the_loader() {
         let library = not_a_library();
-        match onnx_runtime_with(&library, |_| Some(OsString::from("1"))) {
+        match onnx_runtime_with(&library, |_| Some(OsString::from("1")), no_hook) {
             Err(RuntimeError::Load { path, .. }) => assert_eq!(path, library),
             other => panic!("expected Load, got {other:?}"),
         }
+    }
+
+    fn both_switches(_: &'static str) -> Option<OsString> {
+        Some(OsString::from("1"))
+    }
+
+    #[test]
+    fn the_hook_is_not_called_without_both_switches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn hook(_: &Path) -> std::io::Result<()> {
+            CALLED.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        for name in TELEMETRY_SWITCHES {
+            let result = onnx_runtime_with(&not_a_library(), switches_with(name, None), hook);
+            assert!(
+                matches!(result, Err(RuntimeError::TelemetrySwitch { .. })),
+                "{result:?}"
+            );
+        }
+        assert!(!CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_hook_is_not_called_for_a_relative_path() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn hook(_: &Path) -> std::io::Result<()> {
+            CALLED.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        let result = onnx_runtime_with(Path::new("Cargo.toml"), both_switches, hook);
+        assert!(
+            matches!(result, Err(RuntimeError::RelativePath(_))),
+            "{result:?}"
+        );
+        assert!(!CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_hook_is_not_called_for_a_missing_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn hook(_: &Path) -> std::io::Result<()> {
+            CALLED.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-onnxruntime-library");
+        let result = onnx_runtime_with(&missing, both_switches, hook);
+        assert!(
+            matches!(result, Err(RuntimeError::Missing(_))),
+            "{result:?}"
+        );
+        assert!(!CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_hook_receives_the_library_path() {
+        static SEEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+        fn hook(library: &Path) -> std::io::Result<()> {
+            *SEEN.lock().unwrap() = Some(library.to_path_buf());
+            Ok(())
+        }
+        let library = not_a_library();
+        let result = onnx_runtime_with(&library, both_switches, hook);
+        assert!(
+            matches!(result, Err(RuntimeError::Load { .. })),
+            "{result:?}"
+        );
+        assert_eq!(SEEN.lock().unwrap().as_deref(), Some(library.as_path()));
+    }
+
+    #[test]
+    fn a_failed_hook_is_a_before_load_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn hook(_: &Path) -> std::io::Result<()> {
+            CALLED.store(true, Ordering::SeqCst);
+            Err(std::io::Error::from_raw_os_error(126))
+        }
+        let library = not_a_library();
+        match onnx_runtime_with(&library, both_switches, hook) {
+            Err(error @ RuntimeError::BeforeLoad { .. }) => {
+                assert!(!error.to_string().contains(&*library.to_string_lossy()));
+                let RuntimeError::BeforeLoad { path, source } = error else {
+                    unreachable!()
+                };
+                assert_eq!(path, library);
+                assert_eq!(source.raw_os_error(), Some(126));
+            }
+            other => panic!("expected BeforeLoad, got {other:?}"),
+        }
+        assert!(CALLED.load(Ordering::SeqCst));
     }
 }
