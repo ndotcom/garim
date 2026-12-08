@@ -130,7 +130,7 @@ function Get-ReadSample([string]$Key) {
     return "Text of $Key."
 }
 
-# The thirteen messages as fluent lines, joined by $Newline.
+# Every message of the table as fluent lines, joined by $Newline.
 function Get-FluentText([string]$Newline, [string[]]$Skip = @()) {
     $lines = @('# a comment', '')
     foreach ($key in $InstallerMessageNames.Keys) {
@@ -357,7 +357,7 @@ Test-Case 'messages_read_crlf_and_lf_alike' {
     [IO.File]::WriteAllText($crlf, (Get-FluentText "`r`n"), $utf8)
     $fromLf = Read-InstallerMessages (Read-SourceLines $lf) $lf
     $fromCrlf = Read-InstallerMessages (Read-SourceLines $crlf) $crlf
-    Assert-Equal 13 $fromLf.Count 'messages from LF'
+    Assert-Equal $InstallerMessageNames.Count $fromLf.Count 'messages from LF'
     foreach ($key in $InstallerMessageNames.Keys) {
         Assert-Equal $fromLf[$key] $fromCrlf[$key] $key
         Assert-Equal (Get-ReadSample $key) $fromCrlf[$key] "$key from CRLF"
@@ -372,7 +372,7 @@ Test-Case 'messages_read_a_file_that_starts_with_a_byte_order_mark' {
     Assert-Equal 0xEF ([IO.File]::ReadAllBytes($path)[0]) 'the file starts with the mark'
     $messages = Read-InstallerMessages (Read-SourceLines $path) $path
     Assert-Equal 'First.' $messages['installer-downgrade'] 'first message'
-    Assert-Equal 13 $messages.Count 'messages'
+    Assert-Equal $InstallerMessageNames.Count $messages.Count 'messages'
 }
 
 Test-Case 'a_relative_out_lands_under_the_current_location' {
@@ -387,13 +387,13 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_thirteen_messages_each' {
+Test-Case 'the_real_fluent_files_produce_twenty_two_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
         $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 13 $own.Count "$language messages"
+        Assert-Equal 22 $own.Count "$language messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
             Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
         }
@@ -686,7 +686,7 @@ Test-Case 'close_applications_is_the_first_refusal' {
     # whatever the script says, would log and close every holder: refused
     # before anything else is looked at.
     $lines = Read-SourceLines $issPath
-    $start = [Array]::IndexOf($lines, 'function Refusal(var Token: String): String;')
+    $start = [Array]::IndexOf($lines, 'function Refusal(var Token: String; Quiet: Boolean): String;')
     Assert-True ($start -gt 0) 'the function Refusal'
     $tokens = New-Object Collections.Generic.List[string]
     for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) {
@@ -716,10 +716,11 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         if ($hook.Text.Contains('garim-test-')) { $testLines++ }
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
-    foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs') {
+    foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs',
+        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
-    Assert-True ($testLines -ge 3) "the probe, record and own-session lines are found ($testLines lines)"
+    Assert-True ($testLines -ge 7) "the probe, record, own-session, tmp, run-directory and outcome lines are found ($testLines lines)"
 }
 
 Test-Case 'a_hook_region_ends_at_else_as_at_endif' {
@@ -792,14 +793,171 @@ Test-Case 'the_installer_script_asks_for_no_log' {
     }
 }
 
-Test-Case 'the_installer_starts_no_program' {
-    $lines = Get-IssLines
-    foreach ($line in $lines) {
-        Assert-True ($line.Trim() -notmatch '^\[Run\]|^\[UninstallRun\]') "a run section: $line"
-        Assert-True ($line -notmatch 'ShellExec|Exec\(|CreateProcess|WinExec') "a program start: $line"
+# The lines of one function or procedure of garim.iss, trimmed: from its
+# header line, exactly as written, to the first line that is "end;" alone.
+# Returned as one array, so it is assigned before it is filtered.
+function Get-IssFunction([string[]]$Lines, [string]$Header) {
+    $start = [Array]::IndexOf($Lines, $Header)
+    if ($start -lt 0) { throw "garim.iss has no line '$Header'" }
+    $body = New-Object Collections.Generic.List[string]
+    for ($i = $start; $i -lt $Lines.Count; $i++) {
+        $body.Add($Lines[$i].Trim())
+        if ($i -gt $start -and $Lines[$i] -eq 'end;') { break }
     }
-    $addresses = @($lines | ForEach-Object { [regex]::Matches($_, 'https://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    return , $body.ToArray()
+}
+
+# The names of the functions and procedures whose bodies hold a line
+# matching $Pattern (a declaration's own header line not counted).
+function Get-FunctionsWith([string[]]$Lines, [string]$Pattern) {
+    $names = New-Object Collections.Generic.List[string]
+    $current = ''
+    foreach ($line in $Lines) {
+        if ($line -match '^(function|procedure) ([A-Za-z]+)') { $current = $Matches[2]; continue }
+        if ($line -match $Pattern -and $current -and -not $names.Contains($current)) { $names.Add($current) }
+    }
+    return , $names.ToArray()
+}
+
+Test-Case 'setup_contacts_one_address_only' {
+    # ADR-0010's amendment: one request, to Microsoft's address, only from
+    # the button. Any second download path, archive step or shell start
+    # would break it.
+    $lines = Get-IssLines
+    $addresses = @($lines | ForEach-Object { [regex]::Matches($_, '(?i)https?://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
     Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe|https://aka.ms/vc14/vc_redist.x64.exe' ($addresses -join '|') 'addresses'
+    Assert-Equal 1 @($lines | Where-Object { $_.Contains('CreateDownloadPage') }).Count 'CreateDownloadPage'
+    $adds = @($lines | Where-Object { $_ -match '\.Add\(' })
+    Assert-Equal 1 $adds.Count "the download page's Add: $($adds -join ' | ')"
+    Assert-True ($adds[0].Trim() -ceq "DownloadPage.Add(RuntimeUrl, RuntimeFileName, '');") "the one Add takes RuntimeUrl: $($adds[0])"
+    $downloads = @($lines | Where-Object { $_ -match '\.Download\b' })
+    Assert-Equal 1 $downloads.Count "the download page's Download: $($downloads -join ' | ')"
+    Assert-Equal 'DownloadRuntime' ((Get-FunctionsWith $lines '\.Add\(|\.Download\b') -join ',') 'Add and Download only in DownloadRuntime'
+    Assert-Equal 'RuntimeButtonClick' ((Get-FunctionsWith $lines '\bDownloadRuntime\b') -join ',') 'DownloadRuntime called only by the button'
+    # In a release build RuntimeUrl is the address constant.
+    $url = Get-IssFunction $lines 'function RuntimeUrl: String;'
+    $release = @($url | Where-Object { $_ -match ':=' })
+    Assert-True ($release[0] -ceq 'Result := RuntimeAddress;') "RuntimeUrl starts from RuntimeAddress: $($release[0])"
+    foreach ($word in 'DownloadTemporaryFile', 'ExtractArchive', 'CreateExtractionPage', 'ShellExec', 'CopyFileW', 'CopyFile(',
+        'FileCopy(', 'CreateProcess', 'WinExec', 'URLDownload', 'WinHttp', 'InternetOpen') {
+        $hits = @($lines | Where-Object { $_.IndexOf($word, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        Assert-Equal 0 $hits.Count "$word in garim.iss: $($hits -join ' | ')"
+    }
+    foreach ($line in $lines) {
+        Assert-True ($line.Trim() -notmatch '^\[(Run|UninstallRun)\]') "a run section: $line"
+        if ($line -match '^Source: .*Flags: (.*)$') {
+            Assert-True ($Matches[1] -notmatch '\b(external|download|extractarchive)\b') "a [Files] entry that fetches: $line"
+        }
+    }
+}
+
+Test-Case 'the_runtime_installer_is_started_with_exec_from_the_run_directory' {
+    $lines = Get-IssLines
+    $starts = @($lines | Where-Object { $_ -match '\bExec\(' })
+    Assert-Equal 1 $starts.Count "Exec calls: $($starts -join ' | ')"
+    Assert-True ($starts[0].Trim() -ceq "Result := Exec(RunDir + '\' + RuntimeFileName, '/install /passive /norestart', RunDir, SW_SHOW, ewWaitUntilTerminated, ExitCode);") `
+        "the file and the working directory are the run directory: $($starts[0])"
+    Assert-Equal 'RunRuntimeInstaller' ((Get-FunctionsWith $lines '\bExec\(') -join ',') 'Exec only in RunRuntimeInstaller'
+    Assert-Equal 'InstallVerifiedRuntime' ((Get-FunctionsWith $lines '\bRunRuntimeInstaller\(') -join ',') 'RunRuntimeInstaller only after the rule'
+    $install = Get-FunctionsWith $lines '\bInstallVerifiedRuntime\b'
+    Assert-Equal 'RuntimeButtonClick' ($install -join ',') 'InstallVerifiedRuntime only from the button'
+    $press = Get-IssFunction $lines 'procedure RuntimeButtonClick(Sender: TObject);'
+    $guard = @($press | Where-Object { $_.Trim() -eq 'if RunCopyVerified then' })
+    Assert-Equal 1 $guard.Count 'the installer runs only when the copy was verified'
+}
+
+Test-Case 'the_signature_rule_holds_its_four_parts' {
+    $lines = Get-IssLines
+    $text = $lines -join "`n"
+    foreach ($needed in @(
+            # WINTRUST_ACTION_GENERIC_VERIFY_V2 as four little-endian parts.
+            'Action.Part1 := $00AAC56B;', 'Action.Part2 := $11D0CD44;', 'Action.Part3 := $C000C28C;', 'Action.Part4 := $EE95C24F;',
+            'WTD_CACHE_ONLY_URL_RETRIEVAL = $1000;', 'WTD_REVOKE_NONE = 0;', 'WTD_UI_NONE = 2;',
+            'Data.ProviderFlags := WTD_CACHE_ONLY_URL_RETRIEVAL;', 'Data.RevocationChecks := WTD_REVOKE_NONE;',
+            'CERT_CHAIN_POLICY_MICROSOFT_ROOT = 7;', 'MicrosoftApplicationRoot = $00020000;', 'Para.Flags := MicrosoftApplicationRoot;',
+            "MicrosoftSigner = 'Microsoft Corporation';", 'if Name <> MicrosoftSigner then',
+            "ProductNamePrefix = 'Microsoft Visual C++ ';")) {
+        Assert-True (@($lines | Where-Object { $_.Trim() -ceq $needed }).Count -eq 1) "garim.iss lacks: $needed"
+    }
+    $identity = Get-IssFunction $lines 'function IsTheRedistributable(const Path: String): Boolean;'
+    foreach ($needed in @("if Copy(Name, 1, Length(ProductNamePrefix)) <> ProductNamePrefix then",
+            "else if Pos(Lowercase(' Redistributable (' + RuntimeArchName + ')'), Lowercase(Name)) = 0 then",
+            'Result := (Major > RuntimeMinMajor) or ((Major = RuntimeMinMajor) and (Minor >= RuntimeMinMinor));')) {
+        Assert-True ($identity -ccontains $needed) "IsTheRedistributable lacks: $needed"
+    }
+    # Microsoft's test roots are never accepted, and nothing names an issuer.
+    Assert-True ($text.IndexOf('$00010000', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'the test-root flag $00010000'
+    Assert-True ($text -notmatch '(?i)issuer|Code Signing PCA') 'an issuer is named'
+    # The four parts, in this order, all required.
+    $rule = Get-IssFunction $lines 'function RuntimeIsMicrosofts(const Path: String): Boolean;'
+    Assert-Equal 'Result := SignedByMicrosoft(Path);|if Result then|Result := IsTheRedistributable(Path);' `
+        (@($rule | Where-Object { $_ -match '^(Result|if)' }) -join '|') 'the rule'
+    # The state is closed on every path: the close follows the verify's
+    # finally.
+    $signed = Get-IssFunction $lines 'function SignedByMicrosoft(const Path: String): Boolean;'
+    $verify = [Array]::IndexOf($signed, 'Verdict := WinVerifyTrust(INVALID_HANDLE_VALUE, Action, Data);')
+    Assert-True ($verify -gt 0) 'the verify call'
+    Assert-Equal 'try' $signed[$verify + 1] 'a try follows the verify'
+    $finally = [Array]::IndexOf($signed, 'finally', $verify)
+    Assert-True ($finally -gt $verify) 'a finally after the verify'
+    Assert-Equal 'Data.StateAction := WTD_STATEACTION_CLOSE;|WinVerifyTrust(INVALID_HANDLE_VALUE, Action, Data);' `
+        ($signed[($finally + 1)..($finally + 2)] -join '|') 'the close in that finally'
+    Assert-Equal 1 @($lines | Where-Object { $_ -match '\bWTD_STATEACTION_VERIFY;' }).Count 'one verify'
+}
+
+Test-Case 'the_copy_reads_through_one_handle_that_shares_only_reading' {
+    $lines = Get-IssLines
+    Assert-True (@($lines | Where-Object { $_.Trim() -ceq 'FILE_SHARE_READ = 1;' }).Count -eq 1) 'FILE_SHARE_READ is 1'
+    $copy = Get-IssFunction $lines 'function CopyIntoRunDir(const Source: String): Boolean;'
+    $open = @($copy | Where-Object { $_ -match 'CreateFileW\(' })
+    Assert-Equal 1 $open.Count 'one open of the source'
+    Assert-True ($open[0] -ceq 'Handle := CreateFileW(Source, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);') "the source open: $($open[0])"
+    Assert-True (@($copy | Where-Object { $_ -ceq 'Why := CopyFromHandle(Handle, RunDirFile, Size);' }).Count -eq 1) 'the copy reads that handle'
+    $loop = Get-IssFunction $lines 'function CopyFromHandle(Source: Cardinal; const Target: String; Size: Cardinal): String;'
+    Assert-True (@($loop | Where-Object { $_ -ceq "while (Result = '') and (Copied < Size) do begin" }).Count -eq 1) 'the loop stops at the size read before it'
+    Assert-True (@($loop | Where-Object { $_ -match 'CreateFileW\(Target, GENERIC_WRITE, 0, 0, CREATE_NEW,' }).Count -eq 1) 'the copy is a new file'
+}
+
+Test-Case 'the_press_always_leaves_the_page_usable' {
+    $lines = Get-IssLines
+    $press = Get-IssFunction $lines 'procedure RuntimeButtonClick(Sender: TObject);'
+    $begin = [Array]::IndexOf($press, 'begin')
+    Assert-Equal 'begin|try' ($press[$begin..($begin + 1)] -join '|') 'the body opens with try'
+    Assert-Equal 'finally|RuntimeBusy := False;|ApplyRuntimePageState;|end;|end;' ($press[($press.Count - 5)..($press.Count - 1)] -join '|') 'the body ends with the finally'
+    Assert-Equal 1 @($press | Where-Object { $_ -eq 'finally' }).Count 'one finally'
+    Assert-True (@($press | Where-Object { $_ -ceq 'if not RunCopyVerified then begin' }).Count -eq 1) 'a second press reuses a verified copy'
+    $next = Get-IssFunction $lines 'function NextButtonClick(CurPageID: Integer): Boolean;'
+    $busy = [Array]::IndexOf($next, 'if RuntimeBusy then begin')
+    $page = [Array]::IndexOf($next, 'if (RuntimePage = nil) or (CurPageID <> RuntimePage.ID) then')
+    Assert-True ($page -gt 0 -and $busy -eq $page + 2) 'Next on the page tests RuntimeBusy before anything else'
+    $deinitialize = Get-IssFunction $lines 'procedure DeinitializeSetup;'
+    Assert-True ($deinitialize -contains 'RemoveRunDir;') 'DeinitializeSetup removes the run directory'
+    Assert-True ($next -contains 'RemoveRunDir') 'Next leaving the page removes the run directory'
+}
+
+Test-Case 'the_runtime_page_is_offered_only_in_a_window' {
+    $lines = Get-IssLines
+    $wizard = Get-IssFunction $lines 'procedure InitializeWizard;'
+    Assert-Equal 'CreateRuntimeControls;|if WizardSilent then|Exit;|Refusal(Token, True);|if Token = ''runtime-missing'' then|CreateRuntimePage;' `
+        (@($wizard | Where-Object { $_ -notmatch '^(begin|end;|var|Token: String;|procedure )' }) -join '|') 'InitializeWizard'
+    Assert-Equal 'InitializeWizard' ((Get-FunctionsWith $lines '\bCreateRuntimePage;') -join ',') 'the page is made only there'
+    Assert-True (@($lines | Where-Object { $_.Trim() -ceq 'Result := Refusal(RefusalToken, False);' }).Count -eq 1) 'PrepareToInstall checks everything, loudly'
+}
+
+Test-Case 'the_command_line_is_read_only_where_it_must_be' {
+    # A switch or a {param:} constant could steer the download or the run;
+    # the command line is read only for the close-applications refusal, and
+    # by test hooks.
+    $all = Read-SourceLines $issPath
+    $inHooks = Get-HookRegions $all
+    $current = ''
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        if ($all[$i] -match '^(function|procedure) ([A-Za-z]+)') { $current = $Matches[2] }
+        if ($all[$i] -match '^\s*(;|//)') { continue }
+        if ($all[$i] -match '(?i)\{param:|ParamStr|ParamCount|GetCmdTail') {
+            Assert-True ($inHooks[$i] -or $current -eq 'AsksToClosePrograms') "garim.iss:$($i + 1) reads the command line: $($all[$i])"
+        }
+    }
 }
 
 Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
@@ -828,9 +986,12 @@ Test-Case 'no_code_line_begins_with_a_bracket' {
 
 Test-Case 'the_address_control_is_created_in_one_place' {
     $lines = Get-IssLines
-    $creations = @($lines | Where-Object { $_ -match '\.Create\(' })
-    Assert-Equal 1 $creations.Count "controls created: $($creations -join ' | ')"
-    Assert-True ($creations[0] -match 'RuntimeAddressEdit := TNewEdit\.Create\(WizardForm\)') 'the address box'
+    $creations = @($lines | Where-Object { $_ -match '\.Create\(' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'Result := TNewEdit.Create(WizardForm);|Result := TNewStaticText.Create(WizardForm);|RuntimeButton := TNewButton.Create(WizardForm);' `
+        ($creations -join '|') 'controls created'
+    $edit = Get-IssFunction $lines 'function NewAddressEdit(Parent: TWinControl): TNewEdit;'
+    Assert-True ($edit -contains 'Result.Text := RuntimeAddress;') 'the address box holds the constant'
+    Assert-True ($edit -contains 'Result.ReadOnly := True;') 'the address box is read-only'
 }
 
 Test-Case 'no_program_is_closed_or_shut_down' {
@@ -888,7 +1049,9 @@ Test-Case 'every_custom_message_the_script_reads_is_generated' {
     foreach ($name in $used) {
         Assert-True (@($InstallerMessageNames.Values) -contains $name) "garim.iss reads $name, which installer_messages.ps1 does not write"
     }
-    foreach ($name in 'InUseGarim', 'InUseNamed', 'InUseNamedMore', 'InUseOtherAccount', 'InUseGeneric') {
+    foreach ($name in 'InUseGarim', 'InUseNamed', 'InUseNamedMore', 'InUseOtherAccount', 'InUseGeneric', 'RuntimeMissing',
+        'RuntimeDownloadButton', 'RuntimeDownloadNote', 'RuntimeDownloading', 'RuntimeInstalling', 'RuntimeDone',
+        'RuntimeDoneRestart', 'RuntimeInstallerBusy', 'RuntimeFailed', 'RuntimeStillMissing') {
         Assert-True ($used -contains $name) "garim.iss does not read $name"
     }
 }

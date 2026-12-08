@@ -31,3 +31,21 @@ installer-settings-left = 설정은 그대로 남겨 두었어요
 installer-finished-open-from-start = 시작 메뉴에서 Garim을 열어 주세요
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-runtime-missing = 가림을 쓰려면 Microsoft Visual C++ 런타임이 필요해요. Microsoft가 만든 무료 구성 요소인데, 이 컴퓨터에는 아직 없거나 오래된 버전이 있어요. 컴퓨터마다 한 번만 설치하면 돼요. 아래 주소에서 내려받아 설치한 뒤에 가림 설치 프로그램을 다시 실행해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-download-button = 내려받아 설치하기
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-download-note = 위 주소의 Microsoft에서 Microsoft Visual C++ 런타임을 내려받아 설치해요. Microsoft의 소프트웨어이고 Microsoft의 약관을 따라요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-downloading = Microsoft에서 내려받는 중이에요...
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-installing = Microsoft 설치 프로그램이 실행 중이에요...
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-done = 런타임을 설치했어요. 계속하려면 설치를 눌러 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-done-restart = 런타임을 설치했어요. 설치를 눌러 계속한 뒤, 가림을 열기 전에 Windows를 다시 시작해 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-busy = 다른 설치가 진행 중이었거나 Microsoft 설치 프로그램이 닫혔어요. 잠시 뒤에 버튼을 다시 눌러 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-failed = 런타임을 내려받거나 설치하지 못했어요. 위 주소에서 직접 설치한 뒤에 설치를 눌러 주세요.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-still-missing = 아직 런타임이 설치되지 않았어요. 위의 버튼을 누르거나 위 주소에서 직접 설치한 뒤에 설치를 눌러 주세요.

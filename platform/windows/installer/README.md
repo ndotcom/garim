@@ -51,7 +51,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -81,6 +81,137 @@ because a program holds Garim's files (the log, if one was asked for, has
 what "No" at its confirmation gives, and the code of a second Setup
 started while one runs. Only the log tells them apart. A refused uninstall removes nothing: the
 directory, the registration and the uninstall entry stay.
+
+## Microsoft's C++ runtime: the button
+
+When Microsoft's Visual C++ runtime is missing or too old, a Setup run with
+a window whose first reason to refuse would be `runtime-missing` shows a
+page of its own before anything is installed: the sentence that the
+runtime is missing, Microsoft's address
+(`https://aka.ms/vc14/vc_redist.x64.exe` or `.arm64.exe`, as text), a
+button "Download and install" with a sentence that this is Microsoft's
+software under Microsoft's terms, and a status line. The page's Install
+button goes on only when the runtime check passes; until then it says to
+use the button or the address. A run that would be refused for another
+reason first (`close-applications`, `dir`, `acl`) is not offered the
+button. `PrepareToInstall` checks everything again in every run, so no run
+installs Garim without the runtime.
+
+**A silent run never downloads.** `/SILENT` and `/VERYSILENT` never show
+the page and refuse with `runtime-missing` (exit 7) as before. Install
+Microsoft's package yourself, then run Setup again.
+
+**What Setup contacts, and when.** Nothing until the user presses the
+button. Then, in the words the maintainer approved (ADR-0010, amendment
+of 2026-12-08): "Setup sends one HTTPS request to the address shown and
+follows Microsoft's redirect; Windows' proxy settings apply, which may
+include looking up a proxy script on the local network; certificate
+checks may contact the certificate issuers' servers; Microsoft's
+installer and Windows' own protections act as for any download."
+Measured on Windows 11 ARM64 (build 26300): `aka.ms` (two redirects) and
+`download.visualstudio.microsoft.com`, both on port 443, and nothing else.
+The request carries nothing of the user's; Inno Setup's user agent names
+Inno Setup. The download runs on Inno Setup's own download page, whose
+Stop button ends it. Checking the signature contacts nothing.
+
+**What is run, and from where.** The file is never checked or run where
+it was downloaded (Setup's temporary directory lies in the user's own
+Temp). Setup opens it once, sharing reading only, and refuses it unless it
+is a regular file on a disk with one link, no larger than 64 MB, at the
+path it was downloaded to; then it creates
+`C:\Program Files\Garim Setup <16 random hex digits>`, checks that
+directory as it checks `C:\Program Files\Garim`, and copies the file into
+it through that one open handle. Only administrators can write there. The
+copy is run only if it is Microsoft's Visual C++ redistributable by all
+four tests:
+
+1. its Authenticode signature verifies (`WinVerifyTrust`), with no
+   revocation check and no network retrieval;
+2. the signer's chain ends in Microsoft's application root "Microsoft Root
+   Certificate Authority 2011" (Windows' Microsoft-root chain policy with
+   its application-root flag; Microsoft's test roots are never accepted);
+3. the signer's display name is exactly `Microsoft Corporation` (no
+   issuer is pinned: a shipped Setup cannot follow Microsoft's renewals);
+4. its version resource names the redistributable of this Setup's
+   architecture: the product name begins with `Microsoft Visual C++ ` and
+   holds ` Redistributable (x64)` or ` Redistributable (Arm64)` (case
+   ignored), and the file version is at least the runtime Garim needs.
+
+If Microsoft ever signs its package differently, the tests fail closed:
+the file is deleted, not run, and the page says to install the runtime
+from the address. Setup then starts the copy as
+`vc_redist.exe /install /passive /norestart` in that directory:
+Microsoft's own progress window, asking nothing, never restarting. While
+it runs, the page's Install and Cancel buttons are disabled and the
+window's close box does nothing. What Microsoft's installer does next (it
+copies itself under `C:\Windows\Temp` and runs from there) is
+Microsoft's program acting.
+
+What this claims and no more (ADR-0027): the file Setup runs was verified
+where the signed-in user cannot write; it does not claim that an elevated
+Setup is safe against every program of the same user (Inno Setup itself
+starts from the user's Temp).
+
+**After Microsoft's installer** (its exit codes are Windows Installer's)
+Setup checks the runtime again, and goes on only if that check passes:
+
+| Exit code | The page says |
+| --- | --- |
+| 0, or 1638 (another version is already installed) | The runtime is installed; press Install. |
+| 3010 (a restart is needed), 1641 | The same, and restart Windows before you open Garim. Setup restarts nothing. |
+| 1618 (another installation is running), 1602 (Microsoft's window was closed) | Wait and press the button again: the same verified copy is run again, with no second download. |
+| any other, or the runtime check still fails | The automatic way did not work: install the runtime from the address, then press Install. The button stays off. |
+
+Any failure (offline, a proxy, a file that is not Microsoft's, a non-zero
+exit) leaves the page as it was, with the address and a line saying so.
+Nothing of Garim's is installed then. What Microsoft's installer did, it
+did: it writes its own log, and an exit that asks for a restart has
+already changed the system. The uninstaller leaves Microsoft's runtime;
+Windows' Installed apps removes it.
+
+**The run directory.** It is removed when Microsoft's installer has
+finished (kept only after 1618 or 1602, for the next press), when the
+page is left, and when Setup ends, Cancel and the close box included. A
+Setup that is killed in between leaves it:
+`C:\Program Files\Garim Setup ` followed by 16 hex digits, holding
+Microsoft's package, readable and not changeable by users. No later Setup
+and no uninstaller removes it (Inno Setup's own run directory in the
+user's Temp is not swept by a later Setup either; that one Windows'
+clean-up can clear, this one it cannot). Remove it by hand, from an
+elevated prompt, when no Setup is running:
+`rmdir /s "C:\Program Files\Garim Setup <digits>"`.
+
+**The log** (only with `/LOG`): `garim-runtime-download: ok | failed`,
+`garim-runtime-copy: ok | failed (...)`, `garim-runtime-signature: ok |
+invalid (...) | not-microsoft (...)`, `garim-runtime-identity: ok |
+not-the-redistributable (...)`, `garim-runtime-install: exit <n>`. They
+name no user, path or address. Inno Setup's own lines for the download
+name the address and the temporary path.
+
+**Tests.** No CI test presses the button: a silent run never shows the
+page, and the hosted runners cannot drive an elevated Setup's window. CI
+runs the test build with its `VerifyOnly` value, which makes Setup copy a
+file into a run directory and apply the same four tests to it, then end
+without starting it: an unsigned program and Inno Setup's compiler
+(another publisher) are refused, a Microsoft redistributable already on
+the runner (under `C:\ProgramData\Package Cache`) is accepted when one is
+there, and a file signed as "Microsoft Corporation" under a test root is
+refused for its root. That last test adds the test root to the machine's
+trusted roots and removes it again, and runs only on a CI runner
+(`GITHUB_ACTIONS` is `true`), never by hand. CI also checks the run
+directory's rules, `{tmp}`'s rules (the user may read and execute,
+nothing more), the page's answer to each exit code (the test build's
+`RuntimeInstallerExitCode` stands in for Microsoft's installer), and that
+a silent run with the download pointed at a local listener never connects.
+Run by hand on a test machine without the runtime, before a release: the
+press, the download, Microsoft's installer, Setup going on; offline; a
+standard user elevating with an administrator's credentials; Install and
+the close box dead while Microsoft's installer runs; a second press after
+1602 and after 1618; a failed press leaving the page usable; a planted or
+hard-linked file at the download path refused and the run directory gone
+afterwards; the run directory's rules under an elevation through the UAC
+prompt; whether a fresh Windows holds "Microsoft Root Certificate
+Authority 2011" in its root store.
 
 ## When another program holds Garim's files
 
@@ -157,7 +288,17 @@ and exits with 1.
 ## Known limits
 
 - Nothing of Garim has been run on Windows 10; the x64 setup program
-  allows it from build 19044 on.
+  allows it from build 19044 on. The runtime button's tests, the
+  Microsoft-root policy's application-root flag among them, were measured
+  on Windows 11 only; where the flag is not honoured the button falls back
+  to the address.
+- The runtime button's path (the press, the download, the copy into the
+  run directory from the download, Microsoft's installer, the check after
+  it) is exercised by hand on a test machine, not in CI (above).
+- Signature checks use only what Windows already holds: a machine whose
+  root store lacks "Microsoft Root Certificate Authority 2011", or that
+  cannot build the chain from its cache, refuses Microsoft's genuine
+  package and shows the address.
 - The in-use check was measured with Microsoft Defender on Windows 11
   ARM64 build 26300: a loaded filter, the running host and a reader that
   shares no write access were found held; an Explorer window on the
@@ -212,6 +353,9 @@ and exits with 1.
 - Setup's check (Pascal, in `garim.iss`) is exercised only by the tests that
   run Setup on a machine; `scripts/check_install.ps1`'s check, written
   separately to the same rule, is also tested on synthetic descriptors.
+- Setup started by a tool that enables the backup privilege (OpenSSH,
+  some deployment tools) can list a directory whose listing is denied to
+  it, and then checks what is below instead of refusing for the listing.
 - An existing `C:\Program Files\Garim` (or a directory under it) whose
   owner or access rules someone other than an administrator could have set,
   or that grants anyone but administrators more than read and execute, or

@@ -1044,7 +1044,7 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 13] = [
+    const INSTALLER_IDS: [&str; 22] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
@@ -1058,6 +1058,15 @@ mod tests {
         "installer-settings-left",
         "installer-finished-open-from-start",
         "installer-runtime-missing",
+        "installer-runtime-download-button",
+        "installer-runtime-download-note",
+        "installer-runtime-downloading",
+        "installer-runtime-installing",
+        "installer-runtime-done",
+        "installer-runtime-done-restart",
+        "installer-runtime-busy",
+        "installer-runtime-failed",
+        "installer-runtime-still-missing",
     ];
 
     #[test]
