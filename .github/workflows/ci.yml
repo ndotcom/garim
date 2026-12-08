@@ -400,17 +400,27 @@ jobs:
             return 'gone'
           }
 
-          # Runs `logman query -ets`, prints it and returns its lines; throws
-          # when it fails or lists no session, so an empty list never reads as
-          # "our session is gone".
+          # Runs `logman query -ets`, prints it and returns its lines. A read that
+          # fails or lists no session is made again, at most 3 more times, 500 ms
+          # apart (#529: the read has failed with 0x80071068 right after two
+          # starts); then it throws, so an empty list never reads as "our
+          # session is gone". No comparable code retries a failed enumeration
+          # (PerfView reads again only for a buffer that was too small; krabsetw
+          # and Chromium return the error); here the job may not be re-run, and
+          # a longer wait cannot make 'no telemetry' pass: a telemetry session
+          # never counts as gone, and the measured and host runs need at least
+          # one logging row.
+          # Writes nothing to the output stream but the lines.
           function Running-TraceSessions {
-            $lines = @(logman query -ets)
-            $code = $LASTEXITCODE
-            $lines | Out-Host
-            if ($code -ne 0 -or @(Session-Lines $lines).Count -lt 1) {
-              throw "the list of trace sessions could not be read: logman query -ets exited with ${code}"
+            for ($try = 0; ; $try++) {
+              $lines = @(logman query -ets)
+              $code = $LASTEXITCODE
+              $lines | Out-Host
+              if ($code -eq 0 -and @(Session-Lines $lines).Count -ge 1) { return $lines }
+              if ($try -ge 3) { throw "the list of trace sessions could not be read: logman query -ets exited with ${code}" }
+              Write-Warning "logman query -ets could not be read (exit ${code}); reading it again (#529)"
+              Start-Sleep -Milliseconds 500
             }
-            return $lines
           }
 
           # Stops one session; throws when it cannot be shown to have ended.
@@ -469,74 +479,6 @@ jobs:
           if (@(Session-Lines @($sampleList[0], $sampleList[1], '', $sampleList[6])).Count -ne 0) { throw 'Session-Lines found a session in a list that holds none' }
           Write-Host 'the stop helpers pass their tables'
 
-          # Stop-TraceSession's failed-stop path against a mocked logman. The
-          # functions `logman` and `Start-Sleep` below shadow the real command
-          # and cmdlet only inside this script block (a function wins over an
-          # application or a cmdlet, and the helper sees its caller's scope);
-          # the mock answers from $mock: each successive stop's exit code, and
-          # the lines `logman query -ets` prints, in the shape CI shows.
-          Write-Host 'the mocked logman: the warnings that follow are expected'
-          & {
-            $mock = @{ Stops = @(0); StopCalls = 0; List = @() }
-            function logman {
-              $a = @($args)
-              if ($a[0] -eq 'stop') {
-                $code = $mock['Stops'][[Math]::Min($mock['StopCalls'], $mock['Stops'].Count - 1)]
-                $mock['StopCalls'] = $mock['StopCalls'] + 1
-                "mock: logman stop $($a[1]) exits with $code"
-                $global:LASTEXITCODE = $code
-              } elseif ($a[0] -eq 'query' -and $a[1] -eq '-ets') {
-                $mock['List']
-                $global:LASTEXITCODE = 0
-              } elseif ($a[0] -eq 'query') {
-                "mock: logman query $($a[1]) answers that it knows no such session"
-                $global:LASTEXITCODE = -2147020695
-              } else {
-                throw "the mocked logman was called with: $($a -join ' ')"
-              }
-            }
-            function Start-Sleep { }
-            $failed = -2147020696
-            $listed = @(
-              '',
-              'Data Collector Set                      Type                          Status',
-              '-------------------------------------------------------------------------------',
-              'Microsoft-Windows-Rdp-Graphics-RdpIdd-Trace Trace                         Running ',
-              'garim-mock-logging                      Trace                         Running ',
-              'garim-mock-telemetry                    Trace                         Running ',
-              '',
-              'The command completed successfully.'
-            )
-            $unlisted = @($listed[0..3] + $listed[6..7])
-            $noSession = @($listed[0..2] + $listed[6..7])
-            $logging = @{ Name = 'garim-mock-logging'; Provider = @{ Kind = 'logging' } }
-            $telemetry = @{ Name = 'garim-mock-telemetry'; Provider = @{ Kind = 'telemetry' } }
-
-            # (a) logging, the stop fails, not listed: returns, writes nothing.
-            $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $unlisted
-            $out = @(Stop-TraceSession $logging)
-            if ($out.Count -ne 0 -or $mock['StopCalls'] -ne 1) { throw "mocked case (a): $($out.Count) output objects, $($mock['StopCalls']) stops" }
-            # (b) logging, the stop fails, listed, the second stop works: returns.
-            $mock['Stops'] = @($failed, 0); $mock['StopCalls'] = 0; $mock['List'] = $listed
-            $out = @(Stop-TraceSession $logging)
-            if ($out.Count -ne 0 -or $mock['StopCalls'] -ne 2) { throw "mocked case (b): $($out.Count) output objects, $($mock['StopCalls']) stops" }
-            # (c) logging, listed every time, every stop fails: throws after the tries.
-            $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $listed
-            $threw = $false; try { $null = Stop-TraceSession $logging } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (c) did not throw' }
-            if ($mock['StopCalls'] -ne 4) { throw "mocked case (c): $($mock['StopCalls']) stops, not 4" }
-            # (d) telemetry, the stop fails, not listed: throws.
-            $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $unlisted
-            $threw = $false; try { $null = Stop-TraceSession $telemetry } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (d) did not throw' }
-            if ($mock['StopCalls'] -ne 1) { throw "mocked case (d): $($mock['StopCalls']) stops, not 1" }
-            # (e) the list exits 0 but holds no session line: throws.
-            $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $noSession
-            $threw = $false; try { $null = Stop-TraceSession $logging } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (e) did not throw' }
-            if ($mock['StopCalls'] -ne 1) { throw "mocked case (e): $($mock['StopCalls']) stops, not 1" }
-          }
-          if (@(Get-Command logman)[0].CommandType -ne 'Application') { throw 'the mocked logman outlived its script block' }
-          if (@(Get-Command Start-Sleep)[0].CommandType -ne 'Cmdlet') { throw 'the mocked Start-Sleep outlived its script block' }
-          Write-Host 'the failed-stop path passes its mocked cases'
-
           # Runs $Command between the start and stop of one session per
           # provider, named after $Label, and returns the command's output and
           # exit code with the data rows per provider kind.
@@ -547,14 +489,15 @@ jobs:
               logman start $s.Name -p "{$($s.Provider.Guid)}" 0xffffffffffffffff 0xff -o "$env:RUNNER_TEMP\$($s.Name).etl" -ets | Out-Host
               if ($LASTEXITCODE -ne 0) { throw "logman start $($s.Name) failed: $LASTEXITCODE" }
             }
-            # The list is what tells a stopped session after a failed stop, so
-            # it must hold both sessions it has just seen started.
-            $list = @(Running-TraceSessions)
-            foreach ($s in $sessions) {
-              if (-not (Test-Listed $list $s.Name)) { throw "a started session is not in logman's list: the list cannot be used to tell a stopped session ($($s.Name))" }
-            }
             $notStopped = @()
             try {
+              # The list is what tells a stopped session after a failed stop, so
+              # it must hold both sessions it has just seen started. It is read
+              # inside the try, so the finally stops the sessions when it throws.
+              $list = @(Running-TraceSessions)
+              foreach ($s in $sessions) {
+                if (-not (Test-Listed $list $s.Name)) { throw "a started session is not in logman's list: the list cannot be used to tell a stopped session ($($s.Name))" }
+              }
               $output = @(& $Command)
               $exit = $LASTEXITCODE
             } finally {
@@ -566,6 +509,9 @@ jobs:
               foreach ($s in $sessions) {
                 try { $null = Stop-TraceSession $s } catch { $notStopped += "$($s.Name): $_" }
               }
+              # Named here too: when the try threw, its error is the one the
+              # step reports and the throw below is not reached.
+              foreach ($n in $notStopped) { Write-Warning "trace session did not stop: $n" }
             }
             if ($notStopped.Count -gt 0) { throw "trace sessions that did not stop: $($notStopped -join ', ')" }
             $output | ForEach-Object { Write-Host "  | $_" }
@@ -597,6 +543,129 @@ jobs:
             }
             return @{ Output = $output; Exit = $exit; Counts = $counts }
           }
+
+          # Stop-TraceSession's failed-stop path against a mocked logman. The
+          # functions `logman` and `Start-Sleep` below shadow the real command
+          # and cmdlet only inside this script block (a function wins over an
+          # application or a cmdlet, and the helper sees its caller's scope);
+          # the mock answers from $mock: each successive stop's exit code, and
+          # the lines `logman query -ets` prints, in the shape CI shows. Each
+          # list read is counted and answered by the next of ListAnswers
+          # (@{ Code; Lines }), or by List with exit 0 once they are used up;
+          # a fifth read in one case throws. Reset-ListMock starts each case.
+          Write-Host 'the mocked logman: the warnings that follow are expected'
+          & {
+            $mock = @{ Stops = @(0); StopCalls = 0; List = @(); ListAnswers = @(); ListCalls = 0; Sleeps = 0; Starts = 0 }
+            function Reset-ListMock { $mock['ListAnswers'] = @(); $mock['ListCalls'] = 0; $mock['Sleeps'] = 0; $mock['Starts'] = 0 }
+            function logman {
+              $a = @($args)
+              if ($a[0] -eq 'start') {
+                $mock['Starts'] = $mock['Starts'] + 1
+                "mock: logman start $($a[1]) exits with 0"
+                $global:LASTEXITCODE = 0
+              } elseif ($a[0] -eq 'stop') {
+                $code = $mock['Stops'][[Math]::Min($mock['StopCalls'], $mock['Stops'].Count - 1)]
+                $mock['StopCalls'] = $mock['StopCalls'] + 1
+                "mock: logman stop $($a[1]) exits with $code"
+                $global:LASTEXITCODE = $code
+              } elseif ($a[0] -eq 'query' -and $a[1] -eq '-ets') {
+                $mock['ListCalls'] = $mock['ListCalls'] + 1
+                if ($mock['ListCalls'] -ge 5) { throw 'the mocked list was read a fifth time' }
+                if ($mock['ListCalls'] -le $mock['ListAnswers'].Count) {
+                  $answer = $mock['ListAnswers'][$mock['ListCalls'] - 1]
+                  $answer.Lines
+                  $global:LASTEXITCODE = $answer.Code
+                } else {
+                  $mock['List']
+                  $global:LASTEXITCODE = 0
+                }
+              } elseif ($a[0] -eq 'query') {
+                "mock: logman query $($a[1]) answers that it knows no such session"
+                $global:LASTEXITCODE = -2147020695
+              } else {
+                throw "the mocked logman was called with: $($a -join ' ')"
+              }
+            }
+            function Start-Sleep { $mock['Sleeps'] = $mock['Sleeps'] + 1 }
+            $failed = -2147020696
+            $listed = @(
+              '',
+              'Data Collector Set                      Type                          Status',
+              '-------------------------------------------------------------------------------',
+              'Microsoft-Windows-Rdp-Graphics-RdpIdd-Trace Trace                         Running ',
+              'garim-mock-logging                      Trace                         Running ',
+              'garim-mock-telemetry                    Trace                         Running ',
+              '',
+              'The command completed successfully.'
+            )
+            $unlisted = @($listed[0..3] + $listed[6..7])
+            $noSession = @($listed[0..2] + $listed[6..7])
+            $logging = @{ Name = 'garim-mock-logging'; Provider = @{ Kind = 'logging' } }
+            $telemetry = @{ Name = 'garim-mock-telemetry'; Provider = @{ Kind = 'telemetry' } }
+
+            # (a) logging, the stop fails, not listed: returns, writes nothing.
+            Reset-ListMock; $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $unlisted
+            $out = @(Stop-TraceSession $logging)
+            if ($out.Count -ne 0 -or $mock['StopCalls'] -ne 1) { throw "mocked case (a): $($out.Count) output objects, $($mock['StopCalls']) stops" }
+            # (b) logging, the stop fails, listed, the second stop works: returns.
+            Reset-ListMock; $mock['Stops'] = @($failed, 0); $mock['StopCalls'] = 0; $mock['List'] = $listed
+            $out = @(Stop-TraceSession $logging)
+            if ($out.Count -ne 0 -or $mock['StopCalls'] -ne 2) { throw "mocked case (b): $($out.Count) output objects, $($mock['StopCalls']) stops" }
+            # (c) logging, listed every time, every stop fails: throws after the tries.
+            Reset-ListMock; $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $listed
+            $threw = $false; try { $null = Stop-TraceSession $logging } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (c) did not throw' }
+            if ($mock['StopCalls'] -ne 4) { throw "mocked case (c): $($mock['StopCalls']) stops, not 4" }
+            # (d) telemetry, the stop fails, not listed: throws.
+            Reset-ListMock; $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $unlisted
+            $threw = $false; try { $null = Stop-TraceSession $telemetry } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (d) did not throw' }
+            if ($mock['StopCalls'] -ne 1) { throw "mocked case (d): $($mock['StopCalls']) stops, not 1" }
+            # (e) the list exits 0 but holds no session line: throws.
+            Reset-ListMock; $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $noSession
+            $threw = $false; try { $null = Stop-TraceSession $logging } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (e) did not throw' }
+            if ($mock['StopCalls'] -ne 1 -or $mock['ListCalls'] -ne 4) { throw "mocked case (e): $($mock['StopCalls']) stops, $($mock['ListCalls']) reads" }
+
+            # Running-TraceSessions: a read that fails or lists no session is
+            # made again, at most 3 more times (#529).
+            $readFailed = @{ Code = $failed; Lines = $noSession }
+            # (f) a list read that fails once: the good read's lines, after one sleep.
+            Reset-ListMock; $mock['List'] = $listed; $mock['ListAnswers'] = @($readFailed)
+            $out = @(Running-TraceSessions)
+            if ($out.Count -ne $listed.Count -or -not (Test-Listed $out 'garim-mock-logging') -or $mock['ListCalls'] -ne 2 -or $mock['Sleeps'] -ne 1) { throw "mocked case (f): $($out.Count) lines, $($mock['ListCalls']) reads, $($mock['Sleeps']) sleeps" }
+            # (g) a list read that fails four times: throws, after 4 reads and 3 sleeps.
+            Reset-ListMock; $mock['List'] = $listed; $mock['ListAnswers'] = @($readFailed, $readFailed, $readFailed, $readFailed)
+            $message = ''; try { $null = Running-TraceSessions } catch { $message = "$_" }
+            if (-not $message.Contains('the list of trace sessions could not be read') -or $mock['ListCalls'] -ne 4 -or $mock['Sleeps'] -ne 3) { throw "mocked case (g): '$message', $($mock['ListCalls']) reads, $($mock['Sleeps']) sleeps" }
+            # (h) a list read that works at once: one read, no sleep.
+            Reset-ListMock; $mock['List'] = $listed
+            $out = @(Running-TraceSessions)
+            if ($out.Count -ne $listed.Count -or $mock['ListCalls'] -ne 1 -or $mock['Sleeps'] -ne 0) { throw "mocked case (h): $($out.Count) lines, $($mock['ListCalls']) reads, $($mock['Sleeps']) sleeps" }
+            # (i) exit 0 with no session line, (j) exit 0x80071068 with sessions
+            # listed, (k) exit 1 with sessions listed; each then a good read.
+            foreach ($case in @(@('i', 0, $noSession), @('j', $failed, $listed), @('k', 1, $listed))) {
+              Reset-ListMock; $mock['List'] = $listed; $mock['ListAnswers'] = @(@{ Code = $case[1]; Lines = $case[2] })
+              $out = @(Running-TraceSessions)
+              if ($out.Count -ne $listed.Count -or $mock['ListCalls'] -ne 2 -or $mock['Sleeps'] -ne 1) { throw "mocked case ($($case[0])): $($out.Count) lines, $($mock['ListCalls']) reads, $($mock['Sleeps']) sleeps" }
+            }
+            # (a), (b) and (e) again with a first list read that fails: the same outcomes.
+            Reset-ListMock; $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $unlisted; $mock['ListAnswers'] = @($readFailed)
+            $out = @(Stop-TraceSession $logging)
+            if ($out.Count -ne 0 -or $mock['StopCalls'] -ne 1 -or $mock['ListCalls'] -ne 2) { throw "mocked case (a2): $($out.Count) output objects, $($mock['StopCalls']) stops, $($mock['ListCalls']) reads" }
+            Reset-ListMock; $mock['Stops'] = @($failed, 0); $mock['StopCalls'] = 0; $mock['List'] = $listed; $mock['ListAnswers'] = @($readFailed)
+            $out = @(Stop-TraceSession $logging)
+            if ($out.Count -ne 0 -or $mock['StopCalls'] -ne 2 -or $mock['ListCalls'] -ne 2) { throw "mocked case (b2): $($out.Count) output objects, $($mock['StopCalls']) stops, $($mock['ListCalls']) reads" }
+            Reset-ListMock; $mock['Stops'] = @($failed); $mock['StopCalls'] = 0; $mock['List'] = $noSession; $mock['ListAnswers'] = @($readFailed)
+            $threw = $false; try { $null = Stop-TraceSession $logging } catch { $threw = $true }; if (-not $threw) { throw 'mocked case (e2) did not throw' }
+            if ($mock['StopCalls'] -ne 1 -or $mock['ListCalls'] -ne 4) { throw "mocked case (e2): $($mock['StopCalls']) stops, $($mock['ListCalls']) reads" }
+            # (l) Measure-Trace whose list never reads: it throws before the
+            # measured command, and both started sessions are stopped.
+            Reset-ListMock; $mock['Stops'] = @(0); $mock['StopCalls'] = 0; $mock['List'] = $noSession
+            $message = ''; try { $null = Measure-Trace 'mock' { throw 'the measured command ran' } } catch { $message = "$_" }
+            if (-not $message.Contains('the list of trace sessions could not be read') -or $mock['StopCalls'] -ne 2 -or $mock['ListCalls'] -ne 4 -or $mock['Starts'] -ne 2) { throw "mocked case (l): '$message', $($mock['Starts']) starts, $($mock['ListCalls']) reads, $($mock['StopCalls']) stops" }
+          }
+          if (@(Get-Command logman)[0].CommandType -ne 'Application') { throw 'the mocked logman outlived its script block' }
+          if (@(Get-Command Start-Sleep)[0].CommandType -ne 'Cmdlet') { throw 'the mocked Start-Sleep outlived its script block' }
+          Write-Host 'the failed-stop path passes its mocked cases'
+          Write-Host 'the list read passes its mocked cases'
 
           # Control: a child pwsh without the switches, so this step's own
           # environment keeps them.
