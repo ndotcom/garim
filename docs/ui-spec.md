@@ -315,7 +315,8 @@ instead of the preview and the controls; step 3 is one sentence in the
 preview's strip (see the rules below).
 Each screen of steps 1 and 2 has, top to bottom: a progress bar, the
 step label ("1단계", "2단계"), one headline, one sentence, one visual,
-and one full-width button at the bottom in the accent colour. It is not a
+and one full-width button at the bottom in the accent colour (two of
+step 2's screens have none, see the rules below). It is not a
 separate wizard: the
 view is computed at every launch from facts (camera permission, Garim
 Camera), so there is nothing to resume for steps 1 and 2; one value is
