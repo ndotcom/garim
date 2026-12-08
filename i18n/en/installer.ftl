@@ -18,3 +18,5 @@ installer-registration-failed = See the README if this version of Garim is not s
 installer-settings-left = Your settings were kept.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-finished-open-from-start = Open Garim from the Start menu.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-runtime-missing = Garim needs the Microsoft Visual C++ runtime, a free component made by Microsoft that this computer does not have yet, or has an older version of. It is installed once per computer. Download it from the address below and install it, then run Garim's Setup again.

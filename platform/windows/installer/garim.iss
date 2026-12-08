@@ -1,0 +1,543 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Garim's setup program for Windows (Inno Setup 6.7). One per architecture:
+; the x64 one installs the x86 and the x64 filter, the arm64 one the x86
+; filter and the Arm64X one. scripts/package.ps1 stages the files and
+; compiles this script with:
+;   AppVersion        x.y.z (x.y.z-test with TestHooks)
+;   Arch              x64 | arm64
+;   StageDir          the staged installation
+;   Clsid             Garim Camera's CLSID, with its braces
+;   RuntimeMinMajor,
+;   RuntimeMinMinor   the Microsoft C++ runtime version onnxruntime.dll needs
+;   MessagesFile      the sentences, generated from i18n/*/installer.ftl
+;   TestHooks         (test builds only) lets the tests redirect the runtime
+;                     check to keys they plant
+; and names the output with ISCC's /F.
+;
+; What it does: installs into C:\Program Files\Garim and nowhere else,
+; registers both filters through the regsvr32 of their architecture, reads
+; both registry views back before the installation can no longer be rolled
+; back, adds one Start-menu entry for every user, and starts no program.
+; Before it writes anything it refuses, with exit code 7 and a line
+; "garim-refusal: <token>" in the log the caller asked for: a directory other
+; than the fixed one (dir), a directory that someone other than an
+; administrator could have made (acl), a missing or older Microsoft C++
+; runtime (runtime-missing), and a version lower than the installed one
+; (downgrade). No log is written unless /LOG is given.
+
+#if VER < EncodeVer(6,7,0)
+  #error Inno Setup 6.7.0 or later is required
+#endif
+
+#ifndef AppVersion
+  #error AppVersion is not defined
+#endif
+#ifndef Arch
+  #error Arch is not defined
+#endif
+#ifndef StageDir
+  #error StageDir is not defined
+#endif
+#ifndef Clsid
+  #error Clsid is not defined
+#endif
+#ifndef MessagesFile
+  #error MessagesFile is not defined
+#endif
+; /D values are strings; a real major is 14 (package.ps1 refuses any other).
+#ifndef RuntimeMinMajor
+  #error RuntimeMinMajor is not defined
+#endif
+#ifndef RuntimeMinMinor
+  #error RuntimeMinMinor is not defined
+#endif
+#if Int(RuntimeMinMajor, -1) < 14
+  #error RuntimeMinMajor must be a number, 14 or more
+#endif
+#if Len(Str(RuntimeMinMinor)) == 0 || Int(RuntimeMinMinor, -1) < 0
+  #error RuntimeMinMinor must be a number, 0 or more
+#endif
+#ifdef TestHooks
+  #if RPos("-test", AppVersion) == 0 || RPos("-test", AppVersion) != Len(AppVersion) - 4
+    #error TestHooks needs a version ending in -test, so a test build is never taken for a release
+  #endif
+#endif
+; The registry value through which the camera would start Garim is not
+; written until the app can be started that way (ADR-0019).
+#ifdef WriteHostPath
+  #error WriteHostPath is not built yet
+#endif
+
+#if Arch == "x64"
+  #define NativeFilter "garim-camera-x64.dll"
+#elif Arch == "arm64"
+  #define NativeFilter "garim-camera-arm64x.dll"
+#else
+  #error Arch must be x64 or arm64
+#endif
+
+; Garim's AppId. It never changes: Windows finds the installed Garim by it,
+; and scripts\check_install.ps1 holds the same value.
+#define AppGuid "D2AD5225-D20E-4117-BE88-47D798DA7123"
+
+[Setup]
+AppId={{{#AppGuid}}
+AppName=Garim
+AppVersion={#AppVersion}
+PrivilegesRequired=admin
+; The wrong architecture is refused by Setup itself, with exit code 1.
+#if Arch == "x64"
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+MinVersion=10.0.19045
+#elif Arch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+MinVersion=10.0.22000
+#endif
+; {commonpf64} is read from the registry, not from the environment. /DIR=,
+; /LOADINF= and the previous directory are refused in PrepareToInstall.
+DefaultDirName={commonpf64}\Garim
+UsePreviousAppDir=no
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+DisableWelcomePage=yes
+; A program holding a filter is never closed for it.
+CloseApplications=no
+RestartApplications=no
+WizardStyle=modern dynamic
+ShowLanguageDialog=no
+CreateUninstallRegKey=RegistrationReadBack
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
+
+#include MessagesFile
+
+[Messages]
+; Inno Setup's own text (Default.isl and Languages\Korean.isl of 6.7.1),
+; then Garim's sentence from the generated file. [Messages] takes no
+; {cm:...} constant, so the sentence arrives as a preprocessor string.
+en.ErrorRegSvr32Failed=RegSvr32 failed with exit code %1. {#RegistrationFailed_en}
+ko.ErrorRegSvr32Failed=종료 코드 %1로 인해 RegSvr32가 실패했습니다. {#RegistrationFailed_ko}
+
+[Files]
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\filters\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\filters\garim-camera-x86.dll"; DestDir: "{app}\filters"; Flags: ignoreversion regserver 32bit
+Source: "{#StageDir}\filters\{#NativeFilter}"; DestDir: "{app}\filters"; Flags: ignoreversion regserver 64bit
+
+[Icons]
+Name: "{commonprograms}\Garim"; Filename: "{app}\garim-app.exe"
+
+[UninstallDelete]
+; Left by a copy that was interrupted.
+Type: files; Name: "{app}\*.tmp"
+Type: files; Name: "{app}\filters\*.tmp"
+
+[Code]
+const
+  UninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1';
+  ClassKey = 'SOFTWARE\Classes\CLSID\{#Clsid}';
+  CategoryEntry = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{#Clsid}';
+  NativeFilter = '{#NativeFilter}';
+  RuntimeMinMajor = {#RuntimeMinMajor};
+  RuntimeMinMinor = {#RuntimeMinMinor};
+  // Microsoft documents this key and its DWORD values Major and Minor
+  // ("Redistribute Visual C++ files"); the subkey is the architecture.
+  RuntimeKeyPrefix = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes';
+  RuntimeArch = '{#Arch}';
+  // Microsoft's permalinks ("Latest supported Visual C++ Redistributable
+  // downloads"). Setup shows the address; it opens no connection.
+#if Arch == "arm64"
+  RuntimeAddress = 'https://aka.ms/vc14/vc_redist.arm64.exe';
+#else
+  RuntimeAddress = 'https://aka.ms/vc14/vc_redist.x64.exe';
+#endif
+  TrustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
+  SE_FILE_OBJECT = 1;
+  OWNER_SECURITY_INFORMATION = 1;
+  DACL_SECURITY_INFORMATION = 4;
+  SDDL_REVISION_1 = 1;
+
+var
+  // This run's refusal token, for the Preparing page; '' on every other page.
+  RefusalToken: String;
+  UninstallKeyAtStart: Boolean;
+  CopyStarted: Boolean;
+  RuntimeAddressEdit: TNewEdit;
+
+// Setup is a 32-bit program, so pointers are Cardinal.
+function GetNamedSecurityInfoW(ObjectName: String; ObjectType: Integer; SecurityInfo: Cardinal;
+  var Owner, Group, Dacl, Sacl, Descriptor: Cardinal): Cardinal;
+  external 'GetNamedSecurityInfoW@advapi32.dll stdcall';
+function ConvertSecurityDescriptorToStringSecurityDescriptorW(Descriptor: Cardinal;
+  Revision: Cardinal; SecurityInfo: Cardinal; var Text: Cardinal; var TextLength: Cardinal): Boolean;
+  external 'ConvertSecurityDescriptorToStringSecurityDescriptorW@advapi32.dll stdcall';
+function LocalFree(Memory: Cardinal): Cardinal;
+  external 'LocalFree@kernel32.dll stdcall';
+function lstrlenW(Text: Cardinal): Integer;
+  external 'lstrlenW@kernel32.dll stdcall';
+procedure RtlMoveMemory(Destination: String; Source: Cardinal; Count: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall';
+
+function FixedDir: String;
+begin
+  Result := ExpandConstant('{commonpf64}\Garim');
+end;
+
+// Removes Garim Camera's class key and category entry from both registry
+// views, whatever wrote them.
+procedure RemoveCameraKeys;
+begin
+  RegDeleteKeyIncludingSubkeys(HKLM32, ClassKey);
+  RegDeleteKeyIncludingSubkeys(HKLM32, CategoryEntry);
+  RegDeleteKeyIncludingSubkeys(HKLM64, ClassKey);
+  RegDeleteKeyIncludingSubkeys(HKLM64, CategoryEntry);
+end;
+
+// --- The directory's access rules ---
+
+// Path's owner and DACL as SDDL text; returns 0 or the error code.
+function SecurityDescriptorText(const Path: String; var Text: String): Cardinal;
+var
+  Owner, Group, Dacl, Sacl, Descriptor, TextPointer, TextLength: Cardinal;
+  Chars: Integer;
+begin
+  Text := '';
+  Result := GetNamedSecurityInfoW(Path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION or DACL_SECURITY_INFORMATION,
+    Owner, Group, Dacl, Sacl, Descriptor);
+  if Result <> 0 then
+    Exit;
+  try
+    if not ConvertSecurityDescriptorToStringSecurityDescriptorW(Descriptor, SDDL_REVISION_1,
+      OWNER_SECURITY_INFORMATION or DACL_SECURITY_INFORMATION, TextPointer, TextLength) then begin
+      Result := DLLGetLastError;
+      if Result = 0 then
+        Result := $FFFFFFFF;
+      Exit;
+    end;
+    try
+      Chars := lstrlenW(TextPointer);
+      SetLength(Text, Chars);
+      if Chars > 0 then
+        RtlMoveMemory(Text, TextPointer, Chars * 2);
+    finally
+      LocalFree(TextPointer);
+    end;
+  finally
+    LocalFree(Descriptor);
+  end;
+end;
+
+// Why an SDDL text with owner and DACL is not one only an administrator
+// could have made, or '': the owner must be Administrators, SYSTEM or
+// TrustedInstaller; the DACL must not be protected (P among its flags, the
+// text between D: and the first entry); every access-allowed entry must be
+// inherited (ID among its flags). A directory made the ordinary way under
+// Program Files, or left by a killed Setup, passes.
+function AclProblem(Sddl: String): String;
+var
+  DaclAt, EntryEnd: Integer;
+  Owner, Flags, Entry, EntryType: String;
+begin
+  Result := '';
+  DaclAt := Pos('D:', Sddl);
+  if (Copy(Sddl, 1, 2) <> 'O:') or (DaclAt = 0) then begin
+    Result := 'no owner or no DACL in the security descriptor';
+    Exit;
+  end;
+  Owner := Copy(Sddl, 3, DaclAt - 3);
+  if (Owner <> 'BA') and (Owner <> 'SY') and (Owner <> TrustedInstallerSid) then begin
+    Result := 'the owner is not Administrators, SYSTEM or TrustedInstaller';
+    Exit;
+  end;
+  Delete(Sddl, 1, DaclAt + 1);
+  if Pos('(', Sddl) > 0 then
+    Flags := Copy(Sddl, 1, Pos('(', Sddl) - 1)
+  else
+    Flags := Sddl;
+  if Pos('P', Flags) > 0 then begin
+    Result := 'the DACL is protected';
+    Exit;
+  end;
+  while Pos('(', Sddl) > 0 do begin
+    Delete(Sddl, 1, Pos('(', Sddl));
+    EntryEnd := Pos(')', Sddl);
+    if EntryEnd = 0 then
+      EntryEnd := Length(Sddl) + 1;
+    Entry := Copy(Sddl, 1, EntryEnd - 1);
+    Delete(Sddl, 1, EntryEnd);
+    EntryType := Copy(Entry, 1, Pos(';', Entry) - 1);
+    Delete(Entry, 1, Pos(';', Entry));
+    Flags := Copy(Entry, 1, Pos(';', Entry) - 1);
+    if (EntryType = 'A') and (Pos('ID', Flags) = 0) then begin
+      Result := 'an access-allowed entry is not inherited';
+      Exit;
+    end;
+  end;
+end;
+
+// '' when Path does not exist or passes AclProblem; else what is wrong.
+function DirectoryProblem(const Path, Name: String): String;
+var
+  Sddl: String;
+  Error: Cardinal;
+begin
+  Result := '';
+  if not DirExists(Path) then
+    Exit;
+  Error := SecurityDescriptorText(Path, Sddl);
+  if Error <> 0 then
+    Result := Name + ': the security descriptor could not be read, error ' + IntToStr(Error)
+  else begin
+    Result := AclProblem(Sddl);
+    if Result <> '' then
+      Result := Name + ': ' + Result;
+  end;
+end;
+
+// --- The Microsoft C++ runtime ---
+
+function RuntimeKey: String;
+#ifdef TestHooks
+var
+  Prefix: String;
+#endif
+begin
+  Result := RuntimeKeyPrefix;
+#ifdef TestHooks
+  // Test builds only: the tests plant values under a prefix of their own.
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'RuntimeKeyPrefix', Prefix) then
+    Result := Prefix;
+#endif
+  Result := Result + '\' + RuntimeArch;
+end;
+
+// Whether one registry view, alone, holds Major and Minor as DWORDs at
+// least the required version (major first). Installed is not read:
+// Microsoft does not document it. Found says what the view holds.
+function RuntimeQualifies(RootKey: Integer; const Key: String; var Found: String): Boolean;
+var
+  Major, Minor: Cardinal;
+begin
+  Result := False;
+  if not RegQueryDWordValue(RootKey, Key, 'Major', Major) then begin
+    Found := 'none';
+    Exit;
+  end;
+  if not RegQueryDWordValue(RootKey, Key, 'Minor', Minor) then begin
+    Found := IntToStr(Major) + ' without a minor';
+    Exit;
+  end;
+  Found := IntToStr(Major) + '.' + IntToStr(Minor);
+  Result := (Major > RuntimeMinMajor) or ((Major = RuntimeMinMajor) and (Minor >= RuntimeMinMinor));
+end;
+
+// --- Versions ---
+
+function WithoutTestSuffix(const Version: String): String;
+begin
+  Result := Version;
+  if (Length(Result) > 5) and (Copy(Result, Length(Result) - 4, 5) = '-test') then
+    SetLength(Result, Length(Result) - 5);
+end;
+
+// The next dot-separated number of Rest, removed from it.
+function NextVersionPart(var Rest: String): Integer;
+var
+  Dot: Integer;
+begin
+  Dot := Pos('.', Rest);
+  if Dot = 0 then begin
+    Result := StrToIntDef(Rest, 0);
+    Rest := '';
+  end else begin
+    Result := StrToIntDef(Copy(Rest, 1, Dot - 1), 0);
+    Delete(Rest, 1, Dot);
+  end;
+end;
+
+// Whether version A is higher than B, comparing numbers (0.10.0 > 0.9.0).
+function VersionIsHigher(A, B: String): Boolean;
+var
+  X, Y: Integer;
+begin
+  Result := False;
+  A := WithoutTestSuffix(A);
+  B := WithoutTestSuffix(B);
+  while (A <> '') or (B <> '') do begin
+    X := NextVersionPart(A);
+    Y := NextVersionPart(B);
+    if X <> Y then begin
+      Result := X > Y;
+      Exit;
+    end;
+  end;
+end;
+
+// --- Refusals ---
+
+// The sentence and token of the first reason to install nothing, or ''.
+// Each is logged as "garim-refusal: <token>" with details that name no
+// user, path or program.
+function Refusal(var Token: String): String;
+var
+  Problem, Found32, Found64, Installed: String;
+  Qualifies32, Qualifies64: Boolean;
+begin
+  Token := '';
+  Result := '';
+  if CompareText(RemoveBackslashUnlessRoot(WizardDirValue), RemoveBackslashUnlessRoot(FixedDir)) <> 0 then begin
+    Token := 'dir';
+    Log('garim-refusal: dir (a directory other than the fixed one was given)');
+    Result := CustomMessage('WrongDirectory');
+    Exit;
+  end;
+  Problem := DirectoryProblem(FixedDir, 'Garim');
+  if Problem = '' then
+    Problem := DirectoryProblem(FixedDir + '\filters', 'Garim\filters');
+  if Problem <> '' then begin
+    Token := 'acl';
+    Log('garim-refusal: acl (' + Problem + ')');
+    Result := CustomMessage('DirectoryNotSafe');
+    Exit;
+  end;
+  Qualifies32 := RuntimeQualifies(HKLM32, RuntimeKey, Found32);
+  Qualifies64 := RuntimeQualifies(HKLM64, RuntimeKey, Found64);
+  Log(Format('garim-runtime: %s required; 32-bit view %s, 64-bit view %s',
+    [IntToStr(RuntimeMinMajor) + '.' + IntToStr(RuntimeMinMinor), Found32, Found64]));
+  if not Qualifies32 and not Qualifies64 then begin
+    Token := 'runtime-missing';
+    Log('garim-refusal: runtime-missing');
+    Result := CustomMessage('RuntimeMissing');
+    Exit;
+  end;
+  if RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', Installed) and
+     VersionIsHigher(Installed, '{#AppVersion}') then begin
+    Token := 'downgrade';
+    Log('garim-refusal: downgrade (installed ' + Installed + ', this is {#AppVersion})');
+    Result := CustomMessage('Downgrade');
+    Exit;
+  end;
+end;
+
+// --- The Preparing page's address ---
+
+// Where a button for the address would be made, with its handler. What the
+// page offers beside the selectable address is undecided: a button that
+// copies it, or one that opens Microsoft's page by a route that never
+// starts the browser with Setup's administrator rights. Until that is
+// decided the page has no button.
+procedure CreateRuntimeAddressButton;
+begin
+end;
+
+// Made once, hidden; shown by CurPageChanged when this run's refusal is
+// runtime-missing, so Back and Next never add a second one.
+procedure CreateRuntimeControls;
+begin
+  RuntimeAddressEdit := TNewEdit.Create(WizardForm);
+  RuntimeAddressEdit.Parent := WizardForm.PreparingPage;
+  RuntimeAddressEdit.ReadOnly := True;
+  RuntimeAddressEdit.Text := RuntimeAddress;
+  RuntimeAddressEdit.Visible := False;
+  CreateRuntimeAddressButton;
+end;
+
+// Under the Preparing page's sentence, which Setup sizes per message.
+procedure ShowRuntimeAddress(Show: Boolean);
+begin
+  RuntimeAddressEdit.Visible := Show;
+  if not Show then
+    Exit;
+  RuntimeAddressEdit.Left := WizardForm.PreparingLabel.Left;
+  RuntimeAddressEdit.Top := WizardForm.PreparingLabel.Top + WizardForm.PreparingLabel.Height + ScaleY(8);
+  RuntimeAddressEdit.Width := WizardForm.PreparingPage.Width - RuntimeAddressEdit.Left;
+end;
+
+// --- Events ---
+
+function InitializeSetup: Boolean;
+begin
+  UninstallKeyAtStart := RegKeyExists(HKLM64, UninstallKey);
+  Result := True;
+end;
+
+procedure InitializeWizard;
+begin
+  CreateRuntimeControls;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := Refusal(RefusalToken);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID <> wpPreparing then
+    RefusalToken := '';
+  if CurPageID = wpFinished then begin
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+      CustomMessage('FinishedOpenFromStart');
+    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  end;
+  if WizardSilent then
+    Exit;
+  ShowRuntimeAddress((CurPageID = wpPreparing) and (RefusalToken = 'runtime-missing'));
+end;
+
+// For CreateUninstallRegKey: Setup evaluates it after the filters were
+// registered and before the installation can no longer be rolled back, so
+// a registration that reported success and wrote nothing fails the install.
+function RegistrationReadBack: Boolean;
+var
+  Server32, Server64, Want32, Want64: String;
+  Category32, Category64: Boolean;
+begin
+  Want32 := ExpandConstant('{app}\filters\garim-camera-x86.dll');
+  Want64 := ExpandConstant('{app}\filters\') + NativeFilter;
+  if not RegQueryStringValue(HKLM32, ClassKey + '\InprocServer32', '', Server32) then
+    Server32 := '(none)';
+  if not RegQueryStringValue(HKLM64, ClassKey + '\InprocServer32', '', Server64) then
+    Server64 := '(none)';
+  Category32 := RegKeyExists(HKLM32, CategoryEntry);
+  Category64 := RegKeyExists(HKLM64, CategoryEntry);
+  if (CompareText(Server32, Want32) <> 0) or (CompareText(Server64, Want64) <> 0) or
+     not Category32 or not Category64 then begin
+    Log(Format('garim-readback: 32-bit view %s, category entry %d; 64-bit view %s, category entry %d',
+      [Server32, Ord(Category32), Server64, Ord(Category64)]));
+    RaiseException('garim-readback: Garim Camera was not registered as expected');
+  end;
+  Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    CopyStarted := True;
+end;
+
+// A first install that reached the copy and did not finish leaves no
+// camera registered: Inno Setup's rollback does not delete keys a filter
+// wrote itself. An upgrade and a refused run touch no key.
+procedure DeinitializeSetup;
+begin
+  if CopyStarted and not UninstallKeyAtStart and not RegKeyExists(HKLM64, UninstallKey) then begin
+    Log('garim: the first install did not finish; removing Garim Camera''s registration');
+    RemoveCameraKeys;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+  // Inno Setup only logs a failed unregistration.
+  RemoveCameraKeys;
+  if not UninstallSilent then
+    MsgBox(CustomMessage('SettingsLeft'), mbInformation, MB_OK);
+end;

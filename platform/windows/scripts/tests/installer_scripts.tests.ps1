@@ -4,7 +4,8 @@
 # Visual Studio, no dumpbin and no Inno Setup: the stage list against a
 # fake repository, the copy and the list of installed files, the fluent
 # reader, the import rules, the required runtime version, the version, tag
-# and output names, the PE header reader and the CLSID reader. Written for Windows PowerShell
+# and output names, the PE header reader and the CLSID reader; check_install.ps1's
+# comparisons on fake listings; and the text of installer\garim.iss. Written for Windows PowerShell
 # 5.1 and PowerShell 7, from anywhere:
 #
 #   powershell.exe -NoProfile -File platform\windows\scripts\tests\installer_scripts.tests.ps1
@@ -20,6 +21,8 @@ $scripts = Split-Path -Parent $PSScriptRoot
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
 . (Join-Path $scripts 'package.ps1')
 . (Join-Path $scripts 'installer_messages.ps1')
+. (Join-Path $scripts 'check_install.ps1')
+$issPath = Join-Path $repository 'platform\windows\installer\garim.iss'
 
 $script:Failures = 0
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('garim installer tests ' + [guid]::NewGuid().ToString('N'))
@@ -116,7 +119,7 @@ function Write-FakePe([string]$Path, [int]$Major, [int]$Minor) {
     return , $bytes
 }
 
-# The seven messages as fluent lines, joined by $Newline.
+# The eight messages as fluent lines, joined by $Newline.
 function Get-FluentText([string]$Newline, [string[]]$Skip = @()) {
     $lines = @('# a comment', '')
     foreach ($key in $InstallerMessageNames.Keys) {
@@ -306,7 +309,7 @@ Test-Case 'messages_read_crlf_and_lf_alike' {
     [IO.File]::WriteAllText($crlf, (Get-FluentText "`r`n"), $utf8)
     $fromLf = Read-InstallerMessages (Read-SourceLines $lf) $lf
     $fromCrlf = Read-InstallerMessages (Read-SourceLines $crlf) $crlf
-    Assert-Equal 7 $fromLf.Count 'messages from LF'
+    Assert-Equal 8 $fromLf.Count 'messages from LF'
     foreach ($key in $InstallerMessageNames.Keys) {
         Assert-Equal $fromLf[$key] $fromCrlf[$key] $key
         Assert-Equal "Text of $key." $fromCrlf[$key] "$key from CRLF"
@@ -321,7 +324,7 @@ Test-Case 'messages_read_a_file_that_starts_with_a_byte_order_mark' {
     Assert-Equal 0xEF ([IO.File]::ReadAllBytes($path)[0]) 'the file starts with the mark'
     $messages = Read-InstallerMessages (Read-SourceLines $path) $path
     Assert-Equal 'First.' $messages['installer-in-use'] 'first message'
-    Assert-Equal 7 $messages.Count 'messages'
+    Assert-Equal 8 $messages.Count 'messages'
 }
 
 Test-Case 'a_relative_out_lands_under_the_current_location' {
@@ -336,17 +339,25 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_seven_messages_each' {
+Test-Case 'the_real_fluent_files_produce_eight_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
         $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 7 $own.Count "$language messages"
+        Assert-Equal 8 $own.Count "$language messages"
         foreach ($name in $InstallerMessageNames.Values) {
             Assert-True (@($own | Where-Object { $_.StartsWith("$language.$name=") }).Count -eq 1) "$language.$name once"
         }
+        $define = @($lines | Where-Object { $_ -match "^#define RegistrationFailed_$language `"[^`"]+`"$" })
+        Assert-Equal 1 $define.Count "$language preprocessor string of the registration sentence"
     }
+}
+
+Test-Case 'a_double_quote_is_refused_where_the_sentence_becomes_a_preprocessor_string' {
+    Assert-Throws { Read-InstallerMessages @('installer-registration-failed = See "README".') 'en.ftl' } '^en\.ftl:1: a double quote'
+    $messages = Read-InstallerMessages @('installer-settings-left = Kept "as is".') 'en.ftl'
+    Assert-Equal 'Kept "as is".' $messages['installer-settings-left'] 'a quote elsewhere'
 }
 
 Test-Case 'dependents_are_read_from_both_blocks_whatever_their_extension' {
@@ -429,10 +440,40 @@ Test-Case 'a_filter_importing_the_runtime_fails' {
 
 Test-Case 'the_required_runtime_is_the_linker_of_onnxruntime' {
     $pe = Join-Path $scratch 'fake onnxruntime.dll'
-    Write-FakePe $pe 14 41 | Out-Null
-    Assert-Equal '14.41' (Get-RuntimeMin $pe) 'required runtime'
+    Write-FakePe $pe 14 44 | Out-Null
+    $runtime = Get-RuntimeMin $pe
+    Assert-True ($runtime.Major -is [int] -and $runtime.Minor -is [int]) 'two integers'
+    Assert-Equal '14.44' "$($runtime.Major).$($runtime.Minor)" 'required runtime'
+    Write-FakePe $pe 14 40 | Out-Null
+    Assert-Equal 40 (Get-RuntimeMin $pe).Minor 'the floor itself is accepted'
+}
+
+Test-Case 'a_runtime_below_the_floor_or_of_another_major_stops_packaging' {
+    $pe = Join-Path $scratch 'floor onnxruntime.dll'
     Write-FakePe $pe 14 4 | Out-Null
-    Assert-Equal '14.4' (Get-RuntimeMin $pe) 'a one-digit minor is written as it is'
+    Assert-Throws { Get-RuntimeMin $pe } 'not 14\.40 or later; a person must look'
+    Write-FakePe $pe 14 39 | Out-Null
+    Assert-Throws { Get-RuntimeMin $pe } 'a person must look'
+    Write-FakePe $pe 15 0 | Out-Null
+    Assert-Throws { Get-RuntimeMin $pe } 'a person must look'
+}
+
+Test-Case 'the_compiler_defines_name_every_input' {
+    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' '{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}' 14 44 'C:\m.inc' $false
+    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|/DClsid={D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}|' +
+        '/DRuntimeMinMajor=14|/DRuntimeMinMinor=44|/DMessagesFile=C:\m.inc') ($defines -join '|') 'release defines'
+    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' '{X}' 14 44 'C:\m.inc' $true
+    Assert-Equal '/DTestHooks=1' $test[-1] 'test hooks last'
+    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DWriteHostPath*' -or $_ -like '/DRuntimeMin=*' }).Count 'no host path, no one-string runtime'
+}
+
+Test-Case 'replace_native_is_refused_without_test_hooks' {
+    Assert-Throws {
+        & (Join-Path $scripts 'package.ps1') -Arch x64 -Version 0.1.0 -HostExe a -OnnxRuntime b -Filters c -OutDir d -NoCompile `
+            -SourceUrl 'https://example.invalid/garim' -ReplaceNative 'stub.dll'
+    } 'ReplaceNative is allowed only with -TestHooks'
+    Assert-Equal 'garim-camera-arm64x.dll' (Get-NativeFilterName 'arm64') 'arm64 native filter'
+    Assert-Equal 'garim-camera-x64.dll' (Get-NativeFilterName 'x64') 'x64 native filter'
 }
 
 Test-Case 'the_linker_version_is_read_only_from_a_pe_file' {
@@ -456,6 +497,115 @@ Test-Case 'the_clsid_is_read_from_the_transport_header' {
     $withCr = @($header | ForEach-Object { "$_`r" })
     Assert-Equal '{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}' (Get-TransportClsid $withCr) 'CLSID from CRLF lines'
     Assert-Throws { Get-TransportClsid @('#define OTHER 1') } 'GARIM_CAMERA_CLSID_TEXT not found'
+}
+
+# --- check_install.ps1's comparisons ---
+
+Test-Case 'the_expected_files_are_the_list_and_the_uninstallers_two' {
+    $expected = Get-ExpectedFiles @('garim-app.exe', "filters\garim-camera-x86.dll`r", '', 'licenses\LICENSE')
+    Assert-Equal 'garim-app.exe|filters\garim-camera-x86.dll|licenses\LICENSE|unins000.exe|unins000.dat' ($expected -join '|') 'expected'
+}
+
+Test-Case 'a_file_set_reports_missing_and_extra_without_case' {
+    $same = Compare-FileSet @('A.exe', 'filters\b.dll') @('a.EXE', 'FILTERS\B.dll')
+    Assert-Equal 0 ($same.Missing.Count + $same.Extra.Count) 'equal without case'
+    $set = Compare-FileSet @('a.exe', 'b.dll', 'unins000.dat') @('a.exe', 'c.tmp', 'unins000.dat')
+    Assert-Equal 'b.dll' ($set.Missing -join ',') 'missing'
+    Assert-Equal 'c.tmp' ($set.Extra -join ',') 'extra'
+    $empty = Compare-FileSet @('a.exe') @()
+    Assert-Equal 'a.exe' ($empty.Missing -join ',') 'nothing installed'
+}
+
+Test-Case 'an_inherited_directory_with_an_allowed_owner_passes' {
+    foreach ($owner in 'BA', 'SY', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') {
+        $sddl = "O:${owner}D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)"
+        Assert-Equal '' (Get-AclProblem $sddl) "owner $owner"
+    }
+    Assert-Equal '' (Get-AclProblem 'O:BAD:AI(D;OICI;FA;;;WD)(A;OICIID;FA;;;BA)') 'a non-inherited deny entry is no problem'
+}
+
+Test-Case 'a_directory_anyone_but_an_administrator_could_have_made_fails' {
+    Assert-True ((Get-AclProblem 'O:BUD:AI(A;OICIID;FA;;;BA)') -match '^owner BU') 'owner Users'
+    Assert-True ((Get-AclProblem 'O:S-1-5-21-1-2-3-1001D:AI(A;OICIID;FA;;;BA)') -match '^owner') 'owner a user'
+    Assert-True ((Get-AclProblem 'O:BAD:PAI(A;OICIID;FA;;;BA)') -match '^protected') 'protected DACL'
+    Assert-True ((Get-AclProblem 'O:BAD:P(A;;FA;;;BA)') -match '^protected') 'protected without AI'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;OICIID;FA;;;BA)(A;OICI;0x1301bf;;;BU)') -match 'not inherited') 'own allow entry'
+    Assert-True ((Get-AclProblem 'O:BAD:AI(A;;FA;;;BA)') -match 'not inherited') 'own allow entry without flags'
+    Assert-True ((Get-AclProblem 'D:AI(A;OICIID;FA;;;BA)') -match 'no owner') 'no owner'
+}
+
+Test-Case 'a_snapshot_comparison_names_every_difference' {
+    Assert-Equal 0 (Compare-Snapshot @('a', 'b') @('a', 'b')).Count 'equal'
+    Assert-Equal '- b 1|+ b 2|+ c' ((Compare-Snapshot @('a', 'b 1') @('a', 'b 2', 'c')) -join '|') 'differences'
+    Assert-Equal '- A|+ a' ((Compare-Snapshot @('A') @('a')) -join '|') 'case counts'
+}
+
+Test-Case 'check_install_holds_the_installers_app_id' {
+    $all = Read-SourceLines $issPath
+    $guid = @($all | ForEach-Object { [regex]::Match($_, '^#define AppGuid "([0-9A-F-]{36})"$') } |
+            Where-Object { $_.Success } | ForEach-Object { $_.Groups[1].Value })
+    Assert-Equal 1 $guid.Count 'one AppGuid define'
+    Assert-Equal $guid[0] $AppGuid 'check_install.ps1 and garim.iss'
+}
+
+# --- The installer script's text ---
+
+# garim.iss's lines without comments (a line starting with ';' in a section,
+# '//' in [Code]), the same whether checked out with LF or CRLF.
+function Get-IssLines {
+    $all = Read-SourceLines $issPath
+    return , @($all | Where-Object { $_ -notmatch '^\s*(;|//)' })
+}
+
+Test-Case 'the_installer_script_asks_for_no_log' {
+    $lines = Get-IssLines
+    foreach ($line in $lines) {
+        Assert-True ($line -notmatch 'SetupLogging|UninstallLogging') "logging directive: $line"
+    }
+}
+
+Test-Case 'the_installer_starts_no_program' {
+    $lines = Get-IssLines
+    foreach ($line in $lines) {
+        Assert-True ($line.Trim() -notmatch '^\[Run\]|^\[UninstallRun\]') "a run section: $line"
+        Assert-True ($line -notmatch 'ShellExec|Exec\(|CreateProcess|WinExec') "a program start: $line"
+    }
+    $addresses = @($lines | ForEach-Object { [regex]::Matches($_, 'https://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe|https://aka.ms/vc14/vc_redist.x64.exe' ($addresses -join '|') 'addresses'
+}
+
+Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
+    $lines = Read-SourceLines $issPath
+    $start = [Array]::IndexOf($lines, 'ArchitecturesAllowed=x64os')
+    Assert-True ($start -gt 0 -and $lines[$start - 1] -eq '#if Arch == "x64"') 'the x64 rules follow #if Arch == "x64"'
+    Assert-Equal 'ArchitecturesInstallIn64BitMode=x64os|MinVersion=10.0.19045|#elif Arch == "arm64"' `
+        ($lines[($start + 1)..($start + 3)] -join '|') 'x64 rules'
+    Assert-Equal 'ArchitecturesAllowed=arm64|ArchitecturesInstallIn64BitMode=arm64|MinVersion=10.0.22000|#endif' `
+        ($lines[($start + 4)..($start + 7)] -join '|') 'arm64 rules'
+    foreach ($name in 'ArchitecturesAllowed', 'ArchitecturesInstallIn64BitMode', 'MinVersion') {
+        Assert-Equal 2 @($lines | Where-Object { $_ -like "$name=*" }).Count "$name once per architecture"
+    }
+}
+
+Test-Case 'the_address_control_is_created_in_one_place' {
+    $lines = Get-IssLines
+    $creations = @($lines | Where-Object { $_ -match '\.Create\(' })
+    Assert-Equal 1 $creations.Count "controls created: $($creations -join ' | ')"
+    Assert-True ($creations[0] -match 'RuntimeAddressEdit := TNewEdit\.Create\(WizardForm\)') 'the address box'
+}
+
+Test-Case 'no_program_is_closed_or_shut_down' {
+    foreach ($directory in 'platform\windows\installer', 'platform\windows\scripts') {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $repository $directory) -Recurse -File)) {
+            if ($file.FullName -eq $PSCommandPath) { continue }
+            $lines = Read-SourceLines $file.FullName
+            foreach ($line in $lines) {
+                foreach ($word in 'RmShutdown', 'CloseApplications=yes', '/CLOSEAPPLICATIONS') {
+                    Assert-True (-not $line.Contains($word)) "$word in $($file.Name): $line"
+                }
+            }
+        }
+    }
 }
 
 } finally {

@@ -20,6 +20,14 @@
 #
 # Both files must hold exactly the keys of $InstallerMessageNames, which maps
 # each to the name garim.iss uses.
+#
+# The keys of $PreprocessorKeys are also written as preprocessor strings,
+# `#define <Name>_en "<text>"` and `#define <Name>_ko "<text>"`: garim.iss
+# appends them to a message of Inno Setup's own in [Messages], whose values
+# take no {cm:...} constant and are read only as written in the script
+# (the preprocessor's file functions read text as ANSI, so they cannot
+# take the sentence from the include's UTF-8 lines instead). Their text may
+# not hold a double quote, which would end the string.
 param(
     [string]$I18nDir,
     [string]$Out
@@ -35,7 +43,10 @@ $InstallerMessageNames = [ordered]@{
     'installer-registration-failed'      = 'RegistrationFailed'
     'installer-settings-left'            = 'SettingsLeft'
     'installer-finished-open-from-start' = 'FinishedOpenFromStart'
+    'installer-runtime-missing'          = 'RuntimeMissing'
 }
+
+$PreprocessorKeys = @('installer-registration-failed')
 
 # A file's lines, the same whether it was checked out with LF or CRLF.
 function Read-SourceLines([string]$Path) {
@@ -62,6 +73,9 @@ function Read-InstallerMessages([string[]]$Lines, [string]$File) {
         if ($text.Contains('%')) { throw "${where}: a percent sign is not allowed (Inno Setup reads it)" }
         if (-not $InstallerMessageNames.Contains($key)) { throw "${where}: unknown key $key" }
         if ($messages.Contains($key)) { throw "${where}: key $key appears twice" }
+        if ($PreprocessorKeys -contains $key -and $text.Contains('"')) {
+            throw "${where}: a double quote is not allowed in $key (it becomes a preprocessor string)"
+        }
         $messages[$key] = $text
     }
     return $messages
@@ -81,6 +95,11 @@ function ConvertTo-InnoMessages($English, $Korean, [string]$EnglishFile, [string
     foreach ($language in @(@('en', $English), @('ko', $Korean))) {
         foreach ($key in $InstallerMessageNames.Keys) {
             $lines.Add("$($language[0]).$($InstallerMessageNames[$key])=$($language[1][$key])")
+        }
+    }
+    foreach ($language in @(@('en', $English), @('ko', $Korean))) {
+        foreach ($key in $PreprocessorKeys) {
+            $lines.Add("#define $($InstallerMessageNames[$key])_$($language[0]) `"$($language[1][$key])`"")
         }
     }
     return ($lines -join "`r`n") + "`r`n"

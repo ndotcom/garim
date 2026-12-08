@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Checks what Garim's installer left on this machine. Reads only; needs an
+# elevated shell for nothing but reading the directory's security
+# descriptor where an administrator owns it.
+#
+#   scripts/check_install.ps1 -Mode Installed -Arch x64|arm64 -Version <v> -FileList <file>
+#   scripts/check_install.ps1 -Mode Absent -Arch x64|arm64
+#   scripts/check_install.ps1 -Mode Unchanged -Arch x64|arm64 -Snapshot <file>
+#
+# Installed: C:\Program Files\Garim holds exactly the files of -FileList
+#   (the <name>.files.txt package.ps1 wrote beside the installer) and the
+#   uninstaller's unins000.exe and unins000.dat; Garim Camera's class key
+#   and video-input category entry name the installed x86 filter in the
+#   32-bit registry view and the native one in the 64-bit view;
+#   HKLM\SOFTWARE\Garim does not exist (the host-path value is not written
+#   yet); the uninstall entry is in the 64-bit view only, with -Version as
+#   DisplayVersion; the Start-menu entry is the machine's, not a user's;
+#   no compatibility layer asks Windows to raise the host; the directory
+#   and filters\ have an allowed owner and no access rule of their own.
+# Absent: none of those exists.
+# Unchanged: the first call writes -Snapshot (the files under the
+#   directory with size and SHA-256, the directory's security descriptor,
+#   and the registry values above); a later call with the same file
+#   compares and reports every difference.
+#
+# One line per check, ok or FAIL; exit 1 after all were printed if any
+# failed. The comparisons are functions of their inputs, tested on fake
+# listings by scripts\tests\installer_scripts.tests.ps1.
+param(
+    [ValidateSet('Installed', 'Absent', 'Unchanged')][string]$Mode,
+    [ValidateSet('x64', 'arm64')][string]$Arch,
+    [string]$Version,
+    [string]$FileList,
+    [string]$Snapshot
+)
+$ErrorActionPreference = 'Stop'
+
+# The installer's AppId (garim.iss); a test keeps the two equal.
+$AppGuid = 'D2AD5225-D20E-4117-BE88-47D798DA7123'
+$UninstallKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{$AppGuid}_is1"
+$VideoInputCategory = '{860BB310-5D01-11d0-BD3B-00A0C911CE86}'
+$TrustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$LayersKey = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+
+# The files expected in the directory: the list package.ps1 wrote and the
+# uninstaller's two.
+function Get-ExpectedFiles([string[]]$ListLines) {
+    $names = @($ListLines | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ -ne '' })
+    return , @($names + @('unins000.exe', 'unins000.dat'))
+}
+
+# The names in $Expected but not in $Actual (Missing) and the reverse
+# (Extra), compared without case as Windows compares file names.
+function Compare-FileSet([string[]]$Expected, [string[]]$Actual) {
+    $want = @{}
+    foreach ($name in $Expected) { $want[$name.ToLowerInvariant()] = $name }
+    $have = @{}
+    foreach ($name in $Actual) { $have[$name.ToLowerInvariant()] = $name }
+    $missing = @($want.Keys | Where-Object { -not $have.ContainsKey($_) } | ForEach-Object { $want[$_] } | Sort-Object)
+    $extra = @($have.Keys | Where-Object { -not $want.ContainsKey($_) } | ForEach-Object { $have[$_] } | Sort-Object)
+    return [pscustomobject]@{ Missing = $missing; Extra = $extra }
+}
+
+# Why a directory's security descriptor (SDDL text with owner and DACL) is
+# not one only administrators could have made, or '' when it is. The rule
+# Setup applies: the owner is Administrators, SYSTEM or TrustedInstaller;
+# the DACL is not protected (no P among its flags, the text between D: and
+# the first entry); every access-allowed entry is inherited (ID among its
+# flags). Written separately from Setup's Pascal, so the two check each
+# other.
+function Get-AclProblem([string]$Sddl) {
+    if ($Sddl -notmatch '(?:^|\))?O:([^:]+?)(?:G:|D:|S:|$)') { return "no owner in '$Sddl'" }
+    $owner = $Matches[1]
+    if (@('BA', 'SY', $TrustedInstallerSid) -notcontains $owner) { return "owner $owner" }
+    $daclAt = $Sddl.IndexOf('D:')
+    if ($daclAt -lt 0) { return 'no DACL' }
+    $dacl = $Sddl.Substring($daclAt + 2)
+    $sacl = $dacl.IndexOf('S:')
+    if ($sacl -ge 0) { $dacl = $dacl.Substring(0, $sacl) }
+    $first = $dacl.IndexOf('(')
+    $flags = if ($first -ge 0) { $dacl.Substring(0, $first) } else { $dacl }
+    if ($flags.Contains('P')) { return "protected DACL ($flags)" }
+    foreach ($entry in [regex]::Matches($dacl, '\(([^)]*)\)')) {
+        $fields = $entry.Groups[1].Value -split ';'
+        if ($fields[0] -eq 'A' -and -not ($fields.Count -gt 1 -and $fields[1].Contains('ID'))) {
+            return "access-allowed entry not inherited: ($($entry.Groups[1].Value))"
+        }
+    }
+    return ''
+}
+
+# The lines of $After that differ from $Before, as '- old' and '+ new'.
+function Compare-Snapshot([string[]]$Before, [string[]]$After) {
+    $differences = New-Object Collections.Generic.List[string]
+    foreach ($line in $Before) { if ($After -cnotcontains $line) { $differences.Add("- $line") } }
+    foreach ($line in $After) { if ($Before -cnotcontains $line) { $differences.Add("+ $line") } }
+    return , $differences.ToArray()
+}
+
+function Get-InstallDir {
+    $key = Open-Key '64' 'SOFTWARE\Microsoft\Windows\CurrentVersion'
+    $programFiles = $key.GetValue('ProgramFilesDir')
+    $key.Dispose()
+    return Join-Path $programFiles 'Garim'
+}
+
+function Get-NativeFilterName([string]$Arch) {
+    if ($Arch -eq 'arm64') { return 'garim-camera-arm64x.dll' }
+    return 'garim-camera-x64.dll'
+}
+
+# HKLM\$Path in the 32- or 64-bit registry view, or $null.
+function Open-Key([string]$View, [string]$Path, [Microsoft.Win32.RegistryHive]$Hive = 'LocalMachine') {
+    $registryView = if ($View -eq '32') { [Microsoft.Win32.RegistryView]::Registry32 } else { [Microsoft.Win32.RegistryView]::Registry64 }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $registryView)
+    try { return $base.OpenSubKey($Path) } finally { $base.Dispose() }
+}
+
+function Get-Clsid {
+    $header = Join-Path $PSScriptRoot '..\src\garim_transport.h'
+    foreach ($line in [IO.File]::ReadAllLines($header)) {
+        if ($line.TrimEnd("`r") -match '^#define GARIM_CAMERA_CLSID_TEXT L"(\{[0-9A-F-]{36}\})"$') { return $Matches[1] }
+    }
+    throw "GARIM_CAMERA_CLSID_TEXT not found in $header"
+}
+
+# The registration of one view: the class key's InprocServer32 default
+# value (or $null) and whether the category entry exists.
+function Get-Registration([string]$View, [string]$Clsid) {
+    $server = Open-Key $View "SOFTWARE\Classes\CLSID\$Clsid\InprocServer32"
+    $path = $null
+    if ($server) { $path = $server.GetValue(''); $server.Dispose() }
+    $classKey = Open-Key $View "SOFTWARE\Classes\CLSID\$Clsid"
+    $category = Open-Key $View "SOFTWARE\Classes\CLSID\$VideoInputCategory\Instance\$Clsid"
+    $result = [pscustomobject]@{ ClassKey = [bool]$classKey; Server = $path; Category = [bool]$category }
+    if ($classKey) { $classKey.Dispose() }
+    if ($category) { $category.Dispose() }
+    return $result
+}
+
+function Get-DisplayVersion([string]$View) {
+    $key = Open-Key $View $UninstallKey
+    if (-not $key) { return $null }
+    try { return [string]$key.GetValue('DisplayVersion') } finally { $key.Dispose() }
+}
+
+function Test-KeyExists([string]$View, [string]$Path) {
+    $key = Open-Key $View $Path
+    if ($key) { $key.Dispose(); return $true }
+    return $false
+}
+
+function Get-RelativeFileNames([string]$Directory) {
+    $full = (Get-Item -LiteralPath $Directory -Force).FullName.TrimEnd('\')
+    return , @(Get-ChildItem -LiteralPath $full -Recurse -File -Force |
+            ForEach-Object { $_.FullName.Substring($full.Length + 1) })
+}
+
+$script:Failed = 0
+function Write-Check([bool]$Passed, [string]$What) {
+    if ($Passed) { [Console]::Out.WriteLine("ok   $What") } else { $script:Failed++; [Console]::Out.WriteLine("FAIL $What") }
+}
+
+$CommonStartMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Garim.lnk'
+$UserStartMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Garim.lnk'
+
+function Test-Installed([string]$Dir, [string]$Clsid) {
+    $expected = Get-ExpectedFiles ([IO.File]::ReadAllLines((Resolve-Path -LiteralPath $FileList).Path))
+    $actual = if (Test-Path -LiteralPath $Dir) { Get-RelativeFileNames $Dir } else { @() }
+    $set = Compare-FileSet $expected $actual
+    Write-Check ($set.Missing.Count -eq 0) "no file missing in $Dir $(if ($set.Missing.Count) { '(' + ($set.Missing -join ', ') + ')' })"
+    Write-Check ($set.Extra.Count -eq 0) "no file extra in $Dir $(if ($set.Extra.Count) { '(' + ($set.Extra -join ', ') + ')' })"
+    foreach ($pair in @(@('32', 'garim-camera-x86.dll'), @('64', (Get-NativeFilterName $Arch)))) {
+        $registration = Get-Registration $pair[0] $Clsid
+        $want = Join-Path $Dir "filters\$($pair[1])"
+        Write-Check ($registration.Server -and $registration.Server -ieq $want) "$($pair[0])-bit view: InprocServer32 is $want (found '$($registration.Server)')"
+        Write-Check $registration.Category "$($pair[0])-bit view: video-input category entry exists"
+    }
+    foreach ($view in '32', '64') { Write-Check (-not (Test-KeyExists $view 'SOFTWARE\Garim')) "$view-bit view: HKLM\SOFTWARE\Garim absent" }
+    $displayVersion = Get-DisplayVersion '64'
+    Write-Check ($displayVersion -ceq $Version) "uninstall entry (64-bit view): DisplayVersion $Version (found '$displayVersion')"
+    Write-Check ($null -eq (Get-DisplayVersion '32')) 'no uninstall entry in the 32-bit view'
+    Write-Check (Test-Path -LiteralPath $CommonStartMenu) "Start-menu entry $CommonStartMenu"
+    Write-Check (-not (Test-Path -LiteralPath $UserStartMenu)) "no per-user Start-menu entry $UserStartMenu"
+    $hostPath = Join-Path $Dir 'garim-app.exe'
+    foreach ($hive in 'LocalMachine', 'CurrentUser') {
+        $layers = Open-Key '64' $LayersKey $hive
+        $layer = $null
+        if ($layers) { $layer = $layers.GetValue($hostPath); $layers.Dispose() }
+        Write-Check (-not ("$layer" -match 'RUNASADMIN')) "no RUNASADMIN layer for the host in $hive"
+    }
+    foreach ($path in @($Dir, (Join-Path $Dir 'filters'))) {
+        $problem = if (Test-Path -LiteralPath $path) { Get-AclProblem (Get-Acl -LiteralPath $path).Sddl } else { 'missing' }
+        Write-Check ($problem -eq '') "access rules of $path are inherited, owner allowed $(if ($problem) { "($problem)" })"
+    }
+}
+
+function Test-Absent([string]$Dir, [string]$Clsid) {
+    Write-Check (-not (Test-Path -LiteralPath $Dir)) "no directory $Dir"
+    foreach ($view in '32', '64') {
+        $registration = Get-Registration $view $Clsid
+        Write-Check (-not $registration.ClassKey) "$view-bit view: no class key"
+        Write-Check (-not $registration.Category) "$view-bit view: no category entry"
+        Write-Check (-not (Test-KeyExists $view 'SOFTWARE\Garim')) "$view-bit view: HKLM\SOFTWARE\Garim absent"
+        Write-Check ($null -eq (Get-DisplayVersion $view)) "$view-bit view: no uninstall entry"
+    }
+    Write-Check (-not (Test-Path -LiteralPath $CommonStartMenu)) "no Start-menu entry $CommonStartMenu"
+}
+
+# What Unchanged compares, one line per fact, sorted.
+function Get-SnapshotLines([string]$Dir, [string]$Clsid) {
+    $lines = New-Object Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $Dir) {
+        $lines.Add("acl $Dir $((Get-Acl -LiteralPath $Dir).Sddl)")
+        foreach ($name in (Get-RelativeFileNames $Dir)) {
+            $file = Get-Item -LiteralPath (Join-Path $Dir $name) -Force
+            $lines.Add("file $name $($file.Length) $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)")
+        }
+    } else {
+        $lines.Add("no directory $Dir")
+    }
+    foreach ($view in '32', '64') {
+        $registration = Get-Registration $view $Clsid
+        $lines.Add("$view class key $($registration.ClassKey) server '$($registration.Server)' category $($registration.Category)")
+        $lines.Add("$view SOFTWARE\Garim $(Test-KeyExists $view 'SOFTWARE\Garim')")
+        $lines.Add("$view uninstall '$(Get-DisplayVersion $view)'")
+    }
+    $lines.Add("start menu $(Test-Path -LiteralPath $CommonStartMenu)")
+    [string[]]$sorted = $lines.ToArray()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    return , $sorted
+}
+
+function Test-Unchanged([string]$Dir, [string]$Clsid) {
+    $now = Get-SnapshotLines $Dir $Clsid
+    if (-not (Test-Path -LiteralPath $Snapshot)) {
+        [IO.File]::WriteAllLines($Snapshot, $now)
+        [Console]::Out.WriteLine("snapshot written to $Snapshot ($($now.Count) lines)")
+        return
+    }
+    $differences = Compare-Snapshot ([IO.File]::ReadAllLines($Snapshot)) $now
+    foreach ($difference in $differences) { [Console]::Out.WriteLine("  $difference") }
+    Write-Check ($differences.Count -eq 0) "unchanged since $Snapshot"
+}
+
+# Dot-sourced (by the tests): define the functions only.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+if (-not $Mode -or -not $Arch) { throw 'usage: check_install.ps1 -Mode Installed|Absent|Unchanged -Arch x64|arm64 [-Version <v> -FileList <file>] [-Snapshot <file>]' }
+if ($Mode -eq 'Installed' -and (-not $Version -or -not $FileList)) { throw '-Mode Installed needs -Version and -FileList' }
+if ($Mode -eq 'Unchanged' -and -not $Snapshot) { throw '-Mode Unchanged needs -Snapshot' }
+$installDir = Get-InstallDir
+$clsid = Get-Clsid
+switch ($Mode) {
+    'Installed' { Test-Installed $installDir $clsid }
+    'Absent' { Test-Absent $installDir $clsid }
+    'Unchanged' { Test-Unchanged $installDir $clsid }
+}
+if ($script:Failed -gt 0) {
+    [Console]::Out.WriteLine("$($script:Failed) check(s) failed")
+    exit 1
+}
+exit 0

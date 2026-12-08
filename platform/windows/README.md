@@ -32,8 +32,9 @@ for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
 | `CMakeLists.txt`, `cmake/arm64x.cmake` | one tree per architecture; the Arm64X image from an ARM64 tree and an ARM64EC tree |
 | `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `host_start.*` (whether and how the host is started), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
 | `probe/` | `garim-camera-probe`, the test program, and its sink filter (also used by the unit tests) |
-| `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does), `load_dll`, and `start_child` and `start_job_helper` (host_start_test's child and its helper in a job) |
-| `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1`, `package.ps1` and `installer_messages.ps1` (below; their tests in `scripts/tests/`) |
+| `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does), `load_dll`, and `start_child` and `start_job_helper` (host_start_test's child and its helper in a job), and `registers_nothing` (a COM server that registers nothing, for the installer's tests) |
+| `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1`, `package.ps1`, `installer_messages.ps1` and `check_install.ps1` (below; their tests in `scripts/tests/`) |
+| `installer/` | `garim.iss`, the setup program's Inno Setup script, and its README (how to build and run it, exit codes, limits) |
 
 `tests/import_search/` holds three Rust fixtures, not part of the filter:
 `planted.rs` (a DLL with one export), `needs_planted.rs` (a DLL that
@@ -782,7 +783,9 @@ elsewhere together and run there.
 
 ## Installer
 
-Two scripts prepare Garim's installer; neither builds anything.
+The setup program is `installer/garim.iss` (its README says how to build,
+run and test it, the exit codes and the known limits). Three scripts
+prepare and check it; none builds anything.
 
 - `scripts/package.ps1` stages the installation from built files: the host
   (`-HostExe`), `onnxruntime.dll` with its `LICENSE` and
@@ -813,14 +816,22 @@ Two scripts prepare Garim's installer; neither builds anything.
   `msvcp140_1.dll`. That check is a tripwire, not the guarantee: a library
   loaded at run time or reached through COM is not seen; what the code may
   use is held by the workspace's lint and dependency checks. The runtime
-  version the installer is to require is the linker version (major.minor)
+  version the installer requires is the linker version (major.minor)
   in `onnxruntime.dll`'s header; the script prints it and passes it to
-  Inno Setup as `RuntimeMin`. The stage goes to
+  Inno Setup as two integers, `RuntimeMinMajor` and `RuntimeMinMinor`
+  (`Get-IsccDefines` returns the whole list). A header that does not say
+  14.40 or later (14 being the only major it knows) stops packaging: a
+  person must look, since a header that under-reports would let the
+  installer accept a runtime too old for ONNX Runtime. The stage goes to
   `<OutDir>\stage\Garim`, the list of its files to
   `<OutDir>\garim-<version>-windows-<arch>-setup.files.txt`. `-TestHooks`
   marks a test build: version `<x.y.z>-test`, names ending
   `-setup-testhooks` (so the list is `...-setup-testhooks.files.txt`), and
-  a second line of `SOURCE.txt` says it is a test build. `-NoCompile` stops before Inno
+  a second line of `SOURCE.txt` says it is a test build. With `-TestHooks`,
+  `-ReplaceNative <file>` puts that file in the stage in place of the
+  native filter after every check (the installer's tests make
+  registration fail that way); without `-TestHooks` it is refused.
+  `-NoCompile` stops before Inno
   Setup is run, and the stage then has no Inno Setup licence file
   (`licenses\inno-setup\license.txt`); without it the script needs
   `installer\garim.iss` and `ISCC.exe`.
@@ -829,16 +840,24 @@ Two scripts prepare Garim's installer; neither builds anything.
   file. It accepts only one-line `key = text` messages (no placeable, no
   attribute, no control character, no percent sign) and exactly the keys
   of its table, the same in both languages; anything else is an error
-  naming the file and line.
+  naming the file and line. The registration sentence is also written as a
+  preprocessor string, which `garim.iss` appends to Inno Setup's own
+  registration error (`[Messages]` takes no `{cm:...}`).
+- `scripts/check_install.ps1 -Mode Installed|Absent|Unchanged` checks the
+  machine after Setup or the uninstaller: the installed files against the
+  list `package.ps1` wrote, the registration of both registry views, the
+  uninstall entry, the Start-menu entry, the directory's access rules, or
+  that nothing is left; `Unchanged` compares with a snapshot it wrote on
+  its first call.
 
 ```powershell
 scripts/package.ps1 -Arch x64 -Version 0.1.0 -HostExe <garim-app.exe> `
     -OnnxRuntime <dir> -Filters <dir> -OutDir <dir> -SourceUrl <https://...> -NoCompile
 ```
 
-Their tests need no Visual Studio, `dumpbin` or Inno Setup. They have been
-run under Windows PowerShell 5.1; CI runs them under PowerShell 7. Exit 1
-if any test fails:
+Their tests need no Visual Studio, `dumpbin` or Inno Setup (they also read
+`installer/garim.iss` as text). They have been run under Windows
+PowerShell 5.1 and PowerShell 7. Exit 1 if any test fails:
 
 ```powershell
 powershell.exe -NoProfile -File scripts\tests\installer_scripts.tests.ps1
