@@ -130,7 +130,7 @@ function Get-ReadSample([string]$Key) {
     return "Text of $Key."
 }
 
-# The twelve messages as fluent lines, joined by $Newline.
+# The thirteen messages as fluent lines, joined by $Newline.
 function Get-FluentText([string]$Newline, [string[]]$Skip = @()) {
     $lines = @('# a comment', '')
     foreach ($key in $InstallerMessageNames.Keys) {
@@ -334,6 +334,12 @@ Test-Case 'messages_take_one_names_placeable_only_in_the_marked_keys' {
     }
 }
 
+Test-Case 'a_message_may_hold_a_slash_and_a_colon' {
+    # The sentence that names a command-line switch holds a slash.
+    $messages = Read-InstallerMessages @('installer-no-close-applications = Run it without the /CLOSEAPPLICATIONS option: now.') 'en.ftl'
+    Assert-Equal 'Run it without the /CLOSEAPPLICATIONS option: now.' $messages['installer-no-close-applications'] 'the text as written'
+}
+
 Test-Case 'messages_refuse_a_control_character' {
     Assert-Throws { Read-InstallerMessages @("installer-downgrade = Close it`rand try again.") 'en.ftl' } '^en\.ftl:1: a control character'
     Assert-Throws { Read-InstallerMessages @("installer-downgrade = Close it`tand try again.") 'en.ftl' } '^en\.ftl:1: a control character'
@@ -351,7 +357,7 @@ Test-Case 'messages_read_crlf_and_lf_alike' {
     [IO.File]::WriteAllText($crlf, (Get-FluentText "`r`n"), $utf8)
     $fromLf = Read-InstallerMessages (Read-SourceLines $lf) $lf
     $fromCrlf = Read-InstallerMessages (Read-SourceLines $crlf) $crlf
-    Assert-Equal 12 $fromLf.Count 'messages from LF'
+    Assert-Equal 13 $fromLf.Count 'messages from LF'
     foreach ($key in $InstallerMessageNames.Keys) {
         Assert-Equal $fromLf[$key] $fromCrlf[$key] $key
         Assert-Equal (Get-ReadSample $key) $fromCrlf[$key] "$key from CRLF"
@@ -366,7 +372,7 @@ Test-Case 'messages_read_a_file_that_starts_with_a_byte_order_mark' {
     Assert-Equal 0xEF ([IO.File]::ReadAllBytes($path)[0]) 'the file starts with the mark'
     $messages = Read-InstallerMessages (Read-SourceLines $path) $path
     Assert-Equal 'First.' $messages['installer-downgrade'] 'first message'
-    Assert-Equal 12 $messages.Count 'messages'
+    Assert-Equal 13 $messages.Count 'messages'
 }
 
 Test-Case 'a_relative_out_lands_under_the_current_location' {
@@ -381,16 +387,17 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_twelve_messages_each' {
+Test-Case 'the_real_fluent_files_produce_thirteen_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
         $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 12 $own.Count "$language messages"
+        Assert-Equal 13 $own.Count "$language messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
             Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
         }
+        Assert-True (@($own | Where-Object { $_ -match "^$language\.NoCloseApplications=.*/CLOSEAPPLICATIONS" }).Count -eq 1) "$language.NoCloseApplications names the switch"
         foreach ($name in $InstallerMessageNames.Values) {
             Assert-True (@($own | Where-Object { $_.StartsWith("$language.$name=") }).Count -eq 1) "$language.$name once"
         }
@@ -618,16 +625,78 @@ Test-Case 'program_files_may_grant_only_read_and_execute' {
 # line count as outside.
 function Get-HookLines([string[]]$Lines) {
     $found = New-Object Collections.Generic.List[object]
+    $inHooks = Get-HookRegions $Lines
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i].Trim()
+        if ($line.Contains('GarimTest') -or $line.Contains('garim-test-')) {
+            $found.Add([pscustomobject]@{ Number = $i + 1; Text = $line; InHooks = $inHooks[$i] })
+        }
+    }
+    return , $found.ToArray()
+}
+
+# For each line, whether it lies in a hook region (the directive lines
+# themselves count as outside).
+function Get-HookRegions([string[]]$Lines) {
+    $regions = New-Object bool[] $Lines.Count
     $inHooks = $false
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i].Trim()
         if ($line -eq '#ifdef TestHooks') { $inHooks = $true; continue }
         if ($inHooks -and $line -match '^#(endif|else|elif)') { $inHooks = $false; continue }
-        if ($line.Contains('GarimTest') -or $line.Contains('garim-test-')) {
-            $found.Add([pscustomobject]@{ Number = $i + 1; Text = $line; InHooks = $inHooks })
+        $regions[$i] = $inHooks
+    }
+    return , $regions
+}
+
+# The Log(...) statements outside hook regions, each with its continuation
+# lines up to the one that ends with ';'.
+function Get-ReleaseLogStatements([string[]]$Lines) {
+    $inHooks = Get-HookRegions $Lines
+    $found = New-Object Collections.Generic.List[string]
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($inHooks[$i] -or $Lines[$i] -notmatch '\bLog\(') { continue }
+        $statement = $Lines[$i].Trim()
+        $j = $i
+        while (-not $Lines[$j].TrimEnd().EndsWith(';') -and $j + 1 -lt $Lines.Count) {
+            $j++
+            $statement += ' ' + $Lines[$j].Trim()
         }
+        $found.Add($statement)
     }
     return , $found.ToArray()
+}
+
+Test-Case 'a_release_build_logs_no_process_id_or_session' {
+    $statements = Get-ReleaseLogStatements (Read-SourceLines $issPath)
+    Assert-True ($statements.Count -ge 5) "the release log lines are found ($($statements.Count))"
+    foreach ($statement in $statements) {
+        foreach ($word in 'ProcessId', '.Session', 'Mine', 'Holders[') {
+            Assert-True (-not $statement.Contains($word)) "a release log line uses ${word}: $statement"
+        }
+    }
+    # The rule on a text that breaks it, across a continuation line.
+    $broken = Get-ReleaseLogStatements @("Log('x: ' +", '  IntToStr(Holders[I].ProcessId));', '#ifdef TestHooks', "Log(IntToStr(Mine));", '#endif')
+    Assert-Equal 1 $broken.Count 'statements outside the region'
+    Assert-True ($broken[0].Contains('Holders[')) "the continuation line is read: $($broken[0])"
+}
+
+Test-Case 'close_applications_is_the_first_refusal' {
+    # Inno Setup's own close-applications step, which a switch can turn on
+    # whatever the script says, would log and close every holder: refused
+    # before anything else is looked at.
+    $lines = Read-SourceLines $issPath
+    $start = [Array]::IndexOf($lines, 'function Refusal(var Token: String): String;')
+    Assert-True ($start -gt 0) 'the function Refusal'
+    $tokens = New-Object Collections.Generic.List[string]
+    for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) {
+        if ($lines[$i] -match "Token := '([a-z-]+)';") { $tokens.Add($Matches[1]) }
+    }
+    Assert-Equal 'close-applications|dir|acl|runtime-missing|downgrade|in-use' ($tokens -join '|') 'the refusals in order'
+    foreach ($switch in '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS') {
+        Assert-True (@($lines | Where-Object { $_.Contains("'$switch'") }).Count -eq 1) "the switch $switch is matched"
+    }
+    Assert-True (@($lines | Where-Object { $_ -match "GetIniBool\('Setup', 'CloseApplications'" }).Count -eq 1) 'a /LOADINF file is read for CloseApplications'
 }
 
 Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
@@ -640,7 +709,7 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         if ($hook.Text.Contains('garim-test-')) { $testLines++ }
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
-    foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails') {
+    foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
     Assert-True ($testLines -ge 3) "the probe, record and own-session lines are found ($testLines lines)"
@@ -758,13 +827,19 @@ Test-Case 'the_address_control_is_created_in_one_place' {
 }
 
 Test-Case 'no_program_is_closed_or_shut_down' {
+    # The switches that ask Setup to close programs appear only where they
+    # are refused (garim.iss), described (its README) and tried to prove
+    # the refusal (the device tests); no script passes them to run Setup.
+    $refusing = @('garim.iss', 'README.md', 'installer.tests.ps1')
     foreach ($directory in 'platform\windows\installer', 'platform\windows\scripts') {
         foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $repository $directory) -Recurse -File)) {
             if ($file.FullName -eq $PSCommandPath) { continue }
             $lines = Read-SourceLines $file.FullName
+            $words = @('RmShutdown', 'CloseApplications=yes')
+            if ($refusing -notcontains $file.Name) { $words += @('/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS') }
             foreach ($line in $lines) {
-                foreach ($word in 'RmShutdown', 'CloseApplications=yes', '/CLOSEAPPLICATIONS') {
-                    Assert-True (-not $line.Contains($word)) "$word in $($file.Name): $line"
+                foreach ($word in $words) {
+                    Assert-True ($line.IndexOf($word, [StringComparison]::OrdinalIgnoreCase) -lt 0) "$word in $($file.Name): $line"
                 }
             }
         }

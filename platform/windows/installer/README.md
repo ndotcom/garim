@@ -51,7 +51,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -93,7 +93,15 @@ Chromium's installer). A sharing violation means held. It probes all
 three once a second, up to five times, as Inno Setup's own copy retries
 a held file; a program that lets go within those four seconds is waited
 out. If a file is still held, the run is refused with `in-use`, and
-Setup closes no program, ever.
+Setup closes no program, ever. A command line that asks Inno Setup to
+close programs (`/CLOSEAPPLICATIONS`, which would turn on its own
+close-applications step whatever the script says, or the same through a
+`/LOADINF=` file) is refused before anything else with
+`close-applications`.
+
+A guarded file with the read-only attribute cannot be opened for write
+(error 5): the probe counts it as not held, and the copy's own handling
+meets it.
 
 The sentence names what holds the files, read with Windows' Restart
 Manager:
@@ -102,7 +110,7 @@ Manager:
 | --- | --- |
 | `garim` | Garim is open: quit it from its tray icon. |
 | up to three names, joined by `; ` | The programs of this user's session, by the names Windows gives them; "and others" when there are more than three. |
-| `other-account` | A program of another account (or of a session Windows cannot tell) holds them. |
+| `other-account` | A program of another account (or of a session Windows cannot tell) holds them; also every holder when Setup runs in session 0 (as SYSTEM, from a scheduled task or over SSH), where other accounts' services and tasks run too, so nobody is named there. |
 | `unknown` | Nobody could be named: Restart Manager did not answer, listed only services, or listed a program with no usable name. |
 
 What is read, shown and logged: the display names of programs that hold
@@ -110,12 +118,29 @@ those three files in the installing user's own session. They are shown
 to that user, and written to the log only when the caller asked for one
 with `/LOG`; Inno Setup itself logs the sentence too (`PrepareToInstall
 failed: ...`), so the names appear there a second time. A program of
-another session is never named, shown or logged. No process id, path or
-session is logged; a name is cut to what follows its last backslash,
-control characters and `;`, `%` and `&` become spaces, and it is cut to
-60 characters. Nothing is sent and nothing is kept. Garim is recognised
-by its host's file name (`garim-app`, as Windows names a program without
-a version resource).
+another session is never used, shown or logged. No process id, path or
+session is logged. A name is cut to what follows its last backslash;
+control characters (U+0000 to U+001F, U+007F to U+009F), the line and
+paragraph separators U+2028 and U+2029, the direction marks U+200E,
+U+200F, U+202A to U+202E and U+2066 to U+2069, U+FEFF, and `/`, `:`, `;`,
+`%` and `&` become spaces; it is cut to 60 characters and trimmed.
+Nothing is sent and nothing is kept. Garim is recognised by its host's
+file name (`garim-app`: measured on Windows 11, a console program of
+that file name with no version resource is named so).
+
+Other installers show the list differently. Inno Setup's own
+close-applications page shows every holder Restart Manager returns, one
+per line, uncut (`Setup.WizardForm.pas` L2084-2091 at tag is-6_7_1).
+Git for Windows' Inno Setup script lists every process Restart Manager
+returns, with its process id, on a page of its own
+(`git-for-windows/build-extra` at 2bfb43d6: `installer/install.iss`
+L670-705, `installer/modules.inc.iss` L298-323). Garim's sentence is one
+line on the Preparing page or in a message box, so it names three and
+says "and others" (the rest are named at the next run); a name is
+another program's text, so it is cut at 60 characters; and services and
+critical processes are left out, because the sentence asks to close a
+program's windows and a service has none (on Windows on ARM the
+translation-cache service XtaCache is listed beside every x86 holder).
 
 In a window the refusal is the Preparing page with Cancel only; there is
 no retry inside the run: close the programs and run Setup again. The

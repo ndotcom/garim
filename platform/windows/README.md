@@ -837,9 +837,11 @@ prepare and check it; none builds anything.
   `installer\garim.iss` and `ISCC.exe`.
 - `scripts/installer_messages.ps1` turns `i18n/en/installer.ftl` and
   `i18n/ko/installer.ftl` into an Inno Setup `[CustomMessages]` include
-  file. It accepts only one-line `key = text` messages (no placeable, no
-  attribute, no control character, no percent sign) and exactly the keys
-  of its table, the same in both languages; anything else is an error
+  file. It accepts only one-line `key = text` messages (no attribute, no
+  control character, no percent sign, and no placeable except one
+  `{ $names }` in each of `installer-in-use-named` and
+  `installer-in-use-named-more`, written as Inno Setup's `%1`) and exactly
+  the keys of its table, the same in both languages; anything else is an error
   naming the file and line. The registration sentence is also written as a
   preprocessor string, which `garim.iss` appends to Inno Setup's own
   registration error (`[Messages]` takes no `{cm:...}`).

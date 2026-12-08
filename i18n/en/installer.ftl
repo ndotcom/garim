@@ -7,6 +7,8 @@
 # installer-registration-failed is appended to the installer's own error.
 
 # draft (Windows installer): not yet confirmed by the maintainer
+installer-no-close-applications = Garim's Setup does not close other programs. Run it again without the /CLOSEAPPLICATIONS option.
+# draft (Windows installer): not yet confirmed by the maintainer
 installer-in-use-garim = Garim is open. Quit it from its tray icon and try again.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-in-use-named = Programs using Garim Camera: { $names }. Close all windows of each one and try again. If this message comes back, wait a minute and try again.

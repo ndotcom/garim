@@ -1042,7 +1042,8 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 12] = [
+    const INSTALLER_IDS: [&str; 13] = [
+        "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
         "installer-in-use-named-more",

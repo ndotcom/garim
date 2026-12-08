@@ -6,11 +6,11 @@
 //   load         LoadLibraryW(path): a filter loaded as a browser loads it;
 //   image        nothing is opened: the running image is what is held (the
 //                tests install it as the host);
-//   read         CreateFileW(path, GENERIC_READ, FILE_SHARE_READ);
-//   read-delete  the same, sharing read and delete.
+//   read         CreateFileW(path, GENERIC_READ, FILE_SHARE_READ).
 // It then prints "ready", waits until the named event (made if the test has
-// not made it) is set or the seconds have passed, lets go and exits 0. Exit
-// 1 when the hold could not be taken, 64 for bad arguments.
+// not made it) is set or the seconds have passed (600 when none are given,
+// so a holder whose test was killed lets go in the end), lets go and exits
+// 0. Exit 1 when the hold could not be taken, 64 for bad arguments.
 //
 // A console program with no window; it imports kernel32 alone (the static
 // CRT included), so it passes package.ps1's checks when staged as the host.
@@ -61,8 +61,8 @@ private:
 };
 
 int usage() {
-  std::printf("usage: garim-test-holder load|image|read|read-delete <path> "
-              "<event-name> [<seconds>]\n");
+  std::printf("usage: garim-test-holder load|image|read <path> <event-name> "
+              "[<seconds>]\n");
   return 64;
 }
 
@@ -84,9 +84,8 @@ int hold_until_released(HANDLE event, DWORD limit) {
   return 0;
 }
 
-int open_and_hold(const wchar_t *path, DWORD sharing, HANDLE event,
-                  DWORD limit) {
-  OwnedHandle file(CreateFileW(path, GENERIC_READ, sharing, nullptr,
+int read_and_hold(const wchar_t *path, HANDLE event, DWORD limit) {
+  OwnedHandle file(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!file.valid()) {
     return failed("CreateFileW");
@@ -102,7 +101,7 @@ int wmain(int argc, wchar_t **argv) {
   }
   const wchar_t *mode = argv[1];
   const wchar_t *path = argv[2];
-  DWORD limit = INFINITE;
+  DWORD limit = 600 * 1000;
   if (argc == 5) {
     wchar_t *end = nullptr;
     const unsigned long seconds = std::wcstoul(argv[4], &end, 10);
@@ -126,11 +125,7 @@ int wmain(int argc, wchar_t **argv) {
     return hold_until_released(event.get(), limit);
   }
   if (std::wcscmp(mode, L"read") == 0) {
-    return open_and_hold(path, FILE_SHARE_READ, event.get(), limit);
-  }
-  if (std::wcscmp(mode, L"read-delete") == 0) {
-    return open_and_hold(path, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                         event.get(), limit);
+    return read_and_hold(path, event.get(), limit);
   }
   return usage();
 }

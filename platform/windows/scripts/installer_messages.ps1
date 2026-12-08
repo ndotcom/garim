@@ -42,6 +42,7 @@ $ErrorActionPreference = 'Stop'
 
 # Fluent key -> Inno Setup custom-message name. The one table of the keys.
 $InstallerMessageNames = [ordered]@{
+    'installer-no-close-applications'    = 'NoCloseApplications'
     'installer-in-use-garim'             = 'InUseGarim'
     'installer-in-use-named'             = 'InUseNamed'
     'installer-in-use-named-more'        = 'InUseNamedMore'
