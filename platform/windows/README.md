@@ -778,27 +778,32 @@ Two scripts prepare Garim's installer; neither builds anything.
   `scripts/fetch_onnxruntime.py` extracts), the x86 and the native filter
   (`-Filters`), what `models/MANIFEST.toml` names (the manifest, and for
   each model its file, `LICENSE`, `NOTICE` if any and `MODEL_CARD.md`;
-  nothing else under `models/`), the Microsoft C++ runtime DLLs from the
-  newest Visual Studio's redistributable, and the licence texts under
-  `licenses\` at their repository paths (`THIRD_PARTY_LICENSES.html` must
-  have been generated first). It also writes `licenses\RUNTIME.txt` (the
-  runtime's redistributable version and file versions) and
-  `licenses\SOURCE.txt` (where this version's source is: `-SourceUrl`,
-  required, and the tag `v<version>`). Relative paths are taken from
-  PowerShell's current location.
+  nothing else under `models/`), and the licence texts under `licenses\`
+  at their repository paths (`THIRD_PARTY_LICENSES.html` must have been
+  generated first). It also writes `licenses\SOURCE.txt`, one line
+  `<repository URL> <tag>` naming where this version's source is
+  (`-SourceUrl`, required, and the tag `v<version>`). No file of
+  Microsoft's C++ runtime is staged: the host must be built with the
+  static C runtime (`+crt-static`), the filters already link theirs
+  statically, and `onnxruntime.dll` needs the Microsoft C++ runtime
+  installed on the machine, which the installer is to check. Relative
+  paths are taken from PowerShell's current location.
   It checks with `dumpbin` that every static and delay-loaded import of the
   host, `onnxruntime.dll` and the filters is staged beside the host or on a
-  short measured list of Windows' own, and that the filters import no C++
-  runtime. That check is a tripwire, not the guarantee: a library loaded at
-  run time or reached through COM is not seen; what the code may use is
-  held by the workspace's lint and dependency checks. It also checks that
-  the runtime is not older than the toolsets that linked the host and
-  `onnxruntime.dll` (major.minor; the stricter decides). The stage goes to
+  short measured list of Windows' own; that the host and the filters import
+  no C++ runtime; and that `onnxruntime.dll` imports none but the installed
+  runtime's `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and
+  `msvcp140_1.dll`. That check is a tripwire, not the guarantee: a library
+  loaded at run time or reached through COM is not seen; what the code may
+  use is held by the workspace's lint and dependency checks. The runtime
+  version the installer is to require is the linker version (major.minor)
+  in `onnxruntime.dll`'s header; the script prints it and passes it to
+  Inno Setup as `RuntimeMin`. The stage goes to
   `<OutDir>\stage\Garim`, the list of its files to
   `<OutDir>\garim-<version>-windows-<arch>-setup.files.txt`. `-TestHooks`
   marks a test build: version `<x.y.z>-test`, names ending
   `-setup-testhooks` (so the list is `...-setup-testhooks.files.txt`), and
-  `SOURCE.txt` says it is a test build. `-NoCompile` stops before Inno
+  a second line of `SOURCE.txt` says it is a test build. `-NoCompile` stops before Inno
   Setup is run, and the stage then has no Inno Setup licence file
   (`licenses\inno-setup\license.txt`); without it the script needs
   `installer\garim.iss` and `ISCC.exe`.

@@ -20,14 +20,13 @@
 # Steps, each a function below:
 # 1. the list of what is installed, read from the repository and the inputs
 #    (Get-StageList); a missing file is an error naming it;
-# 2. the Microsoft C++ runtime DLLs, app-local, from the newest Visual
-#    Studio's redistributable directory (Get-RuntimeFiles);
-# 3. the host's, onnxruntime.dll's and the filters' static and delay-loaded
-#    imports are staged beside the host or on a list of Windows' own, and the
-#    filters import no C++ runtime (Assert-Imports);
-# 4. the runtime is not older than the toolsets that linked the host and
-#    onnxruntime.dll (Assert-RuntimeNotOlder);
-# 5. turn the fluent sentences into <OutDir>\stage\messages.iss.inc; copy
+# 2. the host's, onnxruntime.dll's and the filters' static and delay-loaded
+#    imports are staged beside the host or on a list of Windows' own; only
+#    onnxruntime.dll may import the Microsoft C++ runtime, which is not
+#    staged: the installer requires it to be installed (Assert-Imports);
+# 3. the runtime version the installer requires: the linker version of
+#    onnxruntime.dll (Get-RuntimeMin), passed to ISCC as RuntimeMin;
+# 4. turn the fluent sentences into <OutDir>\stage\messages.iss.inc; copy
 #    into <OutDir>\stage\Garim; write the list of installed files beside the
 #    installer's name (<name>.files.txt); compile installer\garim.iss with
 #    ISCC.exe. -NoCompile stops before the compile.
@@ -77,6 +76,12 @@ $WindowsDlls = @(
     'api-ms-win-crt-convert-l1-1-0.dll', 'api-ms-win-crt-time-l1-1-0.dll',
     'api-ms-win-crt-filesystem-l1-1-0.dll'
 )
+
+# The installed Microsoft C++ runtime: the only runtime files onnxruntime.dll
+# may import (it is built against the shared runtime). No runtime file is
+# staged; the installer requires this runtime to be present. The host and
+# the filters link the C runtime statically and import none of it.
+$InstalledRuntimeDlls = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')
 
 # The asset licences scripts/package_asset_licences.sh requires by name, so
 # that a rename cannot empty the set silently. Kept equal to that script's
@@ -234,12 +239,14 @@ function Get-SetupNames([string]$Version, [string]$Arch, [bool]$TestHooks) {
 }
 
 # The text of licenses\SOURCE.txt: where the Corresponding Source of this
-# version is (GPL-3.0 section 6).
+# version is (GPL-3.0 section 6). Its first line is exactly
+# `<repository URL> <tag>`, the same form on every system; a test build
+# names the tag of the version it was built from and says on a second
+# line that it is a test build.
 function Get-SourceNotice([string]$SourceUrl, [string]$Tag, [bool]$TestHooks) {
-    if ($TestHooks) {
-        return "Source code of this test build of Garim (not a release): $SourceUrl, built from tag $Tag and its test variant.`r`n"
-    }
-    return "Source code of this version of Garim: $SourceUrl, tag $Tag`r`n"
+    $text = "$SourceUrl $Tag`r`n"
+    if ($TestHooks) { $text += "This is a test build of Garim, not a release.`r`n" }
+    return $text
 }
 
 # Garim Camera's CLSID from the lines of platform/windows/src/garim_transport.h,
@@ -280,54 +287,53 @@ function Get-DependentNames([string[]]$Lines) {
 }
 
 # The names a program finds beside the host: the stage list's top-level
-# DLLs and the runtime files. Never filters\*: those are loaded into other
-# programs' processes, not the host's.
-function Get-NamesBesideHost($StageList, $RuntimeFiles) {
+# DLLs. Never filters\*: those are loaded into other programs' processes,
+# not the host's.
+function Get-NamesBesideHost($StageList) {
     $names = @($StageList | Where-Object { $_.Destination -notmatch '\\' -and $_.Destination -like '*.dll' } |
-            ForEach-Object { $_.Destination }) + @($RuntimeFiles | ForEach-Object { $_.Destination })
+            ForEach-Object { $_.Destination })
     return , $names
 }
 
-# Step 3's rule for one binary: the imported modules that are neither
-# staged beside the program nor on the list of Windows' own. A filter
-# loads into other programs' processes, so for it nothing is "staged", and
-# a C++ runtime import is refused (its runtime is linked statically).
-function Get-ImportOffenders([string[]]$Imports, [string[]]$Staged, [bool]$IsFilter) {
+# Which rule an installed binary's imports follow: 'host' for garim-app.exe,
+# 'onnxruntime' for onnxruntime.dll, 'filter' for filters\*.
+function Get-ImportRule([string]$Destination) {
+    if ($Destination -eq 'garim-app.exe') { return 'host' }
+    if ($Destination -eq 'onnxruntime.dll') { return 'onnxruntime' }
+    if ($Destination -like 'filters\*') { return 'filter' }
+    throw "no import rule for $Destination"
+}
+
+# Step 2's rule for one binary: the imported modules that are neither
+# staged beside the program nor on the list of Windows' own, by $Rule:
+# - 'host': no C++ runtime at all (it links the C runtime statically);
+# - 'onnxruntime': the installed Microsoft C++ runtime's four DLLs are
+#   allowed, and no other runtime name;
+# - 'filter': loaded into other programs' processes, so nothing is
+#   "staged" for it, and no C++ runtime or api-ms-win-crt-* (its runtime is
+#   linked statically).
+function Get-ImportOffenders([string[]]$Imports, [string[]]$Staged, [string]$Rule) {
+    if ($Rule -ne 'host' -and $Rule -ne 'onnxruntime' -and $Rule -ne 'filter') { throw "unknown import rule '$Rule'" }
     $stagedNames = @($Staged | ForEach-Object { $_.ToLowerInvariant() })
     $windows = @($WindowsDlls | ForEach-Object { $_.ToLowerInvariant() })
     $offenders = New-Object Collections.Generic.List[string]
     foreach ($import in $Imports) {
-        $name = $import.Trim().ToLowerInvariant()
-        if ($IsFilter) {
-            if ($name -like 'vcruntime*' -or $name -like 'msvcp*' -or $name -like 'api-ms-win-crt-*') {
-                $offenders.Add($import.Trim()); continue
+        $shown = $import.Trim()
+        $name = $shown.ToLowerInvariant()
+        $isRuntime = $name -like 'vcruntime*' -or $name -like 'msvcp*'
+        if ($Rule -eq 'filter') {
+            if ($isRuntime -or $name -like 'api-ms-win-crt-*') { $offenders.Add($shown); continue }
+        } elseif ($isRuntime) {
+            if ($Rule -eq 'onnxruntime' -and $InstalledRuntimeDlls -contains $name) { continue }
+            if ($Rule -eq 'host') {
+                $offenders.Add("$shown (the host must be built with the static C runtime (+crt-static))"); continue
             }
+            $offenders.Add($shown); continue
         } elseif ($stagedNames -contains $name) { continue }
         if ($windows -contains $name) { continue }
-        $offenders.Add($import.Trim())
+        $offenders.Add($shown)
     }
     return , $offenders.ToArray()
-}
-
-# Step 4's rule: the runtime files whose file version's major.minor is below
-# the highest linker version among $Linkers (objects with Name, Major,
-# Minor): the stricter one decides. $RuntimeVersions maps a file name to its
-# file version (a.b.c.d). Each message names every number compared.
-function Get-OlderRuntimeFiles($RuntimeVersions, $Linkers) {
-    $strict = @($Linkers | Sort-Object Major, Minor -Descending)[0]
-    $linkerText = (@($Linkers | ForEach-Object { "$($_.Name) $($_.Major).$($_.Minor)" }) -join ', ')
-    $names = @($RuntimeVersions.Keys | Sort-Object)
-    $runtimeText = (@($names | ForEach-Object { "$_ $($RuntimeVersions[$_])" }) -join ', ')
-    $older = New-Object Collections.Generic.List[string]
-    foreach ($name in $names) {
-        $parts = ([string]$RuntimeVersions[$name]) -split '\.'
-        $major = [int]$parts[0]
-        $minor = [int]$parts[1]
-        if ($major -lt $strict.Major -or ($major -eq $strict.Major -and $minor -lt $strict.Minor)) {
-            $older.Add("$name $($RuntimeVersions[$name]) is older than linker $($strict.Major).$($strict.Minor) of $($strict.Name) (linkers: $linkerText; runtime: $runtimeText; major.minor compared only)")
-        }
-    }
-    return , $older.ToArray()
 }
 
 # The linker version in a PE file's optional header (its bytes 2 and 3),
@@ -344,42 +350,19 @@ function Get-PeLinkerVersion([string]$Path) {
     return [pscustomobject]@{ Name = (Split-Path -Leaf $Path); Major = [int]$bytes[$linkerOffset]; Minor = [int]$bytes[$linkerOffset + 1] }
 }
 
+# Step 3. The runtime version the installer requires, `<major>.<minor>`: the
+# linker version that built onnxruntime.dll, the one installed file that
+# needs the Microsoft C++ runtime (Microsoft: the installed redistributable
+# must be the same or later than the build tools that created the program).
+function Get-RuntimeMin([string]$OnnxRuntimeDll) {
+    $linker = Get-PeLinkerVersion $OnnxRuntimeDll
+    return "$($linker.Major).$($linker.Minor)"
+}
+
 function Get-VsWhere {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere not found at ${vswhere}; is Visual Studio installed?" }
     return $vswhere
-}
-
-# Step 2. The C++ runtime DLLs of the newest Visual Studio's newest
-# redistributable, as (Source, Destination, Version, Redistributable).
-function Get-RuntimeFiles([string]$Arch) {
-    $vsPath = @(& (Get-VsWhere) -latest -products * -property installationPath)[0]
-    if (-not $vsPath) { throw 'vswhere found no Visual Studio installation' }
-    $redist = Join-Path $vsPath 'VC\Redist\MSVC'
-    $newest = @(Get-ChildItem -LiteralPath $redist -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
-            Sort-Object { [version]$_.Name } -Descending)[0]
-    if (-not $newest) { throw "no versioned redistributable directory under $redist" }
-    $crt = @(Get-ChildItem -LiteralPath (Join-Path $newest.FullName $Arch) -Directory -Filter 'Microsoft.VC14*.CRT')[0]
-    if (-not $crt) { throw "no Microsoft.VC14*.CRT directory under $($newest.FullName)\$Arch" }
-    $names = @('vcruntime140.dll', 'msvcp140.dll', 'msvcp140_1.dll')
-    if ($Arch -eq 'x64') { $names += 'vcruntime140_1.dll' }
-    Write-Host "runtime: $($crt.FullName)"
-    foreach ($name in $names) {
-        $entry = New-StageEntry (Join-Path $crt.FullName $name) $name
-        $info = (Get-Item -LiteralPath $entry.Source).VersionInfo
-        $fileVersion = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
-        Write-Host "runtime: $name $fileVersion"
-        [pscustomobject]@{ Source = $entry.Source; Destination = $name; Version = $fileVersion; Redistributable = $newest.Name }
-    }
-}
-
-# The text of licenses\RUNTIME.txt: which runtime was installed, without
-# the build machine's paths.
-function Get-RuntimeRecord($RuntimeFiles) {
-    $redistributable = @($RuntimeFiles | ForEach-Object { $_.Redistributable } | Sort-Object -Unique) -join ', '
-    $lines = @("The Microsoft C++ runtime installed beside garim-app.exe, from Visual Studio's redistributable $redistributable`:")
-    $lines += @($RuntimeFiles | ForEach-Object { "$($_.Destination) $($_.Version)" })
-    return ($lines -join "`r`n") + "`r`n"
 }
 
 # The module names a binary imports, statically or delay-loaded.
@@ -403,43 +386,31 @@ function Find-Dumpbin {
     return $found[0]
 }
 
-# Step 3.
-function Assert-Imports($StageList, $RuntimeFiles) {
+# Step 2.
+function Assert-Imports($StageList) {
     $dumpbin = Find-Dumpbin
-    $besideHost = Get-NamesBesideHost $StageList $RuntimeFiles
+    $besideHost = Get-NamesBesideHost $StageList
     $failed = @()
     foreach ($entry in @($StageList | Where-Object { $_.Destination -eq 'garim-app.exe' -or $_.Destination -like '*.dll' })) {
         $imports = Get-Imports $dumpbin $entry.Source
-        $offenders = Get-ImportOffenders $imports $besideHost ($entry.Destination -like 'filters\*')
+        $offenders = Get-ImportOffenders $imports $besideHost (Get-ImportRule $entry.Destination)
         Write-Output "imports of $($entry.Destination): $($imports -join ', ')"
         if ($offenders.Count -gt 0) { $failed += "$($entry.Destination) imports $($offenders -join ', ')" }
     }
-    if ($failed.Count -gt 0) { throw "imports outside the installation and the list of Windows' own: $($failed -join '; ')" }
+    if ($failed.Count -gt 0) { throw "imports outside the installation and the lists of Windows' own: $($failed -join '; ')" }
 }
 
-# Step 4.
-function Assert-RuntimeNotOlder([string]$HostExe, [string]$OnnxRuntimeDll, $RuntimeFiles) {
-    $linkers = @((Get-PeLinkerVersion $HostExe), (Get-PeLinkerVersion $OnnxRuntimeDll))
-    $versions = @{}
-    foreach ($file in $RuntimeFiles) { $versions[$file.Destination] = $file.Version }
-    $older = Get-OlderRuntimeFiles $versions $linkers
-    if ($older.Count -gt 0) { throw ($older -join '; ') }
-    $compared = @($linkers | ForEach-Object { "$($_.Name) $($_.Major).$($_.Minor)" }) -join ', '
-    Write-Output "runtime: not older than the linkers ($compared; major.minor compared only)"
-}
-
-# Step 5's copy, with the two generated texts. The stage directory must not
+# Step 4's copy, with the generated SOURCE.txt. The stage directory must not
 # exist yet: nothing is removed.
-function Copy-Stage([string]$StageDir, $StageList, $RuntimeFiles, [string]$SourceNotice) {
+function Copy-Stage([string]$StageDir, $StageList, [string]$SourceNotice) {
     if (Test-Path -LiteralPath $StageDir) { throw "$StageDir exists; remove it or choose another -OutDir" }
-    foreach ($entry in @($StageList) + @($RuntimeFiles)) {
+    foreach ($entry in @($StageList)) {
         $target = Join-Path $StageDir $entry.Destination
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         Copy-Item -LiteralPath $entry.Source -Destination $target
     }
     $licenses = Join-Path $StageDir 'licenses'
     New-Item -ItemType Directory -Force -Path $licenses | Out-Null
-    [IO.File]::WriteAllText((Join-Path $licenses 'RUNTIME.txt'), (Get-RuntimeRecord $RuntimeFiles), $Utf8NoBom)
     [IO.File]::WriteAllText((Join-Path $licenses 'SOURCE.txt'), $SourceNotice, $Utf8NoBom)
 }
 
@@ -488,9 +459,9 @@ function Invoke-Package {
     }
 
     $stageList = Get-StageList $repository $Arch $hostFile $runtimeDir $filtersDir $innoLicence
-    $runtimeFiles = @(Get-RuntimeFiles $Arch)
-    Assert-Imports $stageList $runtimeFiles
-    Assert-RuntimeNotOlder $hostFile (Join-Path $runtimeDir 'onnxruntime.dll') $runtimeFiles
+    Assert-Imports $stageList
+    $runtimeMin = Get-RuntimeMin (Join-Path $runtimeDir 'onnxruntime.dll')
+    Write-Output "required runtime: $runtimeMin (the linker that built onnxruntime.dll)"
 
     # The sentences first: a fluent error then leaves no stage behind to
     # block the next run.
@@ -500,13 +471,14 @@ function Invoke-Package {
     & (Join-Path $PSScriptRoot 'installer_messages.ps1') -I18nDir (Join-Path $repository 'i18n') -Out $messages
 
     $stage = Join-Path $stageRoot 'Garim'
-    Copy-Stage $stage $stageList $runtimeFiles (Get-SourceNotice $SourceUrl $names.Tag $TestHooks.IsPresent)
+    Copy-Stage $stage $stageList (Get-SourceNotice $SourceUrl $names.Tag $TestHooks.IsPresent)
     $listFile = Join-Path $out "$($names.OutputBaseName).files.txt"
     $installed = Write-InstalledList $stage $listFile
     Write-Output "staged $($installed.Count) files in $stage; list in $listFile"
     if ($NoCompile) { return }
 
     $defines = @("/DAppVersion=$($names.Version)", "/DArch=$Arch", "/DStageDir=$stage", "/DClsid=$clsid",
+        "/DRuntimeMin=$runtimeMin",
         "/DMessagesFile=$messages")
     if ($TestHooks) { $defines += '/DTestHooks=1' }
     Write-Output "ISCC defines: $($defines -join ' ')"

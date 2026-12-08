@@ -3,8 +3,8 @@
 # Tests the parts of package.ps1 and installer_messages.ps1 that need no
 # Visual Studio, no dumpbin and no Inno Setup: the stage list against a
 # fake repository, the copy and the list of installed files, the fluent
-# reader, the import and runtime rules, the version, tag and output names,
-# the PE header reader and the CLSID reader. Written for Windows PowerShell
+# reader, the import rules, the required runtime version, the version, tag
+# and output names, the PE header reader and the CLSID reader. Written for Windows PowerShell
 # 5.1 and PowerShell 7, from anywhere:
 #
 #   powershell.exe -NoProfile -File platform\windows\scripts\tests\installer_scripts.tests.ps1
@@ -102,19 +102,18 @@ function Get-FakeStageList($Tree, [string]$Machine) {
     return , $list
 }
 
-# Two fake runtime files under the tree, as Get-RuntimeFiles describes them.
-function New-FakeRuntimeFiles($Tree) {
-    $files = New-Object Collections.Generic.List[object]
-    foreach ($name in 'vcruntime140.dll', 'msvcp140.dll') {
-        $source = Join-Path $Tree.Root "redist\$name"
-        Write-TestFile $source $name
-        $files.Add([pscustomobject]@{ Source = $source; Destination = $name; Version = '14.44.35211.0'; Redistributable = '14.44.35112' })
-    }
-    return , $files.ToArray()
-}
-
-function New-Linker([string]$Name, [int]$Major, [int]$Minor) {
-    return [pscustomobject]@{ Name = $Name; Major = $Major; Minor = $Minor }
+# A minimal PE file at $Path whose optional header names linker
+# $Major.$Minor: MZ, e_lfanew 0x80, the PE signature, a zero COFF header,
+# the PE32+ magic, then the two linker bytes.
+function Write-FakePe([string]$Path, [int]$Major, [int]$Minor) {
+    $bytes = New-Object byte[] 0x9C
+    $bytes[0] = 0x4D; $bytes[1] = 0x5A
+    $bytes[0x3C] = 0x80
+    $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
+    $bytes[0x98] = 0x0B; $bytes[0x99] = 0x02
+    $bytes[0x9A] = $Major; $bytes[0x9B] = $Minor
+    [IO.File]::WriteAllBytes($Path, $bytes)
+    return , $bytes
 }
 
 # The seven messages as fluent lines, joined by $Newline.
@@ -209,30 +208,27 @@ Test-Case 'the_required_asset_licences_match_the_release_script' {
     Assert-Equal (@($RequiredAssetLicences | Sort-Object) -join '|') ($named -join '|') 'required asset licences'
 }
 
-Test-Case 'copy_stage_writes_the_records_and_refuses_an_existing_directory' {
+Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory' {
     $tree = New-FakeTree 'copy'
     $list = Get-FakeStageList $tree 'x64'
-    $runtime = New-FakeRuntimeFiles $tree
     $stage = Join-Path $tree.Root 'out dir\stage\Garim'
-    Copy-Stage $stage $list $runtime (Get-SourceNotice 'https://example.org/garim' 'v0.1.0' $false)
-    $record = [IO.File]::ReadAllText((Join-Path $stage 'licenses\RUNTIME.txt'))
-    Assert-True ($record.Contains('vcruntime140.dll 14.44.35211.0')) "RUNTIME.txt: $record"
-    Assert-True ($record.Contains('14.44.35112')) "RUNTIME.txt names the redistributable: $record"
-    Assert-True (-not $record.Contains($tree.Root)) "RUNTIME.txt holds no build-machine path: $record"
-    Assert-Equal "Source code of this version of Garim: https://example.org/garim, tag v0.1.0`r`n" `
+    Copy-Stage $stage $list (Get-SourceNotice 'https://example.invalid/garim' 'v0.1.0' $false)
+    Assert-Equal "https://example.invalid/garim v0.1.0`r`n" `
         ([IO.File]::ReadAllText((Join-Path $stage 'licenses\SOURCE.txt'))) 'SOURCE.txt'
-    Assert-Throws { Copy-Stage $stage $list $runtime 'x' } 'exists'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $stage 'licenses\RUNTIME.txt'))) 'no runtime record'
+    $runtimeFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -like 'vcruntime*' -or $_.Name -like 'msvcp*' })
+    Assert-Equal 0 $runtimeFiles.Count 'no Microsoft runtime file staged'
+    Assert-Throws { Copy-Stage $stage $list 'x' } 'exists'
 }
 
 Test-Case 'the_installed_list_is_ordinal_and_names_every_staged_file' {
     $tree = New-FakeTree 'installed list'
     $list = Get-FakeStageList $tree 'x64'
-    $runtime = New-FakeRuntimeFiles $tree
     $stage = Join-Path $tree.Root 'out dir\stage\Garim'
-    Copy-Stage $stage $list $runtime 'source'
+    Copy-Stage $stage $list 'source'
     $listFile = Join-Path $tree.Root 'out dir\garim-0.1.0-windows-x64-setup.files.txt'
     $returned = Write-InstalledList $stage $listFile
-    [string[]]$expected = @($expectedStage) + @('vcruntime140.dll', 'msvcp140.dll', 'licenses\RUNTIME.txt', 'licenses\SOURCE.txt')
+    [string[]]$expected = @($expectedStage) + @('licenses\SOURCE.txt')
     [Array]::Sort($expected, [StringComparer]::Ordinal)
     Assert-Equal ($expected -join '|') ($returned -join '|') 'returned list'
     $lines = Read-SourceLines $listFile
@@ -258,12 +254,10 @@ Test-Case 'test_hooks_change_the_version_and_the_name' {
 }
 
 Test-Case 'the_source_notice_names_the_repository_and_the_tag' {
-    Assert-Equal "Source code of this version of Garim: https://example.org/garim, tag v0.1.0`r`n" `
-        (Get-SourceNotice 'https://example.org/garim' 'v0.1.0' $false) 'release'
-    $test = Get-SourceNotice 'https://example.org/garim' 'v0.1.0' $true
-    Assert-True ($test.Contains('test build')) "says it is a test build: $test"
-    Assert-True ($test.Contains('https://example.org/garim') -and $test.Contains('tag v0.1.0')) "names the place: $test"
-    Assert-True (-not $test.Contains('-test')) "the tag has no suffix: $test"
+    Assert-Equal "https://example.invalid/garim v0.1.0`r`n" (Get-SourceNotice 'https://example.invalid/garim' 'v0.1.0' $false) 'release'
+    $test = @((Get-SourceNotice 'https://example.invalid/garim' 'v0.1.0' $true) -split '\r?\n')
+    Assert-Equal 'https://example.invalid/garim v0.1.0' $test[0] 'first line of a test build'
+    Assert-True ($test.Count -ge 2 -and $test[1].Contains('test build')) "the second line says it is a test build: $($test -join ' / ')"
 }
 
 Test-Case 'package_requires_a_source_url' {
@@ -368,77 +362,80 @@ Test-Case 'dependents_are_read_from_both_blocks_whatever_their_extension' {
     Assert-Equal 'KERNEL32.dll,WINSPOOL.DRV,helper.exe,mf.dll,MFPlat.DLL' ((Get-DependentNames $text) -join ',') 'names'
     $withCr = @($text | ForEach-Object { "$_`r" })
     Assert-Equal 'KERNEL32.dll,WINSPOOL.DRV,helper.exe,mf.dll,MFPlat.DLL' ((Get-DependentNames $withCr) -join ',') 'names from CRLF'
-    Assert-Equal 'WINSPOOL.DRV' ((Get-ImportOffenders (Get-DependentNames $text) @('helper.exe') $false) -join ',') 'an unlisted .drv fails'
+    Assert-Equal 'WINSPOOL.DRV' ((Get-ImportOffenders (Get-DependentNames $text) @('helper.exe') 'host') -join ',') 'an unlisted .drv fails'
 }
 
-Test-Case 'the_names_beside_the_host_are_the_top_level_dlls_and_the_runtime' {
+Test-Case 'the_names_beside_the_host_are_the_top_level_dlls' {
     $tree = New-FakeTree 'beside host'
     $list = Get-FakeStageList $tree 'x64'
-    $runtime = New-FakeRuntimeFiles $tree
-    Assert-Equal 'onnxruntime.dll,vcruntime140.dll,msvcp140.dll' ((Get-NamesBesideHost $list $runtime) -join ',') 'names'
+    Assert-Equal 'onnxruntime.dll' ((Get-NamesBesideHost $list) -join ',') 'names'
+}
+
+Test-Case 'each_installed_binary_has_its_import_rule' {
+    Assert-Equal 'host' (Get-ImportRule 'garim-app.exe') 'host'
+    Assert-Equal 'onnxruntime' (Get-ImportRule 'onnxruntime.dll') 'onnxruntime'
+    Assert-Equal 'filter' (Get-ImportRule 'filters\garim-camera-x86.dll') 'filter'
+    Assert-Throws { Get-ImportRule 'other.dll' } 'no import rule'
+    Assert-Throws { Get-ImportOffenders @('kernel32.dll') @() 'other' } 'unknown import rule'
 }
 
 Test-Case 'imports_outside_the_stage_and_windows_fail' {
-    $imports = @('KERNEL32.dll', 'onnxruntime.dll', 'VCRUNTIME140.dll', 'api-ms-win-crt-runtime-l1-1-0.dll',
+    $imports = @('KERNEL32.dll', 'onnxruntime.dll', 'api-ms-win-crt-runtime-l1-1-0.dll',
         'ext-ms-win-ntuser-window-l1-1-0.dll', 'unknown.dll')
-    $staged = @('onnxruntime.dll', 'vcruntime140.dll')
-    Assert-Equal 'ext-ms-win-ntuser-window-l1-1-0.dll,unknown.dll' ((Get-ImportOffenders $imports $staged $false) -join ',') 'offenders'
-    Assert-Equal '' ((Get-ImportOffenders @('kernel32.dll', 'onnxruntime.dll') $staged $false) -join ',') 'clean'
-    Assert-Equal 'onnxruntime.dll' ((Get-ImportOffenders @('onnxruntime.dll') @() $false) -join ',') 'not staged'
+    $staged = @('onnxruntime.dll')
+    Assert-Equal 'ext-ms-win-ntuser-window-l1-1-0.dll,unknown.dll' ((Get-ImportOffenders $imports $staged 'host') -join ',') 'offenders'
+    Assert-Equal '' ((Get-ImportOffenders @('kernel32.dll', 'onnxruntime.dll') $staged 'host') -join ',') 'clean'
+    Assert-Equal 'onnxruntime.dll' ((Get-ImportOffenders @('onnxruntime.dll') @() 'host') -join ',') 'not staged'
+}
+
+Test-Case 'a_host_importing_the_runtime_fails' {
+    $offenders = Get-ImportOffenders @('KERNEL32.dll', 'VCRUNTIME140.dll') @('onnxruntime.dll') 'host'
+    Assert-Equal 1 $offenders.Count "offenders: $($offenders -join ', ')"
+    Assert-True ($offenders[0].StartsWith('VCRUNTIME140.dll')) $offenders[0]
+    Assert-True ($offenders[0].Contains('the host must be built with the static C runtime (+crt-static)')) $offenders[0]
+    $msvcp = Get-ImportOffenders @('MSVCP140.dll') @() 'host'
+    Assert-Equal 1 $msvcp.Count 'an MSVCP import'
+}
+
+Test-Case 'onnxruntime_may_import_only_the_installed_runtime' {
+    $installed = @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll', 'MSVCP140_1.dll', 'KERNEL32.dll', 'dbghelp.dll')
+    Assert-Equal '' ((Get-ImportOffenders $installed @('onnxruntime.dll') 'onnxruntime') -join ',') 'the four runtime names'
+    Assert-Equal 'MSVCP140_2.dll' ((Get-ImportOffenders @('MSVCP140_2.dll', 'msvcp140.dll') @() 'onnxruntime') -join ',') 'another runtime name'
 }
 
 Test-Case 'an_unlisted_api_set_fails' {
     $imports = @('api-ms-win-core-synch-l1-2-0.dll', 'api-ms-win-core-winrt-l1-1-0.dll')
-    Assert-Equal 'api-ms-win-core-winrt-l1-1-0.dll' ((Get-ImportOffenders $imports @() $false) -join ',') 'host offenders'
-    Assert-Equal 'api-ms-win-core-winrt-l1-1-0.dll' ((Get-ImportOffenders $imports @() $true) -join ',') 'filter offenders'
+    Assert-Equal 'api-ms-win-core-winrt-l1-1-0.dll' ((Get-ImportOffenders $imports @() 'host') -join ',') 'host offenders'
+    Assert-Equal 'api-ms-win-core-winrt-l1-1-0.dll' ((Get-ImportOffenders $imports @() 'filter') -join ',') 'filter offenders'
 }
 
 Test-Case 'a_networking_import_fails' {
     $imports = @('KERNEL32.dll', 'WS2_32.dll', 'USER32.dll')
-    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @('onnxruntime.dll') $false) -join ',') 'host offenders'
-    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @() $true) -join ',') 'filter offenders'
+    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @('onnxruntime.dll') 'host') -join ',') 'host offenders'
+    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @() 'onnxruntime') -join ',') 'onnxruntime offenders'
+    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @() 'filter') -join ',') 'filter offenders'
 }
 
 Test-Case 'a_filter_importing_the_runtime_fails' {
     $imports = @('KERNEL32.dll', 'VCRUNTIME140.dll', 'MSVCP140.dll', 'api-ms-win-crt-heap-l1-1-0.dll', 'ole32.dll')
-    $staged = @('vcruntime140.dll', 'msvcp140.dll')
-    $offenders = Get-ImportOffenders $imports $staged $true
+    $staged = @('onnxruntime.dll')
+    $offenders = Get-ImportOffenders $imports $staged 'filter'
     Assert-Equal 'VCRUNTIME140.dll,MSVCP140.dll,api-ms-win-crt-heap-l1-1-0.dll' ($offenders -join ',') 'offenders'
-    Assert-Equal '' ((Get-ImportOffenders @('KERNEL32.dll', 'ole32.dll', 'ADVAPI32.dll') $staged $true) -join ',') 'clean'
-    Assert-Equal 'onnxruntime.dll' ((Get-ImportOffenders @('onnxruntime.dll') @('onnxruntime.dll') $true) -join ',') 'staged is not beside a filter'
+    Assert-Equal '' ((Get-ImportOffenders @('KERNEL32.dll', 'ole32.dll', 'ADVAPI32.dll') $staged 'filter') -join ',') 'clean'
+    Assert-Equal 'onnxruntime.dll' ((Get-ImportOffenders @('onnxruntime.dll') $staged 'filter') -join ',') 'staged is not beside a filter'
 }
 
-Test-Case 'an_older_runtime_than_onnxruntime_fails' {
-    $linkers = @((New-Linker 'garim-app.exe' 14 30), (New-Linker 'onnxruntime.dll' 14 41))
-    $older = Get-OlderRuntimeFiles @{ 'vcruntime140.dll' = '14.40.33810.0'; 'msvcp140.dll' = '14.42.34433.0' } $linkers
-    Assert-Equal 1 $older.Count 'older files'
-    Assert-True ($older[0] -match '^vcruntime140\.dll 14\.40\.33810\.0 is older than linker 14\.41 of onnxruntime\.dll') $older[0]
-    foreach ($number in 'garim-app.exe 14.30', 'onnxruntime.dll 14.41', 'msvcp140.dll 14.42.34433.0', 'major.minor') {
-        Assert-True ($older[0].Contains($number)) "the message names $number : $($older[0])"
-    }
-    Assert-Equal 0 (Get-OlderRuntimeFiles @{ 'a.dll' = '14.41.0.0'; 'b.dll' = '15.0.0.0' } $linkers).Count 'same or newer'
-    Assert-Equal 1 (Get-OlderRuntimeFiles @{ 'a.dll' = '13.99.0.0' } @((New-Linker 'x.dll' 14 0))).Count 'older major'
-}
-
-Test-Case 'the_stricter_linker_decides' {
-    $runtime = @{ 'vcruntime140.dll' = '14.42.34433.0' }
-    foreach ($linkers in @(@((New-Linker 'garim-app.exe' 14 44), (New-Linker 'onnxruntime.dll' 14 41)),
-            @((New-Linker 'onnxruntime.dll' 14 41), (New-Linker 'garim-app.exe' 14 44)))) {
-        $older = Get-OlderRuntimeFiles $runtime $linkers
-        Assert-Equal 1 $older.Count 'older files'
-        Assert-True ($older[0].Contains('older than linker 14.44 of garim-app.exe')) $older[0]
-    }
+Test-Case 'the_required_runtime_is_the_linker_of_onnxruntime' {
+    $pe = Join-Path $scratch 'fake onnxruntime.dll'
+    Write-FakePe $pe 14 41 | Out-Null
+    Assert-Equal '14.41' (Get-RuntimeMin $pe) 'required runtime'
+    Write-FakePe $pe 14 4 | Out-Null
+    Assert-Equal '14.4' (Get-RuntimeMin $pe) 'a one-digit minor is written as it is'
 }
 
 Test-Case 'the_linker_version_is_read_only_from_a_pe_file' {
-    $bytes = New-Object byte[] 0x9C
-    $bytes[0] = 0x4D; $bytes[1] = 0x5A
-    $bytes[0x3C] = 0x80
-    $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
-    $bytes[0x98] = 0x0B; $bytes[0x99] = 0x02
-    $bytes[0x9A] = 14; $bytes[0x9B] = 41
     $pe = Join-Path $scratch 'fake pe.dll'
-    [IO.File]::WriteAllBytes($pe, $bytes)
+    $bytes = Write-FakePe $pe 14 41
     $linker = Get-PeLinkerVersion $pe
     Assert-Equal '14.41' "$($linker.Major).$($linker.Minor)" 'linker version'
 
