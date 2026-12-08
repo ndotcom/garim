@@ -964,6 +964,12 @@ jobs:
           path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
           retention-days: 7
           if-no-files-found: error
+      - name: installer not built on this runner
+        if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64x != 'true'
+        run: |
+          $msg = 'the installer was not built or tested on this runner: the toolchain has no Arm64X support'
+          if ('${{ github.ref }}' -eq 'refs/heads/main') { Write-Output "::error::$msg"; exit 1 }
+          Write-Output "::warning::$msg"
 
   # ADR-0014: every fuzz target for 10 s on the stable toolchain without a
   # sanitizer, with a hang limit and a memory limit; a crash fails the job
