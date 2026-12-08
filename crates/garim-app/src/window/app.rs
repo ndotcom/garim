@@ -177,6 +177,15 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 /// later answer of the driver can still bring step 2 back.
 const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
 
+/// How long after the user's install or try-again the window may still
+/// open System Settings by itself when step 2 turns to "approval awaited"
+/// (ui-spec 4.1). The driver answers a request within its 5 s cap, and the
+/// read of the extension's state that shows that answer is bounded at 5 s
+/// (`garim-vcam`'s camera-extension setup): 10 s together. A change to
+/// "awaiting approval" after that is not the answer to this click, and the
+/// remembered open is forgotten.
+const OPEN_AFTER_REQUEST_LIMIT: Duration = Duration::from_secs(10);
+
 /// What the window needs to start.
 pub struct Parts {
     /// The window's strings, in the locale chosen at start-up.
@@ -850,13 +859,18 @@ struct App {
     unsettled_long: bool,
     /// The last drawn main-screen pass drew the checking frame or step 2.
     driver_shown: bool,
-    /// The window's focus as the previous pass's `logic` read it, and as
-    /// this pass's did (`None`: the system cannot tell).
-    focus: (Option<bool>, Option<bool>),
-    /// Install or Try again asked the system to install Garim Camera: the
-    /// switch's pane in System Settings is opened once step 2 shows that
-    /// approval is awaited (ui-spec 4.1).
-    open_after_request: bool,
+    /// The window's focus as this pass's `logic` read it (`None`: the
+    /// system cannot tell).
+    focused_now: Option<bool>,
+    /// Some pass since the last drawn pass of checking or step 2 read the
+    /// window without focus, or could not tell: a drawn pass of those that
+    /// reads it focused has regained it.
+    focus_lost: bool,
+    /// When Install or Try again asked the system to install Garim Camera:
+    /// the switch's pane in System Settings is opened once step 2 shows
+    /// that approval is awaited, within [`OPEN_AFTER_REQUEST_LIMIT`] of it
+    /// (ui-spec 4.1).
+    open_after_request: Option<Instant>,
     /// System Settings' layout on this system, read once.
     layout: SettingsLayout,
 }
@@ -936,8 +950,9 @@ impl App {
             unsettled_since: None,
             unsettled_long: false,
             driver_shown: false,
-            focus: (None, None),
-            open_after_request: false,
+            focused_now: None,
+            focus_lost: false,
+            open_after_request: None,
             layout: platform::settings_layout(),
         }
     }
@@ -957,10 +972,12 @@ impl App {
     /// source says where it should land after a navigation inside one
     /// window, so the first Tab enters from the top), and leaving the main
     /// screen marks the window's demand to be ended on the next drawn pass.
-    /// Leaving Settings closes its confirmation as "keep the cover".
+    /// Leaving Settings closes its confirmation as "keep the cover"; leaving
+    /// the main screen forgets a remembered "open System Settings".
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
         if self.screen == Screen::Main && next != Screen::Main {
             self.left_main = true;
+            self.open_after_request = None;
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -1082,7 +1099,8 @@ impl App {
                 viewport.focused,
             )
         });
-        self.focus = (self.focus.1, focused);
+        self.focused_now = focused;
+        self.focus_lost |= focused != Some(true);
         if !self.ui_ran {
             self.tell_tray_unseen(now, reported);
         }
@@ -1115,7 +1133,8 @@ impl App {
     /// ([`App::read_access`]) and the driver's facts ([`App::read_driver`]).
     /// A remembered "open System Settings" is forgotten on a pass whose
     /// setup is none of the screens that lead to it (install, try again,
-    /// still off).
+    /// still off), and on the first pass past [`OPEN_AFTER_REQUEST_LIMIT`]
+    /// after its request.
     fn read_setup(&mut self, now: Instant) {
         let shown_before = self.setup().is_some();
         self.read_access();
@@ -1127,8 +1146,11 @@ impl App {
                 DriverStep::Install | DriverStep::Failed | DriverStep::SwitchOn
             ))
         );
-        if !leads_to_open {
-            self.open_after_request = false;
+        let expired = self
+            .open_after_request
+            .is_some_and(|asked| now.saturating_duration_since(asked) > OPEN_AFTER_REQUEST_LIMIT);
+        if !leads_to_open || expired {
+            self.open_after_request = None;
         }
     }
 
@@ -1295,7 +1317,7 @@ impl App {
             if step_output.primary_clicked {
                 self.take_step_button(ui.ctx(), step, now);
             }
-            self.open_when_approval_is_awaited(step);
+            self.open_when_approval_is_awaited(step, now);
         }
         self.after_facts(&facts, false, now, self.setup());
         self.refusal_dialog(ui.ctx());
@@ -1303,13 +1325,16 @@ impl App {
 
     /// Asks the driver for a new read of the extension's state when this
     /// drawn pass of `step` is the first to show checking or step 2 (from
-    /// the main view or step 1), or when the window regained its focus
-    /// since the previous pass (the user may come back from System
+    /// the main view or step 1), or when it finds the window focused after
+    /// some pass since the last such drawn pass, drawn or logic-only, found
+    /// it unfocused or could not tell (the user may come back from System
     /// Settings). A hidden window and a logic-only pass never come here.
     fn refresh_on_show(&mut self, step: SetupStep) {
         let driver_kind = step != SetupStep::CameraAccess;
         let shown_before = std::mem::replace(&mut self.driver_shown, driver_kind);
-        let regained = self.focus.0 != Some(true) && self.focus.1 == Some(true);
+        let focused = self.focused_now == Some(true);
+        let regained = self.focus_lost && focused;
+        self.focus_lost = !focused;
         if driver_kind && (!shown_before || regained) {
             (self.driver.refresh)();
         }
@@ -1331,7 +1356,7 @@ impl App {
             }
             SetupStep::Driver(DriverStep::Install | DriverStep::Failed) => {
                 (self.driver.request)();
-                self.open_after_request = true;
+                self.open_after_request = Some(now);
             }
             SetupStep::Driver(DriverStep::SwitchOn) => {
                 (self.open)(Address::CameraExtensionSettings);
@@ -1345,13 +1370,21 @@ impl App {
     }
 
     /// Opens the switch's pane once, on the first drawn pass of the still-off
-    /// screen after install or try again asked the system: the system
-    /// reports that approval is awaited about a tenth of a second after the
-    /// request (ui-spec 4.1). A request that failed at once opens nothing.
-    fn open_when_approval_is_awaited(&mut self, step: SetupStep) {
-        if step == SetupStep::Driver(DriverStep::SwitchOn)
-            && std::mem::take(&mut self.open_after_request)
-        {
+    /// screen at `now` within [`OPEN_AFTER_REQUEST_LIMIT`] of the request
+    /// that install or try again made (the system reports that approval is
+    /// awaited about a tenth of a second after it, ui-spec 4.1). Nothing is
+    /// opened for a request whose screen turned to still-off only after
+    /// that limit, after the window was hidden, or after it left the main
+    /// screen: the remembered open is forgotten then
+    /// ([`App::read_setup`], [`App::hide`], [`App::set_screen`]). A
+    /// request that failed at once keeps it until the limit, so an
+    /// approval awaited within it still opens the pane.
+    fn open_when_approval_is_awaited(&mut self, step: SetupStep, now: Instant) {
+        let within = self
+            .open_after_request
+            .is_some_and(|asked| now.saturating_duration_since(asked) <= OPEN_AFTER_REQUEST_LIMIT);
+        if step == SetupStep::Driver(DriverStep::SwitchOn) && within {
+            self.open_after_request = None;
             (self.open)(Address::CameraExtensionSettings);
         }
     }
@@ -1504,7 +1537,7 @@ impl App {
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
-        self.open_after_request = false;
+        self.open_after_request = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();

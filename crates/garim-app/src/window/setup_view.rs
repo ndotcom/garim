@@ -194,7 +194,28 @@ pub(crate) fn setup_view(
             palette,
         );
     }
-    let mut y = top + MASK + space::X6;
+    text_block(
+        ui,
+        (area, top + MASK + space::X6),
+        &content,
+        strings,
+        palette,
+    );
+    let primary_clicked = content
+        .button
+        .is_some_and(|id| bottom_button(ui, area, &strings.label(id), palette));
+    SetupOutput { primary_clicked }
+}
+
+/// The headline, if `content` has one, and the sentence, centred in
+/// `area`'s width as one column from `top` down.
+fn text_block(
+    ui: &Ui,
+    (area, top): (Rect, f32),
+    content: &Content,
+    strings: &Strings,
+    palette: &Palette,
+) {
     let title = content
         .title
         .map(|id| (id, &tokens::T8_BOLD, palette.fg_neutral, Role::Heading));
@@ -204,22 +225,22 @@ pub(crate) fn setup_view(
         palette.fg_neutral_muted,
         Role::Label,
     );
+    let mut y = top;
     for (id, token, colour, role) in title.into_iter().chain([body]) {
         let text = strings.label(id);
         let galley = layout(ui, &text, token, colour, area.width());
         y = text_node(ui, (id, pos2(area.center().x, y)), galley, role, &text) + space::X2;
     }
-    let Some(button_id) = content.button else {
-        return SetupOutput::default();
-    };
+}
+
+/// The step's button named `name`, `area`'s width at its bottom, 16
+/// points up ([`brand_button`]); whether it was pressed.
+fn bottom_button(ui: &Ui, area: Rect, name: &str, palette: &Palette) -> bool {
     let button = Rect::from_min_max(
         pos2(area.left(), area.bottom() - space::X4 - size::BUTTON_LARGE),
         pos2(area.right(), area.bottom() - space::X4),
     );
-    let name = strings.label(button_id);
-    SetupOutput {
-        primary_clicked: brand_button(ui, button, &name, palette),
-    }
+    brand_button(ui, button, name, palette)
 }
 
 /// `.step-progress` at the top of `area`, 24 points down: `total` segments

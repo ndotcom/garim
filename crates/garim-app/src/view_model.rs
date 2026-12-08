@@ -68,19 +68,19 @@ pub enum DriverStep {
 /// loads and may be torn; every torn pair lands on a harmless answer of
 /// [`setup_step`] (checking, or the main view).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DriverFacts {
+pub(crate) struct DriverFacts {
     /// The folded state.
-    pub state: DriverSetup,
+    pub(crate) state: DriverSetup,
     /// Whether Garim Camera's device was listed at the reader watch's last
     /// look; `None` before its first.
-    pub listed: Option<bool>,
+    pub(crate) listed: Option<bool>,
     /// Whether the driver's launch step has ended (or its limit passed).
-    pub launch_step_ended: bool,
+    pub(crate) launch_step_ended: bool,
 }
 
 impl DriverFacts {
     /// A system without the driver step (Windows, Linux).
-    pub const NOT_APPLICABLE: DriverFacts = DriverFacts {
+    pub(crate) const NOT_APPLICABLE: DriverFacts = DriverFacts {
         state: DriverSetup::NotApplicable,
         listed: None,
         launch_step_ended: true,
@@ -103,7 +103,7 @@ impl DriverFacts {
 ///
 /// Checking gives way to the main view when `unsettled_long`: the facts
 /// have been unsettled for longer than the window waits ([`driver_unsettled`]).
-pub fn setup_step(
+pub(crate) fn setup_step(
     access: Access,
     driver: DriverFacts,
     after_step: bool,
@@ -145,7 +145,7 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
 
 /// Whether `driver`'s facts are unsettled where the driver step exists:
 /// the state is `Unknown`, or the camera has not been looked for yet.
-pub fn driver_unsettled(driver: DriverFacts) -> bool {
+pub(crate) fn driver_unsettled(driver: DriverFacts) -> bool {
     driver.state != DriverSetup::NotApplicable
         && (driver.state == DriverSetup::Unknown || driver.listed.is_none())
 }
@@ -153,26 +153,28 @@ pub fn driver_unsettled(driver: DriverFacts) -> bool {
 /// Whether the main view holds the "Garim Camera missing" row back
 /// ([`held`]): access is granted, the driver's state is `Unknown`, and it
 /// has not been unsettled for too long (`unsettled_long`).
-pub fn driver_hold(access: Option<Access>, driver: DriverFacts, unsettled_long: bool) -> bool {
+pub(crate) fn driver_hold(
+    access: Option<Access>,
+    driver: DriverFacts,
+    unsettled_long: bool,
+) -> bool {
     access == Some(Access::Granted) && driver.state == DriverSetup::Unknown && !unsettled_long
 }
 
 /// `facts` as the window reads them while `hold` applies: a driver
 /// reported absent reads as "feeding, not judged yet", so the row is the
-/// picture's own with its live preview, and the guide's sentence is not
-/// shown (it is never shown on "Garim Camera missing", and the hold is a
-/// missing camera not yet called missing). Without `hold`, `facts` as
-/// they are. The one place both the drawn and the unseen facts pass.
-pub fn held(facts: Facts, hold: bool) -> Facts {
-    if !hold {
+/// picture's own with its live preview, and with that rewrite the guide's
+/// sentence is not shown (it is never shown on "Garim Camera missing", and
+/// the hold is a missing camera not yet called missing). Any other session
+/// keeps its facts, its first-run sentence included; so does every
+/// session without `hold`. The one place both the drawn and the unseen
+/// facts pass.
+pub(crate) fn held(facts: Facts, hold: bool) -> Facts {
+    if !hold || facts.session != SessionState::DriverAbsent {
         return facts;
     }
-    let session = match facts.session {
-        SessionState::DriverAbsent => SessionState::Unknown,
-        other => other,
-    };
     Facts {
-        session,
+        session: SessionState::Unknown,
         guide: false,
         ..facts
     }
@@ -182,7 +184,7 @@ pub fn held(facts: Facts, hold: bool) -> Facts {
 /// segments while the driver step exists on this system and the camera is
 /// not listed; checking and everything else show none, so never one
 /// segment.
-pub fn setup_progress(step: SetupStep, driver: DriverFacts) -> Option<(u8, u8)> {
+pub(crate) fn setup_progress(step: SetupStep, driver: DriverFacts) -> Option<(u8, u8)> {
     if driver.state == DriverSetup::NotApplicable || driver.listed == Some(true) {
         return None;
     }
@@ -5641,6 +5643,20 @@ mod tests {
             ..input
         };
         assert!(view(&present).guide_strip());
+    }
+
+    /// A working preview whose driver state is briefly unknown keeps its
+    /// first-run sentence: only a session the hold rewrites loses it.
+    #[test]
+    fn the_hold_leaves_the_guide_on_a_session_that_is_not_absent() {
+        let input = guided(Facts {
+            readers: Readers::Unknown,
+            ..facts()
+        });
+        let held_facts = held(input.clone(), true);
+        assert_eq!(held_facts, input);
+        assert!(held_facts.guide);
+        assert!(view(&held_facts).guide_strip());
     }
 
     #[test]
