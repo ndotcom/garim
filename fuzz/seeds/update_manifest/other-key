@@ -1,0 +1,8 @@
+untrusted comment: signature from minisign secret key
+RUTj9AuBLXEeBTxytKklwIDWtHTng7EMa6pNHm6+GIg9nnkz39X+fjj8o8BGtr4EMmI09r5nj7DyyaDssqC1zNft414DkfkhTgg=
+trusted comment: garim updater test fixture
+kQ3Cb/3Kp9wOLx1v1GmHf1GJm/F1sZ/LpBqqaUb9nsOwucX4mJlYXLrUEKH5Ppq87wGVByCOoDQj5sy9LWJeBw==
+format = 1
+version = "0.1.1"
+released = "2026-12-08"
+min_reader = "0.1.0"

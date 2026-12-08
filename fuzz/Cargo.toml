@@ -20,6 +20,10 @@ libfuzzer-sys = "0.4"
 # With a version, since deny.toml denies wildcards and cargo-deny counts a
 # path dependency without one as a wildcard.
 garim-vcam = { path = "../crates/garim-vcam", version = "0.0.0" }
+# The update manifest's reader, compiled by path (ADR-0026); the same
+# versions as garim-app's.
+minisign-verify = "0.3.0"
+toml = "1.2.3"
 
 [[bin]]
 name = "windows_frames_header"
@@ -31,6 +35,13 @@ bench = false
 [[bin]]
 name = "windows_readers_table"
 path = "fuzz_targets/windows_readers_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update_manifest"
+path = "fuzz_targets/update_manifest.rs"
 test = false
 doc = false
 bench = false
