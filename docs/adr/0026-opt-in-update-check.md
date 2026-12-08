@@ -177,6 +177,12 @@ Apache-2.0); `ureq`'s defaults (`aws-lc-rs`; `webpki-roots`, CDLA-Permissive-2.0
 **One module**: a source-text test fails when a workspace `Cargo.toml` other than `garim-app`'s names
 these crates, or a `garim-app` file outside `src/updater` names `ureq` or `rustls`; `clippy.toml`'s
 entries for `ureq`'s request functions are a second signal only (`Agent::from(Config)` escapes them).
+**On Windows** the host then imports three of Windows' own libraries it did not before: `ws2_32.dll`
+(sockets, through the standard library's TCP), `bcrypt.dll` (`ring`) and `crypt32.dll` (the platform
+verifier's certificate store); the packaging script's list of what the host may import names them for the
+host alone, not for ONNX Runtime or the filters (`platform/windows/scripts/package.ps1`). They appear in
+the first build whose host calls the updater (the About row); that the host can link sockets is kept to
+the updater by the source-text tests above and below, not by the import list.
 **Fuzzing**: a target `update_manifest` in the fuzz workspace (ADR-0014) feeds arbitrary bytes to steps
 1 to 6 and must never panic (to the whole reader, and to the parser alone, since a fuzzer cannot
 forge the signature that stands before it); seeds: a fixture signed with a test key by a pinned minisign version
