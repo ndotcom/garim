@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-08
 decision-makers: [maintainer (the engine; no Microsoft runtime shipped; unsigned pending the guest rows), coordinator, Windows lane]
 consulted: [UI lane (sentences, first run), red teams of the installer's plan and design]
@@ -37,11 +37,13 @@ and what it does about Microsoft's C++ runtime, which the official
 
 Chosen option: "Inno Setup", decided by the maintainer on 2026-12-08
 ("inno셋업인가 그걸로 바꿔 인스톨러는"), with the wizard cut to progress and
-finish. Decided: the engine and the runtime choice (the maintainer). Open,
-which is why this ADR is proposed: signing, and whether Setup opens
-Microsoft's download page (the maintainer chose "says so and opens the
-page"; the design shows the address with a copy button instead, for the
-reason under "Setup starts no program"; put to them). What the installer does:
+finish. Decided by the maintainer: the engine, that no Microsoft runtime
+is shipped, and (2026-12-08, asked by them) that Setup may fetch
+Microsoft's runtime from Microsoft on the user's press (ADR-0010's
+amendment of that day). Accepted by the coordinator on 2026-12-08 under
+the maintainer's delegation, the rest being the Windows lane's design
+after its red teams. Still open, to be amended here when decided:
+signing. What the installer does:
 
 - **One setup program per architecture** (x64; ARM64), each with the x86
   filter and its native one. The wrong machine is refused.
@@ -65,9 +67,14 @@ reason under "Setup starts no program"; put to them). What the installer does:
   version). `Installed`, a value Microsoft does not document, is not
   read. On ARM64 the `arm64` key is required (whether a machine with only
   the x64 package has it is not measured: such a machine is refused and
-  sent to the ARM64 package). The uninstaller never refuses for the runtime. When it is missing Setup says so and shows Microsoft's address
-  as text with a "Copy address" button; it opens no connection and starts
-  no browser. The host itself links the C runtime statically (#499), so
+  sent to the ARM64 package). The uninstaller never refuses for the runtime.
+  When it is missing the first installer says so and shows
+  Microsoft's address as text; it opens no connection and starts no
+  browser. In a change of its own Setup gains one button that fetches
+  Microsoft's package from that address and runs it once Microsoft's
+  signature on it has verified, under the conditions of ADR-0010's
+  amendment (never in a silent run; any failure falls back to the
+  sentence). The host itself links the C runtime statically (#499), so
   only that one library needs the installed runtime.
 - **Setup starts no program**: an elevated Setup cannot reliably start one
   as the signed-in user. A Start-menu entry; the last page says to open
