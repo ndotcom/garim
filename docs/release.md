@@ -44,11 +44,16 @@ way the app splits it and verifies it with the key file the app compiles.
   once the secret exists. Whether a re-run reads a secret added after the
   first attempt is not tried and not stated by GitHub's page on re-runs; if
   it does not, the version is released under the next patch number.
-- Before a draft is published: the generic `.tar.gz` archives in it are
-  deleted. They hold no ONNX Runtime and no `SOURCE.txt`, so they are not
-  a runnable or complete product; the Windows installer rows will replace
-  them. `SHA256SUMS` in the draft lists them, so it is replaced by one
-  computed over the files that remain. What is published is shown to the maintainer first.
+- The Windows setup programs (x64, ARM64) are built by the job
+  `windows-setup`, which runs the installer's device tests on the very
+  file it uploads; `publish` attaches them. They are not
+  Authenticode-signed.
+- Before a draft is published: the Linux `.tar.gz` archives in it are
+  deleted (they hold no ONNX Runtime and no `SOURCE.txt`, and Linux is
+  not released yet), and `SHA256SUMS`, which lists them, is replaced by
+  one computed over the files that remain. `SHA256SUMS` is not signed: it
+  tells a damaged download, not where a file came from. What is
+  published is shown to the maintainer first.
 
 ## Before a tag
 
