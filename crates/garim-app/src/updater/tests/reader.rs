@@ -260,3 +260,27 @@ fn the_fixture_constants_match_the_recorded_files() {
     let public = std::fs::read_to_string(dir.join("test.pub")).unwrap();
     assert_eq!(public.lines().nth(1), Some(TEST_KEY));
 }
+
+#[test]
+fn a_running_version_with_build_metadata_reads_as_its_release() {
+    let file = manifest("0.1.1", "0.1.0");
+    assert!(matches!(
+        parse_verified(file.as_bytes(), "0.1.0+build.5"),
+        Ok(Verdict::Newer { .. })
+    ));
+    assert_eq!(
+        parse_verified(file.as_bytes(), "0.1.1+abc"),
+        Ok(Verdict::UpToDate)
+    );
+    assert!(matches!(
+        parse_verified(file.as_bytes(), "0.1.1-dev+abc"),
+        Ok(Verdict::Newer { .. })
+    ));
+}
+
+#[test]
+fn the_signed_fuzz_seed_is_the_good_fixture() {
+    let seed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fuzz/seeds/update_manifest/signed");
+    assert_eq!(std::fs::read(seed).unwrap(), GOOD);
+}

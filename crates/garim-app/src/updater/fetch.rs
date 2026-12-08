@@ -11,7 +11,7 @@
 //! none) and the system's certificate verifier. ureq's errors become a
 //! `FailureKind` and are never logged as text.
 
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,7 +88,7 @@ impl Get for Fetch {
             .timeout_global(Some(remaining))
             .build()
             .call()
-            .map_err(kind)?;
+            .map_err(|error| kind(&error))?;
         let status = response.status().as_u16();
         let location = response
             .headers()
@@ -101,10 +101,7 @@ impl Get for Fetch {
             .into_reader()
             .take(MAX_BODY as u64 + 1)
             .read_to_end(&mut body)
-            .map_err(|error| match error.kind() {
-                ErrorKind::TimedOut => FailureKind::Timeout,
-                _ => FailureKind::Connect,
-            })?;
+            .map_err(|error| body_error_kind(&error))?;
         Ok(Reply {
             status,
             location,
@@ -113,7 +110,21 @@ impl Get for Fetch {
     }
 }
 
-fn kind(error: ureq::Error) -> FailureKind {
+/// The kind of an error met while reading the body. ureq hands its own
+/// errors over there as `io::Error::other(ureq::Error)` (kind `Other`), so
+/// the one inside decides when there is one.
+pub(super) fn body_error_kind(error: &io::Error) -> FailureKind {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+    {
+        Some(inner) => kind(inner),
+        None if error.kind() == ErrorKind::TimedOut => FailureKind::Timeout,
+        None => FailureKind::Connect,
+    }
+}
+
+fn kind(error: &ureq::Error) -> FailureKind {
     match error {
         ureq::Error::Timeout(_) => FailureKind::Timeout,
         ureq::Error::Io(error) if error.kind() == ErrorKind::TimedOut => FailureKind::Timeout,

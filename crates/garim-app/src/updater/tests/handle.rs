@@ -13,7 +13,8 @@ use ureq::http::Uri;
 
 use super::fixtures::{GOOD, TEST_KEY};
 use crate::updater::{
-    FailureKind, Get, KEYS, Reply, Trigger, UpdateHandle, UpdateState, Version, may_check,
+    FailureKind, Get, KEYS, QUIET_LOG_TARGETS, Reply, Trigger, UpdateHandle, UpdateState, Version,
+    may_check,
 };
 
 /// Replies with `body` as a 200, after `gate` lets it go when there is one.
@@ -237,10 +238,42 @@ fn the_products_key_list_does_not_hold_the_test_key() {
     assert!(!KEYS.contains(&TEST_KEY));
 }
 
-/// The log targets of the HTTP client and TLS, which may write a server's
-/// or a certificate's words; `start.rs` must switch them off before any key
-/// lets a check connect (ADR-0026's transitional note).
-const QUIET_TARGETS: [&str; 3] = ["rustls", "rustls_platform_verifier", "ureq"];
+/// Whether `start.rs`'s code, comments aside, names
+/// `updater::QUIET_LOG_TARGETS`: the marker that its filter drops those
+/// targets' events. CRLF reads as LF.
+fn start_names_the_quiet_targets(start: &str) -> bool {
+    start.replace("\r\n", "\n").lines().any(|line| {
+        let code = line.split("//").next().unwrap_or_default();
+        code.contains("updater::QUIET_LOG_TARGETS")
+    })
+}
+
+#[test]
+fn the_quiet_targets_check_reads_code_not_comments() {
+    for line in [
+        "filter(updater::QUIET_LOG_TARGETS);",
+        "use crate::updater::QUIET_LOG_TARGETS;",
+    ] {
+        assert!(start_names_the_quiet_targets(&format!("a\n{line}\n")));
+        assert!(start_names_the_quiet_targets(&format!("a\r\n{line}\r\n")));
+    }
+    for text in [
+        "// updater::QUIET_LOG_TARGETS\n",
+        "let a = 1; // updater::QUIET_LOG_TARGETS\r\n",
+        "QUIET_LOG_TARGETS\n",
+        "",
+    ] {
+        assert!(!start_names_the_quiet_targets(text), "{text:?}");
+    }
+}
+
+#[test]
+fn the_quiet_targets_are_the_clients_and_tls_crates() {
+    assert_eq!(
+        QUIET_LOG_TARGETS,
+        ["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"]
+    );
+}
 
 #[test]
 fn the_key_list_is_empty_or_holds_exactly_two_keys_that_decode() {
@@ -254,12 +287,68 @@ fn the_key_list_is_empty_or_holds_exactly_two_keys_that_decode() {
     let start = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/start.rs"),
     )
-    .unwrap()
-    .replace("\r\n", "\n");
-    for target in QUIET_TARGETS {
-        assert!(
-            start.contains(&format!("{target}=off")),
-            "start.rs does not switch off the log target {target}"
-        );
+    .unwrap();
+    assert!(
+        start_names_the_quiet_targets(&start),
+        "start.rs must drop the events of updater::QUIET_LOG_TARGETS before keys are entered"
+    );
+}
+
+#[test]
+fn a_wake_that_panics_stops_neither_the_check_nor_the_next_press() {
+    let (handle, made) = handle_with(
+        keys(),
+        || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: None,
+            })
+        },
+        spawn_thread,
+    );
+    let (send, woken) = channel();
+    let reader = handle.clone();
+    handle.set_wake(Arc::new(move || {
+        let _ = send.send(reader.state());
+        panic!("a wake that panics");
+    }));
+    for _ in 0..2 {
+        handle.check(Trigger::Press);
+        assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
+        assert!(matches!(woken.recv().unwrap(), UpdateState::Newer { .. }));
     }
+    assert_eq!(made.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_wake_may_read_the_state_and_replace_itself() {
+    let (handle, _) = handle_with(
+        keys(),
+        || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: None,
+            })
+        },
+        spawn_thread,
+    );
+    let (first_send, first) = channel();
+    let (second_send, second) = channel();
+    let reader = handle.clone();
+    let second_send = Mutex::new(Some(second_send));
+    handle.set_wake(Arc::new(move || {
+        // Both calls take the handle's locks: a lock held around the wake
+        // would deadlock here.
+        let _ = first_send.send(reader.state());
+        if let Some(send) = second_send.lock().unwrap().take() {
+            let later = reader.clone();
+            reader.set_wake(Arc::new(move || {
+                let _ = send.send(later.state());
+            }));
+        }
+    }));
+    handle.check(Trigger::Press);
+    assert_eq!(first.recv().unwrap(), UpdateState::Checking);
+    assert!(matches!(second.recv().unwrap(), UpdateState::Newer { .. }));
+    assert!(first.try_recv().is_err());
 }

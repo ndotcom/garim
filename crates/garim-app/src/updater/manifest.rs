@@ -70,7 +70,7 @@ pub(crate) fn verify<'a>(body: &'a [u8], keys: &[PublicKey]) -> Result<&'a [u8],
 /// ignored) with `format` the integer 1, `version` and `min_reader` as
 /// [`Version`]s, and `released` a `YYYY-MM-DD` string. A running
 /// `x.y.z-anything` counts as `x.y.z` against `min_reader` and as below
-/// `x.y.z` against `version`.
+/// `x.y.z` against `version`; build metadata `+…` is dropped first.
 pub(crate) fn parse_verified(manifest: &[u8], running: &str) -> Result<Verdict, ReadError> {
     let text = std::str::from_utf8(manifest).map_err(|_| ReadError::Malformed)?;
     let table: toml::Table = text.parse().map_err(|_| ReadError::Malformed)?;
@@ -83,6 +83,10 @@ pub(crate) fn parse_verified(manifest: &[u8], running: &str) -> Result<Verdict, 
         Some(toml::Value::String(date)) if is_date(date) => date.clone(),
         _ => return Err(ReadError::Malformed),
     };
+    // Build metadata (`+…`) has no bearing on the order (SemVer 2.0.0, item 10).
+    let running = running
+        .split_once('+')
+        .map_or(running, |(version, _)| version);
     let (release, pre_release) = match running.split_once('-') {
         Some((release, _)) => (release, true),
         None => (running, false),

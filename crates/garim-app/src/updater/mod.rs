@@ -131,6 +131,15 @@ pub(crate) fn check_once(
 /// holds both).
 pub(crate) const KEYS: &[&str] = &[];
 
+/// The log targets of the HTTP client and TLS (`ureq`, `ureq_proto`,
+/// `rustls`, `rustls_platform_verifier`). They log error texts (for one,
+/// `rustls-platform-verifier` writes "failed to verify TLS certificate:"
+/// with the error), which Garim's log never carries. The start-up must drop
+/// every event of these targets before keys are entered in [`KEYS`]; a
+/// test fails when keys exist and `start.rs` does not name this constant.
+pub const QUIET_LOG_TARGETS: &[&str] =
+    &["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"];
+
 /// How long one check may take, redirects included.
 const CHECK_BUDGET: Duration = Duration::from_secs(30);
 
@@ -200,10 +209,12 @@ impl Shared {
         self.wake();
     }
 
+    /// Calls the wake with no lock held. A panic in it is caught and
+    /// dropped, so it can stop neither `check()` nor the check's thread.
     fn wake(&self) {
         let wake = lock(&self.wake).clone();
         if let Some(wake) = wake {
-            wake();
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| wake()));
         }
     }
 }

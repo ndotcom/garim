@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::recorder::{OneAddress, Recorder};
-use crate::updater::fetch::{Fetch, config};
+use crate::updater::fetch::{Fetch, body_error_kind, config};
 use crate::updater::redirect::{FIRST, next_uri};
-use crate::updater::{Get, Reply};
+use crate::updater::{FailureKind, Get, Reply};
 
 fn fetch_first(recorder: &Recorder) -> Reply {
     let mut fetch = Fetch::through(recorder.clone(), OneAddress);
@@ -91,4 +91,18 @@ fn the_products_configuration_follows_no_redirect_and_allows_https_only() {
     assert_eq!(config.max_redirects(), 0);
     assert!(config.https_only());
     assert!(!config.http_status_as_error());
+}
+
+#[test]
+fn a_timeout_while_reading_the_body_is_a_timeout() {
+    // ureq hands a body read's own error over as `io::Error::other`, kind
+    // `Other`, with the `ureq::Error` inside.
+    let wrapped = std::io::Error::other(ureq::Error::Timeout(ureq::Timeout::Global));
+    assert_eq!(body_error_kind(&wrapped), FailureKind::Timeout);
+    let tls = std::io::Error::other(ureq::Error::TlsRequired);
+    assert_eq!(body_error_kind(&tls), FailureKind::Tls);
+    let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+    assert_eq!(body_error_kind(&timed_out), FailureKind::Timeout);
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert_eq!(body_error_kind(&reset), FailureKind::Connect);
 }
