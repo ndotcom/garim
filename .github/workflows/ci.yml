@@ -229,7 +229,6 @@ jobs:
           ./scripts/test_check_no_vc_runtime.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (-not $env:GARIM_ONNXRUNTIME_TEST_LIBRARY) { throw 'GARIM_ONNXRUNTIME_TEST_LIBRARY is not set: the control cannot run' }
-          if ($LASTEXITCODE -ne 0) { exit 1 }
           ./scripts/check_no_vc_runtime.ps1 target\debug\garim-app.exe -MustImport $env:GARIM_ONNXRUNTIME_TEST_LIBRARY
           if ($LASTEXITCODE -ne 0) { exit 1 }
       # A release build is the only one that makes the process not dumpable
