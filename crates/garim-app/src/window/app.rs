@@ -70,22 +70,34 @@
 //!   way the confirmation closes (its other button, Escape, the backdrop,
 //!   hiding the window, the window losing focus, leaving Settings, the
 //!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
+//! - While camera access reads pending, the main screen shows the setup
+//!   step ([`view_model::setup_step`]) in place of the preview and the
+//!   controls. Towards the keeper such a pass is a hidden window's, as
+//!   Settings' is: no loop is asked for and nothing is started; the step's
+//!   button only asks the system ([`CameraAccess`]). The status is read on
+//!   the first pass, on the pass after the access's wake, right after the
+//!   step's own request, and, after a wake whose read still says pending,
+//!   on each pass until it is decided; never otherwise. The tray reads
+//!   "setup needed" while the step is, or would be, shown.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
+use garim_capture::Access;
 
 use crate::i18n::Strings;
 use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
 use crate::platform::{self, Address, LockWatch, NoTray, ReopenHook, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
+use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
-use crate::view_model::{self, CameraItems, Facts, Liveness, Readers, window_view};
+use crate::view_model::{self, CameraItems, Facts, Liveness, Readers, SetupStep, window_view};
 use crate::window::about_view::{self, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
@@ -94,6 +106,7 @@ use crate::window::pass::{PassOutput, Preview};
 use crate::window::settings_view::{
     self, CameraSection, SettingsOutput, StartLanguage, settings_view,
 };
+use crate::window::setup_view::{SetupOutput, setup_view};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -164,6 +177,47 @@ pub struct Parts {
     /// ([`crate::settings::load_guide`]); [`settings::Guide::Pending`] when
     /// there is no save path.
     pub guide: settings::Guide,
+    /// Camera access as the window reads and asks it: the source's handle
+    /// ([`CameraAccess::of`]), taken before the source moves into the
+    /// keeper, or [`CameraAccess::granted`] where nothing asks.
+    pub access: CameraAccess,
+}
+
+/// Camera access as the window reads and asks it. A seam, so the window's
+/// tests script the system's answer.
+pub struct CameraAccess {
+    /// The system's answer now; never prompts ([`AccessHandle::status`]).
+    pub(crate) status: Box<dyn Fn() -> Access>,
+    /// Asks the system ([`AccessHandle::request`]).
+    pub(crate) request: Box<dyn Fn()>,
+    /// Gives the hook to call after the answer ([`AccessHandle::set_wake`]).
+    pub(crate) set_wake: Box<dyn Fn(Wake)>,
+}
+
+/// The hook [`CameraAccess::set_wake`] gives: called after the system's
+/// answer, from any thread.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl CameraAccess {
+    /// A system that never asks: always granted; a request and a wake do
+    /// nothing. Never fails.
+    pub fn granted() -> CameraAccess {
+        CameraAccess {
+            status: Box::new(|| Access::Granted),
+            request: Box::new(|| {}),
+            set_wake: Box::new(drop),
+        }
+    }
+
+    /// Over the source's handle (`Source::access_handle`). Never fails.
+    pub fn of(handle: AccessHandle) -> CameraAccess {
+        let (asker, waker) = (handle.clone(), handle.clone());
+        CameraAccess {
+            status: Box::new(move || handle.status()),
+            request: Box::new(move || asker.request()),
+            set_wake: Box::new(move |wake| waker.set_wake(wake)),
+        }
+    }
 }
 
 /// What the window asks of the system it runs on: which system it is, for
@@ -246,6 +300,8 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             );
             app.lock_watch = lock_watch;
             app.guide = GuideState::from(parts.guide);
+            app.access = parts.access;
+            app.set_access_wake(waker(&cc.egui_ctx));
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             Ok(Box::new(app))
@@ -686,6 +742,16 @@ struct App {
     /// it stays wired for the app's life; dropping it unwires it. `None`
     /// on Linux, in tests, and when the hook could not be made.
     reopen_hook: Option<ReopenHook>,
+    /// [`Parts::access`]; granted until [`run`] gives the parts'.
+    access: CameraAccess,
+    /// The status as last read ([`App::read_access`]); `None` before the
+    /// first pass.
+    access_now: Option<Access>,
+    /// Set by the access's wake, from any thread, when the system has
+    /// answered; the next pass reads the status again.
+    access_woken: Arc<AtomicBool>,
+    /// The last drawn main-screen pass drew the setup step.
+    setup_shown: bool,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -753,7 +819,22 @@ impl App {
             lock_watch: None,
             opened_again: mpsc::channel().1,
             reopen_hook: None,
+            access: CameraAccess::granted(),
+            access_now: None,
+            access_woken: Arc::default(),
+            setup_shown: false,
         }
+    }
+
+    /// Gives the access its wake, once: it marks that the system answered
+    /// and calls `repaint`, so the next pass reads the status again. It runs
+    /// on the capture's answer thread and does nothing else.
+    fn set_access_wake(&mut self, repaint: Box<dyn Fn() + Send + Sync>) {
+        let woken = Arc::clone(&self.access_woken);
+        (self.access.set_wake)(Arc::new(move || {
+            woken.store(true, Ordering::SeqCst);
+            repaint();
+        }));
     }
 
     /// Shows `next`. Nothing keeps the keyboard focus across the change (no
@@ -875,6 +956,7 @@ impl App {
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
+        self.read_access();
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -910,6 +992,38 @@ impl App {
         ctx.request_repaint_after(TRAY_POLL);
     }
 
+    /// Reads the system's camera access when it may have changed: on the
+    /// first pass, and on the passes after the access's wake until a read
+    /// says decided ([`App::read_access_now`]). A decided status is not read again in this run. From pending
+    /// it changes in a living process only by an answer to this process's
+    /// request, which wakes the window; a change made outside Garim (a
+    /// reset, a management profile) is seen at the next launch. OBS's
+    /// permission dialog reads the status when it is built and again only
+    /// from its own request's result (`frontend/dialogs/OBSPermissions.cpp`).
+    fn read_access(&mut self) {
+        if self.access_now.is_none() || self.access_woken.load(Ordering::SeqCst) {
+            self.read_access_now();
+        }
+    }
+
+    /// Reads the status now. A decided answer clears the wake's mark; a
+    /// pending one leaves it set, so a read made in the moment before the
+    /// system's status catches up with its answer is made again on the
+    /// next pass.
+    fn read_access_now(&mut self) {
+        let access = (self.access.status)();
+        self.access_now = Some(access);
+        if access != Access::Pending {
+            self.access_woken.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The setup step the main screen shows instead of the preview and
+    /// the controls, from the status as last read.
+    fn setup(&self) -> Option<SetupStep> {
+        self.access_now.and_then(view_model::setup_step)
+    }
+
     /// What `ui` does: a hidden window draws nothing and never runs the
     /// preview's pass (no lease renewal); a shown one draws, tells the tray
     /// the facts it drew, and shows the refused Quit's dialog.
@@ -935,9 +1049,13 @@ impl App {
             if self.system == System::Macos && main && take_command_comma(ui) {
                 self.set_screen(ui.ctx(), Screen::Settings);
             }
-            match self.screen {
-                Screen::Main => self.draw_main(ui, now, reported),
-                Screen::Settings | Screen::About => self.draw_sub(ui, now.0),
+            match (self.screen, self.setup()) {
+                (Screen::Main, Some(step)) => self.draw_setup(ui, step, now.0),
+                (Screen::Main, None) => {
+                    self.setup_shown = false;
+                    self.draw_main(ui, now, reported);
+                }
+                (Screen::Settings | Screen::About, _) => self.draw_sub(ui, now.0),
             }
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
@@ -959,9 +1077,39 @@ impl App {
         // this pass did run the preview's pass, so its tray says so.
         let wanted = self.wanted(reported);
         let shown = self.draw(ui, now);
-        self.after_facts(&shown.facts, wanted, now.0);
+        self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.refusal_dialog(ui.ctx());
         ui.ctx().request_repaint_after(REPAINT);
+    }
+
+    /// A drawn pass of the main screen showing `step` at `now`, which
+    /// towards the keeper is a hidden window's, as Settings' is: the first
+    /// such pass after a main view ends the window's demand, no pass runs
+    /// [`Preview::pass`], and the tray is told the unseen facts with the
+    /// window asking for no loop. The step's button asks the system for
+    /// camera access (not under a dialog, by the app's own state, as in
+    /// [`App::draw`]) and reads the status at once, so an answer given
+    /// inside the request, which wakes nobody, is seen. No pass is asked
+    /// for: nothing moves here, and `on_logic`'s poll and the access's
+    /// wake bring the next.
+    fn draw_setup(&mut self, ui: &mut Ui, step: SetupStep, now: Instant) {
+        if !std::mem::replace(&mut self.setup_shown, true) {
+            self.preview.idle(&self.keeper, Some(false));
+        }
+        let facts = self.preview.unseen_facts(&self.keeper, now);
+        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, step);
+        if bar.close_clicked {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        if bar.settings_clicked && self.refusal.is_none() {
+            self.set_screen(ui.ctx(), Screen::Settings);
+        }
+        if step_output.primary_clicked && !self.dialog_open() {
+            (self.access.request)();
+            self.read_access_now();
+        }
+        self.after_facts(&facts, false, now, self.setup());
+        self.refusal_dialog(ui.ctx());
     }
 
     /// A drawn pass of Settings or About at `now`, which towards the keeper
@@ -1015,7 +1163,7 @@ impl App {
         if bar.back_clicked && !blocked {
             self.go_back(ui.ctx());
         }
-        self.after_facts(&facts, false, now);
+        self.after_facts(&facts, false, now, self.setup());
         self.refusal_dialog(ui.ctx());
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
@@ -1073,10 +1221,13 @@ impl App {
     }
 
     /// Whether the window asks for a loop: exactly when it shows the main
-    /// screen and is shown, which is when its passes renew the keeper's
-    /// lease. Settings and About ask for none.
+    /// screen with no setup step and is shown, which is when its passes
+    /// renew the keeper's lease. Settings, About and a setup step ask for
+    /// none.
     fn wanted(&self, reported: Option<bool>) -> bool {
-        self.screen == Screen::Main && self.visible(reported) != Some(false)
+        self.screen == Screen::Main
+            && self.setup().is_none()
+            && self.visible(reported) != Some(false)
     }
 
     /// No tray: `Absent`; else what the tray knows of its icon.
@@ -1231,19 +1382,22 @@ impl App {
         }
     }
 
-    /// Tells the tray the state with no picture drawn.
+    /// Tells the tray the state with no picture drawn, and the setup step
+    /// whether or not a pass drew it, so the drawn and the unseen passes
+    /// say the same.
     fn tell_tray_unseen(&mut self, now: Instant, reported: Option<bool>) {
         let facts = self.preview.unseen_facts(&self.keeper, now);
-        self.after_facts(&facts, self.wanted(reported), now);
+        self.after_facts(&facts, self.wanted(reported), now, self.setup());
     }
 
     /// What follows from a pass's facts at `now`: the refusal's dialog goes
-    /// once no application is known to read, the tray is told its view and
-    /// then refreshed, and the keeper is told whether a reader may start a
+    /// once no application is known to read, the tray is told its view
+    /// (with `setup`, the step the window shows or would show) and then
+    /// refreshed, and the keeper is told whether a reader may start a
     /// loop: only while a tray is present, the surface that then says what
     /// the loop sends. The presence is read after the refresh, so a tray
     /// that stopped being present in this pass allows no start after it.
-    fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant) {
+    fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant, setup: Option<SetupStep>) {
         self.guide.seen(facts.readers, self.saved.path.as_deref());
         if facts.readers != Readers::Reading {
             self.refusal = None;
@@ -1260,7 +1414,7 @@ impl App {
             self.allow_reader_starts(false);
             return;
         };
-        let view = tray_view(facts, wanted);
+        let view = tray_view(facts, wanted, setup);
         let shown = Shown {
             glyph: view.glyph,
             sentence: self.strings.text(&view.sentence),
@@ -1581,6 +1735,33 @@ fn paint_sub(
         })
         .inner;
     (bar, list, asked)
+}
+
+/// Paints the main screen showing `step` for one pass: the frame, the main
+/// screen's top bar, the resize zones, and the block on the layer's
+/// background, 16 points in at the sides, with the step's view filling it
+/// down to the window's bottom. Returns what the user did in the bar and in
+/// the step.
+pub(super) fn paint_setup(
+    ui: &mut Ui,
+    system: System,
+    strings: &Strings,
+    step: SetupStep,
+) -> (BarOutput, SetupOutput) {
+    chrome::frame(ui, system);
+    let bar = chrome::top_bar(ui, system, strings, Bar::Main);
+    chrome::resize_zones(ui, system);
+    let palette = tokens::palette(ui.ctx().theme());
+    let side = tokens::space::X4 as i8;
+    let output = egui::Frame::NONE
+        .fill(palette.bg_layer_default.color32())
+        .inner_margin(Margin::symmetric(side, 0))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            setup_view(ui, step, strings)
+        })
+        .inner;
+    (bar, output)
 }
 
 impl eframe::App for App {

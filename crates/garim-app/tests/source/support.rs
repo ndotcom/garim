@@ -148,6 +148,7 @@ pub type DefaultDevice = Arc<Mutex<Option<Result<Option<DeviceId>, StageError>>>
 
 /// A camera system over [`FakeCapture`] with a scripted device list. Every
 /// device listed opens the fake's one device; the id asked for is recorded.
+#[derive(Clone)]
 pub struct TestCapture {
     pub inner: FakeCapture,
     pub devices: Devices,

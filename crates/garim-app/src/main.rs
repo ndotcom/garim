@@ -128,6 +128,8 @@ fn open_window(
         strings: i18n::Strings::new(locale),
         system_languages,
         whole_frame_picture: source.has_whole_frame_picture(),
+        // Taken before the source moves into the keeper.
+        access: garim_app::window::CameraAccess::of(source.access_handle()),
         source: Box::new(source),
         user,
         camera,

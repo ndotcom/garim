@@ -1715,3 +1715,204 @@ fn a_chosen_camera_that_arrives_is_opened_and_no_other() {
     assert_eq!(opened(&record), [(room.id, WhenGone::NotFound)]);
     assert_eq!(record.defaults(), 0);
 }
+
+/// The status an access handle said at each call of its wake.
+type Seen = Arc<Mutex<Vec<Access>>>;
+
+/// A wake for `AccessHandle::set_wake`, and the status `handle` said at
+/// each of its calls.
+fn counted_wake(handle: &garim_app::source::AccessHandle) -> (Arc<dyn Fn() + Send + Sync>, Seen) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (reader, record) = (handle.clone(), Arc::clone(&seen));
+    let wake = Arc::new(move || record.lock().unwrap().push(reader.status()));
+    (wake, seen)
+}
+
+#[test]
+fn the_access_handle_reads_the_status_without_prompting() {
+    for access in [Access::Pending, Access::Refused, Access::Granted] {
+        let (source, script, record) = source_with_access(access);
+        let handle = source.access_handle();
+        assert_eq!(handle.status(), access);
+        assert_eq!((script.requests(), script.status_reads()), (0, 1));
+        assert_eq!((record.lists(), record.opens()), (0, 0));
+    }
+}
+
+#[test]
+fn a_request_on_a_pending_question_asks_once_and_a_second_asks_nothing_new() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    let handle = source.access_handle();
+    let (wake, seen) = counted_wake(&handle);
+    handle.set_wake(wake);
+    handle.request();
+    handle.clone().request();
+    assert_eq!(
+        script.requests(),
+        1,
+        "the prompt is up: nothing new is asked"
+    );
+    script.answer(true);
+    // One kept answer, so one grant counted and one wake.
+    assert_eq!(*seen.lock().unwrap(), [Access::Granted]);
+    // Decided now: a further request asks nothing.
+    handle.request();
+    assert_eq!(script.requests(), 1);
+    assert_eq!((record.lists(), record.opens()), (0, 0));
+}
+
+#[test]
+fn a_request_on_a_decided_status_asks_nothing() {
+    for access in [Access::Granted, Access::Refused] {
+        let (source, script, _) = source_with_access(access);
+        let handle = source.access_handle();
+        let (wake, seen) = counted_wake(&handle);
+        handle.set_wake(wake);
+        handle.request();
+        assert_eq!(script.requests(), 0);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was answered");
+    }
+}
+
+#[test]
+fn a_grant_through_the_access_handle_releases_a_standing_reader_count() {
+    let (source, readers, script, record) = demanding_source(Access::Pending);
+    let handle = source.access_handle();
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    handle.request();
+    assert_eq!(
+        source.readers(),
+        Some(ReaderCount::Unknown),
+        "not answered yet"
+    );
+    script.answer(true);
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!(
+        script.status_reads(),
+        2,
+        "the arrival's read and the request's"
+    );
+    assert_eq!((script.requests(), record.opens()), (1, 0));
+}
+
+#[test]
+fn a_refusal_through_the_access_handle_releases_nothing() {
+    let (source, readers, script, _) = demanding_source(Access::Pending);
+    let handle = source.access_handle();
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    handle.request();
+    script.answer(false);
+    assert_eq!(handle.status(), Access::Refused);
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+}
+
+#[test]
+fn the_wake_is_called_after_the_answer_and_never_the_retry_hook() {
+    let (source, script, _) = source_with_access(Access::Pending);
+    let (hook, retries) = counted_hook();
+    source.on_access_answered(hook);
+    let handle = source.access_handle();
+    let (wake, seen) = counted_wake(&handle);
+    handle.set_wake(wake);
+    handle.request();
+    assert!(seen.lock().unwrap().is_empty(), "no answer yet");
+    script.answer(false);
+    // The wake ran once, and the status it read was already the answer.
+    assert_eq!(*seen.lock().unwrap(), [Access::Refused]);
+    assert_eq!(retries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_handle_does_not_write_the_sources_access_state() {
+    for granted in [true, false] {
+        let (source, script, _) = source_with_access(Access::Pending);
+        let handle = source.access_handle();
+        handle.request();
+        script.answer(granted);
+        assert_eq!(source.access_state(), None, "no start asked");
+    }
+}
+
+/// A camera system that says `Pending` when read and `Granted` when
+/// asked, as one whose question was answered between the two calls; it
+/// lists and opens nothing.
+#[derive(Clone)]
+struct AnsweredMeanwhile {
+    requests: Arc<AtomicUsize>,
+}
+
+impl garim_capture::Capture for AnsweredMeanwhile {
+    type Camera = ();
+
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        Ok(Vec::new())
+    }
+
+    fn formats(&self, _: &DeviceId) -> Result<Vec<garim_capture::DeviceFormat>, StageError> {
+        Ok(Vec::new())
+    }
+
+    fn open(
+        &self,
+        _: &DeviceId,
+        _: CaptureRequest,
+    ) -> Result<((), Vec<garim_capture::FrameReceiver>), StageError> {
+        Err(StageError::capture(CaptureErrorKind::Other))
+    }
+
+    fn access_status(&self) -> Access {
+        Access::Pending
+    }
+
+    /// Answered already: the callback is dropped unused, as the trait says.
+    fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        drop(on_answer);
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Access::Granted
+    }
+}
+
+#[test]
+fn a_request_answered_at_once_counts_one_grant_and_wakes() {
+    // Answered inside the request: the callback runs, and counts.
+    let (source, readers, script, _) = demanding_source(Access::Pending);
+    script.answer_inside_the_request(true);
+    let handle = source.access_handle();
+    let (wake, seen) = counted_wake(&handle);
+    handle.set_wake(wake);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    handle.request();
+    assert_eq!(*seen.lock().unwrap(), [Access::Granted]);
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    // Answered before the request: no callback, the return counts.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let capture = AnsweredMeanwhile {
+        requests: Arc::clone(&asked),
+    };
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        plain_transport_fn;
+    let (watch, readers) = leaked_watch();
+    let source =
+        garim_app::source::Source::from_parts(capture, Err(DETECT_FATAL), Err(DETECT_FATAL), make)
+            .with_reader_watch(watch)
+            .with_reader_demand(true);
+    let handle = source.access_handle();
+    let (hook, woken) = counted_hook();
+    handle.set_wake(hook);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    handle.request();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        source.readers(),
+        Some(ReaderCount::Known(1)),
+        "the grant counted"
+    );
+    // Not in flight after a decided return: the next request asks again.
+    handle.request();
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
