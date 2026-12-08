@@ -32,7 +32,7 @@ env:
 
 jobs:
   # A pull request that changes only text (scripts/ci_changes.sh says which)
-  # skips the four heavy jobs that `needs: changes`; ci-ok below still
+  # skips the five heavy jobs that `needs: changes`; ci-ok below still
   # reports. A first job and `if:` on later jobs, as ruff (ci.yaml,
   # `determine_changes`) and zed (run_tests.yml, `check_pattern`) do, rather
   # than a trigger filter, which would leave required checks pending. Every
@@ -871,6 +871,100 @@ jobs:
       - run: git diff --exit-code
       - run: git ls-files -z 'platform/windows/*.cpp' 'platform/windows/*.h' | xargs -0 clang-format --dry-run --Werror
 
+  # The Windows installer (platform/windows/installer): compiled against
+  # stand-in files first, then built from the real filters, host and ONNX
+  # Runtime, installed, refused, upgraded and uninstalled by
+  # scripts/tests/installer.tests.ps1, which checks the machine after each
+  # step. A job of its own beside windows-dshow, so neither hides the
+  # other's result. An ARM runner whose toolchain cannot build Arm64X skips
+  # the builds and the tests. The release variant is uploaded for the
+  # hands-on rows; it is unsigned and not a release.
+  installer:
+    name: installer (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64, rid: win-x64 }
+          - { os: windows-11-arm, arch: arm64, rid: win-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    # As in the clippy and test jobs' Windows legs: the environment's
+    # RUSTFLAGS replaces .cargo/config.toml's, so +crt-static is repeated.
+    env:
+      RUSTFLAGS: '-D warnings -C target-feature=+crt-static'
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: platform/windows
+    steps:
+      - uses: actions/checkout@v7
+      - name: toolchain check
+        id: toolchain
+        run: scripts/check_toolchain.ps1
+      - name: the Microsoft C++ runtime on this runner
+        timeout-minutes: 10
+        run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeOnRunner
+      - name: the installer script compiles
+        timeout-minutes: 5
+        run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only Compile
+      - name: build the filters
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        timeout-minutes: 20
+        run: |
+          $arch = @('x64', 'x86')
+          if ('${{ steps.toolchain.outputs.arm64 }}' -eq 'true') { $arch += 'arm64' }
+          if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
+          scripts/build.ps1 -Arch ($arch -join ',')
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg
+          key: onnxruntime-nupkg-${{ runner.os }}-7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b
+      - name: fetch ONNX Runtime
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python scripts/fetch_onnxruntime.py --rid "${{ matrix.rid }}" --work-dir "$RUNNER_TEMP/onnxruntime"
+          echo "GARIM_INSTALLER_ORT_DIR=$RUNNER_TEMP/onnxruntime/${{ matrix.rid }}" >> "$GITHUB_ENV"
+      - name: build the host and the test host
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        working-directory: ${{ github.workspace }}
+        timeout-minutes: 30
+        run: |
+          cargo build --release --locked -p garim-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p garim-vcam --example section_host
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      # The same command as release.yml's.
+      - name: third-party licence bundle
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        working-directory: ${{ github.workspace }}
+        timeout-minutes: 10
+        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
+      - name: installer tests
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        timeout-minutes: 30
+        run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}"
+      - name: the installer, for the hands-on rows
+        if: success() && github.event.pull_request.head.repo.fork != true && (matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true')
+        uses: actions/upload-artifact@v7
+        with:
+          name: garim-setup-${{ matrix.arch }}-unsigned-ci
+          path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
+          retention-days: 7
+          if-no-files-found: error
+
   # ADR-0014: every fuzz target for 10 s on the stable toolchain without a
   # sanitizer, with a hang limit and a memory limit; a crash fails the job
   # and its input is uploaded. Not gated on `changes`. The corpus directory
@@ -914,13 +1008,13 @@ jobs:
   # (`always()`): a skipped aggregator counts as success (re-actors/alls-green
   # README). It reads the results as cargo's `conclusion` job does, from
   # `toJson(needs)`; cargo accepts only success, zed's `tests_pass` also
-  # skipped, and Garim accepts skipped only for the four jobs it skips (the
+  # skipped, and Garim accepts skipped only for the five jobs it skips (the
   # decision is in scripts/ci_changes.sh). The JSON goes through an
   # environment variable, never into the shell text. scripts/test_ci_changes.sh
   # fails when `needs` misses a job of this file; keep it a one-line list.
   ci-ok:
     name: ci-ok
-    needs: [changes, fmt, clippy, test, deny, actionlint, model-licenses, windows-dshow, windows-dshow-format, fuzz, shellcheck]
+    needs: [changes, fmt, clippy, test, deny, actionlint, model-licenses, windows-dshow, windows-dshow-format, installer, fuzz, shellcheck]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
