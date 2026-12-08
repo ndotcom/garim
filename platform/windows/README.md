@@ -33,7 +33,19 @@ for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
 | `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `host_start.*` (whether and how the host is started), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
 | `probe/` | `garim-camera-probe`, the test program, and its sink filter (also used by the unit tests) |
 | `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does), `load_dll`, and `start_child` and `start_job_helper` (host_start_test's child and its helper in a job) |
-| `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1` |
+| `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1`, `package.ps1` and `installer_messages.ps1` (below; their tests in `scripts/tests/`) |
+
+`tests/import_search/` holds three Rust fixtures, not part of the filter:
+`planted.rs` (a DLL with one export), `needs_planted.rs` (a DLL that
+imports it) and `control.rs` (a program that imports `needs_planted`). A
+Windows test of `garim-app` (`harden`) builds them with `rustc` to show
+where a library's imports are searched; clippy does not cover them, CI
+checks their formatting.
+
+On Windows a development run or a test refuses an ONNX Runtime library
+path written with `/` (in `GARIM_ONNXRUNTIME_TEST_LIBRARY` or
+`--onnxruntime`) before the load, and the log says `kind="before-load"`;
+write the path with backslashes.
 
 ## Build and test
 
@@ -767,6 +779,71 @@ elsewhere together and run there.
   WebRTC's sink answers `QueryAccept` with `S_FALSE` for types it supports.
 - Registration in HKLM, not HKCR (which can land in HKCU), as OBS's install
   script checks.
+
+## Installer
+
+Two scripts prepare Garim's installer; neither builds anything.
+
+- `scripts/package.ps1` stages the installation from built files: the host
+  (`-HostExe`), `onnxruntime.dll` with its `LICENSE` and
+  `ThirdPartyNotices.txt` (`-OnnxRuntime`, the directory
+  `scripts/fetch_onnxruntime.py` extracts), the x86 and the native filter
+  (`-Filters`), what `models/MANIFEST.toml` names (the manifest, and for
+  each model its file, `LICENSE`, `NOTICE` if any and `MODEL_CARD.md`;
+  nothing else under `models/`), and the licence texts under `licenses\`
+  at their repository paths (`THIRD_PARTY_LICENSES.html` must have been
+  generated first). It also writes `licenses\SOURCE.txt`, one line
+  `<repository URL> <tag>` naming where this version's source is
+  (`-SourceUrl`, required, and the tag `v<version>`). No file of
+  Microsoft's C++ runtime is staged: the host must be built with the
+  static C runtime (`+crt-static`), the filters already link theirs
+  statically, and `onnxruntime.dll` needs the Microsoft C++ runtime
+  installed on the machine, which the installer is to check. Relative
+  paths are taken from PowerShell's current location.
+  It runs the repository's `scripts/check_no_vc_runtime.ps1` on the host
+  (under PowerShell 7, which packaging therefore needs, `-NoCompile` or
+  not), which proves with `dumpbin` that the host imports no Visual C++
+  runtime DLL, with `onnxruntime.dll` as the control that does.
+  It then checks with `dumpbin` that every static and delay-loaded import of
+  the host, `onnxruntime.dll` and the filters is staged beside the host or
+  on a short measured list of Windows' own, printing which names of that
+  list each binary used; that the filters import no C++ runtime; and that
+  `onnxruntime.dll` imports none but the installed runtime's
+  `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and
+  `msvcp140_1.dll`. That check is a tripwire, not the guarantee: a library
+  loaded at run time or reached through COM is not seen; what the code may
+  use is held by the workspace's lint and dependency checks. The runtime
+  version the installer is to require is the linker version (major.minor)
+  in `onnxruntime.dll`'s header; the script prints it and passes it to
+  Inno Setup as `RuntimeMin`. The stage goes to
+  `<OutDir>\stage\Garim`, the list of its files to
+  `<OutDir>\garim-<version>-windows-<arch>-setup.files.txt`. `-TestHooks`
+  marks a test build: version `<x.y.z>-test`, names ending
+  `-setup-testhooks` (so the list is `...-setup-testhooks.files.txt`), and
+  a second line of `SOURCE.txt` says it is a test build. `-NoCompile` stops before Inno
+  Setup is run, and the stage then has no Inno Setup licence file
+  (`licenses\inno-setup\license.txt`); without it the script needs
+  `installer\garim.iss` and `ISCC.exe`.
+- `scripts/installer_messages.ps1` turns `i18n/en/installer.ftl` and
+  `i18n/ko/installer.ftl` into an Inno Setup `[CustomMessages]` include
+  file. It accepts only one-line `key = text` messages (no placeable, no
+  attribute, no control character, no percent sign) and exactly the keys
+  of its table, the same in both languages; anything else is an error
+  naming the file and line.
+
+```powershell
+scripts/package.ps1 -Arch x64 -Version 0.1.0 -HostExe <garim-app.exe> `
+    -OnnxRuntime <dir> -Filters <dir> -OutDir <dir> -SourceUrl <https://...> -NoCompile
+```
+
+Their tests need no Visual Studio, `dumpbin` or Inno Setup. They have been
+run under Windows PowerShell 5.1; CI runs them under PowerShell 7. Exit 1
+if any test fails:
+
+```powershell
+powershell.exe -NoProfile -File scripts\tests\installer_scripts.tests.ps1
+pwsh -NoProfile -File scripts\tests\installer_scripts.tests.ps1
+```
 
 ## Messages
 

@@ -18,3 +18,13 @@ ORT_RUNNING_UNIT_TESTS = "1"
 # [target.x86_64-unknown-linux-gnu]
 # linker = "clang"
 # rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# The Windows host links Microsoft's C runtime statically, so it needs no
+# installed Visual C++ redistributable of its own; the only binary that
+# does is the official onnxruntime.dll (ADR-0019; the installer checks for
+# it). An environment RUSTFLAGS replaces these lists (cargo's reference,
+# build.rustflags): the Windows jobs of ci.yml repeat the flag.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

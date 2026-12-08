@@ -401,6 +401,72 @@ pub(crate) enum Address {
     /// The system's camera-privacy pane, where the user turns on camera
     /// access for Garim (macOS) or for desktop apps (Windows).
     CameraSettings,
+    /// macOS: the System Settings pane of the camera extension's switch,
+    /// by the system's layout ([`settings_layout`]). Never opened
+    /// elsewhere: the driver step exists only on macOS.
+    CameraExtensionSettings,
+}
+
+/// Where macOS's System Settings keeps the camera extension's switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsLayout {
+    /// macOS 14: Privacy & Security > Security.
+    Sonoma,
+    /// macOS 15 and later: General > Login Items & Extensions > Camera
+    /// Extensions. Also the answer of every other system, where it is
+    /// never used.
+    SequoiaOrLater,
+}
+
+/// This system's layout of System Settings. On macOS the system's major
+/// version is read once per process (a safe `NSProcessInfo` call that
+/// cannot fail); elsewhere [`SettingsLayout::SequoiaOrLater`].
+pub(crate) fn settings_layout() -> SettingsLayout {
+    #[cfg(target_os = "macos")]
+    {
+        static LAYOUT: std::sync::OnceLock<SettingsLayout> = std::sync::OnceLock::new();
+        *LAYOUT.get_or_init(|| layout_for(macos::major_version()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    SettingsLayout::SequoiaOrLater
+}
+
+/// The layout of the macOS whose major version is `major`: 14 has the
+/// switch under Privacy & Security; 15 moved it to General.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads its version")
+)]
+fn layout_for(major: isize) -> SettingsLayout {
+    if major == 14 {
+        SettingsLayout::Sonoma
+    } else {
+        SettingsLayout::SequoiaOrLater
+    }
+}
+
+/// The camera extension's switch on macOS 15 and later: General > Login
+/// Items & Extensions with the Camera Extensions sheet (measured on macOS
+/// 26.6.2; VCam opens the same).
+const MACOS_EXTENSION_PANE: &str = "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.system_extension.cmio.extension-point";
+
+/// The same switch on macOS 14: Privacy & Security, where its Security
+/// section lists the extension to allow (Lantern's address for 13 and 14,
+/// `SystemExtensionManager.swift`; the base Garim already opens for the
+/// camera pane). Not measured on 14; the sentence names the path.
+const MACOS_14_EXTENSION_PANE: &str =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension";
+
+/// The address of the camera extension's switch in `layout`.
+#[cfg_attr(
+    all(target_os = "linux", not(test)),
+    expect(dead_code, reason = "Linux opens nothing (ADR-0010)")
+)]
+fn extension_pane(layout: SettingsLayout) -> &'static str {
+    match layout {
+        SettingsLayout::Sonoma => MACOS_14_EXTENSION_PANE,
+        SettingsLayout::SequoiaOrLater => MACOS_EXTENSION_PANE,
+    }
 }
 
 /// The Camera pane of macOS's System Settings, in the form Chromium opens.
@@ -417,16 +483,19 @@ impl Address {
     /// [`Address::CameraSettings`] is the macOS pane in a macOS build and
     /// the Windows page in any other: Linux has no such place, but [`open`]
     /// does nothing there, so its text is never handed to anything.
+    /// [`Address::CameraExtensionSettings`] is the pane of this system's
+    /// [`settings_layout`], one of two constants.
     #[cfg_attr(
         all(target_os = "linux", not(test)),
         expect(dead_code, reason = "Linux opens nothing (ADR-0010)")
     )]
-    pub(crate) const fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Address::Homepage => "https://netwalk.me",
             Address::Email => "mailto:sh@netwalk.me",
             Address::CameraSettings if cfg!(target_os = "macos") => MACOS_CAMERA_PANE,
             Address::CameraSettings => WINDOWS_CAMERA_PANE,
+            Address::CameraExtensionSettings => extension_pane(settings_layout()),
         }
     }
 }
@@ -776,7 +845,39 @@ mod tests {
         }
     }
 
-    const ADDRESSES: [Address; 3] = [Address::Homepage, Address::Email, Address::CameraSettings];
+    const ADDRESSES: [Address; 4] = [
+        Address::Homepage,
+        Address::Email,
+        Address::CameraSettings,
+        Address::CameraExtensionSettings,
+    ];
+
+    #[test]
+    fn the_extension_settings_address_is_the_layouts_constant() {
+        assert_eq!(
+            extension_pane(SettingsLayout::SequoiaOrLater),
+            "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.system_extension.cmio.extension-point"
+        );
+        assert_eq!(
+            extension_pane(SettingsLayout::Sonoma),
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        );
+        assert_eq!(
+            Address::CameraExtensionSettings.text(),
+            extension_pane(settings_layout())
+        );
+        if SYSTEM != System::Macos {
+            assert_eq!(settings_layout(), SettingsLayout::SequoiaOrLater);
+        }
+    }
+
+    #[test]
+    fn the_layout_is_sonoma_only_for_major_version_14() {
+        assert_eq!(layout_for(14), SettingsLayout::Sonoma);
+        for major in [15, 16, 26] {
+            assert_eq!(layout_for(major), SettingsLayout::SequoiaOrLater, "{major}");
+        }
+    }
 
     #[test]
     fn the_opened_addresses_are_the_shown_ones() {
@@ -810,6 +911,7 @@ mod tests {
             let allowed: &[&str] = match address {
                 Address::Homepage | Address::Email => &["https://", "mailto:"],
                 Address::CameraSettings => &["x-apple.systempreferences:", "ms-settings:"],
+                Address::CameraExtensionSettings => &["x-apple.systempreferences:"],
             };
             let scheme = allowed
                 .iter()

@@ -62,7 +62,9 @@ Places, resolved from `std::env::current_exe()` (canonicalised):
 - **A development build** takes both paths from the command line
   (`--onnxruntime <absolute path> --model <path>`), accepted only by a
   build with debug assertions. No environment variable names either
-  file in any build.
+  file in any build. On Windows the library's path is refused before
+  the load when it is written with `/` (the error's kind is
+  `before-load`; amendment of 2026-12-08 below).
 - **Integrity.** The host computes the model's SHA-256 before loading it
   and refuses a file whose hash differs from the one compiled in from
   `models/MANIFEST.toml` (`Fatal`, neutral output, reported). The
@@ -133,6 +135,37 @@ is built as two pull requests: the first makes the host able to find,
 check and build the landmark model (only the self-check builds it) and
 changes the packaging with it; the second makes the loop use it. No
 release is cut between the two.
+
+## Amendment, 2026-12-08: where the Windows library's own imports are searched
+
+The host finds the ONNX Runtime library at the place this ADR fixes. The
+library in turn imports Microsoft's C++ runtime (`msvcp140.dll`,
+`msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), which Garim
+does not ship (maintainer, 2026-12-08: the installer checks that it is
+installed). By the standard search order Windows would look for those also
+in the current directory and on `PATH`, so a file of that name planted
+there would run inside Garim. The host therefore loads the library with its
+imports searched only beside it and in the system directory, and removes
+the current directory from the process's search (ADR-0018's and ADR-0007's
+amendments of this day).
+
+Measured in the Windows guest on 2026-12-08 (ONNX Runtime 1.31.0,
+win-arm64, CPU provider, Process Monitor 4.13): after its own load the
+library loads one library by name, `DXCore.dll`, looked up directly in the
+system directory; system libraries it calls bring in a few more, each
+looked for in the program's directory and then found in the system
+directory; creating a session and one run load nothing; nothing was
+searched in the current directory or on `PATH`. Not measured: provider
+libraries (Garim requests the CPU provider only), and a machine whose
+system directory lacks the runtime.
+
+What remains, stated: a module that was loaded into the process earlier (a
+graphics driver, an input method, a camera vendor's component) and brought
+its own `msvcp140.dll` is what ONNX Runtime binds to, whatever the flags;
+the process-wide call would not prevent that either. Loading the runtime
+before the window exists would close most of it and is not done in 0.1.0.
+A machine whose only copy of the runtime is on `PATH` no longer runs
+Garim's inference; the installer's check names the missing runtime.
 
 ## More Information
 

@@ -2067,14 +2067,70 @@ impl Harness {
 
     /// The first sent frame from here on that satisfies `wanted`, skipping
     /// at most 40 others (watchdog and capture-timeout frames).
+    ///
+    /// When none matches, the panic says what happened instead: the loop's
+    /// `dropped_pairs` and `capture_timeouts` and the capture's `pool_drops`
+    /// before and after the wait, and the kind of each skipped frame
+    /// ([`Harness::kind_of`]). A wanted pair that a later pair (a capture
+    /// timeout's) replaced in the one-slot hand-off shows as `dropped_pairs`
+    /// risen and timeout frames (`none`) in the list; a wanted frame the
+    /// capture dropped because its pool was full shows as `pool_drops`. A
+    /// rise shows what happened during the wait; what happened before the
+    /// call shows only in the values.
     pub fn next_matching(&mut self, wanted: impl Fn(&Sent) -> bool) -> Sent {
+        let before = self.counters();
+        let mut skipped = Vec::new();
         for _ in 0..40 {
             let sent = self.next();
             if wanted(&sent) {
                 return sent;
             }
+            skipped.push(self.kind_of(self.cursor - 1, &sent));
         }
-        panic!("no sent frame matched");
+        let after = self.counters();
+        panic!(
+            "no sent frame matched: dropped_pairs {} -> {}, capture_timeouts {} -> {}, pool_drops {} -> {}; skipped: [{}]",
+            before[0],
+            after[0],
+            before[1],
+            after[1],
+            before[2],
+            after[2],
+            skipped.join(", ")
+        );
+    }
+
+    /// The loop's `dropped_pairs` and `capture_timeouts` and the capture's
+    /// dropped frames as text, each `?` once the loop was stopped or the
+    /// capture closed.
+    fn counters(&self) -> [String; 3] {
+        let unknown = || "?".to_owned();
+        let status = self.pipeline.as_ref().map(Pipeline::status);
+        let pool = self.capture.as_ref().map(CaptureCamera::dropped_frames);
+        [
+            status
+                .as_ref()
+                .map_or_else(unknown, |status| status.dropped_pairs.to_string()),
+            status
+                .as_ref()
+                .map_or_else(unknown, |status| status.capture_timeouts.to_string()),
+            pool.map_or_else(unknown, |drops| drops.to_string()),
+        ]
+    }
+
+    /// Record `index`, `sent`, in words: the frame number its pixels carry
+    /// (`#n`, or `none`), its policy, its fallback if any, and `resent` when
+    /// the transport sent it again. Never a pixel value.
+    fn kind_of(&self, index: u64, sent: &Sent) -> String {
+        let number = frame_number(&sent.bytes).map_or("none".to_owned(), |n| format!("#{n}"));
+        let mut kind = format!("{number} {:?}", sent.policy);
+        if let Some(fallback) = sent.fallback {
+            kind.push_str(&format!(" {fallback:?}"));
+        }
+        if self.observer.was_resent(index) == Some(true) {
+            kind.push_str(" resent");
+        }
+        kind
     }
 
     /// The next sent frame, waiting for it, and whether the transport sent

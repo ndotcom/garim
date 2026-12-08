@@ -852,3 +852,186 @@ fn no_product_code_compares_or_orders_by_a_pose() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+/// The lines of a repository file, with CRLF read as LF (Windows runners
+/// check out CRLF).
+fn repo_lines(path: &str) -> std::io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path),
+    )?;
+    Ok(text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The lines of the block that starts at the line equal to `header` and
+/// ends before the next line that `ends` accepts; empty when no line is
+/// `header`.
+fn block<'a>(lines: &'a [String], header: &str, ends: impl Fn(&str) -> bool) -> &'a [String] {
+    let Some(start) = lines.iter().position(|l| l.trim_end() == header) else {
+        return &[];
+    };
+    let rest = &lines[start + 1..];
+    let end = rest.iter().position(|l| ends(l)).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+const CRT_STATIC: &str = r#"rustflags = ["-C", "target-feature=+crt-static"]"#;
+
+/// The Windows host links the C runtime statically (`.cargo/config.toml`),
+/// and because an environment `RUSTFLAGS` replaces the configuration's
+/// flags, ci.yml's Windows legs of `clippy` and `test` repeat the flag in
+/// their job-level `RUSTFLAGS`, so CI tests what is shipped.
+#[test]
+fn windows_builds_link_the_c_runtime_statically_in_config_and_ci()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = repo_lines(".cargo/config.toml")?;
+    for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let table = block(&config, &format!("[target.{triple}]"), |l| {
+            l.starts_with('[')
+        });
+        assert!(
+            table.iter().any(|l| l.trim() == CRT_STATIC),
+            "[target.{triple}] in .cargo/config.toml lacks `{CRT_STATIC}`"
+        );
+    }
+    let ci = repo_lines(".github/workflows/ci.yml")?;
+    // A job ends at the next line indented by exactly two spaces.
+    let next_job = |l: &str| l.starts_with("  ") && !l.starts_with("   ") && !l.trim().is_empty();
+    for job in ["clippy", "test"] {
+        let lines = block(&ci, &format!("  {job}:"), next_job);
+        // Six spaces: the job's own `env`, not a step's.
+        let flags = lines.iter().find(|l| l.starts_with("      RUSTFLAGS: "));
+        assert!(
+            flags.is_some_and(|l| l.contains("startsWith(matrix.os, 'windows')")
+                && l.contains("-D warnings -C target-feature=+crt-static")),
+            "ci.yml's job {job} has no job-level RUSTFLAGS with +crt-static for Windows: {flags:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The one line that generates the licence page in `release.yml`.
+const LICENCE_PAGE_RUN: &str =
+    "run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html";
+
+/// A YAML line's code: the text before ` #`, or `None` for a comment line.
+fn yaml_code(line: &str) -> Option<&str> {
+    if line.trim_start().starts_with('#') {
+        return None;
+    }
+    Some(line.split_once(" #").map_or(line, |(code, _)| code))
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// What is wrong with how `release.yml` generates the licence page; empty
+/// when nothing is. The generate line must be exactly [`LICENCE_PAGE_RUN`]
+/// (which rules out `|| true`, `; true` and a missing `--fail`), and its step
+/// must carry no `if:` or `continue-on-error:`. The step must open with a
+/// key other than `run` (the real one opens with `- name:`), so
+/// `- run: cargo about generate …` is rejected. Not checked: a job-level
+/// `if:` or `continue-on-error:` on the job that holds the step.
+fn licence_page_step_problems(workflow: &str) -> Vec<String> {
+    let text = workflow.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let generate: Vec<usize> = (0..lines.len())
+        .filter(|&i| yaml_code(lines[i]).is_some_and(|c| c.contains("cargo about generate")))
+        .collect();
+    let [at] = generate[..] else {
+        return vec![format!(
+            "expected exactly one `cargo about generate` line, found {}",
+            generate.len()
+        )];
+    };
+    let mut problems = Vec::new();
+    let code = yaml_code(lines[at]).unwrap_or_default().trim();
+    if code != LICENCE_PAGE_RUN {
+        problems.push(format!(
+            "the generate line is `{code}`, not `{LICENCE_PAGE_RUN}`"
+        ));
+    }
+    let Some(start) = (0..=at)
+        .rev()
+        // A `- ` deeper than the generate line is a nested list item (in a
+        // block scalar, say), not the start of its step.
+        .find(|&i| {
+            lines[i].trim_start().starts_with("- ")
+                && (i == at || indent(lines[i]) < indent(lines[at]))
+        })
+    else {
+        problems.push("the generate line is in no step".to_owned());
+        return problems;
+    };
+    let ends_step = |l: &&str| {
+        let t = l.trim_start();
+        !t.is_empty() && !t.starts_with('#') && indent(l) <= indent(lines[start])
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(ends_step)
+        .map_or(lines.len(), |p| start + 1 + p);
+    for line in &lines[start..end] {
+        let Some(code) = yaml_code(line) else {
+            continue;
+        };
+        let key = code.trim();
+        let key = key.strip_prefix("- ").unwrap_or(key).trim_start();
+        if key.starts_with("if:") || key.starts_with("continue-on-error:") {
+            problems.push(format!("the generate step has `{key}`"));
+        }
+    }
+    problems
+}
+
+/// The licence page that ships in every package is generated with `--fail`,
+/// so a dependency with no licence field and no licence files stops the
+/// release instead of being left off the page (cargo-about 0.9.3,
+/// `src/licenses/resolution.rs`), and nothing in the step undoes that.
+#[test]
+fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std::error::Error>> {
+    let path = ".github/workflows/release.yml";
+    let real = repo_lines(path)
+        .map_err(|e| format!("cannot read {path}: {e}"))?
+        .join("\n");
+    let problems = licence_page_step_problems(&real);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = "      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n";
+    let earlier_if = format!(
+        "      - name: win\n        if: runner.os == 'Windows'\n        run: ./x\n{good}      - name: next\n        if: false\n"
+    );
+    let next_job = format!(
+        "jobs:\n  build:\n    steps:\n{good}  other:\n    if: false\n    steps:\n      - run: true\n"
+    );
+    let passing = [good.to_owned(), earlier_if, next_job];
+    let failing = [
+        "      - name: page\n        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
+        "      - name: page\n        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html # --fail\n".to_owned(),
+        format!("{good}{good}"),
+        "      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html || true\n".to_owned(),
+        "      - name: page\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html; true\n".to_owned(),
+        "      - if: false\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
+        format!("{good}        if: false\n"),
+        format!("{good}        continue-on-error: true\n"),
+        "      - name: page\n        if: false\n        env:\n          X: >-\n            - a\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
+        "      - run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
+    ];
+    for (lf, expect_ok) in passing
+        .iter()
+        .map(|f| (f, true))
+        .chain(failing.iter().map(|f| (f, false)))
+    {
+        for fixture in [lf.clone(), lf.replace('\n', "\r\n")] {
+            let problems = licence_page_step_problems(&fixture);
+            assert_eq!(problems.is_empty(), expect_ok, "{fixture:?}: {problems:?}");
+        }
+    }
+    Ok(())
+}

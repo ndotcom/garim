@@ -118,3 +118,38 @@ of `main`). Precedents: OpenSSH `openbsd-compat/platform-tracing.c`,
 `src/core/Bootstrap.cpp`; LLVM `lib/Support/Unix/Process.inc` and
 `Windows/Process.inc`; Linux `fs/coredump.c`; core(5); Microsoft Learn
 on `SetErrorMode`, `WerSetFlags` and "Collecting user-mode dumps".
+
+## Amendment, 2026-12-08: two Windows steps that narrow the library search
+
+`harden` gains two Windows steps (both `unsafe` exceptions of `rust.md`,
+approved by the maintainer on 2026-12-08). They are not about dumps; they
+live here because `harden` is the module for what the process does to
+itself at start-up before anything else runs.
+
+1. As its first Windows step, `SetDllDirectoryW` with an empty string:
+   the current directory leaves the search order of every library the
+   process loads by name. Nothing else is restricted. Precedent: Firefox's
+   main process does exactly and only this
+   (`toolkit/xre/nsWindowsWMain.cpp`), VLC (`bin/winvlc.c`) and OBS
+   (`frontend/obs-main.cpp`) do it too, and Microsoft's "Dynamic-Link
+   Library Security" recommends it.
+2. `narrow_library_import_search`: one `LoadLibraryExW` of the ONNX Runtime
+   library with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+   LOAD_LIBRARY_SEARCH_SYSTEM32`, once per process, the handle kept; called
+   only through `garim-vision`'s hook (ADR-0007's amendment of this day).
+   Precedent: the Vulkan loader loads drivers with such search flags
+   (`loader/vk_loader_platform.c`); Firefox's updater and 7-Zip pre-load
+   named libraries by their full system path.
+
+Considered and not taken for 0.1.0: the process-wide
+`SetDefaultDllDirectories`, which rustup, PuTTY, 7-Zip, VLC and OBS call
+first thing and Microsoft recommends. The projects disagree on the set
+(system directory only; with user directories; the default set), Firefox
+reverted Chromium's narrower set in its sandbox for regressions, the call
+cannot be undone, and no primary source says how Windows' `opengl32.dll`
+finds a vendor driver's neighbours in a restricted process, while the only
+test machine loads no vendor driver. If it went wrong, every user would see
+a window that cannot open; the narrow step, if it goes wrong, fails one
+library load, which ends in the neutral frame. It is recorded as later
+hardening (OBS's set first), for when a machine with a real graphics
+driver can run the window.

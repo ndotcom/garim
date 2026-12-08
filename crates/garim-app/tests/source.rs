@@ -1916,3 +1916,511 @@ fn a_request_answered_at_once_counts_one_grant_and_wakes() {
     handle.request();
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
+
+// --- the gate (ADR-0012, amendment of 2026-12-08, "No device call before
+// the answer") -------------------------------------------------------------
+
+/// The error the recording source's `start` returns: what a source made
+/// after the gate opened fails with, handed on as `start`'s error.
+const MADE_SOURCE_FAILS: StageError = StageError {
+    stage: Stage::Capture(CaptureErrorKind::Other),
+    recovery: Recovery::Restart,
+};
+
+/// What the gate did to the source it made, in order.
+type Calls = Arc<Mutex<Vec<String>>>;
+
+/// A source that records every call; its `start` fails with
+/// [`MADE_SOURCE_FAILS`], so no loop and no camera exist.
+struct Recording {
+    calls: Calls,
+}
+
+impl Recording {
+    fn note(&self, call: impl Into<String>) {
+        self.calls.lock().unwrap().push(call.into());
+    }
+}
+
+impl LoopSource for Recording {
+    fn start(&mut self, _: garim_app::pipeline::Settings) -> Result<Started, StageError> {
+        self.note("start");
+        Err(MADE_SOURCE_FAILS)
+    }
+
+    fn attach(&mut self, _: garim_app::keeper::RetryHandle) {
+        self.note("attach");
+    }
+
+    fn access(&self) -> Option<Access> {
+        Some(Access::Granted)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        Some(ReaderCount::Known(3))
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        let what = match camera {
+            CameraChoice::Automatic => "camera automatic",
+            CameraChoice::Chosen { .. } => "camera chosen",
+        };
+        self.note(what);
+    }
+
+    fn cameras(&self) -> Option<garim_app::keeper::Listing> {
+        Some(garim_app::keeper::Listing {
+            entries: Vec::new(),
+            default: None,
+        })
+    }
+}
+
+fn record_demand(source: &mut Recording, on: bool) {
+    source.note(format!("demand {on}"));
+}
+
+type Gate = garim_app::source::Gate<Recording>;
+
+/// A gate over a [`Recording`]: the gate, the fake driver setup's control,
+/// the calls (each `make` notes "make" with the setup's waits so far), and
+/// the access script of its handle. The step ends first when `ended`.
+struct Gated {
+    gate: Gate,
+    setup: Arc<garim_vcam::fake::FakeDriverSetup>,
+    calls: Calls,
+    access: FakeAccess,
+    record: Record,
+}
+
+fn gated(ended: bool, access: Access) -> Gated {
+    let (handle, control) = garim_vcam::fake::driver_setup();
+    let control = Arc::new(control);
+    if ended {
+        control.end_step();
+    }
+    let (source, script, record) = source_with_access(access);
+    let calls = Calls::default();
+    let (for_make, waits) = (Arc::clone(&calls), Arc::clone(&control));
+    let make = move || {
+        for_make
+            .lock()
+            .unwrap()
+            .push(format!("make after {} waits", waits.waits()));
+        Recording { calls: for_make }
+    };
+    let gate = Gate::from_parts(handle, true, source.access_handle(), make, record_demand);
+    Gated {
+        gate,
+        setup: control,
+        calls,
+        access: script,
+        record,
+    }
+}
+
+fn calls(gated: &Gated) -> Vec<String> {
+    gated.calls.lock().unwrap().clone()
+}
+
+#[test]
+fn the_gate_makes_no_source_before_the_step_has_ended() {
+    let mut gated = gated(false, Access::Granted);
+    gated.gate.set_camera(&CameraChoice::Automatic);
+    let _ = gated.gate.readers();
+    let _ = gated.gate.cameras();
+    let _ = gated.gate.access();
+    gated.gate.access_handle().request();
+    assert_eq!(calls(&gated), [] as [String; 0]);
+    assert_eq!(gated.setup.waits(), 0, "only start waits");
+    assert_eq!((gated.record.lists(), gated.record.opens()), (0, 0));
+}
+
+#[test]
+fn before_the_step_ends_cameras_readers_and_access_answer_none() {
+    let gated = gated(false, Access::Granted);
+    assert_eq!(gated.gate.readers(), None);
+    assert!(gated.gate.cameras().is_none());
+    assert_eq!(gated.gate.access(), None);
+}
+
+#[test]
+fn start_waits_for_the_step_then_makes_the_source_once_and_hands_on_one_start() {
+    let mut gated = gated(false, Access::Granted);
+    assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
+    assert_eq!(gated.setup.waits(), 1);
+    assert_eq!(
+        calls(&gated),
+        [
+            "make after 1 waits",
+            "demand false",
+            "camera automatic",
+            "start"
+        ]
+    );
+}
+
+#[test]
+fn a_gate_whose_step_never_ends_opens_at_the_bound() {
+    // The fake's wait answers at once that the step has not ended: the
+    // bound passed. The source is made and started all the same.
+    let mut gated = gated(false, Access::Granted);
+    assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
+    assert_eq!(gated.setup.waits(), 1);
+    assert!(calls(&gated).contains(&"start".to_owned()));
+    assert_eq!(gated.gate.readers(), Some(ReaderCount::Known(3)));
+}
+
+#[test]
+fn a_made_sources_failing_start_is_the_gates_error_every_time() {
+    let mut gated = gated(true, Access::Granted);
+    for _ in 0..2 {
+        assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
+    }
+}
+
+#[test]
+fn a_second_start_makes_nothing_again() {
+    let mut gated = gated(false, Access::Granted);
+    let _ = start(&mut gated.gate);
+    let _ = start(&mut gated.gate);
+    let makes = calls(&gated)
+        .iter()
+        .filter(|c| c.starts_with("make"))
+        .count();
+    assert_eq!(makes, 1);
+    assert_eq!(gated.setup.waits(), 1, "a made source is not waited for");
+}
+
+#[test]
+fn a_make_that_panicked_fails_every_later_start_output_fatal() {
+    let (handle, _control) = garim_vcam::fake::driver_setup();
+    let (source, _, _) = source_with_access(Access::Granted);
+    let make = || -> Recording { panic!("a make that panics") };
+    let mut gate = Gate::from_parts(handle, false, source.access_handle(), make, record_demand);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(&mut gate)));
+    assert!(panicked.is_err(), "the panic reaches the keeper");
+    assert_eq!(start(&mut gate).err(), Some(OUTPUT_FATAL));
+    assert_eq!(gate.readers(), None);
+}
+
+#[test]
+fn the_keepers_retry_handle_reaches_the_made_source() {
+    let gated = gated(false, Access::Granted);
+    let calls = Arc::clone(&gated.calls);
+    let keeper = Keeper::spawn(
+        Box::new(gated.gate),
+        UserSettings::default().pipeline(false),
+    )
+    .unwrap();
+    wait_until(&keeper, "the made source's start failed", |view| {
+        view.start_error.is_some()
+    });
+    let calls = calls.lock().unwrap().clone();
+    let attach = calls.iter().position(|c| c == "attach");
+    let start = calls.iter().position(|c| c == "start");
+    assert!(attach.is_some() && attach < start, "{calls:?}");
+}
+
+#[test]
+fn the_cover_picture_answer_is_there_before_the_gate_opens() {
+    let gated = gated(false, Access::Granted);
+    assert!(gated.gate.has_whole_frame_picture());
+    assert_eq!(calls(&gated), [] as [String; 0]);
+}
+
+#[test]
+fn once_the_step_has_ended_readers_makes_the_source_without_a_start() {
+    let gated = gated(false, Access::Granted);
+    assert_eq!(gated.gate.readers(), None);
+    gated.setup.end_step();
+    assert_eq!(gated.gate.readers(), Some(ReaderCount::Known(3)));
+    assert_eq!(
+        calls(&gated),
+        ["make after 0 waits", "demand false", "camera automatic"]
+    );
+}
+
+#[test]
+fn the_camera_choice_and_reader_demand_reach_the_made_source() {
+    let gated = gated(false, Access::Granted);
+    let mut gate = gated.gate.with_reader_demand(true);
+    gate.set_camera(&CameraChoice::Chosen {
+        id: FakeCapture::device(),
+        name: "Desk".to_owned(),
+    });
+    gated.setup.end_step();
+    let _ = gate.cameras();
+    assert_eq!(
+        gated.calls.lock().unwrap().clone(),
+        ["make after 0 waits", "demand true", "camera chosen"]
+    );
+}
+
+#[test]
+fn a_gate_whose_step_has_already_ended_makes_the_source_at_construction() {
+    let gated = gated(true, Access::Granted);
+    assert_eq!(
+        calls(&gated),
+        ["make after 0 waits", "demand false", "camera automatic"]
+    );
+    assert_eq!(gated.setup.waits(), 0);
+}
+
+#[test]
+fn reader_demand_given_after_construction_reaches_a_source_made_at_construction() {
+    let gated = gated(true, Access::Granted);
+    let gate = gated.gate.with_reader_demand(true);
+    assert_eq!(gated.calls.lock().unwrap().last().unwrap(), "demand true");
+    drop(gate);
+}
+
+#[test]
+fn the_access_status_is_read_before_and_after_the_gate_opens_without_making_the_source() {
+    let gated = gated(false, Access::Refused);
+    let handle = gated.gate.access_handle();
+    assert_eq!(handle.status(), Access::Refused);
+    assert_eq!(calls(&gated), [] as [String; 0]);
+    gated.setup.end_step();
+    let _ = gated.gate.readers();
+    gated.access.set(Access::Granted);
+    assert_eq!(handle.status(), Access::Granted);
+    assert_eq!((gated.record.lists(), gated.record.opens()), (0, 0));
+}
+
+#[test]
+fn an_access_request_before_the_gate_opens_is_issued_once_when_it_opens() {
+    let gated = gated(false, Access::Pending);
+    let handle = gated.gate.access_handle();
+    handle.request();
+    handle.clone().request();
+    assert_eq!(gated.access.requests(), 0, "remembered, not made");
+    gated.setup.end_step();
+    let _ = gated.gate.readers();
+    assert_eq!(gated.access.requests(), 1);
+    let _ = gated.gate.readers();
+    assert_eq!(gated.access.requests(), 1);
+}
+
+#[test]
+fn no_access_request_is_issued_when_the_gate_opens_if_none_was_made() {
+    let gated = gated(false, Access::Pending);
+    gated.setup.end_step();
+    let _ = gated.gate.readers();
+    assert_eq!(gated.access.requests(), 0);
+}
+
+#[test]
+fn an_access_request_after_the_gate_opened_is_issued_at_once() {
+    let gated = gated(true, Access::Pending);
+    gated.gate.access_handle().request();
+    assert_eq!(gated.access.requests(), 1);
+}
+
+#[test]
+fn a_grant_through_the_handle_before_the_gate_opened_counts_for_the_made_sources_guard() {
+    let (handle, control) = garim_vcam::fake::driver_setup();
+    let (watch, readers) = leaked_watch();
+    // The handle exists before the source and asks through its own copy of
+    // the camera system; the source made later has its own counter until
+    // it shares the handle's.
+    let (first, asked, _) = source_with_access(Access::Pending);
+    let access = first.access_handle();
+    let (made, _, _) = source_with_access(Access::Pending);
+    let make = {
+        let access = access.clone();
+        move || {
+            made.with_reader_watch(watch)
+                .with_reader_demand(true)
+                .sharing_grants_with(&access)
+        }
+    };
+    let gate = garim_app::source::Gate::from_parts(handle, false, access, make, |_, _| {});
+    gate.access_handle().request();
+    readers.set(ReaderCount::Known(1));
+    control.end_step();
+    // The gate opens: the remembered request is made, and the source,
+    // made now, reads the reader's arrival before any grant.
+    assert_eq!(gate.readers(), Some(ReaderCount::Unknown));
+    assert_eq!(asked.requests(), 1);
+    asked.answer(true);
+    assert_eq!(gate.readers(), Some(ReaderCount::Known(1)));
+}
+
+/// A gate whose `make` panics, over a camera system whose access says
+/// `access`: the gate, the setup's control and the access script.
+fn gate_whose_make_panics(
+    access: Access,
+) -> (Gate, Arc<garim_vcam::fake::FakeDriverSetup>, FakeAccess) {
+    let (handle, control) = garim_vcam::fake::driver_setup();
+    let (source, script, _) = source_with_access(access);
+    let make = || -> Recording { panic!("a make that panics") };
+    let gate = Gate::from_parts(handle, false, source.access_handle(), make, record_demand);
+    (gate, Arc::new(control), script)
+}
+
+#[test]
+fn a_request_remembered_before_a_make_that_panicked_is_still_made() {
+    let (gate, control, script) = gate_whose_make_panics(Access::Pending);
+    gate.access_handle().request();
+    control.end_step();
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate.readers()));
+    assert!(made.is_err(), "the panic reaches the keeper");
+    assert_eq!(script.requests(), 1);
+}
+
+#[test]
+fn a_start_after_a_make_that_panicked_waits_no_more() {
+    let (mut gate, control, _) = gate_whose_make_panics(Access::Granted);
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(&mut gate)));
+    assert!(first.is_err());
+    assert_eq!(start(&mut gate).err(), Some(OUTPUT_FATAL));
+    assert_eq!(control.waits(), 1, "only the first start waited");
+}
+
+#[test]
+fn the_remembered_request_is_made_when_start_opens_the_gate() {
+    let (handle, _control) = garim_vcam::fake::driver_setup();
+    let (source, script, _) = source_with_access(Access::Pending);
+    let at_make = Arc::new(Mutex::new(None));
+    let (seen, asked) = (Arc::clone(&at_make), script.clone());
+    let calls = Calls::default();
+    let make = move || {
+        *seen.lock().unwrap() = Some(asked.requests());
+        Recording { calls }
+    };
+    let mut gate = Gate::from_parts(handle, false, source.access_handle(), make, record_demand);
+    gate.access_handle().request();
+    assert_eq!(start(&mut gate).err(), Some(MADE_SOURCE_FAILS));
+    assert_eq!(script.requests(), 1);
+    // The gate opens the handle before it makes the source, so the request
+    // is made before the made source's start.
+    assert_eq!(*at_make.lock().unwrap(), Some(1));
+}
+
+/// The lines of the function whose signature line starts with `signature`
+/// in `text`, up to the first line that is `closing` (its brace at the
+/// signature's indentation), with every comment line dropped, joined with
+/// LF.
+fn body_of(text: &str, signature: &str, closing: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with(signature))
+        .unwrap_or_else(|| panic!("source.rs has a line starting with `{signature}`"));
+    let length = lines[start..]
+        .iter()
+        .position(|line| *line == closing)
+        .unwrap_or_else(|| panic!("`{signature}` has no closing `{closing}`"));
+    lines[start..start + length]
+        .iter()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn real_source_shares_its_handles_grants_and_follows_its_watch() {
+    let text = include_str!("../src/source.rs").replace("\r\n", "\n");
+    for text in [text.clone(), text.replace('\n', "\r\n")] {
+        let open_real = body_of(&text, "fn open_real(", "}");
+        assert!(
+            open_real.contains(".sharing_grants_with(access)"),
+            "{open_real}"
+        );
+        assert!(open_real.contains("follow_watch(watch)"), "{open_real}");
+        // The gate's handle and the one `open_real` shares are clones of
+        // one `access`.
+        let new = body_of(
+            &text,
+            "    pub fn new(paths: Option<Paths>) -> RealSource {",
+            "    }",
+        );
+        let lines: Vec<&str> = new.lines().map(str::trim).collect();
+        for line in [
+            "let access = access_handle_for(SystemCapture, Arc::default());",
+            "let (follow, shared) = (setup.clone(), access.clone());",
+            "move || open_real(paths, artwork, &follow, &shared),",
+        ] {
+            assert!(lines.contains(&line), "{line} not in {new}");
+        }
+        let handed = lines
+            .windows(2)
+            .any(|pair| pair == ["whole_frame_picture,", "access,"]);
+        assert!(handed, "the gate is not given `access`: {new}");
+        // One handle is made, and `shared` is bound once: no other handle
+        // can stand in for either.
+        assert_eq!(new.matches("access_handle_for(").count(), 1, "{new}");
+        assert_eq!(new.matches("let access").count(), 1, "{new}");
+        let bindings = lines
+            .iter()
+            .filter(|line| line.starts_with("let") && line.contains("shared"))
+            .count();
+        assert_eq!(bindings, 1, "{new}");
+    }
+}
+
+/// A camera system whose access is pending and whose request panics: the
+/// prompt's call failing inside the system's own code.
+#[derive(Clone)]
+struct AskingPanics;
+
+impl garim_capture::Capture for AskingPanics {
+    type Camera = ();
+
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        Ok(Vec::new())
+    }
+
+    fn formats(&self, _: &DeviceId) -> Result<Vec<garim_capture::DeviceFormat>, StageError> {
+        Ok(Vec::new())
+    }
+
+    fn open(
+        &self,
+        _: &DeviceId,
+        _: CaptureRequest,
+    ) -> Result<((), Vec<garim_capture::FrameReceiver>), StageError> {
+        Err(StageError::capture(CaptureErrorKind::Other))
+    }
+
+    fn access_status(&self) -> Access {
+        Access::Pending
+    }
+
+    fn request_access(&self, _: Box<dyn FnOnce(bool) + Send>) -> Access {
+        panic!("a request that panics");
+    }
+}
+
+#[test]
+fn a_remembered_request_that_panics_as_the_gate_opens_leaves_the_make_in_place() {
+    let (handle, control) = garim_vcam::fake::driver_setup();
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        plain_transport_fn;
+    let asking = garim_app::source::Source::from_parts(
+        AskingPanics,
+        Err(DETECT_FATAL),
+        Err(DETECT_FATAL),
+        make,
+    );
+    let calls = Calls::default();
+    let for_make = Arc::clone(&calls);
+    let gate = Gate::from_parts(
+        handle,
+        false,
+        asking.access_handle(),
+        move || Recording { calls: for_make },
+        record_demand,
+    );
+    gate.access_handle().request();
+    control.end_step();
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate.readers()));
+    assert!(opened.is_err(), "the request's panic reaches the keeper");
+    assert_eq!(
+        gate.readers(),
+        Some(ReaderCount::Known(3)),
+        "the source is still made"
+    );
+}
