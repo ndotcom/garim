@@ -36,7 +36,7 @@ comment has the details). Nothing is redrawn. From the repository root,
 with `<scratch>` any directory outside it:
 
     sips -s format png assets/icon/garim-source.webp --out <scratch>/garim-source.png
-    python3 assets/icon/export.py <scratch>/garim-source.png --iconset <scratch>/Garim.iconset --placement margin
+    python3 assets/icon/export.py <scratch>/garim-source.png --iconset <scratch>/Garim.iconset
     iconutil -c icns <scratch>/Garim.iconset -o assets/icon/Garim.icns
 
 The first decodes the WebP with ImageIO of macOS 26.6.2 (build 25G83).
@@ -56,7 +56,7 @@ WebP depend on the decoder, the PNG bytes on Python's zlib, and the
 | File | SHA-256 |
 | --- | --- |
 | `garim-source.webp` | `2ea6987edcf3267fafdbbbf3cce70696b8af1d5e5e80f7ffc48cec0a3fd4ce6f` |
-| `export.py` | `21b88e70dea62bbe855c00b6d66fbf55690d5b74309f8fd6ffba0101772d3ba5` |
+| `export.py` | `7cd2410394436d2ba8caaffb326c53dfd59a05a212ffd3537c219166e604386d` |
 | `garim-1024.png` | `a838b7f1309d1ee106c88847c1d68daec4238b663dab6a89f71fc70c1b5eb0c5` |
 | `garim-16.png` | `c9963c93d39980d3a71186265b92151163b94c50e0184d10146b16015f29e2fe` |
 | `garim-20.png` | `f4ec4ab86436614a2dc900b3524a2bc71c355034b3eba2c3c2550b9410b0d7df` |

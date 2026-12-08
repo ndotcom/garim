@@ -164,6 +164,83 @@ fn the_tile_keeps_its_share_at_every_size() {
     }
 }
 
+/// The mean of each premultiplied colour channel (red, green, blue) of an
+/// RGBA picture: the sum of colour x alpha over n pixels, divided by
+/// n x 255 x 255, from 0 to 1.
+fn premultiplied_means(rgba: &[u8]) -> [f64; 3] {
+    let mut sums = [0_u64; 3];
+    for pixel in rgba.as_chunks::<4>().0 {
+        for (sum, &colour) in sums.iter_mut().zip(pixel) {
+            *sum += u64::from(colour) * u64::from(pixel[3]);
+        }
+    }
+    let scale = (rgba.len() / 4) as f64 * 255.0 * 255.0;
+    sums.map(|sum| sum as f64 / scale)
+}
+
+/// The channels (0 red, 1 green, 2 blue) of `rgba` whose premultiplied
+/// mean is farther from `expected` than [`SHARE_TOLERANCE`], with the
+/// difference. Each pixel's stored colour and alpha are each rounded by at
+/// most half a level, so its colour x alpha / 255² is off by at most about
+/// 1/255 (0.0039), and the master's too; but these rounding errors are
+/// unbiased and average out over a picture's pixels: on the committed
+/// files the largest difference is 0.00018 (`garim-16.png`, red), so the
+/// alpha share's 0.002 is kept, about ten times that, and still below the
+/// one-pixel bound; swapping the master's red and blue moves those two
+/// means by about 0.64.
+fn colour_share_fault(rgba: &[u8], expected: [f64; 3]) -> Vec<(usize, f64)> {
+    premultiplied_means(rgba)
+        .into_iter()
+        .zip(expected)
+        .map(|(mean, wanted)| (mean - wanted).abs())
+        .enumerate()
+        .filter(|&(_, difference)| difference > SHARE_TOLERANCE)
+        .collect()
+}
+
+#[test]
+fn the_renders_keep_the_masters_colour_at_every_size() {
+    let master = premultiplied_means(&render(MASTER));
+    for side in SIZES {
+        let fault = colour_share_fault(&render(side), master);
+        assert_eq!(fault, [], "{side}: master {master:?}");
+    }
+}
+
+#[test]
+fn the_icns_pictures_keep_the_masters_colour() {
+    let share = (824.0 / 1024.0_f64).powi(2);
+    let expected = premultiplied_means(&render(MASTER)).map(|mean| mean * share);
+    let icns = read("Garim.icns");
+    let chunks = icns_chunks(&icns);
+    // The two `ARGB` chunks are left out: their colour planes are
+    // straight, not premultiplied, and are not compared.
+    for (kind, _) in ICNS_PICTURES {
+        let (_, data) = chunks.iter().find(|(found, _)| found == kind).unwrap();
+        if data.starts_with(b"ARGB") {
+            continue;
+        }
+        let fault = colour_share_fault(&decoded_png(data).1, expected);
+        assert_eq!(fault, [], "{kind}: expected {expected:?}");
+    }
+}
+
+#[test]
+fn the_colour_share_check_catches_swapped_red_and_blue() {
+    let master = render(MASTER);
+    let means = premultiplied_means(&master);
+    assert_eq!(colour_share_fault(&master, means), []);
+    let mut swapped = master.clone();
+    for pixel in swapped.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let channels: Vec<usize> = colour_share_fault(&swapped, means)
+        .into_iter()
+        .map(|(channel, _)| channel)
+        .collect();
+    assert_eq!(channels, [0, 2]);
+}
+
 #[test]
 fn the_share_check_catches_a_render_that_is_too_opaque() {
     // A 2x2 master with one opaque pixel of four, and a render of it that
@@ -277,6 +354,13 @@ fn the_ico_holds_exactly_the_eight_entries() {
     let entries = ico_entries(&ico);
     let sides: Vec<usize> = entries.iter().map(|(side, _)| *side).collect();
     assert_eq!(sides, SIZES);
+    // Each ICONDIRENTRY, the 256 one's too: no palette (colour count 0),
+    // reserved 0, one plane, 32 bits per pixel.
+    for index in 0..SIZES.len() {
+        let entry = &ico[6 + 16 * index..][..16];
+        let fields = (entry[2], entry[3], le_u16(entry, 4), le_u16(entry, 6));
+        assert_eq!(fields, (0, 0, 1, 32), "entry {index}");
+    }
     for (side, bytes) in entries {
         if side == 256 {
             assert_eq!(png_size(bytes), (256, 256));
@@ -598,6 +682,8 @@ fn the_hashes_in_sources_are_the_files() {
 
 #[test]
 fn a_changed_byte_a_missing_file_or_a_missing_row_is_caught() {
+    // A fixed name is safe: only this test uses it, and each checkout has
+    // its own target directory.
     let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("icon-hash-check");
     let _ = std::fs::remove_dir_all(&copy);
     std::fs::create_dir_all(&copy).unwrap();
@@ -631,20 +717,23 @@ fn a_changed_byte_a_missing_file_or_a_missing_row_is_caught() {
 /// with every run of whitespace, line ends included, as one space, so a
 /// phrase broken across lines (LF or CRLF) is found.
 fn sources_faults(text: &str) -> Vec<String> {
-    const REQUIRED: [&str; 5] = [
+    const REQUIRED: [&str; 7] = [
         "OpenAI",
         "generated image",
         "not a hand-drawn one",
         "We hereby assign to you all our right, title, and interest, if any, in and to Output.",
+        "https://openai.com/policies/terms-of-use/",
+        "effective 2026-01-01",
         "to the extent that the file is subject to copyright",
     ];
-    const FORBIDDEN: [&str; 6] = [
+    const FORBIDDEN: [&str; 7] = [
         "own drawing",
         "drawn by",
         "hand-made",
         "no third-party origin",
         "nothing traced",
         "made for Garim",
+        "©",
     ];
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut faults = Vec::new();
@@ -679,5 +768,7 @@ fn the_sources_check_catches_a_hand_drawing_claim_and_a_copyright_line() {
     assert_eq!(sources_faults(&claimed), ["says \"own drawing\""]);
     let copyright = format!("{text}\nCopyright 2026 someone\n");
     assert_eq!(sources_faults(&copyright), ["a line starts with Copyright"]);
-    assert_eq!(sources_faults("A picture.").len(), 5);
+    let sign = format!("{text}\n© 2026 someone\n");
+    assert_eq!(sources_faults(&sign), ["says \"©\""]);
+    assert_eq!(sources_faults("A picture.").len(), 7);
 }

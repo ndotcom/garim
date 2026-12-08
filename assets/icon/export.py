@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Make the app icon's renders from the decoded source picture.
 
-    python3 export.py <decoded source PNG> [--iconset <dir> --placement margin|bleed]
+    python3 export.py <decoded source PNG> [--iconset <dir>]
 
 The input is `garim-source.webp` decoded to an 8-bit RGBA PNG (the
 commands are in SOURCES.md). The script crops it to the bounding box of
@@ -23,9 +23,9 @@ colour is the premultiplied colour sum over the alpha sum, rounded half
 up, or 0 where the alpha sum is 0. Values are the stored 8-bit ones; no
 gamma step.
 
-Placements: "bleed" maps the square onto the whole canvas; "margin" maps
-it onto [N*100/1024, N*924/1024) on both axes (824 of 1024, Apple's
-icon grid), the rest transparent.
+Placement: the garim-<N>.png renders map the square onto the whole
+canvas; the iconset maps it onto [N*100/1024, N*924/1024) on both axes
+(824 of 1024, Apple's icon grid), the rest transparent.
 """
 
 import argparse
@@ -105,6 +105,8 @@ def decode_png(data):
     header, compressed = None, bytearray()
     for kind, body in png_chunks(data):
         if kind == b"IHDR":
+            if len(body) != 13:
+                fail(f"IHDR has {len(body)} bytes, not 13")
             header = struct.unpack(">IIBBBBB", body)
         elif kind == b"IDAT":
             compressed += body
@@ -117,7 +119,12 @@ def decode_png(data):
     width, height, depth, colour, method, filtering, interlace = header
     if (depth, colour, method, filtering, interlace) != (8, 6, 0, 0, 0):
         fail("input is not 8-bit RGBA without interlacing")
-    raw = zlib.decompress(bytes(compressed))
+    if not compressed:
+        fail("no IDAT chunk")
+    try:
+        raw = zlib.decompress(bytes(compressed))
+    except zlib.error as error:
+        fail(f"image data does not decompress: {error}")
     stride = width * 4
     if len(raw) != height * (1 + stride):
         fail("image data has the wrong length")
@@ -185,10 +192,10 @@ def axis_weights(size, side, pixel, source, offset):
     return weights
 
 
-def resample(square, size, placement):
+def resample(square, size, margin):
     """Rows of RGBA bytes, size x size, from the padded square."""
     side, planes = square
-    if placement == "bleed":
+    if not margin:
         pixel, source, offset = side, size, 0
     else:
         pixel, source, offset = MASTER * side, 824 * size, 100 * size * side
@@ -266,10 +273,7 @@ def main():
     parser = argparse.ArgumentParser(description="Make the app icon's renders.")
     parser.add_argument("source", type=Path, help="garim-source.webp decoded to an RGBA PNG")
     parser.add_argument("--iconset", type=Path, help="also write a macOS iconset here")
-    parser.add_argument("--placement", choices=["margin", "bleed"])
     args = parser.parse_args()
-    if (args.iconset is None) != (args.placement is None):
-        fail("--iconset and --placement go together")
 
     width, height, rows = decode_png(args.source.read_bytes())
     box = crop_box(width, height, rows)
@@ -281,7 +285,7 @@ def main():
 
     renders, pngs = {}, {}
     for size in [MASTER] + WINDOWS_SIZES:
-        renders[size] = resample(square, size, "bleed")
+        renders[size] = resample(square, size, margin=False)
         pngs[size] = encode_png(renders[size], size)
         (HERE / f"garim-{size}.png").write_bytes(pngs[size])
     (HERE / "garim.ico").write_bytes(encode_ico(renders, pngs))
@@ -289,10 +293,7 @@ def main():
     if args.iconset is not None:
         args.iconset.mkdir(parents=True, exist_ok=True)
         for size, names in ICONSET.items():
-            if args.placement == "bleed" and size in pngs:
-                data = pngs[size]
-            else:
-                data = encode_png(resample(square, size, args.placement), size)
+            data = encode_png(resample(square, size, margin=True), size)
             for name in names:
                 (args.iconset / f"{name}.png").write_bytes(data)
 
