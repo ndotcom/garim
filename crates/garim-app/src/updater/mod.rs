@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The opt-in update check (ADR-0026).
+
+mod manifest;
+mod version;
+
+#[cfg(test)]
+mod tests;

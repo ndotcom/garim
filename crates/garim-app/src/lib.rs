@@ -29,5 +29,6 @@ pub mod start;
 #[cfg(test)]
 pub(crate) mod test_log;
 pub mod theme;
+pub mod updater;
 pub mod view_model;
 pub mod window;
