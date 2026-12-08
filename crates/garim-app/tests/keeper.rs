@@ -3131,7 +3131,7 @@ fn a_start_held_by_the_spacing_reads_as_starting_in_the_tray() {
         garim_app::view_model::window_view(&facts, false).row,
         Row::Starting
     );
-    assert_eq!(tray_view(&facts, false).glyph, Glyph::HollowMask);
+    assert_eq!(tray_view(&facts, false, None).glyph, Glyph::HollowMask);
 }
 
 #[test]
@@ -3683,7 +3683,7 @@ fn a_readers_start_that_found_no_camera_reads_its_row_in_the_tray() {
         garim_app::view_model::window_view(&facts, false).row,
         Row::NoCamera
     );
-    let shown = tray_view(&facts, false);
+    let shown = tray_view(&facts, false, None);
     assert_eq!(shown.glyph, Glyph::MaskWithDot);
     assert_eq!(shown.sentence.id(), "state-badge-no-camera");
 }

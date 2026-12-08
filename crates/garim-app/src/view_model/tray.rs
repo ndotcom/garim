@@ -6,13 +6,13 @@
 //! - Pure, as the rest of [`crate::view_model`]: the caller passes the facts
 //!   in and draws the result.
 //! - The tray reads the same row as the window ([`window_view`]); its one
-//!   state of its own is the resting rule (rule 3 of [`tray_view`]).
+//!   state of its own is the resting rule (rule 4 of [`tray_view`]).
 //! - A bare face that is sent, may be held by a reader, or is shown never
 //!   gets a mask glyph, and its sentence is the window's bare-face warning.
 
 use garim_core::CaptureErrorKind;
 
-use super::{Facts, Liveness, Message, Readers, Row, badge_for, window_view};
+use super::{Facts, Liveness, Message, Readers, Row, SetupStep, badge_for, window_view};
 
 /// The tray's four glyphs (ui-spec section 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,25 +52,28 @@ pub struct TrayView {
 /// 2. [`Row::NormalCameraInUse`]: [`Glyph::Camera`], with the window's
 ///    strip as the sentence (ui-spec section 6: the tooltip carries the
 ///    same sentence), or its badge when no app name is known.
-/// 3. Resting by rule: nothing wants a loop, the loop is not live, no
+/// 3. A setup step is shown (`setup`, [`super::setup_step`]):
+///    [`Glyph::MaskWithDot`] with the "setup needed" badge, whether or not
+///    the window is shown, since the step asks for no loop.
+/// 4. Resting by rule: nothing wants a loop, the loop is not live, no
 ///    camera-permission error is kept, no app is known to read the Garim
 ///    Camera and the keeper waits for none ([`Facts::reader_lately`]):
 ///    [`Glyph::HollowMask`] with the resting badge.
-/// 4. Otherwise the row's glyph, with the window's badge as the sentence.
+/// 5. Otherwise the row's glyph, with the window's badge as the sentence.
 ///
-/// Why rule 3 exists: with no loop, the keeper reports an unknown reader
+/// Why rule 4 exists: with no loop, the keeper reports an unknown reader
 /// count and either "not started" or a start error it kept, which the
 /// window's table reads as starting or stopped. That is right for a window
 /// that asks for a picture and wrong for the tray, whose normal state is
 /// that nothing is wanted. An unknown reader count rests here, a deliberate
 /// exception to [`Readers::Unknown`]'s "never treated as no reader": it is
 /// safe because rule 1 counts an unknown count as a possible reader, so a
-/// bare face that may be held is said before rule 3 is reached.
+/// bare face that may be held is said before rule 4 is reached.
 ///
 /// A bare-face row never gets a mask glyph and never reads covered or
 /// resting: with the window hidden, the tray is the status line that
 /// `privacy-invariants.md` asks for while a bare face goes out.
-pub fn tray_view(facts: &Facts, wanted: bool) -> TrayView {
+pub fn tray_view(facts: &Facts, wanted: bool, setup: Option<SetupStep>) -> TrayView {
     // The tray offers no action, so whether the camera group would show
     // does not matter here.
     let view = window_view(facts, false);
@@ -82,13 +85,17 @@ pub fn tray_view(facts: &Facts, wanted: bool) -> TrayView {
             (Glyph::Camera, warning.clone())
         }
         Row::NormalCameraInUse => (Glyph::Camera, view.strip().unwrap_or(&view.badge).clone()),
+        _ if setup.is_some() => (
+            Glyph::MaskWithDot,
+            Message::plain("state-badge-setup-needed"),
+        ),
         _ if resting_by_rule(facts, wanted) => (Glyph::HollowMask, badge_for(Row::Resting, facts)),
         row => (glyph_for(row), view.badge),
     };
     TrayView { glyph, sentence }
 }
 
-/// Rule 3 of [`tray_view`].
+/// Rule 4 of [`tray_view`].
 fn resting_by_rule(facts: &Facts, wanted: bool) -> bool {
     !wanted
         && facts.liveness != Liveness::Live
@@ -237,6 +244,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            guide: false,
         }
     }
 
@@ -445,7 +453,7 @@ mod tests {
 
     #[test]
     fn tray_shows_the_hollow_mask_while_access_is_pending() {
-        let shown = tray_view(&pending_prompt(), true);
+        let shown = tray_view(&pending_prompt(), true, None);
         assert_eq!(shown.glyph, Glyph::HollowMask);
         assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
     }
@@ -457,7 +465,7 @@ mod tests {
             ..pending_prompt()
         };
         for wanted in [true, false] {
-            let shown = tray_view(&refused, wanted);
+            let shown = tray_view(&refused, wanted, None);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
             let setup = Message::plain("state-badge-setup-needed");
             assert_eq!(shown.sentence, setup, "{wanted}");
@@ -474,7 +482,7 @@ mod tests {
             access: Some(Access::Pending),
             ..idle()
         };
-        let shown = tray_view(&input, false);
+        let shown = tray_view(&input, false, None);
         assert_eq!(shown.glyph, Glyph::HollowMask);
         assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
     }
@@ -502,7 +510,7 @@ mod tests {
         ];
         for (row, badge) in rows {
             for wanted in [true, false] {
-                let shown = tray_view(&facts_for(row), wanted);
+                let shown = tray_view(&facts_for(row), wanted, None);
                 assert_eq!(shown.glyph, Glyph::MaskWithDot, "{row:?} {wanted}");
                 assert_eq!(shown.sentence, Message::plain(badge), "{row:?} {wanted}");
             }
@@ -522,8 +530,8 @@ mod tests {
                 start_failure: Some(failure),
                 ..idle()
             };
-            assert_eq!(tray_view(&input, true).glyph, Glyph::MaskWithDot);
-            let shown = tray_view(&input, false);
+            assert_eq!(tray_view(&input, true, None).glyph, Glyph::MaskWithDot);
+            let shown = tray_view(&input, false, None);
             assert_eq!(shown.glyph, Glyph::HollowMask, "{failure:?}");
             assert_eq!(shown.sentence, Message::plain(RESTING), "{failure:?}");
         }
@@ -545,7 +553,7 @@ mod tests {
                 ..idle()
             };
             for wanted in [true, false] {
-                let shown = tray_view(&input, wanted);
+                let shown = tray_view(&input, wanted, None);
                 assert_eq!(shown.glyph, Glyph::Camera, "{failure:?} {wanted}");
                 let last_sent = Message::plain("state-strip-as-is-last-sent");
                 assert_eq!(shown.sentence, last_sent, "{failure:?} {wanted}");
@@ -561,7 +569,7 @@ mod tests {
             ..showing(PolicyOutput::Neutral)
         };
         assert_eq!(input.readers, Readers::Reading);
-        let shown = tray_view(&input, false);
+        let shown = tray_view(&input, false, None);
         assert_eq!(shown.glyph, Glyph::MaskWithDot);
         assert_eq!(shown.sentence, Message::plain("state-badge-check-camera"));
     }
@@ -578,7 +586,7 @@ mod tests {
         };
         assert_eq!(window_row(&input), Row::CameraCannotOpen);
         for wanted in [true, false] {
-            let shown = tray_view(&input, wanted);
+            let shown = tray_view(&input, wanted, None);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
             let check = Message::plain("state-badge-check-camera");
             assert_eq!(shown.sentence, check, "{wanted}");
@@ -597,7 +605,7 @@ mod tests {
         };
         assert_eq!(window_row(&input), Row::Starting);
         for wanted in [true, false] {
-            let shown = tray_view(&input, wanted);
+            let shown = tray_view(&input, wanted, None);
             assert_eq!(shown.glyph, Glyph::HollowMask, "{wanted}");
             let preparing = Message::plain("state-badge-preparing");
             assert_eq!(shown.sentence, preparing, "{wanted}");
@@ -621,7 +629,7 @@ mod tests {
         for row in ALL_ROWS {
             let input = facts_for(row);
             assert_eq!(window_row(&input), row);
-            let shown = tray_view(&input, true);
+            let shown = tray_view(&input, true, None);
             assert_eq!(shown.glyph, expected_glyph(row), "{row:?}");
         }
     }
@@ -693,6 +701,7 @@ mod tests {
                 chosen_camera_not_found: false,
                 camera_outdated: false,
                 mask_note: None,
+                guide: false,
             };
             (facts, pick(&[false, true], &mut i))
         })
@@ -707,7 +716,7 @@ mod tests {
                 continue;
             }
             let row = window_row(&input);
-            let solid = tray_view(&input, wanted).glyph == Glyph::SolidMask;
+            let solid = tray_view(&input, wanted, None).glyph == Glyph::SolidMask;
             assert_eq!(solid, is_covered_row(row), "{input:?}");
             seen += 1;
         }
@@ -719,7 +728,7 @@ mod tests {
         for readers in [Readers::Unknown, Readers::NoReader] {
             let input = Facts { readers, ..idle() };
             assert_eq!(window_row(&input), Row::Starting);
-            let shown = tray_view(&input, false);
+            let shown = tray_view(&input, false, None);
             assert_eq!(shown.glyph, Glyph::HollowMask, "{readers:?}");
             assert_eq!(shown.sentence, Message::plain(RESTING));
         }
@@ -735,8 +744,8 @@ mod tests {
                 ..idle()
             };
             assert_eq!(window_row(&input), Row::Stopped);
-            assert_eq!(tray_view(&input, true).glyph, Glyph::MaskWithDot);
-            let shown = tray_view(&input, false);
+            assert_eq!(tray_view(&input, true, None).glyph, Glyph::MaskWithDot);
+            let shown = tray_view(&input, false, None);
             assert_eq!(shown.glyph, Glyph::HollowMask, "{liveness:?}");
             assert_eq!(shown.sentence, Message::plain(RESTING));
         }
@@ -756,7 +765,7 @@ mod tests {
                     ..facts()
                 };
                 assert_eq!(window_row(&input), row);
-                let shown = tray_view(&input, false);
+                let shown = tray_view(&input, false, None);
                 assert_eq!(shown.glyph, Glyph::HollowMask, "{row:?} {readers:?}");
                 assert_eq!(shown.sentence, Message::plain(RESTING));
             }
@@ -778,7 +787,7 @@ mod tests {
             if !applies {
                 continue;
             }
-            let shown = tray_view(&input, wanted);
+            let shown = tray_view(&input, wanted, None);
             assert_eq!(shown.glyph, Glyph::HollowMask, "{input:?}");
             assert_eq!(shown.sentence, Message::plain(RESTING), "{input:?}");
             seen += 1;
@@ -791,7 +800,7 @@ mod tests {
         for (input, wanted) in every_input() {
             // A reader the keeper still waits for counts as one.
             if input.readers == Readers::Reading || input.reader_lately {
-                let shown = tray_view(&input, wanted);
+                let shown = tray_view(&input, wanted, None);
                 assert_ne!(shown.sentence.id(), RESTING, "{input:?} {wanted}");
             }
         }
@@ -804,7 +813,7 @@ mod tests {
             capture_error: Some(CaptureErrorKind::Permission),
             ..idle()
         };
-        let shown = tray_view(&input, false);
+        let shown = tray_view(&input, false, None);
         assert_eq!(shown.glyph, Glyph::MaskWithDot);
         assert_eq!(shown.sentence, Message::plain("state-badge-setup-needed"));
     }
@@ -822,7 +831,7 @@ mod tests {
         };
         for input in [stopped, failed] {
             assert_eq!(input.readers, Readers::Reading);
-            let shown = tray_view(&input, false);
+            let shown = tray_view(&input, false, None);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{input:?}");
             assert_eq!(shown.sentence.id(), "state-badge-stopped");
         }
@@ -841,7 +850,7 @@ mod tests {
             };
             assert_eq!(window_row(&input), Row::NotFeeding, "{readers:?}");
             for wanted in [true, false] {
-                let shown = tray_view(&input, wanted);
+                let shown = tray_view(&input, wanted, None);
                 assert_eq!(shown.glyph, Glyph::MaskWithDot, "{readers:?} {wanted}");
                 assert_eq!(shown.sentence, Message::plain("state-badge-not-connected"));
             }
@@ -851,8 +860,8 @@ mod tests {
     #[test]
     fn a_live_loop_while_hidden_is_shown_as_it_is() {
         for input in [facts(), showing(BLUR), showing(PolicyOutput::NoPerson)] {
-            let shown = tray_view(&input, false);
-            assert_eq!(shown, tray_view(&input, true));
+            let shown = tray_view(&input, false, None);
+            assert_eq!(shown, tray_view(&input, true, None));
             assert_eq!(shown.glyph, Glyph::SolidMask, "{input:?}");
             assert_eq!(shown.sentence, window_view(&input, false).badge);
         }
@@ -872,7 +881,7 @@ mod tests {
         for liveness in LIVENESS {
             for name in [None, Some(app("Teams"))] {
                 let input = normal_camera(liveness, name);
-                let shown = tray_view(&input, false);
+                let shown = tray_view(&input, false, None);
                 assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
             }
         }
@@ -889,11 +898,11 @@ mod tests {
                 &app("Teams")
             ))
         );
-        assert_eq!(Some(tray_view(&input, true).sentence), strip);
+        assert_eq!(Some(tray_view(&input, true, None).sentence), strip);
         // No name known: ui-spec gives no nameless strip, so the badge.
         let nameless = normal_camera(Liveness::Live, None);
         assert_eq!(
-            tray_view(&nameless, true).sentence,
+            tray_view(&nameless, true, None).sentence,
             Message::plain("state-badge-normal-camera")
         );
     }
@@ -902,7 +911,7 @@ mod tests {
     fn the_normal_camera_sentence_keeps_the_app_name_while_hidden_and_not_live() {
         for liveness in [Liveness::NotStarted, Liveness::Stopped] {
             let input = normal_camera(liveness, Some(app("Teams")));
-            let shown = tray_view(&input, false);
+            let shown = tray_view(&input, false, None);
             assert_eq!(shown.sentence.id(), "state-strip-normal-camera");
             assert_eq!(shown.sentence.app(), Some(&app("Teams")), "{liveness:?}");
         }
@@ -917,7 +926,7 @@ mod tests {
         ];
         for (row, id) in BARE_ROWS.into_iter().zip(expected) {
             let input = facts_for(row);
-            let shown = tray_view(&input, true);
+            let shown = tray_view(&input, true, None);
             assert_eq!(
                 Some(&shown.sentence),
                 window_view(&input, false).bare_output_warning()
@@ -932,7 +941,7 @@ mod tests {
         every_input().filter_map(|(input, wanted)| {
             let view = window_view(&input, false);
             BARE_ROWS.contains(&view.row).then(|| {
-                let shown = tray_view(&input, wanted);
+                let shown = tray_view(&input, wanted, None);
                 (input, view, shown)
             })
         })
@@ -972,7 +981,7 @@ mod tests {
             published: Some(AS_IS),
             ..idle()
         };
-        let shown = tray_view(&input, false);
+        let shown = tray_view(&input, false, None);
         assert_eq!(shown.glyph, Glyph::Camera);
         assert_eq!(
             shown.sentence,
@@ -1044,11 +1053,11 @@ mod tests {
             start_failure: Some(StartFailure::NoCamera),
             ..base.clone()
         };
-        let shown = tray_view(&no_camera, false);
+        let shown = tray_view(&no_camera, false, None);
         assert_eq!(shown.glyph, Glyph::MaskWithDot);
         assert_eq!(shown.sentence.id(), "state-badge-no-camera");
         for input in [base, busy, no_camera] {
-            let shown = tray_view(&input, false);
+            let shown = tray_view(&input, false, None);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{input:?}");
             assert_ne!(shown.sentence.id(), RESTING, "{input:?}");
         }
@@ -1090,7 +1099,7 @@ mod tests {
                     assert!(!BARE_ROWS.contains(&shown.row), "{case}");
                     assert_eq!(shown.bare_output_warning(), None, "{case}");
                     for wanted in [false, true] {
-                        let tray = tray_view(&input, wanted);
+                        let tray = tray_view(&input, wanted, None);
                         assert_ne!(tray.glyph, Glyph::Camera, "{case}");
                     }
                     if shown.row == Row::FaceNotFoundFrozen {
@@ -1144,8 +1153,8 @@ mod tests {
                     assert_eq!(row, window_view(&with_reader, false).row, "{case}");
                     assert_ne!(row, Row::Resting, "{case}");
                     assert_eq!(
-                        tray_view(&waiting, false),
-                        tray_view(&with_reader, false),
+                        tray_view(&waiting, false, None),
+                        tray_view(&with_reader, false, None),
                         "{case}"
                     );
                 }
@@ -1158,5 +1167,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    const STEP: Option<SetupStep> = Some(SetupStep::CameraAccess);
+    const SETUP: &str = "state-badge-setup-needed";
+
+    #[test]
+    fn the_tray_reads_setup_needed_during_a_step_with_no_loop() {
+        // Premise: with no step this would rest, or read as starting.
+        assert_eq!(tray_view(&idle(), false, None).glyph, Glyph::HollowMask);
+        assert_eq!(tray_view(&idle(), true, None).glyph, Glyph::HollowMask);
+        for wanted in [true, false] {
+            let shown = tray_view(&idle(), wanted, STEP);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
+            assert_eq!(shown.sentence, Message::plain(SETUP), "{wanted}");
+        }
+        // A start failure the keeper still holds reads as its own row, or
+        // rests, without a step; with one, setup needed.
+        let kept = Facts {
+            start_failed: true,
+            start_failure: Some(StartFailure::NoCamera),
+            ..idle()
+        };
+        let no_camera = Message::plain("state-badge-no-camera");
+        assert_eq!(tray_view(&kept, true, None).sentence, no_camera);
+        assert_eq!(tray_view(&kept, false, None).glyph, Glyph::HollowMask);
+        for wanted in [true, false] {
+            let shown = tray_view(&kept, wanted, STEP);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
+            assert_eq!(shown.sentence, Message::plain(SETUP), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn a_bare_face_or_normal_camera_row_outranks_the_setup_step_in_the_tray() {
+        for row in BARE_ROWS.into_iter().chain([Row::NormalCameraInUse]) {
+            let input = facts_for(row);
+            assert_eq!(window_row(&input), row, "premise");
+            for wanted in [true, false] {
+                let shown = tray_view(&input, wanted, STEP);
+                assert_eq!(shown, tray_view(&input, wanted, None), "{row:?}");
+                assert_eq!(shown.glyph, Glyph::Camera, "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_step_the_tray_is_as_before() {
+        for row in ALL_ROWS {
+            let input = facts_for(row);
+            assert_eq!(window_row(&input), row, "premise");
+            let shown = tray_view(&input, true, None);
+            assert_eq!(shown.glyph, expected_glyph(row), "{row:?}");
+            // Only the rows whose own badge says so read setup needed.
+            let own = window_view(&input, false).badge == Message::plain(SETUP);
+            assert_eq!(shown.sentence == Message::plain(SETUP), own, "{row:?}");
+        }
+        let shown = tray_view(&idle(), false, None);
+        assert_eq!(shown.glyph, Glyph::HollowMask);
+        assert_eq!(shown.sentence, Message::plain(RESTING));
     }
 }

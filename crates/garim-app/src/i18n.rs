@@ -38,9 +38,11 @@ const EN_SETTINGS: &str = include_str!("../../../i18n/en/settings.ftl");
 const KO_SETTINGS: &str = include_str!("../../../i18n/ko/settings.ftl");
 const EN_ABOUT: &str = include_str!("../../../i18n/en/about.ftl");
 const KO_ABOUT: &str = include_str!("../../../i18n/ko/about.ftl");
+const EN_SETUP: &str = include_str!("../../../i18n/en/setup.ftl");
+const KO_SETUP: &str = include_str!("../../../i18n/ko/setup.ftl");
 
 /// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 7] = [
+const EN_FILES: [&str; 8] = [
     EN_STATE,
     EN_START,
     EN_WINDOW,
@@ -48,8 +50,9 @@ const EN_FILES: [&str; 7] = [
     EN_CONTROLS,
     EN_SETTINGS,
     EN_ABOUT,
+    EN_SETUP,
 ];
-const KO_FILES: [&str; 7] = [
+const KO_FILES: [&str; 8] = [
     KO_STATE,
     KO_START,
     KO_WINDOW,
@@ -57,6 +60,7 @@ const KO_FILES: [&str; 7] = [
     KO_CONTROLS,
     KO_SETTINGS,
     KO_ABOUT,
+    KO_SETUP,
 ];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
@@ -385,11 +389,12 @@ mod tests {
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
+    use crate::window::setup_view::SETUP_IDS;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 14] = [
+    const FILES: [(&str, &str, &[&str]); 16] = [
         ("en/state", EN_STATE, STATE_IDS),
         ("ko/state", KO_STATE, STATE_IDS),
         ("en/start", EN_START, START_IDS),
@@ -404,6 +409,8 @@ mod tests {
         ("ko/settings", KO_SETTINGS, SETTINGS_IDS),
         ("en/about", EN_ABOUT, ABOUT_IDS),
         ("ko/about", KO_ABOUT, ABOUT_IDS),
+        ("en/setup", EN_SETUP, SETUP_IDS),
+        ("ko/setup", KO_SETUP, SETUP_IDS),
     ];
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -552,7 +559,13 @@ mod tests {
     }
 
     #[test]
+    fn every_setup_id_exists_in_en_and_ko() {
+        assert_every_id_exists(SETUP_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
+        assert_eq!(ids_in(EN_SETUP), ids_in(KO_SETUP));
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
         assert_eq!(ids_in(EN_START), ids_in(KO_START));
         assert_eq!(ids_in(EN_WINDOW), ids_in(KO_WINDOW));
@@ -800,7 +813,7 @@ mod tests {
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
             let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
             let ids = ids.chain(SETTINGS_IDS).chain(SETTINGS_NAME_IDS);
-            for id in ids.chain(ABOUT_IDS) {
+            for id in ids.chain(ABOUT_IDS).chain(SETUP_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -1000,6 +1013,35 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// The guide's sentence is a draft in both languages, marked on the
+    /// line directly above it, and reads exactly as written. Read by lines
+    /// from text with either line ending, so a CRLF checkout reads the same.
+    #[test]
+    fn the_guide_strip_carries_its_draft_marks() {
+        use crate::view_model::GUIDE_STRIP_ID;
+        const MARK: &str = "# draft (FR-1): not yet confirmed by the maintainer";
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                assert!(marked_draft(&text, GUIDE_STRIP_ID), "{tag} {ending:?}");
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines
+                    .iter()
+                    .position(|line| scanned_id(line) == Some(GUIDE_STRIP_ID));
+                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+        assert!(STATE_IDS.contains(&GUIDE_STRIP_ID));
+        let en = Strings::new(Locale::En).label(GUIDE_STRIP_ID);
+        assert_eq!(
+            en,
+            "Choose Garim Camera in your meeting app's camera settings"
+        );
+        let ko = Strings::new(Locale::Ko).label(GUIDE_STRIP_ID);
+        assert_eq!(ko, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요");
     }
 
     /// The no-camera strip tells the user to press the button, so in each
@@ -1438,6 +1480,53 @@ mod tests {
             assert_ne!(source, *id, "{id} is missing in en");
             assert_one_pseudo_unit(id, &pseudo.label(id), &source);
         }
+    }
+
+    #[test]
+    fn every_setup_string_is_pseudo_localised_as_one_unit() {
+        let pseudo = Strings::new(Locale::Pseudo);
+        let english = Strings::new(Locale::En);
+        for id in SETUP_IDS {
+            let source = english.label(id);
+            assert_ne!(source, *id, "{id} is missing in en");
+            assert_one_pseudo_unit(id, &pseudo.label(id), &source);
+        }
+    }
+
+    /// Step 1's three strings are ui-spec 4.1's table, character for
+    /// character, and each is a draft in both files, its mark on the line
+    /// directly above its entry. Read by lines, so LF and CRLF alike.
+    #[test]
+    fn the_setup_strings_are_the_specs_and_marked_drafts() {
+        let expected = [
+            (
+                "setup-access-title",
+                "No need to put on a mask yourself",
+                "이제 마스크를 직접 쓰지 않아도 돼요",
+            ),
+            (
+                "setup-access-body",
+                "Allow camera access and Garim puts a mask on your face on screen.",
+                "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
+            ),
+            ("setup-access-button", "Get started", "시작하기"),
+        ];
+        let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
+        let mark = "# draft (FR-2): not yet confirmed by the maintainer";
+        for (id, en, ko) in expected {
+            assert_eq!(english.label(id), en, "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            for source in [EN_SETUP, KO_SETUP] {
+                let lines: Vec<&str> = source
+                    .lines()
+                    .map(|line| line.trim_end_matches('\r'))
+                    .collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let at = at.unwrap_or_else(|| panic!("{id} missing"));
+                assert!(at > 0 && lines[at - 1] == mark, "{id}");
+            }
+        }
+        assert_eq!(SETUP_IDS.len(), expected.len());
     }
 
     #[test]
