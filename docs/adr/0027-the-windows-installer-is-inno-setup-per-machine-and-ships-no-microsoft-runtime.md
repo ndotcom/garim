@@ -86,7 +86,10 @@ signing. What the installer does:
   by the same rules as Program Files), copies the downloaded file into it
   through an open, checked handle (a regular disk file, one hard link, at
   most 64 MB, the size read), verifies and runs it there, and removes the
-  directory before it goes on or gives up. A Setup that is KILLED in
+  directory when that is done; only after Microsoft's installer reported
+  that another installation was running or that the user cancelled it
+  does the verified copy stay for one more press, which makes no second
+  request; it is removed at the latest when Setup ends. A Setup that is KILLED in
   between leaves that directory (Microsoft's package, readable and not
   changeable by users); no later Setup sweeps it, and the README says to
   remove it by hand. Inno Setup's own run directory `is-<random>.tmp` is
@@ -144,7 +147,7 @@ signing. What the installer does:
   the caller asked for. Garim names at most three programs and says "and
   others", cuts a name at 60 characters and leaves services out, where
   Inno Setup's own list (`Setup.WizardForm.pas` L2084-2091) and Git for
-  Windows' page show every holder, uncut, services included: one line of
+  Windows' page show the holders they find, uncut, services included: one line of
   sentence holds three; a name is another program's text; "close its
   windows" does not fit a service, and on ARM64 Windows lists its
   translation service beside every x86 holder
