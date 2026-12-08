@@ -143,6 +143,16 @@ extension_src=$tmp/parts/$extension_name.systemextension
 mkdir -p "$extension_src/Contents/MacOS"
 cp "$bin/main" "$extension_src/Contents/MacOS/$extension_name"
 write_plist "$extension_src/Contents/Info.plist" "$extension_name" "$extension_name" 1
+# The built extension carries CMakeLists.txt's development sentence, which
+# bundle-host.sh replaces in the host bundle's copy; read here by lines,
+# a carriage return dropped.
+extension_literal=$(tr -d '\r' <"$scripts/../CMakeLists.txt" |
+    sed -n 's/^set(GARIM_SYSEXT_USAGE_DESCRIPTION "\(.*\)")$/\1/p')
+[[ -n $extension_literal ]] || {
+    echo "FAIL no GARIM_SYSEXT_USAGE_DESCRIPTION in CMakeLists.txt; no case is run"
+    exit 1
+}
+plutil -insert NSSystemExtensionUsageDescription -string "$extension_literal" "$extension_src/Contents/Info.plist"
 host_plist=$tmp/parts/Info.plist
 write_plist "$host_plist" me.netwalk.garim Garim 1
 # The host's two keys of HostApp/Info.plist.in that the extension does not carry.
@@ -170,6 +180,14 @@ done
 printf '<html><body><p>%s</p></body></html>\n' "$page_mark" >"$good/Contents/Resources/licenses/THIRD_PARTY_LICENSES.html"
 printf '%s v0.0.1\n' "$repository_url" >"$good/Contents/Resources/licenses/SOURCE.txt"
 cp -R "$extension_src" "$good/Contents/Library/SystemExtensions/"
+# The extension's usage text, as bundle-host.sh sets it, and a fluent
+# directory holding it for check-bundle.sh --i18n.
+extension_text='Fixture extension text.'
+plutil -replace NSSystemExtensionUsageDescription -string "$extension_text" \
+    "$good/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist"
+i18n=$tmp/i18n
+mkdir -p "$i18n/en"
+printf '# A fixture.\nextension-usage-description = %s\n' "$extension_text" >"$i18n/en/macos-extension.ftl"
 # The camera usage description, written directly (not by usage-string.sh):
 # the plist's value equals the English file's.
 plutil -insert NSCameraUsageDescription -string 'Fixture camera text.' "$good/Contents/Info.plist"
@@ -477,6 +495,79 @@ fresh a_plist_value_that_differs_from_english_fails
 plutil -replace NSCameraUsageDescription -string 'Other text.' "$app/Contents/Info.plist"
 run_check
 verdict a_plist_value_that_differs_from_english_fails 1 'check-bundle: usage:'
+
+# The extension's usage text: never empty; with --i18n, the text of
+# <dir>/en/macos-extension.ftl.
+extension_place=Contents/Library/SystemExtensions/$extension_name.systemextension
+extension_empty="check-bundle: usage: $extension_place's NSSystemExtensionUsageDescription is missing or empty"
+extension_unlike="check-bundle: usage: $extension_place's NSSystemExtensionUsageDescription is not the text of i18n/en/macos-extension.ftl"
+extension_note="check-bundle: note: usage: the extension's text is not compared with the fluent file (no --i18n)"
+last_note='check-bundle: note: licence files: no SOURCE.txt'
+
+fresh the_good_bundle_passes_with_i18n
+run_check --i18n "$i18n"
+verdict "the_good_bundle_passes (with --i18n)" 0 '!check-bundle: usage:' "!$extension_note"
+
+fresh an_extension_with_an_empty_usage_text_fails
+plutil -replace NSSystemExtensionUsageDescription -string '' "$ext/Contents/Info.plist"
+run_check
+verdict "an_extension_with_an_empty_usage_text_fails (empty)" 1 "$extension_empty"
+plutil -remove NSSystemExtensionUsageDescription "$ext/Contents/Info.plist"
+run_check
+verdict "an_extension_with_an_empty_usage_text_fails (missing)" 1 "$extension_empty"
+
+fresh an_extension_usage_text_unlike_the_fluent_text_fails
+plutil -replace NSSystemExtensionUsageDescription -string "$extension_literal" "$ext/Contents/Info.plist"
+run_check --i18n "$i18n"
+verdict an_extension_usage_text_unlike_the_fluent_text_fails 1 "$extension_unlike"
+
+fresh the_extension_usage_text_is_compared_only_with_i18n
+plutil -replace NSSystemExtensionUsageDescription -string "$extension_literal" "$ext/Contents/Info.plist"
+run_check
+verdict the_extension_usage_text_is_compared_only_with_i18n 0 "$extension_note" '!check-bundle: usage:'
+
+# A relative directory is taken from where the check is started.
+fresh an_i18n_option_given_relative_is_read_from_the_working_directory
+status=0
+out=$(cd "$tmp" && "$check" "$app" --manifest "$manifest" --i18n i18n 2>&1) || status=$?
+verdict an_i18n_option_given_relative_is_read_from_the_working_directory 0 '!check-bundle: usage:' \
+    "!$extension_note"
+plutil -replace NSSystemExtensionUsageDescription -string "$extension_literal" "$ext/Contents/Info.plist"
+status=0
+out=$(cd "$tmp" && "$check" "$app" --manifest "$manifest" --i18n i18n 2>&1) || status=$?
+verdict "an_i18n_option_given_relative_is_read_from_the_working_directory (unlike)" 1 "$extension_unlike"
+
+for place in "$i18n/en/macos-extension.ftl" "$tmp/no-such-i18n"; do
+    fresh "an_i18n_option_that_is_not_a_directory_is_bad_usage_$(basename "$place")"
+    run_check --i18n "$place"
+    verdict "an_i18n_option_that_is_not_a_directory_is_bad_usage ($(basename "$place"))" 64 '!check-bundle: '
+done
+fresh an_i18n_option_without_a_value_is_bad_usage
+run_check --i18n
+verdict an_i18n_option_without_a_value_is_bad_usage 64 '!check-bundle: '
+
+fresh a_fluent_file_the_reader_refuses_fails_usage_and_the_rest_runs
+rm "$app/Contents/Resources/licenses/SOURCE.txt"
+mkdir -p "$tmp/refused-i18n/en"
+# shellcheck disable=SC2016 # the literal placeable is the test's input
+printf 'extension-usage-description = A { $name }\n' >"$tmp/refused-i18n/en/macos-extension.ftl"
+run_check --i18n "$tmp/refused-i18n"
+verdict a_fluent_file_the_reader_refuses_fails_usage_and_the_rest_runs 1 \
+    "check-bundle: usage: usage-string.sh: $tmp/refused-i18n/en/macos-extension.ftl: the text holds { or }" \
+    '!check-bundle: usage: check-bundle' "!$extension_unlike" "$last_note"
+
+fresh an_i18n_directory_without_the_extension_file_fails_usage
+rm "$app/Contents/Resources/licenses/SOURCE.txt"
+mkdir -p "$tmp/empty-i18n"
+run_check --i18n "$tmp/empty-i18n"
+verdict an_i18n_directory_without_the_extension_file_fails_usage 1 \
+    "check-bundle: usage: usage-string.sh: $tmp/empty-i18n/en/macos-extension.ftl: cannot be read" "$last_note"
+
+fresh a_bundle_without_an_extension_fails_and_the_rest_runs
+rm "$app/Contents/Resources/licenses/SOURCE.txt"
+rm -r "$ext"
+run_check --i18n "$i18n"
+verdict a_bundle_without_an_extension_fails_and_the_rest_runs 1 'check-bundle: layout:' "$last_note"
 
 fresh a_minimum_that_is_not_a_version_fails
 plutil -replace LSMinimumSystemVersion -string 13 "$app/Contents/Info.plist"
@@ -1099,14 +1190,17 @@ run_bundle() {
     out=$("$bundle" "$@" 2>&1) || status=$?
 }
 
+cp "$extension_src/Contents/Info.plist" "$tmp/parts/extension-plist-before"
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
     --plist "$host_plist" --out "$tmp/HostBundle"
+bundle_log=$out
 if [[ $status -eq 0 ]]; then
     app=$tmp/HostBundle/Garim.app
     status=0
-    out=$("$check" "$app" --manifest "$repository/models/MANIFEST.toml" 2>&1) || status=$?
+    out=$("$check" "$app" --manifest "$repository/models/MANIFEST.toml" --i18n "$repository/i18n" 2>&1) ||
+        status=$?
 fi
-verdict the_assembled_fixture_passes_the_check 0
+verdict the_assembled_fixture_passes_the_check 0 '!check-bundle: note: usage:'
 
 # The licence page and the source line are inputs given to the assembly;
 # the model cards come from the repository.
@@ -1173,6 +1267,65 @@ for language in en ko; do
 done
 [[ $(usage_value "$assembled/Contents/Info.plist") == "$(fluent_text en)" ]] || status=999
 verdict the_assembled_bundle_holds_the_ftl_texts 0
+
+# The extension's usage text: the message's text in the repository's file,
+# read here with sed, set in the host bundle's copy of the extension; the
+# plist stays XML and the source extension is not written.
+extension_fluent=$repository/i18n/en/macos-extension.ftl
+status=0
+out=""
+expected=$(sed -n -e '/^extension-usage-description = /{' -e 's/^extension-usage-description = //' \
+    -e 's/ *$//' -e p -e '}' "$extension_fluent")
+assembled_extension_plist=$assembled/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist
+[[ -n $expected && $(plutil -extract NSSystemExtensionUsageDescription raw -o - "$assembled_extension_plist" 2>&1) == "$expected" ]] ||
+    status=999
+[[ $(head -c 5 "$assembled_extension_plist") == '<?xml' ]] || status=999
+verdict bundle_host_sets_the_extensions_usage_text_from_the_fluent_file 0
+
+status=0
+cmp -s "$tmp/parts/extension-plist-before" "$extension_src/Contents/Info.plist" || status=999
+verdict bundle_host_leaves_the_source_extension_as_it_was 0
+
+status=0
+out=$bundle_log
+verdict bundle_host_logs_the_extension_usage_file 0 \
+    "bundle-host: $(shasum -a 256 "$extension_fluent")"
+
+# A repository whose i18n holds only the two macos.ftl files: every other
+# entry is a link to the real repository's, so the real file is never moved
+# or edited. assets/ is a copy, since package_asset_licences.sh walks it
+# with find, which does not follow a link. bundle-host.sh finds the
+# repository from its own path, spelt as cd and pwd spell it.
+mkdir -p "$tmp/fake-repository/i18n/en" "$tmp/fake-repository/i18n/ko"
+fake=$(cd "$tmp/fake-repository" && pwd)
+for entry in "$repository"/* "$repository"/.[!.]*; do
+    case $(basename "$entry") in i18n | assets) continue ;; esac
+    [[ -e $entry ]] || continue
+    ln -s "$entry" "$fake/$(basename "$entry")"
+done
+cp -R "$repository/assets" "$fake/assets"
+for language in en ko; do cp "$repository/i18n/$language/macos.ftl" "$fake/i18n/$language/"; done
+# run_fake_bundle: the fake repository's bundle-host.sh.
+run_fake_bundle() {
+    status=0
+    out=$("$fake/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
+        --extension "$extension_src" --plist "$host_plist" --out "$tmp/fake-out/HostBundle" 2>&1) || status=$?
+}
+# A previous bundle at the output place: the refusal comes before the
+# assembly removes it.
+mkdir -p "$tmp/fake-out/HostBundle/Garim.app"
+: >"$tmp/fake-out/HostBundle/Garim.app/marker"
+run_fake_bundle
+[[ -f $tmp/fake-out/HostBundle/Garim.app/marker ]] || status=999
+verdict bundle_host_fails_without_the_extension_usage_file 1 \
+    "usage-string.sh: $fake/i18n/en/macos-extension.ftl: cannot be read" '!bundle-host: assembled' \
+    '!shasum:'
+
+printf 'other-message = Text.\n' >"$fake/i18n/en/macos-extension.ftl"
+run_fake_bundle
+verdict bundle_host_fails_when_the_extension_file_holds_another_message 1 \
+    "usage-string.sh: $fake/i18n/en/macos-extension.ftl: line 1: a line the extractor does not read" \
+    '!bundle-host: assembled'
 
 # Which localisation CoreFoundation picks for a system language, and the
 # text it holds. Fails, never skips, when swift cannot run.
@@ -1318,6 +1471,72 @@ cp "$host_plist" "$tmp/ftl/Info.plist"
 plutil -replace NSCameraUsageDescription -string "$(usage_value "$strings")" "$tmp/ftl/Info.plist"
 [[ $(usage_value "$tmp/ftl/Info.plist") == "$marked" ]] || status=999
 verdict a_text_with_ampersand_and_angle_brackets_round_trips_in_the_plist 0
+
+# --message <name>: the print form reads the named message instead of
+# camera-usage-description, under every rule of the file.
+# extract_named <case> <name> <content>: like extract, with --message <name>.
+extract_named() {
+    printf '%s' "$3" >"$tmp/ftl/$1.ftl"
+    status=0
+    out=$("$usage_string" --message "$2" "$tmp/ftl/$1.ftl" 2>&1) || status=$?
+}
+named='extension-usage-description'
+
+extract_named a_named_message_is_printed "$named" $'# a comment\n\nextension-usage-description = Extension text.\n'
+text_is 'Extension text.'
+verdict a_named_message_is_printed 0
+
+extract_named a_crlf_named_message_is_refused "$named" $'extension-usage-description = Extension text.\r\n'
+verdict a_crlf_named_message_is_refused 1 "usage-string.sh: $tmp/ftl/a_crlf_named_message_is_refused.ftl: " \
+    'a control character'
+
+extract the_default_message_is_the_camera_text $'camera-usage-description = Camera text.\n'
+text_is 'Camera text.'
+verdict the_default_message_is_the_camera_text 0
+
+extract_named a_file_holding_another_message_than_the_named_one_is_refused "$named" \
+    $'camera-usage-description = Camera text.\n'
+verdict a_file_holding_another_message_than_the_named_one_is_refused 1 "line 1: $not_read"
+
+for name in '.*' 'a|b' '' Extension-usage-description 'extension usage'; do
+    extract_named a_message_name_that_is_not_an_identifier_is_refused "$name" \
+        $'extension-usage-description = Extension text.\n'
+    verdict "a_message_name_that_is_not_an_identifier_is_refused ('$name')" 64 'usage:'
+done
+
+printf 'camera-usage-description = Camera text.\n' >"$tmp/ftl/write-form.ftl"
+status=0
+out=$("$usage_string" --message camera-usage-description "$tmp/ftl/write-form.ftl" "$tmp/ftl/write-form.strings" 2>&1) ||
+    status=$?
+[[ ! -e $tmp/ftl/write-form.strings ]] || status=999
+verdict the_write_form_takes_no_message_option 64 'usage:'
+
+status=0
+out=$("$usage_string" --message 2>&1) || status=$?
+verdict the_message_option_without_a_name_is_usage 64 'usage:'
+
+status=0
+out=$("$usage_string" --message "$named" 2>&1) || status=$?
+verdict the_message_option_without_a_file_is_usage 64 'usage:'
+
+extract the_default_reader_refuses_a_file_holding_the_extension_message \
+    $'extension-usage-description = Extension text.\n'
+verdict the_default_reader_refuses_a_file_holding_the_extension_message 1 "line 1: $not_read"
+
+printf 'extension-usage-description = Extension text.\n' >"$tmp/ftl/twice.ftl"
+status=0
+out=$("$usage_string" --message "$named" --message "$named" "$tmp/ftl/twice.ftl" 2>&1) || status=$?
+verdict "the_message_option_given_twice_is_usage (two names)" 64 'usage:'
+status=0
+out=$("$usage_string" --message "$named" --message 2>&1) || status=$?
+verdict "the_message_option_given_twice_is_usage (the second without a name)" 64 'usage:'
+
+extract_named the_refusals_name_the_message_asked_for "$named" $'# only a comment\n'
+verdict "the_refusals_name_the_message_asked_for (none)" 1 "no $named message" '!camera-usage-description'
+extract_named the_refusals_name_the_message_asked_for "$named" \
+    $'extension-usage-description = A\nextension-usage-description = B\n'
+verdict "the_refusals_name_the_message_asked_for (twice)" 1 "$named appears more than once" \
+    '!camera-usage-description'
 
 # ---- sign.sh: stand-ins for security and codesign -------------------------
 #
@@ -1605,6 +1824,17 @@ first_line_is "$host_line"
 verdict the_minimum_option_lets_it_reach_the_profiles 1 'check-bundle: minimum (reported):' \
     'sign.sh: --minimum report: the bundle'"'"'s minimum macOS is reported, not enforced; do not give this bundle to anyone' \
     'no such profile' '!check-bundle: minimum:' '!nothing was signed'
+
+# sign.sh's check compares the extension's text with the repository's
+# fluent file, so a bundle that kept the development sentence is refused.
+copy_bundle sign_host_refuses_a_bundle_whose_extension_kept_the_literal "$host_app"
+plutil -replace NSSystemExtensionUsageDescription -string "$extension_literal" \
+    "$app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist"
+run_sign none --host "$app" "${profiles[@]}"
+no_identity_was_read
+first_line_is "$host_line"
+verdict sign_host_refuses_a_bundle_whose_extension_kept_the_literal 1 \
+    "$extension_unlike" 'nothing was signed'
 
 # ---- cases: sign.sh --host, run to its end with the stand-ins -------------
 
