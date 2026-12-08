@@ -22,8 +22,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Read-only for every job; publish alone writes (its own permissions).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,7 +71,6 @@ jobs:
       # being left off the page (cargo-about 0.9.3, src/licenses/resolution.rs).
       - name: Third-party license bundle (GPL compliance)
         run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
-      # TODO(macos): build platform/macos extension, assemble Garim.app, sign + notarize, dmg
       # TODO(windows): build x86, x64 and Arm64X DirectShow DLLs (ADR-0009), sign, build installer (NSIS/MSI)
       # TODO(linux): AppImage/deb; document v4l2loopback dependency
       # TODO(linux): the Linux rows need the apt step of ci.yml; this workflow is
@@ -80,7 +80,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          name="garim-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # A branch's `/` (a manual run) would make the name a path.
+          ref=${GITHUB_REF_NAME//\//-}
+          name="garim-$ref-${{ matrix.target }}"
           bin=target/${{ matrix.target }}/release/garim-app
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html dist/
@@ -106,9 +108,8 @@ jobs:
   macos-dmg:
     name: macOS disk image (unsigned)
     runs-on: macos-26
-    # First bound; the manual run of this job from the branch is its
-    # measurement (pull request text).
-    timeout-minutes: 45
+    # The job took 4 min 13 s in the manual run 48003747551 of 2026-12-08.
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -167,6 +168,8 @@ jobs:
     # uploads artifacts and never publishes (a manual run started on a tag
     # ref does not publish either).
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       # Only the archives: the licence page and the unsigned image are not
