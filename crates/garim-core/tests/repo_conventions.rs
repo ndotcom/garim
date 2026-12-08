@@ -934,7 +934,9 @@ fn indent(line: &str) -> usize {
 /// What is wrong with how `release.yml` generates the licence page; empty
 /// when nothing is. The generate line must be exactly [`LICENCE_PAGE_RUN`]
 /// (which rules out `|| true`, `; true` and a missing `--fail`), and its step
-/// must carry no `if:` or `continue-on-error:`. Not checked: a job-level
+/// must carry no `if:` or `continue-on-error:`. The step must open with a
+/// key other than `run` (the real one opens with `- name:`), so
+/// `- run: cargo about generate …` is rejected. Not checked: a job-level
 /// `if:` or `continue-on-error:` on the job that holds the step.
 fn licence_page_step_problems(workflow: &str) -> Vec<String> {
     let text = workflow.replace("\r\n", "\n");
@@ -957,7 +959,12 @@ fn licence_page_step_problems(workflow: &str) -> Vec<String> {
     }
     let Some(start) = (0..=at)
         .rev()
-        .find(|&i| lines[i].trim_start().starts_with("- "))
+        // A `- ` deeper than the generate line is a nested list item (in a
+        // block scalar, say), not the start of its step.
+        .find(|&i| {
+            lines[i].trim_start().starts_with("- ")
+                && (i == at || indent(lines[i]) < indent(lines[at]))
+        })
     else {
         problems.push("the generate line is in no step".to_owned());
         return problems;
@@ -989,7 +996,10 @@ fn licence_page_step_problems(workflow: &str) -> Vec<String> {
 /// `src/licenses/resolution.rs`), and nothing in the step undoes that.
 #[test]
 fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std::error::Error>> {
-    let real = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let path = ".github/workflows/release.yml";
+    let real = repo_lines(path)
+        .map_err(|e| format!("cannot read {path}: {e}"))?
+        .join("\n");
     let problems = licence_page_step_problems(&real);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
 
@@ -1010,6 +1020,8 @@ fn release_licence_page_fails_on_an_unlicensed_crate() -> Result<(), Box<dyn std
         "      - if: false\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
         format!("{good}        if: false\n"),
         format!("{good}        continue-on-error: true\n"),
+        "      - name: page\n        if: false\n        env:\n          X: >-\n            - a\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
+        "      - run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n".to_owned(),
     ];
     for (lf, expect_ok) in passing
         .iter()
