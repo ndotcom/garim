@@ -90,9 +90,12 @@ signing. What the installer does:
   that another installation was running or that the user cancelled it
   does the verified copy stay for one more press, which makes no second
   request; it is removed at the latest when Setup ends. A Setup that is KILLED in
-  between leaves that directory (Microsoft's package, readable and not
-  changeable by users); no later Setup sweeps it, and the README says to
-  remove it by hand. Inno Setup's own run directory `is-<random>.tmp` is
+  between, or a program that holds the file open when Setup ends, leaves
+  that directory (Microsoft's package, readable and not changeable by
+  users): in the second case Setup marks the file for deletion at the
+  next restart; no later Setup sweeps it, and the README says to remove
+  it by hand. A user's program can also make the press fail by holding
+  the file open while it is verified: a refusal, not a wrong file run. Inno Setup's own run directory `is-<random>.tmp` is
   likewise never swept by a later Setup (`jrsoftware/issrc` at
   `is-6_7_1`, `Projects/Src/SetupLdrAndSetup.InstFunc.pas` L176, read by
   the Windows lane); the difference: Inno's lies in the user's Temp, which
