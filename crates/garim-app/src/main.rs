@@ -1244,16 +1244,15 @@ mod tests {
         assert!(body.contains(expected), "{body}");
     }
 
-    /// The function that narrows where ONNX Runtime's imports are searched
-    /// is defined in `harden` and handed to the vision crate in one place,
-    /// `loaded_runtime`, so every load of the runtime goes through it and
-    /// nothing else calls it. Every `.rs` file under `src`, read by lines
-    /// (so a CRLF checkout reads as LF), without `//` comments; the name is
-    /// assembled with `concat!` so this test's own text does not count.
-    #[test]
-    fn the_import_search_function_is_named_only_in_harden_and_once_in_loaded_runtime() {
-        let name = concat!("narrow_library", "_import_search");
+    /// Where `pattern` occurs in the code of every `.rs` file under `src`,
+    /// as the file's path from `src` (with `/`) and the count. Read by lines
+    /// (so a CRLF checkout reads as LF), with everything after `//` dropped
+    /// (doc comments `///` and `//!` too). An occurrence counts when no
+    /// identifier character comes before it, nor after it when `pattern`
+    /// ends in one, so a name never matches inside a longer name.
+    fn occurrences_in_src(pattern: &str) -> std::collections::BTreeMap<String, usize> {
         let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let open_end = pattern.chars().next_back().is_some_and(identifier);
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut pending = vec![src.clone()];
         let mut counts = std::collections::BTreeMap::new();
@@ -1272,11 +1271,12 @@ mod tests {
                 .lines()
                 .map(|line| line.split("//").next().unwrap_or(""))
                 .map(|code| {
-                    code.match_indices(name)
+                    code.match_indices(pattern)
                         .filter(|&(at, _)| {
                             let before = code[..at].chars().next_back();
-                            let after = code[at + name.len()..].chars().next();
-                            !before.is_some_and(identifier) && !after.is_some_and(identifier)
+                            let after = code[at + pattern.len()..].chars().next();
+                            !before.is_some_and(identifier)
+                                && !(open_end && after.is_some_and(identifier))
                         })
                         .count()
                 })
@@ -1287,9 +1287,30 @@ mod tests {
                 counts.insert(parts.join("/"), count);
             }
         }
-        assert_eq!(counts.get("pipeline/yunet.rs"), Some(&1), "{counts:?}");
-        assert!(counts.contains_key("harden.rs"), "{counts:?}");
-        assert_eq!(counts.len(), 2, "{counts:?}");
+        counts
+    }
+
+    /// Every load of ONNX Runtime goes through the function that narrows
+    /// where its imports are searched: that function is defined in `harden`
+    /// and handed to the vision crate in one place, `loaded_runtime`, the
+    /// one call of the entry that takes it; the entry without it is never
+    /// called. The names are assembled with `concat!` so this test's own
+    /// text does not count.
+    #[test]
+    fn the_import_search_function_is_named_only_in_harden_and_once_in_loaded_runtime() {
+        let narrowing = occurrences_in_src(concat!("narrow_library", "_import_search"));
+        assert_eq!(
+            narrowing.get("pipeline/yunet.rs"),
+            Some(&1),
+            "{narrowing:?}"
+        );
+        assert!(narrowing.contains_key("harden.rs"), "{narrowing:?}");
+        assert_eq!(narrowing.len(), 2, "{narrowing:?}");
+        let with_hook = occurrences_in_src(concat!("onnx_runtime", "_before_load"));
+        let once_in_loaded_runtime = [(String::from("pipeline/yunet.rs"), 1)];
+        assert_eq!(with_hook, once_in_loaded_runtime.into(), "{with_hook:?}");
+        let without_hook = occurrences_in_src(concat!("onnx_runtime", "("));
+        assert!(without_hook.is_empty(), "{without_hook:?}");
     }
 
     #[test]

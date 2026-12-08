@@ -738,18 +738,40 @@ mod tests {
         }
 
         /// The standard search order on this machine and these files: the
-        /// program finds `planted.dll` on `PATH`, outside its own directory
-        /// and System32, and fails to start without it.
+        /// program finds `planted.dll` in its current directory and on
+        /// `PATH`, outside its own directory and System32, and fails to
+        /// start without it.
         ///
-        /// There is no control for the current directory: another test of
-        /// this module may already have taken it out of this process's
-        /// search through `harden()` (they share the process under
-        /// `cargo test`), a child may inherit that, and the test must not
-        /// depend on which ran first. That leg of the standard order is
-        /// Microsoft's documented behaviour, and `harden` takes it out for
-        /// the whole process anyway. `PATH` is not touched by that setting.
+        /// The current-directory control runs only under nextest, which
+        /// gives every test a process of its own. Under `cargo test` the
+        /// tests share one process, another test of this module may already
+        /// have taken the current directory out of its search through
+        /// `harden()`, and a child may inherit that; the control is then
+        /// skipped with a line that says so. Without the control, a machine
+        /// whose policy `CWDIllegalInDllSearch` takes the current directory
+        /// out would let the current-directory case pass on nothing.
+        /// `PATH` is not touched by that setting.
         fn run_controls(dirs: &Layout) {
             let control = dirs.a.join("control.exe");
+            if std::env::var_os("NEXTEST_RUN_ID").is_some() {
+                let from_current = Command::new(&control)
+                    .current_dir(&dirs.planted)
+                    .output()
+                    .unwrap();
+                assert!(
+                    from_current.status.success(),
+                    "the control found no import in its current directory: exit {}\n{}\n{}",
+                    hex(&from_current),
+                    current_directory_policy(),
+                    everything(&from_current)
+                );
+            } else {
+                println!(
+                    "the current-directory control is skipped: outside nextest the tests share \
+                     a process, another may have taken the current directory out of the library \
+                     search through harden(), and a child may inherit that"
+                );
+            }
             let from_path = Command::new(&control)
                 .current_dir(&dirs.empty)
                 .env("PATH", path_with(&dirs.planted))
@@ -772,6 +794,28 @@ mod tests {
                 hex(&nowhere),
                 everything(&nowhere)
             );
+        }
+
+        /// `CWDIllegalInDllSearch`, machine-wide and for `control.exe`, as
+        /// `reg query` prints it; set, it takes the current directory out
+        /// of the standard search.
+        fn current_directory_policy() -> String {
+            let keys = [
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\control.exe",
+            ];
+            keys.iter()
+                .map(|key| {
+                    let query = Command::new("reg")
+                        .args(["query", key, "/v", "CWDIllegalInDllSearch"])
+                        .output();
+                    match query {
+                        Ok(output) => format!("{key}: {}", everything(&output)),
+                        Err(error) => format!("{key}: reg did not run: {error}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         }
 
         /// This test binary, started again for `import_search_case` alone

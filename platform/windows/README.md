@@ -42,6 +42,11 @@ Windows test of `garim-app` (`harden`) builds them with `rustc` to show
 where a library's imports are searched; clippy does not cover them, CI
 checks their formatting.
 
+On Windows a development run or a test refuses an ONNX Runtime library
+path written with `/` (in `GARIM_ONNXRUNTIME_TEST_LIBRARY` or
+`--onnxruntime`) before the load, and the log says `kind="before-load"`;
+write the path with backslashes.
+
 ## Build and test
 
 Needs Visual Studio 2022 17.11 or later, or a later Visual Studio (linker
