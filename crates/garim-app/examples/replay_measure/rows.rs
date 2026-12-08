@@ -721,7 +721,12 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
         }
     }
     if options.faults.given() {
-        out.push_str(FAULT_CAVEATS);
+        match options.mode {
+            Mode::Paced => out.push_str(FAULT_CAVEATS),
+            Mode::Lockstep => {
+                out.push_str(&FAULT_CAVEATS.replace(PACED_BACK_OFF_WORDS, LOCKSTEP_BACK_OFF_WORDS));
+            }
+        }
     }
     if let Some(ask) = &options.export {
         export_header(out, ask.max_frames);
@@ -730,8 +735,15 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
         Mode::Paced => out.push_str(CAVEATS),
         Mode::Lockstep => lockstep_caveats(out),
     }
-    cause_column_lines(out);
+    cause_column_lines(out, options.mode);
 }
+
+/// Where [`FAULT_CAVEATS`] says the frames of a back-off are counted in a
+/// paced run, and where a lockstep run counts them instead.
+pub(crate) const PACED_BACK_OFF_WORDS: &str =
+    "frames meanwhile count in the load check as never reaching the detector";
+const LOCKSTEP_BACK_OFF_WORDS: &str = "frames meanwhile count on the # lockstep: delivered \
+     frames that never reached the detector line";
 
 /// What a lockstep header says of its mode, after its first line.
 fn lockstep_mode_lines(out: &mut String, clip_gaps: usize) {
@@ -892,16 +904,26 @@ const CAVEATS: &str = "\
 
 /// The last header lines: what the cause column promises, which names the
 /// reader's bound, then the column names.
-fn cause_column_lines(out: &mut String) {
+fn cause_column_lines(out: &mut String, mode: Mode) {
+    // What bounds the reader's status copy for a row.
+    let copies = match mode {
+        Mode::Paced => format!(
+            "the copy no longer held, or after {} copies more did not yet hold",
+            crate::CAUSE_TRIES
+        ),
+        Mode::Lockstep => {
+            "the copy, repeated until it had counted the row (at most 60 s), did not hold"
+                .to_owned()
+        }
+    };
     let _ = writeln!(
         out,
         "# cause column: a word is exact (the status copy the reader took for that row named that very sent frame); \
-         - on a neutral row with no fallback means the copy no longer held, or after {} copies more did not yet hold, \
+         - on a neutral row with no fallback means {copies}, \
          that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes \
          come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than \
          the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, \
-         seen_ms) after the f lines",
-        crate::CAUSE_TRIES
+         seen_ms) after the f lines"
     );
     out.push_str(
         "# cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, \
@@ -1021,11 +1043,10 @@ pub(crate) fn verdict(
         return format!("# NOT VALID: {}", end.words());
     }
     // In lockstep every delivered frame waits for the one before, so only
-    // a back-off after an error or a panic leaves one undetected; with no
-    // fault asked and none seen, such a frame says frames and rows went
-    // out of step.
-    let excused = counts.faults.is_some() || frames.detect_errors + frames.detect_panics > 0;
-    if feed.lockstep && frames.not_detected > 0 && !excused {
+    // the back-off after a detect error leaves one undetected (a panic's
+    // rebuild comes before the next frame); otherwise such a frame says
+    // frames and rows went out of step.
+    if feed.lockstep && frames.not_detected > 0 && frames.detect_errors == 0 {
         return format!(
             "# NOT VALID: lockstep: {} delivered frames never reached the detector",
             frames.not_detected
@@ -1594,6 +1615,21 @@ pub(crate) mod tests {
     use crate::fault::Faults;
     use crate::plan::{MOST_REGIONS, RegionPlan};
     use crate::tag::{PATTERN, write_mark};
+
+    /// The lockstep header drops paced caveats by their first words and
+    /// changes one phrase of the fault caveats: a rewording of the paced
+    /// text must not silently bring a paced statement into lockstep.
+    #[test]
+    fn every_paced_only_prefix_names_exactly_one_caveat() {
+        for prefix in PACED_ONLY_CAVEATS {
+            let lines = CAVEATS
+                .lines()
+                .filter(|line| line.starts_with(prefix))
+                .count();
+            assert_eq!(lines, 1, "{prefix}");
+        }
+        assert_eq!(FAULT_CAVEATS.matches(PACED_BACK_OFF_WORDS).count(), 1);
+    }
 
     const COVERED: PolicyOutput = PolicyOutput::Covered;
     const HOLDING: PolicyOutput = PolicyOutput::Holding;

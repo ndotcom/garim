@@ -65,12 +65,24 @@ pub(crate) fn completed(before: Snapshot, now: Snapshot) -> bool {
 /// flag a stalled run sets before it stops the pipeline.
 #[derive(Default)]
 pub(crate) struct Signals {
-    counts: Mutex<Snapshot>,
+    counts: Mutex<Counts>,
     changed: Condvar,
     stalled: AtomicBool,
     /// A test's hold on the reader before it reports a row.
     #[cfg(test)]
     hold: (Mutex<ReaderHold>, Condvar),
+}
+
+/// What the feeder's condition variable guards.
+#[derive(Default)]
+struct Counts {
+    snapshot: Snapshot,
+    /// The clip frame the feeder is blocked on, with its counts at the
+    /// delivery: set by the feeder's wait while that frame is not
+    /// finished, cleared when the wait returns. For a test to see where
+    /// the feeder stands without waiting for time.
+    #[cfg(test)]
+    parked: Option<(usize, Snapshot)>,
 }
 
 /// Where a test holds the reader, and whether it got there.
@@ -118,16 +130,33 @@ impl Signals {
         crate::locked(&self.hold.0).at = None;
         self.hold.1.notify_all();
     }
+
+    /// Blocks until the feeder is blocked on a frame that is not finished,
+    /// and returns that frame.
+    pub(crate) fn wait_parked(&self) -> usize {
+        let counts = crate::locked(&self.counts);
+        let blocked = |counts: &Counts| {
+            counts
+                .parked
+                .filter(|(_, before)| !completed(*before, counts.snapshot))
+                .map(|(frame, _)| frame)
+        };
+        let counts = self
+            .changed
+            .wait_while(counts, |counts| blocked(counts).is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        blocked(&counts).unwrap_or(usize::MAX)
+    }
 }
 
 impl Signals {
     pub(crate) fn snapshot(&self) -> Snapshot {
-        *crate::locked(&self.counts)
+        crate::locked(&self.counts).snapshot
     }
 
     /// Adds one to the count `count` picks and wakes the feeder.
     pub(crate) fn bump(&self, count: fn(&mut Snapshot) -> &mut u64) {
-        *count(&mut crate::locked(&self.counts)) += 1;
+        *count(&mut crate::locked(&self.counts).snapshot) += 1;
         self.changed.notify_all();
     }
 
@@ -175,19 +204,34 @@ impl Drop for OnPanic<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stalled;
 
-/// Waits until the frame delivered at `before` is [`completed`], or
-/// `guard` passes.
+/// Waits until clip frame `frame` (`None`: the start-up frame), delivered
+/// at `before`, is [`completed`], or `guard` passes.
 pub(crate) fn wait_completion(
     signals: &Signals,
-    before: Snapshot,
+    (frame, before): (Option<usize>, Snapshot),
     guard: Duration,
 ) -> Result<(), Stalled> {
     let counts = crate::locked(&signals.counts);
-    let (now, _) = signals
+    let (counts, _) = signals
         .changed
-        .wait_timeout_while(counts, guard, |now| !completed(before, *now))
+        .wait_timeout_while(counts, guard, |counts| {
+            let done = completed(before, counts.snapshot);
+            #[cfg(test)]
+            {
+                counts.parked = frame.filter(|_| !done).map(|frame| (frame, before));
+                signals.changed.notify_all();
+            }
+            !done
+        })
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if completed(before, *now) {
+    let _ = frame;
+    #[cfg(test)]
+    let mut counts = counts;
+    #[cfg(test)]
+    {
+        counts.parked = None;
+    }
+    if completed(before, counts.snapshot) {
         Ok(())
     } else {
         Err(Stalled)
@@ -274,7 +318,7 @@ impl LockstepFeeder {
         };
         let mut pixels = Vec::with_capacity(crate::FRAME_BYTES);
         // The start-up row, sent before any frame, is no frame's row.
-        if wait_completion(&self.signals, Snapshot::default(), GUARD).is_err() {
+        if wait_completion(&self.signals, (None, Snapshot::default()), GUARD).is_err() {
             feed.lockstep_end = Some(LockstepEnd::Stalled(None));
         }
         for chosen in 0..self.offsets.len() {
@@ -311,8 +355,11 @@ impl LockstepFeeder {
     }
 
     /// Whether a stage stopped the run (a fatal error, which ends it with
-    /// exit 5 as in a paced run): no frame is delivered after it, since
-    /// none would be finished, and the run would read as a stall.
+    /// exit 5 as in a paced run): no frame is delivered after it. After a
+    /// fatal detect error the loop still finishes later frames, so this is
+    /// not what keeps such a run from stalling; it ends the rows where the
+    /// run stopped, and keeps a fatal error after which nothing more is
+    /// sent from waiting out the guard.
     fn stage_stopped(&self) -> bool {
         let status = self.status.status();
         crate::keep_fatal(None, status.inference, status.output).is_some()
@@ -338,7 +385,7 @@ impl LockstepFeeder {
         if self.camera.dropped_frames() > 0 {
             return Some(LockstepEnd::Dropped(index));
         }
-        wait_completion(&self.signals, before, self.guard)
+        wait_completion(&self.signals, (Some(index), before), self.guard)
             .err()
             .map(|Stalled| LockstepEnd::Stalled(Some(index)))
     }
@@ -391,7 +438,7 @@ mod tests {
         let signals = Signals::default();
         let before = signals.snapshot();
         assert_eq!(
-            wait_completion(&signals, before, Duration::ZERO),
+            wait_completion(&signals, (Some(0), before), Duration::ZERO),
             Err(Stalled)
         );
     }
@@ -829,15 +876,22 @@ mod runs {
         let setup = Scripted::every(6, Step::Face);
         setup.signals.hold_reader_at(3);
         let (signals, seen) = (Arc::clone(&setup.signals), Arc::clone(&setup.seen));
+        // Held at row 3, the reader has read it, and its status copy has
+        // counted that send. Then wait until the feeder is blocked on an
+        // unfinished frame: keyed to the reader it is frame 2, whose row
+        // is held; keyed to the camera's send, frame 2 would be finished
+        // and the feeder blocked on frame 3. No real time is waited.
         let watcher = std::thread::spawn(move || {
             signals.wait_reader_held();
+            let parked = signals.wait_parked();
             let seen_while_held = crate::locked(&seen).clone();
             signals.release_reader();
-            seen_while_held
+            (parked, seen_while_held)
         });
         let ran = run(setup);
-        let seen_while_held = watcher.join().unwrap();
-        assert_eq!(seen_while_held, vec![0, 1, 2]);
+        let (parked, seen_while_held) = watcher.join().unwrap();
+        assert_eq!(parked, 2);
+        assert!(!seen_while_held.contains(&3), "{seen_while_held:?}");
         assert_eq!(ran.seen, (0..6).collect::<Vec<u16>>());
     }
 
@@ -882,6 +936,14 @@ mod runs {
             lines
                 .iter()
                 .any(|l| l.starts_with("# neutral causes:") && l.contains("cause waits -;"))
+        );
+        let cause_column = lines.iter().find(|l| l.starts_with("# cause column:"));
+        assert!(
+            cause_column.is_some_and(|line| line.contains(
+                "means the copy, repeated until it had counted the row (at most 60 s), did not hold, \
+                 that row's cause"
+            ) && !line.contains("copies more")),
+            "{cause_column:?}"
         );
         for paced_only in crate::rows::PACED_ONLY_CAVEATS {
             assert!(
@@ -929,6 +991,16 @@ mod runs {
             ..frames
         };
         assert!(!verdict(&feed, &after_error).contains("never reached the detector"));
+        // A detect panic excuses nothing: its rebuild comes before the
+        // next frame, so it skips no frame.
+        let after_panic = crate::frames::FrameCounts {
+            detect_panics: 1,
+            ..frames
+        };
+        assert_eq!(
+            verdict(&feed, &after_panic),
+            "# NOT VALID: lockstep: 1 delivered frames never reached the detector"
+        );
         // A paced run reads such frames on its load check line instead.
         let paced = crate::rows::Feed {
             lockstep: false,
