@@ -106,12 +106,31 @@ pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
         .with_max_inner_size(vec2(size::WINDOW_WIDTH, MAX_HEIGHT))
         .with_resizable(true)
         .with_maximize_button(false);
+    let builder = builder.with_icon(icon_for(system));
     match system {
         System::Macos => builder
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false),
         System::Windows | System::Linux => builder.with_decorations(false).with_transparent(true),
+    }
+}
+
+/// The window's icon on `system`: the app icon (`assets/icon/`, see its
+/// `SOURCES.md`) at 256 px on Windows and Linux, which eframe scales for
+/// the title bar and the task bar (on Wayland the desktop entry's icon is
+/// shown instead). On macOS an empty icon: with it eframe sets none, and
+/// the Dock shows the bundle's icon rather than egui's logo, which eframe
+/// would set for a viewport without an icon (`eframe` 0.37.0,
+/// `native/epi_integration.rs`). A picture that fails to decode gives the
+/// empty icon too, never no icon and never a panic.
+fn icon_for(system: System) -> egui::IconData {
+    const APP_ICON: &[u8] = include_bytes!("../../../../assets/icon/garim-256.png");
+    match system {
+        System::Macos => egui::IconData::default(),
+        System::Windows | System::Linux => {
+            eframe::icon_data::from_png_bytes(APP_ICON).unwrap_or_default()
+        }
     }
 }
 
@@ -744,6 +763,19 @@ mod tests {
                 Some(vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT))
             );
             assert_eq!(viewport.resizable, Some(true), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_viewport_has_an_icon_on_every_system() {
+        for system in SYSTEMS {
+            let icon = viewport_of(system).icon.expect("an icon");
+            if system == System::Macos {
+                assert_eq!(*icon, egui::IconData::default());
+            } else {
+                assert_eq!((icon.width, icon.height), (256, 256), "{system:?}");
+                assert_eq!(icon.rgba.len(), 256 * 256 * 4, "{system:?}");
+            }
         }
     }
 

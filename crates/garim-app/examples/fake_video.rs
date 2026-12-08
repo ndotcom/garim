@@ -5,8 +5,24 @@
 //! fake_video -- emoji` (`mask`, the default, `whole-face`, `mosaic` or
 //! `emoji`). So that the tick and the badge show on something other than
 //! the first item, `whole-face` starts with the colour 블루 and `emoji`
-//! with the cat. Any other argument prints one usage line to standard
-//! error and exits with 2 before anything is started.
+//! with the cat.
+//!
+//! Two options may stand beside the style word, in any order, each at
+//! most once. `--language en` or `--language ko` sets the language the
+//! window starts in, as Settings' 언어 would; without it the window
+//! follows the system. `--setup <screen>` starts the window on one setup
+//! screen (the screens are macOS's; on other systems the example draws
+//! them all the same), its seams built from fakes fixed in that state: `access`
+//! (camera access waits for the system's answer), `checking` (the camera
+//! extension's state is not known yet), `install`, `switch-on`,
+//! `restart-garim`, `restart-mac`, `move` (not run from
+//! `/Applications`), `blocked` (a policy forbids it) and `failed`. No
+//! loop runs behind a setup screen, so the picture stands still. A click
+//! there changes no state: the fakes count a request and stay as they
+//! are; "Open System Settings" opens the real pane; "Quit Garim" quits
+//! the example. Any other argument, a repeat or a missing value prints
+//! one usage line to standard error and exits with 2 before anything is
+//! started.
 //!
 //! It opens no camera and loads no model. The frame loop is the pipeline
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
@@ -41,14 +57,21 @@ use std::time::{Duration, Instant};
 use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::platform::{self, StartEnvironment};
 use garim_app::settings::{Swatch, UserSettings};
-use garim_core::CoverStyle;
+use garim_app::source::Source;
+use garim_app::window::{CameraAccess, DriverSetupSeam};
+use garim_capture::Access;
+use garim_capture::fake::FakeCapture;
+use garim_core::{CaptureErrorKind, CoverStyle, StageError};
 use garim_render::EmojiChoice;
+use garim_vcam::{DriverSetup, SetupFailure};
 use support::{Feed, FeedSource, Setup, moving_face, one, script};
 
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
 
-const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji]";
+const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji] \
+    [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed] \
+    [--language en | ko]";
 
 /// The settings the window starts with for the command line's one optional
 /// `argument`; `None` when it names no cover style.
@@ -76,12 +99,119 @@ fn starting_settings(argument: Option<&str>) -> Option<UserSettings> {
     Some(UserSettings { style, ..settings })
 }
 
+/// The setup screen `--setup` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Access,
+    Checking,
+    Install,
+    SwitchOn,
+    RestartGarim,
+    RestartMac,
+    Move,
+    Blocked,
+    Failed,
+}
+
+/// The command line, checked.
+#[derive(Debug, PartialEq)]
+struct Options {
+    user: UserSettings,
+    setup: Option<Screen>,
+}
+
+/// The command line's options, in any order, each at most once; `None`
+/// for anything else, which `main` answers with [`USAGE`].
+fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
+    let (mut style, mut setup, mut language) = (None, None, None);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
+            "--language" if language.is_none() => {
+                language = Some(match arguments.next()?.as_str() {
+                    "en" => LanguageChoice::En,
+                    "ko" => LanguageChoice::Ko,
+                    _ => return None,
+                });
+            }
+            "--setup" | "--language" => return None,
+            _ if style.is_none() => style = Some(argument),
+            _ => return None,
+        }
+    }
+    // A word that is not one of the two options is taken as the style word
+    // and judged by `starting_settings`, the one judge of it; a second such
+    // word was refused in the loop above.
+    let user = starting_settings(style.as_deref())?;
+    Some(Options {
+        user: UserSettings {
+            language: language.unwrap_or_default(),
+            ..user
+        },
+        setup,
+    })
+}
+
+fn screen_named(name: &str) -> Option<Screen> {
+    Some(match name {
+        "access" => Screen::Access,
+        "checking" => Screen::Checking,
+        "install" => Screen::Install,
+        "switch-on" => Screen::SwitchOn,
+        "restart-garim" => Screen::RestartGarim,
+        "restart-mac" => Screen::RestartMac,
+        "move" => Screen::Move,
+        "blocked" => Screen::Blocked,
+        "failed" => Screen::Failed,
+        _ => return None,
+    })
+}
+
+/// The state and listing the fake driver setup is fixed in for `screen`;
+/// `None` leaves the fake as made (`Unknown`, launch step not ended), which
+/// the window draws as "checking", and which the camera access screen
+/// never reads.
+fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
+    let state = match screen {
+        Screen::Access | Screen::Checking => return None,
+        Screen::Install => DriverSetup::NotRequested,
+        Screen::SwitchOn => DriverSetup::AwaitingApproval,
+        Screen::RestartGarim => DriverSetup::ApprovedNotVisible,
+        Screen::RestartMac => DriverSetup::AfterRestart,
+        Screen::Move => DriverSetup::Failed(SetupFailure::NotInstalledBundle),
+        Screen::Blocked => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
+        Screen::Failed => DriverSetup::Failed(SetupFailure::Other),
+    };
+    Some((state, Some(false)))
+}
+
+/// The window's camera access and driver setup seams for `setup`: granted
+/// and not applicable without one, fakes fixed in its state with one.
+fn seams(setup: Option<Screen>) -> (CameraAccess, DriverSetupSeam) {
+    let Some(screen) = setup else {
+        // The fake camera system never asks.
+        return (CameraAccess::granted(), DriverSetupSeam::not_applicable());
+    };
+    // The handle holds the fake's state; the control may go.
+    let (handle, control) = garim_vcam::fake::driver_setup();
+    if let Some((state, listed)) = driver_state(screen) {
+        control.set(state, listed);
+    }
+    let access = if screen == Screen::Access {
+        let capture = FakeCapture::new();
+        capture.access().set(Access::Pending);
+        let none = StageError::capture(CaptureErrorKind::Other);
+        CameraAccess::of(Source::from_parts(capture, Err(none), Err(none), ()).access_handle())
+    } else {
+        CameraAccess::granted()
+    };
+    (access, DriverSetupSeam::of(handle))
+}
+
 fn main() -> ExitCode {
-    let mut arguments = std::env::args().skip(1);
-    let first = arguments.next();
-    let user = match (starting_settings(first.as_deref()), arguments.next()) {
-        (Some(user), None) => user,
-        _ => {
+    let Options { user, setup } = match parse(std::env::args().skip(1)) {
+        Some(options) => options,
+        None => {
             // As `main` writes its start lines: to standard error, with
             // nothing to do if even that fails.
             let _ = writeln!(std::io::stderr(), "{USAGE}");
@@ -112,7 +242,9 @@ fn main() -> ExitCode {
         .spawn(move || feed(&received))
         .expect("the feeder thread starts");
     let system_languages = i18n::system_languages();
-    let locale = i18n::resolve(LanguageChoice::System, &system_languages);
+    // As `main` resolves it, so Settings' language row agrees with the text.
+    let locale = i18n::resolve(user.language, &system_languages);
+    let (access, driver) = seams(setup);
     let parts = garim_app::window::Parts {
         strings: Strings::new(locale),
         system_languages,
@@ -127,9 +259,8 @@ fn main() -> ExitCode {
         whole_frame_picture: false,
         // A development window shows no first-run sentence.
         guide: garim_app::settings::Guide::Done,
-        // The fake camera system never asks.
-        access: garim_app::window::CameraAccess::granted(),
-        driver: garim_app::window::DriverSetupSeam::not_applicable(),
+        access,
+        driver,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -162,6 +293,96 @@ fn feed(received: &mpsc::Receiver<Feed>) {
             }
             n = (n + 1) % (1 << 16);
             std::thread::sleep(FRAME);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(arguments: &[&str]) -> Option<Options> {
+        parse(arguments.iter().map(|&a| a.to_owned()))
+    }
+
+    #[test]
+    fn no_arguments_is_the_default_style_with_no_setup_and_the_system_language() {
+        let options = parsed(&[]).unwrap();
+        assert_eq!(options.user.style, CoverStyle::Mask);
+        assert_eq!(options.user.language, LanguageChoice::System);
+        assert_eq!(options.setup, None);
+    }
+
+    #[test]
+    fn a_style_and_options_in_any_order() {
+        let orders: [&[&str]; 3] = [
+            &["emoji", "--setup", "switch-on", "--language", "ko"],
+            &["--language", "ko", "emoji", "--setup", "switch-on"],
+            &["--setup", "switch-on", "--language", "ko", "emoji"],
+        ];
+        for order in orders {
+            let options = parsed(order).unwrap();
+            assert_eq!(options.user.style, CoverStyle::Emoji, "{order:?}");
+            assert_eq!(options.user.emoji, EmojiChoice::Cat, "{order:?}");
+            assert_eq!(options.user.language, LanguageChoice::Ko, "{order:?}");
+            assert_eq!(options.setup, Some(Screen::SwitchOn), "{order:?}");
+        }
+        let english = parsed(&["--language", "en", "--setup", "restart-mac"]).unwrap();
+        assert_eq!(english.user.style, CoverStyle::Mask);
+        assert_eq!(english.user.language, LanguageChoice::En);
+        assert_eq!(english.setup, Some(Screen::RestartMac));
+    }
+
+    #[test]
+    fn each_screen_maps_to_its_fake_state() {
+        let names = [
+            ("access", Screen::Access),
+            ("checking", Screen::Checking),
+            ("install", Screen::Install),
+            ("switch-on", Screen::SwitchOn),
+            ("restart-garim", Screen::RestartGarim),
+            ("restart-mac", Screen::RestartMac),
+            ("move", Screen::Move),
+            ("blocked", Screen::Blocked),
+            ("failed", Screen::Failed),
+        ];
+        let mut states = Vec::new();
+        for (name, screen) in names {
+            assert_eq!(parsed(&["--setup", name]).unwrap().setup, Some(screen));
+            match screen {
+                Screen::Access | Screen::Checking => {
+                    assert_eq!(driver_state(screen), None, "{name}");
+                }
+                _ => {
+                    let (state, listed) = driver_state(screen).unwrap();
+                    assert_eq!(listed, Some(false), "{name}");
+                    assert!(!states.contains(&state), "{name} repeats {state:?}");
+                    states.push(state);
+                }
+            }
+        }
+        assert_eq!(states.len(), 7);
+    }
+
+    #[test]
+    fn an_unknown_option_value_or_a_repeat_is_refused() {
+        let refused: [&[&str]; 13] = [
+            &["--setup", "nope"],
+            &["--colour", "red"],
+            &["--setup", "install", "--setup", "failed"],
+            &["--language", "fr"],
+            &["--language", "system"],
+            &["--setup"],
+            &["mask", "emoji"],
+            &["bogus"],
+            &["--setup=install"],
+            &[""],
+            &["--colour"],
+            &["--language", "en", "--language", "ko"],
+            &["--language", "ko", "--setup"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
         }
     }
 }
