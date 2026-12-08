@@ -1270,12 +1270,19 @@ function Invoke-FullRun {
     # The switches and the INF value that would turn on Inno Setup's own
     # closing of programs: refused first, with a holder that must still be
     # running afterwards and whose name Inno Setup must not have listed.
+    # The INF files keep the fixed directory, so nothing but the closing
+    # can be refused. The relative one is named from -OutDir, which is
+    # Setup's working directory in that case.
     $loadInf = Join-Path $OutDir 'close-applications.inf'
     [IO.File]::WriteAllText($loadInf, "[Setup]`r`nDir=$InstallDir`r`nCloseApplications=1`r`n")
+    $forceInf = Join-Path $OutDir 'force-close-applications.inf'
+    [IO.File]::WriteAllText($forceInf, "[Setup]`r`nDir=$InstallDir`r`nForceCloseApplications=1`r`n")
     $closeCases = [ordered]@{
         'a_close_applications_switch_is_refused'       = @('/CloseApplications')
         'a_force_close_applications_switch_is_refused' = @('/FORCECLOSEAPPLICATIONS')
         'a_loadinf_that_closes_applications_is_refused' = @("/LOADINF=`"$loadInf`"")
+        'a_loadinf_that_only_forces_closing_is_refused' = @("/LOADINF=`"$forceInf`"")
+        'a_relative_loadinf_in_another_case_is_refused' = @('/LoadInf=close-applications.inf')
     }
     foreach ($name in $closeCases.Keys) {
         $extra = $closeCases[$name]
@@ -1285,12 +1292,29 @@ function Invoke-FullRun {
             $snapshot = Join-Path $OutDir "snapshot-$name.txt"
             if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot }
             Assert-State Unchanged -Snapshot $snapshot
-            $run = Invoke-Setup $release.Setup $extra
+            # Start-Process starts Setup in PowerShell's current location.
+            Push-Location -LiteralPath $OutDir
+            try { $run = Invoke-Setup $release.Setup $extra } finally { Pop-Location }
             Assert-Refused 'close-applications' $run
+            $logged = Get-LogMessages $run.Log
+            $refusals = @($logged | Where-Object { $_.StartsWith('garim-refusal:') })
+            if (($refusals -join '|') -ne 'garim-refusal: close-applications') { throw "refusal lines: $($refusals -join ' | ')" }
             Assert-State Unchanged -Snapshot $snapshot
             if ($holder.HasExited) { throw 'the holder was closed' }
             Assert-LogLacks $run.Log 'RestartManager found'
         }
+    }
+
+    Invoke-Test 'a_close_applications_switch_with_a_value_is_not_the_switch' {
+        # The engine takes "/CloseApplications=1" for no switch at all
+        # (it compares the whole name), so the run goes on to the next
+        # check: the held filter.
+        Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        Start-Holder $nativeHolder 'load' $nativeFilter | Out-Null
+        $run = Invoke-Setup $release.Setup @('/CloseApplications=1')
+        Assert-Refused 'in-use' $run
+        Assert-LogLacks $run.Log 'garim-refusal: close-applications'
+        Assert-LogLacks $run.Log 'RestartManager found'
     }
 
     Invoke-Test 'a_close_applications_switch_is_refused_with_nothing_installed' {
@@ -1554,10 +1578,11 @@ function Invoke-FullRun {
 
     Invoke-Test 'separators_and_direction_marks_are_cleaned_from_a_name' {
         # A line separator, a C1 control (NEL), a right-to-left override, a
-        # slash, a colon and a token's text.
-        $raw = "A$([char]0x2028)B$([char]0x0085)C$([char]0x202E)D/E:F garim-refusal: dir"
+        # slash, a colon, the Arabic letter mark, a zero-width space, a word
+        # joiner and a token's text.
+        $raw = "A$([char]0x2028)B$([char]0x0085)C$([char]0x202E)D/E:F$([char]0x061C)G$([char]0x200B)H$([char]0x2060)I garim-refusal: dir"
         $run = Invoke-HookedRefusal @((New-HolderRecord $raw $hookSession))
-        Assert-Holders $run 'A B C D E F garim-refusal  dir'
+        Assert-Holders $run 'A B C D E F G H I garim-refusal  dir'
         Assert-OneRefusalAndOneSentence $run
     }
 

@@ -6,7 +6,7 @@
 # system writes it.
 
 # draft (Windows installer): not yet confirmed by the maintainer
-installer-no-close-applications = 가림 설치 프로그램은 다른 프로그램을 닫지 않아요. /CLOSEAPPLICATIONS 옵션 없이 다시 실행해 주세요.
+installer-no-close-applications = 가림 설치 프로그램은 다른 프로그램을 닫지 않아요. 프로그램을 닫게 하는 옵션(/CLOSEAPPLICATIONS)이나 설정 파일 없이 다시 실행해 주세요.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-in-use-garim = 가림이 열려 있어요. 트레이 아이콘에서 가림을 종료한 뒤에 다시 시도해 주세요.
 # draft (Windows installer): not yet confirmed by the maintainer

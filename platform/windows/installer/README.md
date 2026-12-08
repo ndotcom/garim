@@ -51,7 +51,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. |
 
 No log is written unless `/LOG` is given, so a run that fails in its window
@@ -97,7 +97,10 @@ Setup closes no program, ever. A command line that asks Inno Setup to
 close programs (`/CLOSEAPPLICATIONS`, which would turn on its own
 close-applications step whatever the script says, or the same through a
 `/LOADINF=` file) is refused before anything else with
-`close-applications`.
+`close-applications`. Besides reading the switches and the file, Setup
+asks Inno Setup whether it started its Restart Manager session at
+start-up (`RmSessionStarted`), which holds even if the file changed after
+Inno Setup read it.
 
 A guarded file with the read-only attribute cannot be opened for write
 (error 5): the probe counts it as not held, and the copy's own handling
@@ -122,15 +125,17 @@ another session is never used, shown or logged. No process id, path or
 session is logged. A name is cut to what follows its last backslash;
 control characters (U+0000 to U+001F, U+007F to U+009F), the line and
 paragraph separators U+2028 and U+2029, the direction marks U+200E,
-U+200F, U+202A to U+202E and U+2066 to U+2069, U+FEFF, and `/`, `:`, `;`,
-`%` and `&` become spaces; it is cut to 60 characters and trimmed.
+U+200F, U+202A to U+202E, U+2066 to U+2069 and U+061C, the zero-width
+characters U+200B to U+200D and U+2060, U+FEFF, and `/`, `:`, `;`, `%`
+and `&` become spaces; it is cut to 60 characters and trimmed.
 Nothing is sent and nothing is kept. Garim is recognised by its host's
 file name (`garim-app`: measured on Windows 11, a console program of
 that file name with no version resource is named so).
 
 Other installers show the list differently. Inno Setup's own
-close-applications page shows every holder Restart Manager returns, one
-per line, uncut (`Setup.WizardForm.pas` L2084-2091 at tag is-6_7_1).
+close-applications page lists the holders it finds, one per line, uncut,
+each that needs no restart of Windows (`Setup.WizardForm.pas` L2084-2091
+at tag is-6_7_1).
 Git for Windows' Inno Setup script lists every process Restart Manager
 returns, with its process id, on a page of its own
 (`git-for-windows/build-extra` at 2bfb43d6: `installer/install.iss`

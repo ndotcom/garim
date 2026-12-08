@@ -972,18 +972,18 @@ end;
 // character (U+0000 to U+001F, U+007F to U+009F) or a line or paragraph
 // separator (U+2028, U+2029), which could start a new log line; a mark
 // that turns the direction of text (U+200E, U+200F, U+202A to U+202E,
-// U+2066 to U+2069) or U+FEFF, which could make a name read as other
-// text; "/" and ":" (no path or token-like text survives); ";" (it
-// separates names in the log); "%" (a message argument); "&" (a label's
-// shortcut mark).
+// U+2066 to U+2069, U+061C), a zero-width character (U+200B to U+200D,
+// U+2060) or U+FEFF, which could make a name read as other text; "/"
+// and ":" (no path or token-like text survives); ";" (it separates names
+// in the log); "%" (a message argument); "&" (a label's shortcut mark).
 function IsReplacedInName(C: Char): Boolean;
 var
   Code: Integer;
 begin
   Code := Ord(C);
   Result := (Code < $20) or ((Code >= $7F) and (Code <= $9F)) or (Code = $2028) or (Code = $2029) or
-    (Code = $200E) or (Code = $200F) or ((Code >= $202A) and (Code <= $202E)) or
-    ((Code >= $2066) and (Code <= $2069)) or (Code = $FEFF) or
+    ((Code >= $200B) and (Code <= $200F)) or ((Code >= $202A) and (Code <= $202E)) or
+    ((Code >= $2066) and (Code <= $2069)) or (Code = $061C) or (Code = $2060) or (Code = $FEFF) or
     (C = '/') or (C = ':') or (C = ';') or (C = '%') or (C = '&');
 end;
 
@@ -1106,12 +1106,19 @@ end;
 // so it is refused too. The engine compares a switch's whole text without
 // case (SameText, Setup.MainFunc.pas L3241-3261), so a switch written
 // with "=value" sets nothing and is not matched here either.
+// RmSessionStarted is the engine's own answer: True when it started its
+// Restart Manager session at start-up (Setup.MainFunc.pas L3702-3712;
+// Setup.ScriptFunc.pas L1293-1296), whatever turned it on. It is asked
+// because the engine read the /LOADINF= file once, at start-up
+// (L3332-3333): a file changed or locked since would pass the reading
+// here. The switches and the file are still read because
+// /FORCECLOSEAPPLICATIONS starts no session and is refused all the same.
 function AsksToClosePrograms: Boolean;
 var
   I: Integer;
   Param, InfFile: String;
 begin
-  Result := False;
+  Result := RmSessionStarted;
   for I := 1 to ParamCount do begin
     Param := ParamStr(I);
     if (CompareText(Param, '/CLOSEAPPLICATIONS') = 0) or (CompareText(Param, '/FORCECLOSEAPPLICATIONS') = 0) then

@@ -697,6 +697,13 @@ Test-Case 'close_applications_is_the_first_refusal' {
         Assert-True (@($lines | Where-Object { $_.Contains("'$switch'") }).Count -eq 1) "the switch $switch is matched"
     }
     Assert-True (@($lines | Where-Object { $_ -match "GetIniBool\('Setup', 'CloseApplications'" }).Count -eq 1) 'a /LOADINF file is read for CloseApplications'
+    # The engine's own answer, which holds whatever turned the step on and
+    # whatever happened to the /LOADINF file since start-up.
+    $begin = [Array]::IndexOf($lines, 'function AsksToClosePrograms: Boolean;')
+    Assert-True ($begin -gt 0) 'the function AsksToClosePrograms'
+    $body = New-Object Collections.Generic.List[string]
+    for ($i = $begin + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) { $body.Add($lines[$i]) }
+    Assert-True (@($body | Where-Object { $_ -match '^\s*Result := RmSessionStarted;' }).Count -eq 1) 'AsksToClosePrograms starts from RmSessionStarted'
 }
 
 Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
