@@ -9939,10 +9939,14 @@ fn block_under_bar(tree: &Tree) -> Option<&egui::epaint::RectShape> {
 /// The rig's window is `tokens::WINDOW_HEIGHT` high (`test_support::frame`).
 #[test]
 fn the_last_block_reaches_the_windows_bottom() {
-    for (view, tree) in bar_views(System::Macos) {
-        let block = block_under_bar(&tree).unwrap_or_else(|| panic!("{view}: no block"));
-        let bottom = block.rect.bottom();
-        assert_eq!(bottom, tokens::WINDOW_HEIGHT, "{view}: {:?}", block.rect);
+    for system in [System::Macos, System::Windows, System::Linux] {
+        for (view, tree) in bar_views(system) {
+            let block = block_under_bar(&tree);
+            let block = block.unwrap_or_else(|| panic!("{system:?} {view}: no block"));
+            let bottom = block.rect.bottom();
+            let rect = block.rect;
+            assert_eq!(bottom, tokens::WINDOW_HEIGHT, "{system:?} {view}: {rect:?}");
+        }
     }
 }
 
