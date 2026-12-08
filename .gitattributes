@@ -6,3 +6,5 @@
 assets/covers/** -text
 crates/garim-vision/tests/fixtures/pose/*.txt -text
 crates/garim-vision/tests/fixtures/landmarks/*.txt -text
+tests/fixtures/updater/** -text
+fuzz/seeds/update_manifest/** -text
