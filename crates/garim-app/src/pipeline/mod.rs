@@ -1057,4 +1057,39 @@ mod tests {
         assert!(text.contains("inference state changed"), "{text}");
         assert!(text.contains("capture_timeouts=3"), "{text}");
     }
+
+    /// The loop the product starts waits exactly its capture timeout for a
+    /// frame. Every factory fails, so nothing is built or sent; the two
+    /// limits differ from each other and from every other test's.
+    #[test]
+    fn start_gives_the_loop_the_capture_timeout_as_its_wait() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let limits = Limits {
+            capture_timeout: Duration::from_millis(123),
+            output_limit: Duration::from_millis(456),
+        };
+        let failed = super::START_FAILED;
+        let pipeline = super::Pipeline::start(
+            receivers.remove(0),
+            size,
+            move || Err::<garim_vcam::fake::FakeCamera, _>(failed),
+            move || Err::<garim_vision::YunetDetector, _>(failed),
+            move || Err::<garim_vision::Landmarker, _>(failed),
+            MaskReady::dental(),
+            move |_| Err::<garim_render::FrameCover, _>(failed),
+            crate::settings::UserSettings::default().pipeline(false),
+            limits,
+            garim_core::PolicyConfig::default(),
+            std::sync::Arc::new(|| garim_core::CaptureTime::from_duration(Duration::ZERO)),
+            super::Preview::Off,
+        )
+        .unwrap();
+        assert_eq!(pipeline.frame_wait, limits.capture_timeout);
+        // The feed's close wakes the loop's wait, so the stop joins at once.
+        drop(camera);
+        pipeline.stop();
+    }
 }

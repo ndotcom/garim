@@ -190,8 +190,11 @@ fn a_capture_timeout_sends_neutral() {
     hold_frame_one(&mut harness);
     harness.detector.release();
     // Nothing more is delivered: after frame 2 (which a timeout's pair may
-    // replace) the camera's silence times out.
-    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) != Some(2));
+    // replace) the camera's silence times out. Only frame 2 sent covered is
+    // skipped, so a frame 2 sent bare still fails the test.
+    let sent = harness.next_matching(|sent| {
+        !(frame_number(&sent.bytes) == Some(2) && covered(sent, 2, face_a()))
+    });
     assert!(is_neutral(&sent), "{sent:?}");
     let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
     assert_ne!(status.inference, InferenceState::Unavailable);
@@ -604,6 +607,34 @@ fn an_open_gap_is_counted_at_stop() {
     .start();
     harness.deliver(1, 0);
     harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.set_clock(1500);
+    let handle = harness.pipeline().status_handle();
+    harness.finish();
+    assert_eq!(handle.status().timing.gaps, [0, 0, 1]);
+}
+
+/// Real capture timeouts after the last pair, while the clock reads 1000,
+/// leave the open gap as it was: one restarted there would be 500 ms long
+/// at the stop (bucket 0), and one closed there would count a gap more.
+/// Frame 2 is released after frame 1 was sent; a timeout's pair may replace
+/// pair 2, and either way the last pair sent is captured at 10 ms or before.
+#[test]
+fn a_capture_timeout_neither_closes_nor_restarts_an_open_gap() {
+    let mut harness = Setup {
+        detect: script(held_frames),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    hold_frame_one(&mut harness);
+    let before = harness.status_now().capture_timeouts;
+    harness.detector.release();
+    // A timeout after frame 2 comes once pair 2 is put, so by then pair 2
+    // was taken (at the clock's 10 ms) or replaced; only then the clock moves.
+    harness.wait_status(|status| status.capture_timeouts > before);
+    harness.set_clock(1000);
+    let at_1000 = harness.status_now().capture_timeouts;
+    harness.wait_status(|status| status.capture_timeouts >= at_1000 + 2);
     harness.set_clock(1500);
     let handle = harness.pipeline().status_handle();
     harness.finish();
