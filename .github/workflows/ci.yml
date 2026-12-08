@@ -431,9 +431,19 @@ jobs:
       # which comes with the release workflow. The bundle is unsigned and
       # holds a debug host built with test features: it is never uploaded
       # as an artifact.
-      - name: check-bundle tests
+      # Every test script of the macOS scripts runs here without being listed:
+      # a new `*-test.sh` is checked by the pull request that adds it. A script
+      # in this loop takes no argument and nothing from an earlier step, uses
+      # no network, and writes only under $TMPDIR; one that needs more gets a
+      # step of its own (with an `if:` on what it depends on) and is skipped
+      # in run-all.sh by a `case` line added with it. Every script runs with
+      # no standard input; the step fails at the end if any failed, and when
+      # none is found. A script that prints `::error::` while exiting 0
+      # annotates the run but does not fail it.
+      - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: platform/macos/scripts/tests/check-bundle-test.sh
+        timeout-minutes: 10
+        run: platform/macos/scripts/tests/run-all.sh
       # Cargo builds a package's binaries for its integration tests
       # (garim-app's tests run CARGO_BIN_EXE_garim-app), so the nextest step
       # left the host at target/debug/garim-app, with the workspace's
