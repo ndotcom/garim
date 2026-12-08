@@ -50,6 +50,18 @@ way the app splits it and verifies it with the key file the app compiles.
   them. `SHA256SUMS` in the draft lists them, so it is replaced by one
   computed over the files that remain. What is published is shown to the maintainer first.
 
+## Before a tag
+
+- A manual run of `release.yml` on the commit to be tagged is green
+  (it signs nothing and publishes nothing).
+- A row that fails on a tag is started again only when it never ran (no
+  runner took it) or the runner is known to be the cause; a row that ran
+  and failed is a fault to find.
+- No Windows Setup is published before its SmartScreen and Smart App
+  Control rows have been done by hand on a real Windows and the maintainer
+  has decided on what they show (ADR-0027: "Unsigned for the first release
+  unless the guest rows change that").
+
 ## Pinned actions
 
 Every action in `release.yml` is named by commit with its version in a
