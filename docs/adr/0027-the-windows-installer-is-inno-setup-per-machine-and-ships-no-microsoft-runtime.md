@@ -103,15 +103,19 @@ signing. What the installer does:
   itself runs in session 0 (started as SYSTEM by a management tool or a
   scheduled task: that session also holds other accounts' processes).
   Setup refuses a command line with `/CLOSEAPPLICATIONS` or
-  `/FORCECLOSEAPPLICATIONS` before anything else (token
-  `close-applications`): the engine lets those switches override the
-  script's `CloseApplications=no` (`jrsoftware/issrc` at `is-6_7_1`,
+  `/FORCECLOSEAPPLICATIONS`, and a `/LOADINF=` file that sets
+  `CloseApplications` or `ForceCloseApplications` (read as the engine
+  reads them, L747-749), before anything else (token
+  `close-applications`): the engine lets `/CLOSEAPPLICATIONS` override
+  the script's `CloseApplications=no` (`jrsoftware/issrc` at `is-6_7_1`,
   `Projects/Src/Setup.MainFunc.pas` L3701-3703: `if InitCloseApplications
   or ((shCloseApplications in SetupHeader.Options) and not
   InitNoCloseApplications)`), and would then run its own Restart Manager
   step after Garim's checks, log every holder's name of any session and,
   in a silent run, shut the programs down (`Setup.WizardForm.pas`
-  L2655-2668). A refusal offers no retry
+  L2655-2668). `/FORCECLOSEAPPLICATIONS` alone starts nothing and is
+  refused all the same, since it asks for closing; `/RESTARTAPPLICATIONS`
+  cannot turn closing on and is not refused. A refusal offers no retry
   inside the run: the page shows the sentence and Cancel, and Setup is
   run again (exit 7 in an interactive run too). A refused uninstall exits
   1, which is also the engine's code for "No" at its confirmation, and
