@@ -6592,3 +6592,111 @@ fn a_detector_stop_that_meets_a_release_is_recorded_as_the_detectors() {
     rig.turns(3);
     assert_eq!(rig.starts(), 1, "a reader restarted it");
 }
+
+#[test]
+fn a_detector_that_recovers_before_the_bound_keeps_its_loop() {
+    // 29 failures in a row, then a detector that finds face A.
+    let mut rig = rig_of(Arc::new(|_| Setup {
+        detect: script(|n| {
+            if n <= 29 {
+                Step::Fail(DETECT_RETRY)
+            } else {
+                one(face_a())
+            }
+        }),
+        ..Setup::default()
+    }));
+    rig.show();
+    rig.begin(1);
+    rig.compose_each(1..=40);
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(view.start_error, None);
+    let status = view.status.unwrap();
+    assert_eq!(status.detector_gone, None);
+    assert_eq!(status.published, Some(PolicyOutput::Covered));
+    assert_eq!(rig.closed(), 0);
+    assert!(!rig.capture_closed());
+}
+
+/// What a panic in the detector's run is counted as (no error comes with a
+/// panic): stage `Detect`, recovery `Fatal`.
+const DETECT_PANICKED: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Fatal,
+};
+
+#[test]
+fn a_detector_that_panics_every_run_is_stopped_like_one_that_fails() {
+    let mut rig = rig_of(Arc::new(|_| Setup {
+        detect: script(|_| Step::Panic),
+        ..Setup::default()
+    }));
+    rig.show();
+    rig.begin(1);
+    // A panicking frame hands nothing over; its pool slot is free once its
+    // detector was dropped (`alive` back to 0), which comes after the frame.
+    let detector = Arc::clone(&rig.last_feed().detector);
+    for n in 1..=30u32 {
+        rig.last_feed().deliver(n, 100 * u64::from(n));
+        rig.wait(|_| detector.builds() == u64::from(n) && detector.alive() == 0);
+    }
+    // The next frame carries the status the 30th panic left.
+    rig.last_feed().deliver(31, 3_100);
+    assert_eq!(
+        rig.stopped_with_record(),
+        Some(ended_by_itself(DETECT_PANICKED))
+    );
+    assert_eq!(rig.closed(), 1);
+    assert!(rig.capture_closed());
+}
+
+/// The outdated choice's replacement (`Timing::outdated_replace_after`,
+/// `WAIT`) of a loop whose detector is gone but whose stop is not yet due
+/// (nothing taken, and less than its second since the keeper saw it):
+/// the loop is stopped as any replacement is, with no record, and one new
+/// loop starts with a new detector. When that one gives up too, its own
+/// stop records the detector, so the window's sentence is not lost. A
+/// user's retry does not replace a running loop that stands on no capture
+/// error (`meet_retries` uses the press up), so it has no such path.
+#[test]
+fn an_outdated_choice_replaces_a_loop_whose_detector_is_gone_with_one_new_loop_and_no_record() {
+    let (setups, _) = failing_detectors(0, |driver| driver.set_room(false));
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        setups,
+        ReaderCount::Known(0),
+        SessionState::NotStarted,
+    );
+    rig.show();
+    rig.begin(1);
+    rig.choose(chosen("b"));
+    rig.turns(2);
+    // The wait began at the clock as it stands; the detector is seen gone
+    // half a second before its end.
+    rig.advance(WAIT - Duration::from_millis(500));
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "replaced too early");
+    rig.give_up();
+    rig.gone_seen();
+    assert_eq!(rig.view().generation, 1);
+    rig.advance(Duration::from_millis(500));
+    replaced(&rig);
+    assert_eq!(rig.starts(), 2);
+    rig.begin(2);
+    let status = rig.view().status.unwrap();
+    assert_eq!(status.detector_gone, None, "the new loop's detector");
+    assert_eq!(
+        rig.last_feed().detector.builds(),
+        0,
+        "premise: a new detector"
+    );
+    // The new loop gives up too: its own stop records the detector.
+    rig.give_up();
+    rig.gone_seen();
+    rig.advance(Duration::from_secs(1));
+    assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2);
+}

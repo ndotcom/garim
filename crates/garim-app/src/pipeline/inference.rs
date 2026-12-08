@@ -51,8 +51,14 @@ const POSE_RETRY: StageError = StageError {
 
 /// The detector is given up after this many frames in a row on which it
 /// was asked to detect and did not: Jitsi Meet's bound for an inference
-/// that keeps failing. Frames, not seconds: about one second at 30 frames a
-/// second.
+/// that keeps failing.
+///
+/// Two stated limits. The bound is a number of frames, so the time it takes
+/// depends on the camera's rate: about one second at 30 frames a second,
+/// longer on a slower camera. And a run that fails `Fatal` (a frame size
+/// the model refuses, which the start's check catches before a camera
+/// opens) stays failed, with every frame neutral, without being given up,
+/// so the keeper does not stop that loop.
 const GIVE_UP_AFTER_FRAMES: u8 = 30;
 
 /// What a panic inside the detector's run counts as; the panic itself
@@ -637,8 +643,9 @@ where
             }
             Recovery::Retry | Recovery::WaitForUser | Recovery::WaitForDevice => {}
         }
-        // An error of another stage on this path is not the detector
-        // failing (a tracker's refusal of a crowd can come this way).
+        // The count means "asked to detect and did not": a detector that
+        // reports an error of another stage is not counted as failing (the
+        // real detector reports only `Detect`).
         if error.stage == Stage::Detect && self.detect_failed(error) {
             InferenceState::Failed(error)
         } else {
@@ -2446,8 +2453,8 @@ mod tests {
     #[test]
     fn the_thirtieth_failure_reports_failed_not_running() {
         let mut rig = Rig::new();
-        let ninth = rig.frames(29, Run::Fail(DETECT_RETRY));
-        assert_eq!(ninth, Some(super::InferenceState::Running));
+        let after_29 = rig.frames(29, Run::Fail(DETECT_RETRY));
+        assert_eq!(after_29, Some(super::InferenceState::Running));
         let failed = Some(super::InferenceState::Failed(DETECT_RETRY));
         assert_eq!(rig.frames(1, Run::Fail(DETECT_RETRY)), failed);
         // Every later frame says so too, and is neutral.
@@ -2516,7 +2523,10 @@ mod tests {
         assert!(!rig.stages.detecting);
         rig.bench.settings = settings();
         rig.frames(1, Run::Find);
-        assert_eq!(rig.stages.detect_failures, 0, "a success does not reset");
+        assert_eq!(
+            rig.stages.detect_failures, 0,
+            "a success did not reset the count"
+        );
         rig.frames(30, Run::Panic);
         assert!(rig.given_up());
         assert_eq!(rig.stages.fatal, Some(DETECT_PANICKED));
@@ -2564,9 +2574,9 @@ mod tests {
         assert_eq!(rig.stages.detect_failures, 29);
     }
 
-    /// A run's error of another stage is not the detector failing (the
-    /// tracker's refusal of a crowd can come this way): it neither counts
-    /// nor resets, and a success after it plans as before.
+    /// A detector that reports an error of another stage than `Detect` is
+    /// not counted as failing (the real detector reports only `Detect`): it
+    /// neither counts nor resets, and a success after it plans as before.
     #[test]
     fn errors_of_another_stage_never_give_the_detector_up() {
         let track_retry = StageError {

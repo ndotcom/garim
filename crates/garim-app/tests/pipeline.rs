@@ -1812,6 +1812,23 @@ fn a_detector_that_fails_every_run_is_given_up_and_every_frame_is_neutral() {
 }
 
 #[test]
+fn a_detector_that_finds_nothing_is_never_given_up() {
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=60 {
+        harness.send(n, 100 * u64::from(n));
+    }
+    let status = harness.wait_status(|status| status.sent == 61);
+    assert_eq!(status.detector_gone, None);
+    assert_eq!(status.inference, InferenceState::Running);
+    assert!(status.running);
+}
+
+#[test]
 fn a_loop_standing_on_a_gone_camera_is_not_given_up() {
     // Real capture timeouts every 50 ms, then a camera not found: no frame
     // reaches the detector, and none of it counts.
