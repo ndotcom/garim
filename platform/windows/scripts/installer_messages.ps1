@@ -3,17 +3,20 @@
 # Turns the installer's sentences, i18n/en/installer.ftl and
 # i18n/ko/installer.ftl, into an Inno Setup include file of
 # [CustomMessages] lines (`en.<Name>=<text>`, `ko.<Name>=<text>`), written
-# in UTF-8 without a byte-order mark (Inno Setup 6.3 and later read that).
-# Called by package.ps1; by hand:
+# in UTF-8 without a byte-order mark. Inno Setup's help, topic "Unicode Inno
+# Setup" (ISHelp/isetup.xml at tag is-6_7_1): "Starting with Inno Setup 6.3,
+# a BOM is no longer required". Called by package.ps1; by hand (relative
+# paths are taken from PowerShell's current location):
 #
 #   scripts/installer_messages.ps1 -I18nDir <repository>\i18n -Out <file>
 #
 # Only the simplest Fluent is accepted, so that nothing is half-translated:
 # comment lines, blank lines and one-line `key = text` messages. A placeable
-# ({ or }), an attribute, a continuation line, a percent sign (Inno Setup
-# reads %1 and %n in a message), an unknown or repeated key, or a key that
-# one language has and the other lacks is an error naming the file and line.
-# A sentence that needs more is rewritten, not supported here.
+# ({ or }), an attribute, a continuation line, a control character (a tab,
+# a lone carriage return), a percent sign (Inno Setup reads %1 and %n in a
+# message), an unknown or repeated key, or a key that one language has and
+# the other lacks is an error naming the file and line. A sentence that
+# needs more is rewritten, not supported here.
 #
 # Both files must hold exactly the keys of $InstallerMessageNames, which maps
 # each to the name garim.iss uses.
@@ -49,11 +52,12 @@ function Read-InstallerMessages([string[]]$Lines, [string]$File) {
         $where = "${File}:$($i + 1)"
         if ($line.Trim() -eq '' -or $line.StartsWith('#')) { continue }
         if ($line -match '^\s') { throw "${where}: a continuation or attribute line; only one-line messages are allowed" }
-        if ($line -cnotmatch '^([a-z][a-z0-9-]*)\s*=\s*(\S.*)$') {
+        if ($line -match '\p{Cc}') { throw "${where}: a control character (a tab or a carriage return) is not allowed" }
+        if ($line -cnotmatch '^([a-z][a-z0-9-]*) *= *(\S.*)$') {
             throw "${where}: not a one-line 'key = text' message"
         }
         $key = $Matches[1]
-        $text = $Matches[2].TrimEnd()
+        $text = $Matches[2].TrimEnd(' ')
         if ($text.IndexOfAny([char[]]'{}') -ge 0) { throw "${where}: a placeable ({ or }) is not allowed" }
         if ($text.Contains('%')) { throw "${where}: a percent sign is not allowed (Inno Setup reads it)" }
         if (-not $InstallerMessageNames.Contains($key)) { throw "${where}: unknown key $key" }
@@ -95,6 +99,10 @@ function Get-InstallerMessagesInclude([string]$Directory) {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 if (-not $I18nDir -or -not $Out) { throw 'usage: installer_messages.ps1 -I18nDir <dir> -Out <file>' }
-$include = Get-InstallerMessagesInclude $I18nDir
-[IO.File]::WriteAllText($Out, $include, (New-Object Text.UTF8Encoding($false)))
-Write-Output "installer_messages: wrote $Out"
+# Made absolute against PowerShell's current location once, here: [IO.File]
+# would otherwise read a relative path against the process's own directory.
+$directory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($I18nDir)
+$target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+$include = Get-InstallerMessagesInclude $directory
+[IO.File]::WriteAllText($target, $include, (New-Object Text.UTF8Encoding($false)))
+Write-Output "installer_messages: wrote $target"
