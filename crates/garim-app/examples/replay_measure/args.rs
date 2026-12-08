@@ -53,6 +53,21 @@ pub(crate) struct Options {
     pub(crate) faults: FaultPlan,
     /// `--export-dir` and `--export-max-frames`; `None` unless both given.
     pub(crate) export: Option<ExportAsk>,
+    /// How frames are fed: at their recorded times, or in lockstep.
+    pub(crate) mode: Mode,
+}
+
+/// How the feeder hands frames to the pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// At each frame's recorded time on the real capture clock: what a
+    /// given machine does.
+    #[default]
+    Paced,
+    /// `--lockstep`: each frame stamped with its recorded time on a clock
+    /// the tool drives, the next one only once the frame before is
+    /// finished: the rule on every frame.
+    Lockstep,
 }
 
 /// What `--export-dir` and `--export-max-frames` asked. Its `Debug` prints
@@ -317,16 +332,21 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let [mut start_at, mut face_lost] = [const { None }; 2];
     let [mut export_dir, mut export_max] = [const { None }; 2];
     let mut paths = Vec::new();
-    let mut frame_section = false;
+    let [mut frame_section, mut lockstep] = [false; 2];
     let mut delay_words = DelayWords::default();
     let mut fault_words = FaultWords::default();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let slot = match word.as_str() {
-            // The one flag without a value: the word after it is read anew.
-            "--frames" => {
-                if std::mem::replace(&mut frame_section, true) {
-                    return Err("--frames is given twice".to_owned());
+            // The flags without a value: the word after one is read anew.
+            "--frames" | "--lockstep" => {
+                let flag = if word == "--frames" {
+                    &mut frame_section
+                } else {
+                    &mut lockstep
+                };
+                if std::mem::replace(flag, true) {
+                    return Err(format!("{word} is given twice"));
                 }
                 continue;
             }
@@ -371,6 +391,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         delays: delay_words.delays()?,
         faults: fault_words.plan()?,
         export: export_ask(export_dir, export_max)?,
+        mode: if lockstep {
+            Mode::Lockstep
+        } else {
+            Mode::Paced
+        },
     })
 }
 
@@ -544,6 +569,20 @@ mod tests {
             let line = format!("{MODELS} --size 1280x720 --fps 30 {refused} a");
             assert!(parse_args(&args(&line)).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn the_lockstep_flag_takes_no_value_and_is_refused_twice() {
+        let base = format!("{MODELS} --size 1280x720 --fps 30");
+        assert_eq!(
+            parse_args(&args(&format!("{base} a"))).unwrap().mode,
+            Mode::Paced
+        );
+        let options = parse_args(&args(&format!("{base} --lockstep a --frames"))).unwrap();
+        assert_eq!((options.mode, options.frames), (Mode::Lockstep, true));
+        assert_eq!(options.paths, ["a"]);
+        let twice = parse_args(&args(&format!("{base} --lockstep --lockstep a")));
+        assert_eq!(twice, Err("--lockstep is given twice".to_owned()));
     }
 
     #[test]

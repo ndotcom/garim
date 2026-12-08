@@ -231,7 +231,7 @@ fn run_stages<D, F, L, G, M>(
     let shared = &*context.shared;
     let mut plan = plan;
     while !shared.stopping() {
-        let next = receiver.next_frame(context.limits.capture_timeout);
+        let next = receiver.next_frame(context.frame_wait);
         // The one read of the settings for this frame: the plan is made
         // under it and the pair carries it.
         let settings = shared.settings();
@@ -988,6 +988,8 @@ mod tests {
             },
             policy: PolicyConfig::default(),
             clock: Arc::new(|| CaptureTime::from_duration(Duration::ZERO)),
+            // The capture timeout, as `Pipeline::start` gives it.
+            frame_wait: Duration::from_millis(100),
         }
     }
 
@@ -2156,7 +2158,10 @@ mod tests {
         let capture = FakeCapture::new();
         let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
         let mut context = context(size);
+        // Long in both senses: no real timeout clears the follower while
+        // the test paces, and no gap in capture time does either.
         context.limits.capture_timeout = Duration::from_secs(5);
+        context.frame_wait = Duration::from_secs(5);
         let mut styled = settings();
         styled.render.mask_hold = true;
         styled.render.style = CoverStyle::Mask;

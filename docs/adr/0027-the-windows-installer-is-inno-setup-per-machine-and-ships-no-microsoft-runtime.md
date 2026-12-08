@@ -49,9 +49,10 @@ signing. What the installer does:
   filter and its native one. The wrong machine is refused.
 - **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
   resolved from the registry's 64-bit view and compared before anything is
-  written; a `/DIR=` or a `/LOADINF=` directory that differs, or an existing
-  directory with a foreign owner or a non-inherited allow entry, is
-  refused, and no earlier directory is remembered.
+  written; a `/DIR=` or a `/LOADINF=` directory that differs is refused,
+  and so is an existing directory with foreign rules (the section "An
+  existing directory with foreign rules" below lists them); no earlier
+  directory is remembered.
 - **The installer registers Garim Camera**: each filter through the
   `regsvr32` of its bitness, and Setup reads both registry views back
   before the point of no rollback, so a registration that reports success
@@ -130,39 +131,62 @@ machine that never had Visual Studio; a second account).
 
 ### An existing directory with foreign rules: refuse, do not reset
 
-Setup refuses (`acl`) when `Program Files\Garim`, or a directory below it
-that Setup installs into, already exists and is a reparse point, has no
-DACL, is owned by anyone but Administrators, SYSTEM or TrustedInstaller,
-or carries a non-inherited entry that is not a deny. This is stricter than
-every precedent read, and none refuses on owner or entries:
+Setup refuses (`acl`) when `Program Files\Garim`, or ANY existing
+directory below it, is a reparse point, cannot be listed or has
+attributes that cannot be read, has no DACL, an empty DACL or a protected
+one, is owned by anyone but Administrators, SYSTEM or TrustedInstaller,
+carries a non-inherited entry that is not a deny, a conditional allow
+entry (inherited or not) or any quoted string in its DACL's text, or
+carries an allow entry, inherited or not, that grants more than read and
+execute to anyone but Administrators, SYSTEM, TrustedInstaller, or
+CREATOR OWNER on an inherit-only entry. The owner rule and the rights
+rule are applied to Program Files itself too.
+It states what ADR-0021 means (only an administrator writes the
+directory) and not how an entry got there: a directory an administrator
+moved from elsewhere keeps entries that are flagged inherited. This is
+stricter than every precedent read, and none refuses on owner or entries:
 
-- WireGuard for Windows (`conf/path_windows.go` at 6ece77bc, L64-124)
-  accepts its top directory as it is, refuses its data directory only when
-  that is a reparse point or resolves elsewhere, and otherwise FORCES
-  owner and a protected DACL on it.
-- Chromium's `mini_installer.cc` (at 269cfc2f, L566-590, L645-672) and
-  Mozilla's update directory (`commonupdatedir.cpp` at dbe4d1b8, L39-45)
-  avoid reuse by an unguessable name, so that the code is the directory's
-  creator; that is not open to Garim, whose filters are registered by a
-  fixed path (ADR-0021).
-- Inno Setup's `[Dirs] Permissions` only adds entries, and Windows
-  Installer's LockPermissions "attempts to preserve the security on
-  objects that already exist".
+- WireGuard for Windows (`WireGuard/wireguard-windows`,
+  `conf/path_windows.go` at 6ece77bc, L64-124) accepts its top directory
+  as it is, refuses its data directory only when that is a reparse point
+  or resolves elsewhere, and otherwise FORCES owner and a protected DACL
+  on it.
+- Chromium (`chromium/chromium`, `chrome/installer/mini_installer/mini_installer.cc`
+  at 269cfc2f, L566-590, L645-672) gives its work directory a random name
+  and a protected DACL at creation and never reuses an existing one; that
+  is not open to Garim, whose filters are registered by a fixed path
+  (ADR-0021).
+- Mozilla (`mozilla-firefox/firefox`,
+  `toolkit/mozapps/update/common/commonupdatedir.cpp` at dbe4d1b8, L39-46,
+  L448-453, L707-722)
+  moved its update directory to a new FIXED name with a UUID in it, to
+  try to ensure that its code creates the directory with the right permissions and no
+  longer meets one made by older versions; a directory that already
+  exists under the new name is accepted as it is.
+- Inno Setup's `[Dirs] Permissions` (`jrsoftware/issrc`,
+  `ISHelp/isetup.xml` at `is-6_7_1`, L1477-1481) only adds entries, and
+  Windows Installer's LockPermissions "attempts to preserve the security
+  on objects that already exist".
 
 Garim refuses because the directory holds code that other programs load:
 only an administrator or other software can have made a directory with
 foreign rules under Program Files, Garim cannot know what else was put
 into it, and forcing the rules would bless whatever already sits beside
 the host and the filters. A refusal changes nothing, says why, and the
-remedy is one step (remove or rename the directory). The cost looked for
-and not produced: on Windows 11 ARM64 (build 26300) a directory an
-administrator creates under Program Files was owned by Administrators
-with the policy `nodefaultadminowner` set or not and with UAC on or off
-(measured in the guest on 2026-12-08 over an SSH log-on; an interactive
-elevation, a domain policy and Windows 10 were not measured). If a user
-is ever refused on a directory an earlier Garim made, the rule changes to
-WireGuard's (refuse a reparse point and a non-empty unknown directory;
-force the rules on what Setup creates or finds empty).
+remedy is one step (remove or rename the directory). Costs: a machine
+whose Program Files grants a group write access cannot install Garim at
+all. A feared cost was looked for and not produced. Measured on
+Windows 11 ARM64 build 26300 over an administrator's SSH log-on, which
+carries the full token: a directory made under Program Files was owned by
+the Administrators group with `nodefaultadminowner` absent, with it set to
+1 (new log-on, and again after a restart), with UAC off, and with UAC off
+and the value 1. Whether the policy value was in effect is not proven by
+these rows. Not measured: an interactive log-on elevated through the UAC
+prompt (the guest's console account is not an administrator), a domain
+policy, Windows 10. The interactive row is owed on the fresh guest before
+the first release. If a user is ever refused on a directory an earlier Garim made,
+the rule changes to WireGuard's (refuse a reparse point and a non-empty
+unknown directory; force the rules on what Setup creates or finds empty).
 
 ## More Information
 

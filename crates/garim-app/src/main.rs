@@ -1245,16 +1245,22 @@ mod tests {
         assert!(body.contains(expected), "{body}");
     }
 
-    /// Where `pattern` occurs in the code of every `.rs` file under `src`,
-    /// as the file's path from `src` (with `/`) and the count. Read by lines
-    /// (so a CRLF checkout reads as LF), with everything after `//` dropped
-    /// (doc comments `///` and `//!` too). An occurrence counts when no
-    /// identifier character comes before it, nor after it when `pattern`
-    /// ends in one, so a name never matches inside a longer name.
+    /// [`occurrences_in`] for the crate's `src` directory.
     fn occurrences_in_src(pattern: &str) -> std::collections::BTreeMap<String, usize> {
+        occurrences_in("src", pattern)
+    }
+
+    /// Where `pattern` occurs in the code of every `.rs` file under the
+    /// crate's directory `dir`, as the file's path from `dir` (with `/`) and
+    /// the count. Read by lines (so a CRLF checkout reads as LF), with
+    /// everything after `//` dropped (doc comments `///` and `//!` too). An
+    /// occurrence counts when no identifier character comes before it, nor
+    /// after it when `pattern` ends in one, so a name never matches inside a
+    /// longer name.
+    fn occurrences_in(dir: &str, pattern: &str) -> std::collections::BTreeMap<String, usize> {
         let identifier = |c: char| c.is_alphanumeric() || c == '_';
         let open_end = pattern.chars().next_back().is_some_and(identifier);
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
         let mut pending = vec![src.clone()];
         let mut counts = std::collections::BTreeMap::new();
         while let Some(path) = pending.pop() {
@@ -1312,6 +1318,24 @@ mod tests {
         assert_eq!(with_hook, once_in_loaded_runtime.into(), "{with_hook:?}");
         let without_hook = occurrences_in_src(concat!("onnx_runtime", "("));
         assert!(without_hook.is_empty(), "{without_hook:?}");
+    }
+
+    /// The loop's real wait for a frame is the capture timeout for every
+    /// loop the product starts: the entry that takes another wait is named
+    /// in the product's code only where it is defined and where `start`
+    /// calls it, and among the examples only once, by the replay tool's
+    /// `start` for its lockstep mode (its paced mode, which measures the
+    /// product's loop, starts through `start` itself). The name is
+    /// assembled with `concat!` so this test's own text does not count.
+    #[test]
+    fn the_frame_wait_entry_is_called_only_by_start_and_the_replay_tools_lockstep_mode() {
+        let entry = concat!("start_with", "_frame_wait");
+        let in_src = occurrences_in("src", entry);
+        let definition_and_starts_call = [(String::from("pipeline/mod.rs"), 2)];
+        assert_eq!(in_src, definition_and_starts_call.into(), "{in_src:?}");
+        let in_examples = occurrences_in("examples", entry);
+        let lockstep_start = [(String::from("replay_measure/main.rs"), 1)];
+        assert_eq!(in_examples, lockstep_start.into(), "{in_examples:?}");
     }
 
     #[test]

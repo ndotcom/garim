@@ -236,7 +236,10 @@ pub(super) fn judge_replacement(
         return replace;
     }
     match replacement_answer(existing, new) {
-        Replacement::Replace => replace,
+        Replacement::Replace => {
+            tracing::info!("replacing the installed extension: versions differ");
+            replace
+        }
         Replacement::Cancel => {
             tracing::info!("kept the installed extension: same versions");
             Judged {
@@ -634,6 +637,9 @@ impl Machine {
     /// Judges an answer of the alive activation. The
     /// latest answer replaces any earlier one.
     fn request_answered_with(&mut self, id: u64, event: &Event, out: &mut Vec<Effect>) {
+        if let Some(text) = activation_end_text(event) {
+            tracing::info!("{text}");
+        }
         let (answer, last) = match *event {
             Event::NeedsApproval { .. } => (Answer::NeedsApproval, false),
             Event::ReplacementCancelled { .. } => (Answer::SaysNothing, false),
@@ -651,8 +657,6 @@ impl Machine {
                         sysext = sysext_domain,
                         "the activation request failed"
                     );
-                } else {
-                    tracing::debug!(code, "the activation request ended without a failure");
                 }
                 (failure.map_or(Answer::SaysNothing, Answer::Failed), true)
             }
@@ -761,15 +765,43 @@ impl Machine {
     }
 }
 
-/// The level of an activation's failure line: a failure warns; our own
-/// cancel and a superseded request (`failure_of` gives `None`) are ordinary
-/// ends, at every launch with System Extension developer mode on, so they
-/// stay at `debug`.
+/// The level of an activation's failure line: WARN for a failure. DEBUG
+/// means no failure line is written: our own cancel and a superseded
+/// request (`failure_of` gives `None`) are ordinary ends, at every launch
+/// with System Extension developer mode on, and have their INFO line from
+/// `activation_end_text`.
 fn failure_log(failure: Option<SetupFailure>) -> tracing::Level {
     if failure.is_some() {
         tracing::Level::WARN
     } else {
         tracing::Level::DEBUG
+    }
+}
+
+/// The INFO line for an answer of the alive activation, chosen from the
+/// event itself: three different events fold to `Answer::SaysNothing`, and
+/// only one of them is a completion. `None` where another line already says
+/// it (a failure's WARN; the kept copy's line in `judge_replacement`).
+fn activation_end_text(event: &Event) -> Option<&'static str> {
+    match *event {
+        Event::Finished {
+            result: Finish::Completed,
+            ..
+        } => Some("the activation request ended: completed"),
+        Event::Finished {
+            result: Finish::AfterReboot,
+            ..
+        } => Some("the activation request ended: it completes after a restart"),
+        Event::NeedsApproval { .. } => Some("the activation request needs the user's approval"),
+        Event::Failed {
+            code,
+            sysext_domain,
+            cancelled_by_us,
+            ..
+        } if failure_of(code, sysext_domain, cancelled_by_us).is_none() => {
+            Some("the activation request ended: cancelled or superseded, not a failure")
+        }
+        _ => None,
     }
 }
 

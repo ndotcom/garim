@@ -102,7 +102,7 @@ needs() { # needs CODE RESULT [JOB=RESULT ...]: all jobs RESULT, overrides after
   shift 2
   doc=$(jq -n --arg r "$result" --arg c "$code" '
     ["changes","fmt","clippy","test","deny","actionlint","model-licenses",
-     "windows-dshow","windows-dshow-format"]
+     "windows-dshow","windows-dshow-format","installer"]
     | map({key: ., value: {result: $r, outputs: {}}}) | from_entries
     | .changes.outputs = (if $c == "" then {} else {code: $c} end)')
   for kv in "$@"; do
@@ -110,7 +110,7 @@ needs() { # needs CODE RESULT [JOB=RESULT ...]: all jobs RESULT, overrides after
   done
   printf '%s\n' "$doc"
 }
-skip4=(clippy=skipped test=skipped windows-dshow=skipped windows-dshow-format=skipped)
+skip5=(clippy=skipped test=skipped windows-dshow=skipped windows-dshow-format=skipped installer=skipped)
 
 decide() { # decide NAME EXPECTED(pass|fail) NEEDS_JSON
   local got=fail
@@ -122,11 +122,11 @@ decide 'all success' pass "$(needs true success)"
 decide 'all success, text only' pass "$(needs false success)"
 decide 'one failure' fail "$(needs true success test=failure)"
 decide 'one cancelled' fail "$(needs true success clippy=cancelled)"
-decide 'cancelled with code=false' fail "$(needs false success "${skip4[@]}" windows-dshow=cancelled)"
-decide 'dependants skipped, code=false' pass "$(needs false success "${skip4[@]}")"
-decide 'dependants skipped, code=true' fail "$(needs true success "${skip4[@]}")"
-decide 'changes failed, dependants skipped' fail "$(needs '' success changes=failure "${skip4[@]}")"
-decide 'always-run job skipped, code=false' fail "$(needs false success "${skip4[@]}" fmt=skipped)"
+decide 'cancelled with code=false' fail "$(needs false success "${skip5[@]}" windows-dshow=cancelled)"
+decide 'dependants skipped, code=false' pass "$(needs false success "${skip5[@]}")"
+decide 'dependants skipped, code=true' fail "$(needs true success "${skip5[@]}")"
+decide 'changes failed, dependants skipped' fail "$(needs '' success changes=failure "${skip5[@]}")"
+decide 'always-run job skipped, code=false' fail "$(needs false success "${skip5[@]}" fmt=skipped)"
 decide 'empty needs' fail '{}'
 decide 'changes missing, all success' fail "$(needs true success | jq 'del(.changes)')"
 decide 'a skippable job missing, all success' fail "$(needs true success | jq 'del(.["windows-dshow"])')"

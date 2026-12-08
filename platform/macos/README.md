@@ -23,7 +23,7 @@ build for macOS 12.3 and have not been run below 14.
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
 
 The usage description macOS shows for the extension comes from
 `i18n/en/macos-extension.ftl` in the host bundle (`bundle-host.sh` sets
@@ -56,17 +56,25 @@ the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
 model in `Contents/Resources/models/face_landmarks_detector`, the licence files
 and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
-`Contents/Library/SystemExtensions`. It is assembled unsigned, and it is
-not what is installed today; that is still `build/Release/Garim.app`. The
-target is not part of `scripts/build.sh`. Do not copy the host bundle over
-`/Applications/Garim.app`: it would replace the tool bundle, and with it
-the app that installed the camera extension, which may uninstall the
-extension. A second copy elsewhere under `/Applications` (the hands-on
-runs use `/Applications/Garim Host/`) still shares the tool bundle's
-identifier and the extension's identifier, so starting it can ask to
-replace the installed camera extension: that is done only hands-on, by the
-maintainer. `sign.sh` signs the host bundle only with `--host` as the
-first argument (see "Sign and notarise").
+`Contents/Library/SystemExtensions`. The bundle's icon is
+`Contents/Resources/Garim.icns`, the app icon (`assets/icon/`, see its
+`SOURCES.md`), named by `CFBundleIconFile`. It is assembled unsigned. The
+host bundle is what a release installs at `/Applications/Garim.app` (see
+"Release"). The tool bundle of `scripts/build.sh` is a development tool
+that shares the host bundle's identifier and the extension's identifier,
+so the two are never both installed for use. The target is not part of
+`scripts/build.sh`. `sign.sh` signs the host bundle only with `--host` as
+the first argument (see "Sign and notarise").
+
+Replacing one installed bundle with the other is done by moving the
+installed one out of `/Applications` first and copying the new one into
+the empty place. What was observed on macOS 26.6.2 (2026-12-08): three
+times an installed bundle was moved out of its place under
+`/Applications` and another bundle with the same identifiers copied into
+the empty place (the tool bundle once, the host bundle twice); each time
+the camera extension stayed "activated enabled", and the next launch
+replaced it through the activation request. Copying over an installed
+bundle in place was refused by macOS ("Operation not permitted").
 
 ```sh
 scripts/build.sh [build number]          # builds the tool bundle and configures build/
@@ -228,14 +236,150 @@ macOS and raising the declared minimum. Nothing in the bundle shows it was
 used, so `sign.sh` says so at the start and at the end, and such a bundle
 is not notarised or given to anyone.
 
-The signed host bundle is still not installed for use. Where it may and
-may not be copied is in "The host bundle" above.
+## Release (maintainer's Mac)
+
+The tag `v<version>` is pushed, and so public, before the image is
+published, and it is never moved. The release workflow,
+`.github/workflows/release.yml`, runs on that tag's push, and can also be
+run by hand (`workflow_dispatch`): a manual run is the off-the-tag form
+below unless it is started on the tag's ref, where HEAD is at the tag and
+the image gets the at-the-tag unsigned name (it publishes nothing, and
+`fetch-licence-page.sh` still takes the page only from the tag's push). Its
+job "macOS disk image (unsigned)", which sits in no matrix, checks the
+commit out without changing `ref:` or the fetch refspec (the script needs
+the tag `refs/tags/v<version>` in its clone); on a tag push only, a guard
+step refuses a tag whose version is not the workspace's. The job renders
+the licence page outside the checkout (`$RUNNER_TEMP`), builds the
+unsigned image from it, and uploads the page as the artifact
+"third-party-licenses" and the image as the artifact
+"garim-macos-arm64-unsigned-dmg"; `fetch-licence-page.sh` finds the job
+and the page's artifact by those names, so a rename in the workflow breaks
+it. The workflow's `publish` job runs only on a tag's push, never on a
+manual run, and takes only the other systems' archives, never the page or
+the unsigned image.
+
+The signed image is made within 90 days of the tag's push, the default
+time GitHub keeps a run's artifacts. After that the page is gone, and the
+run cannot be repeated: GitHub re-runs a workflow run only up to 30 days
+after it first ran (github/docs
+`content/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs.md`
+L4 at aa63ff5b39f345f56e80e018bbae6b6e668db174), and a manual run is not
+the push of the tag that `fetch-licence-page.sh` requires. A later signed
+image is a new version. The signed image is made here:
+
+1. Make a fresh clone and check out the tag `v<x.y.z>` (the releaser's
+   step: `release.sh` refuses changes, untracked files, paths marked
+   skip-worktree or assume-unchanged, and any path hidden by an ignore
+   rule other than the build directories `target/` and
+   `platform/macos/build/`. It tolerates those two; of them only
+   `target/` is reused, where `scripts/fetch_onnxruntime.py` keeps the
+   pinned ONNX Runtime, checked against its SHA-256. The build itself
+   configures fresh directories under its own work directory).
+2. Unset the Cargo and Rust variables that `check_rust_environment` in
+   `release.sh` names (every `CARGO_*`, `__CARGO_*` and `RUSTC*` variable,
+   `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN` and
+   `MACOSX_DEPLOYMENT_TARGET`, except `CARGO_HOME`, `RUSTUP_HOME`,
+   `CARGO_TERM_*` and `CARGO_NET_RETRY`); `release.sh` refuses to start
+   while one is set, and names it. C toolchain variables (`CC`, `CFLAGS`,
+   `SDKROOT`, `DEVELOPER_DIR` and the like) are not checked: keeping them
+   unset is the releaser's part. `release.sh` prints the active Rust
+   toolchain (`rustup show active-toolchain`), which a directory override
+   would change from the one `rust-toolchain.toml` names.
+3. `scripts/release.sh --app-profile <file> --extension-profile <file>
+   --notary-profile <name> --out <dir>`. Read its line "Cargo
+   configuration outside the checkout that cargo reads": a file it names
+   (in `CARGO_HOME` or a directory above the clone) changes the build, and
+   is moved away before a release unless it is meant to.
+
+`release.sh` refuses a HEAD that is not the commit of the tag
+`v<workspace version>`, and 0.0.0. It takes the licence page from the
+release workflow's run of the tag's push (`fetch-licence-page.sh`: the run
+chosen by the tag's commit and ref, and only if its macOS job succeeded).
+It builds in a temporary directory of its own; the bundle's `SOURCE.txt`
+names this repository and the tag (GPL-3.0 section 6). It checks the
+unsigned bundle with `check-bundle.sh --release`, given the repository's
+`i18n` directory so that the extension's usage text must be the fluent
+text (in all three forms, signed or not), signs it, notarises and
+staples the app, makes `Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`:
+the app and a link to `/Applications`, volume "Garim <version>"), signs,
+notarises and staples the image, then mounts it read-only and checks the
+app inside again. It prints the file's name, size and SHA-256.
+
+`--unsigned --third-party-licences <file>` (CI's form, given the page CI
+rendered in the same job) runs the same script without signing,
+notarising or stapling, and its images are named so they cannot pass for
+the release: at the tag `Garim-<version>-macos-arm64-unsigned.dmg`, with
+the same checks and the same `SOURCE.txt` as a release; off the tag (a
+manual run of the release workflow started on a ref other than the tag's,
+or a local try) `Garim-<version>-macos-arm64-unsigned-<first 12
+of the commit>.dmg`, whose `SOURCE.txt` names HEAD's full commit id. That
+form passes `check-bundle.sh` only without `--release`, so off the tag
+the check runs without it and `release.sh` itself requires the licence
+page, `SOURCE.txt` and the version as `CFBundleVersion`; stderr says
+"not at tag v<version>: this image is not a release" first and last. Both
+unsigned volumes are named "Garim <version> unsigned".
+
+Why one script for both, and an unsigned image off the tag: the release
+workflow's run of a tag's push runs, without signing, the steps a release
+runs, and a manual run of it on another ref (or a local try) makes an
+image that says it is not one. Precedents: Zed's `script/bundle-mac` (L144-320 at 27836118)
+builds the same bundle and image without credentials, says which are
+missing, signs the app ad hoc and skips the image's signing and
+notarisation; Tauri's bundler
+(`crates/tauri-bundler/src/bundle/macos/app.rs` L115-132 at
+4d6afebc6b90d1390b136d32b4a527ef019593e4) skips signing with `--no-sign`
+on the same bundling path, with a warning. ripgrep's release workflow
+(`.github/workflows/release.yml` at
+3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f) runs on a tag push, or by hand
+with a version input (L8-13), and checks the tag's version against
+`Cargo.toml` only on the tag push (L36-42). Garim's signed path always
+requires HEAD at the tag `v<workspace version>`; its unsigned path off the
+tag is the counterpart of ripgrep's manual run, and says in its file name
+and its last line that it is not a release; the workflow's guard step
+refuses a pushed tag whose version is not the workspace's, as ripgrep's
+check does.
+
+Why the signed form refuses inherited Cargo and Rust variables: Zed's `script/bundle-mac`
+(L110-117 at 27836118) passes its own `--config .cargo/bundle-config.toml`
+and leaves the environment as it is; cargo-dist
+(`cargo-dist/src/build/cargo.rs` L73-104 at
+96b686daf95ec7cefa58e1a4a83d3772ccbe4f91) reads `RUSTFLAGS` and appends
+its own; ripgrep's workflow sets none. All three build on fresh CI runners,
+where the environment is the workflow's. Garim's signed build runs on a
+developer's Mac, whose shell can carry flags from other work, so it
+refuses them rather than inherit them, and names the Cargo configuration
+files cargo would read from outside the checkout.
+
+Nothing is published by these scripts. The signed image and its SHA-256
+are uploaded to the draft release only after the image's app, installed
+on this Mac, has run with its detector running and frames sent and no
+unexplained warning in its log; the release is published only after the
+covered picture has been seen with a person in view. The
+release's notes link the tag's source, the directions GPL-3.0 section 6(d)
+asks for next to the object code; ONNX Runtime's source is named in
+`THIRD_PARTY.md`.
+
+Two builds of one version carry one `CFBundleVersion` and do not replace
+each other on a Mac, so a fix is always a new version.
+
+To install an image's app, the installed `/Applications/Garim.app` is
+moved out first, and the new one is copied into the empty place; it is
+never copied over an installed bundle:
+
+```sh
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint <empty dir> <image>
+mkdir <dir outside /Applications> && mv /Applications/Garim.app <that dir>/
+ditto <empty dir>/Garim.app /Applications/Garim.app
+hdiutil detach <empty dir>
+```
 
 ## Install and remove
 
-Activation works only for an app in `/Applications`:
+Activation works only for an app in `/Applications`. An installed
+`Garim.app` is moved out first; the new one is never copied over it:
 
 ```sh
+mkdir <dir outside /Applications> && mv /Applications/Garim.app <that dir>/   # if one is installed
 ditto build/Release/Garim.app /Applications/Garim.app
 /Applications/Garim.app/Contents/MacOS/Garim --install-extension   # then approve in System Settings
 systemextensionsctl list
