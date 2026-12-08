@@ -417,6 +417,29 @@ function Test-CategoryEntry([string]$View) {
     } finally { $base.Dispose() }
 }
 
+# The entries of an SDDL text's DACL part, each with its parentheses, found
+# by the top-level parentheses after D: and sorted ordinally, so two DACLs
+# with the same entries in another order give the same list.
+function Get-DaclEntries([string]$Sddl) {
+    $entries = New-Object Collections.Generic.List[string]
+    $depth = 0
+    $start = 0
+    for ($i = $Sddl.IndexOf('D:'); $i -ge 0 -and $i -lt $Sddl.Length; $i++) {
+        if ($Sddl[$i] -eq '(') {
+            if ($depth -eq 0) { $start = $i }
+            $depth++
+        } elseif ($Sddl[$i] -eq ')') {
+            $depth--
+            if ($depth -eq 0) { $entries.Add($Sddl.Substring($start, $i - $start + 1)) }
+        } elseif ($depth -eq 0 -and $entries.Count -gt 0 -and $Sddl[$i] -eq 'S' -and $i + 1 -lt $Sddl.Length -and $Sddl[$i + 1] -eq ':') {
+            break
+        }
+    }
+    [string[]]$sorted = $entries.ToArray()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    return , $sorted
+}
+
 # Sets a directory's DACL exactly as the SDDL text gives it, with
 # SetFileSecurityW, which applies no inheritance (so a DACL that is missing
 # altogether, NO_ACCESS_CONTROL, or a callback entry can be set; Set-Acl
@@ -812,11 +835,13 @@ function Invoke-FullRun {
             $sddl = (Get-Acl -LiteralPath $standIn).Sddl
             Say "  the stand-in's descriptor: $sddl"
             # The set-up did what the case needs; else the refusal could have
-            # another cause. The entries are compared, not the DACL's flags.
+            # another cause. The entries are compared as a set: Windows
+            # returns them in its own order, not the order written; the
+            # DACL's flags are not compared.
             if (-not $sddl.StartsWith("O:$owner")) { throw "the stand-in's owner is not $owner" }
-            $entries = $sddl.Substring($sddl.IndexOf('D:'))
-            $entries = $entries.Substring($entries.IndexOf('('))
-            if ($entries -cne $dacl.Substring($dacl.IndexOf('('))) { throw "the stand-in's DACL is not the one the case sets" }
+            $found = Get-DaclEntries $sddl
+            if (($found -join '') -cne ((Get-DaclEntries $dacl) -join '')) { throw "the stand-in's DACL is not the one the case sets" }
+            if ($case[0] -eq 'grant' -and $found -cnotcontains '(A;OICI;0x1301bf;;;BU)') { throw "the stand-in's DACL lacks the grant to Users" }
             Set-Value '64' 'SOFTWARE\GarimTest' 'ProgramFilesPath' $standIn 'String'
             $run = Invoke-Setup $test.Setup
             Assert-Refused 'acl' $run
