@@ -25,6 +25,12 @@
 //!   mouth corners are guessed by both models, which raises the error.
 //! - A still face whose smaller eye distance lies between 16 and 17.94 px
 //!   keeps a mask it has and never starts one.
+//! - A real face whose detector's score stays between 0.6 and 0.84 keeps
+//!   a mask it has and does not start one: it is blurred, or the picture
+//!   stands. Large, near faces can score lower than small ones
+//!   (`tests/detector.rs` records a 400 px face at 0.81); in the
+//!   measurement of 2026-12-08 at most four of 92 starts on detections
+//!   wider than 120 px scored below 0.84.
 //! - A face whose pose reads beyond 38.44 degrees starts no mask and beyond
 //!   45 keeps none; of the frames masked under turn bounds of 55 / 48.44
 //!   between 38 and 55 degrees of read yaw, about half lose the mask.
@@ -174,8 +180,9 @@ fn at_most(measure: Option<f32>, bound: f32) -> bool {
 // summarised in ADR-0004's amendment), named (a) to (g) below, applied to
 // the product's own measures on the in-sample clips. Each other bound's doc
 // says where it came from. The two turn bounds are set where the pose
-// could no longer be trusted on recorded faces. The values are to be
-// recorded in ADR-0025; until it exists they are in ADR-0004's amendment.
+// could no longer be trusted on recorded faces. The values are recorded in
+// ADR-0004's amendments (the gate's values, and the start score of
+// 2026-12-08), to which ADR-0025 points.
 
 /// Keep: the detector's score a face needs for its mask to STAY (part of
 /// the gate's base from the first form of the rules; not refitted by

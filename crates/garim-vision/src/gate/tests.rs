@@ -875,6 +875,12 @@ fn the_turn_bounds_are_45_and_38_44() {
     assert_eq!(yaw(0.0), READY);
 }
 
+/// The start score by its value, ADR-0004's amendment of 2026-12-08.
+#[test]
+fn the_start_score_is_0_84() {
+    assert_eq!(SCORE_START.to_bits(), 0.84_f32.to_bits());
+}
+
 /// Read yaws at which the mask stopped short of the nose on a recording.
 #[test]
 fn read_yaws_at_which_the_mask_stopped_short_of_the_nose_are_refused() {
@@ -1129,6 +1135,29 @@ proptest! {
     ) {
         let r = verdict(Measures { score, pose_eye_distance, smaller_eye_distance, error, yaw });
         prop_assert!(!r.ready_to_start || r.ready);
+    }
+
+    /// A higher score never makes the verdict worse. `inside` puts the
+    /// other measures inside every start bound, so the score decides.
+    #[test]
+    fn a_higher_score_is_never_worse(
+        scores in (0.0_f32..1.0, 0.0_f32..1.0),
+        inside in any::<bool>(),
+        pose_eye_distance in any_measure(),
+        smaller_eye_distance in any_measure(),
+        error in any_measure(),
+        yaw in any_measure(),
+    ) {
+        let (a, b) = (scores.0.min(scores.1), scores.0.max(scores.1));
+        let rest = if inside {
+            INSIDE
+        } else {
+            Measures { score: None, pose_eye_distance, smaller_eye_distance, error, yaw }
+        };
+        let low = verdict(Measures { score: Some(a), ..rest });
+        let high = verdict(Measures { score: Some(b), ..rest });
+        prop_assert!(!low.ready || high.ready, "{a} {b}");
+        prop_assert!(!low.ready_to_start || high.ready_to_start, "{a} {b}");
     }
 }
 
