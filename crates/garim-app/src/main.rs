@@ -1322,17 +1322,20 @@ mod tests {
 
     /// The loop's real wait for a frame is the capture timeout for every
     /// loop the product starts: the entry that takes another wait is named
-    /// only where it is defined and where `start` calls it, and the example
-    /// that measures the product's loop does not reach it. The name is
+    /// in the product's code only where it is defined and where `start`
+    /// calls it, and among the examples only once, by the replay tool's
+    /// `start` for its lockstep mode (its paced mode, which measures the
+    /// product's loop, starts through `start` itself). The name is
     /// assembled with `concat!` so this test's own text does not count.
     #[test]
-    fn the_frame_wait_entry_is_called_only_by_start() {
+    fn the_frame_wait_entry_is_called_only_by_start_and_the_replay_tools_lockstep_mode() {
         let entry = concat!("start_with", "_frame_wait");
         let in_src = occurrences_in("src", entry);
         let definition_and_starts_call = [(String::from("pipeline/mod.rs"), 2)];
         assert_eq!(in_src, definition_and_starts_call.into(), "{in_src:?}");
         let in_examples = occurrences_in("examples", entry);
-        assert!(in_examples.is_empty(), "{in_examples:?}");
+        let lockstep_start = [(String::from("replay_measure/main.rs"), 1)];
+        assert_eq!(in_examples, lockstep_start.into(), "{in_examples:?}");
     }
 
     #[test]
