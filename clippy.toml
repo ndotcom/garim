@@ -24,4 +24,14 @@ disallowed-methods = [
   { path = "ort::init", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
   { path = "ort::init_from", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
   { path = "ort::api", reason = "loads ONNX Runtime outside `garim_vision::runtime::onnx_runtime`, without the telemetry switch check (ADR-0007)" },
+  # The update check's client (ADR-0026): only `garim-app`'s
+  # `updater::fetch` builds an agent or makes a request, each call with an
+  # `#[expect]`. A second signal only: `Config::new_agent` escapes it, so a
+  # source-text test in garim-core is the gate.
+  { path = "ureq::get", reason = "network only in garim-app's updater::fetch (ADR-0026)" },
+  { path = "ureq::agent", reason = "network only in garim-app's updater::fetch (ADR-0026)" },
+  { path = "ureq::Agent::get", reason = "network only in garim-app's updater::fetch (ADR-0026)" },
+  { path = "ureq::Agent::new_with_defaults", reason = "network only in garim-app's updater::fetch (ADR-0026)" },
+  { path = "ureq::Agent::new_with_config", reason = "network only in garim-app's updater::fetch (ADR-0026)" },
+  { path = "ureq::Agent::with_parts", reason = "network only in garim-app's updater::fetch (ADR-0026)" },
 ]

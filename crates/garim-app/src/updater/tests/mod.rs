@@ -5,4 +5,6 @@
 mod check;
 mod fixtures;
 mod reader;
+mod recorder;
 mod redirect;
+mod wire;

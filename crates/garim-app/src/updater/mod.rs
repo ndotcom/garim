@@ -8,6 +8,7 @@ use ureq::http::Uri;
 
 use manifest::{ReadError, Verdict};
 
+mod fetch;
 mod manifest;
 mod redirect;
 mod version;
