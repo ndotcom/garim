@@ -398,12 +398,51 @@ under the maintainer's delegation; wording to be reviewed by them):
   Camera starts the loop as always.
 - In 0.1.0 step 1 shows the mask glyph large in place of the
   illustration, and step 2 shows the path to the switch in words (fixed
-  sentences per macOS version) in place of a drawn picture. Until the
-  extension's first answer exists (tens of milliseconds) the window
-  shows no setup view; after that an unsettled state keeps the main
-  view, with the "Garim Camera missing" row held back as "starting", so
-  a moment in which the camera is not listed never takes a working
-  preview away.
+  sentences per macOS version) in place of a drawn picture. Before the
+  extension's first answer the window shows a checking frame: the setup
+  frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
+  Garim Camera"), no button, and no camera. If nothing settles within
+  30 seconds after the host's launch step, the main view takes over and
+  says what its start finds. After the first answer an unsettled state
+  keeps the main view and holds the "Garim Camera missing" row back:
+  the window keeps the row and the picture it would show with the
+  camera present, without the first-run sentence, so a moment in which
+  the camera is not listed never takes a working preview away.
+- While the extension's state is unsettled right after a setup step
+  (the user has just switched the extension on; the system takes up to
+  15 seconds to list the camera or to say that Garim must be
+  restarted), the window stays on the checking frame and starts no
+  loop, so the camera does not come on and then get taken away. A
+  window that was showing its preview keeps it.
+- Step 2's screens follow the state the macOS lane's handle reports:
+
+  | When | Headline · sentence (ko) | Button |
+  | --- | --- | --- |
+  | Not installed yet | "Garim Camera를 설치해 주세요" · macOS 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
+  | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
+  | Switched on, but this Garim cannot see the camera | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요." | 가림 종료 |
+  | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
+  | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
+  | Blocked by an administrator's policy | "이 Mac에서는 설치할 수 없어요" · "관리자가 Garim Camera 설치를 막아 두었어요." | none |
+  | Any other failure | "Garim Camera를 설치하지 못했어요" · "다시 시도해도 안 되면 가림을 다시 설치해 주세요." | 다시 시도 |
+
+  The screens "restart the Mac" and "an administrator has blocked it"
+  have no button; every other screen has one. 시스템 설정 열기 is one
+  label on both the install screen and the still-off screen: on the
+  install screen the button asks the system to install Garim Camera,
+  and the window opens System Settings when the system reports that
+  approval is awaited (about a tenth of a second later); on the
+  still-off screen it opens System Settings at once. A request that
+  fails at once opens nothing. Not built in 0.1.0: the notice for an
+  update whose new copy the system refused while the old copy still
+  serves. Not measured: the macOS 14 address and sentences; macOS 15
+  (the newer address is measured on 26.6.2 only); the newer address
+  when no extension is installed yet.
+- The progress bar has two segments, one per step, the reached ones in
+  the brand orange (the design system's "step progress"); it shows on
+  steps 1 and 2 while the system has the driver step and Garim Camera
+  is not listed.
+  (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
 - "Where do I choose?" comes with Help: its page on choosing the camera
   also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no
@@ -421,7 +460,7 @@ under the maintainer's delegation; wording to be reviewed by them):
 
 | Situation | Text (ko) | Action |
 | --- | --- | --- |
-| macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 다시 열기 |
+| macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 열기 |
 | 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
 | Camera permission off | section 4's permission panel itself; the setup view does not repeat it | 카메라 설정 열기 |
 | No face for 3 s in preview (not in 0.1.0: the row's own strip already explains the picture; entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
