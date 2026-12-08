@@ -9792,16 +9792,22 @@ fn a_list_asked_before_the_launch_step_ended_is_asked_again_once() {
 
 // The top bar's lower edge.
 
-/// A drawn pass of the main view, of setup step 1 and of Settings, by name.
+/// A drawn pass of the main view, of setup step 1 and of Settings, by name;
+/// each checked to be the view it is named for.
 fn bar_views() -> Vec<(&'static str, Tree)> {
     let ctx = themed();
-    let mut main = app(System::Macos);
-    let main = pass_of(&ctx, &mut main);
+    let mut main_app = app(System::Macos);
+    let main = pass_of(&ctx, &mut main_app);
+    assert!(shows_main(&main_app, &main), "main: not the main view");
     let script = ScriptedAccess::new(Access::Pending);
-    let (mut step, _) = stepped(&ctx, &script);
-    let step = pass_of(&ctx, &mut step);
+    let (mut step_app, _) = stepped(&ctx, &script);
+    let step = pass_of(&ctx, &mut step_app);
+    let is_step = shows_step(&step_app, &step) && !shows_main(&step_app, &step);
+    assert!(is_step, "setup: not setup step 1");
     let strings = Strings::for_system(Locale::En, System::Macos);
     let settings = sub_tree(&strings, Screen::Settings, &covered_facts());
+    let title = strings.label("settings-title");
+    assert!(settings.texts().contains(&title), "settings: no title");
     vec![("main", main), ("setup", step), ("settings", settings)]
 }
 
@@ -9848,18 +9854,40 @@ fn the_first_block_starts_at_the_bars_bottom() {
     }
 }
 
+/// The colours `shape` paints with: its fill and its stroke.
+fn colours_of(shape: &egui::Shape) -> Vec<egui::Color32> {
+    use egui::epaint::ColorMode;
+    let solid = |mode: &ColorMode| match mode {
+        ColorMode::Solid(colour) => Some(*colour),
+        ColorMode::UV(_) => None,
+    };
+    match shape {
+        egui::Shape::LineSegment { stroke, .. } => vec![stroke.color],
+        egui::Shape::Rect(rect) => vec![rect.fill, rect.stroke.color],
+        egui::Shape::Path(path) => [Some(path.fill), solid(&path.stroke.color)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// However it is drawn (a segment, a rect, a path), nothing in the
+/// dividing line's colour spans the window's width at the bar's bottom.
 #[test]
 fn the_bar_paints_no_line_under_itself() {
-    let y = size::TOPBAR - 0.5;
+    let line = crate::theme::tokens::palette(themed().theme())
+        .stroke_neutral_muted
+        .color32();
     for (view, tree) in bar_views() {
-        let lines = every_shape(&tree)
+        let lines: Vec<Rect> = every_shape(&tree)
             .into_iter()
-            .filter(|shape| {
-                matches!(shape, egui::Shape::LineSegment { points, .. }
-                    if points[0].y == y && points[1].y == y)
-            })
-            .count();
-        assert_eq!(lines, 0, "{view}");
+            .filter(|shape| colours_of(shape).contains(&line))
+            .map(egui::Shape::visual_bounding_rect)
+            .filter(|r| r.left() <= 0.0 && r.right() >= size::WINDOW_WIDTH)
+            .filter(|r| r.top() <= size::TOPBAR + 1.0 && r.bottom() >= size::TOPBAR - 1.0)
+            .collect();
+        assert!(lines.is_empty(), "{view}: {lines:?}");
     }
 }
 
@@ -9871,6 +9899,6 @@ fn the_bars_fill_reaches_under_its_bottom_edge() {
         let fills = full_width_default_fills(&tree);
         let bar = fills.iter().find(|r| r.top() == 0.0);
         let bar = bar.unwrap_or_else(|| panic!("{view}: no bar fill"));
-        assert!(bar.bottom() > size::TOPBAR, "{view}: {bar:?}");
+        assert_eq!(bar.bottom(), size::TOPBAR + 1.0, "{view}: {bar:?}");
     }
 }
