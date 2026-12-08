@@ -17,17 +17,23 @@
 //!   Space, never on a held key's repeats ([`pressed`]).
 //! - No text here is selectable: with eframe's clipboard off, a copy
 //!   would reach only egui's own clipboard, never another program.
+//! - The update check's row (ADR-0026) is drawn only when the caller
+//!   gives a look, which it does only when a key is compiled in. Its
+//!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
+//!   view never asks for a check itself, and reports no press while a
+//!   check runs.
 
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::{
-    Align, Color32, Id, Layout, Margin, Painter, Pos2, Sense, Stroke, TextWrapMode, Ui, WidgetInfo,
-    pos2, vec2,
+    Align, Color32, CornerRadius, Id, Layout, Margin, Painter, Pos2, Response, Sense, Stroke,
+    TextWrapMode, Ui, WidgetInfo, pos2, vec2,
 };
 
 use crate::i18n::Strings;
 use crate::platform::{Address, System};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, TextToken, radius, size, space};
+use crate::updater::Version;
 use crate::window::group::{bring_into_view, focus_ring, pressed};
 use crate::window::settings_view::{self, BODY_END, RING_INSET, warning_strip};
 
@@ -49,7 +55,57 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     HOMEPAGE_ID,
     EMAIL_ID,
     VERSION_ID,
+    UPDATE_CHECK_ID,
+    UPDATE_SENTENCE_ID,
+    UPDATE_CHECKING_ID,
+    UPDATE_LATEST_ID,
+    crate::i18n::UPDATE_NEWER_ID,
+    UPDATE_FAILED_ID,
+    UPDATE_RELEASES_ID,
 ];
+
+const UPDATE_CHECK_ID: &str = "about-update-check";
+const UPDATE_SENTENCE_ID: &str = "about-update-sentence";
+const UPDATE_CHECKING_ID: &str = "about-update-checking";
+const UPDATE_LATEST_ID: &str = "about-update-latest";
+const UPDATE_FAILED_ID: &str = "about-update-failed";
+const UPDATE_RELEASES_ID: &str = "about-update-releases";
+
+/// What the user asked for on About in one pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AboutAction {
+    /// An address row was activated: hand this address to the system.
+    Open(Address),
+    /// 지금 확인 was pressed while no check runs.
+    CheckForUpdates,
+}
+
+/// What the update check's row shows in one pass. A result is given only
+/// during the visit to About in which the check was asked or seen running
+/// (the caller decides); otherwise the row looks idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateLook {
+    /// The sentence and the button; no result line.
+    Idle,
+    /// A check runs: the button disabled, the checking line.
+    Checking,
+    /// The newest release is not above this one.
+    UpToDate,
+    /// A newer release, with its date as the signed file wrote it, and the
+    /// releases page's row.
+    Newer {
+        /// The newer release's version.
+        version: Version,
+        /// Its release date, as written.
+        released: String,
+    },
+    /// The check gave no answer; its kind is the log's, never shown.
+    Failed,
+}
+
+/// The releases page as shown, without its scheme. What is opened is
+/// [`Address::Releases`], the newest release under this same section.
+pub(crate) const RELEASES_SHOWN: &str = "github.com/ndotcom/garim/releases";
 
 const STORY_ID: &str = "about-story";
 const STORY_IDS: [&str; 3] = ["about-story-1", "about-story-2", "about-story-3"];
@@ -70,14 +126,18 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Draws the About body into `ui` as laid out on `system`: `warning`,
 /// when given, as a strip at the top that stays put, then the scrolling
-/// text. Returns the address whose row was activated in this pass; always
-/// `None` on Linux, where the addresses are plain text. Never fails.
+/// text, with the update check's row when `update` is given: its look, and
+/// how many presses the window has handled (the result line's node is new
+/// for each). Returns what was asked in this pass: the address whose row
+/// was activated (never on Linux, where the addresses are plain text), or
+/// a press of 지금 확인 (never while the look is `Checking`). Never fails.
 pub(crate) fn about_view(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
     warning: Option<&str>,
-) -> Option<Address> {
+    update: Option<(&UpdateLook, u64)>,
+) -> Option<AboutAction> {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
@@ -89,13 +149,19 @@ pub(crate) fn about_view(
         // lands it a pass later, so a row reached by Tab would stay below
         // the window, its focus ring unseen, for one more pass.
         .animated(false)
-        .show(ui, |ui| body(ui, strings, system))
+        .show(ui, |ui| body(ui, strings, system, update))
         .inner
 }
 
 /// Top to bottom: 가림을 만든 이야기 and its three paragraphs, 만든이 with
-/// the name and its sentence, 홈페이지, 이메일, 버전.
-fn body(ui: &mut Ui, strings: &Strings, system: System) -> Option<Address> {
+/// the name and its sentence, 홈페이지, 이메일, 버전 (with the update
+/// check's row when `update` is given).
+fn body(
+    ui: &mut Ui,
+    strings: &Strings,
+    system: System,
+    update: Option<(&UpdateLook, u64)>,
+) -> Option<AboutAction> {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
     header(ui, &strings.label(STORY_ID));
@@ -130,11 +196,145 @@ fn body(ui: &mut Ui, strings: &Strings, system: System) -> Option<Address> {
         if system == System::Linux {
             row(ui, &name, |ui| plain(ui, shown));
         } else if link_row(ui, Id::unique(("garim-about-link", id)), &name, shown) {
-            asked = Some(address);
+            asked = Some(AboutAction::Open(address));
         }
     }
-    row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION));
+    match update {
+        None => row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION)),
+        Some(update) => asked = update_rows(ui, strings, system, update).or(asked),
+    }
     asked
+}
+
+/// The version row with 지금 확인 at its end, the sentence under it (also
+/// the button's description), the result line for `look` (its node new
+/// after each of the window's `presses`), and with a newer version the
+/// releases page's row (a link on macOS and Windows, plain text on Linux).
+/// The button is brought into view with its sentence when the keyboard
+/// gives it the focus. What was asked: the press of the button (never
+/// while checking), or the releases page.
+fn update_rows(
+    ui: &mut Ui,
+    strings: &Strings,
+    system: System,
+    (look, presses): (&UpdateLook, u64),
+) -> Option<AboutAction> {
+    let enabled = *look != UpdateLook::Checking;
+    let (name, sentence) = (
+        strings.label(UPDATE_CHECK_ID),
+        strings.label(UPDATE_SENTENCE_ID),
+    );
+    let mut button = None;
+    row(ui, &strings.label(VERSION_ID), |ui| {
+        // Laid out right to left: the button stands at the row's end.
+        button = Some(weak_button(ui, &name, &sentence, enabled));
+        plain(ui, VERSION);
+    });
+    let below = egui::Frame::NONE.inner_margin(ROW).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        text(ui, &sentence, &tokens::T3_REGULAR, true);
+    });
+    let mut asked = None;
+    if let Some((response, from_keyboard)) = button {
+        if from_keyboard {
+            bring_into_view(ui, response.rect.union(below.response.rect));
+        }
+        if enabled && pressed(ui, &response) {
+            asked = Some(AboutAction::CheckForUpdates);
+        }
+    }
+    result_line(ui, strings, look, presses);
+    if matches!(look, UpdateLook::Newer { .. }) {
+        let name = strings.label(UPDATE_RELEASES_ID);
+        if system == System::Linux {
+            row(ui, &name, |ui| plain(ui, RELEASES_SHOWN));
+        } else if link_row(
+            ui,
+            Id::unique("garim-about-releases"),
+            &name,
+            RELEASES_SHOWN,
+        ) {
+            asked = Some(AboutAction::Open(Address::Releases));
+        }
+    }
+    asked
+}
+
+/// `.btn.weak.s` (the reference design's small weak button): `name` in
+/// `t4-bold` on `bg-neutral-weak`, 8 by 14 points in, at least 36 tall; its
+/// node a button named `name` and described by `description`, with the
+/// focus ring while it has the focus. While not `enabled` its text is in
+/// `fg-disabled` and its node says so, but it keeps its sense: egui would
+/// drop the focus of a disabled widget, and the keyboard user who pressed
+/// it would lose their place (W3C APG, "Focusability of disabled
+/// controls"). Its response, and whether the keyboard gave it the focus in
+/// this pass.
+fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Response, bool) {
+    let palette = tokens::palette(ui.ctx().theme());
+    let colour = if enabled {
+        palette.fg_neutral
+    } else {
+        palette.fg_disabled
+    };
+    let rich = fonts::rich(name, &tokens::T4_BOLD).color(colour.color32());
+    let label = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let padding = vec2(14.0, 8.0);
+    let mut outer = label.size() + 2.0 * padding;
+    outer.y = outer.y.max(size::BUTTON_SMALL);
+    let (rect, _) = ui.allocate_exact_size(outer, Sense::hover());
+    let response = ui.interact(rect, Id::unique("garim-about-update-check"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description(description));
+    let painter = ui.painter();
+    let corners = CornerRadius::same(radius::R2 as u8);
+    painter.rect_filled(rect, corners, palette.bg_neutral_weak.color32());
+    let at = rect.center() - label.size() / 2.0;
+    painter.galley(at, label, Color32::PLACEHOLDER);
+    if response.has_focus() {
+        focus_ring(painter, rect, radius::R2, palette);
+    }
+    let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
+    let from_keyboard = response.gained_focus() && !pointer;
+    (response, from_keyboard)
+}
+
+/// The result line of `look`, `t4-regular`, padded as a row: a polite live
+/// node of its own per look and per count of `presses` (its id names
+/// both), so every change of look, and the same result after another
+/// press, removes one node and adds another, which screen readers announce
+/// while the focus stays on the button. Nothing for `Idle`.
+fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook, presses: u64) {
+    let (key, line) = match look {
+        UpdateLook::Idle => return,
+        UpdateLook::Checking => ("checking", strings.label(UPDATE_CHECKING_ID)),
+        UpdateLook::UpToDate => ("latest", strings.label(UPDATE_LATEST_ID)),
+        UpdateLook::Newer { version, released } => {
+            ("newer", strings.update_newer(version, released))
+        }
+        UpdateLook::Failed => ("failed", strings.label(UPDATE_FAILED_ID)),
+    };
+    padded(ui, ROW, |ui| {
+        let width = ui.available_width();
+        let wrap = TextWrapMode::Wrap;
+        let galley = settings_view::text(ui, &line, &tokens::T4_REGULAR, width, wrap, false);
+        let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        ui.painter()
+            .galley(rect.left_top(), galley, Color32::PLACEHOLDER);
+        let response = ui.interact(
+            rect,
+            Id::unique(("garim-update-result", key, presses)),
+            Sense::hover(),
+        );
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &line));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
+    });
 }
 
 /// `.row`'s padding: 12 above and below, 16 at the sides.

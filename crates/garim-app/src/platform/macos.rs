@@ -645,6 +645,7 @@ mod tests {
         let addresses = [
             Address::Homepage,
             Address::Email,
+            Address::Releases,
             Address::CameraSettings,
             Address::CameraExtensionSettings,
         ];

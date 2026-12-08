@@ -1928,50 +1928,125 @@ fn only_the_updaters_fetch_names_the_http_client() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Whether a file at `path` (relative to `crates/`) names a call that
-/// starts an update check outside the updater.
-fn starts_a_check_outside_the_updater(path: &str, text: &str) -> bool {
-    !path.starts_with("garim-app/src/updater/")
-        && product_lines(text).iter().any(|line| {
-            line.contains("UpdateHandle::check(")
+/// Where the one press of the About page's button is handled.
+const THE_PRESS: &str = "garim-app/src/window/app.rs";
+
+/// What starts, or could start, an update check outside `updater`, read
+/// from `sources` (paths relative to `crates/`), as `path: line`: every
+/// product line naming `Trigger::Press`, every invocation of the window's
+/// seam `ask_update` (`ask_update)(` or `.ask_update(`), every
+/// `UpdateHandle::check(`, every `.check(` on a line naming `Trigger` or
+/// `updater`, and every call of the examples' seams `answering(` and
+/// `answering_newer(` outside `examples/` (their definitions aside). Test
+/// files ([`is_test_module_file`]) and `updater` itself are not read.
+fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, text) in sources {
+        if path.starts_with("garim-app/src/updater/") || is_test_module_file(path) {
+            continue;
+        }
+        let example = path.starts_with("garim-app/examples/");
+        for line in product_lines(text) {
+            let answering = ["answering(", "answering_newer("]
+                .iter()
+                .any(|name| line.contains(name) && !line.contains(&format!("fn {name}")));
+            if line.contains("Trigger::Press")
+                || line.contains("ask_update)(")
+                || line.contains(".ask_update(")
+                || line.contains("UpdateHandle::check(")
                 || (line.contains(".check(")
                     && (line.contains("Trigger") || line.contains("updater")))
-        })
+                || (answering && !example)
+            {
+                found.push(format!("{path}: {line}"));
+            }
+        }
+    }
+    found
 }
 
-/// Nothing outside `updater` starts a check yet: the one caller, the
-/// About page's button, comes with the UI lane's change (ADR-0026).
-/// A net for slips, by text: a `.check(` on a line that names `Trigger` or
-/// `updater`. A bare `handle.check(t)` with the trigger made on another
-/// line is not caught; the real gate is that `Trigger` has one variant,
-/// `Press`, and `may_check` is the one function every check passes.
+/// Exactly one product line outside `updater` starts an update check: in
+/// [`THE_PRESS`], the handling of a press of the About page's button, which
+/// names `Trigger::Press` and invokes the window's seam on that one line
+/// (ADR-0026). The seam's forwarder to the handle takes its trigger as an
+/// untyped parameter (`move |trigger| handle.check(trigger)`), so it names
+/// neither. A net for slips, by text: a trigger made on another line and
+/// handed to a renamed handle is not caught; the real gate is that
+/// `Trigger` has one variant, `Press`, and `may_check` is the one function
+/// every check passes.
 #[test]
-fn nothing_outside_the_updater_starts_a_check() -> Result<(), Box<dyn std::error::Error>> {
-    for text in [
-        "handle.check(Trigger::Press);\n",
-        "UpdateHandle::check(&h, t);\r\n",
-        "self.updates.check(updater::Trigger::Press);\n",
-        "updater_handle.check(t);\n",
-        "let t = Trigger::Press; handle.check(t);\r\n",
-    ] {
-        assert!(starts_a_check_outside_the_updater(
-            "garim-app/src/window/about.rs",
-            text
-        ));
-        assert!(!starts_a_check_outside_the_updater(
-            "garim-app/src/updater/mod.rs",
-            text
-        ));
+fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::Error>> {
+    let press = "(self.updates.ask_update)(Trigger::Press);";
+    let planted = |path: &str, text: &str| {
+        let sources = vec![
+            (THE_PRESS.to_owned(), format!("{press}\n")),
+            (path.to_owned(), text.to_owned()),
+        ];
+        update_check_starts(&sources).len()
+    };
+    let caught = [
+        ("garim-app/src/window/about_view.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/src/window/about_view.rs",
+            "(seam.ask_update)(t);\r\n",
+        ),
+        (
+            "garim-app/src/window/about_view.rs",
+            "self.updates.ask_update(t);\n",
+        ),
+        (
+            "garim-app/src/window/about_view.rs",
+            "UpdateHandle::check(&h, t);\n",
+        ),
+        (
+            "garim-app/src/main.rs",
+            "handle.check(updater::Trigger::Press);\n",
+        ),
+        (
+            "garim-app/src/main.rs",
+            "let s = UpdateSeam::answering(a);\n",
+        ),
+        (
+            "garim-app/src/main.rs",
+            "let s = UpdateSeam::answering_newer(v, d);\n",
+        ),
+        ("garim-app/examples/fake_video.rs", "x(Trigger::Press);\n"),
+    ];
+    for (path, text) in caught {
+        assert_eq!(planted(path, text), 2, "not caught: {path}: {text}");
     }
-    let found: Vec<String> = crate_sources("garim-app")?
-        .into_iter()
-        .filter(|(path, text)| starts_a_check_outside_the_updater(path, text))
-        .map(|(path, _)| path)
-        .collect();
-    assert!(
-        found.is_empty(),
-        "a check started outside the updater: {found:?}"
-    );
+    let skipped = [
+        ("garim-app/src/window/app/tests.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/src/updater/mod.rs",
+            "handle.check(Trigger::Press);\n",
+        ),
+        (
+            "garim-app/examples/fake_video.rs",
+            "UpdateSeam::answering(a)\n",
+        ),
+        (
+            "garim-app/examples/fake_video.rs",
+            "UpdateSeam::answering_newer(v, d)\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "pub fn answering(a: S) -> S {\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "pub fn answering_newer(v: &str, d: &str) -> Option<S> {\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "ask: Box::new(move |trigger| handle.check(trigger)),\n",
+        ),
+    ];
+    for (path, text) in skipped {
+        assert_eq!(planted(path, text), 1, "counted: {path}: {text}");
+    }
+    let found = update_check_starts(&crate_sources("garim-app")?);
+    assert_eq!(found, [format!("{THE_PRESS}: {press}")], "{found:?}");
     Ok(())
 }
 

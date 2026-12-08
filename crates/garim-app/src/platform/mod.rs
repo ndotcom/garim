@@ -398,6 +398,9 @@ pub(crate) enum Address {
     Homepage,
     /// The maker's e-mail address, opened in the mail client.
     Email,
+    /// Garim's newest release on GitHub, opened in the browser from About
+    /// when the update check found a newer version (ADR-0026).
+    Releases,
     /// The system's camera-privacy pane, where the user turns on camera
     /// access for Garim (macOS) or for desktop apps (Windows).
     CameraSettings,
@@ -493,6 +496,7 @@ impl Address {
         match self {
             Address::Homepage => "https://netwalk.me",
             Address::Email => "mailto:sh@netwalk.me",
+            Address::Releases => "https://github.com/ndotcom/garim/releases/latest",
             Address::CameraSettings if cfg!(target_os = "macos") => MACOS_CAMERA_PANE,
             Address::CameraSettings => WINDOWS_CAMERA_PANE,
             Address::CameraExtensionSettings => extension_pane(settings_layout()),
@@ -845,9 +849,10 @@ mod tests {
         }
     }
 
-    const ADDRESSES: [Address; 4] = [
+    const ADDRESSES: [Address; 5] = [
         Address::Homepage,
         Address::Email,
+        Address::Releases,
         Address::CameraSettings,
         Address::CameraExtensionSettings,
     ];
@@ -884,6 +889,14 @@ mod tests {
         use crate::window::about_view::{EMAIL, HOMEPAGE};
         assert_eq!(Address::Homepage.text(), format!("https://{HOMEPAGE}"));
         assert_eq!(Address::Email.text(), format!("mailto:{EMAIL}"));
+        // The newest release under the section shown: GitHub redirects
+        // `/latest` to that release's own page, so no text shown before the
+        // release exists could be the final address.
+        use crate::window::about_view::RELEASES_SHOWN;
+        assert_eq!(
+            Address::Releases.text(),
+            format!("https://{RELEASES_SHOWN}/latest")
+        );
     }
 
     /// Both panes' texts on every host; `text()` gives this build's.
@@ -910,6 +923,7 @@ mod tests {
             let text = address.text();
             let allowed: &[&str] = match address {
                 Address::Homepage | Address::Email => &["https://", "mailto:"],
+                Address::Releases => &["https://"],
                 Address::CameraSettings => &["x-apple.systempreferences:", "ms-settings:"],
                 Address::CameraExtensionSettings => &["x-apple.systempreferences:"],
             };

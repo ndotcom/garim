@@ -15,3 +15,13 @@ about-author-line = 웹사이트와 응용프로그램 개발, 컨설팅을 하�
 about-homepage = 홈페이지
 about-email = 이메일
 about-version = 버전
+
+# The update check (ADR-0026; ui-spec 7.1). The number stands after the
+# sentence: a particle on it would have to change with its last digit.
+about-update-check = 지금 확인
+about-update-sentence = 누르면 GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요.
+about-update-checking = 새 버전을 확인하고 있어요…
+about-update-latest = 최신 버전이에요
+about-update-newer = 새 버전이 나왔어요: { $version } ({ $date })
+about-update-failed = 확인하지 못했어요
+about-update-releases = 릴리스 페이지 열기

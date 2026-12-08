@@ -84,10 +84,11 @@ pub fn rich(text: impl Into<String>, token: &TextToken) -> RichText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{Locale, Strings, TRAY_IDS};
+    use crate::i18n::{Locale, Strings, TRAY_IDS, UPDATE_NEWER_ID};
     use crate::platform::System;
     use crate::start::START_IDS;
     use crate::theme::tokens::TEXT;
+    use crate::updater::Version;
     use crate::view_model::{AppName, Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
     use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
@@ -224,8 +225,14 @@ mod tests {
             SETUP_IDS,
         ];
         for ids in plain {
-            texts.extend(ids.iter().map(|id| (*id, strings.label(id))));
+            let plain_ids = ids.iter().filter(|id| **id != UPDATE_NEWER_ID);
+            texts.extend(plain_ids.map(|id| (*id, strings.label(id))));
         }
+        // About's newer-version sentence, as `Strings::update_newer`
+        // formats it.
+        let version = Version::parse("0.2.0").expect("a version");
+        let newer = strings.update_newer(&version, "2026-12-31");
+        texts.push((UPDATE_NEWER_ID, newer));
         for id in SETTINGS_NAME_IDS {
             for name in ["Desk Cam", "내장 카메라"] {
                 texts.push((*id, strings.with_camera_name(id, name)));
