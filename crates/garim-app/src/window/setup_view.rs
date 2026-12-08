@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use egui::accesskit::Role;
-use egui::epaint::CubicBezierShape;
+use egui::epaint::PathShape;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Color32, CornerRadius, FontSelection, Galley, Painter, Pos2, Rect, Sense, Shape, Stroke,
@@ -101,7 +101,8 @@ pub(crate) struct SetupOutput {
     pub(crate) primary_clicked: bool,
 }
 
-/// The mask's side.
+/// The side of the mask's square place, whose width the glyph's 16 units
+/// span (7.5 points per unit); the glyph's centre is the place's centre.
 const MASK: f32 = 120.0;
 /// The tray glyph's viewBox side; the mask is drawn at `MASK / GLYPH`.
 const GLYPH: f32 = 16.0;
@@ -115,7 +116,8 @@ struct Content {
     /// The button's label; two screens of step 2 and the checking frame
     /// have none.
     button: Option<&'static str>,
-    /// Step 1's visual, the mask; no other screen has one in 0.1.0.
+    /// Whether the mask is drawn above the text: on step 1 and every
+    /// screen of step 2, not in the checking frame.
     mask: bool,
 }
 
@@ -131,13 +133,10 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
         title: Some(title),
         body,
         button,
-        mask: false,
+        mask: true,
     };
     match step {
-        SetupStep::CameraAccess => Content {
-            mask: true,
-            ..screen(ACCESS_TITLE_ID, ACCESS_BODY_ID, Some(ACCESS_BUTTON_ID))
-        },
+        SetupStep::CameraAccess => screen(ACCESS_TITLE_ID, ACCESS_BODY_ID, Some(ACCESS_BUTTON_ID)),
         SetupStep::Checking => Content {
             title: None,
             body: CHECKING_ID,
@@ -166,9 +165,9 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
 
 /// Draws `step` into `ui`, whose whole rect is the block under the top bar
 /// less its side margins: from the top, 24 points down, the progress bar
-/// and the step label when `progress` is given, then the visual (step 1's
-/// mask; an empty place of the same height on every other screen, so the
-/// text does not jump between screens), the headline and the sentence
+/// and the step label when `progress` is given, then the mask (in the
+/// checking frame an empty place of the same height, so the text does not
+/// jump between screens), the headline and the sentence
 /// centred as one column, and the step's button, if it has one, the
 /// block's width at its bottom, 16 points up. Where the path in System
 /// Settings differs, the sentence is `settings`'. Never fails.
@@ -346,39 +345,93 @@ fn brand_button(ui: &Ui, rect: Rect, name: &str, palette: &Palette) -> bool {
     pressed(ui, &response)
 }
 
-/// The tray's solid mask filling `rect`: the outline's four cubics
-/// flattened into one convex polygon (the outline is convex) in
-/// `bg-brand-solid`, then the two eyes and the mouth painted over it in
-/// the block's `bg-layer-default`.
+/// The mask glyph (the tray's solid mask, `assets/tray/mask-solid.svg`),
+/// drawn large in `bg-brand-solid` across `rect`'s width: its body one
+/// convex polygon, its two ear loops stroked along their centrelines. No
+/// image, no texture, no node.
 fn mask(painter: &Painter, rect: Rect, palette: &Palette) {
-    let at = |x: f32, y: f32| rect.min + vec2(x, y) * (rect.width() / GLYPH);
-    let cubics = [
-        [at(8.0, 1.0), at(12.0, 1.0), at(14.0, 3.0), at(14.0, 7.0)],
-        [at(14.0, 7.0), at(14.0, 11.0), at(11.0, 15.0), at(8.0, 15.0)],
-        [at(8.0, 15.0), at(5.0, 15.0), at(2.0, 11.0), at(2.0, 7.0)],
-        [at(2.0, 7.0), at(2.0, 3.0), at(4.0, 1.0), at(8.0, 1.0)],
-    ];
-    let mut outline = Vec::new();
-    for points in cubics {
-        let curve =
-            CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, Stroke::NONE);
-        let flat = curve.flatten(Some(0.1));
-        // Each curve starts where the last ended.
-        outline.extend(flat.into_iter().skip(usize::from(!outline.is_empty())));
-    }
-    outline.pop();
+    let unit = rect.width() / GLYPH;
+    let at = |point: Pos2| rect.min + point.to_vec2() * unit;
     let brand = palette.bg_brand_solid.color32();
-    painter.add(Shape::convex_polygon(outline, brand, Stroke::NONE));
-    let hole = palette.bg_layer_default.color32();
-    for (x, y, w, h) in [
-        (4.0, 6.0, 3.0, 2.0),
-        (9.0, 6.0, 3.0, 2.0),
-        (7.0, 11.0, 2.0, 1.0),
-    ] {
-        let min = at(x, y);
-        let max = at(x + w, y + h);
-        painter.rect_filled(Rect::from_min_max(min, max), 0.0, hole);
+    let body = body_outline().into_iter().map(at).collect();
+    painter.add(Shape::convex_polygon(body, brand, Stroke::NONE));
+    for left in [true, false] {
+        let centreline = loop_centreline(left).into_iter().map(at).collect();
+        let stroke = Stroke::new(LOOP_WIDTH * unit, brand);
+        painter.add(PathShape::line(centreline, stroke));
     }
+}
+
+/// The points each curve of the drawing is flattened to, both ends
+/// included; at 7.5 points per unit the chords stay within a fraction of
+/// a point of the curve.
+const CURVE_POINTS: usize = 10;
+
+/// The y of the nose's control point: the upper slope's line through
+/// (3.9, 4.18) and (7.15, 3.05), extended to x 8. The file's 2.75 lies a
+/// few thousandths of a unit outside that line, so where the slope meets
+/// the nose the outline would turn the other way for a moment; on the
+/// line it turns one way everywhere, as `Shape::convex_polygon` needs,
+/// and the drawing moves by a few hundredths of a point.
+const NOSE_Y: f32 = 3.05 - 0.85 * (4.18 - 3.05) / (7.15 - 3.9);
+/// The chin's control point, the nose's mirrored about y 8.
+const CHIN_Y: f32 = GLYPH - NOSE_Y;
+
+/// The radius of a loop's centreline, midway between the file's outer
+/// arc (2.5) and inner arc (1.5), and the loop's width.
+const LOOP_RADIUS: f32 = 2.0;
+const LOOP_WIDTH: f32 = 1.0;
+
+/// The body's outline in glyph units (16-unit grid), clockwise, its six
+/// quadratic corners flattened and joined by the file's straight edges;
+/// convex.
+fn body_outline() -> Vec<Pos2> {
+    let curves = [
+        [pos2(3.0, 5.5), pos2(3.0, 4.5), pos2(3.9, 4.18)],
+        [pos2(7.15, 3.05), pos2(8.0, NOSE_Y), pos2(8.85, 3.05)],
+        [pos2(12.1, 4.18), pos2(13.0, 4.5), pos2(13.0, 5.5)],
+        [pos2(13.0, 10.5), pos2(13.0, 11.5), pos2(12.1, 11.82)],
+        [pos2(8.85, 12.95), pos2(8.0, CHIN_Y), pos2(7.15, 12.95)],
+        [pos2(3.9, 11.82), pos2(3.0, 11.5), pos2(3.0, 10.5)],
+    ];
+    let mut outline = Vec::with_capacity(curves.len() * CURVE_POINTS);
+    for [start, control, end] in curves {
+        for step in 0..CURVE_POINTS {
+            let t = step as f32 / (CURVE_POINTS - 1) as f32;
+            let point = start.lerp(control, t).lerp(control.lerp(end, t), t);
+            // A repeated point would make a zero turn in the polygon.
+            if outline.last() != Some(&point) {
+                outline.push(point);
+            }
+        }
+    }
+    outline
+}
+
+/// One ear loop's centreline in glyph units: from inside the body at
+/// (4, 5.5) out along the upper arm, round the upper arc, down the
+/// straight piece at x 0.5, round the lower arc and back along the lower
+/// arm to (4, 10.5); the left loop, or its mirror about x 8.
+fn loop_centreline(left: bool) -> Vec<Pos2> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let arc = |centre_y: f32, from: f32, to: f32| {
+        (0..CURVE_POINTS).map(move |step| {
+            let angle = from + (to - from) * step as f32 / (CURVE_POINTS - 1) as f32;
+            pos2(2.5, centre_y) + LOOP_RADIUS * vec2(angle.cos(), angle.sin())
+        })
+    };
+    std::iter::once(pos2(4.0, 5.5))
+        .chain(arc(7.5, -FRAC_PI_2, -PI))
+        .chain(arc(8.5, PI, FRAC_PI_2))
+        .chain(std::iter::once(pos2(4.0, 10.5)))
+        .map(|point| {
+            if left {
+                point
+            } else {
+                pos2(GLYPH - point.x, point.y)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -870,45 +923,149 @@ mod tests {
         assert!(ring_painted(&tree), "no ring with the keyboard's focus");
     }
 
+    /// What a pass painted of the mask: the bounds of each path filled in
+    /// the brand colour (the body), and of each open path stroked in it
+    /// with the stroke's width (the loops).
+    #[derive(Default)]
+    struct Drawing {
+        bodies: Vec<Rect>,
+        loops: Vec<(Rect, f32)>,
+    }
+
+    impl Drawing {
+        /// The bounds of everything the mask painted.
+        fn bounds(&self) -> Rect {
+            let loops = self.loops.iter().map(|(rect, _)| *rect);
+            self.bodies
+                .iter()
+                .copied()
+                .chain(loops)
+                .fold(Rect::NOTHING, |all, rect| all.union(rect))
+        }
+    }
+
+    fn drawing(tree: &Tree) -> Drawing {
+        let brand = tokens::palette(egui::Theme::Light).bg_brand_solid.color32();
+        let mut found = Drawing::default();
+        each_shape(&tree.shapes, &mut |shape| {
+            let Shape::Path(path) = shape else { return };
+            let stroked =
+                matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == brand);
+            if path.fill == brand {
+                found.bodies.push(path.visual_bounding_rect());
+            } else if !path.closed && stroked {
+                let width = path.stroke.width;
+                found.loops.push((path.visual_bounding_rect(), width));
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn the_mask_body_is_convex_and_inside_its_grid() {
+        let outline = body_outline();
+        let count = outline.len();
+        let turns: Vec<f32> = (0..count)
+            .map(|i| {
+                let (a, b, c) = (
+                    outline[i],
+                    outline[(i + 1) % count],
+                    outline[(i + 2) % count],
+                );
+                (b - a).x * (c - b).y - (b - a).y * (c - b).x
+            })
+            .collect();
+        let one_way = turns.iter().all(|turn| *turn > 0.0) || turns.iter().all(|turn| *turn < 0.0);
+        assert!(one_way, "{turns:?}");
+        let bounds = Rect::from_points(&outline);
+        let expected = [3.0, 2.902, 13.0, 13.098];
+        let actual = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 0.01, "{bounds:?}");
+        }
+    }
+
     #[test]
     fn the_mask_is_drawn_with_no_accessibility_node() {
         let strings = english();
         let tree = frame(&themed(), Vec::new(), |ui| {
             block(ui, &strings);
         });
-        let palette = tokens::palette(egui::Theme::Light);
-        let (brand, hole) = (
-            palette.bg_brand_solid.color32(),
-            palette.bg_layer_default.color32(),
-        );
-        let mut outline = None;
-        let mut holes = Vec::new();
+        let drawing = drawing(&tree);
+        assert_eq!(drawing.bodies.len(), 1, "one body");
+        let body = drawing.bodies[0];
+        // The body spans x 3..13 and y 2.902..13.098 of the glyph's 16
+        // units, at 7.5 points each.
+        assert!((body.width() - 75.0).abs() < 1.0, "{body:?}");
+        assert!((body.height() - 76.5).abs() < 1.0, "{body:?}");
+        let widths: Vec<f32> = drawing.loops.iter().map(|(_, width)| *width).collect();
+        assert_eq!(widths, [7.5, 7.5], "two loops one unit wide");
+        let all = drawing.bounds();
+        let background = tokens::palette(egui::Theme::Light)
+            .bg_layer_default
+            .color32();
         each_shape(&tree.shapes, &mut |shape| match shape {
-            Shape::Path(path) if path.fill == brand => outline = Some(path.visual_bounding_rect()),
-            Shape::Rect(rect) if rect.fill == hole => holes.push(rect.rect),
+            Shape::Rect(rect) if rect.fill == background => {
+                assert!(!all.intersects(rect.rect), "a hole in the mask: {rect:?}");
+            }
+            Shape::Mesh(_) => panic!("an image is painted"),
             _ => {}
         });
-        let outline = outline.expect("no mask outline");
-        // The glyph's outline spans 12 x 14 of its 16, at 7.5 points each.
-        assert!((outline.width() - 90.0).abs() < 1.0, "{outline:?}");
-        assert!((outline.height() - 105.0).abs() < 1.0, "{outline:?}");
-        let inside: Vec<_> = holes
-            .iter()
-            .filter(|rect| outline.contains_rect(**rect))
-            .collect();
-        assert_eq!(inside.len(), 3, "two eyes and a mouth: {holes:?}");
-        let mut meshes = 0;
-        each_shape(&tree.shapes, &mut |shape| {
-            meshes += usize::from(matches!(shape, Shape::Mesh(_)));
-        });
-        assert_eq!(meshes, 0, "no image is painted");
         for node in &tree.nodes {
             let rect = bounds(node);
-            assert!(
-                !outline.contains_rect(rect),
-                "a node inside the mask: {node:?}"
-            );
+            assert!(!all.contains_rect(rect), "a node inside the mask: {node:?}");
             assert_ne!(node.role(), Role::Image);
+        }
+    }
+
+    #[test]
+    fn the_mask_is_drawn_on_step_1_and_every_driver_screen_and_not_while_checking() {
+        let strings = english();
+        for (step, progress, layout, _) in every_screen() {
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                showing(ui, &strings, (step, progress, layout));
+            });
+            let drawing = drawing(&tree);
+            let expected = usize::from(step != SetupStep::Checking);
+            let case = format!("{step:?} {progress:?} {layout:?}");
+            assert_eq!(drawing.bodies.len(), expected, "{case}");
+            assert_eq!(drawing.loops.len(), 2 * expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_drawing_sits_between_the_progress_bar_and_the_headline() {
+        let window =
+            Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
+        for system in [System::Macos, System::Windows, System::Linux] {
+            for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+                let strings = Strings::for_system(locale, system);
+                for (step, progress, layout, [title, ..]) in every_screen() {
+                    let Some(title) = title else { continue };
+                    let tree = frame(&themed(), Vec::new(), |ui| {
+                        crate::window::app::paint_setup(
+                            ui,
+                            system,
+                            &strings,
+                            (step, progress, layout),
+                        );
+                    });
+                    let case = format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?}");
+                    let upper = match progress {
+                        Some((reached, _)) => {
+                            let label = if reached <= 1 { STEP_1_ID } else { STEP_2_ID };
+                            bounds(node(&tree, &strings, label)).bottom()
+                        }
+                        None => size::TOPBAR,
+                    };
+                    let lower = bounds(node(&tree, &strings, title)).top();
+                    let drawn = drawing(&tree).bounds();
+                    assert!(drawn.is_positive(), "{case}: no drawing");
+                    assert!(window.contains_rect(drawn), "{case}: {drawn:?}");
+                    assert!(drawn.top() >= upper, "{case}: {drawn:?} under {upper}");
+                    assert!(drawn.bottom() <= lower, "{case}: {drawn:?} over {lower}");
+                }
+            }
         }
     }
 }
