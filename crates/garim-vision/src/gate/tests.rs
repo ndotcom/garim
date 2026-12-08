@@ -22,7 +22,7 @@ use proptest::prelude::*;
 
 use super::{
     EYE_START, FM_KEEP, FM_START, LEFT_EYE, MOUTH_LEFT, MOUTH_RIGHT, Measures, N_FLOOR, N_START,
-    NOSE_TIP, RIGHT_EYE, Readiness, SCORE_MIN, YAW_KEEP, YAW_START, eye_distances,
+    NOSE_TIP, RIGHT_EYE, Readiness, SCORE_MIN, SCORE_START, YAW_KEEP, YAW_START, eye_distances,
     five_point_error, mask_ready, verdict, yaw_against_ray,
 };
 use crate::face_pose;
@@ -693,12 +693,19 @@ fn not_ready_without_a_detection() {
 }
 
 #[test]
-fn not_ready_below_the_score() {
+fn the_score_has_a_keep_and_a_start_bound() {
     let (points, face) = face_of_sixty();
     let at = |score| ready_of(&points, &retracked(&face, score, face.observation()));
-    assert_eq!(at(SCORE_MIN), READY, "at the score");
-    assert_eq!(at(SCORE_MIN.next_down()), NOT_READY, "just below");
+    assert_eq!(at(SCORE_START), READY, "at the start score");
+    assert_eq!(at(SCORE_START.next_down()), KEEP_ONLY, "just below it");
+    assert_eq!(at(SCORE_MIN), KEEP_ONLY, "at the keep score");
+    assert_eq!(at(SCORE_MIN.next_down()), NOT_READY, "just below it");
     assert_eq!(at(0.0), NOT_READY);
+}
+
+#[test]
+fn start_score_is_above_keep_score() {
+    const { assert!(SCORE_START > SCORE_MIN) };
 }
 
 /// A non-finite depth on a point the five-point error does not read
