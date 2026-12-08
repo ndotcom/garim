@@ -460,6 +460,10 @@ Test-Case 'the_windows_names_used_are_listed' {
     $used = Get-UsedWindowsNames @('KERNEL32.dll', 'onnxruntime.dll', 'API-MS-WIN-CRT-HEAP-L1-1-0.dll', 'unknown.dll')
     Assert-Equal 'kernel32.dll,api-ms-win-crt-heap-l1-1-0.dll' ($used -join ',') 'used names'
     Assert-Equal '' ((Get-UsedWindowsNames @('onnxruntime.dll')) -join ',') 'none used'
+    $network = @('KERNEL32.dll', 'CRYPT32.dll')
+    Assert-Equal 'kernel32.dll,crypt32.dll' ((Get-UsedWindowsNames $network -Rule 'host') -join ',') 'a host lists its network names'
+    Assert-Equal 'kernel32.dll' ((Get-UsedWindowsNames $network -Rule 'filter') -join ',') 'a filter does not'
+    Assert-Equal 'kernel32.dll' ((Get-UsedWindowsNames $network) -join ',') 'no rule, as before'
 }
 
 Test-Case 'onnxruntime_may_import_only_the_installed_runtime' {
@@ -474,11 +478,16 @@ Test-Case 'an_unlisted_api_set_fails' {
     Assert-Equal 'api-ms-win-core-winrt-l1-1-0.dll' ((Get-ImportOffenders $imports @() 'filter') -join ',') 'filter offenders'
 }
 
-Test-Case 'a_networking_import_fails' {
-    $imports = @('KERNEL32.dll', 'WS2_32.dll', 'USER32.dll')
-    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @('onnxruntime.dll') 'host') -join ',') 'host offenders'
-    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @() 'onnxruntime') -join ',') 'onnxruntime offenders'
-    Assert-Equal 'WS2_32.dll' ((Get-ImportOffenders $imports @() 'filter') -join ',') 'filter offenders'
+Test-Case 'only_the_host_may_import_the_updaters_network_dlls' {
+    $network = @('crypt32.dll', 'bcrypt.dll', 'ws2_32.dll', 'CRYPT32.DLL', 'BCRYPT.DLL', 'WS2_32.dll')
+    $imports = @('KERNEL32.dll') + $network + @('USER32.dll')
+    Assert-Equal '' ((Get-ImportOffenders $imports @('onnxruntime.dll') 'host') -join ',') 'host offenders'
+    $all = $network -join ','
+    Assert-Equal $all ((Get-ImportOffenders $imports @() 'onnxruntime') -join ',') 'onnxruntime offenders'
+    Assert-Equal $all ((Get-ImportOffenders $imports @() 'filter') -join ',') 'filter offenders'
+    foreach ($other in @('winhttp.dll', 'wininet.dll', 'dnsapi.dll', 'iphlpapi.dll', 'mswsock.dll', 'secur32.dll', 'ncrypt.dll')) {
+        Assert-Equal $other ((Get-ImportOffenders @('KERNEL32.dll', $other) @('onnxruntime.dll') 'host') -join ',') "host offender $other"
+    }
 }
 
 Test-Case 'a_filter_importing_the_runtime_fails' {
