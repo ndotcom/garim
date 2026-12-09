@@ -1,26 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The filter starts the host (ADR-0012 item 2, ADR-0021 "Starting the
-// host"): once per streaming run that finds no readers table, as a detached
-// process. The creation of the process runs off the streaming thread, as a
-// thread-pool work item, and never in a COM call. The decision runs on the
-// streaming thread, once per run and only after the pacing gap allowed it:
-// the token's facts (the shell window's process among them; the first such
-// read loads user32 on that thread and makes it a GUI thread), one registry
-// read and one allocation of the request.
+// The step by which the filter would start the host (ADR-0012 item 2,
+// ADR-0021 "Starting the host"): once per streaming run that finds no
+// readers table, as a detached process. The creation of the process would
+// run off the streaming thread, as a thread-pool work item, and never in a
+// COM call. The decision would run on the streaming thread, once per run
+// and only after the pacing gap allowed it: the token's facts (the shell
+// window's process among them; the first such read loads user32 on that
+// thread and makes it a GUI thread), one registry read and one allocation
+// of the request.
 //
 // What decides, in order: one start per kStartGapMs per process (one word
 // shared by every filter of the process, as launchd spawns a job at most
 // once per ThrottleInterval, 10 s, launchd.plist(5)); then the consumer's
 // own token, row by row (first_refusal); then the host's path, a REG_SZ
 // value under HKLM in the 64-bit view whose names the generated header
-// holds, naming a file on a fixed local disk. No value, no start: the value is
-// the switch, and only the installer writes it. A refusal starts nothing and
+// holds, naming a file on a fixed local disk. A refusal starts nothing and
 // the placeholder says "Garim is not running".
 //
+// No product code calls this step until the conditions ADR-0019 lists
+// hold; from then on both a call and the value are needed for a start.
+// The call is absent, not behind a build option or a run-time switch: a
+// run-time switch is something outside the build that can turn a start
+// on, and an option nobody builds with would be code no compiler checks.
+// The step is merged with its tests ahead of its caller, as LLVM's
+// policy lets secondary changes land ahead of the major change they
+// prepare (llvm/docs/DeveloperPolicy.md, "Incremental Development",
+// L566-613 at 3c6d1fb1; that sentence at L590-593), against the Linux
+// kernel's advice to make new code active at once
+// (Documentation/process/5.Posting.rst L123-129 at b83b037f). LLVM's own
+// default for a new pass not yet active is a flag that is off by default
+// (the same file, L1080-1095); that is the build option or switch not
+// taken here, for the reason above.
+//
 // Every target is a parameter (registry root, key, the facts, the drive
-// type, the submitter), so tests call the same code the product does; the
-// product's one call site is Filter::stream, through product_start_step.
+// type, the submitter), so the tests call the same code a caller would.
 #pragma once
 
 #include <windows.h>

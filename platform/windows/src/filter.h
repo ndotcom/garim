@@ -29,8 +29,8 @@
 //   streaming thread beats the record on every wake-up: once per frame
 //   tick, and on every slice of at most GARIM_HOST_BEAT_PERIOD_MS of its
 //   wait for the next tick, so at least every 250 ms plus the time one
-//   delivery takes. After the tick's beat it starts the host when the run
-//   wants it (host_start.h), never holding a lock across that step.
+//   delivery takes. A beat records when the run wants the host; nothing
+//   in the filter starts it (host_start.h says why).
 // - Every method is noexcept; nothing inside can throw (allocation is
 //   new (std::nothrow), no STL containers on COM paths).
 #pragma once
@@ -191,7 +191,6 @@ private:
   bool wait_until(HANDLE timer, int64_t deadline, int64_t frequency,
                   int64_t slice, uint64_t run) noexcept;
   HRESULT deliver(Stream &stream, uint64_t index) noexcept;
-  void start_host_if_wanted(uint64_t generation, uint64_t gap_ticks) noexcept;
   void stamp(IMediaSample *sample, Stream &stream) noexcept;
   bool stop_requested() const noexcept;
 

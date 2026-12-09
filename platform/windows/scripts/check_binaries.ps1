@@ -9,12 +9,21 @@
 # control-flow guard, dynamic base and NX, and the x64 DLL CET
 # compatibility. Every DLL that ships (x86, x64, Arm64X) must state
 # Garim's identity and version in its version resource; the ARM64 tree's
-# DLL, only the native half of the Arm64X image, states none. Exit 1 on
-# any failure, 2 when no DLL was found.
+# DLL, only the native half of the Arm64X image, states none. No DLL may
+# import a function that starts a process (Get-FilterImportProblems in
+# package.ps1: the filter does not start the host), and each must list at
+# least one kernel32.dll function. The control: every start_job_helper.exe
+# under build/*/Release, which links the same objects and calls the start
+# step, must list a function that starts a process (Get-ProcessStartImports,
+# the rule's own test), and at least one must exist; the first one's
+# kernel32.dll functions are printed as read, so the log shows the reader
+# at work. Exit 1 on any failure, 2 when no DLL was found.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 # package.ps1's functions, in a module of their own so that its parameters
-# and variables stay out of this script; Get-WorkspaceVersion is used.
+# and variables stay out of this script; Get-WorkspaceVersion,
+# Get-ImportedFunctions, Get-FilterImportProblems and Get-ProcessStartImports
+# are used.
 Import-Module (New-Module -Name GarimPackage -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList (Join-Path $PSScriptRoot 'package.ps1')) -Force
 $workspace = Get-WorkspaceVersion ([IO.Path]::GetFullPath((Join-Path $root '..\..\Cargo.toml')))
 # The sign is built from its code point: this file is ASCII.
@@ -81,11 +90,41 @@ foreach ($dll in $dlls) {
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($dll.FullName)
     Write-Output "  version: '$($info.FileDescription)' $($info.FileVersion) ($($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart))"
     $problems += @(Get-VersionProblems $dll)
+    $functions = @(Get-ImportedFunctions $dumpbin $dll.FullName)
+    $importProblems = @(Get-FilterImportProblems $functions)
+    if ($importProblems.Count -eq 0) { Write-Output "  imports: $($functions.Count) functions, none that starts a process" }
+    $problems += $importProblems
     if ($problems) {
         $failed = $true
         $problems | ForEach-Object { Write-Output "  FAILED: $_" }
     } else {
         Write-Output '  ok'
+    }
+}
+# The control: a reader that cannot see a process start in the helper would
+# not see one in a filter either. build/arm64ec has no helper (that tree
+# builds no tests); its image is checked by the rule above alone.
+$helpers = @(Get-ChildItem -Path (Join-Path $root 'build') -Recurse -Filter 'start_job_helper.exe' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq 'Release' })
+if ($helpers.Count -eq 0) {
+    $failed = $true
+    Write-Output 'control: no start_job_helper.exe under build/*/Release'
+    Write-Output '  FAILED: the import rule has no control'
+}
+$first = $true
+foreach ($helper in $helpers) {
+    $functions = @(Get-ImportedFunctions $dumpbin $helper.FullName)
+    Write-Output "control $($helper.Directory.Parent.Name)\$($helper.Name): $($functions.Count) functions"
+    if ($first) {
+        Write-Output "  kernel32.dll functions as read: $(@($functions | Where-Object { $_.StartsWith('kernel32.dll!', [StringComparison]::Ordinal) }) -join ', ')"
+        $first = $false
+    }
+    $starts = @(Get-ProcessStartImports $functions)
+    if ($starts.Count -eq 0) {
+        $failed = $true
+        Write-Output '  FAILED: no function that starts a process listed'
+    } else {
+        Write-Output "  ok: $($starts -join ', ')"
     }
 }
 if ($failed) { exit 1 }
