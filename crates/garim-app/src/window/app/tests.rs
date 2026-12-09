@@ -8134,6 +8134,49 @@ fn one_face_unread() -> (Reading, Arc<AtomicBool>) {
     (run, asked)
 }
 
+/// The product's default style (Mask, its hold on) with a face in view and
+/// a landmarker that cannot be built, as with a missing model: once the
+/// covered picture has said so for longer than the strip's show delay,
+/// the window says masks are unavailable. Time is stepped through the
+/// passes' own instants; a frame is delivered before each, so the picture
+/// never stands still.
+#[test]
+fn the_window_shows_masks_unavailable_for_a_face_under_the_default_style() {
+    let asked = Arc::new(AtomicBool::new(false));
+    let found = Found::OneFace {
+        landmarker_asked: Arc::clone(&asked),
+    };
+    let mut run = reading_finding(settings(), ReaderCount::Known(0), false, found);
+    drawn_covered(&mut run);
+    let unavailable = run.app.strings.label("state-strip-mask-unavailable");
+    let start = Instant::now();
+    let mut tree = pass_at(&run.ctx, &mut run.app, start);
+    for step in 1..=5 {
+        let before = run
+            .app
+            .keeper
+            .view()
+            .status
+            .map_or(0, |s| s.composed_frames);
+        assert!(delivered_if_open(&run), "the loop's camera closed");
+        let _ = run.app.keeper.wait_for_view(
+            |view| {
+                view.status
+                    .as_ref()
+                    .is_some_and(|s| s.composed_frames > before)
+            },
+            100,
+        );
+        tree = pass_at(
+            &run.ctx,
+            &mut run.app,
+            start + Duration::from_millis(300 * step),
+        );
+    }
+    assert!(tree.texts().contains(&unavailable), "{:?}", tree.texts());
+    assert!(asked.load(Ordering::SeqCst), "no landmarker was asked for");
+}
+
 /// [`one_face_unread`] with the guide pending and saving to `path`.
 fn guided_covered(path: Option<std::path::PathBuf>) -> Reading {
     guided(one_face_unread().0, path)

@@ -5173,6 +5173,9 @@ fn a_missing_landmark_model_sends_neutral_once_then_blurs_every_face() {
     hinted_start(&mut harness);
     hinted_neutral(&mut harness, 1, time_of(1));
     hinted_covered(&mut harness, 2..=8, MaskHint::Unavailable);
+    for n in 2..=8 {
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
     assert_eq!(builds.load(Ordering::SeqCst), 1);
 }
 
@@ -5291,6 +5294,51 @@ fn leaving_the_mask_style_during_a_stand_sends_a_live_frame_next() {
     let sent = harness.send(n, time_of(n));
     assert!(covered(&sent, n, rect), "{sent:?}");
     assert!(!harness.cover.stand_requested(n));
+}
+
+/// 마지막 화면에서 멈추기 under the default style (Mask, its hold on). The
+/// hold keeps every live `Covered` and `Holding` frame (`garim-render`'s
+/// `FrameCover::keep`), and the freeze may send only a kept frame whose
+/// regions were all detected (`Kept::for_freeze`). The `Holding` frames
+/// of the grace period are kept last, so when the face is lost the freeze
+/// has no frame it may send and the solid cover goes out, reported as the
+/// whole-frame cover (ADR-0004's amendment names this a known cost). No
+/// frame shows the camera's face.
+#[test]
+fn the_freeze_under_the_default_style_sends_the_kept_frame_or_the_solid_cover_never_a_bare_face() {
+    let settings = garim_app::settings::UserSettings {
+        face_lost: garim_app::settings::FaceLost::Freeze,
+        ..garim_app::settings::UserSettings::default()
+    }
+    .pipeline(false);
+    assert!(settings.render.mask_hold && settings.render.keep_covered);
+    let colour = settings.render.colour;
+    let mut harness = Setup {
+        detect: script(face_then_nobody),
+        settings,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=4 {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+    // Inside the policy's grace period (500 ms): held, its region blurred.
+    for (n, millis) in [(5, time_of(4) + 200), (6, time_of(4) + 400)] {
+        let sent = harness.send(n, millis);
+        assert_eq!(sent.policy, PolicyOutput::Holding, "frame {n}: {sent:?}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
+    }
+    // Past it: no frame the freeze may send, so the solid cover.
+    let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    for (n, millis) in [(7, time_of(4) + 2_000), (8, time_of(4) + 2_100)] {
+        let sent = harness.send(n, millis);
+        assert_eq!(sent.policy, solid, "frame {n}: {sent:?}");
+        assert!(filled(&sent, whole_frame(), colour), "frame {n}");
+        assert_eq!(bare_pixels(&sent, n, whole_frame()), 0, "frame {n}");
+    }
 }
 
 #[test]

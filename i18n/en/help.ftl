@@ -31,7 +31,7 @@ help-blurred-2 = What is shown when no face is found can be changed in Settings,
 # draft (help): not yet confirmed by the maintainer
 help-mask-blur-title = One face is blurred, or the picture stops for a moment
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-1 = With the Mask style, Garim blurs a face until it can place the mask. If a mask can no longer be trusted, it may send the last picture for a moment.
+help-mask-blur-1 = With the Mask style, Garim blurs a face until it can place the mask. If a mask can no longer be trusted, it may send an earlier picture for a few seconds.
 # draft (help): not yet confirmed by the maintainer
 help-mask-blur-2 = If masks can't be used at all, faces stay blurred. Choose another style and then "Mask" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.
 # draft (help): not yet confirmed by the maintainer
