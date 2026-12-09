@@ -1386,6 +1386,48 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
+    /// Camera access not asked yet, the gate held from its making, and the
+    /// driver saying after it that the camera system may be made (its
+    /// launch step ended and the extension in place): the keeper's next
+    /// `readers()` makes the source, once, and asks the system for
+    /// nothing. The setup guide's Garim Camera step relies on this: the
+    /// source, and with it the reader watch, is made without waiting for
+    /// camera access.
+    #[test]
+    fn readers_after_the_launch_step_makes_the_source_once_and_asks_no_access() {
+        use crate::keeper::LoopSource;
+        let refused = StageError {
+            stage: Stage::Output,
+            recovery: Recovery::Fatal,
+        };
+        let (handle, control) = garim_vcam::fake::driver_setup();
+        control.set_may_open(false);
+        control.set_in_place(false);
+        let capture = garim_capture::fake::FakeCapture::new();
+        let script = capture.access();
+        script.set(Access::Pending);
+        let made = Arc::new(AtomicUsize::new(0));
+        let (counter, for_make) = (Arc::clone(&made), capture.clone());
+        let make = move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let no_camera = move |_| Err::<garim_vcam::fake::FakeCamera, _>(refused);
+            Source::from_parts(for_make, Err(refused), Err(refused), no_camera)
+        };
+        let held = Source::from_parts(capture, Err(refused), Err(refused), ());
+        let gate = super::Gate::from_parts(handle, false, held.access_handle(), make, |_, _| {});
+        assert_eq!(made.load(Ordering::SeqCst), 0, "made while held");
+        assert!(gate.readers().is_none());
+        assert_eq!(made.load(Ordering::SeqCst), 0, "readers made it while held");
+        control.end_step();
+        control.set_in_place(true);
+        control.set_may_open(true);
+        let _ = gate.readers();
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        let _ = gate.readers();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "made again");
+        assert_eq!(script.requests(), 0, "camera access was asked");
+    }
+
     /// The keeper's test of the same name, over this file: no log call here
     /// formats a device, a choice or a list. The marker is built with
     /// `concat!` so this test's own text is not read as a call.

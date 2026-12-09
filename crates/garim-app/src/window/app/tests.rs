@@ -8783,7 +8783,8 @@ fn the_guide_reaches_the_window_from_the_settings_file() {
     }
 }
 
-// Step 1 of the setup view: camera access behind a button.
+// The camera access step of the setup view, on a system without the Garim
+// Camera step.
 
 use crate::window::controls::CONTROLS_IDS;
 
@@ -8848,7 +8849,9 @@ impl ScriptedAccess {
 
 /// An app on `system` on a [`NoCamera`] source whose starts fail with
 /// `kind`, its camera access `script`'s with the wake wired as `run` wires
-/// it; the source's start count.
+/// it; the source's start count. Its driver setup is not applicable: it
+/// models a system without the Garim Camera step, where camera access is
+/// the only step.
 fn stepped_with(
     system: System,
     ctx: &egui::Context,
@@ -8865,7 +8868,7 @@ fn stepped(ctx: &egui::Context, script: &ScriptedAccess) -> (App, Arc<AtomicU64>
     stepped_with(System::Macos, ctx, CaptureErrorKind::Other, script)
 }
 
-/// Whether `tree` draws step 1 (its headline).
+/// Whether `tree` draws the access step (its headline).
 fn shows_step(app: &App, tree: &Tree) -> bool {
     tree.texts().contains(&app.strings.label(STEP_TITLE))
 }
@@ -8890,7 +8893,7 @@ fn setup_needed(app: &App) -> Option<(Glyph, String)> {
 }
 
 #[test]
-fn a_pending_access_draws_step_1_and_neither_preview_nor_controls() {
+fn a_pending_access_draws_the_access_step_and_neither_preview_nor_controls() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, _) = stepped(&ctx, &script);
@@ -8903,7 +8906,7 @@ fn a_pending_access_draws_step_1_and_neither_preview_nor_controls() {
 }
 
 #[test]
-fn step_1_asks_the_keeper_for_no_loop_and_no_start_is_made() {
+fn the_access_step_asks_the_keeper_for_no_loop_and_no_start_is_made() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, starts) = stepped(&ctx, &script);
@@ -8940,7 +8943,7 @@ fn pressing_get_started_asks_for_access_once_and_starts_no_loop() {
 }
 
 #[test]
-fn step_1_stays_while_the_answer_is_pending() {
+fn the_access_step_stays_while_the_answer_is_pending() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, starts) = stepped(&ctx, &script);
@@ -9319,7 +9322,7 @@ fn a_wake_whose_read_still_says_pending_reads_again_on_the_next_pass() {
 /// opened from the step, lists no camera (`LoopSource::cameras` lists only
 /// while the status reads granted), and nothing is asked.
 #[test]
-fn the_settings_screen_from_step_1_lists_no_cameras() {
+fn the_settings_screen_from_the_access_step_lists_no_cameras() {
     let ctx = themed();
     let (mut app, script, _) = on_the_real_handle(&ctx);
     let tree = pass_of(&ctx, &mut app);
@@ -9487,7 +9490,7 @@ fn a_grant_while_on_settings_brings_the_main_view_on_back() {
     assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
 }
 
-// Step 2 of the setup view: Garim Camera, behind the driver's setup.
+// The Garim Camera step of the setup view, behind the driver's setup.
 
 use garim_vcam::fake::{FakeDriverSetup, driver_setup as fake_driver_setup};
 use garim_vcam::{DriverSetup, SetupFailure};
@@ -9562,13 +9565,13 @@ fn focused_logic(ctx: &egui::Context, app: &mut App, focused: Option<bool>) {
 }
 
 #[test]
-fn granted_access_with_an_unlisted_camera_goes_to_step_2_without_a_start() {
+fn granted_access_with_an_unlisted_camera_goes_to_the_garim_camera_step_without_a_start() {
     let ctx = themed();
     let (mut app, _, starts) = driven(&ctx, DriverSetup::NotRequested, UNLISTED);
     for _ in 0..5 {
         let tree = passes(&ctx, &mut app, 1);
         assert!(shows_id(&app, &tree, INSTALL_TITLE));
-        assert!(shows_id(&app, &tree, "setup-progress-2"));
+        assert!(shows_id(&app, &tree, "setup-progress-1"));
         assert!(!shows_main(&app, &tree));
         assert!(!app.wanted(Some(true)));
     }
@@ -9733,7 +9736,7 @@ fn the_failed_button_requests_again_and_opens_settings_when_approval_is_awaited(
 }
 
 #[test]
-fn the_quit_button_in_step_2_quits_with_no_reader_known() {
+fn the_quit_button_in_the_garim_camera_step_quits_with_no_reader_known() {
     let screens = [
         (DriverSetup::ApprovedNotVisible, RESTART_GARIM_TITLE),
         (
@@ -9769,10 +9772,10 @@ fn refresh_is_called_on_showing_and_on_regained_focus_only() {
     assert_eq!(control.refreshes(), 2, "regained focus");
     focused_pass(&ctx, &mut app, Some(true));
     assert_eq!(control.refreshes(), 2);
-    // Checking after step 2 is the same kind: no refresh.
+    // Checking after the Garim Camera step is the same kind: no refresh.
     control.set(DriverSetup::Unknown, UNLISTED);
     focused_pass(&ctx, &mut app, Some(true));
-    assert_eq!(control.refreshes(), 2, "step 2 to checking");
+    assert_eq!(control.refreshes(), 2, "the Garim Camera step to checking");
     // The main view never refreshes, whatever the focus does.
     control.set(DriverSetup::Approved, LISTED);
     for focused in [Some(false), Some(true), None, Some(true)] {
@@ -9855,7 +9858,7 @@ fn approval_while_unlisted_keeps_a_step_and_starts_no_loop() {
 }
 
 #[test]
-fn a_reader_known_during_step_2_still_starts_a_loop() {
+fn a_reader_known_during_the_garim_camera_step_still_starts_a_loop() {
     let ctx = themed();
     let (mut app, count) = demanding_app();
     tray_on(&mut app);
@@ -9865,10 +9868,10 @@ fn a_reader_known_during_step_2_still_starts_a_loop() {
 }
 
 /// A test-only route: the fake turns the camera unlisted with a step to
-/// take after it was listed, which stands for a window that enters step 2
-/// while a loop of its own runs.
+/// take after it was listed, which stands for a window that enters the
+/// Garim Camera step while a loop of its own runs.
 #[test]
-fn entering_step_2_from_a_running_main_view_ends_the_demand_in_that_pass() {
+fn entering_the_garim_camera_step_from_a_running_main_view_ends_the_demand_in_that_pass() {
     let ctx = themed();
     let (mut app, control, starts) = driven(&ctx, DriverSetup::Approved, LISTED);
     pass_of(&ctx, &mut app);
@@ -9877,8 +9880,9 @@ fn entering_step_2_from_a_running_main_view_ends_the_demand_in_that_pass() {
     let tree = pass_of(&ctx, &mut app);
     assert!(shows_id(&app, &tree, INSTALL_TITLE));
     control.set(DriverSetup::Approved, LISTED);
-    // Only an end of the demand re-arms the failed start, as in step 1's
-    // test of the same name.
+    // Only an end of the demand re-arms the failed start, as in the
+    // access step's test of the same kind
+    // (`entering_the_step_from_a_running_main_view_ends_the_demand_in_that_pass`).
     assert!(app.keeper.wait_for_turn(GUARD));
     pass_of(&ctx, &mut app);
     assert_eq!(settle(&app, &starts, 2), 2);
@@ -9916,22 +9920,19 @@ fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
     }
 }
 
-/// The first install, both seams scripted: no start before the main view.
+/// The first install, both seams scripted: Garim Camera first, camera
+/// access second, and no start before the main view.
 #[test]
-fn step_1_then_step_2_then_the_main_view() {
+fn the_extension_step_then_the_access_step_then_the_main_view() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, starts) = stepped(&ctx, &script);
     let control = driver_on(&ctx, &mut app, DriverSetup::NotRequested, UNLISTED);
     let asked = opener_on(&mut app);
     let tree = pass_of(&ctx, &mut app);
-    assert!(shows_step(&app, &tree));
-    assert!(shows_id(&app, &tree, "setup-progress-1"));
-    press_get_started(&ctx, &mut app);
-    script.answer(Access::Granted);
-    let tree = passes(&ctx, &mut app, 2);
     assert!(shows_id(&app, &tree, INSTALL_TITLE));
-    assert!(shows_id(&app, &tree, "setup-progress-2"));
+    assert!(shows_id(&app, &tree, "setup-progress-1"));
+    assert!(!shows_step(&app, &tree));
     press_step(&ctx, &mut app, OPEN_SETTINGS);
     assert_eq!(control.requests(), 1);
     control.set(DriverSetup::AwaitingApproval, UNLISTED);
@@ -9941,13 +9942,108 @@ fn step_1_then_step_2_then_the_main_view() {
     control.set(DriverSetup::Unknown, UNLISTED);
     let tree = passes(&ctx, &mut app, 3);
     assert!(shows_id(&app, &tree, CHECKING));
-    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the main view");
+    assert_eq!(script.requests.get(), 0, "access asked before Garim Camera");
     control.set(DriverSetup::Approved, LISTED);
     let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(shows_id(&app, &tree, "setup-progress-2"));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the main view");
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests.get(), 1);
+    script.answer(Access::Granted);
+    let tree = passes(&ctx, &mut app, 2);
     assert!(shows_main(&app, &tree));
     assert_eq!(settle(&app, &starts, 1), 1);
     passes(&ctx, &mut app, 5);
     assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+/// Garim Camera's step is reached while camera access has not been asked:
+/// nothing on the way waits for it. In the product the keeper asks the
+/// source for readers on every turn, whatever the access; the gate makes
+/// the source once the driver says the camera system may be made; making
+/// it creates
+/// the reader watch, whose first look runs by itself and sets "listed";
+/// nothing on that path waits for camera access. Here the fake driver's
+/// facts change with no input to the window, and its wake asks for the
+/// pass that draws the step.
+#[test]
+fn the_extension_step_is_reached_with_access_not_asked() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let control = driver_on(&ctx, &mut app, DriverSetup::Unknown, None);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, CHECKING));
+    assert!(!shows_step(&app, &tree));
+    let seen = repaints(&ctx);
+    control.set(DriverSetup::NotRequested, UNLISTED);
+    assert!(asked(&seen, Duration::ZERO), "no repaint asked for");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, INSTALL_TITLE));
+    assert!(shows_id(&app, &tree, "setup-progress-1"));
+    assert!(!app.wanted(Some(true)));
+    control.set(DriverSetup::Approved, LISTED);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(shows_id(&app, &tree, "setup-progress-2"));
+    assert_eq!(script.requests.get(), 0);
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests.get(), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the main view");
+    script.answer(Access::Granted);
+    let tree = passes(&ctx, &mut app, 2);
+    assert!(shows_main(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
+}
+
+/// A refused access does not hide the Garim Camera step: it is drawn as
+/// step 1, the permission panel waits for the main view after it, and no
+/// loop is asked for meanwhile.
+#[test]
+fn a_refused_access_draws_the_garim_camera_step_and_asks_for_no_loop() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Refused);
+    let (mut app, starts) =
+        stepped_with(System::Macos, &ctx, CaptureErrorKind::Permission, &script);
+    driver_on(&ctx, &mut app, DriverSetup::NotRequested, UNLISTED);
+    let panel = app.strings.label("state-panel-permission-title");
+    for _ in 0..5 {
+        let tree = passes(&ctx, &mut app, 1);
+        assert!(shows_id(&app, &tree, INSTALL_TITLE));
+        assert!(shows_id(&app, &tree, "setup-progress-1"));
+        assert!(!tree.texts().contains(&panel), "the permission panel");
+        assert!(!app.wanted(Some(true)));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+/// Access pending and Garim Camera never looked for: once the wait runs
+/// out, the access step is drawn, without progress (step 1 was never seen
+/// done), and nothing is started.
+#[test]
+fn a_pending_access_whose_wait_runs_out_draws_the_access_step_without_progress() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    driver_on(&ctx, &mut app, DriverSetup::Unknown, None);
+    let begun = Instant::now();
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, CHECKING));
+    logic_at(
+        &ctx,
+        &mut app,
+        Some(true),
+        begun + UNSETTLED_LIMIT + Duration::from_secs(1),
+    );
+    for _ in 0..3 {
+        let tree = passes(&ctx, &mut app, 1);
+        assert!(shows_step(&app, &tree));
+        assert!(!shows_id(&app, &tree, "setup-progress-1"));
+        assert!(!shows_id(&app, &tree, "setup-progress-2"));
+        assert!(!app.wanted(Some(true)));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
 }
 
 /// [`run`] gives the window the driver setup its parts carry, after
@@ -9984,17 +10080,18 @@ fn a_camera_never_listed_leaves_checking_after_its_bound_and_shows_the_start_err
     let ctx = themed();
     let (mut app, starts) = counted(System::Macos);
     let (handle, control) = fake_driver_setup();
+    control.set_may_open(false);
     app.driver = DriverSetupSeam::of(handle);
-    // Before the launch step has ended the clock does not run.
+    // While the camera system may not open the clock does not run.
     let tree = pass_of(&ctx, &mut app);
     assert!(shows_id(&app, &tree, CHECKING));
     logic_at(&ctx, &mut app, Some(true), later());
     let tree = pass_of(&ctx, &mut app);
     assert!(
         shows_id(&app, &tree, CHECKING),
-        "the clock ran before the step ended"
+        "the clock ran under a held gate"
     );
-    control.end_step();
+    control.set_may_open(true);
     let begun = Instant::now();
     pass_of(&ctx, &mut app);
     logic_at(&ctx, &mut app, Some(true), begun + Duration::from_secs(29));
@@ -10168,12 +10265,24 @@ fn hiding_the_window_forgets_the_open() {
     assert!(asked.borrow().is_empty());
 }
 
+/// Gives `app` the fake driver setup as [`driver_on`] does, with the
+/// camera system held back (`may_open` false); the control.
+fn held_on(
+    ctx: &egui::Context,
+    app: &mut App,
+    state: DriverSetup,
+    listed: Option<bool>,
+) -> FakeDriverSetup {
+    let control = driver_on(ctx, app, state, listed);
+    control.set_may_open(false);
+    control
+}
+
 #[test]
-fn a_list_asked_before_the_launch_step_ended_is_asked_again_once() {
+fn the_cameras_are_listed_again_when_the_gate_opens_under_settings() {
     let ctx = themed();
     let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
-    let (handle, control) = fake_driver_setup();
-    app.driver = DriverSetupSeam::of(handle);
+    let control = held_on(&ctx, &mut app, DriverSetup::Unknown, None);
     app.set_screen(&ctx, Screen::Settings);
     passes(&ctx, &mut app, 3);
     let lists = || seen.lists.load(Ordering::SeqCst);
@@ -10182,19 +10291,361 @@ fn a_list_asked_before_the_launch_step_ended_is_asked_again_once() {
         .wait_for_view(|view| view.cameras_listed == 1, 100);
     assert!(first.is_some(), "no listing on entering Settings");
     assert_eq!(lists(), 1);
-    control.end_step();
+    control.set_may_open(true);
     passes(&ctx, &mut app, 1);
     let again = app
         .keeper
         .wait_for_view(|view| view.cameras_listed == 2, 100);
-    assert!(again.is_some(), "not asked again when the step ended");
+    assert!(again.is_some(), "not asked again when the gate opened");
     passes(&ctx, &mut app, 5);
     assert_eq!(lists(), 2, "asked more than once");
 }
 
+#[test]
+fn settings_shows_no_camera_group_under_a_held_gate() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let control = held_on(&ctx, &mut app, DriverSetup::NotRequested, None);
+    let group = app.strings.label("settings-camera");
+    let tree = settings_listed(&ctx, &mut app);
+    assert!(
+        !tree.texts().contains(&group),
+        "the group under a held gate"
+    );
+    control.set_may_open(true);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed >= 2, 100);
+    assert!(listed.is_some(), "no listing once the gate opened");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.texts().contains(&group), "no group once listed");
+}
+
+/// A listing made while the camera system was held back is not the one
+/// the group shows once it may open: a chosen camera would read "not
+/// connected" from it.
+#[test]
+fn no_listing_made_under_a_held_gate_is_shown_after_it_opens() {
+    let ctx = themed();
+    let stored = chosen_camera("z", "Gone");
+    let (mut app, _) = cams_app(TWO.to_vec(), stored.clone(), None);
+    let control = held_on(&ctx, &mut app, DriverSetup::NotRequested, UNLISTED);
+    settings_listed(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, INSTALL_TITLE));
+    control.set(DriverSetup::Finding, None);
+    control.set_may_open(true);
+    pass_of(&ctx, &mut app);
+    assert!(
+        !app.cameras.group_shown(&stored),
+        "a listing made under the held gate is shown"
+    );
+    settings_listed(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed >= 2, 100);
+    assert!(listed.is_some(), "no listing since the gate opened");
+    let tree = pass_of(&ctx, &mut app);
+    let absent = app
+        .strings
+        .with_camera_name("settings-camera-absent", "Gone");
+    assert!(tree.texts().contains(&absent), "no group from the new list");
+}
+
+/// A start that fails after the gate opened asks for a list when none was
+/// made since, even if one was made while the gate was held.
+#[test]
+fn a_failed_start_after_the_gate_opened_asks_for_a_list() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let control = held_on(&ctx, &mut app, DriverSetup::NotRequested, UNLISTED);
+    settings_listed(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Main);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.keeper.view().cameras_listed, 1, "the premise");
+    control.set(DriverSetup::Approved, LISTED);
+    control.set_may_open(true);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_main(&app, &tree));
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    passes(&ctx, &mut app, 2);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed == 2, 100);
+    assert!(listed.is_some(), "no list asked after the failed start");
+}
+
+/// Held on Install past the unsettled limit, then the gate opens with the
+/// camera not looked for yet: checking, no main view, no start; and no
+/// time was on the clock while the gate was held.
+#[test]
+fn the_unsettled_limit_does_not_run_under_a_held_gate() {
+    let ctx = themed();
+    let (mut app, control, starts) = driven(&ctx, DriverSetup::NotRequested, None);
+    control.set_may_open(false);
+    let begun = Instant::now();
+    let tree = pass_at(&ctx, &mut app, begun);
+    assert!(shows_id(&app, &tree, INSTALL_TITLE));
+    let held = begun + UNSETTLED_LIMIT + Duration::from_secs(1);
+    let tree = pass_at(&ctx, &mut app, held);
+    assert!(shows_id(&app, &tree, INSTALL_TITLE));
+    assert_eq!(app.unsettled_since, None, "the clock ran under a held gate");
+    assert!(!app.unsettled_long);
+    control.set(DriverSetup::Unknown, None);
+    control.set_may_open(true);
+    let tree = pass_at(&ctx, &mut app, held + Duration::from_millis(100));
+    assert!(shows_id(&app, &tree, CHECKING));
+    assert!(!shows_main(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_unsettled_limit_runs_once_the_gate_is_open() {
+    let ctx = themed();
+    let (mut app, _, starts) = driven(&ctx, DriverSetup::Unknown, None);
+    let begun = Instant::now();
+    pass_at(&ctx, &mut app, begun);
+    let tree = pass_at(
+        &ctx,
+        &mut app,
+        begun + UNSETTLED_LIMIT + Duration::from_secs(1),
+    );
+    assert!(shows_main(&app, &tree), "past the limit");
+    assert_eq!(settle(&app, &starts, 1), 1);
+}
+
+const FINDING_TITLE: &str = "setup-finding-title";
+
+/// A first install: a long wait on Install under a held gate leaves no
+/// time on the clock, so the finding frame is drawn when the gate opens.
+#[test]
+fn a_long_wait_on_install_does_not_skip_finding() {
+    let ctx = themed();
+    let (mut app, control, starts) = driven(&ctx, DriverSetup::NotRequested, None);
+    control.set_may_open(false);
+    let begun = Instant::now();
+    pass_at(&ctx, &mut app, begun);
+    let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(31));
+    assert!(shows_id(&app, &tree, INSTALL_TITLE));
+    control.set(DriverSetup::Finding, None);
+    control.set_may_open(true);
+    let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(32));
+    assert!(shows_id(&app, &tree, FINDING_TITLE));
+    assert!(!shows_main(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn finding_is_kept_through_confirm_and_settle() {
+    let ctx = themed();
+    let (mut app, _, starts) = driven(&ctx, DriverSetup::Finding, None);
+    let begun = Instant::now();
+    let tree = pass_at(&ctx, &mut app, begun);
+    assert!(shows_id(&app, &tree, FINDING_TITLE));
+    assert!(shows_id(&app, &tree, "setup-progress-1"));
+    let tree = pass_at(
+        &ctx,
+        &mut app,
+        begun + FINDING_LIMIT - Duration::from_secs(1),
+    );
+    assert!(
+        shows_id(&app, &tree, FINDING_TITLE),
+        "left before its limit"
+    );
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn finding_gives_way_after_its_limit() {
+    for listed in [None, UNLISTED] {
+        let ctx = themed();
+        let (mut app, _, starts) = driven(&ctx, DriverSetup::Finding, listed);
+        let begun = Instant::now();
+        pass_at(&ctx, &mut app, begun);
+        let past = begun + FINDING_LIMIT + Duration::from_secs(1);
+        let tree = pass_at(&ctx, &mut app, past);
+        assert!(shows_main(&app, &tree), "{listed:?}");
+        assert_eq!(settle(&app, &starts, 1), 1, "{listed:?}");
+        passes(&ctx, &mut app, 3);
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "{listed:?}: one start");
+        // Access pending: the access step, not the main view.
+        let script = ScriptedAccess::new(Access::Pending);
+        let (mut app, starts) = stepped(&ctx, &script);
+        driver_on(&ctx, &mut app, DriverSetup::Finding, listed);
+        pass_at(&ctx, &mut app, begun);
+        let tree = pass_at(&ctx, &mut app, past);
+        assert!(shows_step(&app, &tree), "{listed:?}");
+        assert!(app.keeper.wait_for_turn(GUARD));
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "{listed:?}");
+    }
+}
+
+/// The clock starts again when the state turns to `Finding`: time spent
+/// unsettled before, even past the unsettled limit, does not shorten it.
+#[test]
+fn time_unsettled_before_finding_does_not_count_against_it() {
+    let ctx = themed();
+    let (mut app, control, _) = driven(&ctx, DriverSetup::Unknown, None);
+    let begun = Instant::now();
+    pass_at(&ctx, &mut app, begun);
+    let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(29));
+    assert!(shows_id(&app, &tree, CHECKING));
+    control.set(DriverSetup::Finding, None);
+    let turned = begun + Duration::from_secs(30);
+    let tree = pass_at(&ctx, &mut app, turned);
+    assert!(shows_id(&app, &tree, FINDING_TITLE));
+    let tree = pass_at(
+        &ctx,
+        &mut app,
+        turned + FINDING_LIMIT - Duration::from_secs(1),
+    );
+    assert!(
+        shows_id(&app, &tree, FINDING_TITLE),
+        "the earlier wait counted"
+    );
+    // Past the unsettled limit already, on the main view: Finding is drawn.
+    let (mut app, control, _) = driven(&ctx, DriverSetup::Unknown, UNLISTED);
+    pass_at(&ctx, &mut app, begun);
+    let long = begun + UNSETTLED_LIMIT + Duration::from_secs(1);
+    let tree = pass_at(&ctx, &mut app, long);
+    assert!(shows_main(&app, &tree));
+    assert!(app.unsettled_long, "the premise");
+    control.set(DriverSetup::Finding, UNLISTED);
+    let tree = pass_at(&ctx, &mut app, long + Duration::from_secs(1));
+    assert!(shows_id(&app, &tree, FINDING_TITLE));
+}
+
+/// The clock starts again when the state leaves `Finding`: time spent on
+/// the finding frame does not shorten the checking frame's wait.
+#[test]
+fn leaving_finding_starts_the_clock_again() {
+    let ctx = themed();
+    let (mut app, control, starts) = driven(&ctx, DriverSetup::Finding, UNLISTED);
+    let begun = Instant::now();
+    pass_at(&ctx, &mut app, begun);
+    let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(40));
+    assert!(shows_id(&app, &tree, FINDING_TITLE));
+    control.set(DriverSetup::Unknown, UNLISTED);
+    let left = begun + Duration::from_secs(41);
+    let tree = pass_at(&ctx, &mut app, left);
+    assert!(
+        shows_id(&app, &tree, CHECKING),
+        "the time on Finding counted"
+    );
+    let tree = pass_at(
+        &ctx,
+        &mut app,
+        left + UNSETTLED_LIMIT - Duration::from_secs(1),
+    );
+    assert!(shows_id(&app, &tree, CHECKING), "left before its limit");
+    assert!(!shows_main(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+/// The refreshes counted from a baseline taken after the first drawn pass
+/// at `begun`, over logic-only passes at 4.9 s, 5 s and 10 s; `prepare`
+/// sets the window up after that pass.
+fn rereads_over_ten_seconds(
+    held: bool,
+    state: DriverSetup,
+    listed: Option<bool>,
+    prepare: impl FnOnce(&egui::Context, &mut App),
+) -> [usize; 3] {
+    let ctx = themed();
+    let (mut app, control, _) = driven(&ctx, state, listed);
+    control.set_may_open(!held);
+    let begun = Instant::now();
+    pass_at(&ctx, &mut app, begun);
+    prepare(&ctx, &mut app);
+    let base = control.refreshes();
+    [4900, 5000, 10_000].map(|millis| {
+        logic_at(
+            &ctx,
+            &mut app,
+            Some(true),
+            begun + Duration::from_millis(millis),
+        );
+        control.refreshes() - base
+    })
+}
+
+#[test]
+fn a_held_gate_is_read_again_every_five_seconds_while_a_setup_frame_shows() {
+    let install = (DriverSetup::NotRequested, UNLISTED);
+    let shown = rereads_over_ten_seconds(true, install.0, install.1, |_, _| {});
+    assert_eq!(shown, [0, 1, 2], "a setup frame under a held gate");
+    let open = rereads_over_ten_seconds(false, install.0, install.1, |_, _| {});
+    assert_eq!(open, [0, 0, 0], "the gate open");
+    let listed = (DriverSetup::Approved, LISTED);
+    let main = rereads_over_ten_seconds(true, listed.0, listed.1, |_, _| {});
+    assert_eq!(main, [0, 0, 0], "no setup frame");
+    let settings = rereads_over_ten_seconds(true, install.0, install.1, |ctx, app| {
+        app.set_screen(ctx, Screen::Settings);
+    });
+    assert_eq!(settings, [0, 0, 0], "on Settings");
+    let hidden = rereads_over_ten_seconds(true, install.0, install.1, |ctx, app| {
+        tray_on(app);
+        logic(ctx, app, Some(true), true);
+        assert!(app.hidden, "the premise");
+    });
+    assert_eq!(hidden, [0, 0, 0], "hidden");
+}
+
+#[test]
+fn the_unreadable_screens_button_reads_again_and_requests_nothing() {
+    let ctx = themed();
+    let unreadable = DriverSetup::Failed(SetupFailure::StateUnreadable);
+    let (mut app, control, _) = driven(&ctx, unreadable, UNLISTED);
+    let asked = opener_on(&mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, "setup-unreadable-title"));
+    let before = control.refreshes();
+    press_step(&ctx, &mut app, TRY_AGAIN);
+    assert_eq!(control.refreshes(), before + 1);
+    assert_eq!(control.requests(), 0);
+    assert!(app.open_after_request.is_none());
+    assert!(asked.borrow().is_empty());
+}
+
+/// [`DriverSetupSeam::of`] reads the driver's facts in one snapshot, so
+/// its state, `listed` and `may_open` agree. Read by lines, so LF and
+/// CRLF alike.
+#[test]
+fn the_seam_reads_the_driver_in_one_snapshot() {
+    for ending in ["\n", "\r\n"] {
+        let text = include_str!("../app.rs")
+            .replace("\r\n", "\n")
+            .replace('\n', ending);
+        let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains("pub fn of(handle: DriverSetupHandle) -> DriverSetupSeam"))
+            .expect("DriverSetupSeam::of");
+        let length = lines[start..]
+            .iter()
+            .position(|l| *l == "    }")
+            .expect("its end");
+        let body = &lines[start..start + length];
+        let count = |call: &str| body.iter().filter(|l| l.contains(call)).count();
+        assert_eq!(count(".snapshot()"), 1, "{body:?}");
+        for call in [".state()", ".camera_listed()", ".launch_step_ended()"] {
+            assert_eq!(count(call), 0, "{call}");
+        }
+    }
+}
+
 // The top bar's lower edge.
 
-/// A drawn pass on `system` of the main view, of setup step 1 and of
+/// A drawn pass on `system` of the main view, of the access step and of
 /// Settings, by name; each checked to be the view it is named for.
 fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
     let ctx = themed();
@@ -10205,7 +10656,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
     let (mut step_app, _) = stepped_with(system, &ctx, CaptureErrorKind::Other, &script);
     let step = pass_of(&ctx, &mut step_app);
     let is_step = shows_step(&step_app, &step) && !shows_main(&step_app, &step);
-    assert!(is_step, "setup: not setup step 1");
+    assert!(is_step, "setup: not the access step");
     let strings = Strings::for_system(Locale::En, system);
     // As `sub_tree`, on `system`, but on the same context as the passes
     // above.
