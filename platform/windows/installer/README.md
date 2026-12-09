@@ -388,18 +388,28 @@ product name, the size and the SHA-256, and exits 0 when both hold, 1
 otherwise. The runtime minimum compiled in is ONNX Runtime's
 (`-OnnxRuntime` or `GARIM_INSTALLER_ORT_DIR`), as in the shipped Setup;
 without it the mode says so and uses 14.40, and then cannot see an ONNX
-Runtime built with a toolset newer than Microsoft's current package. A
-weekly run of the two modes on each architecture applies Setup's rule to
-the package Microsoft serves that day: a refusal there means Setup would
-refuse Microsoft's own download for a user without the runtime (a new
-signer's name, product name, size or packaging), before any user meets it.
-The full run starts the mode once on the cached package, so the mode's
-compile and its whole path run in every pull request on the x64 runner.
-The mode needs an elevated shell, Inno Setup, and a test machine with no
-Garim installed: it refuses a machine with Garim and never removes it. It
-starts only the test Setup, which installs nothing; the package itself is
-never started. It removes `HKLM\SOFTWARE\GarimTest` before, between and
-after its two runs.
+Runtime built with a toolset newer than Microsoft's current package. The
+two modes are for a run that downloads the package Microsoft serves at
+that address and applies Setup's rule to it: a refusal there means Setup
+would refuse Microsoft's own download for a user without the runtime (a
+new signer's name, product name, size or packaging). The full run starts
+`-Only RuntimeAddress` on each runner it runs on and requires its one
+line; it
+starts `-Only RuntimeRule` once on the cached package, and requires the
+rule's lines from both of its runs, so that mode's compile and its whole
+path run in every run of the installer tests on the x64 runner, when its
+image holds a cached package of this architecture (the ARM runner has none
+and skips that row). CI runs these scripts under PowerShell 7; they are
+written for Windows PowerShell 5.1 as well, which CI does not run.
+`-Only RuntimeRule` needs an elevated shell, Inno Setup, and a test machine
+with no Garim installed: it refuses a machine with Garim and never removes
+it. It starts only the test Setup, which installs nothing; the package
+itself is never started. It removes `HKLM\SOFTWARE\GarimTest` before,
+between and after its two runs. Its work directory, `-OutDir`, keeps the
+test build of Setup made from stand-in files (`runtime-rule`) and Setup's
+logs (`logs`, which hold local paths) until it is removed; and if Setup is
+killed at its time limit, its run directory `Garim Setup <16 hex digits>`
+in Program Files (a copy of the package) may stay.
 
 ## When another program holds Garim's files
 

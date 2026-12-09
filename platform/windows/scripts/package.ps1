@@ -640,7 +640,10 @@ function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [st
 # arm64 only. Read as text, so anything else is an error, never a guess: a
 # block of another shape (another condition, an #elif, a nested directive,
 # no #else or #endif), an assignment outside it, a branch with none or two,
-# an address not on aka.ms. Directives count only at the start of a line,
+# an address not on aka.ms, an address with anything but letters, digits
+# and . _ / - after https://aka.ms/ (such as {#...}, which the preprocessor
+# would expand in the compiled Setup and the text does not show). Directives
+# count only at the start of a line,
 # as garim.iss writes them. Lines that merely name RuntimeAddress (its uses
 # in the code) are not assignments. Returns one string. The installer's
 # tests print it for a check of the package that address serves today.
@@ -691,6 +694,9 @@ function Get-RuntimeAddress([string]$IssPath, [string]$Arch) {
         if ($addresses.Count -ne 1) { throw "the $key branch of the RuntimeAddress block (${name}:$($open + 1)) assigns it $($addresses.Count) times, not once" }
         if (-not $addresses[0].StartsWith('https://aka.ms/', [StringComparison]::Ordinal)) {
             throw "the $key address '$($addresses[0])' does not begin with https://aka.ms/"
+        }
+        if ($addresses[0] -cnotmatch '^https://aka\.ms/[A-Za-z0-9._/-]+$') {
+            throw "the $key address '$($addresses[0])' holds characters other than letters, digits and . _ / - after https://aka.ms/"
         }
     }
     return $found[$Arch][0]

@@ -29,13 +29,14 @@
 #   define.
 # -Only RuntimeAddress prints one line, "garim-runtime-address: <address>":
 #   the address installer\garim.iss fetches Microsoft's C++ runtime package
-#   from on -Arch. It changes nothing.
+#   from on -Arch. It changes nothing on the machine but its work directory
+#   (-OutDir, created as by every mode).
 # -Only RuntimeRule applies Setup's rule for Microsoft's package to the file
 #   -RuntimePackage names: a test Setup compiled from stand-in files must
 #   accept it, and must refuse it by the signer's name when another name is
-#   expected. Microsoft's address serves whatever version is current, so
-#   this is how a check of today's package sees what Setup would do with
-#   it. The runtime minimum compiled in is onnxruntime.dll's (-OnnxRuntime
+#   expected. Microsoft's address serves whatever version is current; the
+#   mode is for a run that downloads that package and applies Setup's rule
+#   to it. The runtime minimum compiled in is onnxruntime.dll's (-OnnxRuntime
 #   or $env:GARIM_INSTALLER_ORT_DIR), else 14.40, which is not the shipped
 #   Setup's. It needs an elevated shell and a machine with no Garim (it
 #   refuses otherwise and never removes one), starts the test Setup twice,
@@ -967,7 +968,7 @@ function Test-RuntimePackage([string]$Package, [string]$WorkDir, $RuntimeMin) {
         throw 'this needs an elevated shell: Setup writes HKLM and runs as an administrator'
     }
     try { Assert-State Absent } catch {
-        throw "run this on a machine without Garim: it is a test machine's check ($($_.Exception.Message))"
+        throw "the machine is not in the state this check needs (no Garim installed; it never resets a machine): $($_.Exception.Message)"
     }
     try {
         # A value left by an interrupted run would be read as a hook.
@@ -2259,14 +2260,18 @@ function Invoke-FullRun {
     # above already apply the rule to this file; this one is for what they
     # do not: the mode compiles its test Setup from stand-in files with the
     # test hooks, which nothing else does, and it is run end to end (its
-    # arguments, its no-Garim precondition, its exit code), as the weekly
-    # check of the package Microsoft serves runs it. So none of the three
+    # arguments, its no-Garim precondition, its exit code), as a run that
+    # downloads the package Microsoft serves at that address and applies
+    # Setup's rule to it would run it; a refusal there means Setup would
+    # refuse Microsoft's own download for a user. So none of the three
     # is a duplicate of the others. It is started as a process of its own,
     # not called: a function called from here could read this function's
     # variables ($test, $required, $newest) and pass where the mode alone
     # would fail. Its own -OutDir keeps its numbered logs from overwriting
     # this run's; its lines are printed with a prefix, which also keeps its
-    # ::group:: lines from closing this row's group.
+    # ::group:: lines from closing this row's group. Besides its exit code
+    # the row requires the rule's own lines from both of the mode's runs,
+    # so a mode that ended 0 without applying the rule fails it.
     if (-not $newest) {
         Skip-Test 'the_runtime_rule_mode_checks_the_cached_package' $noCached
     } else {
@@ -2282,7 +2287,29 @@ function Invoke-FullRun {
             $ErrorActionPreference = 'Stop'
             foreach ($line in $output) { Say "  mode: $line" }
             if ($exit -ne 0) { throw "the RuntimeRule mode exited $exit" }
+            foreach ($pattern in 'garim-runtime-identity: ok$',
+                'garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$') {
+                if (@($output | Where-Object { $_ -match $pattern }).Count -eq 0) { throw "the RuntimeRule mode printed no line matching '$pattern'" }
+            }
         }
+    }
+
+    # The -Only RuntimeAddress mode, on both runners (it needs no package):
+    # its output is exactly one line, the address garim.iss names for this
+    # architecture after the prefix a workflow would read it by. Started as a
+    # process of its own, as the row above starts its mode.
+    Invoke-Test 'the_runtime_address_mode_prints_one_line' -NoReset {
+        $expected = "garim-runtime-address: $(Get-RuntimeAddress $Iss $Arch)"
+        # The child's errors arrive on standard error, which must not stop
+        # this script before they are printed.
+        $ErrorActionPreference = 'Continue'
+        $out = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $PSCommandPath -Arch $Arch `
+                -Only RuntimeAddress -OutDir (Join-Path $OutDir 'runtime-address-mode') 2>&1 | ForEach-Object { "$_" })
+        $exit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        foreach ($line in $out) { Say "  mode: $line" }
+        if ($exit -ne 0) { throw "the RuntimeAddress mode exited $exit" }
+        if ($out.Count -ne 1 -or $out[0] -cne $expected) { throw "the RuntimeAddress mode printed $($out.Count) line(s), not exactly '$expected'" }
     }
 
     # A redistributable of another architecture, Microsoft's and new enough:

@@ -1446,6 +1446,26 @@ Test-Case 'the_runtime_address_is_read_by_architecture' {
     $indented = Copy-Lines $real
     $indented[$elseAt] = '  #else'
     Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'indented' $indented) 'x64' } 'does not start its line'
+    # A preprocessor expression in the address: the compiled Setup would
+    # fetch what it expands to, which the text does not show. The address
+    # is joined so that the gating tests' scanner does not read its start
+    # as an address of its own.
+    $expression = Copy-Lines $real
+    $expression[$at[0]] = "  RuntimeAddress = '" + 'https:' + "//aka.ms/{#Path}';"
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'expression' $expression) 'x64' } 'arm64 address .* holds characters other than'
+    # A nested condition in the arm64 branch: around its assignment, and
+    # after it.
+    $nested = Copy-Lines $real
+    $nested.Insert($at[0] + 1, '#endif')
+    $nested.Insert($at[0], '#ifdef X')
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'nested-around' $nested) 'arm64' } 'opens with ''#ifdef X'''
+    $nested = Copy-Lines $real
+    $nested.Insert($at[0] + 1, '#endif')
+    $nested.Insert($at[0] + 1, '#ifdef X')
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'nested-after' $nested) 'arm64' } '''#ifdef X'' in the RuntimeAddress block'
+    $above = Copy-Lines $real
+    $above.Insert($open, "RuntimeAddress = 'https://aka.ms/vc14/vc_redist.x64.exe';")
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'above' $above) 'x64' } 'assigned outside the'
 }
 
 Test-Case 'the_runtime_installer_is_started_with_exec_from_the_run_directory' {
