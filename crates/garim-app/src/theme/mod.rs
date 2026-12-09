@@ -7,6 +7,8 @@
 //! uses the fallback theme its opener passes to [`apply`]. Widgets take
 //! Garim's own colours from [`tokens::palette`]`(ctx.theme())` each pass.
 
+#[cfg(test)]
+pub(crate) mod contrast;
 pub mod fonts;
 pub mod tokens;
 

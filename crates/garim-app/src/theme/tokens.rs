@@ -77,7 +77,7 @@ palette! {
     fg_brand, "fg-brand", rgb(0xff6600), rgb(0xff6600);
     bg_brand_solid_pressed, "bg-brand-solid-pressed", rgb(0xe14d00), rgb(0xff9e65);
     fg_on_brand_solid, "fg-on-brand-solid", rgb(0xffffff), rgb(0xffffff);
-    bg_positive_solid, "bg-positive-solid", rgb(0x079171), rgb(0x117956);
+    bg_positive_solid, "bg-positive-solid", rgb(0x068669), rgb(0x117956);
     fg_on_positive_solid, "fg-on-positive-solid", rgb(0xffffff), rgb(0xffffff);
     bg_warning_solid, "bg-warning-solid", rgb(0xfbdc65), rgb(0xdab156);
     fg_on_warning_solid, "fg-on-warning-solid", rgba(0x000000d0), rgba(0x000000d0);
@@ -88,14 +88,14 @@ palette! {
     fg_neutral_subtle, "fg-neutral-subtle", rgb(0x868b94), rgb(0xb0b3ba);
     fg_neutral_inverted, "fg-neutral-inverted", rgb(0xffffff), rgb(0x16171b);
     fg_disabled, "fg-disabled", rgb(0xd1d3d8), rgb(0x5b606a);
-    fg_positive, "fg-positive", rgb(0x079171), rgb(0x22b27f);
+    fg_positive, "fg-positive", rgb(0x068669), rgb(0x22b27f);
     fg_positive_contrast, "fg-positive-contrast", rgb(0x075445), rgb(0x93e5c0);
     fg_warning_contrast, "fg-warning-contrast", rgb(0x4f3e1f), rgb(0xe5d49b);
     fg_critical, "fg-critical", rgb(0xfa342c), rgb(0xff6e60);
     stroke_neutral_muted, "stroke-neutral-muted", rgba(0x00000010), rgba(0xffffff17);
     stroke_neutral_weak, "stroke-neutral-weak", rgba(0x000f3323), rgba(0xd0deff46);
     stroke_neutral_contrast, "stroke-neutral-contrast", rgb(0x1a1c20), rgb(0xf3f4f5);
-    stroke_focus_ring, "stroke-focus-ring", rgb(0x5e98fe), rgb(0x1e82eb);
+    stroke_focus_ring, "stroke-focus-ring", rgb(0x578ceb), rgb(0x1e82eb);
     palette_gray_00, "palette-gray-00", rgb(0xffffff), rgb(0x000000);
     palette_gray_300, "palette-gray-300", rgb(0xeeeff1), rgb(0x2b2e35);
     palette_gray_400, "palette-gray-400", rgb(0xdcdee3), rgb(0x393d46);
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn color32_reads_rgba_in_that_order() {
         use egui::Color32;
-        let focus = Color32::from_rgb(0x5e, 0x98, 0xfe);
+        let focus = Color32::from_rgb(0x57, 0x8c, 0xeb);
         assert_eq!(LIGHT.stroke_focus_ring.color32(), focus);
         let warning = LIGHT.fg_on_warning_solid.color32();
         assert_eq!(warning, Color32::from_rgba_unmultiplied(0, 0, 0, 0xd0));

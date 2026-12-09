@@ -15,7 +15,8 @@ use crate::updater::{FailureKind, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{
-    Tree, bounds, click, each_shape, frame, frame_high, key, painted_texts, themed,
+    Tree, bounds, click, code_above_the_test_module, each_shape, frame, frame_high, key, names,
+    painted_texts, themed,
 };
 use crate::window::tray::recording::{Record, Recording};
 use egui::accesskit::{Live, Node, NodeId, Role};
@@ -7942,23 +7943,6 @@ fn a_click_maps_over_the_items_drawn_in_that_pass_when_a_new_list_lands() {
     assert_eq!(app.saved.camera, chosen_camera("b", "Room"));
 }
 
-/// The text of `source` above its test module: the lines before the first
-/// `#[cfg(test)]` that a `mod tests` follows (a test-only item elsewhere,
-/// such as a `#[cfg(test)]` constant, does not end the scan). Read by
-/// lines, so a checkout with CRLF line ends reads the same.
-fn code_above_the_test_module(source: &str) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let module = (0..lines.len()).find(|&at| {
-        lines[at].trim() == "#[cfg(test)]"
-            && lines[at + 1..]
-                .iter()
-                .map(|line| line.trim())
-                .find(|line| !line.is_empty())
-                .is_some_and(|next| next.starts_with("mod tests"))
-    });
-    lines[..module.unwrap_or(lines.len())].join("\n")
-}
-
 /// Every log call in `code`, from its macro to its closing `);`: each
 /// `tracing::` macro, and, when the file imports from `tracing`, each of
 /// the level macros called without the prefix.
@@ -7981,13 +7965,6 @@ fn log_calls(code: &str) -> Vec<&str> {
         }
     }
     calls
-}
-
-/// Whether `word` appears in `text` as a whole identifier.
-fn names(text: &str, word: &str) -> bool {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices(word)
-        .any(|(at, _)| !text[..at].ends_with(ident) && !text[at + word.len()..].starts_with(ident))
 }
 
 /// Read from the source text, so it catches what is written in a log call
