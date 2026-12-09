@@ -51,7 +51,10 @@ and both macOS shapes; the spike only picks between them.
    its window was opened, it stays. One instance runs per user. The "start
    at login" row of ui-spec 7 becomes "keep Garim in the tray", default off.
    - Windows (DirectShow): the filter starts the host as a detached
-     process (akvirtualcamera starts its service this way). B2 measures
+     process (akvirtualcamera starts its service this way). [pending:
+     #619] [2026-12-09 (#619): the shipped filter does not start the
+     host today: the call that may start it is absent until the
+     conditions of ADR-0019's note are complete (ADR-0021).] B2 measures
      job objects, elevated and sandboxed readers and antivirus first.
    - macOS, first shape: the extension posts a system-wide notification
      when its reader count leaves zero and a per-user launch agent
@@ -270,7 +273,10 @@ when the user starts it. The other systems are unchanged.
 ## Note, 2026-12-02: the Windows filter's start
 
 ADR-0021's amendment "the filter starts the host" is the Windows form of
-item 2. It names the readers that start nothing (session 0, below medium
+item 2. [pending: #619] [2026-12-09 (#619): the shipped filter does not
+start the host today: the call that may start it is absent until the
+conditions of ADR-0019's note are complete (ADR-0021). (Entered by the
+coordinator; wording to be reviewed by the maintainer.)] It names the readers that start nothing (session 0, below medium
 integrity, an AppContainer, another user than the session's, an elevated
 or restricted token, registry virtualization) and the one rule under "the
 first reader starts the host" that item 2 did not have: a streaming run

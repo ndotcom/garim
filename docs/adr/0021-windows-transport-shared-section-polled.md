@@ -797,6 +797,15 @@ here. A reader's graph starting a real host has not been run.
   and the argument `GARIM_STARTED_BY_CAMERA_ARGUMENT`); no byte of the
   layout changes, and the layout's tests are unchanged. Until an installer
   writes the value the filter starts nothing: the value is the switch.
+  [pending: #619] [Changed 2026-12-09 (#619): the shipped filter does not
+  call the start step: a reader's run only records that it wants the host.
+  The call returns with the change that completes the conditions of
+  ADR-0019's note; from then on both that call and the value are needed
+  for a start. What the absent call ends in every program reading Garim
+  Camera, once per streaming run: the process token opened, user32 loaded
+  and the streaming thread made a GUI thread by the look at the shell's
+  window, the shell's process and token opened, and a read of the value.
+  (Entered by the coordinator; wording to be reviewed by the maintainer.)]
   Precedents: 7-Zip's installer (`ip7z/7zip@d3296e39`,
   `C/Util/7zipInstall/7zipInstall.c` L61, L97-108) and Git for Windows
   (`git-for-windows/build-extra@90357eb9`, `installer/install.iss` L158)
