@@ -838,7 +838,8 @@ The wording is to be reviewed by the maintainer.
   uses "in place", not the last read, so a lagging read does not publish
   "awaiting approval". A first install's "needs approval" answer (it
   arrived while no switched-on copy was known) is dropped when a read
-  shows a copy switched on, and the request stays alive for its
+  shows a copy switched on and no entry of that read still awaits
+  approval, and the request stays alive for its
   completion; an update's (it arrived while a copy was on) is not
   dropped. After three failed reads the state is
   `Failed(StateUnreadable)` even when older entries are still held.
