@@ -136,8 +136,13 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
         D::AfterRestart => S::RestartMac,
         D::Failed(SetupFailure::NotInstalledBundle) => S::MoveToApplications,
         D::Failed(SetupFailure::BlockedByPolicy) => S::Blocked,
-        D::Failed(SetupFailure::InvalidBundle | SetupFailure::Other) => S::Failed,
+        // Placeholder until the window's own frame for this state lands on this branch.
+        D::Failed(
+            SetupFailure::InvalidBundle | SetupFailure::Other | SetupFailure::StateUnreadable,
+        ) => S::Failed,
         D::Unknown => return after_step.then_some(SetupStep::Checking),
+        // Placeholder until the window's own frame for this state lands on this branch.
+        D::Finding => return after_step.then_some(SetupStep::Checking),
         D::Approved | D::NotApplicable => return None,
     };
     Some(SetupStep::Driver(screen))
@@ -5509,7 +5514,7 @@ mod tests {
     const ACCESSES: [Access; 3] = [Access::Granted, Access::Pending, Access::Refused];
     const LISTED: [Option<bool>; 3] = [None, Some(false), Some(true)];
 
-    fn driver_states() -> [DriverSetup; 11] {
+    fn driver_states() -> [DriverSetup; 13] {
         [
             DriverSetup::NotApplicable,
             DriverSetup::Unknown,
@@ -5522,6 +5527,10 @@ mod tests {
             DriverSetup::Failed(SetupFailure::BlockedByPolicy),
             DriverSetup::Failed(SetupFailure::InvalidBundle),
             DriverSetup::Failed(SetupFailure::Other),
+            // Placeholder until the window's own frame for this state lands on this branch.
+            DriverSetup::Failed(SetupFailure::StateUnreadable),
+            // Placeholder until the window's own frame for this state lands on this branch.
+            DriverSetup::Finding,
         ]
     }
 
@@ -5571,8 +5580,13 @@ mod tests {
             (_, D::AfterRestart, _) => screen(S::RestartMac),
             (_, D::Failed(F::NotInstalledBundle), _) => screen(S::MoveToApplications),
             (_, D::Failed(F::BlockedByPolicy), _) => screen(S::Blocked),
-            (_, D::Failed(F::InvalidBundle | F::Other), _) => screen(S::Failed),
+            // Placeholder until the window's own frame for this state lands on this branch.
+            (_, D::Failed(F::InvalidBundle | F::Other | F::StateUnreadable), _) => {
+                screen(S::Failed)
+            }
             (_, D::Unknown, _) => (after_step && !long).then_some(SetupStep::Checking),
+            // Placeholder until the window's own frame for this state lands on this branch.
+            (_, D::Finding, _) => (after_step && !long).then_some(SetupStep::Checking),
             (_, D::Approved, _) => None,
         }
     }

@@ -290,9 +290,10 @@ impl DriverSetupHandle {
     }
 
     /// Takes "camera listed" from `watch`, the process's reader watch, after
-    /// each of its looks. Call it once, with the watch made after the step
-    /// has ended or after the launch-step limit has passed (the driver may
-    /// then never see the camera listed, which is true of that process). A
+    /// each of its looks. Call it once, with the watch made once
+    /// [`Self::snapshot`]'s `may_open` is true (when that came from a clock
+    /// exit, the driver may never see the camera listed, which is true of
+    /// that process). A
     /// watch that is not this system's (a fake) and systems without the step:
     /// nothing.
     pub fn follow_watch(&self, watch: &crate::ReaderWatch) {
