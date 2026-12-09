@@ -17,4 +17,4 @@ window-back = Back
 # The message shown (on Windows) when the window cannot be opened; its
 # title is `window-app-name`. Nothing is formatted into it.
 # draft (#262): not yet confirmed by the maintainer
-window-failed-text = Garim can't open its window. Updating this computer's graphics driver may fix it.
+window-failed-text = Garim can't open its window, so Garim Camera can't send your camera's picture. Updating this computer's graphics driver may fix it.
