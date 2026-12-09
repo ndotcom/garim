@@ -182,7 +182,7 @@ On Windows the installer writes the host executable's full path to
 `HKEY_LOCAL_MACHINE\SOFTWARE\Garim`, value `HostPath` (`REG_SZ`), sets the
 key not to be virtualized (`REG_KEY_DONT_VIRTUALIZE`), and installs into a
 directory that carries no low integrity label (a program whose file is
-labelled low starts at low integrity whoever starts it). Garim Camera's
+labelled low starts at low integrity whoever starts it). [Changed 2026-12-09: see the amendment 'the host's path stays a registry value'.] Garim Camera's
 filter starts the host from that value and from nowhere else (ADR-0021,
 amendment "the filter starts the host"). Order of work: the installer
 writes the value only once ALL of these hold (amended on 2026-12-02: the
@@ -202,4 +202,92 @@ and nothing shown.
 The value names a file on a fixed local disk by drive letter; the filter
 refuses anything else. The names are provisional until
 the installer's design, which may instead have the filter find the host
-beside its own module.
+beside its own module. [Changed 2026-12-09: see the amendment 'the host's path stays a registry value'.]
+
+## Amendment, 2026-12-09: the host's path stays a registry value; what its conditions are
+
+**Decision.** The filter goes on reading the host's path from the value Setup
+writes. The other option, the host beside the filter's own module, is what
+every in-process component the Windows lane read does: OBS's virtual camera
+(`d6101e1a`, `placeholder.cpp` L89-106; it starts nothing), akvirtualcamera
+(`9cf77ae6`; starts `AkVCamAssistant.exe` from the DLL's folder), 7-Zip's
+shell extension (`d3296e39`, `CompressCall.cpp` L74-84), TortoiseGit's
+(`6f26b379`), PowerToys (`5ffe2b9b`), nppShell (`9a8aeb62`); none checks more
+than existence. 7-Zip (`Path`), TortoiseGit (`ProcPath`) and Git for Windows
+(`InstallPath`, `install.iss` L156-161) write path values, read by the
+installer or other vendors' programs; no reader in the vendor's own in-process
+code was found. A registry-driven start exists only where there is no module
+to stand beside (Chromium's native messaging, `79d1ed6b`). Garim's filter is
+the outlier and stays one: (a) it is built and tested (#256); the other is a
+rewrite of the start step plus two ADRs for nothing a user would notice; (b)
+the path stays a text Garim writes, while `GetModuleFileNameW` returns "the
+same format that was specified when the module was loaded" (a `\\?\` form is
+possible and today's rule refuses it; an 8.3 form passes; truncation must be
+refused); (c) the value is a per-machine switch an administrator holds: remove
+it and the camera no longer starts Garim on that machine; (d) a development
+filter registered from a build tree starts nothing; (e) the layout
+`filters\..` would become a contract. "Beside the module has no switch" is not
+a reason: a compile-time flag would stage it as well. Against the value: two
+records of where Garim is (the COM registration and the value), drifting only
+by hand with the fixed directory (`{commonpf64}\Garim`, `/DIR=` refused).
+
+**`REG_KEY_DONT_VIRTUALIZE` is dropped.** Microsoft Learn, "Registry
+Virtualization",
+https://learn.microsoft.com/en-us/windows/win32/sysinfo/registry-virtualization
+(updated 2025-04-15, read 2026-12-09): "REG_KEY_DONT_VIRTUALIZE: This flag
+disables write registry virtualization. If this flag is set and a create key
+or set value operation fails because the caller does not have sufficient
+access right to the parent key, the registry fails the operation. If this flag
+is clear, the registry attempts to write the key or value in the virtual
+store." "If the caller does not have write access to a key and attempts to
+write a value to it or create a subkey, the value is written to the virtual
+store." Per user it is "redirected to a per-user location within the user's
+profile known as the virtual store (HKEY_USERS\\\<User
+SID>_Classes\VirtualStore\Machine\Software)". "If the caller reads from a key
+that is virtualized, the registry presents a merged view of both the
+virtualized values (from the virtual store) and the non-virtual values (from
+the global store) to the caller." "Note that virtual values take precedence
+over global values when present." "Registry virtualization is enabled only for
+the following: 32-bit interactive processes. Keys in
+HKEY_LOCAL_MACHINE\Software. Keys that an administrator can write to."
+"Registry virtualization is disabled for the following: 64-bit processes. ...
+Processes that have requestedExecutionLevel specified in their manifests." The
+flag is set with "the Reg.exe command-line utility FLAGS option" (no API
+named); Inno Setup has no flag for it.
+Conclusion (ours; the page does not say it in one sentence): the flag would
+stop a virtualized process of some user from planting a `HostPath` in that
+user's virtual store; such a value is presented only to processes with
+virtualization enabled, and the filter refuses such a token before it reads
+the value (`platform/windows/src/host_start.cpp:44-45`,
+`Refusal::Virtualized`; the fact read at `:133-137`,
+`TokenVirtualizationEnabled`). Every other reader reads the global store,
+which only an administrator writes. The flag adds nothing, and the refusal is
+therefore REQUIRED, held by `platform/windows/tests/host_start_test.cpp`:
+`each_row_refuses_alone`, `all_rows_passing_is_no_refusal`,
+`two_refusals_read_only_the_first_fact` (about L146),
+`the_virtualization_reader_reads_an_enabled_token` (L1012-1045; it asserts on
+a really virtualized token only with `--expect-virtualized` on a logged-on
+desktop: run on the guest for #256, repeated before the switch). Not verified:
+that `TokenVirtualizationEnabled` is true for exactly the processes the page's
+scope lists; a virtualized 32-bit reader's read of the 64-bit view
+(`RRF_SUBKEY_WOW6464KEY`), which the refusal makes moot.
+
+**The low integrity label.** Setup's directory check reads owner and DACL only
+(`platform/windows/installer/garim.iss:487-516`). A label check is a gate
+before the switch, its own small change, in every Setup: a low label on
+`garim-app.exe` also lowers a start from the Start menu. With owner and DACL
+held to administrators, only an administrator could have set one.
+
+**The chain before the release Setup may pass the define**, in order (none is
+on main): (1) the tray's presence on Windows, closing hides (planned, to a
+branch); (2) `reader_demand` yes on Windows (with 1); (3) a host started by
+the camera stays alive with no window and leaves when no reader is known
+(ADR-0012 rule 2: 30 s; the UI lane's, after 0.1.0); (4) "show as is" for a
+host with no window and no tray, decided by the maintainer and built; (5) the
+installer's half, off; (5a) the label gate (not built); (6) the switch: this
+amendment, the guest run with `--expect-virtualized`, a real reader's graph
+starting the real host on the guest (never run), then the release Setup passes
+the define and every Setup removes the value at `ssInstall` and uninstall,
+with `privacy-reviewer` on the switch itself.
+
+Entered by the coordinator on 2026-12-09 from the Windows lane's plan and its red team's readings, under the maintainer's delegation; wording to be reviewed by them. The release Setup writes no `HostPath` and nothing changes for a user by this amendment.

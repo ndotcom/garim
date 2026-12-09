@@ -795,12 +795,17 @@ here. A reader's graph starting a real host has not been run.
   design (ADR-0019) and are defined once, in the generated header
   (`GARIM_HOST_PATH_KEY`, `GARIM_HOST_PATH_VALUE`, `GARIM_HOST_FILE_NAME`,
   and the argument `GARIM_STARTED_BY_CAMERA_ARGUMENT`); no byte of the
-  layout changes, and the layout's tests are unchanged. Until an installer
+  layout changes, and the layout's tests are unchanged. [Changed 2026-12-09:
+  see ADR-0019's amendment 'the host's path stays a registry value'.] Until an installer
   writes the value the filter starts nothing: the value is the switch.
   Precedents: 7-Zip's installer (`ip7z/7zip@d3296e39`,
   `C/Util/7zipInstall/7zipInstall.c` L61, L97-108) and Git for Windows
   (`git-for-windows/build-extra@90357eb9`, `installer/install.iss` L158)
-  write such a value; both store a directory. The components that run
+  write such a value; both store a directory. [Corrected 2026-12-09:
+  `ip7z/7zip@d3296e39` supports that the installer writes a path value;
+  7-Zip's own shell extension does not read it but uses its DLL's folder
+  (`CompressCall.cpp` L74-84 at `d3296e39`). The citation supports
+  "installers write such a value", not "in-process code starts from it".] The components that run
   inside another program and were read (akvirtualcamera
   `webcamoid/akvirtualcamera@9cf77ae6`, `windows/PlatformUtils/src/utils.cpp`
   L1776-1778; OBS `plugins/win-dshow/virtualcam-module/placeholder.cpp`
