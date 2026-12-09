@@ -181,6 +181,30 @@ pub(crate) fn painted_texts<'t>(tree: &'t Tree, text: &str) -> Vec<&'t TextShape
     found
 }
 
+/// The text of `source` above its test module: the lines before the first
+/// `#[cfg(test)]` that a `mod tests` follows (a test-only item elsewhere,
+/// such as a `#[cfg(test)]` constant, does not end the scan). Read by
+/// lines, so a checkout with CRLF line ends reads the same.
+pub(crate) fn code_above_the_test_module(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let module = (0..lines.len()).find(|&at| {
+        lines[at].trim() == "#[cfg(test)]"
+            && lines[at + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .is_some_and(|next| next.starts_with("mod tests"))
+    });
+    lines[..module.unwrap_or(lines.len())].join("\n")
+}
+
+/// Whether `word` appears in `text` as a whole identifier.
+pub(crate) fn names(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word)
+        .any(|(at, _)| !text[..at].ends_with(ident) && !text[at + word.len()..].starts_with(ident))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
