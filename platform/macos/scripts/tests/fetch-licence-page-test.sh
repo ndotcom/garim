@@ -75,7 +75,7 @@ runs() { (IFS=,; printf '[%s]\n' "$*") >"$tmp/fixture/runs.json"; }
 jobs() {
     local mac=""
     [[ $2 == none ]] || mac=',{"name":"macOS disk image (unsigned)","conclusion":"'$2'"}'
-    printf '{"jobs":[{"name":"build (x86_64-pc-windows-msvc)","conclusion":"failure"}%s]}\n' "$mac" \
+    printf '{"jobs":[{"name":"build (x86_64-unknown-linux-gnu)","conclusion":"failure"}%s]}\n' "$mac" \
         >"$tmp/fixture/jobs-$1.json"
 }
 # artifact <file>...: the artifact's files, each one line of text.
@@ -164,7 +164,7 @@ printf '{"jobs":[{"name":"macOS disk image (unsigned) (aarch64)","conclusion":"s
 refused a_job_name_with_a_matrix_suffix_is_refused 1
 
 # The run's own conclusion is not read: the jobs fixture has a failed
-# Windows job beside the macOS one in every case.
+# Linux build job beside the macOS one in every case.
 good
 next_out
 fetch "$target"
