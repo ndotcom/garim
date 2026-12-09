@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::i18n::Locale;
+use crate::theme::contrast::{luminance, ratio};
 use crate::theme::tokens::{DARK, LIGHT};
 use crate::window::test_support::{Tree, bounds, click, each_shape, frame, painted_texts, themed};
 use egui::accesskit::{Node, Role, Toggled};
@@ -361,30 +362,19 @@ fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
     assert_eq!(painted_texts(&tree, "Medium").len(), 1);
 }
 
-/// WCAG 2's relative luminance of an sRGB colour.
-fn luminance(colour: Color32) -> f32 {
-    let channel = |value: u8| {
-        let c = f32::from(value) / 255.0;
-        if c <= 0.039_28 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(colour.r()) + 0.7152 * channel(colour.g()) + 0.0722 * channel(colour.b())
-}
-
-fn contrast(a: Color32, b: Color32) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+/// An opaque colour's red, green and blue.
+fn rgb(colour: Color32) -> [u8; 3] {
+    assert_eq!(colour.a(), 0xff, "{colour:?}");
+    [colour.r(), colour.g(), colour.b()]
 }
 
 #[test]
 fn each_swatch_tick_has_3_to_1_contrast() {
     for palette in [&LIGHT, &DARK] {
         for swatch in SWATCHES {
-            let ratio = contrast(tick_colour(swatch, palette), swatch_colour(swatch, palette));
-            assert!(ratio >= 3.0, "{swatch:?}: {ratio}");
+            let tick = rgb(tick_colour(swatch, palette));
+            let measured = ratio(tick, rgb(swatch_colour(swatch, palette)));
+            assert!(measured >= 3.0, "{swatch:?}: {measured}");
         }
     }
 }
@@ -393,7 +383,8 @@ fn each_swatch_tick_has_3_to_1_contrast() {
 fn the_dark_tick_is_dark_in_both_themes() {
     assert_eq!(LIGHT.palette_static_black, DARK.palette_static_black);
     let dark = DARK.palette_static_black.color32();
-    assert!(luminance(dark) < 0.05, "{}", luminance(dark));
+    let lightness = luminance(rgb(dark));
+    assert!(lightness < 0.05, "{lightness}");
     assert_eq!(tick_colour(Swatch::White, &DARK), dark);
     // The tick painted on the white swatch in the dark theme.
     let ctx = themed();

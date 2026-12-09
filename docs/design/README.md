@@ -38,7 +38,8 @@ map format. Convert when generating code. Token names follow SEED's
 - **Colour**: neutral surfaces with one accent. Orange (`bg-brand-solid`
   #ff6600, SEED's brand role) marks what the user presses or has switched
   on: the screen's main button, switches, radios, step progress, selection
-  ticks. Green (`fg-positive` #079171) means "face covered" and nothing
+  ticks. Green (`fg-positive`, `bg-positive-solid`; #068669 in the light theme)
+  means "face covered" and nothing
   else. Other filled buttons use `bg-neutral-solid` (#2a3038). Six mask
   colours are tokens of their own. Dark values are SEED's.
 - **Type**: Pretendard (SIL OFL 1.1), weights 400/500/700, SEED sizes
@@ -83,9 +84,32 @@ map format. Convert when generating code. Token names follow SEED's
   have to be recorded, and the licence has to allow redistribution in a
   GPL repository (several free stock licences do not), before the file is
   added here.
-- The accent stays SEED's #ff6600 (owner, 2026-11-29). White text on it is
-  2.9:1; the owner accepted that for the label of a screen's main button,
-  large or medium. Orange never carries body text.
+- The accent stays SEED's #ff6600 (owner, 2026-11-29). Orange never
+  carries body text.
+- Three groups of pairs stay below WCAG 2.2's thresholds by the owner's
+  decision (2026-12-09); each is pinned with its measured ratio by a test
+  (`theme/contrast.rs`) and listed in `design/tokens.json`
+  (`contrast.exceptions`).
+  1. The accent: white on #ff6600 is 2.94:1 (3.99:1 on its pressed shade
+     in light, 2.03:1 in dark), accepted for the label of a screen's main
+     button and for the accent's non-text marks: the white dot and tick on
+     it, the selection badge's disc, and, in the light theme, the selected
+     radio and the setup progress on white.
+  2. Faint boundaries in `stroke-neutral-weak` (SC 1.4.11 asks 3:1): the
+     unselected radio's ring, 1.35:1 in light and 2.15:1 in dark; the edge
+     of the pale mask-colour swatches on the light surface (white 1.43:1,
+     beige 2.01:1, pink 2.11:1, sky 2.08:1) and of the black swatch on the
+     dark surface (2.59:1).
+  3. The segmented control's chosen state (SC 1.4.11 asks 3:1 for a state
+     cue): its pill against the track is 1.10:1 (light) and 1.68:1 (dark),
+     its 1 pt edge 1.04:1 and 1.44:1 against the track, its text against
+     the unchosen text 2.58:1 and 1.22:1.
+  The owner saw a 3:1 version of the radio's ring and of the chosen
+  segment and chose today's look ("전자가 나은 것 같아"). The swatches'
+  edges are the same stroke, were in the pictures the owner chose, and
+  were recorded with the ring by the coordinator, who told the owner; the
+  owner was not shown a 3:1 version of them. Every other drawn pair meets its threshold; the light
+  focus ring meets 3:1 on the segmented track by 0.0002.
 - egui renders greyscale text; check 13 to 16 px Hangul on Windows at 100%
   scaling before freezing sizes.
 - A high-contrast theme is required by the UI spec and is not designed yet.
