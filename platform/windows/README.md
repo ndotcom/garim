@@ -68,7 +68,7 @@ scripts/build.ps1 -Arch x64,x86,arm64,arm64x      # -> build/<arch>/Release
 ctest --test-dir build/arm64 -C Release --output-on-failure   # also x64, x86
 build/arm64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
 build/x64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
-scripts/check_binaries.ps1                        # dumpbin: ARM64X, exports, no CRT DLLs
+scripts/check_binaries.ps1                        # dumpbin: ARM64X, exports, no CRT DLLs, no process start
 ```
 
 `arm64x` builds the ARM64 tree first: its link writes a response file
@@ -193,7 +193,9 @@ rules are ADR-0021's and ADR-0012 rule 1's):
   showing its last frame until it pauses, stops or runs the graph again.
 - With no fresh frame it sends a placeholder: the neutral frame while the
   run counts a start-up allowance (below, "Starting the host"), "Garim is
-  not running" otherwise. A reader whose slot keeps being overwritten while
+  not running" otherwise. The filter itself starts no host, so a run counts
+  no allowance of its own start; it counts one only from what another
+  process shows (a "starting" header, a resting host's beat). A reader whose slot keeps being overwritten while
   the published value moves gets the neutral frame. Until
   the drawing of issue #163 exists the not-running picture is the neutral
   frame (`garim-core`'s neutral BGRA, converted), and the allowance
@@ -377,9 +379,16 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
 
 ## Starting the host
 
-What the filter does when no host runs (`host_start.*`, `frame_source.*`, one
-call in `Filter::stream`; the rules are ADR-0012 item 2 and ADR-0021's
-"Starting the host").
+The shipped filter does not call this step: a reader's run only records
+that it wants the host (a beat stores the wish, each new run clears it, and
+nothing takes it), so the filter starts nothing. The host is not started
+from the filter until the conditions ADR-0019 lists hold (its note of
+2026-12-02 on where the host is); `host_start.h` says why the call is absent
+rather than behind a build option or a setting. What follows describes the
+step as built and tested (`host_start.*`, `frame_source.*`; the rules are
+ADR-0012 item 2 and ADR-0021's "Starting the host"), for the change that
+restores the call; the import check of the built filters (`check_binaries.ps1`,
+`package.ps1`) fails if a filter imports a function that starts a process.
 
 When. A streaming run is the time from Run to the next Pause or Stop. A run
 wants a start once: when a beat finds no readers table, meaning the open
@@ -388,8 +397,8 @@ held by another kind of object, or a table of another layout is someone
 else's, and starts nothing), and the run has neither decided nor been
 served. A run is served when a header says "starting", a host frame is
 delivered, or the published value moves (a lapped reader). A beat on a
-slice of the frame wait only stores the wish; the tick takes it after its
-own beat, outside every lock. The decision then reads, in order:
+slice of the frame wait only stores the wish; with the call restored, the
+tick would take it after its own beat, outside every lock. The decision then reads, in order:
 
 1. the pacing word: one start per 10 s per process, shared by every filter
    of the process (launchd's `ThrottleInterval`); "not yet" settles
@@ -418,9 +427,9 @@ own beat, outside every lock. The decision then reads, in order:
 The pacing word is asked first, and the process token is opened only by the
 session row, so a run inside another filter's gap reads nothing. The
 decision (token facts, the shell window's process, one registry read, one
-allocation) runs on the streaming thread once per run; the first look at
+allocation) would run on the streaming thread once per run; the first look at
 the shell window loads user32 there and makes that thread a GUI thread.
-Only the creation of the process runs off it, on the thread pool.
+Only the creation of the process would run off it, on the thread pool.
 
 A refusal, a missing path and a failed submit are final for the run: it
 reads nothing again until the next Run, so a reader refused while the shell
@@ -444,7 +453,7 @@ build. Until a host without a window is built, such a start takes the
 one-instance lock, writes one log line and ends at once, with no window and
 nothing shown: exit code 0 whether it took the lock or another Garim holds
 it, 1 when the lock could not be tried. So a reader whose filter started the
-host shows the neutral frame for the allowance and then "Garim is not
+host would show the neutral frame for the allowance and then "Garim is not
 running". The installer
 writes the value only once every gate ADR-0019 lists for it is met (its note
 of 2026-12-02 on where the host is). userenv and user32 are loaded from System32
@@ -501,10 +510,11 @@ look: if the host has gone to rest meanwhile, the consumer may keep the last
 host frame of the run before for up to the freshness limit plus one tick
 more.
 
-The switch. The HKLM value is the switch: nothing writes it until the
-installer does, so a filter on a machine without it starts nothing. There is
-no other setting and no seam in any build: the tests pass their own
-registry key, facts and submitter to the same functions.
+No switch. The shipped filter makes no call to the step, so no value, no
+setting and no build option turns a start on; with the call restored, both
+that call and the HKLM value would be needed, and nothing writes the value
+until the installer does. There is no seam in any build: the tests pass
+their own registry key, facts and submitter to the same functions.
 
 What is tested where:
 
@@ -826,7 +836,17 @@ prepare and check it; none builds anything.
   that the filters import no C++ runtime and that
   `onnxruntime.dll` imports none but the installed runtime's
   `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` and
-  `msvcp140_1.dll`. That check is a tripwire, not the guarantee: a library
+  `msvcp140_1.dll`. It reads each filter's imported functions
+  (`dumpbin /imports`) and fails one that lists none, lists no
+  `kernel32.dll` function, or imports a function that starts a process
+  (a name beginning with `CreateProcess` or `ShellExecute`, or `WinExec`,
+  from any module); `check_binaries.ps1` applies the same rule to the
+  built filters, with `start_job_helper.exe` as the control that does
+  import `CreateProcessW`. The rule rests on the linker dropping
+  unreferenced functions (`/OPT:REF`, the default of a Release link without
+  `/DEBUG`): the step that would start the host is compiled into the same
+  library. A `-TestHooks` package's `-ReplaceNative` file is copied in
+  after the check and is not looked at. That check is a tripwire, not the guarantee: a library
   loaded at run time or reached through COM is not seen; what the code may
   use is held by the workspace's lint and dependency checks. The runtime
   version the installer requires is the linker version (major.minor)
@@ -911,7 +931,7 @@ timings and HRESULTs only; they are development tools and are not translated.
 
 On the Windows 11 on ARM guest (Visual Studio Build Tools 17.14, MSVC
 14.44, CMake 3.31.6), 2026-11-30: the four trees build without warnings; the
-unit tests pass as ARM64, x64 and x86; `check_binaries.ps1` passes; `load_dll` passes for the Arm64X DLL
+unit tests pass as ARM64, x64 and x86; `check_binaries.ps1` passes (as it stood that day, before its rule on imported functions); `load_dll` passes for the Arm64X DLL
 from an ARM64 and an x64 process and for the x64 and x86 DLLs; the probe
 exits 0 as ARM64 and x64 (both reading the Arm64X DLL) and x86, and as x64
 with the x64 DLL registered in place of the Arm64X one. The browser, Zoom,

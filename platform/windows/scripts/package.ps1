@@ -26,7 +26,8 @@
 #    onnxruntime.dll's and the filters' static and delay-loaded imports are
 #    staged beside the host or on a list of Windows' own; only
 #    onnxruntime.dll may import the Microsoft C++ runtime, which is not
-#    staged: the installer requires it to be installed (Assert-Imports);
+#    staged: the installer requires it to be installed; no filter imports a
+#    function that starts a process (Assert-Imports);
 # 3. the runtime version the installer requires: the linker version of
 #    onnxruntime.dll (Get-RuntimeMin), passed to ISCC as RuntimeMinMajor and
 #    RuntimeMinMinor; a version that is not 14.40 or later stops packaging;
@@ -339,6 +340,77 @@ function Get-DependentNames([string[]]$Lines) {
     return , $names.ToArray()
 }
 
+# The functions $Lines (the output of `dumpbin /imports`) lists, as
+# "<dll>!<function>": the DLL's name lower-cased, the function's as written,
+# "#<n>" for one imported by ordinal. A module starts on a line indented by
+# four spaces that holds only its name, after "Section contains the
+# following imports:" or "... delay load imports:". Its header rows (the
+# tables, the time stamp, the forwarder index; in a delay-load section also
+# Characteristics and the HMODULE address) run to the first blank line and
+# are skipped; then each line up to the next blank line is one function,
+# named by its last field ("<hint> <name>", "<address> <hint> <name>", or
+# "Ordinal <n>"). "Summary" ends the listing.
+function Get-ImportedFunctionNames([string[]]$Lines) {
+    $names = New-Object Collections.Generic.List[string]
+    $state = 'outside'
+    $module = ''
+    foreach ($raw in @($Lines)) {
+        $line = ([string]$raw).TrimEnd("`r")
+        $trimmed = $line.Trim()
+        if ($trimmed -eq 'Summary') { break }
+        if ($trimmed -eq 'Section contains the following imports:' -or
+            $trimmed -eq 'Section contains the following delay load imports:') {
+            $state = 'between'; continue
+        }
+        if ($state -eq 'between') {
+            if ($line -match '^\s{4}(\S+\.(dll|drv|exe))$') { $module = $Matches[1].ToLowerInvariant(); $state = 'header' }
+        } elseif ($state -eq 'header') {
+            if ($trimmed -eq '') { $state = 'names' }
+        } elseif ($state -eq 'names') {
+            if ($trimmed -eq '') { $state = 'between'; continue }
+            $fields = @($trimmed -split '\s+')
+            if ($fields.Count -ge 2 -and $fields[-2] -ceq 'Ordinal') { $names.Add("$module!#$($fields[-1])") }
+            else { $names.Add("$module!$($fields[-1])") }
+        }
+    }
+    return , $names.ToArray()
+}
+
+# The functions a binary imports, statically or delay-loaded, as
+# Get-ImportedFunctionNames gives them.
+function Get-ImportedFunctions([string]$Dumpbin, [string]$Path) {
+    $output = @(& $Dumpbin /nologo /imports $Path)
+    if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed ($LASTEXITCODE) on $Path" }
+    return , (Get-ImportedFunctionNames ([string[]]$output))
+}
+
+# What is wrong with a filter's imported functions, one line each: nothing
+# listed or no kernel32.dll function (a reader that sees nothing must not
+# pass), or a function that starts a process: a name beginning with
+# CreateProcess or ShellExecute, or WinExec, whatever the module (an API set
+# can carry CreateProcessW), compared case-sensitively. The filter does not
+# start the host (src/host_start.h says why); the step that would is
+# compiled into the same library and only an unreferenced function keeps its
+# import out. So this rests on the linker dropping unreferenced functions:
+# /OPT:REF, the default of a Release link without /DEBUG (a link with /DEBUG
+# needs /OPT:REF spelled out), with /Gy from /O2.
+function Get-FilterImportProblems([string[]]$Names) {
+    $all = @($Names | Where-Object { $_ })
+    $problems = New-Object Collections.Generic.List[string]
+    if ($all.Count -eq 0) { $problems.Add('no imported function listed') }
+    elseif (-not @($all | Where-Object { $_.StartsWith('kernel32.dll!', [StringComparison]::Ordinal) })) {
+        $problems.Add('no kernel32.dll function listed')
+    }
+    foreach ($name in $all) {
+        $function = $name.Substring($name.IndexOf('!') + 1)
+        if ($function.StartsWith('CreateProcess', [StringComparison]::Ordinal) -or
+            $function.StartsWith('ShellExecute', [StringComparison]::Ordinal) -or $function -ceq 'WinExec') {
+            $problems.Add("$name starts a process")
+        }
+    }
+    return , $problems.ToArray()
+}
+
 # The names a program finds beside the host: the stage list's top-level
 # DLLs. Never filters\*: those are loaded into other programs' processes,
 # not the host's.
@@ -498,8 +570,17 @@ function Assert-Imports($StageList) {
         Write-Output "imports of $($entry.Destination): $($imports -join ', ')"
         Write-Output "  Windows list names used by $($entry.Destination): $((Get-UsedWindowsNames $imports -Rule $rule) -join ', ')"
         if ($offenders.Count -gt 0) { $failed += "$($entry.Destination) imports $($offenders -join ', ')" }
+        # A filter imports no function that starts a process
+        # (Get-FilterImportProblems). A -TestHooks package's -ReplaceNative
+        # file is copied in after this check and is not looked at.
+        if ($rule -eq 'filter') {
+            $functions = @(Get-ImportedFunctions $dumpbin $entry.Source)
+            $problems = @(Get-FilterImportProblems $functions)
+            Write-Output "  imported functions of $($entry.Destination): $($functions.Count)"
+            if ($problems.Count -gt 0) { $failed += "$($entry.Destination): $($problems -join ', ')" }
+        }
     }
-    if ($failed.Count -gt 0) { throw "imports outside the installation and the lists of Windows' own: $($failed -join '; ')" }
+    if ($failed.Count -gt 0) { throw "imports that break the rules (outside the installation and the lists of Windows' own, or a filter's process start): $($failed -join '; ')" }
 }
 
 # Step 4's copy, with the generated SOURCE.txt. The stage directory must not
