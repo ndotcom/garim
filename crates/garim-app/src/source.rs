@@ -1386,11 +1386,13 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
-    /// Camera access not asked yet, the driver's launch step ended after
-    /// the gate was made: the keeper's next `readers()` makes the source,
-    /// once, and asks the system for nothing. The setup guide's Garim
-    /// Camera step relies on this: the source, and with it the reader
-    /// watch, is made without waiting for camera access.
+    /// Camera access not asked yet, the gate held from its making, and the
+    /// driver saying after it that the camera system may be made (its
+    /// launch step ended and the extension in place): the keeper's next
+    /// `readers()` makes the source, once, and asks the system for
+    /// nothing. The setup guide's Garim Camera step relies on this: the
+    /// source, and with it the reader watch, is made without waiting for
+    /// camera access.
     #[test]
     fn readers_after_the_launch_step_makes_the_source_once_and_asks_no_access() {
         use crate::keeper::LoopSource;
@@ -1399,6 +1401,8 @@ mod tests {
             recovery: Recovery::Fatal,
         };
         let (handle, control) = garim_vcam::fake::driver_setup();
+        control.set_may_open(false);
+        control.set_in_place(false);
         let capture = garim_capture::fake::FakeCapture::new();
         let script = capture.access();
         script.set(Access::Pending);
@@ -1419,6 +1423,8 @@ mod tests {
             "readers made it before the step ended"
         );
         control.end_step();
+        control.set_in_place(true);
+        control.set_may_open(true);
         let _ = gate.readers();
         assert_eq!(made.load(Ordering::SeqCst), 1);
         let _ = gate.readers();
