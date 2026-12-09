@@ -786,6 +786,29 @@ mod tests {
         }
     }
 
+    /// The box says what follows for the user, not only that the window
+    /// failed: with no window, Garim Camera has no picture to send. Both
+    /// sentences whole, and still drafts.
+    #[test]
+    fn the_failed_windows_message_names_what_follows_and_is_a_draft() {
+        let pairs = [
+            (
+                Locale::En,
+                EN_WINDOW,
+                "Garim can't open its window, so Garim Camera can't send your camera's picture. Updating this computer's graphics driver may fix it.",
+            ),
+            (
+                Locale::Ko,
+                KO_WINDOW,
+                "가림 창을 열 수 없어서 Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.",
+            ),
+        ];
+        for (locale, source, text) in pairs {
+            assert_eq!(Strings::new(locale).label("window-failed-text"), text);
+            assert!(marked_draft(source, "window-failed-text"), "{locale:?}");
+        }
+    }
+
     const PERMISSION_TITLE: &str = "state-panel-permission-title";
     const PERMISSION_BODY: &str = "state-panel-permission-body";
 

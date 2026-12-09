@@ -5797,8 +5797,9 @@ fn the_licences_row_is_the_same_on_every_system() {
 }
 
 /// The copyright line is the maintainer's own text, the same in English
-/// and Korean, drawn once directly under the licences sentence and muted
-/// as that sentence is.
+/// and Korean, drawn once under the licences sentence as a block of its
+/// own (a row's padding below the sentence and above the line, as between
+/// the update sentence and its result line) and muted as that sentence is.
 #[test]
 fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
     for system in SYSTEMS {
@@ -5815,7 +5816,9 @@ fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
             assert_eq!(nodes.len(), 1, "{case}");
             let line = bounds(nodes[0]);
             let above = bounds(showing(&tree, &note).expect("no licences sentence")).bottom();
-            assert!(line.top() >= above - 0.5, "{case}: above the sentence");
+            let gap = line.top() - above;
+            let rows = about_view::ROW.sum().y;
+            assert!((gap - rows).abs() < 0.5, "{case}: gap {gap}, not {rows}");
             let between = tree.nodes.iter().filter(|node| {
                 let rect = bounds(node);
                 node.role() == Role::Label
@@ -10666,6 +10669,57 @@ fn the_idle_row_shows_the_sentence_and_an_enabled_button_and_no_result() {
         }
         assert!(showing(&tree, env!("CARGO_PKG_VERSION")).is_some());
         assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+/// The bounds of the one Label node showing `text` in `tree`.
+fn label_bounds(tree: &Tree, text: &str) -> Rect {
+    let lines = lines_showing(tree, text);
+    assert_eq!(lines.len(), 1, "{text}");
+    bounds(lines[0].1)
+}
+
+/// About's rows align by centre: in the version row that holds 지금 확인,
+/// the name 버전 sits on the button's centre as the version does, and the
+/// row keeps its height (the update sentence a row's padding under the
+/// button). Without the update row the version row is a plain row: name
+/// and value share a centre, one plain row's height above the licences
+/// row's name.
+#[test]
+fn the_version_rows_label_shares_its_values_centre() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let case = format!("{system:?} {locale:?}");
+            let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
+            let tree = pass_of(&ctx, &mut app);
+            let name = app.strings.label("about-version");
+            let label = label_bounds(&tree, &name);
+            let value = label_bounds(&tree, env!("CARGO_PKG_VERSION"));
+            let button = bounds_of(&tree, Role::Button, &check_name(&app));
+            let sentence = label_bounds(&tree, &app.strings.label("about-update-sentence"));
+            let small = tokens::size::BUTTON_SMALL;
+            assert!((button.height() - small).abs() < 0.5, "{case}: {button:?}");
+            let centre = button.center().y;
+            assert!((label.center().y - centre).abs() < 1.0, "{case}: {label:?}");
+            assert!((value.center().y - centre).abs() < 1.0, "{case}: {value:?}");
+            let gap = sentence.top() - button.bottom();
+            let rows = about_view::ROW.sum().y;
+            assert!((gap - rows).abs() < 0.5, "{case}: gap {gap}, not {rows}");
+
+            let (ctx, mut app) = on_about(system, locale);
+            let tree = pass_of(&ctx, &mut app);
+            let label = label_bounds(&tree, &name);
+            let value = label_bounds(&tree, env!("CARGO_PKG_VERSION"));
+            let licences = label_bounds(&tree, &app.strings.label("about-licences"));
+            let centre = label.center().y;
+            assert!((value.center().y - centre).abs() < 1.0, "{case}: {value:?}");
+            let step = licences.center().y - centre;
+            let plain = tokens::size::ROW_MIN;
+            assert!(
+                (step - plain).abs() < 0.5,
+                "{case}: step {step}, not {plain}"
+            );
+        }
     }
 }
 
