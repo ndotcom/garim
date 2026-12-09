@@ -97,17 +97,25 @@ The mask <!-- pending: the 3D mask switched on -->
 - If masks cannot be used at all, faces stay blurred and only Garim's window
   says why. Choosing another style and then Mask again makes Garim try again.
 
+- Now and then Garim blurs something in the background that is not a face
+  (a shelf, a picture, a pattern), sometimes for several seconds. It covers
+  whatever its face detector reports, and prefers a blur too many to a face
+  left bare.
+
 Setup and use
 
 - If you turn on Garim Camera while Garim's window is closed, open the window
   once so Garim notices. If you turn Garim Camera off and on while Garim runs,
   allow camera access later in System Settings, or Garim asks to be reopened
   after setup, quit Garim and open it again. <!-- pending: "asks to be reopened" dropped if the second rehearsal proves the first-install fix -->
-- Rarely, the first seconds after the camera starts show the grey picture.
+- A camera that has not been used for a while may send nothing for two to
+  five seconds right after it starts. It is the camera waking; Garim shows
+  its grey picture until frames come.
 - If Garim Camera stops showing Garim's frames for a reason Garim cannot see,
   the meeting app shows grey while Garim's window still says the face is
   covered. If the other side sees grey, quit Garim and open it again. Where
-  Garim can see it, the window says **Not connected**. <!-- pending: the #136 fix -->
+  Garim can see it (Garim Camera has refused its frames for more than two
+  seconds), the window says **Not connected**.
 - Opening Garim at the moment it is quitting can do nothing; open it again.
   After Cmd-Q, the Dock's Quit or a log-out, the window can stay on screen,
   unchanging, for up to 3 seconds.
