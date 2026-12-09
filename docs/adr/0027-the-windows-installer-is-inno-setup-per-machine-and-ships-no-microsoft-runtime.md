@@ -138,19 +138,6 @@ signing. What the installer does:
   session is never named, shown or logged, and nobody is named when Setup
   itself runs in session 0 (started as SYSTEM by a management tool or a
   scheduled task: that session also holds other accounts' processes).
-  To tell Garim from another holder, Setup opens a holder of its own
-  session with `PROCESS_QUERY_LIMITED_INFORMATION` only to read the path
-  of its program file (`QueryFullProcessImageNameW`), compares it with
-  the installed host's path and discards it; a process that cannot be
-  opened or read is treated as another program; the path is never shown
-  or logged; a program of another session is never opened. (VS Code's
-  updater, Chromium's uninstaller and Squirrel identify their own
-  processes the same way, cited in the installer's sources; Restart
-  Manager's name is documented only as "the user-friendly name" and can
-  change with a version resource and a translated window title. Added
-  2026-12-09 with the change that gave the executables a version
-  resource; entered by the coordinator from the Windows lane's design;
-  wording to be reviewed by the maintainer.)
   Setup refuses a command line with `/CLOSEAPPLICATIONS` or
   `/FORCECLOSEAPPLICATIONS`, and a `/LOADINF=` file that sets
   `CloseApplications` or `ForceCloseApplications` (read as the engine
