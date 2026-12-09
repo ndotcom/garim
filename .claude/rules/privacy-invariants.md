@@ -70,6 +70,18 @@ that weakens one needs an ADR and explicit user approval.
   only, never logged or written.
   "Show as is" is the only setting under which a bare face is sent on
   purpose, and the status line says so while it happens.
+  On Windows, while Garim's window is not shown (hidden to the tray, or
+  minimised: the keeper's "not shown" counts both today; a design will
+  define it), a loop sends no bare face under this setting: it sends
+  what the default setting would, until the window is shown again; the
+  same while the tray's presence is lost. There Garim cannot know that
+  a surface which says so is visible (a new tray icon sits in the
+  notification area's overflow by default on Windows 11) (the
+  maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
+  proposal; not built at this writing: a condition of merging the
+  Windows tray's presence and reader demand on Windows; wording to be
+  reviewed by them). (Entered by the coordinator on 2026-12-10 on the
+  maintainer's word of 2026-12-09; wording to be reviewed by them.)
 - `NoPerson`: nobody in the picture; the scene passes through with the
   background effect.
 - `Neutral`: start-up, device switch, resolution change, wake from sleep
@@ -227,7 +239,8 @@ that weakens one needs an ADR and explicit user approval.
 
 ## Review checklist (used by the privacy-reviewer subagent)
 1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
-   `FaceNotFound` with the setting "show as is")? Can the held frame of
+   `FaceNotFound` with the setting "show as is", on Windows only while
+   Garim's window is shown)? Can the held frame of
    "the last covered frame held still", or the standing picture of the
    health-mask style, ever be a frame that was not drawn
    covered (the limit ADR-0025
