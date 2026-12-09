@@ -988,6 +988,16 @@ function Assert-FilterResource([byte[]]$Bytes, [string]$PlistText, [string]$Iden
     Assert-Equal 1 $block.Count 'VERSIONINFO lines'
     Assert-True ($pragma[0] -lt $block[0]) '#pragma code_page(65001) stands after the VERSIONINFO line'
     Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^FILETYPE\s+VFT_DLL$' }).Count 'FILETYPE VFT_DLL lines'
+    # The version and the names are CMake's to fill in: a number written
+    # here would pass every other check while the workspace is at 0.0.0.
+    foreach ($field in 'FILEVERSION', 'PRODUCTVERSION') {
+        Assert-Equal 1 @($lines | Where-Object { $_ -ceq "$field @GARIM_VERSION_COMMAS@" }).Count "$field @GARIM_VERSION_COMMAS@ lines"
+    }
+    $filled = [ordered]@{
+        FileVersion = '@GARIM_VERSION_TEXT@'; ProductVersion = '@GARIM_VERSION_TEXT@'
+        InternalName = '@GARIM_FILTER_NAME@'; OriginalFilename = '@GARIM_FILTER_FILE@'
+    }
+    foreach ($name in $filled.Keys) { Assert-Equal $filled[$name] (Get-RcValue $lines $name) $name }
     $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
     $mac = Get-PlistCopyright $PlistText 'Info.plist.in'
     Assert-True ($mac -ceq $copyright) "the copyright line differs: change garim-camera.rc.in's LegalCopyright in step with NSHumanReadableCopyright ('$mac')"
@@ -1021,6 +1031,12 @@ Test-Case 'the_filters_version_resource_states_what_the_filter_is' {
     $app = $text.Replace('VFT_DLL', 'VFT_APP')
     Assert-True ($app -cne $text) 'the planted file type changed nothing'
     Assert-Throws { Assert-FilterResource $utf8.GetBytes($app) $plistText $identityText } 'FILETYPE VFT_DLL lines'
+    $fixedText = $text.Replace('@GARIM_VERSION_TEXT@', '0.0.0')
+    Assert-True ($fixedText -cne $text) 'the planted text version changed nothing'
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($fixedText) $plistText $identityText } 'FileVersion: expected'
+    $fixedNumbers = $text.Replace('FILEVERSION @GARIM_VERSION_COMMAS@', 'FILEVERSION 0,0,0,0')
+    Assert-True ($fixedNumbers -cne $text) 'the planted file version numbers changed nothing'
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($fixedNumbers) $plistText $identityText } 'FILEVERSION @GARIM_VERSION_COMMAS@ lines'
     $noPragma = $text.Replace('#pragma code_page(65001)', '')
     Assert-True ($noPragma -cne $text) 'the planted removal of the pragma changed nothing'
     $late = $noPragma.Replace('VS_VERSION_INFO VERSIONINFO', "VS_VERSION_INFO VERSIONINFO`n#pragma code_page(65001)")
@@ -1079,10 +1095,13 @@ if ($cmakeOnPath.Count -eq 0 -and -not $env:CI) {
         $dir = Join-Path $scratch 'cmake version'
         New-Item -ItemType Directory -Path $dir | Out-Null
         $planted = Join-Path $dir 'Cargo.toml'
+        # The manifest's lines, with CRLF line ends.
+        $writeLines = { param([string[]]$Lines) Write-TestFile $planted (($Lines -join "`r`n") + "`r`n") }
+        # Another table's version before the right one, another key before it.
         $write = {
             param([string]$Version)
-            Write-TestFile $planted ((@('[package]', 'version = "9.9.9"', '', '[workspace.package]', 'edition = "2024"',
-                            "version = ""$Version""", 'license = "GPL-3.0-or-later"') -join "`r`n") + "`r`n")
+            & $writeLines @('[package]', 'version = "9.9.9"', '', '[workspace.package]', 'edition = "2024"',
+                "version = ""$Version""", 'license = "GPL-3.0-or-later"')
         }
         foreach ($good in '1.22.333', '0.0.65535') {
             & $write $good
@@ -1091,11 +1110,22 @@ if ($cmakeOnPath.Count -eq 0 -and -not $env:CI) {
             Assert-Equal $good $run.Output "the version CMake reads for $good"
             Assert-Equal $good (Get-WorkspaceVersion $planted) "the version the scripts read for $good"
         }
-        foreach ($bad in '01.2.3', '1.2.65536', '1.2.3-rc.1', '1.2') {
+        foreach ($bad in '01.2.3', '1.2.65536', '1.2.3-rc.1', '1.2', '99999999999999999999.0.0') {
             & $write $bad
             $run = Invoke-VersionScript $cmake $planted
             Assert-True ($run.Exit -ne 0) "CMake took the version $bad (exit $($run.Exit), output '$($run.Output)')"
         }
+        # A version only in a later table is not the workspace's.
+        & $writeLines @('[workspace.package]', 'edition = "2024"', '', '[foo]', 'version = "2.0.0"')
+        $run = Invoke-VersionScript $cmake $planted
+        Assert-True ($run.Exit -ne 0) "CMake took [foo]'s version (exit $($run.Exit), output '$($run.Output)')"
+        Assert-Throws { Get-WorkspaceVersion $planted } 'no version in \[workspace.package\]'
+        # A later table's version does not replace the workspace's.
+        & $writeLines @('[workspace.package]', 'version = "1.2.3"', '', '[x]', 'version = "5.0.0"')
+        $run = Invoke-VersionScript $cmake $planted
+        Assert-Equal 0 $run.Exit 'the exit code with a later [x] version'
+        Assert-Equal '1.2.3' $run.Output 'the version CMake reads with a later [x] version'
+        Assert-Equal '1.2.3' (Get-WorkspaceVersion $planted) 'the version the scripts read with a later [x] version'
     }
 }
 

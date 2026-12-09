@@ -83,7 +83,7 @@ garim_flags(garim-camera)
 # The version resource: product, maker, copyright line and version
 # (src/garim-camera.rc.in), added to the DLL as OBS Studio adds its virtual
 # camera module's (obsproject/obs-studio,
-# plugins/win-dshow/virtualcam-module/CMakeLists.txt at db895092 (L77,
+# plugins/win-dshow/virtualcam-module/CMakeLists.txt at 4ab64d00 (L77,
 # L81)). The ARM64 tree's DLL is given none: it ships nowhere, and the
 # Arm64X image is linked in the ARM64EC tree, so it carries exactly that
 # tree's resource.

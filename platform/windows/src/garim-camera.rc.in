@@ -21,8 +21,8 @@
 // reads in the system's ANSI code page until told otherwise; the pragma
 // below tells it (Microsoft, "Pragma Directives" of the resource compiler;
 // the winres crate writes the same pragma ahead of every version block,
-// mxre/winres lib.rs (L465-467), and its own example copyright carries the
-// sign (L132)).
+// mxre/winres lib.rs at 1807bec3 (L465-467), and its own example
+// copyright carries the sign (L132)).
 
 #pragma code_page(65001)
 

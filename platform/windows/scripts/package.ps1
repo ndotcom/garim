@@ -139,8 +139,8 @@ function Read-TextLines([string]$Path) {
 function Get-WorkspaceVersion([string]$CargoToml) {
     $inPackage = $false
     foreach ($line in [IO.File]::ReadAllLines($CargoToml)) {
-        if ($line -match '^\[') { $inPackage = $line.Trim() -eq '[workspace.package]'; continue }
-        if ($inPackage -and $line -match '^version\s*=\s*"([^"]+)"') { return $Matches[1] }
+        if ($line -cmatch '^\[') { $inPackage = $line.Trim() -ceq '[workspace.package]'; continue }
+        if ($inPackage -and $line -cmatch '^version\s*=\s*"([^"]+)"') { return $Matches[1] }
     }
     throw "no version in [workspace.package] of $CargoToml"
 }

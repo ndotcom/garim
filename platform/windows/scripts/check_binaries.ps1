@@ -21,9 +21,9 @@ $workspace = Get-WorkspaceVersion ([IO.Path]::GetFullPath((Join-Path $root '..\.
 $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
 
 # What is wrong with $Dll's version resource, one line each. The ARM64
-# half ships nowhere and is given no resource; that the Arm64X image
-# carries exactly one, the ARM64EC tree's, is shown by its link and by its
-# strings here.
+# half ships nowhere and is given no resource. The Arm64X image takes one
+# resource, the ARM64EC tree's: its link shows that (a second would fail
+# it), and the strings checked here show that it is the right one.
 function Get-VersionProblems([IO.FileInfo]$Dll) {
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Dll.FullName)
     if ($Dll.Name -eq 'garim-camera-arm64.dll') {
