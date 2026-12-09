@@ -6,7 +6,11 @@
 //! watch under the product's own names in the session: beside a running
 //! Garim it reads an unknown count, and on a machine where a program
 //! holds Garim Camera's filter it may count that reader and beat for it
-//! while the test runs.
+//! while the test runs. A Garim started while this test runs finds the
+//! watch's names taken and may read an unknown count until the test's
+//! process ends. Not to be run on a machine where a program is reading
+//! Garim Camera: the watch made here beats for that reader as a host
+//! would.
 #![cfg(windows)]
 
 #[test]

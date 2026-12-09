@@ -76,20 +76,25 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 
 /// Whether, on `system`, an application that reads Garim Camera may start
 /// the frame loop while Garim's window is not shown (ADR-0012, amendment
-/// on a reader's demand). The window passes the answer to the loop's
-/// source as a value, so the source never asks this module itself.
+/// on a reader's demand). `main` passes the answer to the loop's source
+/// as a value, so the source never asks this module itself.
 ///
 /// macOS and Windows: yes. Linux: no; it has no reader watch.
 ///
 /// On Windows a readers record is a hint that a reader may be present,
-/// never a grant (ADR-0012, amendment of 2026-12-09). A count may ask the
-/// keeper for a loop, and two guards stand before the loop starts. The
+/// never a grant (ADR-0012, amendment of 2026-12-09). A count may ask
+/// the keeper for a loop; before one starts for a reader these hold. The
 /// source answers a positive count only while camera access is known to
 /// be granted (`Source::readers` in `crate::source`); on Windows the
-/// system's access status always answers granted, so that guard holds
-/// nothing back there. The keeper starts a loop for a reader only while
-/// the app has said the tray's icon is present and the screen is not
-/// locked. A loop started for a reader begins with the neutral frame.
+/// system's access status always answers granted, so this holds nothing
+/// back there. The keeper starts a loop for a reader only while the app
+/// has said the tray's icon is present and the screen is not locked,
+/// only when its last start for a reader with the window not shown is
+/// at least the keeper's spacing ago (a start an event re-armed does not
+/// wait for it), and never again for a reader after a loop that ended
+/// by itself.
+///
+/// A loop started for a reader begins with the neutral frame.
 ///
 /// While this process's transport is not started, a scan that counts a
 /// reader answers an unknown count when another holder has the frames'
@@ -102,7 +107,9 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 /// Stated limits on Windows. Whether another process of the same user
 /// wrote the record is not checked, so a record that keeps beating keeps
 /// the loop and the tray's Quit refused. The per-user switch that lets
-/// desktop programs use the camera is not read.
+/// desktop programs use the camera is not read: with it off, Windows
+/// refuses the camera, the start fails, Garim sends nothing and the
+/// reader sees the filter's own frames.
 pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos | System::Windows)
 }
