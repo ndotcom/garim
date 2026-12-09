@@ -843,6 +843,100 @@ Test-Case 'setup_and_its_uninstaller_carry_the_app_icon' {
     Assert-True (Test-Path -LiteralPath $ico -PathType Leaf) "no file at $ico"
 }
 
+# Bytes as text, refusing a byte that is not UTF-8 (the decoder's second
+# argument makes it throw instead of putting in U+FFFD).
+function ConvertFrom-StrictUtf8([byte[]]$Bytes, [string]$What) {
+    try {
+        return (New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes)
+    } catch {
+        throw "$What is not valid UTF-8: $($_.Exception.Message)"
+    }
+}
+
+# The copyright line of the macOS bundle: the text between <string> and
+# </string> on the line after the NSHumanReadableCopyright key.
+function Get-PlistCopyright([string]$Path) {
+    $lines = @((ConvertFrom-StrictUtf8 ([IO.File]::ReadAllBytes($Path)) $Path) -split '\r?\n')
+    for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+        if ($lines[$i].Trim() -ceq '<key>NSHumanReadableCopyright</key>') {
+            if ($lines[$i + 1] -match '^\s*<string>(.*)</string>\s*$') { return $Matches[1] }
+            throw "${Path}: the line after NSHumanReadableCopyright is not one <string>"
+        }
+    }
+    throw "${Path}: no NSHumanReadableCopyright key"
+}
+
+# Throws unless the script's bytes name the publisher and the copyright
+# holder in [Setup] as Setup must, and carry its file version. Inno Setup
+# 6.7.1's compiler reads a script without a byte order mark as UTF-8 only
+# when all of it is valid UTF-8; otherwise it reads it as ANSI, with no
+# error, and the copyright sign would come out as two other characters.
+function Assert-SetupNames([byte[]]$Bytes, [string]$Copyright) {
+    Assert-True (-not ($Bytes.Count -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)) 'garim.iss starts with a byte order mark'
+    $text = ConvertFrom-StrictUtf8 $Bytes 'garim.iss'
+    $lines = @($text -split '\r?\n' | Where-Object { $_ -notmatch '^\s*(;|//)' })
+    $setup = Get-IssSection $lines '[Setup]'
+    $expected = [ordered]@{
+        'AppPublisher'       = 'Netwalk Studio'
+        'AppPublisherURL'    = 'https://netwalk.me'
+        'AppCopyright'       = $Copyright
+        'VersionInfoVersion' = '{#VersionInfoNumbers}'
+    }
+    foreach ($name in $expected.Keys) {
+        $all = @($setup | Where-Object { $_.Text -match "^$name\s*=" })
+        Assert-Equal 1 $all.Count "$name lines in [Setup]"
+        Assert-Equal 0 $all[0].Depth "$name inside an #if block"
+        Assert-Equal $expected[$name] ($all[0].Text -replace "^$name\s*=", '').Trim() $name
+    }
+    # Inno Setup 6.7.1's Setup writes HelpLink and URLUpdateInfo into the
+    # uninstall key only when these are set; none of them is.
+    foreach ($entry in $setup) {
+        Assert-True ($entry.Text -notmatch '^(AppSupportURL|AppUpdatesURL|AppContact|AppComments)\s*=') "set in [Setup]: $($entry.Text)"
+    }
+}
+
+Test-Case 'setup_names_its_publisher_and_copyright_holder' {
+    # The sign is built from its code point: Windows PowerShell 5.1 reads
+    # this file, which has no byte order mark, as ANSI.
+    $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
+    $bytes = [IO.File]::ReadAllBytes($issPath)
+    Assert-SetupNames $bytes $copyright
+    $plist = Join-Path $repository 'platform\macos\HostApp\Info.plist.in'
+    $mac = Get-PlistCopyright $plist
+    Assert-True ($mac -ceq $copyright) "the copyright line differs: change garim.iss's AppCopyright in step with NSHumanReadableCopyright in $plist ('$mac')"
+
+    # Planted cases, on copies of the script's text.
+    $text = ConvertFrom-StrictUtf8 $bytes 'garim.iss'
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $moved = $text.Replace("AppPublisher=Netwalk Studio$newline", '').Replace("ArchitecturesAllowed=x64os$newline", "ArchitecturesAllowed=x64os${newline}AppPublisher=Netwalk Studio$newline")
+    Assert-True ($moved -cne $text) 'the planted move changed nothing'
+    Assert-Throws { Assert-SetupNames $utf8.GetBytes($moved) $copyright } 'AppPublisher inside an #if block'
+    $updates = $text.Replace("AppPublisherURL=https://netwalk.me$newline", "AppPublisherURL=https://netwalk.me${newline}AppUpdatesURL=https://netwalk.me$newline")
+    Assert-True ($updates -cne $text) 'the planted updates link changed nothing'
+    Assert-Throws { Assert-SetupNames $utf8.GetBytes($updates) $copyright } 'set in \[Setup\]: AppUpdatesURL'
+    $plain = $text.Replace($copyright, $copyright.Replace([string][char]0x00A9, '(c)'))
+    Assert-True ($plain -cne $text) 'the planted (c) changed nothing'
+    Assert-Throws { Assert-SetupNames $utf8.GetBytes($plain) $copyright } "AppCopyright: expected"
+    Assert-Throws { Assert-SetupNames ([byte[]]($bytes + [byte]0xFF)) $copyright } 'not valid UTF-8'
+    Assert-Throws { Assert-SetupNames ([byte[]](@([byte]0xEF, [byte]0xBB, [byte]0xBF) + $bytes)) $copyright } 'byte order mark'
+}
+
+Test-Case 'setup_file_version_is_the_version_in_four_numbers' {
+    # Inno Setup 6.7.1's compiler reads VersionInfoVersion as four numbers;
+    # a test build's version ends in -test, which is cut off.
+    $lines = @(Read-SourceLines $issPath | ForEach-Object { $_.Trim() })
+    $defines = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^#define VersionInfoNumbers\b') { $i } })
+    Assert-Equal 2 $defines.Count '#define VersionInfoNumbers lines'
+    $first = $defines[0]
+    $second = $defines[1]
+    Assert-Equal '#ifdef TestHooks' $lines[$first - 1] 'the line before the first define'
+    Assert-Equal '#define VersionInfoNumbers Copy(AppVersion, 1, Len(AppVersion) - 5) + ".0"' $lines[$first] 'the test build define'
+    Assert-Equal '#else' $lines[$first + 1] 'the line after the first define'
+    Assert-Equal ($first + 2) $second 'the second define follows #else'
+    Assert-Equal '#define VersionInfoNumbers AppVersion + ".0"' $lines[$second] 'the release define'
+    Assert-Equal '#endif' $lines[$second + 1] 'the line after the second define'
+}
+
 # The lines of one function or procedure of garim.iss, trimmed: from its
 # header line, exactly as written, to the first line that is "end;" alone.
 # Returned as one array, so it is assigned before it is filtered.
@@ -874,7 +968,10 @@ Test-Case 'setup_contacts_one_address_only' {
     # the button. Any second download path, archive step or shell start
     # would break it.
     $lines = Get-IssLines
-    $addresses = @($lines | ForEach-Object { [regex]::Matches($_, '(?i)https?://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    # AppPublisherURL is no request: Setup stores it in the uninstall key,
+    # and Windows shows it as a link under Installed apps
+    # (setup_names_its_publisher_and_copyright_holder holds its value).
+    $addresses = @($lines | Where-Object { $_ -cne 'AppPublisherURL=https://netwalk.me' } | ForEach-Object { [regex]::Matches($_, '(?i)https?://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
     Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe|https://aka.ms/vc14/vc_redist.x64.exe' ($addresses -join '|') 'addresses'
     Assert-Equal 1 @($lines | Where-Object { $_.Contains('CreateDownloadPage') }).Count 'CreateDownloadPage'
     $adds = @($lines | Where-Object { $_ -match '\.Add\(' })
