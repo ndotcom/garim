@@ -19,13 +19,16 @@
 //! LinuxBroadcast (`crates/app/src/lock.rs`) do, unlike qBittorrent, which
 //! reads any lock error as another instance.
 //!
-//! A lock found held is tried again for about one second ([`ATTEMPTS`] x
-//! [`PAUSE`]), since a Garim that is quitting may still hold it. Firefox
-//! waits five seconds for a closing old process; Garim waits less because
-//! its quit does not wait for the loop, and "held" is the ordinary case of
-//! a user starting Garim again. Microsoft documents no limit for how late
-//! a dead process's lock is released (`LockFileEx`), so a later release
-//! reads as held and the user starts Garim again.
+//! A lock found held is tried again for three and a half seconds
+//! ([`ATTEMPTS`] x [`PAUSE`]), since a Garim that is quitting may still
+//! hold it: its quit waits for the loop to stop, up to the window's exit
+//! wait (three seconds), and the retries outlast that by half a second, so
+//! "quit, then start again at once" still gets the lock. Firefox waits five
+//! seconds for a closing old process; Garim waits less, since "held" is
+//! also the ordinary case of a user starting Garim again while it runs,
+//! who learns so only after the retries. Microsoft documents no limit for
+//! how late a dead process's lock is released (`LockFileEx`), so a later
+//! release reads as held and the user starts Garim again.
 //!
 //! Anything that clears Garim's configuration directory must leave
 //! `garim.lock` alone while Garim runs: on Unix a deleted file would let a
@@ -46,10 +49,10 @@ use std::time::Duration;
 const FILE_NAME: &str = "garim.lock";
 
 /// How many times [`acquire`] tries a held lock before it says [`Refusal::Held`].
-pub const ATTEMPTS: u32 = 20;
+pub const ATTEMPTS: u32 = 70;
 
-/// The pause `main` makes between two attempts: with [`ATTEMPTS`], about
-/// one second.
+/// The pause `main` makes between two attempts: with [`ATTEMPTS`], three
+/// and a half seconds, the window's exit wait and half a second more.
 pub const PAUSE: Duration = Duration::from_millis(50);
 
 /// Holds the one-instance lock. `start::run` holds it until the window
@@ -177,6 +180,15 @@ pub(crate) mod tests {
         let mut pauses = 0;
         let result = acquire(Some(dir), attempts, &mut || pauses += 1);
         (result, pauses)
+    }
+
+    /// A start right after a quit finds the lock held while the old
+    /// process waits for its loop; the retries must outlast that wait.
+    #[test]
+    fn the_lock_is_retried_for_longer_than_the_quit_waits() {
+        let retried = PAUSE * ATTEMPTS;
+        let margin = Duration::from_millis(500);
+        assert!(retried >= crate::window::app::EXIT_WAIT + margin);
     }
 
     #[test]

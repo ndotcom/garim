@@ -851,15 +851,6 @@ function Invoke-CompileTests {
 
 # --- The full run ---
 
-function Get-WorkspaceVersion {
-    $inPackage = $false
-    foreach ($line in [IO.File]::ReadAllLines((Join-Path $Repository 'Cargo.toml'))) {
-        if ($line -match '^\[') { $inPackage = $line.Trim() -eq '[workspace.package]'; continue }
-        if ($inPackage -and $line -match '^version\s*=\s*"([^"]+)"') { return $Matches[1] }
-    }
-    throw 'no version in [workspace.package] of Cargo.toml'
-}
-
 # The value of one directive in garim.iss's [Setup], trimmed: the line of
 # that section beginning "<Name>=".
 function Get-SetupDirective([string]$Name) {
@@ -934,7 +925,7 @@ function Invoke-FullRun {
     if (-not $FiltersBuild) { $script:FiltersBuild = Join-Path $WindowsDir 'build' }
     if (-not $TestHost) { $script:TestHost = Join-Path $Repository 'target\debug\examples\section_host.exe' }
 
-    $version = Get-WorkspaceVersion
+    $version = Get-WorkspaceVersion (Join-Path $Repository 'Cargo.toml')
     $required = Get-RequiredRuntime
     Say "workspace version $version; required runtime $($required.Major).$($required.Minor)"
     $other = if ($Arch -eq 'arm64') { 'x64' } else { 'arm64' }
@@ -1004,7 +995,7 @@ function Invoke-FullRun {
 
     Invoke-Test 'the_installed_host_states_what_it_is' {
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
-        $workspace = Get-WorkspaceVersion
+        $workspace = Get-WorkspaceVersion (Join-Path $Repository 'Cargo.toml')
         # The sign is built from its code point: this file is ASCII.
         $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
         # The build script writes the strings at their own length (no
@@ -1026,6 +1017,34 @@ function Invoke-FullRun {
         $product = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
         if ($product -cne "$workspace.0") { throw "garim-app.exe's product version is $product, not $workspace.0" }
         "ok: garim-app.exe's product version is $product"
+    }
+
+    # The release variant only: test-registers-nothing installs a stand-in
+    # for the native filter, which states nothing.
+    Invoke-Test 'the_installed_filters_state_what_they_are' {
+        Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        $workspace = Get-WorkspaceVersion (Join-Path $Repository 'Cargo.toml')
+        # The sign is built from its code point: this file is ASCII.
+        $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
+        foreach ($filter in $x86Filter, $nativeFilter) {
+            $leaf = Split-Path -Leaf $filter
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($filter)
+            $expected = [ordered]@{
+                CompanyName = 'Netwalk Studio'; FileDescription = 'Garim Camera'; ProductName = 'Garim'
+                InternalName = [IO.Path]::GetFileNameWithoutExtension($leaf); OriginalFilename = $leaf
+                LegalCopyright = $copyright; FileVersion = $workspace; ProductVersion = $workspace
+            }
+            foreach ($name in $expected.Keys) {
+                $value = [string]$info.$name
+                if ($value -cne $expected[$name]) { throw "${leaf}'s $name is '$value', not '$($expected[$name])'" }
+                "ok: ${leaf}'s $name is $value"
+            }
+            $file = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+            if ($file -cne "$workspace.0") { throw "${leaf}'s file version is $file, not $workspace.0" }
+            $product = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
+            if ($product -cne "$workspace.0") { throw "${leaf}'s product version is $product, not $workspace.0" }
+            "ok: ${leaf}'s file and product versions are $file"
+        }
     }
 
     Invoke-Test 'setup_and_the_uninstall_entry_name_the_publisher' {

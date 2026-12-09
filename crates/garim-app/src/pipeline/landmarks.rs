@@ -11,6 +11,7 @@
 //! here, never a path or an error's text.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use garim_core::{Frame, MESH_POINTS, MeshPoint, Recovery, Stage, StageError};
 use garim_vision::{LandmarkCrop, Landmarker, LandmarkerLoadError};
@@ -48,14 +49,29 @@ pub fn landmark_factory(
     source: LandmarkSource,
 ) -> impl FnMut() -> Result<Landmarker, StageError> + Send + 'static {
     move || {
-        let runtime = loaded_runtime(&source.runtime_library, POSE_FATAL)?;
-        let model = verified_model(&source.model, &source.model_sha256, "landmarks", POSE_FATAL)?;
-        Landmarker::new(runtime, &model).map_err(|error| {
-            let (kind, failed) = landmarker_failed(&error);
-            tracing::error!(kind, "the face landmarker could not be built");
-            failed
+        timed(|| {
+            let runtime = loaded_runtime(&source.runtime_library, POSE_FATAL)?;
+            let model =
+                verified_model(&source.model, &source.model_sha256, "landmarks", POSE_FATAL)?;
+            Landmarker::new(runtime, &model).map_err(|error| {
+                let (kind, failed) = landmarker_failed(&error);
+                tracing::error!(kind, "the face landmarker could not be built");
+                failed
+            })
         })
     }
+}
+
+/// Runs `build` and, when it succeeds, logs how many milliseconds it took
+/// (the runtime's load, the model's read and hash, and the build). The
+/// clock is read here, in the factory, which is not policy code: the
+/// build's own length is what is measured, and nothing decides by it.
+fn timed<T>(build: impl FnOnce() -> Result<T, StageError>) -> Result<T, StageError> {
+    let started = Instant::now();
+    let built = build()?;
+    let build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(build_ms, "the face landmarker was built");
+    Ok(built)
 }
 
 /// [`landmark_factory`] for a source that may be absent (a development
@@ -129,5 +145,23 @@ mod tests {
         let (kind, failed) = landmarker_failed(&LandmarkerLoadError::UnexpectedModel);
         assert_eq!((kind, failed), ("unexpected-model", expected));
         assert!(!kind.contains(['/', '\\']), "{kind}");
+    }
+
+    /// A build that succeeds logs one INFO line with its milliseconds; one
+    /// that fails logs no such line and returns its error. The real
+    /// factory needs the runtime, which unit tests do not load, so the
+    /// wrapper it builds through is driven with stand-ins.
+    #[test]
+    fn a_successful_build_logs_its_time_once_and_a_failed_one_does_not() {
+        let mut result = None;
+        let text = crate::test_log::captured(|| result = Some(timed(|| Ok::<u8, _>(7))));
+        assert_eq!(result, Some(Ok(7)));
+        let built: Vec<&str> = text.lines().filter(|l| l.contains("was built")).collect();
+        assert_eq!(built.len(), 1, "{text}");
+        assert!(built[0].contains("INFO"), "{text}");
+        assert!(built[0].contains("build_ms="), "{text}");
+        let text = crate::test_log::captured(|| result = Some(timed(|| Err(POSE_FATAL))));
+        assert_eq!(result, Some(Err(POSE_FATAL)));
+        assert!(!text.contains("was built"), "{text}");
     }
 }

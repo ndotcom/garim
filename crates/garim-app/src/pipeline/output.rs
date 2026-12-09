@@ -55,17 +55,42 @@ struct Seen {
     /// (`OutputFrame::blurred_instead_of_mask`, read before the frame was
     /// published); false for the neutral frame.
     mask_blurred: bool,
+    /// The frame shows at least one face masked ([`mask_drawn`]); false
+    /// for the neutral frame.
+    masked: bool,
 }
 
 impl Seen {
-    fn of(proof: &Published<'_>, mask_blurred: bool) -> Seen {
+    fn of(proof: &Published<'_>, mask_blurred: bool, masked: bool) -> Seen {
         Seen {
             policy: proof.policy(),
             fallback: proof.fallback(),
             stood: proof.stood(),
             mask_blurred,
+            masked,
         }
     }
+}
+
+/// Whether `frame` shows at least one face masked: it covers and did not
+/// stand, the cover was built with the hold's switch on (`render`, as in
+/// [`mask_hint`]), the plan draws a region `Mask`, and the cover did not
+/// say it drew a `Mask` region as its blur. With two faces of which one
+/// was blurred in its mask's place this says no mask, which can only
+/// delay the "a mask started" line, never repeat it.
+fn mask_drawn(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings) -> bool {
+    matches!(
+        frame.policy(),
+        PolicyOutput::Covered | PolicyOutput::Holding
+    ) && !frame.stood()
+        && render.mask_hold
+        && render.style == CoverStyle::Mask
+        && pair
+            .plan
+            .regions()
+            .iter()
+            .any(|region| matches!(region.draw(), RegionDraw::Mask(_)))
+        && !frame.blurred_instead_of_mask()
 }
 
 /// The window's hint for `frame` (`PreviewImage::mask_hint`). A face region
@@ -448,6 +473,9 @@ struct Output<V, C, F> {
     /// The clock when the last attempt to send began (a pair, the neutral
     /// frame, or a frame sent again), for `Timing::late_sends`.
     last_attempt: Option<CaptureTime>,
+    /// The last composed frame showed a face masked (`Seen::masked`), for
+    /// the edge [`Output::note_mask`] logs. A bit, no geometry.
+    mask_shown: bool,
 }
 
 pub(super) fn run<V, C, F>(
@@ -543,6 +571,7 @@ where
             last_pair: None,
             held: None,
             last_attempt: None,
+            mask_shown: false,
         }
     }
 
@@ -741,6 +770,7 @@ where
                 if seen.is_none_or(|seen| seen.policy == PolicyOutput::Neutral) {
                     self.covers.forget_mask_poses();
                 }
+                self.note_mask(seen.is_some_and(|seen| seen.masked));
                 self.note_sent(context, pair, taken, result, seen);
             }
             Some(Err(error)) => {
@@ -752,6 +782,7 @@ where
             None => {
                 tracing::warn!("the cover panicked; it is built again for the next frame");
                 self.covers.cover = None;
+                self.mask_shown = false;
             }
         }
     }
@@ -790,12 +821,25 @@ where
                     tap.offer(&frame, mask_hint(&frame, pair, render));
                 }
                 let mask_blurred = frame.blurred_instead_of_mask();
+                let masked = mask_drawn(&frame, pair, render);
                 let proof = frame.publish(id).ok()?;
-                seen = Some(Seen::of(&proof, mask_blurred));
+                seen = Some(Seen::of(&proof, mask_blurred, masked));
                 Some(proof)
             });
             Ok((result, seen))
         })
+    }
+
+    /// Logs "a mask started" when this composed frame shows a face masked
+    /// and the frame composed before it showed none: once per episode,
+    /// never per frame. Every neutral frame and every panic of the cover
+    /// end the episode, so the line comes again after a start, a wake, a
+    /// device change, an error, a stand or a frame without a mask.
+    fn note_mask(&mut self, masked: bool) {
+        if masked && !self.mask_shown {
+            tracing::info!("a mask started");
+        }
+        self.mask_shown = masked;
     }
 
     /// Records a pair's send that ended without a panic or a cover error,
@@ -875,9 +919,10 @@ where
                 tap.offer(&frame, MaskHint::NoBlur);
             }
             let proof = frame.publish(id).ok()?;
-            seen = Some(Seen::of(&proof, false));
+            seen = Some(Seen::of(&proof, false, false));
             Some(proof)
         });
+        self.mask_shown = false;
         self.record(context, result, seen, false, Counts::default(), Some(cause));
     }
 
@@ -1666,6 +1711,57 @@ mod tests {
             .map(|line| line.contains(" mask_blurred=true "))
             .collect();
         assert_eq!(changes, [true, false, true], "{text}");
+    }
+
+    /// "a mask started" is logged once over ten masked frames in a row, and
+    /// again on the first masked frame after a frame with no mask, after
+    /// the neutral frame and after a frame that stood; never for a mask the
+    /// cover drew as its blur. Driven on this thread, where the log is
+    /// captured.
+    #[test]
+    fn a_mask_start_is_logged_once_per_run_of_masked_frames() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        assert!(settings().render.mask_hold, "premise: the hold is on");
+        let mut output = started(&context, || StandWhenAsked, None);
+        let mut frames = Frames::new(size);
+        let starts = |text: &str| text.matches("a mask started").count();
+        let text = crate::test_log::captured(|| {
+            send_masked(&mut output, &context, &mut frames, 10);
+        });
+        assert_eq!(starts(&text), 1, "{text}");
+        let text = crate::test_log::captured(|| {
+            output.send_pair(&context, &pair_of(&mut frames, RegionDraw::Blur, false));
+            send_masked(&mut output, &context, &mut frames, 2);
+        });
+        assert_eq!(starts(&text), 1, "after a frame with no mask: {text}");
+        let text = crate::test_log::captured(|| {
+            output.send_neutral(&context, NeutralCause::NoPairInTime);
+            send_masked(&mut output, &context, &mut frames, 3);
+        });
+        assert_eq!(starts(&text), 1, "after the neutral frame: {text}");
+        let text = crate::test_log::captured(|| {
+            output.send_pair(&context, &pair_of(&mut frames, mask_region(), true));
+            send_masked(&mut output, &context, &mut frames, 2);
+        });
+        assert_eq!(starts(&text), 1, "after a frame that stood: {text}");
+        let mut blurring = started(&context, || StandsOrBlursMasks, None);
+        let text = crate::test_log::captured(|| {
+            send_masked(&mut blurring, &context, &mut frames, 3);
+        });
+        assert_eq!(starts(&text), 0, "a mask drawn as its blur: {text}");
+    }
+
+    /// Sends `n` pairs of one face planned masked.
+    fn send_masked<C: Cover, F: FnMut(RenderSettings) -> Result<C, StageError>>(
+        output: &mut Output<FakeCamera, C, F>,
+        context: &Context,
+        frames: &mut Frames,
+        n: usize,
+    ) {
+        for _ in 0..n {
+            output.send_pair(context, &pair_of(frames, mask_region(), false));
+        }
     }
 
     /// A frame sent again is the same frame: its send is counted and the
