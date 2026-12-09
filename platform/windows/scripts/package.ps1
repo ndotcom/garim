@@ -633,6 +633,75 @@ function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [st
     return , $defines
 }
 
+# The address Setup compiled from $IssPath (garim.iss) for $Arch fetches
+# Microsoft's runtime package from: the one `RuntimeAddress = '<address>';`
+# of $Arch's branch of the block `#if Arch == "arm64"` ... `#else` ...
+# `#endif`. The #else branch is x64's because garim.iss compiles for x64 or
+# arm64 only. Read as text, so anything else is an error, never a guess: a
+# block of another shape (another condition, an #elif, a nested directive,
+# no #else or #endif), an assignment outside it, a branch with none or two,
+# an address not on aka.ms, an address with anything but letters, digits
+# and . _ / - after https://aka.ms/ (such as {#...}, which the preprocessor
+# would expand in the compiled Setup and the text does not show). Directives
+# count only at the start of a line,
+# as garim.iss writes them. Lines that merely name RuntimeAddress (its uses
+# in the code) are not assignments. Returns one string. The installer's
+# tests print it for a check of the package that address serves today.
+function Get-RuntimeAddress([string]$IssPath, [string]$Arch) {
+    if ($Arch -ne 'x64' -and $Arch -ne 'arm64') { throw "Get-RuntimeAddress: -Arch must be x64 or arm64, not '$Arch'" }
+    $name = Split-Path -Leaf $IssPath
+    $lines = Read-TextLines $IssPath
+    $assignment = '^\s*RuntimeAddress\s*=\s*''([^'']*)'';\s*$'
+    $directive = '^\s*#(if|ifdef|ifndef|elif|else|endif)\b'
+    $at = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match $assignment) { $i } })
+    if ($at.Count -eq 0) { throw "no RuntimeAddress assignment in $name" }
+
+    # The block's first line: the nearest directive above the first
+    # assignment, or above the #else when the arm64 branch has none.
+    $open = $at[0] - 1
+    while ($open -ge 0 -and $lines[$open] -notmatch $directive) { $open-- }
+    if ($open -ge 0 -and $lines[$open] -match '^#else\b') {
+        $open--
+        while ($open -ge 0 -and $lines[$open] -notmatch $directive) { $open-- }
+    }
+    if ($open -lt 0) { throw "${name}:$($at[0] + 1): RuntimeAddress is assigned outside any #if block" }
+    if ($lines[$open] -notmatch '^#') { throw "${name}:$($open + 1): a directive that does not start its line: '$($lines[$open])'" }
+    if ($lines[$open] -notmatch '^#if') { throw "${name}:$($at[0] + 1): RuntimeAddress is assigned outside the #if Arch == ""arm64"" block" }
+    if ($lines[$open].TrimEnd() -cne '#if Arch == "arm64"') {
+        throw "${name}:$($open + 1): the RuntimeAddress block opens with '$($lines[$open].Trim())', not '#if Arch == ""arm64""'"
+    }
+
+    $found = @{ arm64 = New-Object Collections.Generic.List[string]; x64 = New-Object Collections.Generic.List[string] }
+    $branch = 'arm64'
+    $end = -1
+    for ($i = $open + 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($line -match $directive) {
+            if ($line -notmatch '^#') { throw "${name}:$($i + 1): a directive that does not start its line: '$line'" }
+            if ($line -match '^#endif\b') { $end = $i; break }
+            if ($line -match '^#else\b' -and $branch -eq 'arm64') { $branch = 'x64'; continue }
+            throw "${name}:$($i + 1): '$($line.Trim())' in the RuntimeAddress block, which holds only #if Arch == ""arm64"", #else and #endif"
+        }
+        if ($line -match $assignment) { $found[$branch].Add($Matches[1]) }
+    }
+    if ($end -lt 0) { throw "${name}:$($open + 1): the RuntimeAddress block has no #endif" }
+    if ($branch -ne 'x64') { throw "${name}:$($open + 1): the RuntimeAddress block has no #else" }
+    foreach ($i in $at) {
+        if ($i -gt $end) { throw "${name}:$($i + 1): RuntimeAddress is assigned outside the #if Arch == ""arm64"" block" }
+    }
+    foreach ($key in 'arm64', 'x64') {
+        $addresses = $found[$key]
+        if ($addresses.Count -ne 1) { throw "the $key branch of the RuntimeAddress block (${name}:$($open + 1)) assigns it $($addresses.Count) times, not once" }
+        if (-not $addresses[0].StartsWith('https://aka.ms/', [StringComparison]::Ordinal)) {
+            throw "the $key address '$($addresses[0])' does not begin with https://aka.ms/"
+        }
+        if ($addresses[0] -cnotmatch '^https://aka\.ms/[A-Za-z0-9._/-]+$') {
+            throw "the $key address '$($addresses[0])' holds characters other than letters, digits and . _ / - after https://aka.ms/"
+        }
+    }
+    return $found[$Arch][0]
+}
+
 function Find-Iscc {
     $candidate = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
     if (Test-Path -LiteralPath $candidate) { return $candidate }
