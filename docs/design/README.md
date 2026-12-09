@@ -96,17 +96,19 @@ map format. Convert when generating code. Token names follow SEED's
      it, the selection badge's disc, and, in the light theme, the selected
      radio and the setup progress on white.
   2. Faint boundaries in `stroke-neutral-weak` (SC 1.4.11 asks 3:1): the
-     unselected radio's ring, 1.35:1 in light and 2.15:1 in dark; the white
-     mask-colour swatch's edge on the light surface, 1.43:1; the black
-     swatch's edge on the dark surface, 2.59:1.
+     unselected radio's ring, 1.35:1 in light and 2.15:1 in dark; the edge
+     of the pale mask-colour swatches on the light surface (white 1.43:1,
+     beige 2.01:1, pink 2.11:1, sky 2.08:1) and of the black swatch on the
+     dark surface (2.59:1).
   3. The segmented control's chosen state (SC 1.4.11 asks 3:1 for a state
      cue): its pill against the track is 1.10:1 (light) and 1.68:1 (dark),
      its 1 pt edge 1.04:1 and 1.44:1 against the track, its text against
      the unchosen text 2.58:1 and 1.22:1.
   The owner saw a 3:1 version of the radio's ring and of the chosen
-  segment and chose today's look ("전자가 나은 것 같아"); the swatches'
-  edge is the same stroke and was recorded with it by the coordinator, who
-  told the owner. Every other drawn pair meets its threshold; the light
+  segment and chose today's look ("전자가 나은 것 같아"). The swatches'
+  edges are the same stroke, were in the pictures the owner chose, and
+  were recorded with the ring by the coordinator, who told the owner; the
+  owner was not shown a 3:1 version of them. Every other drawn pair meets its threshold; the light
   focus ring meets 3:1 on the segmented track by 0.0002.
 - egui renders greyscale text; check 13 to 16 px Hangul on Windows at 100%
   scaling before freezing sizes.
