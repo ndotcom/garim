@@ -26,7 +26,8 @@
 #    onnxruntime.dll's and the filters' static and delay-loaded imports are
 #    staged beside the host or on a list of Windows' own; only
 #    onnxruntime.dll may import the Microsoft C++ runtime, which is not
-#    staged: the installer requires it to be installed (Assert-Imports);
+#    staged: the installer requires it to be installed; no filter imports a
+#    function that starts a process (Assert-Imports);
 # 3. the runtime version the installer requires: the linker version of
 #    onnxruntime.dll (Get-RuntimeMin), passed to ISCC as RuntimeMinMajor and
 #    RuntimeMinMinor; a version that is not 14.40 or later stops packaging;
@@ -339,6 +340,93 @@ function Get-DependentNames([string[]]$Lines) {
     return , $names.ToArray()
 }
 
+# The functions $Lines (the output of `dumpbin /imports`) lists, as
+# "<dll>!<function>": the DLL's name lower-cased, the function's as written,
+# "#<n>" for one imported by ordinal. A module starts on a line indented by
+# four spaces that holds only its name, after "Section contains the
+# following imports:" or "... delay load imports:". Its header rows (the
+# tables, the time stamp, the forwarder index; in a delay-load section also
+# Characteristics and the HMODULE address) run to the first blank line and
+# are skipped; then each line up to the next blank line is one function,
+# named by its last field ("<hint> <name>", "<address> <hint> <name>", or
+# "Ordinal <n>"), unless it is a module's line, which starts the next
+# module (two modules with no blank line between them). "Summary" ends the
+# listing. The names are written to the pipeline one by one: callers take
+# them with @(...). No image of Garim's delay-loads a module today, so the
+# delay-load section's layout is held by the test's listing alone.
+function Get-ImportedFunctionNames([string[]]$Lines) {
+    $names = New-Object Collections.Generic.List[string]
+    $state = 'outside'
+    $module = ''
+    foreach ($raw in @($Lines)) {
+        $line = ([string]$raw).TrimEnd("`r")
+        $trimmed = $line.Trim()
+        if ($trimmed -eq 'Summary') { break }
+        if ($trimmed -eq 'Section contains the following imports:' -or
+            $trimmed -eq 'Section contains the following delay load imports:') {
+            $state = 'between'; continue
+        }
+        $isModule = $line -match '^\s{4}(\S+\.(dll|drv|exe))$'
+        if (($state -eq 'between' -or $state -eq 'names') -and $isModule) {
+            $module = $Matches[1].ToLowerInvariant(); $state = 'header'
+        } elseif ($state -eq 'header') {
+            if ($trimmed -eq '') { $state = 'names' }
+        } elseif ($state -eq 'names') {
+            if ($trimmed -eq '') { $state = 'between'; continue }
+            $fields = @($trimmed -split '\s+')
+            if ($fields.Count -ge 2 -and $fields[-2] -ceq 'Ordinal') { $names.Add("$module!#$($fields[-1])") }
+            else { $names.Add("$module!$($fields[-1])") }
+        }
+    }
+    return $names.ToArray()
+}
+
+# The functions a binary imports, statically or delay-loaded, as
+# Get-ImportedFunctionNames gives them, one by one on the pipeline.
+function Get-ImportedFunctions([string]$Dumpbin, [string]$Path) {
+    $output = @(& $Dumpbin /nologo /imports $Path)
+    if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed ($LASTEXITCODE) on $Path" }
+    return Get-ImportedFunctionNames ([string[]]$output)
+}
+
+# The names among $Names ("<dll>!<function>") whose function starts a
+# process: one beginning with CreateProcess or ShellExecute, WinExec, or
+# one beginning with ntdll's lower-level NtCreateProcess, ZwCreateProcess,
+# NtCreateUserProcess, ZwCreateUserProcess or RtlCreateUserProcess (so
+# their Ex forms too), whatever the module (an API set can carry
+# CreateProcessW), compared case-sensitively. One by one on the pipeline.
+function Get-ProcessStartImports([string[]]$Names) {
+    $prefixes = @('CreateProcess', 'ShellExecute', 'NtCreateProcess', 'ZwCreateProcess',
+        'NtCreateUserProcess', 'ZwCreateUserProcess', 'RtlCreateUserProcess')
+    foreach ($name in @($Names | Where-Object { $_ })) {
+        $function = $name.Substring($name.IndexOf('!') + 1)
+        $starts = $function -ceq 'WinExec'
+        foreach ($prefix in $prefixes) {
+            if ($function.StartsWith($prefix, [StringComparison]::Ordinal)) { $starts = $true }
+        }
+        if ($starts) { $name }
+    }
+}
+
+# What is wrong with a filter's imported functions, one line each on the
+# pipeline: nothing listed or no kernel32.dll function (a reader that sees
+# nothing must not pass), or a function that starts a process
+# (Get-ProcessStartImports). The filter does not start the host
+# (src/host_start.h says why); the step that would is compiled into the
+# same library and only an unreferenced function keeps its import out. So
+# this rests on the linker dropping unreferenced functions: the filter's
+# link says /OPT:REF (CMakeLists.txt), which takes effect in a Release
+# build (/O2 gives /Gy), the one built, checked and packaged; a Debug
+# filter keeps the step's code and fails this rule.
+function Get-FilterImportProblems([string[]]$Names) {
+    $all = @($Names | Where-Object { $_ })
+    if ($all.Count -eq 0) { 'no imported function listed' }
+    elseif (-not @($all | Where-Object { $_.StartsWith('kernel32.dll!', [StringComparison]::Ordinal) })) {
+        'no kernel32.dll function listed'
+    }
+    foreach ($name in @(Get-ProcessStartImports $all)) { "$name starts a process" }
+}
+
 # The names a program finds beside the host: the stage list's top-level
 # DLLs. Never filters\*: those are loaded into other programs' processes,
 # not the host's.
@@ -498,8 +586,17 @@ function Assert-Imports($StageList) {
         Write-Output "imports of $($entry.Destination): $($imports -join ', ')"
         Write-Output "  Windows list names used by $($entry.Destination): $((Get-UsedWindowsNames $imports -Rule $rule) -join ', ')"
         if ($offenders.Count -gt 0) { $failed += "$($entry.Destination) imports $($offenders -join ', ')" }
+        # A filter imports no function that starts a process
+        # (Get-FilterImportProblems). A -TestHooks package's -ReplaceNative
+        # file is copied in after this check and is not looked at.
+        if ($rule -eq 'filter') {
+            $functions = @(Get-ImportedFunctions $dumpbin $entry.Source)
+            $problems = @(Get-FilterImportProblems $functions)
+            Write-Output "  imported functions of $($entry.Destination): $($functions.Count)"
+            if ($problems.Count -gt 0) { $failed += "$($entry.Destination): $($problems -join ', ')" }
+        }
     }
-    if ($failed.Count -gt 0) { throw "imports outside the installation and the lists of Windows' own: $($failed -join '; ')" }
+    if ($failed.Count -gt 0) { throw "imports that break the rules (outside the installation and the lists of Windows' own, or a filter's process start): $($failed -join '; ')" }
 }
 
 # Step 4's copy, with the generated SOURCE.txt. The stage directory must not
@@ -534,6 +631,75 @@ function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [st
         "/DRuntimeMinMajor=$RuntimeMinMajor", "/DRuntimeMinMinor=$RuntimeMinMinor", "/DMessagesFile=$MessagesFile")
     if ($TestHooks) { $defines += '/DTestHooks=1' }
     return , $defines
+}
+
+# The address Setup compiled from $IssPath (garim.iss) for $Arch fetches
+# Microsoft's runtime package from: the one `RuntimeAddress = '<address>';`
+# of $Arch's branch of the block `#if Arch == "arm64"` ... `#else` ...
+# `#endif`. The #else branch is x64's because garim.iss compiles for x64 or
+# arm64 only. Read as text, so anything else is an error, never a guess: a
+# block of another shape (another condition, an #elif, a nested directive,
+# no #else or #endif), an assignment outside it, a branch with none or two,
+# an address not on aka.ms, an address with anything but letters, digits
+# and . _ / - after https://aka.ms/ (such as {#...}, which the preprocessor
+# would expand in the compiled Setup and the text does not show). Directives
+# count only at the start of a line,
+# as garim.iss writes them. Lines that merely name RuntimeAddress (its uses
+# in the code) are not assignments. Returns one string. The installer's
+# tests print it for a check of the package that address serves today.
+function Get-RuntimeAddress([string]$IssPath, [string]$Arch) {
+    if ($Arch -ne 'x64' -and $Arch -ne 'arm64') { throw "Get-RuntimeAddress: -Arch must be x64 or arm64, not '$Arch'" }
+    $name = Split-Path -Leaf $IssPath
+    $lines = Read-TextLines $IssPath
+    $assignment = '^\s*RuntimeAddress\s*=\s*''([^'']*)'';\s*$'
+    $directive = '^\s*#(if|ifdef|ifndef|elif|else|endif)\b'
+    $at = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match $assignment) { $i } })
+    if ($at.Count -eq 0) { throw "no RuntimeAddress assignment in $name" }
+
+    # The block's first line: the nearest directive above the first
+    # assignment, or above the #else when the arm64 branch has none.
+    $open = $at[0] - 1
+    while ($open -ge 0 -and $lines[$open] -notmatch $directive) { $open-- }
+    if ($open -ge 0 -and $lines[$open] -match '^#else\b') {
+        $open--
+        while ($open -ge 0 -and $lines[$open] -notmatch $directive) { $open-- }
+    }
+    if ($open -lt 0) { throw "${name}:$($at[0] + 1): RuntimeAddress is assigned outside any #if block" }
+    if ($lines[$open] -notmatch '^#') { throw "${name}:$($open + 1): a directive that does not start its line: '$($lines[$open])'" }
+    if ($lines[$open] -notmatch '^#if') { throw "${name}:$($at[0] + 1): RuntimeAddress is assigned outside the #if Arch == ""arm64"" block" }
+    if ($lines[$open].TrimEnd() -cne '#if Arch == "arm64"') {
+        throw "${name}:$($open + 1): the RuntimeAddress block opens with '$($lines[$open].Trim())', not '#if Arch == ""arm64""'"
+    }
+
+    $found = @{ arm64 = New-Object Collections.Generic.List[string]; x64 = New-Object Collections.Generic.List[string] }
+    $branch = 'arm64'
+    $end = -1
+    for ($i = $open + 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($line -match $directive) {
+            if ($line -notmatch '^#') { throw "${name}:$($i + 1): a directive that does not start its line: '$line'" }
+            if ($line -match '^#endif\b') { $end = $i; break }
+            if ($line -match '^#else\b' -and $branch -eq 'arm64') { $branch = 'x64'; continue }
+            throw "${name}:$($i + 1): '$($line.Trim())' in the RuntimeAddress block, which holds only #if Arch == ""arm64"", #else and #endif"
+        }
+        if ($line -match $assignment) { $found[$branch].Add($Matches[1]) }
+    }
+    if ($end -lt 0) { throw "${name}:$($open + 1): the RuntimeAddress block has no #endif" }
+    if ($branch -ne 'x64') { throw "${name}:$($open + 1): the RuntimeAddress block has no #else" }
+    foreach ($i in $at) {
+        if ($i -gt $end) { throw "${name}:$($i + 1): RuntimeAddress is assigned outside the #if Arch == ""arm64"" block" }
+    }
+    foreach ($key in 'arm64', 'x64') {
+        $addresses = $found[$key]
+        if ($addresses.Count -ne 1) { throw "the $key branch of the RuntimeAddress block (${name}:$($open + 1)) assigns it $($addresses.Count) times, not once" }
+        if (-not $addresses[0].StartsWith('https://aka.ms/', [StringComparison]::Ordinal)) {
+            throw "the $key address '$($addresses[0])' does not begin with https://aka.ms/"
+        }
+        if ($addresses[0] -cnotmatch '^https://aka\.ms/[A-Za-z0-9._/-]+$') {
+            throw "the $key address '$($addresses[0])' holds characters other than letters, digits and . _ / - after https://aka.ms/"
+        }
+    }
+    return $found[$Arch][0]
 }
 
 function Find-Iscc {

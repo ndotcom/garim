@@ -3277,7 +3277,7 @@ fn a_start_held_by_the_spacing_reads_as_starting_in_the_tray() {
     let view = rig.view();
     assert_eq!(rig.starts(), 1, "the spacing did not hold the start");
     assert_eq!((view.phase, view.start_error), (Phase::Idle, None));
-    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
     assert_eq!(
         garim_app::view_model::window_view(&facts, false).row,
         Row::Starting
@@ -3780,7 +3780,7 @@ fn quit_during_a_readers_start_blocked_on_the_prompt_is_refused() {
     let quit = || {
         let view = rig.answers(Keeper::view);
         assert_eq!(view.phase, Phase::Starting);
-        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
         quit_allowed(facts.readers, facts.loop_exists_or_starting)
     };
     assert!(!quit(), "a Quit cut a reader's start");
@@ -3829,7 +3829,7 @@ fn a_readers_start_that_found_no_camera_reads_its_row_in_the_tray() {
     );
     let view = rig.wait(|view| view.start_error.is_some());
     assert_eq!(view.start_error, Some(start_failed(NO_CAMERA)));
-    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
     assert_eq!(
         garim_app::view_model::window_view(&facts, false).row,
         Row::NoCamera
@@ -5757,7 +5757,7 @@ fn stopped_plainly(rig: &Rig) {
 /// stands while the window is not shown.
 fn row_of(view: &LoopView) -> garim_app::view_model::Row {
     use garim_app::window::pass::{facts, shown_liveness};
-    let facts = facts(view, shown_liveness(view, Duration::ZERO), None);
+    let facts = facts(view, shown_liveness(view, Duration::ZERO), None, false);
     garim_app::view_model::window_view(&facts, false).row
 }
 
@@ -6285,7 +6285,7 @@ fn no_resting_view_until_the_bound(rig: &Rig, bound: Duration) {
     let no_resting_tray = || {
         let view = rig.view();
         assert_eq!(view.phase, Phase::Running, "{view:?}");
-        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
         let tray = garim_app::view_model::tray::tray_view(&facts, false, None);
         let row = row_of(&view);
         let resting = "state-badge-resting";
