@@ -16,4 +16,4 @@ window-back = 뒤로
 # The message shown (on Windows) when the window cannot be opened; its
 # title is `window-app-name`. Nothing is formatted into it.
 # draft (#262): not yet confirmed by the maintainer
-window-failed-text = 가림 창을 열 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.
+window-failed-text = 가림 창을 열 수 없어서 Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.

@@ -220,8 +220,8 @@ fn body(
 
 /// 오픈소스 라이선스: the licence's SPDX id on one line and, under it, the
 /// sentence naming it, as the update row's sentence is drawn, and the
-/// copyright line under that. Plain text on every system: it opens and
-/// reads nothing, so it asks for nothing.
+/// copyright line under that, as a block of its own. Plain text on every
+/// system: it opens and reads nothing, so it asks for nothing.
 fn licences_row(ui: &mut Ui, strings: &Strings) {
     row(ui, &strings.label(LICENCES_ID), |ui| plain(ui, LICENCE));
     padded(ui, ROW, |ui| {
@@ -231,7 +231,8 @@ fn licences_row(ui: &mut Ui, strings: &Strings) {
             &tokens::T3_REGULAR,
             true,
         );
-        ui.add_space(DETAIL_GAP);
+    });
+    padded(ui, ROW, |ui| {
         text(ui, &strings.label(COPYRIGHT_ID), &tokens::T3_REGULAR, true);
     });
 }
@@ -255,7 +256,9 @@ fn update_rows(
         strings.label(UPDATE_SENTENCE_ID),
     );
     let mut button = None;
-    row(ui, &strings.label(VERSION_ID), |ui| {
+    // As tall as the button, so the name is centred on its line as the
+    // version and the button are.
+    row_of_height(ui, &strings.label(VERSION_ID), size::BUTTON_SMALL, |ui| {
         // Laid out right to left: the button stands at the row's end.
         button = Some(weak_button(ui, &name, &sentence, enabled));
         plain(ui, VERSION);
@@ -418,8 +421,13 @@ pub(crate) fn text(ui: &mut Ui, label: &str, token: &TextToken, muted: bool) {
 
 /// One `.row` at least 46 tall: `name` on the left, `suffix` at its end.
 fn row(ui: &mut Ui, name: &str, suffix: impl FnOnce(&mut Ui)) {
+    row_of_height(ui, name, size::ROW_MIN - 2.0 * space::X3, suffix);
+}
+
+/// [`row`] with its content at least `height` tall, `name` and `suffix`
+/// centred on it.
+fn row_of_height(ui: &mut Ui, name: &str, height: f32, suffix: impl FnOnce(&mut Ui)) {
     padded(ui, ROW, |ui| {
-        let height = size::ROW_MIN - 2.0 * space::X3;
         let layout = Layout::left_to_right(Align::Center);
         ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout, |ui| {
             ui.set_min_height(height);
