@@ -1329,6 +1329,12 @@ mod tests {
         let held = Source::from_parts(capture, Err(refused), Err(refused), ());
         let gate = super::Gate::from_parts(handle, false, held.access_handle(), make, |_, _| {});
         assert_eq!(made.load(Ordering::SeqCst), 0, "made before the step ended");
+        assert!(gate.readers().is_none());
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            0,
+            "readers made it before the step ended"
+        );
         control.end_step();
         let _ = gate.readers();
         assert_eq!(made.load(Ordering::SeqCst), 1);

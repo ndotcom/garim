@@ -33,8 +33,9 @@ pub mod tray;
 /// controls (ui-spec section 4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupStep {
-    /// Step 2: camera access has not been decided, and no Garim Camera
-    /// step remains.
+    /// The camera access step (step 2 where the Garim Camera step exists):
+    /// camera access has not been decided, and no Garim Camera step
+    /// remains.
     CameraAccess,
     /// The camera driver's state is not known yet, or is settling right
     /// after a step: a frame with one sentence, and no loop.
@@ -5654,6 +5655,16 @@ mod tests {
         assert_eq!(
             pending(DriverSetup::Approved, None),
             Some(SetupStep::Checking)
+        );
+        // A wait that ran out gives way to the access step.
+        assert_eq!(
+            setup_step(
+                Access::Pending,
+                driver(DriverSetup::Unknown, None),
+                true,
+                true
+            ),
+            Some(SetupStep::CameraAccess)
         );
     }
 

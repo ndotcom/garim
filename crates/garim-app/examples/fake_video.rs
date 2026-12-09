@@ -13,7 +13,9 @@
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
 //! them all the same), its seams built from fakes fixed in that state: `access`
-//! (camera access waits for the system's answer), `checking` (the camera
+//! (the camera access step: camera access waits for the system's answer,
+//! with Garim Camera already set up and listed, so it reads "Step 2 of
+//! 2"), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
 //! `restart-garim`, `restart-mac`, `move` (not run from
 //! `/Applications`), `blocked` (a policy forbids it) and `failed`. No
