@@ -63,6 +63,11 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
 | Hollow mask | 쉬는 중 / Resting | No application reads Garim Camera. It is the tray's word: the tray says what is sent to others. The camera may be on for the window's own preview (entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) |
 
+While the setup guide's checking frame stands, shown or not, the tray
+reads 준비 중; on a setup step it reads 설정 필요. A launch with camera
+access not asked begins on the checking frame (the guide waits for Garim
+Camera's state first), so the tray reads 준비 중 for that moment.
+
 The running glyphs mean "frames are being sent for an application that
 reads Garim Camera, or that read it until a few seconds ago": with the
 window not shown the camera stops a moment after the last application
@@ -389,8 +394,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   Start menu (entered by the coordinator on 2026-12-08 under the
   maintainer's delegation; wording to be reviewed by them). Step 1 is
   absent on Linux with PipeWire too.
-  Without step 1 there is one screen, camera access, and no progress
-  bar.
+  Without step 1 the only possible setup screen is camera access, with
+  no progress bar; on Windows and Linux the system has no such question
+  today, so no setup view is shown.
 - Steps 1 and 2 are required and replace the preview and the controls;
   the top bar keeps Settings, Help and Close (the person stuck at a
   step is the one who needs Help; Back returns to the step, as from
@@ -436,8 +442,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
   Garim Camera"), no button, and no camera. If nothing settles within
   30 seconds after the host's launch step, the main view takes over and
-  says what its start finds; where camera access has not been asked,
-  step 2 comes first, with no progress bar. After the first answer an unsettled state
+  says what its start finds; when the wait runs out and camera access
+  has not been asked, step 2 is shown, with no progress bar (the old
+  order, as the fallback of a state that never settles). After the first answer an unsettled state
   keeps the main view and holds the "Garim Camera missing" row back:
   the window keeps the row and the picture it would show with the
   camera present, without the first-run sentence, so a moment in which
@@ -475,10 +482,12 @@ under the maintainer's delegation; wording to be reviewed by them):
 - The progress bar has two segments, one per step, the reached ones in
   the brand orange (the design system's "step progress"); it shows on
   step 1 while the system has the driver step and Garim Camera is not
-  listed, and on step 2 as 2 of 2 (both segments reached) when the
-  system has the driver step and Garim Camera is listed; step 2 shows
-  none when it is reached because the wait for Garim Camera's state ran
-  out.
+  listed, and on step 2 as 2 of 2 (both segments reached) only when the
+  system has the driver step and Garim Camera is listed; otherwise step
+  2 shows none (the wait for Garim Camera's state ran out; or the
+  extension reads approved and this process does not list the camera
+  yet: a later "reopen Garim" screen would read 1 of 2, and the bar
+  must not run backwards).
   (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
 - "Where do I choose?" comes with Help: its section on choosing the
   camera also says which camera to choose in a browser.
