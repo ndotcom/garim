@@ -62,6 +62,23 @@ way the app splits it and verifies it with the key file the app compiles.
   one computed over the files that remain. `SHA256SUMS` is not signed: it
   tells a damaged download, not where a file came from. What is
   published is shown to the maintainer first.
+- 0.1.0 is macOS only (the maintainer, 2026-12-09; `docs/roadmap.md`,
+  section 9): it publishes the macOS disk image alone. The workflow does
+  not know this yet. A tag's draft holds today the two Linux archives
+  (`build`, x86_64 and aarch64), the two Windows Setups (`windows-setup`,
+  x64 and ARM64), `garim-update.txt` and `SHA256SUMS`, which `publish`
+  computes over those five files; the signed disk image is uploaded by
+  hand afterwards (`platform/macos/README.md`), so `SHA256SUMS` does not
+  list it. Until the workflow is changed, the Linux archives AND the
+  Windows Setups are deleted from the draft before it is published, and
+  `SHA256SUMS` is replaced by one computed over what remains, the disk
+  image included. This is NOT yet what the workflow does: the change (no
+  Windows or Linux files in a tag's draft, and sums over the published
+  files) is owed, and goes through the six stages of `workflow.md`. The
+  update manifest names no file and no system: `scripts/update-manifest.sh`
+  writes the format, the version, the day and `min_reader` only, so it
+  announces the version to every app that reads it. (Entered by the
+  coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
 
 ## Before a tag
 
