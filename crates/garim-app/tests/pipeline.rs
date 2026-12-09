@@ -5127,14 +5127,18 @@ fn a_new_camera_start_builds_the_landmarker_again() {
     assert_eq!(started.landmarker.builds(), 1);
 }
 
-/// The product's own settings (the Mask style, its hold off) with a
-/// landmark build that would fail and a face in view: no picture says
-/// anything of masks, and no landmarker is built. This is the proof that
-/// nothing of the hint is reachable while `mask_hold` is false.
+/// The Mask style with its hold switched off explicitly (trial: the
+/// product's default under the trial has the hold on), a landmark build
+/// that would fail and a face in view: no picture says anything of masks,
+/// and no landmarker is built. This is the proof that nothing of the hint
+/// is reachable while `mask_hold` is false.
 #[test]
 fn with_the_hold_off_no_picture_says_blurred_or_unavailable() {
+    let mut settings = garim_app::settings::UserSettings::default().pipeline(false);
+    // trial: the hold is on under the mask style
+    settings.render.mask_hold = false;
     let mut harness = Setup {
-        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        settings,
         landmarker_builds: script(|_| Some(POSE_FATAL)),
         ..previewed()
     }

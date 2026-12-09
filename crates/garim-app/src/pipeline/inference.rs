@@ -1095,7 +1095,10 @@ mod tests {
     }
 
     fn settings() -> Settings {
-        crate::settings::UserSettings::default().pipeline(false)
+        let mut settings = crate::settings::UserSettings::default().pipeline(false);
+        // trial: the hold is on under the mask style
+        settings.render.mask_hold = false;
+        settings
     }
 
     /// The pair carries the settings it is handed with, not those current

@@ -178,12 +178,10 @@ impl UserSettings {
                 emoji: self.emoji,
                 // The cover holds a frame-sized copy only for the freeze.
                 keep_covered: self.face_lost == FaceLost::Freeze,
-                // The health-mask hold stays off until everything holds that
-                // `docs/roadmap.md` lists in section 9 under "The mask gate on
-                // other people's clips; what must hold before the mask hold is
-                // switched on (2026-12-06)"; the switch is the maintainer's to
-                // turn.
-                mask_hold: false,
+                // TRIAL BUILD ONLY (never merged): the health-mask hold is on
+                // under the mask style so the maintainer can see it; on main it
+                // is off (docs/roadmap.md section 9).
+                mask_hold: self.style == CoverStyle::Mask,
             },
         }
     }

@@ -721,6 +721,28 @@ fn pipeline_settings_follow_the_user_settings() {
     }
 }
 
+/// Trial build only: the health-mask hold is on exactly under the mask
+/// style, so no other style keeps a frame-sized buffer for it.
+#[test]
+fn trial_the_hold_follows_the_mask_style() {
+    for style in [
+        CoverStyle::Mask,
+        CoverStyle::WholeFace,
+        CoverStyle::Mosaic,
+        CoverStyle::Emoji,
+    ] {
+        let settings = UserSettings {
+            style,
+            ..UserSettings::default()
+        };
+        assert_eq!(
+            settings.pipeline(false).render.mask_hold,
+            style == CoverStyle::Mask,
+            "{style:?}"
+        );
+    }
+}
+
 #[test]
 fn language_round_trips_and_an_unknown_value_is_system() {
     let scratch = Scratch::new("language");

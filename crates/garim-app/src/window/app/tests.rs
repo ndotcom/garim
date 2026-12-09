@@ -249,9 +249,10 @@ enum Found {
     /// No face.
     NoFaces,
     /// One face, fixed in the frame's middle. The mask hold is off in
-    /// these tests (`UserSettings::pipeline` sets `mask_hold: false`), so
-    /// no style asks for landmarks and the landmarker is never asked for;
-    /// `landmarker_asked` is set if it is all the same.
+    /// these tests (trial: `UserSettings::pipeline` turns it on under the
+    /// mask style, so these tests use another style), so no style asks for
+    /// landmarks and the landmarker is never asked for; `landmarker_asked`
+    /// is set if it is all the same.
     OneFace { landmarker_asked: Arc<AtomicBool> },
 }
 
@@ -8682,7 +8683,8 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
         Arc::clone(&owner),
     ));
     let mut app = App::new(
-        spawn(source, settings()),
+        // trial: the hold is on under the mask style
+        spawn(source, styled(CoverStyle::Mosaic).pipeline(false)),
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
         recording(System::Macos).0,

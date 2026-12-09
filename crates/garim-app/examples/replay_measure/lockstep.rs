@@ -658,7 +658,8 @@ mod runs {
                 .collect(),
             stages: Stages {
                 detector,
-                // The product's default settings keep the hold off: the
+                // The settings below keep the hold off (trial: the whole-face
+                // style, since the default mask style has it on): the
                 // landmarker is never asked for.
                 landmarker: move || Err::<garim_vision::Landmarker, _>(never),
                 cover: move |_| {
@@ -667,7 +668,12 @@ mod runs {
                     })
                 },
             },
-            settings: UserSettings::default().pipeline(false),
+            // trial: the hold is on under the mask style
+            settings: UserSettings {
+                style: garim_core::CoverStyle::WholeFace,
+                ..UserSettings::default()
+            }
+            .pipeline(false),
             signals,
             guard: setup.guard,
         };
