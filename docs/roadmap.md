@@ -1929,6 +1929,7 @@ Added to later tasks by the work so far:
 - **`release.sh` writes the signed image's checksum file (#605, e1a9513, 2026-12-09).** The signed form leaves `<image>.sha256` beside the stapled disk image (the line of `shasum -a 256`; written in the work directory, moved after the image, verified in place with `shasum --strict -c`); nothing is moved while either name exists in the output directory; a checksum that does not verify is removed and the image named as not to be uploaded; the unsigned forms write none. Precedents: ripgrep, WezTerm and KeePassXC write checksum files per file and only for what they publish. Its first real run is the second rehearsal. (The macOS lane's paragraph.)
 - **The setup guide opens with the product's opening line on its first screen and the camera access step asks plainly (#599, dc4323a; `ui-spec.md` in #600; 2026-12-09).** "이제 마스크를 직접 쓰지 않아도 돼요" heads the Garim Camera install screen, whose body begins "먼저 Garim Camera를 설치해 주세요."; the access step reads "카메라 사용을 허용해 주세요" / "허용하면 화면 속 얼굴에 마스크를 씌워 드려요."; the Korean of five lines is the maintainer's and unmarked; strings and one test only. Accepted for 0.1.0: the first screen doubles as the repair screen; a screen reader announces only the headline; two paths never show the opening line. (The UI lane's paragraph.)
 - **The dental mask takes the chosen colour (#604, 3846ecc, 2026-12-09).** The 3D mask is drawn in the colour "마스크 색" carries, scaled per channel against the White swatch so White draws the judged off-white bit for bit (ADR-0025's note). The maintainer saw the six colours at 1280x720 and answered "1. 좋아" to "as they are". Benches back to back on the M1: no change in cost. `mask_hold` is still off.
+- **#602 (3a02961, 2026-12-09): the Windows camera filters state what they are.** The filters that ship (x86, x64, Arm64X) carry a version resource compiled by the toolchain's resource compiler from a template CMake fills: FileDescription "Garim Camera" (the name every application lists the camera under, held equal to `identity.h`'s by a test; OBS's and LAV's filters append the file's kind, Garim writes the name alone so a module list and a camera list say the same words), ProductName "Garim", CompanyName "Netwalk Studio", the copyright line held equal to the macOS bundle's, and Garim's version, read from the workspace's `Cargo.toml` at configure time under the host's rule (`x.y.z` only). The ARM64 half of the Arm64X image gets none. Held on every pull request by a check of the built files on both runners, and by a device test on the installed filters. Seen on the Windows 11 ARM64 guest, Garim not started: Explorer's Details for both filters (the copyright sign drawn as the sign), and the module list of a process with the filter loaded, 64-bit and 32-bit: "Garim Camera", product "Garim", company "Netwalk Studio". Not seen: a browser's own module page with the camera open. With #589 every Windows binary Garim installs now states its product, maker, copyright line and version. (The Windows lane's paragraph.) One web search for the literal text "ledge://conflicts" left the guest's Edge during the look (a mistyped address; nothing of the project in it).
 - **Decided and approved on 2026-12-09, not yet built.** (1) The setup guide's new sentences: the opening line on the first screen ("이제 마스크를 직접 쓰지 않아도 돼요"; "먼저 Garim Camera를 설치해 주세요. …") and on the access step "카메라 사용을 허용해 주세요" / "허용하면 화면 속 얼굴에 마스크를 씌워 드려요." (the maintainer: "1. 좋아"; #599, open). (2) Under the 3D mask, Settings' brief-loss note becomes "잠깐 놓친 정도면 계속 가려 둬요." (the maintainer: "1. 1"; the English, "A brief loss keeps the face covered.", is a draft), and the mask style's line is "마스크는 하관을 가려 줘요." (the maintainer's wording; the English, "The mask covers the lower half of your face.", is a draft); both go in with the switch of `mask_hold`. (3) The six colours of the 3D mask as drawn (each reads as its swatch's colour, darker on the lit panels; the maintainer, shown three sheets: "1. 좋아"; #604, open). (4) On Windows a readers record is trusted as a hint, not a grant (the maintainer: "승인"; ADR-0012's amendment, #601, merged as e8ae690); nothing is built by it: the switch also needs the Windows tray to report its presence, which it reports as unknown today. (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
 
 ## 10. Windows, after 0.1.0
@@ -1984,12 +1985,22 @@ guest for the real-camera rows.
 
 The Windows build's limits today:
 
-- The covered picture is sent only while Garim's window is on screen
-  (reader demand is macOS only, `platform::reader_demand`): with the
-  window minimised or the screen locked, a reader sees the filter's
-  grey placeholder (the neutral frame), never the raw camera; closing
-  the window quits Garim (by the code; the three window rows are not
-  yet measured on the guest).
+- A reader that is reading when the window is minimised or the screen
+  locks keeps getting the covered picture: the loop it keeps runs on
+  while the window is not shown (`crates/garim-app/tests/keeper.rs`,
+  `a_reader_keeps_the_loop_when_the_window_is_not_shown_and_copies_stop`,
+  whose source has no reader demand, as Windows today). What is missing
+  on Windows is the START (reader demand is macOS only,
+  `platform::reader_demand`; the Windows tray does not report its
+  presence): with the window not shown, a reader that begins, or begins
+  again after the loop stopped (it left for longer than the two
+  seconds' bound, or the count read unknown past its bound), gets the
+  filter's grey placeholder (the neutral frame), never the raw camera,
+  until the window is shown again; and closing the window quits Garim.
+  (Corrected on 2026-12-09: this item said the covered picture was sent
+  only while the window is on screen. By the keeper's tests, which are
+  the same on every system; not measured on a Windows machine with a
+  real reader.)
 - The window needs OpenGL 2.0 or later from the graphics driver and has
   no fallback (`ui-spec.md`).
 - Edge 158 and Chrome 158 are the only readers measured against the
