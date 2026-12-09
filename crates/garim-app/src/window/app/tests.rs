@@ -8780,7 +8780,8 @@ fn the_guide_reaches_the_window_from_the_settings_file() {
     }
 }
 
-// Step 1 of the setup view: camera access behind a button.
+// The camera access step of the setup view, on a system without the Garim
+// Camera step.
 
 use crate::window::controls::CONTROLS_IDS;
 
@@ -8845,7 +8846,9 @@ impl ScriptedAccess {
 
 /// An app on `system` on a [`NoCamera`] source whose starts fail with
 /// `kind`, its camera access `script`'s with the wake wired as `run` wires
-/// it; the source's start count.
+/// it; the source's start count. Its driver setup is not applicable: it
+/// models a system without the Garim Camera step, where camera access is
+/// the only step.
 fn stepped_with(
     system: System,
     ctx: &egui::Context,
@@ -8887,7 +8890,7 @@ fn setup_needed(app: &App) -> Option<(Glyph, String)> {
 }
 
 #[test]
-fn a_pending_access_draws_step_1_and_neither_preview_nor_controls() {
+fn a_pending_access_draws_the_access_step_and_neither_preview_nor_controls() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, _) = stepped(&ctx, &script);
@@ -8937,7 +8940,7 @@ fn pressing_get_started_asks_for_access_once_and_starts_no_loop() {
 }
 
 #[test]
-fn step_1_stays_while_the_answer_is_pending() {
+fn the_access_step_stays_while_the_answer_is_pending() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, starts) = stepped(&ctx, &script);
@@ -9559,13 +9562,13 @@ fn focused_logic(ctx: &egui::Context, app: &mut App, focused: Option<bool>) {
 }
 
 #[test]
-fn granted_access_with_an_unlisted_camera_goes_to_step_2_without_a_start() {
+fn granted_access_with_an_unlisted_camera_goes_to_the_garim_camera_step_without_a_start() {
     let ctx = themed();
     let (mut app, _, starts) = driven(&ctx, DriverSetup::NotRequested, UNLISTED);
     for _ in 0..5 {
         let tree = passes(&ctx, &mut app, 1);
         assert!(shows_id(&app, &tree, INSTALL_TITLE));
-        assert!(shows_id(&app, &tree, "setup-progress-2"));
+        assert!(shows_id(&app, &tree, "setup-progress-1"));
         assert!(!shows_main(&app, &tree));
         assert!(!app.wanted(Some(true)));
     }
@@ -9913,22 +9916,19 @@ fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
     }
 }
 
-/// The first install, both seams scripted: no start before the main view.
+/// The first install, both seams scripted: Garim Camera first, camera
+/// access second, and no start before the main view.
 #[test]
-fn step_1_then_step_2_then_the_main_view() {
+fn the_extension_step_then_the_access_step_then_the_main_view() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, starts) = stepped(&ctx, &script);
     let control = driver_on(&ctx, &mut app, DriverSetup::NotRequested, UNLISTED);
     let asked = opener_on(&mut app);
     let tree = pass_of(&ctx, &mut app);
-    assert!(shows_step(&app, &tree));
-    assert!(shows_id(&app, &tree, "setup-progress-1"));
-    press_get_started(&ctx, &mut app);
-    script.answer(Access::Granted);
-    let tree = passes(&ctx, &mut app, 2);
     assert!(shows_id(&app, &tree, INSTALL_TITLE));
-    assert!(shows_id(&app, &tree, "setup-progress-2"));
+    assert!(shows_id(&app, &tree, "setup-progress-1"));
+    assert!(!shows_step(&app, &tree));
     press_step(&ctx, &mut app, OPEN_SETTINGS);
     assert_eq!(control.requests(), 1);
     control.set(DriverSetup::AwaitingApproval, UNLISTED);
@@ -9938,13 +9938,58 @@ fn step_1_then_step_2_then_the_main_view() {
     control.set(DriverSetup::Unknown, UNLISTED);
     let tree = passes(&ctx, &mut app, 3);
     assert!(shows_id(&app, &tree, CHECKING));
-    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the main view");
+    assert_eq!(script.requests.get(), 0, "access asked before Garim Camera");
     control.set(DriverSetup::Approved, LISTED);
     let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(shows_id(&app, &tree, "setup-progress-2"));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the main view");
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests.get(), 1);
+    script.answer(Access::Granted);
+    let tree = passes(&ctx, &mut app, 2);
     assert!(shows_main(&app, &tree));
     assert_eq!(settle(&app, &starts, 1), 1);
     passes(&ctx, &mut app, 5);
     assert_eq!(starts.load(Ordering::SeqCst), 1, "exactly one start");
+}
+
+/// Garim Camera's step is reached while camera access has not been asked:
+/// nothing on the way waits for it. In the product the keeper asks the
+/// source for readers on every turn, whatever the access; the gate makes
+/// the source once the driver's launch step has ended; making it creates
+/// the reader watch, whose first look runs by itself and sets "listed";
+/// nothing on that path waits for camera access. Here the fake driver's
+/// facts change with no input to the window, and its wake asks for the
+/// pass that draws the step.
+#[test]
+fn the_extension_step_is_reached_with_access_not_asked() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = stepped(&ctx, &script);
+    let control = driver_on(&ctx, &mut app, DriverSetup::Unknown, None);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, CHECKING));
+    assert!(!shows_step(&app, &tree));
+    let seen = repaints(&ctx);
+    control.set(DriverSetup::NotRequested, UNLISTED);
+    assert!(asked(&seen, Duration::ZERO), "no repaint asked for");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_id(&app, &tree, INSTALL_TITLE));
+    assert!(shows_id(&app, &tree, "setup-progress-1"));
+    assert!(!app.wanted(Some(true)));
+    control.set(DriverSetup::Approved, LISTED);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(shows_step(&app, &tree));
+    assert!(shows_id(&app, &tree, "setup-progress-2"));
+    assert_eq!(script.requests.get(), 0);
+    press_get_started(&ctx, &mut app);
+    assert_eq!(script.requests.get(), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "before the main view");
+    script.answer(Access::Granted);
+    let tree = passes(&ctx, &mut app, 2);
+    assert!(shows_main(&app, &tree));
+    assert_eq!(settle(&app, &starts, 1), 1);
 }
 
 /// [`run`] gives the window the driver setup its parts carry, after

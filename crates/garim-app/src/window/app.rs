@@ -64,31 +64,35 @@
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
 //!   from three places (About's rows in [`App::draw_sub`], the permission
-//!   panel's 카메라 설정 열기 in [`App::draw`], step 2's 시스템 설정 열기
+//!   panel's 카메라 설정 열기 in [`App::draw`], the Garim Camera step's 시스템 설정 열기
 //!   in [`App::draw_setup`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
 //!   stored only by its confirmation's 그대로 보여주기 button. Every other
 //!   way the confirmation closes (its other button, Escape, the backdrop,
 //!   hiding the window, the window losing focus, leaving Settings, the
 //!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
-//! - While camera access reads pending, the main screen shows the setup
-//!   step ([`view_model::setup_step`]) in place of the preview and the
-//!   controls. Towards the keeper such a pass is a hidden window's, as
-//!   Settings' is: no loop is asked for and nothing is started; the step's
-//!   button only asks the system ([`CameraAccess`]). The status is read on
-//!   the first pass, on the pass after the access's wake, right after the
-//!   step's own request, and, after a wake whose read still says pending,
-//!   on each pass until it is decided; never otherwise. The tray reads
-//!   "setup needed" while the step is, or would be, shown.
-//! - Once access is granted, the camera driver's facts choose the checking
-//!   frame or a screen of step 2 the same way ([`view_model::setup_step`]):
-//!   they are read once per pass at the start of `logic`, drawn or not,
-//!   and kept for the pass. No such pass asks for a loop. While the
-//!   driver is unsettled after its first look the main view holds the
-//!   "Garim Camera missing" row back through one function,
-//!   [`view_model::held`], on the drawn pass ([`Preview::set_hold`]) and
-//!   on the unseen facts alike ([`App::unseen`]); past [`UNSETTLED_LIMIT`]
-//!   nothing is held back and no checking frame is shown.
+//! - The camera driver's facts choose the checking frame or a screen of
+//!   the Garim Camera step (step 1) in place of the preview and the
+//!   controls ([`view_model::setup_step`]), whatever the camera access:
+//!   Garim Camera is set up first. They are read once per pass at the
+//!   start of `logic`, drawn or not, and kept for the pass. While the
+//!   driver is unsettled after its first look and access is granted, the
+//!   main view holds the "Garim Camera missing" row back through one
+//!   function, [`view_model::held`], on the drawn pass
+//!   ([`Preview::set_hold`]) and on the unseen facts alike
+//!   ([`App::unseen`]); past [`UNSETTLED_LIMIT`] nothing is held back and
+//!   no checking frame is shown.
+//! - Once no Garim Camera step remains and camera access reads pending,
+//!   the main screen shows the camera access step (step 2) the same way;
+//!   a refused access shows the main view and its permission panel. The
+//!   access step's button only asks the system ([`CameraAccess`]). The
+//!   status is read on the first pass, on the pass after the access's
+//!   wake, right after the step's own request, and, after a wake whose
+//!   read still says pending, on each pass until it is decided; never
+//!   otherwise. Towards the keeper a pass of any setup step is a hidden
+//!   window's, as Settings' is: no loop is asked for and nothing is
+//!   started. The tray reads "setup needed" while a step other than
+//!   checking is, or would be, shown.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -177,11 +181,12 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 /// interval after it is followed. 30 s leaves a margin. Past it the main
 /// view takes over and its start says what it finds; a settle whose
 /// re-reads keep failing stays unknown for as long as they fail, and a
-/// later answer of the driver can still bring step 2 back.
+/// later answer of the driver can still bring the Garim Camera step back.
 const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long after the user's install or try-again the window may still
-/// open System Settings by itself when step 2 turns to "approval awaited"
+/// open System Settings by itself when the Garim Camera step turns to
+/// "approval awaited"
 /// (ui-spec 4.1). The driver answers a request within its 5 s cap, and the
 /// read of the extension's state that shows that answer is bounded at 5 s
 /// (`garim-vcam`'s camera-extension setup): 10 s together. A change to
@@ -949,7 +954,8 @@ struct App {
     /// The driver's facts as read at the start of this pass's `logic`
     /// ([`App::read_driver`]), kept for the pass so `logic` and `ui` agree.
     driver_now: DriverFacts,
-    /// The previous pass showed a setup kind (step 1, checking or step 2):
+    /// The previous pass showed a setup kind (a Garim Camera screen,
+    /// checking or the camera access step):
     /// [`view_model::setup_step`]'s `after_step`.
     after_step: bool,
     /// Since when the driver's facts have been unsettled
@@ -959,17 +965,20 @@ struct App {
     /// They have been unsettled for longer than [`UNSETTLED_LIMIT`]; stays
     /// set until they settle.
     unsettled_long: bool,
-    /// The last drawn main-screen pass drew the checking frame or step 2.
+    /// The last drawn main-screen pass drew the checking frame or the Garim
+    /// Camera step.
     driver_shown: bool,
     /// The window's focus as this pass's `logic` read it (`None`: the
     /// system cannot tell).
     focused_now: Option<bool>,
-    /// Some pass since the last drawn pass of checking or step 2 read the
+    /// Some pass since the last drawn pass of checking or the Garim Camera
+    /// step read the
     /// window without focus, or could not tell: a drawn pass of those that
     /// reads it focused has regained it.
     focus_lost: bool,
     /// When Install or Try again asked the system to install Garim Camera:
-    /// the switch's pane in System Settings is opened once step 2 shows
+    /// the switch's pane in System Settings is opened once the Garim Camera
+    /// step shows
     /// that approval is awaited, within [`OPEN_AFTER_REQUEST_LIMIT`] of it
     /// (ui-spec 4.1).
     open_after_request: Option<Instant>,
@@ -1416,7 +1425,7 @@ impl App {
     /// such pass after a main view ends the window's demand, no pass runs
     /// [`Preview::pass`], and the tray is told the unseen facts with the
     /// window asking for no loop. The driver is asked for a new read on
-    /// the first pass of checking or step 2 and on a regained focus
+    /// the first pass of checking or the Garim Camera step and on a regained focus
     /// ([`App::refresh_on_show`]). The step's button acts as
     /// [`App::take_step_button`] says, and a remembered "open System
     /// Settings" is acted on ([`App::open_when_approval_is_awaited`]),
@@ -1453,8 +1462,9 @@ impl App {
     }
 
     /// Asks the driver for a new read of the extension's state when this
-    /// drawn pass of `step` is the first to show checking or step 2 (from
-    /// the main view or step 1), or when it finds the window focused after
+    /// drawn pass of `step` is the first to show checking or the Garim
+    /// Camera step (from the main view or the camera access step), or when
+    /// it finds the window focused after
     /// some pass since the last such drawn pass, drawn or logic-only, found
     /// it unfocused or could not tell (the user may come back from System
     /// Settings). A hidden window and a logic-only pass never come here.
@@ -1469,8 +1479,8 @@ impl App {
         }
     }
 
-    /// The step's button was pressed at `now` on `step`: step 1 asks for
-    /// camera access and reads the status at once, so an answer given
+    /// The step's button was pressed at `now` on `step`: the camera access
+    /// step asks for camera access and reads the status at once, so an answer given
     /// inside the request, which wakes nobody, is seen; install and try
     /// again ask the driver to install Garim Camera and remember to open
     /// System Settings once approval is awaited; still off opens the
