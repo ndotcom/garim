@@ -5,7 +5,7 @@
 #   cargo fuzz run --sanitizer none <target> fuzz/corpus/<target> fuzz/seeds/<target>
 [package]
 name = "garim-fuzz"
-version = "0.0.0"
+version = "0.0.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -19,7 +19,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # With a version, since deny.toml denies wildcards and cargo-deny counts a
 # path dependency without one as a wildcard.
-garim-vcam = { path = "../crates/garim-vcam", version = "0.0.0" }
+garim-vcam = { path = "../crates/garim-vcam", version = "0.0.2" }
 # The update manifest's reader, compiled by path (ADR-0026); the same
 # versions as garim-app's.
 minisign-verify = "0.3.0"
