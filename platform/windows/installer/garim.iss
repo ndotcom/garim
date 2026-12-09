@@ -133,6 +133,14 @@ CreateUninstallRegKey=RegistrationReadBack
 ; silent run with /SUPPRESSMSGBOXES it answers Cancel and exits with 1).
 ; Global\ covers Setups in other sessions.
 SetupMutex=GarimSetup,Global\GarimSetup
+; One icon for Setup, its uninstaller and the entry under Installed apps,
+; the app's own, as VS Code's and WezTerm's Inno Setup scripts do. Setting
+; SetupIconFile replaces the engine's built-in icon, its dark-mode one too.
+; The path is relative to this script's directory, Inno Setup's source
+; directory. The Start-menu entry has no IconFilename: it takes the icon
+; garim-app.exe carries (crates/garim-app/build.rs).
+SetupIconFile=..\..\..\assets\icon\garim.ico
+UninstallDisplayIcon={app}\garim-app.exe
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
