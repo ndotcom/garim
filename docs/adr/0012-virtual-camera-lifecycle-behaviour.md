@@ -233,7 +233,8 @@ for one that is updated.
   approval is disputed (some report the device appearing without a
   relaunch).
 - So the reader watch and the transport recover across a FIRST approval
-  at best; after the extension was switched off and on, or updated, the
+  at best [Changed 2026-12-09: see the amendment 'The gate waits for the
+  extension']; after the extension was switched off and on, or updated, the
   host has to be started again. The 5 s re-read stays (it costs
   microseconds and covers the cases that do recover). What Garim does
   about it (telling the user to restart Garim, or restarting itself when
@@ -326,7 +327,7 @@ minimised, covered, or on Settings or About).
   start tries, and the next try makes Garim the feeder. The count of a
   host whose transport started is what it was. The third condition is
   open: whether another process of the same user can write a readers
-  record is not checked. Until it is decided the keeper behaves there as
+  record is not checked. [Decided 2026-12-09: see the amendment 'on Windows a readers record is a hint'.] Until it is decided the keeper behaves there as
   before. Measured
   in the Windows guest on 2026-12-03: Edge 158 and Chrome 158 load the
   filter in their video-capture utility process, at medium integrity
@@ -759,7 +760,8 @@ The wording is to be reviewed by the maintainer.
   ptpwebcam and Apple's guide do. Otherwise the request is submitted by
   the user's button, as VCam and ldenoue do. A start without a window
   never submits it.
-- **No device call before the answer.** Until the read and the request
+- **No device call before the answer.** [Changed 2026-12-09: see the
+  amendment 'The gate waits for the extension'] Until the read and the request
   have answered (bounded at 5 s for the read and 5 s for the request's first answer;
   a request that has answered "needs the user's approval" stays alive
   until its last answer, however long the user takes;
@@ -782,3 +784,184 @@ The wording is to be reviewed by the maintainer.
   needs a new version.
 - **Record.** The measurement's record is the macOS lane's hands-on note
   of 2026-12-08.
+
+## Amendment, 2026-12-09: the gate waits for the extension
+
+- **What was found.** The maintainer installed the rehearsal build 0.0.1
+  on a second Mac (an M3 Max) and allowed the extension in System
+  Settings. The window stayed on its unchanging checking frame
+  ("Garim Camera를 확인하고 있어요") for at least 10 s by their account
+  (the driver's settle: 15 s plus up to 5 s) and then asked for Garim
+  to be reopened ("가림을 다시 시작해 주세요"); reopened, it worked.
+  By the code and this ADR's measurements (note of 2026-12-02, amendment
+  of 2026-12-08): on a first install the launch step ends at once (no
+  switched-on copy exists), the gate opens, the reader watch lists
+  devices, and a process that has touched Core Media I/O before the
+  extension exists for it does not gain the camera: measured for an
+  extension switched off and on and for a replacement; for a first
+  approval it is inferred, and matches the one install seen. So a first
+  install is expected to reach "reopen".
+- **The gate's rule.** The real source (reader watch, camera list,
+  capture, virtual camera, and the remembered camera-access request) is
+  made only when the driver's `may_open` is true. "In place": a
+  switched-on copy of the extension is known, by a read or by this run's
+  own request completing (which counts even if later reads fail; a read
+  that answers with no switched-on copy ends it, except in the
+  confirmation after a completion, which ends at the first read showing
+  the copy on or at the settle's length). On an ordinary launch this
+  confirmation means three more properties reads after the request
+  completes (at 1 s, at 2 s and at the settle's end). `may_open`: the launch step has ended and the
+  extension is in place, or the driver cannot say: not an installed
+  bundle; the launch step's limit passed without the step's own end, or
+  one driver step has run longer than it; a caught panic, once the
+  launch step has ended (during the launch step a panicking driver is
+  treated as a stuck one and the step's limit opens the gate);
+  three failed reads 5 s apart (`Failed(StateUnreadable)` while they
+  stand). Latched: the gate never closes (`StateUnreadable` itself
+  stands only while the failures do). An exit by the clock wakes nobody:
+  the keeper sees it at its next `readers()`, every 100 ms.
+- **What the driver publishes.** One snapshot, read by one atomic load:
+  the state, "listed", "in place" and `may_open`. A new state, `Finding`:
+  the extension came into place in this process after its launch step
+  ended and before the process looked at the devices; it leaves for
+  `Approved` when the camera is listed, for `ApprovedNotVisible` when the
+  settle passes, and for the read's own state if the copy is switched off
+  again; never on an ordinary launch, after an update, or after a look
+  (off and on under an open gate ends in `ApprovedNotVisible`). New kind
+  `SetupFailure::StateUnreadable`: the system did not answer about the
+  extension's state three times running; a read that answers ends it.
+- **The fold's rules for an approval.** `Finding` has its own bound in
+  the driver, twice the settle (30 s; its ordinary longest is the settle
+  path, about 25 s: the first look, the settle, and the confirming read
+  waiting up to one look of the watch and its own bound); at the bound
+  the state is whatever is then known. Right after a completion the fold
+  uses "in place", not the last read, so a lagging read does not publish
+  "awaiting approval". A first install's "needs approval" answer (it
+  arrived while no switched-on copy was known) is dropped when a read
+  shows a copy switched on and no entry of that read still awaits
+  approval, and the request stays alive for its
+  completion; an update's (it arrived while a copy was on) is not
+  dropped. After three failed reads the state is
+  `Failed(StateUnreadable)` even when older entries are still held.
+- **How a held driver learns of a switch-on** (reads are properties
+  requests, not device calls): its own request's answers; on macOS 15.1+
+  the system's extension observer, whose callback for Garim's extension
+  starts reads at once, at 1 s and at 2 s (where it is missing or fails to
+  register: one log line, not an error); the window's `refresh()` every
+  5 s while it shows a setup frame with the gate held and is not hidden
+  to the tray; and its refresh on regained focus.
+- **A held start.** `start` waits for the launch step and only then
+  asks `may_open` (asking first would fail the first start of every Mac
+  whose extension is already approved and bring it back through the
+  retry). It does not wait for "in place"; it returns a
+  non-fatal "held" (`Output`, `WaitForDevice`) having made nothing, and
+  when a `readers()` or `cameras()` call opens the gate after a start
+  was refused, the gate asks the keeper for that start (a later start
+  that succeeds by itself asks for nothing). While held,
+  `readers()` answers none, nothing on the frame path changes and no
+  camera of any kind is opened. Nothing of Garim's is sent while held;
+  the extension, if it runs, shows its own "Garim is not running"
+  picture.
+- **The guide's order.** Garim Camera first, camera access second (the
+  access request is made only when the gate opens). Measured 2026-12-09
+  (one Mac, macOS 26, an unsandboxed probe, camera access not determined;
+  no sandboxed one): the device list held Garim Camera at the first look.
+- **What does not change.** An update whose new copy awaits approval
+  while the old copy is on and serving: the gate opens as before (the
+  coordinator, 2026-12-09), since holding it would take a working camera
+  away with the window possibly hidden, and a replacement by the same
+  team asked for no approval in every measurement of this ADR. The cover
+  policy (ADR-0004). Reader demand, once the gate is open.
+- **Considered and not taken.** A background schedule or grace period of
+  Garim's own: no precedent, removed after the plan's red team. Holding
+  the gate during an update's pending approval (above). Garim relaunching
+  itself first (route (b)): kept as the fallback for an extension switched
+  or updated under a running host, and for 0.1.0 if a first approval on a
+  clean machine shows route (a) failing.
+- **Precedents.** No project was found that holds device calls back for a
+  first approval (searched: OBS, closeup, mosaico-cam, LemurCam,
+  silhouette, ldenoue/cameraextension, about twenty smaller ones); the
+  decision rests on Garim's own measurements. OBS
+  (`plugins/mac-virtualcam/src/obs-plugin/plugin-main.mm` at d6101e1)
+  submits the request when its output is created (L262-264), sets its
+  "installed" flag when the request completes (L105-107) and looks the
+  device up at its start (L376-417), and tells the user that a restart
+  may be needed (`plugins/mac-virtualcam/src/obs-plugin/data/locale/en-US.ini`
+  L2-3 at d6101e1); it refuses to start its virtual camera output while approval
+  is pending (L117-119, L301 at 552a88a8). Line numbers here refer to
+  the commit named with them. hkay-dev/closeup notes that the
+  list is built at the process's first lookup (`docs/notes.md:42` at
+  c1cd744) and relaunches itself once (`App.swift` L900-925). LemurCam
+  re-reads every 2.5 s while its setup window is open, the one re-read
+  found while approval is awaited (`SetupView.swift:65-75` at 575040b3).
+  Mozilla VPN registers the workspace observer on 15.1+, only warning if
+  that fails (`src/platforms/macos/macosextensioncontroller.mm` L41-48 at
+  de078a96); DuckDuckGo takes its callbacks as one change and re-reads
+  (`SystemExtensionManager.swift` L370-433 at 8ec86549), once after
+  300 ms (`macOS/DuckDuckGoVPN/DuckDuckGoVPNAppDelegate.swift:545-549`
+  at 8ec86549); Mozilla VPN takes the callback itself as the answer.
+  Garim's reads at once, at 1 s and at 2 s are its own steps, without
+  precedent: three reads spanning 2 s cover a lag several times
+  DuckDuckGo's 300 ms, and a read was answered in 0.06 to 0.3 s in the
+  logs of 2026-12-09, so the three do not overlap. Both wait for
+  the request's answer (Mozilla VPN L514-529 at 646f3e6; DuckDuckGo
+  L478-576 at 3121b78). Three attempts follow sing-box (three tries 1 s
+  apart, `SystemExtension.swift:102-119` at 09a1dae5), spaced by the
+  read's own 5 s bound; Windscribe retries once
+  (`systemextensions_mac.mm:329-335` at 8df28931); DuckDuckGo
+  (`SystemExtensionManager.swift:61,63,176-184` at 3121b78e), DefGuard
+  (`system_extension.rs:21,225-235` at 2a250dae), plank
+  (`camera-activation.m:154-162` at feaebce5) and isocast
+  (`virtual_camera.m` L308 at dd2d1038) give up at once; IVPN
+  (`addon.m:217-226,263` at 2e579a89) and LemurCam
+  (`CameraExtensionController.swift:430-431` at 575040b3) keep the last state (for
+  DuckDuckGo, Windscribe, IVPN and DefGuard only the read function was
+  read, not its callers).
+- **Stated limits.** With Garim's window closed to the tray, a later
+  switch-on is noticed only by the system's push (seen for a replacement on macOS 26 on 2026-12-09: the driver logged the system's notice three times within 0.4 s of replacing the extension; not yet seen for a switch-on in System Settings or a first approval) or when the window is shown again;
+  until then a reader gets no picture, and a reader's attempt to start
+  Garim does not show the window. The window's 5 s `refresh()` runs while the window
+  runs passes, which macOS may slow for a covered window (not measured).
+  The limit on a running step sees only the driver's own step. A copy switched off within
+  the settle's length after an approval reads as in place for that long.
+  A first approval on a clean machine is not yet measured: route (a) is
+  to be proved by a first approval on the maintainer's M3 Max with the
+  fixed build before 0.1.0 relies on it; until then it rests on the
+  replacement and off-and-on measurements.
+
+Entered by the coordinator on 2026-12-09 from the macOS lane's closed
+design, under the maintainer's delegation; wording to be reviewed by
+them. The product changes it brings (no camera is opened while Garim
+Camera is not in place; the guide asks for the extension first) were
+reported to the maintainer that day.
+
+## Amendment, 2026-12-09: on Windows a readers record is a hint
+
+- **The question.** The "Where" item above leaves reader demand off on Windows (`platform::reader_demand` answers no there, `crates/garim-app/src/platform/mod.rs:82-95`): "The third condition is open: whether another process of the same user can write a readers record is not checked" (L328-331). Not on screen means, on Windows today, minimised or locked: closing the window quits Garim (`docs/roadmap.md:1980-1984`). Citations are at origin/main 9b90ed2.
+- **What a forged record gains, and does not.**
+  - Nothing new against the camera: Windows grants desktop applications the camera as a class ("Camera privacy settings for desktop apps can't be changed at an individual desktop app level", Microsoft's support page on app permissions for a camera); a desktop program of the user can open the real camera itself.
+  - It can make Garim hold the camera, running or resting; ADR-0021 accepts this residual already (`0021:243-245`, `:507-514`). The system's camera indicator and privacy page should then name Garim: expected, not yet seen on a real PC (`docs/roadmap.md:1924`).
+  - What it can read is what any reader of Garim Camera gets: `Frames` grants the user read only (`crates/garim-vcam/src/windows/objects.rs:157-160`) and holds the host's finished `OutputFrame` (`0021:137-141`), the cover policy's output; a bare face only under "show as is", which the tray announces (`docs/ui-spec.md:92`). Never the raw camera frame.
+  - A process of the user can set `Wake` with no record at all (the filter opens it with `EVENT_MODIFY_STATE`, `platform/windows/src/frame_source.h:77`, and sets it at each claim, `frame_source.cpp:325`): that only makes the watch scan early; a scan that finds no counted record asks for nothing.
+  - Who can write. The host creates the objects; the filter never creates a named object (it opens them, `frame_source.cpp:32,369,469`; its only creations are two unnamed events of its own thread, `filter.cpp:123-124`, and `CreateProcessW`, `host_start.cpp:417`). `Readers` and `Wake` are made by the reader watch once at start-up, `Frames` by the transport at each start (`0021:447-458`), each with an explicit descriptor (`sys.rs:205-226`, `:257-268`): owner the user, a protected DACL for the user, SYSTEM and OWNER RIGHTS (no `WRITE_DAC` for anyone), and a medium label with no-write-up, `S:(ML;;NW;;;ME)` (`objects.rs:157-179`; `0021:61-81`). Other users cannot open them; a low-integrity or AppContainer process cannot write `Readers` or set `Wake`: measured in the guest with default descriptors (`0021:78-81`, provisional) and in the descriptor's test (`0021:303`); an AppContainer writer against the product's descriptor is not verified (`0021:268-273`).
+- **Precedents** (read at source; none verifies the sender).
+  - OBS Windows, obsproject/obs-studio at d6101e1a8a38: `shared/obs-shared-memory-queue/shared-memory-queue.c` L85 (created with NULL security), L115 (the filter opens read-only); `virtualcam-filter.cpp` L216-237. No reader-to-OBS signal; nothing starts OBS.
+  - OBS macOS, same commit, `plugins/mac-virtualcam/src/obs-plugin/OBSDALMachServer.mm` L71-75: any connecting port becomes a frame recipient; no pid or audit-token check.
+  - akvirtualcamera, webcamoid/akvirtualcamera at 9cf77ae6379e: `VCamUtils/src/messageserver.cpp` L134 (listens on `INADDR_ANY`), `Service/src/service.cpp` L238-243, L274 (self-reported pid, unverified). Listening opens no camera.
+  - UnityCapture at 3ed54c325e0a, `Source/shared.inl` L54, L88, L119: a "want frame" event with the default DACL, set by the filter, unverified; it throttles a running game and opens no device.
+  - Microsoft's VirtualCamera sample, microsoft/Windows-Camera at 626f8b19c5f3: `Samples/VirtualCamera/VirtualCameraSystray/SystrayApplicationContext.cs` L77-81 (a pipe granted to `WorldSid`, ReadWrite), L101-102 (`// Launch main app` on any connection); `AugmentedMediaSource.cpp` L154-156, L269; README L17, L205. There the physical camera is opened by the media source in the Frame Server on a real client's start, not by the app the pipe launches; Garim's host opens the camera itself, so Garim's guard is visibility, not architecture.
+  - No sentence of Microsoft's was found that processes of the same user are not a security boundary (the MSRC servicing criteria name user, session and process boundaries and say nothing of same-user processes); the decision does not rest on one.
+- **Decided** (option (a), the record as a hint):
+  1. A readers record is a hint that a reader may be present, not a grant: it may ask the keeper for a loop, and the loop still starts only through the keeper's existing guards (camera access known to be granted, the tray icon present: `crates/garim-app/src/keeper.rs:609-614`), with the neutral frame first ("A reader's demand", above).
+  2. The objects keep the security they have today: created by the host; the filter never creates a named object; owner the user; a protected DACL for the user, SYSTEM and OWNER RIGHTS; a medium label with no-write-up (`objects.rs:157-179`). No code change is needed for this; any change that widens it reopens this decision.
+  3. Garim holding the camera for a reader is always visible: in Garim's tray (row 7, solid mask, "얼굴 가리는 중 / Face covered" while an application reads Garim Camera, `docs/ui-spec.md:63,99`; row 1, the Camera glyph, when a bare face is sent, `:92`) and in the system's camera indicator. An application reads Garim Camera while the filter's streaming thread beats its record, which it does only while the graph runs (`platform/windows/src/filter.cpp:650,657`): a graph left paused does not count, and one paused after running stops counting by the rule of sentence 5.
+  4. A record alone never changes a setting and never starts a process. (The filter, loaded in a real reader, may start the host; that is "camera starts Garim", a separate item.)
+  5. A reader that stops normally clears its own record at once by compare-and-swap (`frame_source.cpp:174,244,252,262`, `:490`). The record of a reader that died or hangs stops counting when its heartbeat stands still: the host frees it after a second, judged at a scan; with the late-scan rule about three seconds at worst (`0021:202-216`, `:500-506`); a suspended or hung reader also stops counting and claims again when it resumes; so does a reader whose graph is paused. A process that keeps beating keeps counting: the residual already accepted (`0021:243-245`, `:507-514`).
+  6. Option (b), verifying the reader, is not built. Cost: the record carries a random token and a heartbeat, "never derived from a process id" (`crates/garim-vcam/src/windows/layout.rs:348-353`), and ADR-0010 forbids the transport anything that names a reader, "no process id, no path" (`docs/adr/0010-no-ip-networking-local-ipc-allowed.md:53`); verifying would need an ADR-0010 amendment, a new layout version with new names (`0021:59-60`), and opening each reader's process, which an elevated reader would refuse to a medium host (not verified). Gain: little, since a forger of the same user can load Garim's filter DLL into itself and pass a "module loaded" check (reasoning, not measured), and could open the camera directly anyway.
+
+  With these, `platform::reader_demand` may answer yes for Windows; its doc and the "Where" item are updated in the same change.
+- **Not decided here.** Camera starts Garim (`HostPath` written by the installer, `--started-by-camera`; roadmap 10, item 5). A host alive in the tray with no window (roadmap 10, item 3). The measurements with real meeting applications.
+- **The invariants.** (1) Cover: not touched; a reader's loop starts with the neutral frame and follows the cover policy; no path to the raw frame is added. (2) No recognition: not touched; the record holds a token and a heartbeat. (3) No network: not touched; the objects are ADR-0010's named forms, unchanged. (4) No persistence: not touched. (5) Licences: not touched; nothing copied, no dependency. None is weakened.
+- **Open facts, not verified.** An AppContainer writer against the product's descriptor (`0021:268-273`). The system's camera indicator and privacy page on a real PC (`docs/roadmap.md:1924`). Readers other than Edge 158 and Chrome 158 (L331-335): Teams, Zoom, Firefox. A reader's start with the screen locked. The guest's window has not opened in any boot since 2026-12-09 10:35, so the reader-demand rows may be CI-only (the two runners) for a while.
+
+Approved by the maintainer on 2026-12-09 ("승인", to the six sentences as put to them). Entered by the coordinator; wording to be reviewed by them. Nothing is built by this amendment: `platform::reader_demand` still answers no on Windows until the change that switches it, which also needs the Windows tray to report its presence: a reader's start passes only while the tray icon is present (`keeper.rs:2085-2089`), and the Windows tray reports "unknown" today (`crates/garim-app/src/platform/windows.rs:285-287`), so with `reader_demand` alone a reader would still start nothing. What holds the rules by test: the keeper's and the source's tests on every system, `garim-vcam`'s Windows watch tests on both runners, and the filter's own (a paused source opens nothing; the count returns to zero after pause and after stop). The end-to-end rows (a streaming probe and a minimised real host: its capture opens, and closes within the bounds after the probe stops (a scan, then the keeper's two seconds for a known zero, `crates/garim-app/src/platform/mod.rs:117-131`); a forged record: the host starts and the tray says so) need a machine whose window opens and that has a camera; no CI runner has either, so they are run by hand and recorded, not claimed. A stated limit: on Windows the host does not read the per-user switch that lets desktop applications use the camera before a reader's start; with it off the start ends as a capture error, that is the neutral frame.

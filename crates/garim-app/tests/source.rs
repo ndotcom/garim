@@ -1982,9 +1982,36 @@ fn record_demand(source: &mut Recording, on: bool) {
 
 type Gate = garim_app::source::Gate<Recording>;
 
+/// The fake driver setup's control set to a held gate: the extension not in
+/// place, so the camera system may not be made. The fake starts with both
+/// `true`, so every test of a held gate says so here, explicitly.
+fn hold(control: &garim_vcam::fake::FakeDriverSetup) {
+    control.set_in_place(false);
+    control.set_may_open(false);
+}
+
+/// The control set to an open gate: the step ended and the extension in
+/// place, as the real driver reports it then.
+fn open(control: &garim_vcam::fake::FakeDriverSetup) {
+    control.end_step();
+    control.set_in_place(true);
+    control.set_may_open(true);
+}
+
+/// A fake driver setup that holds the gate, and its control.
+fn held_setup() -> (
+    garim_vcam::DriverSetupHandle,
+    Arc<garim_vcam::fake::FakeDriverSetup>,
+) {
+    let (handle, control) = garim_vcam::fake::driver_setup();
+    hold(&control);
+    (handle, Arc::new(control))
+}
+
 /// A gate over a [`Recording`]: the gate, the fake driver setup's control,
 /// the calls (each `make` notes "make" with the setup's waits so far), and
-/// the access script of its handle. The step ends first when `ended`.
+/// the access script of its handle. With `ended` the step has ended and
+/// the gate is open from the start; otherwise the gate is held.
 struct Gated {
     gate: Gate,
     setup: Arc<garim_vcam::fake::FakeDriverSetup>,
@@ -1994,10 +2021,9 @@ struct Gated {
 }
 
 fn gated(ended: bool, access: Access) -> Gated {
-    let (handle, control) = garim_vcam::fake::driver_setup();
-    let control = Arc::new(control);
+    let (handle, control) = held_setup();
     if ended {
-        control.end_step();
+        open(&control);
     }
     let (source, script, record) = source_with_access(access);
     let calls = Calls::default();
@@ -2047,6 +2073,9 @@ fn before_the_step_ends_cameras_readers_and_access_answer_none() {
 #[test]
 fn start_waits_for_the_step_then_makes_the_source_once_and_hands_on_one_start() {
     let mut gated = gated(false, Access::Granted);
+    // What the driver says once the step it waits for has ended with the
+    // extension in place; the fake's wait cannot change it by itself.
+    gated.setup.set_may_open(true);
     assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
     assert_eq!(gated.setup.waits(), 1);
     assert_eq!(
@@ -2063,8 +2092,10 @@ fn start_waits_for_the_step_then_makes_the_source_once_and_hands_on_one_start() 
 #[test]
 fn a_gate_whose_step_never_ends_opens_at_the_bound() {
     // The fake's wait answers at once that the step has not ended: the
-    // bound passed. The source is made and started all the same.
+    // bound passed, and the driver's snapshot then says the camera system
+    // may be made (its clock exit). The source is made and started.
     let mut gated = gated(false, Access::Granted);
+    gated.setup.set_may_open(true);
     assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
     assert_eq!(gated.setup.waits(), 1);
     assert!(calls(&gated).contains(&"start".to_owned()));
@@ -2082,6 +2113,7 @@ fn a_made_sources_failing_start_is_the_gates_error_every_time() {
 #[test]
 fn a_second_start_makes_nothing_again() {
     let mut gated = gated(false, Access::Granted);
+    gated.setup.set_may_open(true);
     let _ = start(&mut gated.gate);
     let _ = start(&mut gated.gate);
     let makes = calls(&gated)
@@ -2094,10 +2126,11 @@ fn a_second_start_makes_nothing_again() {
 
 #[test]
 fn a_make_that_panicked_fails_every_later_start_output_fatal() {
-    let (handle, _control) = garim_vcam::fake::driver_setup();
+    let (handle, control) = held_setup();
     let (source, _, _) = source_with_access(Access::Granted);
     let make = || -> Recording { panic!("a make that panics") };
     let mut gate = Gate::from_parts(handle, false, source.access_handle(), make, record_demand);
+    control.set_may_open(true);
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(&mut gate)));
     assert!(panicked.is_err(), "the panic reaches the keeper");
     assert_eq!(start(&mut gate).err(), Some(OUTPUT_FATAL));
@@ -2107,6 +2140,7 @@ fn a_make_that_panicked_fails_every_later_start_output_fatal() {
 #[test]
 fn the_keepers_retry_handle_reaches_the_made_source() {
     let gated = gated(false, Access::Granted);
+    gated.setup.set_may_open(true);
     let calls = Arc::clone(&gated.calls);
     let keeper = Keeper::spawn(
         Box::new(gated.gate),
@@ -2133,7 +2167,7 @@ fn the_cover_picture_answer_is_there_before_the_gate_opens() {
 fn once_the_step_has_ended_readers_makes_the_source_without_a_start() {
     let gated = gated(false, Access::Granted);
     assert_eq!(gated.gate.readers(), None);
-    gated.setup.end_step();
+    open(&gated.setup);
     assert_eq!(gated.gate.readers(), Some(ReaderCount::Known(3)));
     assert_eq!(
         calls(&gated),
@@ -2149,7 +2183,7 @@ fn the_camera_choice_and_reader_demand_reach_the_made_source() {
         id: FakeCapture::device(),
         name: "Desk".to_owned(),
     });
-    gated.setup.end_step();
+    open(&gated.setup);
     let _ = gate.cameras();
     assert_eq!(
         gated.calls.lock().unwrap().clone(),
@@ -2181,7 +2215,7 @@ fn the_access_status_is_read_before_and_after_the_gate_opens_without_making_the_
     let handle = gated.gate.access_handle();
     assert_eq!(handle.status(), Access::Refused);
     assert_eq!(calls(&gated), [] as [String; 0]);
-    gated.setup.end_step();
+    open(&gated.setup);
     let _ = gated.gate.readers();
     gated.access.set(Access::Granted);
     assert_eq!(handle.status(), Access::Granted);
@@ -2195,7 +2229,7 @@ fn an_access_request_before_the_gate_opens_is_issued_once_when_it_opens() {
     handle.request();
     handle.clone().request();
     assert_eq!(gated.access.requests(), 0, "remembered, not made");
-    gated.setup.end_step();
+    open(&gated.setup);
     let _ = gated.gate.readers();
     assert_eq!(gated.access.requests(), 1);
     let _ = gated.gate.readers();
@@ -2205,7 +2239,7 @@ fn an_access_request_before_the_gate_opens_is_issued_once_when_it_opens() {
 #[test]
 fn no_access_request_is_issued_when_the_gate_opens_if_none_was_made() {
     let gated = gated(false, Access::Pending);
-    gated.setup.end_step();
+    open(&gated.setup);
     let _ = gated.gate.readers();
     assert_eq!(gated.access.requests(), 0);
 }
@@ -2219,7 +2253,7 @@ fn an_access_request_after_the_gate_opened_is_issued_at_once() {
 
 #[test]
 fn a_grant_through_the_handle_before_the_gate_opened_counts_for_the_made_sources_guard() {
-    let (handle, control) = garim_vcam::fake::driver_setup();
+    let (handle, control) = held_setup();
     let (watch, readers) = leaked_watch();
     // The handle exists before the source and asks through its own copy of
     // the camera system; the source made later has its own counter until
@@ -2238,7 +2272,7 @@ fn a_grant_through_the_handle_before_the_gate_opened_counts_for_the_made_sources
     let gate = garim_app::source::Gate::from_parts(handle, false, access, make, |_, _| {});
     gate.access_handle().request();
     readers.set(ReaderCount::Known(1));
-    control.end_step();
+    open(&control);
     // The gate opens: the remembered request is made, and the source,
     // made now, reads the reader's arrival before any grant.
     assert_eq!(gate.readers(), Some(ReaderCount::Unknown));
@@ -2247,23 +2281,23 @@ fn a_grant_through_the_handle_before_the_gate_opened_counts_for_the_made_sources
     assert_eq!(gate.readers(), Some(ReaderCount::Known(1)));
 }
 
-/// A gate whose `make` panics, over a camera system whose access says
+/// A held gate whose `make` panics, over a camera system whose access says
 /// `access`: the gate, the setup's control and the access script.
 fn gate_whose_make_panics(
     access: Access,
 ) -> (Gate, Arc<garim_vcam::fake::FakeDriverSetup>, FakeAccess) {
-    let (handle, control) = garim_vcam::fake::driver_setup();
+    let (handle, control) = held_setup();
     let (source, script, _) = source_with_access(access);
     let make = || -> Recording { panic!("a make that panics") };
     let gate = Gate::from_parts(handle, false, source.access_handle(), make, record_demand);
-    (gate, Arc::new(control), script)
+    (gate, control, script)
 }
 
 #[test]
 fn a_request_remembered_before_a_make_that_panicked_is_still_made() {
     let (gate, control, script) = gate_whose_make_panics(Access::Pending);
     gate.access_handle().request();
-    control.end_step();
+    open(&control);
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate.readers()));
     assert!(made.is_err(), "the panic reaches the keeper");
     assert_eq!(script.requests(), 1);
@@ -2272,6 +2306,7 @@ fn a_request_remembered_before_a_make_that_panicked_is_still_made() {
 #[test]
 fn a_start_after_a_make_that_panicked_waits_no_more() {
     let (mut gate, control, _) = gate_whose_make_panics(Access::Granted);
+    control.set_may_open(true);
     let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(&mut gate)));
     assert!(first.is_err());
     assert_eq!(start(&mut gate).err(), Some(OUTPUT_FATAL));
@@ -2279,8 +2314,9 @@ fn a_start_after_a_make_that_panicked_waits_no_more() {
 }
 
 #[test]
-fn the_remembered_request_is_made_when_start_opens_the_gate() {
-    let (handle, _control) = garim_vcam::fake::driver_setup();
+fn the_remembered_access_request_is_made_when_the_gate_opens() {
+    let (handle, control) = held_setup();
+    control.end_step();
     let (source, script, _) = source_with_access(Access::Pending);
     let at_make = Arc::new(Mutex::new(None));
     let (seen, asked) = (Arc::clone(&at_make), script.clone());
@@ -2291,11 +2327,203 @@ fn the_remembered_request_is_made_when_start_opens_the_gate() {
     };
     let mut gate = Gate::from_parts(handle, false, source.access_handle(), make, record_demand);
     gate.access_handle().request();
+    assert_eq!(start(&mut gate).err(), Some(HELD));
+    assert_eq!(script.requests(), 0, "held: remembered, not made");
+    control.set_in_place(true);
+    control.set_may_open(true);
     assert_eq!(start(&mut gate).err(), Some(MADE_SOURCE_FAILS));
     assert_eq!(script.requests(), 1);
     // The gate opens the handle before it makes the source, so the request
     // is made before the made source's start.
     assert_eq!(*at_make.lock().unwrap(), Some(1));
+}
+
+// --- the gate held until the extension is in place (ADR-0012) -------------
+
+/// A start while the gate is held: the gate's own error, `Output`,
+/// `WaitForDevice`.
+const HELD: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::WaitForDevice,
+};
+
+/// A keeper's own source that only counts its starts, each of which fails
+/// `HELD`: an `Output` error, which only a `User` retry re-arms (the
+/// keeper's `rearms`). Its retry handle is handed out through `handle`.
+struct Probe {
+    starts: Arc<AtomicUsize>,
+    handle: mpsc::Sender<garim_app::keeper::RetryHandle>,
+}
+
+impl LoopSource for Probe {
+    fn start(&mut self, _: garim_app::pipeline::Settings) -> Result<Started, StageError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Err(HELD)
+    }
+
+    fn attach(&mut self, retry: garim_app::keeper::RetryHandle) {
+        let _ = self.handle.send(retry);
+    }
+
+    fn access(&self) -> Option<Access> {
+        None
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        None
+    }
+
+    fn set_camera(&mut self, _: &CameraChoice) {}
+
+    fn cameras(&self) -> Option<garim_app::keeper::Listing> {
+        None
+    }
+}
+
+/// A real keeper's retry handle and a count of the `User` retries made
+/// through it: the keeper stands on its probe's failed start, so each
+/// `User` retry taken on a turn starts the probe once more, and nothing
+/// else does.
+struct UserRetries {
+    keeper: Keeper,
+    starts: Arc<AtomicUsize>,
+    handle: garim_app::keeper::RetryHandle,
+}
+
+impl UserRetries {
+    fn new() -> UserRetries {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (send, handle) = mpsc::channel();
+        let probe = Probe {
+            starts: Arc::clone(&starts),
+            handle: send,
+        };
+        let keeper =
+            Keeper::spawn(Box::new(probe), UserSettings::default().pipeline(false)).unwrap();
+        wait_until(&keeper, "the probe's first start failed", |view| {
+            view.start_error.is_some()
+        });
+        let handle = handle.recv_timeout(GUARD).unwrap();
+        UserRetries {
+            keeper,
+            starts,
+            handle,
+        }
+    }
+
+    /// The `User` retries taken so far. Two turns: the first takes a retry
+    /// made before it, the second shows that nothing more was deferred.
+    fn count(&self) -> usize {
+        turn(&self.keeper);
+        turn(&self.keeper);
+        self.starts.load(Ordering::SeqCst) - 1
+    }
+}
+
+#[test]
+fn nothing_is_made_while_the_extension_is_not_in_place() {
+    let mut gated = gated(false, Access::Pending);
+    gated.setup.end_step();
+    let snapshot = gated.gate.driver_setup().snapshot();
+    assert!(!snapshot.may_open && !snapshot.in_place);
+    gated.gate.access_handle().request();
+    assert_eq!(start(&mut gated.gate).err(), Some(HELD));
+    assert_eq!(gated.gate.readers(), None);
+    assert!(gated.gate.cameras().is_none());
+    assert_eq!(start(&mut gated.gate).err(), Some(HELD));
+    assert_eq!(calls(&gated), [] as [String; 0], "the make never ran");
+    assert_eq!(gated.access.requests(), 0, "the remembered request waits");
+    assert_eq!((gated.record.lists(), gated.record.opens()), (0, 0));
+}
+
+#[test]
+fn a_held_start_fails_held_and_does_not_wait_for_in_place() {
+    let mut gated = gated(false, Access::Granted);
+    // The step has not ended: the start waits for it (the fake answers at
+    // once that it did not end) and then fails, with no wait for "in place".
+    assert_eq!(start(&mut gated.gate).err(), Some(HELD));
+    assert_eq!(gated.setup.waits(), 1, "the launch step's wait only");
+    gated.setup.end_step();
+    assert_eq!(start(&mut gated.gate).err(), Some(HELD));
+    assert_eq!(gated.setup.waits(), 1, "an ended step is not waited for");
+    assert_eq!(calls(&gated), [] as [String; 0]);
+}
+
+#[test]
+fn the_gate_opens_when_may_open_turns_true_and_asks_for_the_start_it_refused() {
+    let retries = UserRetries::new();
+    let mut gated = gated(false, Access::Granted);
+    gated.setup.end_step();
+    gated.gate.attach(retries.handle.clone());
+    assert_eq!(start(&mut gated.gate).err(), Some(HELD));
+    assert_eq!(gated.gate.readers(), None);
+    assert_eq!(retries.count(), 0, "held: nothing asked yet");
+    gated.setup.set_in_place(true);
+    gated.setup.set_may_open(true);
+    assert_eq!(gated.gate.readers(), Some(ReaderCount::Known(3)));
+    let _ = gated.gate.readers();
+    let _ = gated.gate.cameras();
+    let makes = calls(&gated)
+        .iter()
+        .filter(|c| c.starts_with("make"))
+        .count();
+    assert_eq!(makes, 1);
+    assert_eq!(retries.count(), 1, "one User retry for the refused start");
+}
+
+#[test]
+fn a_make_with_no_refused_start_counts_no_retry() {
+    let retries = UserRetries::new();
+    let mut gated = gated(false, Access::Granted);
+    gated.gate.attach(retries.handle.clone());
+    open(&gated.setup);
+    assert_eq!(gated.gate.readers(), Some(ReaderCount::Known(3)));
+    assert_eq!(retries.count(), 0);
+}
+
+#[test]
+fn a_start_that_succeeds_after_a_held_one_counts_no_retry() {
+    let retries = UserRetries::new();
+    let mut gated = gated(false, Access::Granted);
+    gated.setup.end_step();
+    gated.gate.attach(retries.handle.clone());
+    assert_eq!(start(&mut gated.gate).err(), Some(HELD));
+    gated.setup.set_in_place(true);
+    gated.setup.set_may_open(true);
+    assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
+    assert!(calls(&gated).contains(&"start".to_owned()), "made, started");
+    let _ = gated.gate.readers();
+    assert_eq!(retries.count(), 0);
+}
+
+#[test]
+fn an_ordinary_launch_first_start_is_not_held() {
+    let retries = UserRetries::new();
+    let mut gated = gated(false, Access::Granted);
+    gated.gate.attach(retries.handle.clone());
+    // The launch step ends with the extension in place before the first
+    // start, as on a Mac whose extension is already approved.
+    open(&gated.setup);
+    assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
+    assert!(calls(&gated).contains(&"start".to_owned()), "made, started");
+    assert_eq!(retries.count(), 0);
+}
+
+#[test]
+fn the_gate_follows_may_open() {
+    let gated = gated(false, Access::Granted);
+    gated.setup.end_step();
+    assert_eq!(gated.gate.readers(), None, "may not open: nothing");
+    gated.setup.set_may_open(true);
+    assert_eq!(gated.gate.readers(), Some(ReaderCount::Known(3)), "made");
+    gated.setup.set_may_open(false);
+    gated.setup.set_in_place(false);
+    assert_eq!(
+        gated.gate.readers(),
+        Some(ReaderCount::Known(3)),
+        "an open gate stays open"
+    );
+    assert!(gated.gate.cameras().is_some());
 }
 
 /// The lines of the function whose signature line starts with `signature`
@@ -2396,7 +2624,7 @@ impl garim_capture::Capture for AskingPanics {
 
 #[test]
 fn a_remembered_request_that_panics_as_the_gate_opens_leaves_the_make_in_place() {
-    let (handle, control) = garim_vcam::fake::driver_setup();
+    let (handle, control) = held_setup();
     let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
         plain_transport_fn;
     let asking = garim_app::source::Source::from_parts(
@@ -2415,7 +2643,7 @@ fn a_remembered_request_that_panics_as_the_gate_opens_leaves_the_make_in_place()
         record_demand,
     );
     gate.access_handle().request();
-    control.end_step();
+    open(&control);
     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate.readers()));
     assert!(opened.is_err(), "the request's panic reaches the keeper");
     assert_eq!(

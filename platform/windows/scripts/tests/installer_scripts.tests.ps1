@@ -680,7 +680,7 @@ Test-Case 'a_release_build_logs_no_process_id_or_session' {
     $statements = Get-ReleaseLogStatements (Read-SourceLines $issPath)
     Assert-True ($statements.Count -ge 5) "the release log lines are found ($($statements.Count))"
     foreach ($statement in $statements) {
-        foreach ($word in 'ProcessId', '.Session', 'Mine', 'Holders[') {
+        foreach ($word in 'ProcessId', '.Session', 'Mine', 'Holders[', 'ImagePath', 'Buffer') {
             Assert-True (-not $statement.Contains($word)) "a release log line uses ${word}: $statement"
         }
     }
@@ -1291,6 +1291,27 @@ Test-Case 'garim_is_recognised_by_the_hosts_staged_file_name' {
             Where-Object { $_.Success } | ForEach-Object { $_.Groups[1].Value })
     Assert-Equal 1 $named.Count 'one HostFile constant in garim.iss'
     Assert-Equal $staged[0] $named[0] 'the host file garim.iss recognises and the one package.ps1 stages'
+}
+
+Test-Case 'garim_is_recognised_by_its_process_path' {
+    $issLines = Get-IssLines
+    $byName = @($issLines | Where-Object { $_ -match '(?<!Holder)IsGarim\(' })
+    Assert-Equal 0 $byName.Count "lines that call IsGarim: $($byName -join ' | ')"
+    $opens = @($issLines | Where-Object { $_ -match '\bOpenProcess\(' -and $_ -notmatch '^\s*function ' })
+    Assert-Equal 1 $opens.Count 'OpenProcess calls'
+    Assert-True ($opens[0].Contains('ProcessQueryLimitedInformation')) "the OpenProcess call asks for another right: $($opens[0])"
+    $body = Get-IssFunction $issLines 'function HolderIsGarim(const Holder: THolder): Boolean;'
+    $try = [Array]::IndexOf($body, 'try')
+    $finally = [Array]::IndexOf($body, 'finally')
+    Assert-True ($try -gt 0 -and $finally -gt $try) 'HolderIsGarim has a try..finally'
+    $closes = @($body[($finally + 1)..($body.Count - 1)] | Where-Object { $_ -match '^CloseHandle\(' })
+    Assert-Equal 1 $closes.Count 'CloseHandle calls after finally'
+    $exits = @($body[$try..$finally] | Where-Object { $_ -match '\bExit\b' })
+    Assert-Equal 0 $exits.Count 'Exit between try and finally'
+    foreach ($word in '.Name', 'Log(') {
+        $found = @($body | Where-Object { $_.Contains($word) })
+        Assert-Equal 0 $found.Count "HolderIsGarim lines with $word"
+    }
 }
 
 Test-Case 'every_custom_message_the_script_reads_is_generated' {
