@@ -16,13 +16,11 @@
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
-use fetch::Fetch;
 use manifest::{ReadError, Verdict};
 pub use version::Version;
 
@@ -124,22 +122,23 @@ pub(crate) fn check_once(
     }
     Err(FailureKind::Redirect)
 }
-/// The product's public keys, base64 as minisign prints them. Empty until
-/// the release keys exist (ADR-0026's preconditions): with no key the state
-/// is [`UpdateState::Unavailable`] and no connection is ever made. Two keys
-/// are entered together with the log filter `start.rs` must carry (a test
-/// holds both).
-pub(crate) const KEYS: &[&str] = &[];
+/// The product's public keys: each entry is the whole text of a minisign
+/// public key file under `keys/` (a comment line, then the key). The first
+/// is the key the release's manifest is signed with, the second the spare
+/// (ADR-0026). The list is these two files and nothing else, in every
+/// build: a test build compiles the same list.
+pub(crate) const KEYS: &[&str] = &[
+    include_str!("keys/garim-update-1.pub"),
+    include_str!("keys/garim-update-2.pub"),
+];
 
 /// The log targets of the HTTP client and TLS (`ureq`, `ureq_proto`,
-/// `rustls`, `rustls_platform_verifier`). They log error texts (for one,
-/// `rustls-platform-verifier` writes "failed to verify TLS certificate:"
-/// with the error), which Garim's log never carries. The start-up must drop
-/// every event of these targets before keys are entered in [`KEYS`]; a
-/// test fails when keys exist and `start.rs` does not name this constant.
-/// Its stated limit: that test only requires that start-up code names the
-/// constant; the test that an event of these targets is dropped is added
-/// with the filter, before any key is entered.
+/// `rustls`, `rustls_platform_verifier`). They log addresses, handshake
+/// detail and error texts (for one, `rustls-platform-verifier` writes
+/// "failed to verify TLS certificate:" with the error), which Garim's log
+/// never carries, so the start-up drops every event of these targets; a
+/// test fails when `start.rs` does not name this constant. Its stated
+/// limit: that test only requires that start-up code names the constant.
 pub const QUIET_LOG_TARGETS: &[&str] =
     &["ureq", "ureq_proto", "rustls", "rustls_platform_verifier"];
 
@@ -163,8 +162,8 @@ pub fn may_check(trigger: Trigger) -> bool {
 /// What the window shows about updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateState {
-    /// No key is compiled in: nothing can be verified, so nothing is asked.
-    /// No row is shown.
+    /// No key decoded, or a seam without an update check: nothing can be
+    /// verified, so nothing is asked. No row is shown.
     Unavailable,
     /// Nothing asked yet.
     Idle,
@@ -240,16 +239,18 @@ impl Default for UpdateHandle {
 }
 
 impl UpdateHandle {
-    /// The product's handle: the compiled-in keys and the running version.
-    /// Decodes the keys and nothing else: no client, provider or verifier is
-    /// built until a check runs. A key that does not decode makes the
-    /// handle [`UpdateState::Unavailable`], as no key does.
+    /// The product's handle: its compiled-in keys, this build's version and
+    /// the real client. Decodes the keys and nothing else: no client,
+    /// provider or verifier is built until a check runs. A key that does
+    /// not decode makes the handle [`UpdateState::Unavailable`]. In the
+    /// crate's own test build its client and its thread start panic, so no
+    /// unit test can reach the network through it.
     pub fn new() -> UpdateHandle {
         UpdateHandle::build(
             product_keys(),
             env!("CARGO_PKG_VERSION"),
-            Box::new(|| Box::new(Fetch::new())),
-            spawn_check_thread,
+            product_make_get(),
+            product_spawn,
         )
     }
 
@@ -372,18 +373,41 @@ fn outcome(state: &UpdateState) -> &'static str {
     }
 }
 
+/// The compiled-in keys, decoded as minisign reads its own key files. A
+/// key that does not decode leaves no key at all: the handle is then
+/// [`UpdateState::Unavailable`] and nothing is ever fetched.
 fn product_keys() -> Vec<PublicKey> {
-    let keys: Result<Vec<PublicKey>, _> =
-        KEYS.iter().map(|key| PublicKey::from_base64(key)).collect();
+    let keys: Result<Vec<PublicKey>, _> = KEYS.iter().map(|key| PublicKey::decode(key)).collect();
     keys.unwrap_or_else(|_| {
         tracing::warn!("update check: a compiled-in key does not decode");
         Vec::new()
     })
 }
 
-fn spawn_check_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-    thread::Builder::new()
+/// The real client, made on the check's thread.
+#[cfg(not(test))]
+fn product_make_get() -> MakeGet {
+    use fetch::Fetch;
+    Box::new(|| Box::new(Fetch::new()))
+}
+
+/// A unit test's product handle has no client: making one panics.
+#[cfg(test)]
+fn product_make_get() -> MakeGet {
+    Box::new(|| -> Box<dyn Get> { panic!("a test reached the network") })
+}
+
+#[cfg(not(test))]
+fn product_spawn(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
         .name("garim-update-check".to_owned())
         .spawn(job)
         .map(drop)
+}
+
+/// A unit test's product handle starts no check: a press panics on the
+/// caller's thread.
+#[cfg(test)]
+fn product_spawn(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    panic!("a test reached the network")
 }

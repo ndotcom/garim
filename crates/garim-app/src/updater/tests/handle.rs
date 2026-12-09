@@ -11,10 +11,11 @@ use std::time::Duration;
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
-use super::fixtures::{GOOD, TEST_KEY};
+use super::fixtures::{GOOD, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
+use crate::updater::manifest::{ReadError, read};
 use crate::updater::{
     FailureKind, Get, KEYS, QUIET_LOG_TARGETS, Reply, Trigger, UpdateHandle, UpdateState, Version,
-    may_check,
+    may_check, product_keys,
 };
 
 /// Replies with `body` as a 200, after `gate` lets it go when there is one.
@@ -224,18 +225,150 @@ fn a_failed_check_may_be_asked_again() {
     assert_eq!(made.load(Ordering::SeqCst), 2);
 }
 
+/// The key line (the second) of a minisign public key file's text.
+fn key_line(file: &str) -> &str {
+    file.lines().nth(1).expect("a key line")
+}
+
 #[test]
-fn the_products_handle_is_unavailable_while_the_key_list_is_empty() {
-    if KEYS.is_empty() {
-        assert_eq!(UpdateHandle::new().state(), UpdateState::Unavailable);
-    } else {
-        assert_eq!(UpdateHandle::new().state(), UpdateState::Idle);
+fn the_key_files_are_minisign_public_key_files() {
+    assert_eq!(KEYS.len(), 2);
+    for (index, file) in KEYS.iter().enumerate() {
+        // The compiled bytes, not a normalised copy: a CRLF checkout fails here.
+        assert!(!file.contains('\r'), "key {index}");
+        assert!(
+            file.ends_with('\n') && !file.ends_with("\n\n"),
+            "key {index}"
+        );
+        let lines: Vec<&str> = file.lines().collect();
+        assert_eq!(lines.len(), 2, "key {index}");
+        assert!(lines[0].starts_with("untrusted comment: "), "key {index}");
+        assert_eq!(lines[1], lines[1].trim(), "key {index}");
+        assert!(PublicKey::from_base64(lines[1]).is_ok(), "key {index}");
+        assert!(PublicKey::decode(file).is_ok(), "key {index}");
     }
 }
 
 #[test]
-fn the_products_key_list_does_not_hold_the_test_key() {
-    assert!(!KEYS.contains(&TEST_KEY));
+fn the_key_list_holds_exactly_two_different_keys() {
+    assert_eq!(KEYS.len(), 2, "ADR-0026: two keys");
+    let (first, second) = (key_line(KEYS[0]), key_line(KEYS[1]));
+    assert_ne!(first, second);
+    assert_ne!(
+        PublicKey::from_base64(first).unwrap(),
+        PublicKey::from_base64(second).unwrap()
+    );
+}
+
+#[test]
+fn the_products_keys_are_not_test_keys() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/updater/test.pub");
+    let file = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let test_keys = [TEST_KEY, OTHER_TEST_KEY, key_line(&file)];
+    assert_eq!(KEYS.len(), 2);
+    for file in KEYS {
+        assert!(!test_keys.contains(&key_line(file)), "{}", key_line(file));
+    }
+}
+
+#[test]
+fn the_products_keys_refuse_what_the_test_key_signed() {
+    let keys = product_keys();
+    assert_eq!(keys.len(), 2);
+    for signed in [GOOD, OTHER_KEY] {
+        assert_eq!(read(signed, &keys, "0.1.0"), Err(ReadError::Signature));
+    }
+}
+
+/// Reading the state builds no client. In a test build the product's
+/// handle cannot connect at all: its client and its thread start panic.
+#[test]
+fn the_products_handle_starts_idle() {
+    assert_eq!(UpdateHandle::new().state(), UpdateState::Idle);
+}
+
+#[test]
+fn a_press_on_the_products_handle_in_a_test_panics() {
+    let pressed = std::panic::catch_unwind(|| UpdateHandle::new().check(Trigger::Press));
+    let payload = pressed.expect_err("a press on the product's handle went on");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"a test reached the network")
+    );
+}
+
+/// Whether `text` names `UpdateHandle` anywhere, comments and strings
+/// included: read by lines, CRLF as LF.
+/// `UpdateSeam::of` is named too: `UpdateSeam::of(Default::default())`
+/// builds the product's handle without naming it.
+fn names_update_handle(text: &str) -> bool {
+    text.replace("\r\n", "\n")
+        .lines()
+        .any(|line| line.contains("UpdateHandle") || line.contains("UpdateSeam::of"))
+}
+
+/// `main.rs` split at its first `#[cfg(test)]` line: the product part
+/// above it and the test part from it on (empty when there is none).
+/// Read by lines, CRLF as LF.
+fn product_and_test_parts(text: &str) -> (String, String) {
+    let text = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let split = lines
+        .iter()
+        .position(|line| line.trim() == "#[cfg(test)]")
+        .unwrap_or(lines.len());
+    (lines[..split].join("\n"), lines[split..].join("\n"))
+}
+
+/// Every `.rs` file under `dir`, at any depth.
+fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, found);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// Integration tests, examples, benches and the binary's own tests build
+/// the library without its test guard, so the product's handle there
+/// would hold the real client: none of them may build it.
+#[test]
+fn nothing_outside_the_crates_unit_tests_builds_the_products_handle() {
+    assert!(names_update_handle("a\r\nlet h = UpdateHandle::new();\r\n"));
+    assert!(names_update_handle("// UpdateHandle\n"));
+    assert!(names_update_handle("UpdateSeam::of(Default::default())\n"));
+    assert!(!names_update_handle(
+        "UpdateSeam::unavailable()\nUpdateSeam::answering(Idle)\n"
+    ));
+    let (product, tests) = product_and_test_parts("a\r\n#[cfg(test)]\r\nb\r\n");
+    assert_eq!((product.as_str(), tests.as_str()), ("a", "#[cfg(test)]\nb"));
+
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in ["tests", "examples", "benches"] {
+        let mut files = Vec::new();
+        rust_files(&crate_dir.join(dir), &mut files);
+        assert!(!files.is_empty(), "no .rs file under {dir}");
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!names_update_handle(&text), "{}", file.display());
+        }
+    }
+
+    let main = std::fs::read_to_string(crate_dir.join("src/main.rs")).unwrap();
+    let (product, tests) = product_and_test_parts(&main);
+    assert!(
+        !tests.is_empty(),
+        "main.rs's test module was not found: the split looks for a line that is exactly #[cfg(test)]"
+    );
+    assert_eq!(product.matches("UpdateHandle::new()").count(), 1);
+    assert!(!names_update_handle(&tests), "main.rs's tests");
 }
 
 /// Whether `start.rs`'s code names `updater::QUIET_LOG_TARGETS`: the
@@ -310,21 +443,14 @@ fn the_quiet_targets_are_the_clients_and_tls_crates() {
 }
 
 #[test]
-fn the_key_list_is_empty_or_holds_exactly_two_keys_that_decode() {
-    if KEYS.is_empty() {
-        return;
-    }
-    assert_eq!(KEYS.len(), 2, "ADR-0026: two keys");
-    for key in KEYS {
-        assert!(PublicKey::from_base64(key).is_ok(), "{key}");
-    }
+fn the_log_is_quiet_for_the_updaters_targets() {
     let start = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/start.rs"),
     )
     .unwrap();
     assert!(
         start_names_the_quiet_targets(&start),
-        "start.rs must drop the events of updater::QUIET_LOG_TARGETS before keys are entered"
+        "start.rs must drop the events of updater::QUIET_LOG_TARGETS"
     );
 }
 

@@ -4,7 +4,7 @@
 
 use minisign_verify::{PublicKey, Signature};
 
-use super::fixtures::{GOOD, LEGACY, OTHER_KEY, TEST_KEY};
+use super::fixtures::{GOOD, LEGACY, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
 use crate::updater::manifest::{MAX_BODY, ReadError, Verdict, parse_verified, read, verify};
 use crate::updater::version::Version;
 
@@ -118,8 +118,7 @@ fn no_keys_refuse_every_file() {
 
 #[test]
 fn either_of_two_keys_is_accepted() {
-    let other =
-        PublicKey::from_base64("RWTj9AuBLXEeBWNSsfygvOphEK1v54pl4rrscwE/D5AJRp6L9TiaFOhY").unwrap();
+    let other = PublicKey::from_base64(OTHER_TEST_KEY).unwrap();
     assert!(verify(GOOD, &[other.clone(), test_key()]).is_ok());
     assert!(verify(OTHER_KEY, &[test_key(), other]).is_ok());
 }
