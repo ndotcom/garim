@@ -350,8 +350,10 @@ function Stop-Holders {
     $script:Holders.Clear()
 }
 
-# One RM_PROCESS_INFO record's values for Set-HolderRecords.
-function New-HolderRecord([string]$Name, [uint32]$Session, [uint32]$Type = 5, [uint32]$ProcessId = 4242) {
+# One RM_PROCESS_INFO record's values for Set-HolderRecords. Process id 0
+# by default: Setup then never opens a process to read its path, so a
+# record stands for another program whatever runs on the machine.
+function New-HolderRecord([string]$Name, [uint32]$Session, [uint32]$Type = 5, [uint32]$ProcessId = 0) {
     return [pscustomobject]@{ Name = $Name; Session = $Session; Type = $Type; ProcessId = $ProcessId; Status = 1; Restartable = 0 }
 }
 
@@ -998,6 +1000,32 @@ function Invoke-FullRun {
         } finally { $base.Dispose() }
         if ($icon -ne $hostFile) { throw "DisplayIcon is '$icon', not '$hostFile'" }
         "ok: DisplayIcon is $hostFile"
+    }
+
+    Invoke-Test 'the_installed_host_states_what_it_is' {
+        Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        $workspace = Get-WorkspaceVersion
+        # The sign is built from its code point: this file is ASCII.
+        $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
+        # The build script writes the strings at their own length (no
+        # placeholder to fill, unlike Setup's), so they are compared as
+        # they are.
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedHost)
+        $expected = [ordered]@{
+            CompanyName = 'Netwalk Studio'; FileDescription = 'Garim'; ProductName = 'Garim'; InternalName = 'garim-app'
+            OriginalFilename = 'garim-app.exe'; LegalCopyright = $copyright; FileVersion = $workspace; ProductVersion = $workspace
+        }
+        foreach ($name in $expected.Keys) {
+            $value = [string]$info.$name
+            if ($value -cne $expected[$name]) { throw "garim-app.exe's $name is '$value', not '$($expected[$name])'" }
+            "ok: garim-app.exe's $name is $value"
+        }
+        $file = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+        if ($file -cne "$workspace.0") { throw "garim-app.exe's file version is $file, not $workspace.0" }
+        "ok: garim-app.exe's file version is $file"
+        $product = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
+        if ($product -cne "$workspace.0") { throw "garim-app.exe's product version is $product, not $workspace.0" }
+        "ok: garim-app.exe's product version is $product"
     }
 
     Invoke-Test 'setup_and_the_uninstall_entry_name_the_publisher' {
@@ -1652,6 +1680,67 @@ function Invoke-FullRun {
         Stop-Holders
         Assert-ExitCode 0 (Invoke-Uninstall)
         Assert-State Absent
+    }
+
+    # Setup tells Garim from other programs by the path of the holder's
+    # process; in session 0 every holder is another account's and the path
+    # is never looked at, so these two have nothing to prove there.
+    $pathTests = 'the_real_host_holding_is_recognised_as_garim', 'a_same_named_program_elsewhere_is_not_garim'
+    if ($ownSession -eq 0) {
+        foreach ($name in $pathTests) { Skip-Test $name 'session 0: every holder is reported as another account''s' }
+    } else {
+        # The real host, not a stand-in. On a machine without usable OpenGL
+        # it waits at its message box, which holds its executable the same;
+        # with it, its window opens. It has no release event, so it is not
+        # one of the holders Stop-Holders releases: it is ended here.
+        Invoke-Test $pathTests[0] {
+            Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+            $process = Start-Process -FilePath $installedHost -PassThru
+            $null = $process.Handle # keeps the exit code readable after the exit
+            try {
+                $deadline = [DateTime]::UtcNow.AddSeconds(10)
+                while (-not $process.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+                    $process.Refresh()
+                    if ($process.MainWindowHandle -ne [IntPtr]::Zero) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+                Start-Sleep -Seconds 3
+                if ($process.HasExited) { throw "the installed host exited with code $($process.ExitCode) before Setup ran" }
+                "ok: the installed host runs as process $($process.Id)"
+                $run = Invoke-Setup $release.Setup
+                Assert-Refused 'in-use' $run
+                Assert-Holders $run (Get-NamedHere 'garim')
+            } finally {
+                if (-not $process.HasExited) {
+                    $process | Stop-Process -Force
+                    $process.WaitForExit($HolderLimit) | Out-Null
+                }
+                $process.Dispose()
+                $left = @(Get-Process -Name 'garim-app' -ErrorAction SilentlyContinue)
+                if ($left.Count -gt 0) { throw "garim-app processes left: $(($left | ForEach-Object { $_.Id }) -join ', ')" }
+            }
+        }
+
+        # Restart Manager names a console program without a version
+        # resource by its file name without ".exe": the bare holder, copied
+        # as garim-app.exe outside the installation, is named so and is not
+        # taken for Garim.
+        Invoke-Test $pathTests[1] {
+            Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+            $elsewhere = Join-Path $OutDir 'elsewhere'
+            New-Item -ItemType Directory -Force -Path $elsewhere | Out-Null
+            $copy = Join-Path $elsewhere 'garim-app.exe'
+            Copy-Item -LiteralPath $bareHolder -Destination $copy -Force
+            try {
+                Start-Holder $copy 'load' $nativeFilter | Out-Null
+                $run = Invoke-Setup $release.Setup
+                Assert-Refused 'in-use' $run
+                Assert-Holders $run (Get-NamedHere 'garim-app')
+            } finally {
+                Stop-Holders
+                Remove-Item -LiteralPath $copy
+            }
+        }
     }
 
     # The cases below set what Restart Manager is taken to have said and

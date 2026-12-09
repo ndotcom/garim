@@ -79,6 +79,23 @@ of the Windows account that ran Setup. It is Inno Setup's own value,
 written by the engine in every Setup it builds; Garim's script neither
 sets nor reads it (seen on Windows 11 ARM64, 2026-12-09).
 
+## What the host says it is
+
+The host's file properties come from a version resource that its build
+script writes into the same compiled resource as the icon
+(`crates/garim-app/build_version_res.rs`): the company Netwalk Studio,
+the file description and product name Garim, the internal name
+`garim-app`, the original file name `garim-app.exe`, the copyright line
+above, and the file and product versions. Both versions are Garim's
+version: as text `x.y.z` (`0.1.0`), as numbers `x.y.z.0`. Setup's own
+text file version is `x.y.z.0`; the host's is `x.y.z`. The file
+description is the product's name alone because Windows shows it as the
+program's name (in Task Manager, for one). The Windows build therefore
+needs a version of exactly three numbers: a pre-release suffix fails it.
+The test `crates/garim-app/tests/version_resource.rs` holds the writer to
+what Microsoft's resource compiler writes, and the device test
+`the_installed_host_states_what_it_is` reads the installed file.
+
 ## Release builds
 
 The release workflow (`.github/workflows/release.yml`) builds the two setup
@@ -384,9 +401,20 @@ paragraph separators U+2028 and U+2029, the direction marks U+200E,
 U+200F, U+202A to U+202E, U+2066 to U+2069 and U+061C, the zero-width
 characters U+200B to U+200D and U+2060, U+FEFF, and `/`, `:`, `;`, `%`
 and `&` become spaces; it is cut to 60 characters and trimmed.
-Nothing is sent and nothing is kept. Garim is recognised by its host's
-file name (`garim-app`: measured on Windows 11, a console program of
-that file name with no version resource is named so).
+Nothing is sent and nothing is kept.
+
+Setup tells Garim from another program by the path of the holder's
+process, not by the name Windows gives it, which follows the program's
+description and language. It opens the process with the least access
+that reads the path, and compares the path with the installed host's;
+the path is never shown or logged. A process it cannot open or read is
+treated as any other program: it is named, or the general sentence is
+shown. The refusal itself never depends on this. Garim's own process is
+not recognised, and is then named like any other program, when it was
+started through a short (8.3) path, or through a link to its folder, or
+when it is a copy running from elsewhere. The device tests
+`the_real_host_holding_is_recognised_as_garim` and
+`a_same_named_program_elsewhere_is_not_garim` hold this.
 
 Other installers show the list differently. Inno Setup's own
 close-applications page lists the holders it finds, one per line, uncut,

@@ -13,11 +13,19 @@
 //! On the same targets it gives `garim-app.exe` the app icon: it writes a
 //! compiled resource file from `assets/icon/garim.ico`
 //! (`build_icon_res.rs`) and hands it to the linker, so Windows shows the
-//! icon wherever it reads the executable. The script prints nothing but
-//! cargo instructions; a failure is returned as an error.
+//! icon wherever it reads the executable. In the same file it writes the
+//! binary's version resource (`build_version_res.rs`): its name, maker,
+//! copyright line and the package's version, which Windows shows in the
+//! file's properties. The Windows build therefore requires a plain `x.y.z`
+//! package version: a pre-release or build suffix fails the Windows build,
+//! and the lint of the Windows target, with a sentence, as the macOS side
+//! refuses one. The script prints nothing but cargo instructions; a
+//! failure is returned as an error.
 
 #[path = "build_icon_res.rs"]
 mod build_icon_res;
+#[path = "build_version_res.rs"]
+mod build_version_res;
 
 use std::path::PathBuf;
 
@@ -38,21 +46,27 @@ fn main() -> Result<(), String> {
         // with the `/DELAYLOAD` arguments but without `delayimp.lib`, and
         // failed to link.
         println!("cargo:rustc-link-arg=delayimp.lib");
-        link_icon()?;
+        link_resources()?;
     }
     Ok(())
 }
 
-/// Writes `OUT_DIR/garim-icon.res` from the app icon and links it into the
-/// binary `garim-app`.
-fn link_icon() -> Result<(), String> {
+/// Writes `OUT_DIR/garim-app.res` from the app icon and the package's
+/// version, and links it into the binary `garim-app`.
+fn link_resources() -> Result<(), String> {
     let manifest = env_path("CARGO_MANIFEST_DIR")?;
     let ico = manifest.join("../../assets/icon/garim.ico");
-    let res = env_path("OUT_DIR")?.join("garim-icon.res");
+    let res = env_path("OUT_DIR")?.join("garim-app.res");
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed=build_icon_res.rs");
+    println!("cargo:rerun-if-changed=build_version_res.rs");
     let bytes = std::fs::read(&ico).map_err(|error| fault(&ico, &error.to_string()))?;
-    let compiled = build_icon_res::icon_res(&bytes).map_err(|error| fault(&ico, &error))?;
+    let mut compiled = build_icon_res::icon_res(&bytes).map_err(|error| fault(&ico, &error))?;
+    let version = std::env::var("CARGO_PKG_VERSION")
+        .map_err(|_| "garim-app build script: CARGO_PKG_VERSION is not set".to_owned())?;
+    build_version_res::append_version(&mut compiled, &version).map_err(|reason| {
+        format!("garim-app build script: CARGO_PKG_VERSION {version:?}: {reason}")
+    })?;
     std::fs::write(&res, compiled).map_err(|error| fault(&res, &error.to_string()))?;
     // `garim-app` is the package's default binary name; if the binary were
     // ever named otherwise, cargo would reject this instruction loudly,
