@@ -288,6 +288,9 @@ fn a_version_that_is_not_three_numbers_is_refused() {
         " 1.2.3",
         "1.2.3 ",
         "+1.2.3",
+        "01.2.3",
+        "1.2.03",
+        "\u{661}.\u{662}.\u{663}",
     ] {
         let mut res = EMPTY_ENTRY.to_vec();
         let message = append_version(&mut res, version).expect_err(version);
@@ -309,15 +312,15 @@ fn a_resource_that_is_not_a_res_is_refused() {
 }
 
 /// Whether `text` is three decimal numbers from 0 to 65535 joined by
-/// dots, judged without parsing to `u16`.
+/// dots, none with a leading zero, judged without parsing to `u16`.
 fn three_numbers(text: &str) -> bool {
     let parts: Vec<&str> = text.split('.').collect();
     parts.len() == 3
         && parts.iter().all(|part| {
-            let digits = part.trim_start_matches('0');
             !part.is_empty()
                 && part.bytes().all(|b| b.is_ascii_digit())
-                && (digits.len() < 5 || (digits.len() == 5 && digits <= "65535"))
+                && (*part == "0" || !part.starts_with('0'))
+                && (part.len() < 5 || (part.len() == 5 && *part <= "65535"))
         })
 }
 
@@ -330,5 +333,8 @@ proptest! {
         let taken = append_version(&mut res, &version).is_ok();
         prop_assert_eq!(taken, three_numbers(&version));
         prop_assert_eq!(res.len() % 4, 0);
+        if !taken {
+            prop_assert_eq!(&res[..], &EMPTY_ENTRY[..]);
+        }
     }
 }

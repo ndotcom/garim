@@ -1690,9 +1690,12 @@ function Invoke-FullRun {
         foreach ($name in $pathTests) { Skip-Test $name 'session 0: every holder is reported as another account''s' }
     } else {
         # The real host, not a stand-in. On a machine without usable OpenGL
-        # it waits at its message box, which holds its executable the same;
-        # with it, its window opens. It has no release event, so it is not
-        # one of the holders Stop-Holders releases: it is ended here.
+        # it waits at its message box, which holds its executable the same.
+        # With usable OpenGL its window opens and its preview starts, which
+        # loads the detector and opens a camera if the machine has one, for
+        # the few seconds until the test ends it (no CI runner has one; it
+        # connects nowhere). It has no release event, so it is not one of
+        # the holders Stop-Holders releases: it is ended here.
         Invoke-Test $pathTests[0] {
             Assert-ExitCode 0 (Invoke-Setup $release.Setup)
             $process = Start-Process -FilePath $installedHost -PassThru
@@ -1717,7 +1720,12 @@ function Invoke-FullRun {
                 }
                 $process.Dispose()
                 $left = @(Get-Process -Name 'garim-app' -ErrorAction SilentlyContinue)
-                if ($left.Count -gt 0) { throw "garim-app processes left: $(($left | ForEach-Object { $_.Id }) -join ', ')" }
+                # No way exists to stop the run early: a failed reset fails
+                # the test it runs in. So this one says what follows.
+                if ($left.Count -gt 0) {
+                    throw ("garim-app processes left: $(($left | ForEach-Object { $_.Id }) -join ', '); every later Setup will " +
+                        'be refused in-use until that process ends')
+                }
             }
         }
 
@@ -1792,6 +1800,32 @@ function Invoke-FullRun {
         $run = Invoke-HookedRefusal @((New-HolderRecord 'Holder Here' $hookSession), (New-HolderRecord $marker ($hookSession + 1)))
         Assert-Holders $run 'Holder Here'
         Assert-LogLacks $run.Log $marker
+    }
+
+    # Setup reads a holder's image path only to tell Garim apart; a process
+    # it cannot open, or one that is not Garim, must be named, never taken
+    # for Garim.
+    Invoke-Test 'a_holder_whose_process_cannot_be_opened_is_named' {
+        # The id of a process that has ended, once this script holds no
+        # handle to it: nothing is left for Setup to open.
+        $goneId = 0
+        for ($attempt = 1; $attempt -le 5 -and $goneId -eq 0; $attempt++) {
+            $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList '/c', 'exit' -PassThru -WindowStyle Hidden
+            $process.WaitForExit()
+            $id = $process.Id
+            $process.Dispose()
+            if (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { $goneId = $id }
+        }
+        if ($goneId -eq 0) { throw 'no id of an ended process was found in five tries' }
+        $run = Invoke-HookedRefusal @((New-HolderRecord 'Holder Gone' $hookSession 5 $goneId))
+        Assert-Holders $run 'Holder Gone'
+    }
+
+    Invoke-Test 'a_live_holder_that_is_not_garim_is_named' {
+        # This script's own process: Setup opens it and reads the path of
+        # PowerShell, not of the installed host.
+        $run = Invoke-HookedRefusal @((New-HolderRecord 'Holder Alive' $hookSession 5 ([uint32]$PID)))
+        Assert-Holders $run 'Holder Alive'
     }
 
     Invoke-Test 'an_unknown_session_names_nobody' {

@@ -409,12 +409,18 @@ description and language. It opens the process with the least access
 that reads the path, and compares the path with the installed host's;
 the path is never shown or logged. A process it cannot open or read is
 treated as any other program: it is named, or the general sentence is
-shown. The refusal itself never depends on this. Garim's own process is
-not recognised, and is then named like any other program, when it was
-started through a short (8.3) path, or through a link to its folder, or
-when it is a copy running from elsewhere. The device tests
-`the_real_host_holding_is_recognised_as_garim` and
-`a_same_named_program_elsewhere_is_not_garim` hold this.
+shown. The refusal itself never depends on this. Garim is recognised
+when the path Windows reports for the holder's process equals the
+installed host's path (ASCII case ignored); a copy of the same name
+running from elsewhere is not. What Windows reports for a Garim started
+through a short (8.3) path or through a link to its folder is not
+measured; where it differs, Garim is named like any other program. The
+device test `the_real_host_holding_is_recognised_as_garim` shows that the
+installed host is recognised, and
+`a_same_named_program_elsewhere_is_not_garim` that a program of the same
+name elsewhere is not; `a_holder_whose_process_cannot_be_opened_is_named`
+and `a_live_holder_that_is_not_garim_is_named` show that a holder whose
+process has ended, and a running program that is not Garim, are named.
 
 Other installers show the list differently. Inno Setup's own
 close-applications page lists the holders it finds, one per line, uncut,

@@ -10,7 +10,11 @@
 //! macOS bundle's `NSHumanReadableCopyright`
 //! (`platform/macos/HostApp/Info.plist.in`), and a test holds it so.
 //! FileDescription is the product's name alone because Windows presents
-//! it as the program's name, as OBS Studio, Zed and VS Code set theirs.
+//! it as the program's name. Others set theirs so: OBS Studio,
+//! `frontend/cmake/windows/obs.rc.in` at 08a2eb30 (L10-18); Zed,
+//! `crates/windows_resources/src/windows_resources.rs` at 263fb111
+//! (L99-104); VS Code's `@vscode/gulp-electron`, `src/win32.js` at
+//! e6cf69fc (L226-236).
 //!
 //! The layout, the memory flags (0x0030) and the language (0x0409, US
 //! English, code page 1200) are what Microsoft's resource compiler writes
@@ -40,14 +44,15 @@ const ORIGINAL: &str = "garim-app.exe";
 
 /// Appends the version resource (type 16, name 1, US English) for
 /// `version` to `res`, a `.res` file that already begins with its empty
-/// first entry.
+/// first entry. Only `res`'s length is checked, not that entry's content.
 ///
 /// # Errors
 ///
 /// A sentence naming the fault, with `res` left unchanged: `res` is
 /// shorter than one 32-byte entry or not a multiple of 4 bytes long;
 /// `version` is not exactly three decimal numbers from 0 to 65535 joined
-/// by dots (a pre-release or build suffix is refused); or a node would be
+/// by dots, with no leading zero (a pre-release or build suffix is
+/// refused, as the macOS side's version rule refuses one); or a node would be
 /// longer than 65,535 bytes. Never panics, whatever the input.
 pub fn append_version(res: &mut Vec<u8>, version: &str) -> Result<(), String> {
     if res.len() < 32 || !res.len().is_multiple_of(4) {
@@ -76,19 +81,22 @@ pub fn append_version(res: &mut Vec<u8>, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The three numbers of `version`, each 0 to 65535 in decimal digits.
+/// The three numbers of `version`, each 0 to 65535 in ASCII decimal
+/// digits with no leading zero.
 fn parse_version(version: &str) -> Result<[u16; 3], String> {
     let refuse = || {
         format!(
-            "the version {version:?} is not three numbers from 0 to 65535 joined by dots; \
-             the Windows build takes no pre-release or build suffix."
+            "the version {version:?} is not three numbers from 0 to 65535 joined by dots \
+             and written without leading zeros; the Windows build takes no pre-release or \
+             build suffix."
         )
     };
     let mut parts = version.split('.');
     let mut numbers = [0_u16; 3];
     for number in &mut numbers {
         let part = parts.next().ok_or_else(refuse)?;
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        let leading_zero = part.len() > 1 && part.starts_with('0');
+        if part.is_empty() || leading_zero || !part.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(refuse());
         }
         *number = part.parse().map_err(|_| refuse())?;

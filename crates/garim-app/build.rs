@@ -64,9 +64,8 @@ fn link_resources() -> Result<(), String> {
     let mut compiled = build_icon_res::icon_res(&bytes).map_err(|error| fault(&ico, &error))?;
     let version = std::env::var("CARGO_PKG_VERSION")
         .map_err(|_| "garim-app build script: CARGO_PKG_VERSION is not set".to_owned())?;
-    build_version_res::append_version(&mut compiled, &version).map_err(|reason| {
-        format!("garim-app build script: CARGO_PKG_VERSION {version:?}: {reason}")
-    })?;
+    build_version_res::append_version(&mut compiled, &version)
+        .map_err(|reason| format!("garim-app build script: CARGO_PKG_VERSION: {reason}"))?;
     std::fs::write(&res, compiled).map_err(|error| fault(&res, &error.to_string()))?;
     // `garim-app` is the package's default binary name; if the binary were
     // ever named otherwise, cargo would reject this instruction loudly,

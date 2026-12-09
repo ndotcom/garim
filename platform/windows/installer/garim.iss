@@ -1216,20 +1216,25 @@ end;
 // Windows documents that name only as "the user-friendly name for the
 // application", and for a program with a version resource and a
 // translated window title it can change with the program's description
-// and language. VS Code's updater (beside its Inno Setup script),
-// Chromium's uninstaller and Squirrel compare the process's image path,
-// read with QueryFullProcessImageNameW through a
+// and language. Others compare the process's image path, read through a
 // PROCESS_QUERY_LIMITED_INFORMATION handle, and leave out a process they
-// cannot open; so does this: a holder whose process cannot be opened or
-// read is treated as any other program (it is named, or the general
-// sentence is shown), and the refusal never depends on it. The path is
-// compared, never shown or logged. Not checked: the record's start time
-// (a process id reused in the milliseconds between Restart Manager's
-// answer and the open would get one wrong sentence; none of the three
-// checks it either). Not recognised, and then named like any other
-// program: a Garim started through a short (8.3) path or a link to its
-// folder, or a copy running from elsewhere. No Exit stands inside the
-// try..finally: the handle is always closed.
+// cannot open: Microsoft's inno-updater (the updater VS Code runs beside
+// its Inno Setup script), src/process.rs at 06b0d21b, the open and
+// paths_equal (L176-180, L418-435); Chromium,
+// chrome/installer/setup/uninstall.cc at 7408d28a, ProcessPathPrefixFilter
+// (L143-175); Squirrel.Windows, src/Squirrel/Utility.cs at 35b1a0b5,
+// EnumerateProcesses (L783-815). So does this: a holder whose process
+// cannot be opened or read is treated as any other program (it is named,
+// or the general sentence is shown), and the refusal never depends on it.
+// The path is compared, never shown or logged. Garim is recognised when
+// the path Windows reports for the process equals the installed host's
+// (ASCII case ignored); a copy of the same name running from elsewhere is
+// not. What Windows reports for a start through a short (8.3) path or a
+// link to the folder is not measured; where it differs, Garim is named
+// like any other program. Not checked: the record's start time (a process
+// id reused in the milliseconds between Restart Manager's answer and the
+// open would get one wrong sentence; none of the three checks it either).
+// No Exit stands inside the try..finally: the handle is always closed.
 function HolderIsGarim(const Holder: THolder): Boolean;
 var
   Process, Size: Cardinal;
