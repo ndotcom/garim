@@ -1694,6 +1694,22 @@ fn a_read_showing_the_copy_on_ends_a_first_installs_needs_approval() {
 }
 
 #[test]
+fn a_needs_approval_stands_while_another_entry_still_awaits_approval() {
+    // An older copy, switched off, is switched on in System Settings in
+    // place of approving the new one: the new one still awaits approval.
+    const AWAITING: Entry = Entry {
+        enabled: false,
+        awaiting: true,
+        uninstalling: false,
+    };
+    let mut machine = launched(&[OFF]);
+    let activation = requested(&mut machine);
+    let read = read_after(&mut machine, Event::NeedsApproval { id: activation });
+    machine.step(found(read, &[ON, AWAITING]));
+    assert_eq!(machine.face().0, DriverSetup::AwaitingApproval);
+}
+
+#[test]
 fn an_updates_needs_approval_stands_while_the_old_copy_is_on() {
     let (mut machine, read) = started();
     let activation = one(activations_in(&machine.step(found(read, &[ON]))));

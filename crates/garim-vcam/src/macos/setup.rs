@@ -841,9 +841,15 @@ impl Machine {
             }
             // A first install's "needs approval" is past once its copy reads
             // as on, even before the request's "completed" arrives; the
-            // request stays alive for that. An update's (asked while the old
-            // copy was on) is never ended by a read.
-            if self.approval_without_copy && self.answer == Some(Answer::NeedsApproval) {
+            // request stays alive for that. Not while another entry still
+            // awaits approval: the user may have switched an older copy on
+            // instead of approving the new one, whose approval then still
+            // waits. An update's (asked while the old copy was on) is never
+            // ended by a read.
+            if self.approval_without_copy
+                && self.answer == Some(Answer::NeedsApproval)
+                && !self.read.entries().iter().any(|e| e.awaiting)
+            {
                 self.answer = None;
                 self.approval_without_copy = false;
             }
