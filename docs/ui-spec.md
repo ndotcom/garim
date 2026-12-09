@@ -454,7 +454,8 @@ under the maintainer's delegation; wording to be reviewed by them):
   Garim Camera"), no button, and no camera. If nothing settles within
   30 seconds after the camera system may start (the host's launch step
   has ended and Garim Camera is in place, or the driver cannot say;
-  ADR-0012), the main view takes over and
+  ADR-0012; before that the checking frame stands with no limit of the
+  window's, and the driver's own bounds end it), the main view takes over and
   says what its start finds; when the wait runs out and camera access
   has not been asked, step 2 is shown, with no progress bar (the old
   order, as the fallback of a state that never settles). After the first answer an unsettled state
@@ -508,17 +509,21 @@ under the maintainer's delegation; wording to be reviewed by them):
   true: Garim Camera listed (the guide goes on), "reopen Garim", "state
   unreadable", or not known (the checking frame, whose own 30-second
   limit then starts afresh). As a second line, the window stops showing
-  "finding" 45 seconds after it first showed it, as the checking frame
+  "finding" 45 seconds after it first read that state (shown or not;
+  time on other screens before does not count), as the checking frame
   gives way: to step 2 if camera access was never asked, else to the
   main view, which says what its start finds.
 - "State unreadable" is shown when the system did not answer about the
   extension's state three times running (reads about 5 seconds apart);
   the camera system has then been allowed to start without knowing the
-  state. It is shown only while Garim Camera is not listed.
+  state. It is shown only while Garim Camera is not listed. Its 다시
+  시도 is that same read: never a request to install, and it never
+  opens System Settings.
 - On macOS, while the window shows a setup frame on its main screen, is
   not hidden, and the camera system may not yet start, the window asks
   the driver to read the extension's state again every 5 seconds
-  (never on Windows or Linux). In that time the checking frame's
+  (never on Windows or Linux, and never once the camera system may
+  start). In that time the checking frame's
   30-second limit and "finding"'s 45 seconds do not run, so a user who
   stays on "install" or "switch it on" for minutes loses nothing.
 - While Garim Camera is not in place Garim opens no camera of any kind
