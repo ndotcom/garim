@@ -306,6 +306,9 @@ const
   // L505-528).
   ProbeRounds = 5;
   ShownNames = 3;
+  // PROCESS_QUERY_LIMITED_INFORMATION: enough to read a process's image
+  // path, and granted for more processes than a fuller right.
+  ProcessQueryLimitedInformation = $1000;
 
 type
   // One program Restart Manager lists as holding a file, as
@@ -393,6 +396,10 @@ function GetCurrentProcessId: Cardinal;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 function ProcessIdToSessionId(ProcessId: Cardinal; var SessionId: Cardinal): Boolean;
   external 'ProcessIdToSessionId@kernel32.dll stdcall';
+function OpenProcess(Access, Inherit, ProcessId: Cardinal): Cardinal;
+  external 'OpenProcess@kernel32.dll stdcall';
+function QueryFullProcessImageNameW(Process, Flags: Cardinal; Name: String; var Size: Cardinal): Boolean;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
 // Restart Manager, delay-loaded so that Setup and the uninstaller start
 // without it: a call then raises an exception, which ReadHolders catches.
 // A String passed by value hands over its characters, which the callee
@@ -1204,13 +1211,53 @@ begin
   Result := Trim(Copy(Result, 1, 60));
 end;
 
-// Whether Name is Garim's host as Restart Manager names it. Measured on
-// Windows 11: a console program of the host's file name with no version
-// resource is named by that file name without ".exe". The host has no
-// version resource; the list changes when it gains a description.
-function IsGarim(const Name: String): Boolean;
+// Whether Holder is Garim's host. Garim is recognised by where the
+// holder's program file lies, not by the name Restart Manager reports:
+// Windows documents that name only as "the user-friendly name for the
+// application", and for a program with a version resource and a
+// translated window title it can change with the program's description
+// and language. Others compare the process's image path, read through a
+// PROCESS_QUERY_LIMITED_INFORMATION handle, and leave out a process they
+// cannot open: Microsoft's inno-updater (the updater VS Code runs beside
+// its Inno Setup script), src/process.rs at 06b0d21b, the open and
+// paths_equal (L176-180, L418-435); Chromium,
+// chrome/installer/setup/uninstall.cc at 7408d28a, ProcessPathPrefixFilter
+// (L143-175); Squirrel.Windows, src/Squirrel/Utility.cs at 35b1a0b5,
+// EnumerateProcesses (L783-815). So does this: a holder whose process
+// cannot be opened or read is treated as any other program (it is named,
+// or the general sentence is shown), and the refusal never depends on it.
+// The path is compared, never shown or logged. Garim is recognised when
+// the path Windows reports for the process equals the installed host's
+// (ASCII case ignored); a copy of the same name running from elsewhere is
+// not. What Windows reports for a start through a short (8.3) path or a
+// link to the folder is not measured; where it differs, Garim is named
+// like any other program. Not checked: the record's start time (a process
+// id reused in the milliseconds between Restart Manager's answer and the
+// open would get one wrong sentence; none of the three checks it either).
+// No Exit stands inside the try..finally: the handle is always closed.
+function HolderIsGarim(const Holder: THolder): Boolean;
+var
+  Process, Size: Cardinal;
+  Buffer, ImagePath: String;
 begin
-  Result := (CompareText(Name, HostFile) = 0) or (CompareText(Name, ChangeFileExt(HostFile, '')) = 0);
+  Result := False;
+  if Holder.ProcessId = 0 then
+    Exit;
+  Process := OpenProcess(ProcessQueryLimitedInformation, 0, Holder.ProcessId);
+  if Process = 0 then
+    Exit;
+  try
+    Buffer := StringOfChar(#0, 1024);
+    Size := 1024;
+    if QueryFullProcessImageNameW(Process, 0, Buffer, Size) then begin
+      if Size < 1024 then begin
+        ImagePath := Copy(Buffer, 1, Size);
+        Result := CompareText(ImagePath, GuardedDir + '\' + HostFile) = 0;
+      end;
+    end;
+  finally
+    CloseHandle(Process);
+  end;
 end;
 
 function NameListed(var Names: TArrayOfString; Count: Integer; const Name: String): Boolean;
@@ -1254,7 +1301,7 @@ begin
         Elsewhere := True
       else begin
         Name := CleanName(Holders[I].Name);
-        if IsGarim(Name) then begin
+        if HolderIsGarim(Holders[I]) then begin
           LogValue := 'garim';
           Result := CustomMessage('InUseGarim');
           Exit;
