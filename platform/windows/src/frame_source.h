@@ -30,9 +30,11 @@
 //
 // Starting the host (host_start.h): a beat that finds no readers table
 // (ERROR_FILE_NOT_FOUND, nothing else) stores a wish for the current run
-// unless the run has decided or been served; the streaming thread takes it
-// once (take_start_wish), runs the start step outside the lock and settles
-// the outcome. Which placeholder a tick shows follows the run's wait state
+// unless the run has decided or been served. take_start_wish takes it once
+// and settle_start records what the start step did; the product calls
+// neither while the filter does not start the host (host_start.h), so the
+// wish is only recorded and cleared with each run; the tests call both.
+// Which placeholder a tick shows follows the run's wait state
 // (frame_reader.h), the process's "start under way" word and the host's
 // beat, which beat() hands to the wait state; a tick of a run not yet
 // served may be withheld at the run's first look at the table. A run is
@@ -166,11 +168,13 @@ public:
   // is signalled or after Stop advanced the run, so an older thread that
   // ends late never clears the new run's record.
   void close(uint64_t run) noexcept;
+  // Called by the tests only while the filter does not start the host.
   // True once per stored wish: a beat of generation `run` found no readers
   // table (the open failed with ERROR_FILE_NOT_FOUND) while the current run
   // had neither decided nor been served. Clears the wish; `epoch` names the
   // run it was taken in. False while suspended or for another generation.
   bool take_start_wish(uint64_t run, uint64_t &epoch) noexcept;
+  // Called by the tests only, as take_start_wish.
   // What the start step did, for the run `epoch` names; ignored when a
   // suspend or a new generation came in between. NotYet settles nothing;
   // every other outcome makes the run decided; Submitted also begins the
