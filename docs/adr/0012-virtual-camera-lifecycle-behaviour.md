@@ -813,7 +813,9 @@ The wording is to be reviewed by the maintainer.
   completes (at 1 s, at 2 s and at the settle's end). `may_open`: the launch step has ended and the
   extension is in place, or the driver cannot say: not an installed
   bundle; the launch step's limit passed without the step's own end, or
-  one driver step has run longer than it; a caught panic;
+  one driver step has run longer than it; a caught panic, once the
+  launch step has ended (during the launch step a panicking driver is
+  treated as a stuck one and the step's limit opens the gate);
   three failed reads 5 s apart (`Failed(StateUnreadable)` while they
   stand). Latched: the gate never closes (`StateUnreadable` itself
   stands only while the failures do). An exit by the clock wakes nobody:
@@ -828,6 +830,18 @@ The wording is to be reviewed by the maintainer.
   (off and on under an open gate ends in `ApprovedNotVisible`). New kind
   `SetupFailure::StateUnreadable`: the system did not answer about the
   extension's state three times running; a read that answers ends it.
+- **The fold's rules for an approval.** `Finding` has its own bound in
+  the driver, twice the settle (30 s; its ordinary longest is the settle
+  path, about 25 s: the first look, the settle, and the confirming read
+  waiting up to one look of the watch and its own bound); at the bound
+  the state is whatever is then known. Right after a completion the fold
+  uses "in place", not the last read, so a lagging read does not publish
+  "awaiting approval". A first install's "needs approval" answer (it
+  arrived while no switched-on copy was known) is dropped when a read
+  shows a copy switched on, and the request stays alive for its
+  completion; an update's (it arrived while a copy was on) is not
+  dropped. After three failed reads the state is
+  `Failed(StateUnreadable)` even when older entries are still held.
 - **How a held driver learns of a switch-on** (reads are properties
   requests, not device calls): its own request's answers; on macOS 15.1+
   the system's extension observer, whose callback for Garim's extension
@@ -835,7 +849,10 @@ The wording is to be reviewed by the maintainer.
   register: one log line, not an error); the window's `refresh()` every
   5 s while it shows a setup frame with the gate held and is not hidden
   to the tray; and its refresh on regained focus.
-- **A held start.** `start` does not wait for "in place"; it returns a
+- **A held start.** `start` waits for the launch step and only then
+  asks `may_open` (asking first would fail the first start of every Mac
+  whose extension is already approved and bring it back through the
+  retry). It does not wait for "in place"; it returns a
   non-fatal "held" (`Output`, `WaitForDevice`) having made nothing, and
   when a `readers()` or `cameras()` call opens the gate after a start
   was refused, the gate asks the keeper for that start (a later start
