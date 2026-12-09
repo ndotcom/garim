@@ -5993,6 +5993,73 @@ mod tests {
         );
     }
 
+    /// A launch whose reads of the extension's state fail: the driver
+    /// opens the gate when it gives that value; checking until the first
+    /// look, then its screen.
+    #[test]
+    fn an_unreadable_launch_draws_checking_then_its_screen() {
+        use DriverSetup as D;
+        let unreadable = D::Failed(SetupFailure::StateUnreadable);
+        for access in [Access::Granted, Access::Pending] {
+            walk(
+                access,
+                &[
+                    (gated(D::Unknown, None, false), CHECKING_STEP),
+                    (gated(unreadable, None, true), CHECKING_STEP),
+                    (
+                        gated(unreadable, Some(false), true),
+                        screen(DriverStep::Unreadable),
+                    ),
+                ],
+            );
+        }
+    }
+
+    /// A launch after an update that needs approval: checking until the
+    /// first look; then none if the camera is listed, the switch otherwise.
+    #[test]
+    fn an_update_that_needs_approval_draws_checking_then_none_or_switch_on() {
+        use DriverSetup as D;
+        for access in [Access::Granted, Access::Pending] {
+            let start = [
+                (gated(D::Unknown, None, false), CHECKING_STEP),
+                (gated(D::AwaitingApproval, None, true), CHECKING_STEP),
+            ];
+            let listed = (
+                gated(D::AwaitingApproval, Some(true), true),
+                the_end(access),
+            );
+            let unlisted = (
+                gated(D::AwaitingApproval, Some(false), true),
+                screen(DriverStep::SwitchOn),
+            );
+            for last in [listed, unlisted] {
+                walk(access, &[start[0], start[1], last]);
+            }
+        }
+    }
+
+    /// Switched on under a running host: the completion settles on the
+    /// checking frame after the step, then "reopen Garim".
+    #[test]
+    fn a_completion_under_a_running_host_settles_on_checking_then_restart_garim() {
+        use DriverSetup as D;
+        walk(
+            Access::Granted,
+            &[
+                (
+                    gated(D::AwaitingApproval, Some(false), true),
+                    screen(DriverStep::SwitchOn),
+                ),
+                (gated(D::Unknown, Some(false), true), CHECKING_STEP),
+                (
+                    gated(D::ApprovedNotVisible, Some(false), true),
+                    screen(DriverStep::RestartGarim),
+                ),
+            ],
+        );
+    }
+
     /// (iv') switched off before the launch, on later.
     #[test]
     fn off_before_the_launch_and_on_later_draws_switch_on_then_finding() {

@@ -1307,7 +1307,7 @@ mod tests {
                 let shown = tray_view(&input, wanted, Some(SetupStep::Checking));
                 assert_eq!(shown.glyph, Glyph::HollowMask, "{wanted}");
                 assert_eq!(shown.sentence, preparing, "{wanted}");
-                for step in DRIVER_STEPS {
+                for step in asking_driver_steps() {
                     let shown = tray_view(&input, wanted, Some(SetupStep::Driver(step)));
                     assert_eq!(shown.glyph, Glyph::MaskWithDot, "{step:?}");
                     assert_eq!(shown.sentence, Message::plain(SETUP), "{step:?}");
@@ -1316,18 +1316,42 @@ mod tests {
         }
     }
 
+    /// Every Garim Camera screen, walked through an exhaustive match (no
+    /// wildcard): a new variant does not compile until it is given its
+    /// place in the chain, so the list cannot be left behind.
+    fn every_driver_step() -> Vec<DriverStep> {
+        use DriverStep as S;
+        let after = |step| match step {
+            S::Install => Some(S::SwitchOn),
+            S::SwitchOn => Some(S::RestartGarim),
+            S::RestartGarim => Some(S::RestartMac),
+            S::RestartMac => Some(S::MoveToApplications),
+            S::MoveToApplications => Some(S::Blocked),
+            S::Blocked => Some(S::Failed),
+            S::Failed => Some(S::Finding),
+            S::Finding => Some(S::Unreadable),
+            S::Unreadable => None,
+        };
+        std::iter::successors(Some(S::Install), |&step| after(step)).collect()
+    }
+
     /// The Garim Camera screens that ask something of the user; the finding
     /// frame asks nothing and reads as getting ready.
-    const DRIVER_STEPS: [DriverStep; 8] = [
-        DriverStep::Install,
-        DriverStep::SwitchOn,
-        DriverStep::RestartGarim,
-        DriverStep::RestartMac,
-        DriverStep::MoveToApplications,
-        DriverStep::Blocked,
-        DriverStep::Failed,
-        DriverStep::Unreadable,
-    ];
+    fn asking_driver_steps() -> Vec<DriverStep> {
+        every_driver_step()
+            .into_iter()
+            .filter(|step| *step != DriverStep::Finding)
+            .collect()
+    }
+
+    #[test]
+    fn the_driver_steps_are_walked_once_each() {
+        let steps = every_driver_step();
+        for (index, step) in steps.iter().enumerate() {
+            assert!(!steps[..index].contains(step), "{step:?} twice");
+        }
+        assert_eq!(steps.len(), 9);
+    }
 
     #[test]
     fn finding_reads_getting_ready_in_the_tray() {
@@ -1345,9 +1369,9 @@ mod tests {
     #[test]
     fn normal_camera_in_use_during_the_garim_camera_step_keeps_the_camera_glyph() {
         let input = facts_for(Row::NormalCameraInUse);
-        let steps = DRIVER_STEPS
-            .map(SetupStep::Driver)
+        let steps = every_driver_step()
             .into_iter()
+            .map(SetupStep::Driver)
             .chain([SetupStep::Checking]);
         for step in steps {
             let shown = tray_view(&input, true, Some(step));

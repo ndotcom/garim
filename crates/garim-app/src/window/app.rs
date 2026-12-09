@@ -1423,8 +1423,11 @@ impl App {
     }
 
     /// The first pass on which the camera system may open. Where it was
-    /// open from the first pass (Windows, Linux, an installed Mac) no
-    /// listing can have been made under a held gate, and every listing
+    /// open from the window's first pass (Windows, Linux, an installed Mac)
+    /// no listing can have been made under a held gate, and nothing has
+    /// listed cameras yet: the keeper lists only when the window asks
+    /// (entering Settings, a failed start), and the window has not asked
+    /// before its first pass. So the count there is 0, and every listing
     /// counts. Where this pass sees the gate open after a held one, the
     /// keeper's listing count is marked, the list read so far is dropped,
     /// and, with Settings shown, a new list is asked: one asked before
@@ -1601,9 +1604,9 @@ impl App {
     /// again ask the driver to install Garim Camera and remember to open
     /// System Settings once approval is awaited; still off opens the
     /// switch's pane; the unreadable screen's try again asks the driver
-    /// only for a new read of the extension's state; restart Garim and move to Applications quit as the
-    /// tray's Quit does (refused only while an application is known to
-    /// read Garim Camera).
+    /// only for a new read of the extension's state; restart Garim and
+    /// move to Applications quit as the tray's Quit does (refused only
+    /// while an application is known to read Garim Camera).
     fn take_step_button(&mut self, ctx: &egui::Context, step: SetupStep, now: Instant) {
         match step {
             SetupStep::CameraAccess => {

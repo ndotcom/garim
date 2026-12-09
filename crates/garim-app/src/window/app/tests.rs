@@ -9961,7 +9961,8 @@ fn the_extension_step_then_the_access_step_then_the_main_view() {
 /// Garim Camera's step is reached while camera access has not been asked:
 /// nothing on the way waits for it. In the product the keeper asks the
 /// source for readers on every turn, whatever the access; the gate makes
-/// the source once the driver's launch step has ended; making it creates
+/// the source once the driver says the camera system may be made; making
+/// it creates
 /// the reader watch, whose first look runs by itself and sets "listed";
 /// nothing on that path waits for camera access. Here the fake driver's
 /// facts change with no input to the window, and its wake asks for the
@@ -10520,6 +10521,34 @@ fn time_unsettled_before_finding_does_not_count_against_it() {
     control.set(DriverSetup::Finding, UNLISTED);
     let tree = pass_at(&ctx, &mut app, long + Duration::from_secs(1));
     assert!(shows_id(&app, &tree, FINDING_TITLE));
+}
+
+/// The clock starts again when the state leaves `Finding`: time spent on
+/// the finding frame does not shorten the checking frame's wait.
+#[test]
+fn leaving_finding_starts_the_clock_again() {
+    let ctx = themed();
+    let (mut app, control, starts) = driven(&ctx, DriverSetup::Finding, UNLISTED);
+    let begun = Instant::now();
+    pass_at(&ctx, &mut app, begun);
+    let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(40));
+    assert!(shows_id(&app, &tree, FINDING_TITLE));
+    control.set(DriverSetup::Unknown, UNLISTED);
+    let left = begun + Duration::from_secs(41);
+    let tree = pass_at(&ctx, &mut app, left);
+    assert!(
+        shows_id(&app, &tree, CHECKING),
+        "the time on Finding counted"
+    );
+    let tree = pass_at(
+        &ctx,
+        &mut app,
+        left + UNSETTLED_LIMIT - Duration::from_secs(1),
+    );
+    assert!(shows_id(&app, &tree, CHECKING), "left before its limit");
+    assert!(!shows_main(&app, &tree));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
 }
 
 /// The refreshes counted from a baseline taken after the first drawn pass

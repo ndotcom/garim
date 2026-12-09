@@ -1415,13 +1415,9 @@ mod tests {
         };
         let held = Source::from_parts(capture, Err(refused), Err(refused), ());
         let gate = super::Gate::from_parts(handle, false, held.access_handle(), make, |_, _| {});
-        assert_eq!(made.load(Ordering::SeqCst), 0, "made before the step ended");
+        assert_eq!(made.load(Ordering::SeqCst), 0, "made while held");
         assert!(gate.readers().is_none());
-        assert_eq!(
-            made.load(Ordering::SeqCst),
-            0,
-            "readers made it before the step ended"
-        );
+        assert_eq!(made.load(Ordering::SeqCst), 0, "readers made it while held");
         control.end_step();
         control.set_in_place(true);
         control.set_may_open(true);
