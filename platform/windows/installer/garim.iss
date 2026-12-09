@@ -116,17 +116,18 @@ AppVersion={#AppVersion}
 ; (platform/macos/HostApp/Info.plist.in; a test keeps the two lines equal).
 ; The publisher's name and the address are stored in Garim's uninstall
 ; entry (Publisher, URLInfoAbout), which Windows' lists of installed
-; programs read; Setup itself never opens the address. The publisher and
+; programs read; the classic list shows the address as its help and
+; support link. Setup itself never opens the address. The publisher and
 ; the copyright line are also in the file properties of Setup and its
 ; uninstaller. No support or updates link, contact, phone, readme or
 ; comment is set in the entry: the app's About gives the homepage and a
 ; contact, and nothing behind an updates link would update Garim, which
 ; has its own opt-in check. The year is fixed, as in the macOS line, so a
-; tag builds the same line whenever it is built (platform/macos/README.md). Setup is not Authenticode-signed, so the
-; name is what the file states about itself; Windows has not verified it.
-; Inno Setup reads this script, which has no byte order mark, as UTF-8 only
-; while the whole file is valid UTF-8 (otherwise as ANSI, with no error);
-; a test holds that.
+; tag builds the same line whenever it is built (platform/macos/README.md).
+; Setup is not Authenticode-signed, so the name is what the file states
+; about itself; Windows has not verified it. Inno Setup reads this script,
+; which has no byte order mark, as UTF-8 only while the whole file is
+; valid UTF-8 (otherwise as ANSI, with no error); a test holds that.
 AppPublisher=Netwalk Studio
 AppPublisherURL=https://netwalk.me
 AppCopyright=Copyright © 2026 Netwalk Studio. GPL-3.0-or-later.

@@ -51,18 +51,33 @@ installed release build.
 The publisher's name, Netwalk Studio, and its address,
 `https://netwalk.me`, are stored in Garim's uninstall entry (`Publisher`,
 `URLInfoAbout`), which Windows' lists of installed programs read; Setup
-itself never opens the address. The file properties of Setup and its
-uninstaller name the same publisher with the copyright line
+itself never opens the address. What they showed on Windows 11 (ARM64,
+build 26300, 2026-12-09): Settings > Apps > Installed apps shows the
+publisher's name on Garim's row and no link; the classic Programs and
+Features list shows the name in its Publisher column and, with Garim
+selected, the stored address under both "Help link" and "Support link".
+Windows fills those two labels from the one `URLInfoAbout` value.
+
+The entry itself holds no support or updates link, contact, phone,
+readme or comment: the app's About gives the homepage and a contact, and
+Garim has its own opt-in update check.
+
+The file properties of Setup and its uninstaller name the same publisher
+with the copyright line
 `Copyright © 2026 Netwalk Studio. GPL-3.0-or-later.`, the macOS bundle's
-line (a test keeps the two equal). No support or updates link, contact,
-phone, readme or comment is set in the entry: the app's About gives the
-homepage and a contact, and Garim has its own opt-in update check.
-Setup is not Authenticode-signed, so the name is what the file states
-about itself; Windows has not verified it. Setup's
-file version is Garim's version with a fourth part 0 (`0.1.0.0` for
-`0.1.0`). The text test `setup_names_its_publisher_and_copyright_holder`
-and the device test `setup_and_the_uninstall_entry_name_the_publisher`
-hold this.
+line (a test keeps the two equal). On the same system, the Details tab of Setup's file properties
+showed the file description "Garim Setup", the file version, the product
+name and version and the copyright line. Setup is not
+Authenticode-signed, so the name is what the file states about itself;
+Windows has not verified it. Setup's file version is Garim's version
+with a fourth part 0 (`0.1.0.0` for `0.1.0`). The text test
+`setup_names_its_publisher_and_copyright_holder` and the device test
+`setup_and_the_uninstall_entry_name_the_publisher` hold this.
+
+The uninstall entry also holds a value `Inno Setup: User` with the name
+of the Windows account that ran Setup. It is Inno Setup's own value,
+written by the engine in every Setup it builds; Garim's script neither
+sets nor reads it (seen on Windows 11 ARM64, 2026-12-09).
 
 ## Release builds
 
