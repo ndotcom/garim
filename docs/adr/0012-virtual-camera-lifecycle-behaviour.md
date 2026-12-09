@@ -808,7 +808,9 @@ The wording is to be reviewed by the maintainer.
   own request completing (which counts even if later reads fail; a read
   that answers with no switched-on copy ends it, except in the
   confirmation after a completion, which ends at the first read showing
-  the copy on or at the settle's length). `may_open`: the launch step has ended and the
+  the copy on or at the settle's length). On an ordinary launch this
+  confirmation means three more properties reads after the request
+  completes (at 1 s, at 2 s and at the settle's end). `may_open`: the launch step has ended and the
   extension is in place, or the driver cannot say: not an installed
   bundle; the launch step's limit passed without the step's own end, or
   one driver step has run longer than it; a caught panic;
