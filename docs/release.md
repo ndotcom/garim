@@ -44,7 +44,9 @@ password; it has signed nothing yet, so it is unproven until used.
 `sign` writes `garim-update.txt` (the version, the UTC day the job ran,
 and the oldest version that can read the file), signs it, reads it back the
 way the app splits it and verifies it with the key file the app compiles.
-`publish` needs `sign`: no signed manifest, no draft.
+`publish` needs `sign` and `macos-dmg`: no signed manifest, or no build
+of the disk image, no draft. The draft it makes holds `garim-update.txt`
+alone; nothing else of the run is attached.
 
 - The date shown beside a new version is the day `sign` ran, not the day
   the draft was published. A re-run on a later day signs the later day.
@@ -52,38 +54,39 @@ way the app splits it and verifies it with the key file the app compiles.
   once the secret exists. Whether a re-run reads a secret added after the
   first attempt is not tried and not stated by GitHub's page on re-runs; if
   it does not, the version is released under the next patch number.
-- The Windows setup programs (x64, ARM64) are built by the job
-  `windows-setup`, which runs the installer's device tests on the very
-  file it uploads; `publish` attaches them. They are not
-  Authenticode-signed.
-- Before a draft is published: the Linux `.tar.gz` archives in it are
-  deleted (they hold no ONNX Runtime and no `SOURCE.txt`, and Linux is
-  not released yet), and `SHA256SUMS`, which lists them, is replaced by
-  one computed over the files that remain. `SHA256SUMS` is not signed: it
-  tells a damaged download, not where a file came from. What is
-  published is shown to the maintainer first.
+- The signed, notarised and stapled disk image is made on the
+  maintainer's Mac by `platform/macos/scripts/release.sh` from the run's
+  unsigned image and licence page (`platform/macos/README.md`, "Release"),
+  and attached to the draft by hand, with a checksum file once
+  `release.sh` writes one (a separate change). There is no combined
+  checksum file: a platform's file is attached where it is made, with a
+  checksum written by the tool that made it (ADR-0003, amendment of
+  2026-12-09).
+- The Linux archives (`build`, x86_64 and aarch64) and the Windows setup
+  programs (`windows-setup`, x64 and ARM64; built with the installer's
+  device tests run on the very file uploaded; not Authenticode-signed) are
+  built on every run as checks and uploaded as workflow artifacts. They
+  are not attached to the draft, and `publish` does not wait for them.
 - 0.1.0 is macOS only (the maintainer, 2026-12-09; `docs/roadmap.md`,
-  section 9): it publishes the macOS disk image alone. The workflow does
-  not know this yet. A tag's draft holds today the two Linux archives
-  (`build`, x86_64 and aarch64), the two Windows Setups (`windows-setup`,
-  x64 and ARM64), `garim-update.txt` and `SHA256SUMS`, which `publish`
-  computes over those five files; the signed disk image is uploaded by
-  hand afterwards (`platform/macos/README.md`), so `SHA256SUMS` does not
-  list it. Until the workflow is changed, the Linux archives AND the
-  Windows Setups are deleted from the draft before it is published, and
-  `SHA256SUMS` is replaced by one computed over what remains, the disk
-  image included. This is NOT yet what the workflow does: the change (no
-  Windows or Linux files in a tag's draft, and sums over the published
-  files) is owed, and goes through the six stages of `workflow.md`. The
-  update manifest names no file and no system: `scripts/update-manifest.sh`
-  writes the format, the version, the day and `min_reader` only, so it
-  announces the version to every app that reads it. (Entered by the
-  coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+  section 9): it publishes the disk image alone. The update manifest names
+  no file and no system: `scripts/update-manifest.sh` writes the format,
+  the version, the day and `min_reader` only, so it announces the version
+  to every app that reads it. (Entered by the coordinator on 2026-12-09;
+  wording to be reviewed by the maintainer.)
+- When `macos-dmg` was cancelled for want of a runner, `publish` is
+  skipped and no draft is made; "Re-run failed jobs" runs both again
+  without touching the tag. Whether the re-run still finds the manifest
+  `sign` uploaded in the first attempt is not known: after such a re-run
+  the draft is checked as below.
 
 ## Before a tag
 
 - A manual run of `release.yml` on the commit to be tagged is green
-  (it signs nothing and publishes nothing).
+  whole (it signs nothing and publishes nothing: `sign` and `publish` do
+  not run in a manual run, so only a tag proves them).
+- A red `build` or `windows-setup` row on a tag's run does not stop a
+  macOS release, and is a fault to find before the next tag; the manual
+  run before the tag must still be green whole.
 - A row that fails on a tag is started again only when it never ran (no
   runner took it) or the runner is known to be the cause; a row that ran
   and failed is a fault to find.
@@ -91,6 +94,29 @@ way the app splits it and verifies it with the key file the app compiles.
   Control rows have been done by hand on a real Windows and the maintainer
   has decided on what they show (ADR-0027: "Unsigned for the first release
   unless the guest rows change that").
+
+## Check the draft before publishing
+
+Run by whoever publishes, after the disk image has been attached and
+before the draft is published:
+
+```
+gh api 'repos/ndotcom/garim/releases?per_page=100' --jq '[.[]|select(.tag_name=="v<x.y.z>")]|length'
+gh api 'repos/ndotcom/garim/releases?per_page=100' --jq '.[]|select(.tag_name=="v<x.y.z>")|.assets[]|[.name,(.digest|ltrimstr("sha256:"))]|@tsv'
+```
+
+- The first prints 1: exactly one release carries the tag.
+- The second lists the draft's files with GitHub's SHA-256 of each. The
+  names are exactly `garim-update.txt` and `Garim-<x.y.z>-macos-arm64.dmg`,
+  plus the image's checksum file once `release.sh` writes one. The
+  image's hex equals the `sha256` line `release.sh` printed.
+- `--paginate` is not used: `length` would then be counted per page.
+
+Why: the app reads `releases/latest/download/garim-update.txt` (ADR-0026),
+so a release published without its image tells every app of a version
+whose page has no file. What is published is shown to the maintainer
+first. (Entered by the coordinator on 2026-12-09; wording to be reviewed
+by the maintainer.)
 
 ## Pinned actions
 
