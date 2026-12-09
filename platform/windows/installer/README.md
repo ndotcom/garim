@@ -48,14 +48,17 @@ installed release build.
 
 ## Who Setup says made it
 
-Garim's entry under Installed apps names the publisher, Netwalk Studio,
-with its link, `https://netwalk.me`; the file properties of Setup and its
+The publisher's name, Netwalk Studio, and its address,
+`https://netwalk.me`, are stored in Garim's uninstall entry (`Publisher`,
+`URLInfoAbout`), which Windows' lists of installed programs read; Setup
+itself never opens the address. The file properties of Setup and its
 uninstaller name the same publisher with the copyright line
 `Copyright © 2026 Netwalk Studio. GPL-3.0-or-later.`, the macOS bundle's
-line (a test keeps the two equal). No support or updates link is set:
-the app's About gives the homepage and a contact, and Garim has its own
-opt-in update check. Setup is not Authenticode-signed, so the name is
-what the file states about itself; Windows has not verified it. Setup's
+line (a test keeps the two equal). No support or updates link, contact,
+phone, readme or comment is set in the entry: the app's About gives the
+homepage and a contact, and Garim has its own opt-in update check.
+Setup is not Authenticode-signed, so the name is what the file states
+about itself; Windows has not verified it. Setup's
 file version is Garim's version with a fourth part 0 (`0.1.0.0` for
 `0.1.0`). The text test `setup_names_its_publisher_and_copyright_holder`
 and the device test `setup_and_the_uninstall_entry_name_the_publisher`

@@ -854,9 +854,10 @@ function ConvertFrom-StrictUtf8([byte[]]$Bytes, [string]$What) {
 }
 
 # The copyright line of the macOS bundle: the text between <string> and
-# </string> on the line after the NSHumanReadableCopyright key.
-function Get-PlistCopyright([string]$Path) {
-    $lines = @((ConvertFrom-StrictUtf8 ([IO.File]::ReadAllBytes($Path)) $Path) -split '\r?\n')
+# </string> on the line after the NSHumanReadableCopyright key, from the
+# plist's text; $Path only names the file in errors.
+function Get-PlistCopyright([string]$Text, [string]$Path) {
+    $lines = @($Text -split '\r?\n')
     for ($i = 0; $i -lt $lines.Count - 1; $i++) {
         if ($lines[$i].Trim() -ceq '<key>NSHumanReadableCopyright</key>') {
             if ($lines[$i + 1] -match '^\s*<string>(.*)</string>\s*$') { return $Matches[1] }
@@ -872,6 +873,9 @@ function Get-PlistCopyright([string]$Path) {
 # when all of it is valid UTF-8; otherwise it reads it as ANSI, with no
 # error, and the copyright sign would come out as two other characters.
 function Assert-SetupNames([byte[]]$Bytes, [string]$Copyright) {
+    # The engine would accept a byte order mark too; one is refused because
+    # the repository's own readers of the script (the tests' line reader)
+    # and its tools expect none, and one rule is simpler to hold than two.
     Assert-True (-not ($Bytes.Count -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)) 'garim.iss starts with a byte order mark'
     $text = ConvertFrom-StrictUtf8 $Bytes 'garim.iss'
     $lines = @($text -split '\r?\n' | Where-Object { $_ -notmatch '^\s*(;|//)' })
@@ -888,10 +892,10 @@ function Assert-SetupNames([byte[]]$Bytes, [string]$Copyright) {
         Assert-Equal 0 $all[0].Depth "$name inside an #if block"
         Assert-Equal $expected[$name] ($all[0].Text -replace "^$name\s*=", '').Trim() $name
     }
-    # Inno Setup 6.7.1's Setup writes HelpLink and URLUpdateInfo into the
-    # uninstall key only when these are set; none of them is.
+    # Inno Setup 6.7.1's Setup writes these into the uninstall entry (HelpLink,
+    # URLUpdateInfo and the others) only when they are set; none of them is.
     foreach ($entry in $setup) {
-        Assert-True ($entry.Text -notmatch '^(AppSupportURL|AppUpdatesURL|AppContact|AppComments)\s*=') "set in [Setup]: $($entry.Text)"
+        Assert-True ($entry.Text -notmatch '^(AppSupportURL|AppUpdatesURL|AppContact|AppComments|AppSupportPhone|AppReadmeFile)\s*=') "set in [Setup]: $($entry.Text)"
     }
 }
 
@@ -902,12 +906,24 @@ Test-Case 'setup_names_its_publisher_and_copyright_holder' {
     $bytes = [IO.File]::ReadAllBytes($issPath)
     Assert-SetupNames $bytes $copyright
     $plist = Join-Path $repository 'platform\macos\HostApp\Info.plist.in'
-    $mac = Get-PlistCopyright $plist
-    Assert-True ($mac -ceq $copyright) "the copyright line differs: change garim.iss's AppCopyright in step with NSHumanReadableCopyright in $plist ('$mac')"
+    $plistText = ConvertFrom-StrictUtf8 ([IO.File]::ReadAllBytes($plist)) $plist
+    $sameLine = {
+        param([string]$Mac)
+        Assert-True ($Mac -ceq $copyright) "the copyright line differs: change garim.iss's AppCopyright in step with NSHumanReadableCopyright in $plist ('$Mac')"
+    }
+    & $sameLine (Get-PlistCopyright $plistText $plist)
 
-    # Planted cases, on copies of the script's text.
+    # Planted cases, on copies of the plist's and the script's text.
+    $plistPlain = $plistText.Replace($copyright, $copyright.Replace([string][char]0x00A9, '(c)'))
+    Assert-True ($plistPlain -cne $plistText) 'the planted (c) in the plist changed nothing'
+    Assert-Throws { & $sameLine (Get-PlistCopyright $plistPlain $plist) } 'the copyright line differs'
+    $noKey = $plistText.Replace('<key>NSHumanReadableCopyright</key>', '<key>Other</key>')
+    Assert-Throws { Get-PlistCopyright $noKey $plist } 'no NSHumanReadableCopyright key'
     $text = ConvertFrom-StrictUtf8 $bytes 'garim.iss'
     $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $short = $text.Replace("AppPublisher=Netwalk Studio$newline", "AppPublisher=Netwalk$newline")
+    Assert-True ($short -cne $text) 'the planted publisher changed nothing'
+    Assert-Throws { Assert-SetupNames $utf8.GetBytes($short) $copyright } "AppPublisher: expected 'Netwalk Studio'"
     $moved = $text.Replace("AppPublisher=Netwalk Studio$newline", '').Replace("ArchitecturesAllowed=x64os$newline", "ArchitecturesAllowed=x64os${newline}AppPublisher=Netwalk Studio$newline")
     Assert-True ($moved -cne $text) 'the planted move changed nothing'
     Assert-Throws { Assert-SetupNames $utf8.GetBytes($moved) $copyright } 'AppPublisher inside an #if block'
@@ -922,8 +938,9 @@ Test-Case 'setup_names_its_publisher_and_copyright_holder' {
 }
 
 Test-Case 'setup_file_version_is_the_version_in_four_numbers' {
-    # Inno Setup 6.7.1's compiler reads VersionInfoVersion as four numbers;
-    # a test build's version ends in -test, which is cut off.
+    # Each part of VersionInfoVersion must be a number from 0 to 65535, so a
+    # test build's -test is cut off; the fourth part, 0, makes Setup's text
+    # file version read x.y.z.0.
     $lines = @(Read-SourceLines $issPath | ForEach-Object { $_.Trim() })
     $defines = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^#define VersionInfoNumbers\b') { $i } })
     Assert-Equal 2 $defines.Count '#define VersionInfoNumbers lines'
@@ -968,8 +985,9 @@ Test-Case 'setup_contacts_one_address_only' {
     # the button. Any second download path, archive step or shell start
     # would break it.
     $lines = Get-IssLines
-    # AppPublisherURL is no request: Setup stores it in the uninstall key,
-    # and Windows shows it as a link under Installed apps
+    # AppPublisherURL is no request: Setup stores the address in Garim's
+    # uninstall entry (URLInfoAbout), which Windows' lists of installed
+    # programs read, and never opens it itself
     # (setup_names_its_publisher_and_copyright_holder holds its value).
     $addresses = @($lines | Where-Object { $_ -cne 'AppPublisherURL=https://netwalk.me' } | ForEach-Object { [regex]::Matches($_, '(?i)https?://[^''"\s]*') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
     Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe|https://aka.ms/vc14/vc_redist.x64.exe' ($addresses -join '|') 'addresses'
