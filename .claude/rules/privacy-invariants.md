@@ -57,7 +57,13 @@ that weakens one needs an ADR and explicit user approval.
   the only masked one (60 until 2026-12-06; changed on the maintainer's
   word of that day: "응 고쳐도 됨") and at most 1 second when there are
   others; after
-  the bound the picture is live again with that face blurred. A found
+  the bound the picture is live again with that face blurred. Both
+  bounds are counted in capture time: the kept frame is at most that
+  much older, by its capture, than the frame whose plan stands on it;
+  the time the pipeline takes to send that frame is not part of the
+  bound (the maintainer, 2026-12-09: asked "찍힌 시각 / 내보낸 시각",
+  they chose the first; measured that day: stands of at most 10.956 s,
+  the kept frame at most 11.028 s old at its send). A found
   face is never sent bare by this, and this style never blurs the whole
   frame for a face that is found. The frame that may stand is kept
   under every face-lost setting while this style is chosen, in memory
