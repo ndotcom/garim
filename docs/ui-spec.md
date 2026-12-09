@@ -348,9 +348,11 @@ Camera), so there is nothing to resume for steps 1 and 2; one value is
 stored for the end of step 3 (`guide = done`). The same view is the repair
 screen when Garim Camera goes missing later.
 
-The visual is meant to be, in step 1, the thing the user has to
-operate: the System Settings switch; and an illustration only in step 2
-(a bare face becoming a masked face). 0.1.0 draws neither; what it shows in their
+The visual is meant to be, on step 1's install screen (the screen that
+opens the guide), an illustration (a bare face becoming a masked face)
+together with the thing the user has to operate, the System Settings
+switch; step 1's other screens keep the mask glyph; step 2 has no
+illustration of its own (the system's prompt follows its button). 0.1.0 draws neither; what it shows in their
 place is in the rules below.
 
 | Step | Headline and sentence (ko / en) | Action |
