@@ -12629,12 +12629,25 @@ const BADGE_NOT_CONNECTED: &str = "state-badge-not-connected";
 /// A shown window on a live loop with `readers`, kept while the count is
 /// unknown, whose detector finds one face under a style that asks for no
 /// landmarks: its own row is face covered.
+///
+/// The rig's wait on the reader count proves a loop start only for a known
+/// count; an unknown count is also what the view reads before any start. So
+/// this function returns only once the loop is running, which is after its
+/// camera is open and a frame can be delivered.
 fn one_face_run(readers: ReaderCount) -> Reading {
     let found = Found::OneFace {
         landmarker_asked: Arc::new(AtomicBool::new(false)),
     };
     let mosaic = styled(CoverStyle::Mosaic).pipeline(false);
-    reading_finding(mosaic, readers, true, found)
+    let run = reading_finding(mosaic, readers, true, found);
+    assert!(
+        run.app
+            .keeper
+            .wait_for_view(|view| view.phase == crate::keeper::Phase::Running, 100)
+            .is_some(),
+        "the loop never started"
+    );
+    run
 }
 
 /// The output thread's count of frames handed to the transport.
