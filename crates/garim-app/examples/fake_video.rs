@@ -13,7 +13,9 @@
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
 //! them all the same), its seams built from fakes fixed in that state: `access`
-//! (camera access waits for the system's answer), `checking` (the camera
+//! (the camera access step: camera access waits for the system's answer,
+//! with Garim Camera already set up and listed, so it reads "Step 2 of
+//! 2"), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
 //! `restart-garim`, `restart-mac`, `move` (not run from
 //! `/Applications`), `blocked` (a policy forbids it) and `failed`. No
@@ -220,11 +222,12 @@ fn screen_named(name: &str) -> Option<Screen> {
 
 /// The state and listing the fake driver setup is fixed in for `screen`;
 /// `None` leaves the fake as made (`Unknown`, launch step not ended), which
-/// the window draws as "checking", and which the camera access screen
-/// never reads.
+/// the window draws as "checking". The camera access screen comes only
+/// once Garim Camera is set up and listed.
 fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
     let state = match screen {
-        Screen::Access | Screen::Checking => return None,
+        Screen::Access => return Some((DriverSetup::Approved, Some(true))),
+        Screen::Checking => return None,
         Screen::Install => DriverSetup::NotRequested,
         Screen::SwitchOn => DriverSetup::AwaitingApproval,
         Screen::RestartGarim => DriverSetup::ApprovedNotVisible,
@@ -404,7 +407,11 @@ mod tests {
         for (name, screen) in names {
             assert_eq!(parsed(&["--setup", name]).unwrap().setup, Some(screen));
             match screen {
-                Screen::Access | Screen::Checking => {
+                Screen::Access => {
+                    let done = Some((DriverSetup::Approved, Some(true)));
+                    assert_eq!(driver_state(screen), done, "{name}");
+                }
+                Screen::Checking => {
                     assert_eq!(driver_state(screen), None, "{name}");
                 }
                 _ => {

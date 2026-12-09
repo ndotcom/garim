@@ -786,6 +786,29 @@ mod tests {
         }
     }
 
+    /// The box says what follows for the user, not only that the window
+    /// failed: with no window, Garim Camera has no picture to send. Both
+    /// sentences whole, and still drafts.
+    #[test]
+    fn the_failed_windows_message_names_what_follows_and_is_a_draft() {
+        let pairs = [
+            (
+                Locale::En,
+                EN_WINDOW,
+                "Garim can't open its window, so Garim Camera can't send your camera's picture. Updating this computer's graphics driver may fix it.",
+            ),
+            (
+                Locale::Ko,
+                KO_WINDOW,
+                "가림 창을 열 수 없어서 Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.",
+            ),
+        ];
+        for (locale, source, text) in pairs {
+            assert_eq!(Strings::new(locale).label("window-failed-text"), text);
+            assert!(marked_draft(source, "window-failed-text"), "{locale:?}");
+        }
+    }
+
     const PERMISSION_TITLE: &str = "state-panel-permission-title";
     const PERMISSION_BODY: &str = "state-panel-permission-body";
 
@@ -1898,8 +1921,9 @@ mod tests {
         }
     }
 
-    /// Step 1's three strings are ui-spec 4.1's table, and step 2's and the
-    /// checking frame's are its table of step 2's screens, character for
+    /// The access step's three strings are ui-spec 4.1's table, and the
+    /// Garim Camera step's and the checking frame's are its table of the
+    /// Garim Camera step's screens, character for
     /// character (the Korean particles after "Garim Camera", "가림" and
     /// "Mac" included); each is a draft in both files, its mark on the line
     /// directly above its entry. Read by lines, so LF and CRLF alike.
@@ -1907,10 +1931,10 @@ mod tests {
     fn the_setup_strings_are_the_specs_and_marked_drafts() {
         let fr2 = "# draft (FR-2): not yet confirmed by the maintainer";
         let fr3 = "# draft (FR-3): not yet confirmed by the maintainer";
-        let expected = SETUP_STEP_1_TEXTS
+        let expected = SETUP_ACCESS_TEXTS
             .iter()
             .map(|row| (row, fr2))
-            .chain(SETUP_STEP_2_TEXTS.iter().map(|row| (row, fr3)));
+            .chain(SETUP_GARIM_CAMERA_TEXTS.iter().map(|row| (row, fr3)));
         let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
         let mut ids = Vec::new();
         for (&(id, en, ko), mark) in expected {
@@ -1930,8 +1954,8 @@ mod tests {
         assert_eq!(ids, SETUP_IDS);
     }
 
-    /// Step 1's strings: id, English, Korean.
-    const SETUP_STEP_1_TEXTS: [(&str, &str, &str); 3] = [
+    /// The access step's strings: id, English, Korean.
+    const SETUP_ACCESS_TEXTS: [(&str, &str, &str); 3] = [
         (
             "setup-access-title",
             "No need to put on a mask yourself",
@@ -1945,9 +1969,9 @@ mod tests {
         ("setup-access-button", "Get started", "시작하기"),
     ];
 
-    /// The progress, the checking frame and step 2's strings: id,
-    /// English, Korean.
-    const SETUP_STEP_2_TEXTS: [(&str, &str, &str); 24] = [
+    /// The progress, the checking frame and the Garim Camera step's
+    /// strings: id, English, Korean.
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 24] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),

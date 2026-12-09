@@ -301,9 +301,16 @@ question of the capture side (its task C3c); until it is answered the row
 is not proven for it.
 
 When the window cannot be opened on Windows (the drawing surface cannot be
-made; issue #262), a system message box says so ("가림 창을 열 수 없어요. 이
-컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.", a draft), only
-where somebody can see it, and Garim then ends as before.
+made; issue #262), a system message box says so ("가림 창을 열 수 없어서
+Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를
+업데이트하면 해결될 수 있어요.", a draft; English: "Garim can't open its
+window, so Garim Camera can't send your camera's picture. Updating this
+computer's graphics driver may fix it."), only where somebody can see it,
+and Garim then ends as before. The window is drawn with OpenGL 2.0 or later
+from the graphics driver and has no other path: in a virtual machine
+without 3D acceleration, and possibly over Remote Desktop, the window does
+not open and nothing of Garim runs (found at the rehearsal of 2026-12-09;
+a known limit of 0.1.0).
 
 While the tray's menu is open, the icon and the menu's first line are not
 updated on Windows: the menu is tracked on the thread that also updates
