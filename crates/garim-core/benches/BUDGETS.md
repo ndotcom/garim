@@ -13,10 +13,10 @@ against the 720p30 target: `detect_720p` took 17.3 ms in track A2's run
 (criterion's `time:` figure) and had a median of 17.4 ms in the run below,
 both under load on an Apple M1, the macOS reference machine. That is more
 than half of one 33.3 ms frame period, for one stage alone. The inference
-thread with two masked faces is, by addition, about 17.4 + 2 x (0.67 +
-5.75) = about 30.2 ms (`detect_720p`, then per face `landmarks/crop_256`
-and `landmarks/run` of round 2; `landmarks/run` already includes its crop,
-so the sum is a little high), under 33.3 ms by about 3 ms. It is not
+thread with two masked faces is, by addition, about 17.4 + 2 x 5.75 =
+about 28.9 ms (`detect_720p` under load, then per face one
+`landmarks/run` of round 2, which includes its crop), under 33.3 ms by
+about 4 ms. It is not
 measured as one: the replay tool prints no per-stage times, and that
 measurement is owed. What was measured (replay tool, release build, hold
 on, 2026-12-09, commit `1e9804c`): from delivery to send with two masked
