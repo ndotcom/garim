@@ -96,6 +96,65 @@ alone; nothing else of the run is attached.
   Control rows have been done by hand on a real Windows and the maintainer
   has decided on what they show (ADR-0027: "Unsigned for the first release
   unless the guest rows change that").
+- For a release that carries a Windows Setup: the last run of
+  `runtime-rule.yml` on `main`, scheduled or by hand, is green and younger
+  than 8 days. A schedule GitHub
+  disabled after 60 days without activity in the repository is enabled
+  again (Actions, the workflow, "Enable workflow") and run by hand.
+
+## The weekly runtime-rule check
+
+`.github/workflows/runtime-rule.yml` runs every Monday, by hand
+(`workflow_dispatch`), and on a pull request that touches
+`platform/windows/installer/`, `platform/windows/scripts/`,
+`scripts/fetch_onnxruntime.py` or the workflow. On the x64 and the ARM64
+runner it downloads the Visual C++ runtime package from the address the
+Windows Setup fetches it from (`garim.iss`), which serves whatever version
+Microsoft has made current, and applies Setup's own rule for that package
+to it (`installer.tests.ps1 -Only RuntimeRule`, described in
+`platform/windows/installer/README.md`). It is a monitor of a file
+Microsoft serves, not a test of a change, and gates nothing; it is not part
+of `ci-ok`. The package is never started and never uploaded.
+
+A green run ends the rule step with `runtime-rule: accepted`. A red run is
+one of these, told apart by the step that failed and its last line:
+
+- (a) The step "download Microsoft's package" failed, with a line
+  beginning `could not download Microsoft's package:`: the address did not
+  answer after six attempts, answered with another status, led to
+  `www.bing.com` (aka.ms does not know the short link), or served a file
+  that is not a Windows program. A step that ran out of its 10 minutes is
+  this cause too. Run it again later; if it stays red, Microsoft moved the
+  address, and the Windows lane changes `garim.iss`.
+- (b) `runtime-rule: refused`: the rule ran and did not accept the
+  package. Microsoft changed the package or its signing (a new signer's
+  name, product name, size or packaging), or, rarely, a body was cut off
+  without a length, or the package Microsoft serves is older than the
+  runtime minimum the bundled ONNX Runtime needs (the line
+  `runtime minimum: …` in the run): then a Setup with that ONNX Runtime
+  cannot be shipped until Microsoft's package or the bundled runtime
+  changes. Read the mode's `FAIL` line (it also prints when a
+  check of the mode failed after the rule's lines), and compare the
+  printed size and SHA-256 with a second download. The Windows lane looks
+  before any Setup is published: a user without the runtime would meet a
+  Setup that refuses Microsoft's own package.
+- (c) The step "fetch ONNX Runtime" failed: the NuGet download of ONNX
+  Runtime, which gives the rule the runtime minimum the shipped Setup has.
+- (d) `runtime-rule: did not run`: the check itself broke (the mode
+  printed none of the rule's lines). The Windows lane looks.
+- (e) The step "the address" failed: `garim.iss` does not name exactly
+  one `https://aka.ms/` address for this architecture (the workflow
+  accepts only such an address; if the Windows lane ever moves to
+  another, the pattern in the workflow and its test change in the same
+  pull request).
+
+A step or a job that ran out of time, a failed checkout or Python set-up,
+or a cancelled run has no verdict line: run it again.
+
+GitHub mails a failed scheduled run to the account that last changed the
+workflow's cron line; the coordinator's regular check reads the runs
+either way. (Entered by the coordinator on 2026-12-09; wording to be
+reviewed by the maintainer.)
 
 ## Check the draft before publishing
 
@@ -125,4 +184,4 @@ by the maintainer.)
 
 Every action in `release.yml` is named by commit with its version in a
 comment; a test holds that. Dependabot's monthly `github-actions` updates
-move the pins. `ci.yml` is not pinned this way yet.
+move the pins. `ci.yml` and `runtime-rule.yml` are not pinned this way yet.

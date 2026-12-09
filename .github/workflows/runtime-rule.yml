@@ -1,0 +1,162 @@
+# A monitor of a file Microsoft serves, not a test of a change: once a week
+# (and by hand, and on a pull request that touches the installer or the
+# Windows scripts) it downloads the Visual C++ runtime package from the
+# address the Windows Setup fetches it from (installer/garim.iss) and
+# applies Setup's own rule for that package to it
+# (scripts/tests/installer.tests.ps1, -Only RuntimeAddress and
+# -Only RuntimeRule). Microsoft's address serves whatever version is
+# current, so a red run says Setup would refuse Microsoft's own package for
+# a user who lacks the runtime. It gates nothing: it is not part of ci-ok
+# (a workflow with a paths filter cannot be a required check, see ci.yml's
+# `changes` job). The download is the runner's, from Microsoft; nothing of a
+# user is involved, and the package is never started or uploaded. What a
+# red run means: docs/release.md, "The weekly runtime-rule check".
+name: runtime-rule
+
+on:
+  schedule:
+    # Off the hour: GitHub delays scheduled runs at the top of the hour.
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - platform/windows/installer/**
+      - platform/windows/scripts/**
+      - scripts/fetch_onnxruntime.py
+      - .github/workflows/runtime-rule.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-rule-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  runtime-rule:
+    name: runtime rule (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64, rid: win-x64 }
+          - { os: windows-11-arm, arch: arm64, rid: win-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: platform/windows
+    steps:
+      - uses: actions/checkout@v7
+      # As ci.yml's installer job: the rule is then compiled with the
+      # runtime minimum the shipped Setup has, read from onnxruntime.dll.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg
+          key: onnxruntime-nupkg-${{ runner.os }}-7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b
+      - name: fetch ONNX Runtime
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python scripts/fetch_onnxruntime.py --rid "${{ matrix.rid }}" --work-dir "$RUNNER_TEMP/onnxruntime"
+          echo "GARIM_INSTALLER_ORT_DIR=$RUNNER_TEMP/onnxruntime/${{ matrix.rid }}" >> "$GITHUB_ENV"
+      # The address garim.iss names for this architecture, read by the
+      # tests script so that nothing is copied here. A child process: the
+      # script prints to the console. Exactly one address line, or the step
+      # fails.
+      - name: the address
+        id: address
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = @(pwsh -NoProfile -NonInteractive -File scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeAddress 2>&1 | ForEach-Object { "$_" })
+          $exit = $LASTEXITCODE
+          $out
+          $pattern = '^garim-runtime-address: (https://aka\.ms/\S+)$'
+          $found = @($out | Where-Object { $_ -match $pattern })
+          if ($exit -ne 0 -or $found.Count -ne 1) { Write-Output "the address: the mode exited $exit and printed $($found.Count) address lines, not one"; exit 1 }
+          $null = $found[0] -match $pattern
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "address=$($Matches[1])"
+      # Every failure here prints one prefix, so a red run tells "could not
+      # download" apart from "the rule refused". Up to six attempts, waiting
+      # min(10 * 2^(n-1), 120) s between them; an attempt is tried again when
+      # curl failed (a reset, a cut-off body, no answer) or the status is
+      # 408, 429 or 5xx, and any other status fails at once, as DomGries'
+      # Inno dependency installer does (check-winget-updates.yml at
+      # 212f4ab9, L26-29); curl's own --retry would not retry a reset or a
+      # failed name lookup. curl exits 1, 3 and 23 (unsupported protocol, a
+      # malformed address, a failed write) cannot change on another attempt.
+      # --max-time 90 is Garim's own bound for a file of about 25 MB.
+      # A short link aka.ms does not know leads to www.bing.com (DomGries'
+      # check-dependency-urls.yml at 212f4ab9). The final host is printed,
+      # not allow-listed: the signature rule in the next step is the trust
+      # decision. No Content-Length comparison: curl exits 18 on a body
+      # shorter than its length, and a chunked answer has none.
+      - name: download Microsoft's package
+        timeout-minutes: 10
+        env:
+          ADDRESS: ${{ steps.address.outputs.address }}
+        run: |
+          function Fail([string]$Why) { Write-Output "could not download Microsoft's package: $Why"; exit 1 }
+          curl.exe --version
+          $attempt = 0
+          while ($true) {
+            $attempt++
+            $answer = curl.exe --silent --show-error --location --max-time 90 --output "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" --write-out '%{http_code} %{url_effective}' $env:ADDRESS
+            $code = $LASTEXITCODE
+            $status, $final = "$answer" -split ' ', 2
+            Write-Output "attempt ${attempt}: curl exit $code, HTTP status $status, $final"
+            if ($code -eq 0 -and $status -eq '200') { break }
+            if ($code -in 1, 3, 23) { Fail "curl exit $code, which another attempt cannot change" }
+            $number = $status -as [int]
+            if ($code -eq 0 -and $number -notin 408, 429 -and $number -lt 500) { Fail "HTTP status $status from $final" }
+            if ($attempt -ge 6) { Fail "$attempt attempts, the last with curl exit $code and HTTP status $status" }
+            $wait = [Math]::Min(10 * [Math]::Pow(2, $attempt - 1), 120)
+            Write-Output "waiting $wait s"
+            Start-Sleep -Seconds $wait
+          }
+          $item = Get-Item -LiteralPath "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" -ErrorAction SilentlyContinue
+          if (-not $item) { Fail 'curl wrote no file' }
+          $finalHost = if ("$final" -match '^https?://([^/:?]+)') { $Matches[1] } else { '' }
+          if ($finalHost -eq 'www.bing.com') { Fail "the short link leads to a search page, so it does not exist: $final" }
+          $head = @(Get-Content -LiteralPath $item.FullName -AsByteStream -TotalCount 2)
+          if ($head.Count -lt 2 -or $head[0] -ne 0x4D -or $head[1] -ne 0x5A) { Fail 'the file does not start with MZ, so it is not a Windows program' }
+          Write-Output "final address: $final"
+          Write-Output "size: $($item.Length) bytes; SHA-256: $((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash)"
+      # The verdict is the last line: "runtime-rule: accepted" only when the
+      # mode exits 0 and printed the rule's acceptance, the control's
+      # refusal by the signer's name and the minimum read from ONNX
+      # Runtime; "refused" when the rule ran, "did not run" otherwise. The
+      # patterns are installer.tests.ps1's own; it prints the rule's lines
+      # indented. The body is pinned by repo_conventions.rs.
+      - name: Setup's rule on that package
+        # Two runs of the test Setup, 5 minutes each at most, and a compile.
+        timeout-minutes: 15
+        run: |
+          if (-not $env:GARIM_INSTALLER_ORT_DIR) { Write-Output 'runtime-rule: did not run (no ONNX Runtime directory)'; exit 1 }
+          $ErrorActionPreference = 'Continue'
+          $out = @(pwsh -NoProfile -NonInteractive -File scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeRule -RuntimePackage "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" 2>&1 | ForEach-Object { "$_" })
+          $exit = $LASTEXITCODE
+          $out
+          $ran = @($out -match '^\s+garim-runtime-(copy|signature|identity): ').Count -gt 0
+          $accepted = @($out -match 'garim-runtime-identity: ok$').Count -gt 0
+          $control = @($out -match 'garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$').Count -gt 0
+          $minimum = @($out -match 'runtime minimum: \d+\.\d+ \(onnxruntime\.dll in ').Count -gt 0
+          if ($exit -eq 0 -and $accepted -and $control -and $minimum) { Write-Output 'runtime-rule: accepted'; exit 0 }
+          if ($ran) { Write-Output 'runtime-rule: refused' } else { Write-Output 'runtime-rule: did not run' }
+          exit 1
+      # Setup's logs of the stand-in Setup's runs on the runner; nothing of
+      # a user.
+      - name: Setup's logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: runtime-rule-logs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/garim-installer/logs
+          if-no-files-found: ignore
+          retention-days: 14
