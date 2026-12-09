@@ -233,7 +233,8 @@ for one that is updated.
   approval is disputed (some report the device appearing without a
   relaunch).
 - So the reader watch and the transport recover across a FIRST approval
-  at best; after the extension was switched off and on, or updated, the
+  at best [Changed 2026-12-09: see the amendment 'The gate waits for the
+  extension']; after the extension was switched off and on, or updated, the
   host has to be started again. The 5 s re-read stays (it costs
   microseconds and covers the cases that do recover). What Garim does
   about it (telling the user to restart Garim, or restarting itself when
@@ -759,7 +760,8 @@ The wording is to be reviewed by the maintainer.
   ptpwebcam and Apple's guide do. Otherwise the request is submitted by
   the user's button, as VCam and ldenoue do. A start without a window
   never submits it.
-- **No device call before the answer.** Until the read and the request
+- **No device call before the answer.** [Changed 2026-12-09: see the
+  amendment 'The gate waits for the extension'] Until the read and the request
   have answered (bounded at 5 s for the read and 5 s for the request's first answer;
   a request that has answered "needs the user's approval" stays alive
   until its last answer, however long the user takes;
@@ -782,3 +784,154 @@ The wording is to be reviewed by the maintainer.
   needs a new version.
 - **Record.** The measurement's record is the macOS lane's hands-on note
   of 2026-12-08.
+
+## Amendment, 2026-12-09: the gate waits for the extension
+
+- **What was found.** The maintainer installed the rehearsal build 0.0.1
+  on a second Mac (an M3 Max) and allowed the extension in System
+  Settings. The window stayed on its unchanging checking frame
+  ("Garim Camera를 확인하고 있어요") for at least 10 s by their account
+  (the driver's settle: 15 s plus up to 5 s) and then asked for Garim
+  to be reopened ("가림을 다시 시작해 주세요"); reopened, it worked.
+  By the code and this ADR's measurements (note of 2026-12-02, amendment
+  of 2026-12-08): on a first install the launch step ends at once (no
+  switched-on copy exists), the gate opens, the reader watch lists
+  devices, and a process that has touched Core Media I/O before the
+  extension exists for it does not gain the camera: measured for an
+  extension switched off and on and for a replacement; for a first
+  approval it is inferred, and matches the one install seen. So a first
+  install is expected to reach "reopen".
+- **The gate's rule.** The real source (reader watch, camera list,
+  capture, virtual camera, and the remembered camera-access request) is
+  made only when the driver's `may_open` is true. "In place": a
+  switched-on copy of the extension is known, by a read or by this run's
+  own request completing (which counts even if later reads fail; a read
+  that answers with no switched-on copy ends it, except in the
+  confirmation after a completion, which ends at the first read showing
+  the copy on or at the settle's length). On an ordinary launch this
+  confirmation means three more properties reads after the request
+  completes (at 1 s, at 2 s and at the settle's end). `may_open`: the launch step has ended and the
+  extension is in place, or the driver cannot say: not an installed
+  bundle; the launch step's limit passed without the step's own end, or
+  one driver step has run longer than it; a caught panic, once the
+  launch step has ended (during the launch step a panicking driver is
+  treated as a stuck one and the step's limit opens the gate);
+  three failed reads 5 s apart (`Failed(StateUnreadable)` while they
+  stand). Latched: the gate never closes (`StateUnreadable` itself
+  stands only while the failures do). An exit by the clock wakes nobody:
+  the keeper sees it at its next `readers()`, every 100 ms.
+- **What the driver publishes.** One snapshot, read by one atomic load:
+  the state, "listed", "in place" and `may_open`. A new state, `Finding`:
+  the extension came into place in this process after its launch step
+  ended and before the process looked at the devices; it leaves for
+  `Approved` when the camera is listed, for `ApprovedNotVisible` when the
+  settle passes, and for the read's own state if the copy is switched off
+  again; never on an ordinary launch, after an update, or after a look
+  (off and on under an open gate ends in `ApprovedNotVisible`). New kind
+  `SetupFailure::StateUnreadable`: the system did not answer about the
+  extension's state three times running; a read that answers ends it.
+- **The fold's rules for an approval.** `Finding` has its own bound in
+  the driver, twice the settle (30 s; its ordinary longest is the settle
+  path, about 25 s: the first look, the settle, and the confirming read
+  waiting up to one look of the watch and its own bound); at the bound
+  the state is whatever is then known. Right after a completion the fold
+  uses "in place", not the last read, so a lagging read does not publish
+  "awaiting approval". A first install's "needs approval" answer (it
+  arrived while no switched-on copy was known) is dropped when a read
+  shows a copy switched on and no entry of that read still awaits
+  approval, and the request stays alive for its
+  completion; an update's (it arrived while a copy was on) is not
+  dropped. After three failed reads the state is
+  `Failed(StateUnreadable)` even when older entries are still held.
+- **How a held driver learns of a switch-on** (reads are properties
+  requests, not device calls): its own request's answers; on macOS 15.1+
+  the system's extension observer, whose callback for Garim's extension
+  starts reads at once, at 1 s and at 2 s (where it is missing or fails to
+  register: one log line, not an error); the window's `refresh()` every
+  5 s while it shows a setup frame with the gate held and is not hidden
+  to the tray; and its refresh on regained focus.
+- **A held start.** `start` waits for the launch step and only then
+  asks `may_open` (asking first would fail the first start of every Mac
+  whose extension is already approved and bring it back through the
+  retry). It does not wait for "in place"; it returns a
+  non-fatal "held" (`Output`, `WaitForDevice`) having made nothing, and
+  when a `readers()` or `cameras()` call opens the gate after a start
+  was refused, the gate asks the keeper for that start (a later start
+  that succeeds by itself asks for nothing). While held,
+  `readers()` answers none, nothing on the frame path changes and no
+  camera of any kind is opened. Nothing of Garim's is sent while held;
+  the extension, if it runs, shows its own "Garim is not running"
+  picture.
+- **The guide's order.** Garim Camera first, camera access second (the
+  access request is made only when the gate opens). Measured 2026-12-09
+  (one Mac, macOS 26, an unsandboxed probe, camera access not determined;
+  no sandboxed one): the device list held Garim Camera at the first look.
+- **What does not change.** An update whose new copy awaits approval
+  while the old copy is on and serving: the gate opens as before (the
+  coordinator, 2026-12-09), since holding it would take a working camera
+  away with the window possibly hidden, and a replacement by the same
+  team asked for no approval in every measurement of this ADR. The cover
+  policy (ADR-0004). Reader demand, once the gate is open.
+- **Considered and not taken.** A background schedule or grace period of
+  Garim's own: no precedent, removed after the plan's red team. Holding
+  the gate during an update's pending approval (above). Garim relaunching
+  itself first (route (b)): kept as the fallback for an extension switched
+  or updated under a running host, and for 0.1.0 if a first approval on a
+  clean machine shows route (a) failing.
+- **Precedents.** No project was found that holds device calls back for a
+  first approval (searched: OBS, closeup, mosaico-cam, LemurCam,
+  silhouette, ldenoue/cameraextension, about twenty smaller ones); the
+  decision rests on Garim's own measurements. OBS
+  (`plugins/mac-virtualcam/src/obs-plugin/plugin-main.mm` at d6101e1)
+  submits the request when its output is created (L262-264), sets its
+  "installed" flag when the request completes (L105-107) and looks the
+  device up at its start (L376-417), and tells the user that a restart
+  may be needed (`plugins/mac-virtualcam/src/obs-plugin/data/locale/en-US.ini`
+  L2-3 at d6101e1); it refuses to start its virtual camera output while approval
+  is pending (L117-119, L301 at 552a88a8). Line numbers here refer to
+  the commit named with them. hkay-dev/closeup notes that the
+  list is built at the process's first lookup (`docs/notes.md:42` at
+  c1cd744) and relaunches itself once (`App.swift` L900-925). LemurCam
+  re-reads every 2.5 s while its setup window is open, the one re-read
+  found while approval is awaited (`SetupView.swift:65-75` at 575040b3).
+  Mozilla VPN registers the workspace observer on 15.1+, only warning if
+  that fails (`src/platforms/macos/macosextensioncontroller.mm` L41-48 at
+  de078a96); DuckDuckGo takes its callbacks as one change and re-reads
+  (`SystemExtensionManager.swift` L370-433 at 8ec86549), once after
+  300 ms (`macOS/DuckDuckGoVPN/DuckDuckGoVPNAppDelegate.swift:545-549`
+  at 8ec86549); Mozilla VPN takes the callback itself as the answer.
+  Garim's reads at once, at 1 s and at 2 s are its own steps, without
+  precedent: three reads spanning 2 s cover a lag several times
+  DuckDuckGo's 300 ms, and a read was answered in 0.06 to 0.3 s in the
+  logs of 2026-12-09, so the three do not overlap. Both wait for
+  the request's answer (Mozilla VPN L514-529 at 646f3e6; DuckDuckGo
+  L478-576 at 3121b78). Three attempts follow sing-box (three tries 1 s
+  apart, `SystemExtension.swift:102-119` at 09a1dae5), spaced by the
+  read's own 5 s bound; Windscribe retries once
+  (`systemextensions_mac.mm:329-335` at 8df28931); DuckDuckGo
+  (`SystemExtensionManager.swift:61,63,176-184` at 3121b78e), DefGuard
+  (`system_extension.rs:21,225-235` at 2a250dae), plank
+  (`camera-activation.m:154-162` at feaebce5) and isocast
+  (`virtual_camera.m` L308 at dd2d1038) give up at once; IVPN
+  (`addon.m:217-226,263` at 2e579a89) and LemurCam
+  (`CameraExtensionController.swift:430-431` at 575040b3) keep the last state (for
+  DuckDuckGo, Windscribe, IVPN and DefGuard only the read function was
+  read, not its callers).
+- **Stated limits.** With Garim's window closed to the tray, a later
+  switch-on is noticed only by the system's push (whether it fires for a
+  camera extension is not established) or when the window is shown again;
+  until then a reader gets no picture, and a reader's attempt to start
+  Garim does not show the window. The window's 5 s `refresh()` runs while the window
+  runs passes, which macOS may slow for a covered window (not measured).
+  The limit on a running step sees only the driver's own step. A copy switched off within
+  the settle's length after an approval reads as in place for that long.
+  A first approval on a clean machine is not yet measured: route (a) is
+  to be proved by a first approval on the maintainer's M3 Max with the
+  fixed build before 0.1.0 relies on it; until then it rests on the
+  replacement and off-and-on measurements.
+
+Entered by the coordinator on 2026-12-09 from the macOS lane's closed
+design, under the maintainer's delegation; wording to be reviewed by
+them. The product changes it brings (no camera is opened while Garim
+Camera is not in place; the guide asks for the extension first) were
+reported to the maintainer that day.
