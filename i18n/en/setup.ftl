@@ -64,3 +64,11 @@ setup-failed-title = Couldn't install Garim Camera
 setup-failed-body = If trying again doesn't help, install Garim again.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-try-again = Try again
+# draft (FR-3): not yet confirmed by the maintainer
+setup-finding-title = Finding Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-finding-body = Garim Camera is on. Give Garim a moment to find it.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-unreadable-title = Couldn't check Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-unreadable-body = Try again in a moment.

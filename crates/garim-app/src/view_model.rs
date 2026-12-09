@@ -64,12 +64,14 @@ pub enum DriverStep {
     Blocked,
     /// Any other failure: the button asks again.
     Failed,
+    /// Garim Camera came into place and Garim is finding it; no button.
+    Finding,
+    /// The extension's state could not be read: the button reads it again.
+    Unreadable,
 }
 
-/// The camera driver's facts as the window reads them on a pass
-/// (`garim_vcam::DriverSetupHandle`). The state and `listed` are two
-/// loads and may be torn; every torn pair lands on a harmless answer of
-/// [`setup_step`] (checking, or the main view).
+/// The camera driver's facts as the window reads them on a pass: one
+/// snapshot of `garim_vcam::DriverSetupHandle`, so the three agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DriverFacts {
     /// The folded state.
@@ -77,8 +79,11 @@ pub(crate) struct DriverFacts {
     /// Whether Garim Camera's device was listed at the reader watch's last
     /// look; `None` before its first.
     pub(crate) listed: Option<bool>,
-    /// Whether the driver's launch step has ended (or its limit passed).
-    pub(crate) launch_step_ended: bool,
+    /// Whether the driver lets the camera system be made. Before then no
+    /// look for the camera is coming (the reader watch does not exist), so
+    /// `listed` stays unknown and the state alone decides the screen. Once
+    /// `true` it stays `true` in the system's driver.
+    pub(crate) may_open: bool,
 }
 
 impl DriverFacts {
@@ -86,26 +91,33 @@ impl DriverFacts {
     pub(crate) const NOT_APPLICABLE: DriverFacts = DriverFacts {
         state: DriverSetup::NotApplicable,
         listed: None,
-        launch_step_ended: true,
+        may_open: true,
     };
 }
 
 /// The setup step for `access`, the system's answer now, and `driver`, the
 /// camera driver's facts. Pure; the first rule that matches wins:
 ///
-/// 1. The camera driver's step, if it has one (rules 2 to 5), whatever the
+/// 1. The camera driver's step, if it has one (rules 2 to 6), whatever the
 ///    access: Garim Camera is set up first (it needs no camera access).
-///    Checking gives way when `unsettled_long`: the facts have been
-///    unsettled for longer than the window waits ([`driver_unsettled`]).
-/// 2. No driver step on this system: none.
-/// 3. Not listed yet (`listed == None`): checking.
-/// 4. Listed: none, whatever the state.
-/// 5. Not listed: the state's screen of the Garim Camera step; `Unknown`
-///    is checking when `after_step` (the previous pass showed any setup
-///    kind: the driver settles after a step the user just took, and no
-///    loop may start meanwhile) or access is pending (there is no main view
-///    to keep), and none otherwise (a working preview keeps its picture
-///    through a moment's unlisting); `Approved` is none.
+///    Checking and the finding frame give way when `unsettled_long` (the
+///    facts have been unsettled for longer than the window waits,
+///    [`driver_unsettled`]) and the camera system may open; under a held
+///    gate nothing may start, so nothing gives way.
+/// 2. No driver step on this system, or the camera listed: none, whatever
+///    the state.
+/// 3. `Finding` (the extension came into place and the camera is being
+///    found): its frame, whatever `listed` and `may_open`.
+/// 4. Not listed yet with a look on its way (`listed == None`, `may_open`):
+///    checking.
+/// 5. Otherwise (not listed, or no look is coming): the state's screen of
+///    the Garim Camera step. `Unknown` is checking while the camera system
+///    may not open (there is no main view to keep), when `after_step` (the
+///    previous pass showed any setup kind: the driver settles after a step
+///    the user just took, and no loop may start meanwhile) or access is
+///    pending; none otherwise (a working preview keeps its picture through
+///    a moment's unlisting). `Approved` is checking while the camera system
+///    may not open, none otherwise.
 /// 6. No driver step and access pending: the camera access step.
 /// 7. Otherwise none (a refused access: the main view and its permission
 ///    panel).
@@ -117,7 +129,8 @@ pub(crate) fn setup_step(
 ) -> Option<SetupStep> {
     let pending = access == Access::Pending;
     match driver_step(driver, after_step || pending) {
-        Some(SetupStep::Checking) if unsettled_long => {}
+        Some(SetupStep::Checking | SetupStep::Driver(DriverStep::Finding))
+            if unsettled_long && driver.may_open => {}
         Some(step) => return Some(step),
         None => {}
     }
@@ -131,10 +144,12 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
     if driver.state == D::NotApplicable || driver.listed == Some(true) {
         return None;
     }
-    if driver.listed.is_none() {
+    let held = !driver.may_open;
+    if driver.listed.is_none() && !held && driver.state != D::Finding {
         return Some(SetupStep::Checking);
     }
     let screen = match driver.state {
+        D::Finding => S::Finding,
         D::NotRequested => S::Install,
         D::AwaitingApproval => S::SwitchOn,
         D::ApprovedNotVisible => S::RestartGarim,
@@ -142,28 +157,35 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
         D::Failed(SetupFailure::NotInstalledBundle) => S::MoveToApplications,
         D::Failed(SetupFailure::BlockedByPolicy) => S::Blocked,
         D::Failed(SetupFailure::InvalidBundle | SetupFailure::Other) => S::Failed,
-        D::Unknown => return after_step.then_some(SetupStep::Checking),
-        D::Approved | D::NotApplicable => return None,
+        D::Failed(SetupFailure::StateUnreadable) => S::Unreadable,
+        D::Unknown => return (held || after_step).then_some(SetupStep::Checking),
+        D::Approved => return held.then_some(SetupStep::Checking),
+        D::NotApplicable => return None,
     };
     Some(SetupStep::Driver(screen))
 }
 
 /// Whether `driver`'s facts are unsettled where the driver step exists:
-/// the state is `Unknown`, or the camera has not been looked for yet.
+/// the state is `Unknown` or `Finding`, or the camera has not been looked
+/// for yet.
 pub(crate) fn driver_unsettled(driver: DriverFacts) -> bool {
     driver.state != DriverSetup::NotApplicable
-        && (driver.state == DriverSetup::Unknown || driver.listed.is_none())
+        && (matches!(driver.state, DriverSetup::Unknown | DriverSetup::Finding)
+            || driver.listed.is_none())
 }
 
 /// Whether the main view holds the "Garim Camera missing" row back
-/// ([`held`]): access is granted, the driver's state is `Unknown`, and it
-/// has not been unsettled for too long (`unsettled_long`).
+/// ([`held`]): access is granted, the driver's state is `Unknown` or
+/// `Finding`, and it has not been unsettled for too long
+/// (`unsettled_long`).
 pub(crate) fn driver_hold(
     access: Option<Access>,
     driver: DriverFacts,
     unsettled_long: bool,
 ) -> bool {
-    access == Some(Access::Granted) && driver.state == DriverSetup::Unknown && !unsettled_long
+    access == Some(Access::Granted)
+        && matches!(driver.state, DriverSetup::Unknown | DriverSetup::Finding)
+        && !unsettled_long
 }
 
 /// `facts` as the window reads them while `hold` applies: a driver
@@ -5517,7 +5539,7 @@ mod tests {
     const ACCESSES: [Access; 3] = [Access::Granted, Access::Pending, Access::Refused];
     const LISTED: [Option<bool>; 3] = [None, Some(false), Some(true)];
 
-    fn driver_states() -> [DriverSetup; 11] {
+    fn driver_states() -> [DriverSetup; 13] {
         [
             DriverSetup::NotApplicable,
             DriverSetup::Unknown,
@@ -5530,14 +5552,22 @@ mod tests {
             DriverSetup::Failed(SetupFailure::BlockedByPolicy),
             DriverSetup::Failed(SetupFailure::InvalidBundle),
             DriverSetup::Failed(SetupFailure::Other),
+            DriverSetup::Failed(SetupFailure::StateUnreadable),
+            DriverSetup::Finding,
         ]
     }
 
+    /// `state` and `listed` with the camera system free to open, as on
+    /// every launch once the extension is in place.
     fn driver(state: DriverSetup, listed: Option<bool>) -> DriverFacts {
+        gated(state, listed, true)
+    }
+
+    fn gated(state: DriverSetup, listed: Option<bool>, may_open: bool) -> DriverFacts {
         DriverFacts {
             state,
             listed,
-            launch_step_ended: true,
+            may_open,
         }
     }
 
@@ -5546,11 +5576,11 @@ mod tests {
         let mut all = Vec::new();
         for access in ACCESSES {
             for state in driver_states() {
-                for listed in LISTED {
+                for (listed, may_open) in LISTED.into_iter().flat_map(|l| [(l, false), (l, true)]) {
                     for (after, long) in
                         [(false, false), (false, true), (true, false), (true, true)]
                     {
-                        all.push((access, driver(state, listed), after, long));
+                        all.push((access, gated(state, listed, may_open), after, long));
                     }
                 }
             }
@@ -5559,24 +5589,30 @@ mod tests {
     }
 
     /// The driver's half of the rule written out as a table, row by row:
-    /// the Garim Camera step, whatever the access.
+    /// the Garim Camera step, whatever the access. Checking and the finding
+    /// frame give way past the wait only while the camera system may open.
     fn expected_driver_step(facts: DriverFacts, after_step: bool, long: bool) -> Option<SetupStep> {
         use DriverSetup as D;
         use DriverStep as S;
         use SetupFailure as F;
         let screen = |step| Some(SetupStep::Driver(step));
-        match (facts.state, facts.listed) {
-            (D::NotApplicable, _) | (_, Some(true)) => None,
-            (_, None) => (!long).then_some(SetupStep::Checking),
-            (D::NotRequested, _) => screen(S::Install),
-            (D::AwaitingApproval, _) => screen(S::SwitchOn),
-            (D::ApprovedNotVisible, _) => screen(S::RestartGarim),
-            (D::AfterRestart, _) => screen(S::RestartMac),
-            (D::Failed(F::NotInstalledBundle), _) => screen(S::MoveToApplications),
-            (D::Failed(F::BlockedByPolicy), _) => screen(S::Blocked),
-            (D::Failed(F::InvalidBundle | F::Other), _) => screen(S::Failed),
-            (D::Unknown, _) => (after_step && !long).then_some(SetupStep::Checking),
-            (D::Approved, _) => None,
+        let gives_way = long && facts.may_open;
+        let checking = (!gives_way).then_some(SetupStep::Checking);
+        match (facts.state, facts.listed, facts.may_open) {
+            (D::NotApplicable, ..) | (_, Some(true), _) => None,
+            (D::Finding, ..) => (!gives_way).then_some(SetupStep::Driver(S::Finding)),
+            (_, None, true) => checking,
+            (D::NotRequested, ..) => screen(S::Install),
+            (D::AwaitingApproval, ..) => screen(S::SwitchOn),
+            (D::ApprovedNotVisible, ..) => screen(S::RestartGarim),
+            (D::AfterRestart, ..) => screen(S::RestartMac),
+            (D::Failed(F::NotInstalledBundle), ..) => screen(S::MoveToApplications),
+            (D::Failed(F::BlockedByPolicy), ..) => screen(S::Blocked),
+            (D::Failed(F::InvalidBundle | F::Other), ..) => screen(S::Failed),
+            (D::Failed(F::StateUnreadable), ..) => screen(S::Unreadable),
+            (D::Unknown | D::Approved, _, false) => checking,
+            (D::Unknown, _, true) => checking.filter(|_| after_step),
+            (D::Approved, _, true) => None,
         }
     }
 
@@ -5603,8 +5639,9 @@ mod tests {
                 "{access:?} {facts:?} after {after} long {long}"
             );
         }
-        // The torn pairs of two loads land on checking, the main view, or
-        // (access pending) the access step, never a Garim Camera screen.
+        // With a look on its way, a state before the look lands on
+        // checking, and a settled one on the main view or (access pending)
+        // the access step, never a Garim Camera screen.
         for access in ACCESSES {
             let step = |state, listed| setup_step(access, driver(state, listed), false, false);
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
@@ -5737,6 +5774,312 @@ mod tests {
         assert_eq!(refused(DriverSetup::Approved, Some(true)), None);
     }
 
+    /// While the camera system may not open, nothing can start: every
+    /// state of a system with the step, the camera not listed, keeps a
+    /// setup frame, whatever the access and the two flags.
+    #[test]
+    fn no_main_view_under_a_held_gate_while_the_state_has_a_step() {
+        for (access, facts, after, long) in every_setup_input() {
+            let held = !facts.may_open
+                && facts.listed != Some(true)
+                && facts.state != DriverSetup::NotApplicable;
+            if held {
+                assert!(
+                    setup_step(access, facts, after, long).is_some(),
+                    "{access:?} {facts:?} after {after} long {long}"
+                );
+            }
+        }
+    }
+
+    /// "Not listed yet" means checking only while a look is on its way;
+    /// under a held gate no look is coming and the state's own screen shows.
+    #[test]
+    fn listed_unknown_is_checking_only_when_a_look_is_coming() {
+        let step = |state, may_open| {
+            setup_step(Access::Granted, gated(state, None, may_open), false, false)
+        };
+        let install = Some(SetupStep::Driver(DriverStep::Install));
+        assert_eq!(
+            step(DriverSetup::NotRequested, true),
+            Some(SetupStep::Checking)
+        );
+        assert_eq!(step(DriverSetup::NotRequested, false), install);
+        assert_eq!(
+            step(DriverSetup::AwaitingApproval, false),
+            Some(SetupStep::Driver(DriverStep::SwitchOn))
+        );
+        // Nothing may start under a held gate: no main view to keep.
+        assert_eq!(step(DriverSetup::Unknown, false), Some(SetupStep::Checking));
+        assert_eq!(
+            step(DriverSetup::Approved, false),
+            Some(SetupStep::Checking)
+        );
+        // Under a held gate the wait does not give way.
+        let held = gated(DriverSetup::Unknown, None, false);
+        assert_eq!(
+            setup_step(Access::Granted, held, true, true),
+            Some(SetupStep::Checking)
+        );
+    }
+
+    #[test]
+    fn finding_is_its_frame_until_listed_whatever_the_gate() {
+        let finding = Some(SetupStep::Driver(DriverStep::Finding));
+        for access in ACCESSES {
+            for listed in [None, Some(false)] {
+                for may_open in [false, true] {
+                    let facts = gated(DriverSetup::Finding, listed, may_open);
+                    assert_eq!(
+                        setup_step(access, facts, false, false),
+                        finding,
+                        "{facts:?}"
+                    );
+                    assert!(driver_unsettled(facts), "{facts:?}");
+                }
+            }
+            let listed = driver(DriverSetup::Finding, Some(true));
+            let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
+            assert_eq!(setup_step(access, listed, false, false), settled);
+        }
+        // It gives way past its wait, as checking does.
+        let open = driver(DriverSetup::Finding, None);
+        assert_eq!(setup_step(Access::Granted, open, true, true), None);
+        assert!(driver_hold(Some(Access::Granted), open, false));
+        assert!(!driver_hold(Some(Access::Granted), open, true));
+    }
+
+    #[test]
+    fn an_unreadable_state_has_its_screen_once_not_listed() {
+        let unreadable = DriverSetup::Failed(SetupFailure::StateUnreadable);
+        let screen = Some(SetupStep::Driver(DriverStep::Unreadable));
+        for may_open in [false, true] {
+            let facts = gated(unreadable, Some(false), may_open);
+            assert_eq!(setup_step(Access::Granted, facts, false, false), screen);
+        }
+        assert_eq!(
+            setup_step(
+                Access::Granted,
+                gated(unreadable, None, false),
+                false,
+                false
+            ),
+            screen
+        );
+        // A look on its way: checking; listed: none.
+        let coming = driver(unreadable, None);
+        assert_eq!(
+            setup_step(Access::Granted, coming, false, false),
+            Some(SetupStep::Checking)
+        );
+        let listed = driver(unreadable, Some(true));
+        assert_eq!(setup_step(Access::Granted, listed, false, false), None);
+    }
+
+    /// Walks `snapshots` as the window reads them, one per pass, under
+    /// `access`, never past the wait; each with the step expected.
+    fn walk(access: Access, snapshots: &[(DriverFacts, Option<SetupStep>)]) {
+        let mut after = false;
+        for (index, (facts, expected)) in snapshots.iter().enumerate() {
+            let step = setup_step(access, *facts, after, false);
+            assert_eq!(step, *expected, "{access:?} #{index} {facts:?}");
+            after = step.is_some();
+        }
+    }
+
+    const CHECKING_STEP: Option<SetupStep> = Some(SetupStep::Checking);
+
+    fn screen(step: DriverStep) -> Option<SetupStep> {
+        Some(SetupStep::Driver(step))
+    }
+
+    /// The end of a walk: the main view with access granted, the access
+    /// step with access pending.
+    fn the_end(access: Access) -> Option<SetupStep> {
+        (access == Access::Pending).then_some(SetupStep::CameraAccess)
+    }
+
+    /// (i) a first install: the gate held through Install and SwitchOn,
+    /// opened when the extension comes into place.
+    #[test]
+    fn the_first_install_sequence_draws_install_switch_on_finding_then_none() {
+        use DriverSetup as D;
+        for access in [Access::Granted, Access::Pending] {
+            walk(
+                access,
+                &[
+                    (gated(D::Unknown, None, false), CHECKING_STEP),
+                    (
+                        gated(D::NotRequested, None, false),
+                        screen(DriverStep::Install),
+                    ),
+                    (
+                        gated(D::AwaitingApproval, None, false),
+                        screen(DriverStep::SwitchOn),
+                    ),
+                    (gated(D::Finding, None, true), screen(DriverStep::Finding)),
+                    (
+                        gated(D::Finding, Some(false), true),
+                        screen(DriverStep::Finding),
+                    ),
+                    (gated(D::Approved, Some(true), true), the_end(access)),
+                ],
+            );
+            // Found too late for this process: reopen Garim.
+            walk(
+                access,
+                &[
+                    (
+                        gated(D::AwaitingApproval, None, false),
+                        screen(DriverStep::SwitchOn),
+                    ),
+                    (
+                        gated(D::Finding, Some(false), true),
+                        screen(DriverStep::Finding),
+                    ),
+                    (
+                        gated(D::ApprovedNotVisible, Some(false), true),
+                        screen(DriverStep::RestartGarim),
+                    ),
+                ],
+            );
+        }
+    }
+
+    /// (ii) an ordinary launch and (iii) a launch after an update: checking
+    /// until listed, never a Garim Camera screen.
+    #[test]
+    fn an_ordinary_launch_draws_checking_then_none() {
+        use DriverSetup as D;
+        for access in [Access::Granted, Access::Pending] {
+            walk(
+                access,
+                &[
+                    (gated(D::Unknown, None, false), CHECKING_STEP),
+                    (gated(D::Unknown, None, false), CHECKING_STEP),
+                    (gated(D::Unknown, None, true), CHECKING_STEP),
+                    (gated(D::Approved, Some(true), true), the_end(access)),
+                ],
+            );
+        }
+    }
+
+    /// (iv) switched off and on under a running host: no finding frame.
+    #[test]
+    fn off_and_on_under_a_running_host_never_draws_finding() {
+        use DriverSetup as D;
+        walk(
+            Access::Granted,
+            &[
+                (gated(D::Approved, Some(true), true), None),
+                (
+                    gated(D::AwaitingApproval, Some(false), true),
+                    screen(DriverStep::SwitchOn),
+                ),
+                (
+                    gated(D::ApprovedNotVisible, Some(false), true),
+                    screen(DriverStep::RestartGarim),
+                ),
+            ],
+        );
+        // A moment's unknown keeps the picture.
+        walk(
+            Access::Granted,
+            &[
+                (gated(D::Approved, Some(true), true), None),
+                (gated(D::Unknown, Some(false), true), None),
+                (gated(D::Approved, Some(true), true), None),
+            ],
+        );
+    }
+
+    /// A launch whose reads of the extension's state fail: the driver
+    /// opens the gate when it gives that value; checking until the first
+    /// look, then its screen.
+    #[test]
+    fn an_unreadable_launch_draws_checking_then_its_screen() {
+        use DriverSetup as D;
+        let unreadable = D::Failed(SetupFailure::StateUnreadable);
+        for access in [Access::Granted, Access::Pending] {
+            walk(
+                access,
+                &[
+                    (gated(D::Unknown, None, false), CHECKING_STEP),
+                    (gated(unreadable, None, true), CHECKING_STEP),
+                    (
+                        gated(unreadable, Some(false), true),
+                        screen(DriverStep::Unreadable),
+                    ),
+                ],
+            );
+        }
+    }
+
+    /// A launch after an update that needs approval: checking until the
+    /// first look; then none if the camera is listed, the switch otherwise.
+    #[test]
+    fn an_update_that_needs_approval_draws_checking_then_none_or_switch_on() {
+        use DriverSetup as D;
+        for access in [Access::Granted, Access::Pending] {
+            let start = [
+                (gated(D::Unknown, None, false), CHECKING_STEP),
+                (gated(D::AwaitingApproval, None, true), CHECKING_STEP),
+            ];
+            let listed = (
+                gated(D::AwaitingApproval, Some(true), true),
+                the_end(access),
+            );
+            let unlisted = (
+                gated(D::AwaitingApproval, Some(false), true),
+                screen(DriverStep::SwitchOn),
+            );
+            for last in [listed, unlisted] {
+                walk(access, &[start[0], start[1], last]);
+            }
+        }
+    }
+
+    /// Switched on under a running host: the completion settles on the
+    /// checking frame after the step, then "reopen Garim".
+    #[test]
+    fn a_completion_under_a_running_host_settles_on_checking_then_restart_garim() {
+        use DriverSetup as D;
+        walk(
+            Access::Granted,
+            &[
+                (
+                    gated(D::AwaitingApproval, Some(false), true),
+                    screen(DriverStep::SwitchOn),
+                ),
+                (gated(D::Unknown, Some(false), true), CHECKING_STEP),
+                (
+                    gated(D::ApprovedNotVisible, Some(false), true),
+                    screen(DriverStep::RestartGarim),
+                ),
+            ],
+        );
+    }
+
+    /// (iv') switched off before the launch, on later.
+    #[test]
+    fn off_before_the_launch_and_on_later_draws_switch_on_then_finding() {
+        use DriverSetup as D;
+        for access in [Access::Granted, Access::Pending] {
+            walk(
+                access,
+                &[
+                    (gated(D::Unknown, None, false), CHECKING_STEP),
+                    (
+                        gated(D::AwaitingApproval, None, false),
+                        screen(DriverStep::SwitchOn),
+                    ),
+                    (gated(D::Finding, None, true), screen(DriverStep::Finding)),
+                    (gated(D::Approved, Some(true), true), the_end(access)),
+                ],
+            );
+        }
+    }
+
     /// A live covered picture an app reads, with Garim Camera reported
     /// absent.
     fn driver_absent() -> Facts {
@@ -5756,10 +6099,9 @@ mod tests {
             assert!(!driver_hold(access, unknown, false), "{access:?}");
         }
         for state in driver_states() {
-            if state != DriverSetup::Unknown {
-                let facts = driver(state, Some(false));
-                assert!(!driver_hold(granted, facts, false), "{state:?}");
-            }
+            let facts = driver(state, Some(false));
+            let unsettled = matches!(state, DriverSetup::Unknown | DriverSetup::Finding);
+            assert_eq!(driver_hold(granted, facts, false), unsettled, "{state:?}");
         }
         assert_eq!(view(&driver_absent()).row, Row::GarimCameraMissing);
         assert_ne!(

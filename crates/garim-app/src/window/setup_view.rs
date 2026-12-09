@@ -59,6 +59,10 @@ const BLOCKED_BODY_ID: &str = "setup-blocked-body";
 const FAILED_TITLE_ID: &str = "setup-failed-title";
 const FAILED_BODY_ID: &str = "setup-failed-body";
 const TRY_AGAIN_ID: &str = "setup-try-again";
+const FINDING_TITLE_ID: &str = "setup-finding-title";
+const FINDING_BODY_ID: &str = "setup-finding-body";
+const UNREADABLE_TITLE_ID: &str = "setup-unreadable-title";
+const UNREADABLE_BODY_ID: &str = "setup-unreadable-body";
 
 /// The identifiers of `setup.ftl`, in the files' order, for the tests that
 /// hold the files and the code to the same list.
@@ -91,6 +95,10 @@ pub(crate) const SETUP_IDS: &[&str] = &[
     FAILED_TITLE_ID,
     FAILED_BODY_ID,
     TRY_AGAIN_ID,
+    FINDING_TITLE_ID,
+    FINDING_BODY_ID,
+    UNREADABLE_TITLE_ID,
+    UNREADABLE_BODY_ID,
 ];
 
 /// What the user did in the step in one pass.
@@ -113,7 +121,7 @@ struct Content {
     title: Option<&'static str>,
     /// The sentence.
     body: &'static str,
-    /// The button's label; two screens of the Garim Camera step and the
+    /// The button's label; three screens of the Garim Camera step and the
     /// checking frame have none.
     button: Option<&'static str>,
     /// Whether the mask is drawn above the text: on the camera access step
@@ -161,6 +169,8 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
             S::MoveToApplications => screen(MOVE_TITLE_ID, MOVE_BODY_ID, Some(QUIT_ID)),
             S::Blocked => screen(BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None),
             S::Failed => screen(FAILED_TITLE_ID, FAILED_BODY_ID, Some(TRY_AGAIN_ID)),
+            S::Finding => screen(FINDING_TITLE_ID, FINDING_BODY_ID, None),
+            S::Unreadable => screen(UNREADABLE_TITLE_ID, UNREADABLE_BODY_ID, Some(TRY_AGAIN_ID)),
         },
     }
 }
@@ -600,6 +610,21 @@ mod tests {
     }
 
     #[test]
+    fn finding_shows_its_headline_sentence_and_no_button() {
+        assert_screen(DriverStep::Finding, FINDING_TITLE_ID, FINDING_BODY_ID, None);
+    }
+
+    #[test]
+    fn unreadable_shows_its_headline_sentence_and_its_button() {
+        assert_screen(
+            DriverStep::Unreadable,
+            UNREADABLE_TITLE_ID,
+            UNREADABLE_BODY_ID,
+            Some(TRY_AGAIN_ID),
+        );
+    }
+
+    #[test]
     fn each_layout_has_its_own_sentence() {
         let strings = english();
         let cases = [
@@ -884,6 +909,13 @@ mod tests {
                     DriverStep::Failed,
                     FAILED_TITLE_ID,
                     FAILED_BODY_ID,
+                    Some(TRY_AGAIN_ID),
+                ),
+                (DriverStep::Finding, FINDING_TITLE_ID, FINDING_BODY_ID, None),
+                (
+                    DriverStep::Unreadable,
+                    UNREADABLE_TITLE_ID,
+                    UNREADABLE_BODY_ID,
                     Some(TRY_AGAIN_ID),
                 ),
             ];
