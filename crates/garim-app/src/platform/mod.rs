@@ -79,19 +79,32 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 /// on a reader's demand). The window passes the answer to the loop's
 /// source as a value, so the source never asks this module itself.
 ///
-/// macOS: yes. Windows: no, until its last entry condition is met:
-/// whether another process of the same user can write a readers record is
-/// not checked (not decided; ADR-0012). The other two are met (ADR-0012,
-/// ADR-0021): while this process's transport is not started, a scan that
-/// counts a reader answers an unknown count when another holder has the
-/// frames' name, and when the filter is not registered or its
-/// registration cannot be read (how soon a change of either reaches the
-/// count is in the doc of `garim_vcam::ReaderWatch::readers`), so a reader
-/// of another feeder, and a record that outlived an unregistered filter,
-/// are not counted while Garim's transport is not started. Linux: no; it
-/// has no reader watch.
+/// macOS and Windows: yes. Linux: no; it has no reader watch.
+///
+/// On Windows a readers record is a hint that a reader may be present,
+/// never a grant (ADR-0012, amendment of 2026-12-09). A count may ask the
+/// keeper for a loop, and two guards stand before the loop starts. The
+/// source answers a positive count only while camera access is known to
+/// be granted (`Source::readers` in `crate::source`); on Windows the
+/// system's access status always answers granted, so that guard holds
+/// nothing back there. The keeper starts a loop for a reader only while
+/// the app has said the tray's icon is present and the screen is not
+/// locked. A loop started for a reader begins with the neutral frame.
+///
+/// While this process's transport is not started, a scan that counts a
+/// reader answers an unknown count when another holder has the frames'
+/// name, and when the filter is not registered or its registration cannot
+/// be read (how soon a change of either reaches the count is in the doc
+/// of `garim_vcam::ReaderWatch::readers`), so a reader of another feeder,
+/// and a record that outlived an unregistered filter, are not counted
+/// while Garim's transport is not started (ADR-0012, ADR-0021).
+///
+/// Stated limits on Windows. Whether another process of the same user
+/// wrote the record is not checked, so a record that keeps beating keeps
+/// the loop and the tray's Quit refused. The per-user switch that lets
+/// desktop programs use the camera is not read.
 pub const fn reader_demand(system: System) -> bool {
-    matches!(system, System::Macos)
+    matches!(system, System::Macos | System::Windows)
 }
 
 /// How long a shown window may go without a drawn pass before the keeper
@@ -815,7 +828,7 @@ mod tests {
     fn reader_demand_table() {
         for (system, on) in [
             (System::Macos, true),
-            (System::Windows, false),
+            (System::Windows, true),
             (System::Linux, false),
         ] {
             assert_eq!(reader_demand(system), on, "{system:?}");
