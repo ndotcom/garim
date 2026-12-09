@@ -14,7 +14,8 @@ use garim_render::{
     RenderSettings,
 };
 
-/// The cover colour of every test; no test picture uses it.
+/// The cover colour of every test, and the dental mask's under the hold;
+/// no test picture uses it.
 pub const COLOUR: Bgr = Bgr {
     blue: 0x21,
     green: 0x43,

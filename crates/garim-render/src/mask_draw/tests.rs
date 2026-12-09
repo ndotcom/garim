@@ -181,18 +181,35 @@ fn quad(size: FrameSize, (x0, y0): (f64, f64), (x1, y1): (f64, f64), z: f64, fro
     Hand::new(positions, triangles)
 }
 
-/// Prepares and draws one mask into `out`.
+/// The base colour of the White swatch, the one every test draws in
+/// unless it names another.
+fn white() -> [f32; 3] {
+    mask_colour(MASK_WHITE)
+}
+
+/// Prepares and draws one mask into `out`, in White.
 fn draw_one(
     asset: &MaskAsset<'_>,
     proxy: &HeadProxy,
     pose: &FacePose,
     out: &mut FrameBuffer,
 ) -> Result<u32, MaskRefused> {
+    draw_one_coloured(asset, proxy, pose, white(), out)
+}
+
+/// Prepares and draws one mask into `out` in `colour`.
+fn draw_one_coloured(
+    asset: &MaskAsset<'_>,
+    proxy: &HeadProxy,
+    pose: &FacePose,
+    colour: [f32; 3],
+    out: &mut FrameBuffer,
+) -> Result<u32, MaskRefused> {
     let size = out.size();
     let mut slot = MaskSlot::new(asset);
     let mut strip = MaskStrip::new(size).unwrap();
     let prepared = prepare(asset, proxy, pose, size, &mut slot)?;
-    Ok(draw_prepared(&prepared, &mut strip, &mut out.frame_mut()).unwrap())
+    Ok(draw_prepared(&prepared, colour, &mut strip, &mut out.frame_mut()).unwrap())
 }
 
 /// The raster's coverage of every pixel, walked as `draw_prepared` walks
@@ -608,9 +625,11 @@ fn the_shading_sample_is_the_centre_when_drawn_else_the_first_drawn_sub_sample()
 }
 
 /// The design's shading in `f64`, for a fragment with geometric normal
-/// `n`, tangent `ex`, camera position `pc`, decoded maps and occlusion.
+/// `n`, tangent `ex`, camera position `pc`, decoded maps and occlusion,
+/// in the base `colour` (linear, B, G, R).
 #[expect(clippy::too_many_arguments, reason = "the formula's inputs, named")]
 fn reference_shade(
+    colour: [f64; 3],
     n: [f64; 3],
     ex: [f64; 3],
     pc: [f64; 3],
@@ -660,7 +679,7 @@ fn reference_shade(
     let spec = dot(np, half).clamp(0.0, 1.0).powf(8.0);
     let fuzz = (1.0 - dot(np, view).clamp(0.0, 1.0)).powf(3.0);
     let e = 0.48 * hemi * ao + 0.66 * dif * vis;
-    let colour = [0.85499, 0.86316, 0.87962].map(|c| c * alb);
+    let colour = colour.map(|c| c * alb);
     let luma = 0.0722 * colour[0] + 0.7152 * colour[1] + 0.2126 * colour[2];
     let extra = 0.025 * spec * vis + 0.05 * fuzz * (0.3 + luma);
     colour.map(|c| curve(c * e + extra))
@@ -688,10 +707,17 @@ fn close(a: [u8; 4], b: [u8; 3], tolerance: u8) -> bool {
 }
 
 /// A flat patch facing the camera on the frame's centre, as the test
-/// masks are built (detail 128, 128, 255; horizon 0; albedo level).
+/// masks are built (detail 128, 128, 255; horizon 0; albedo level), in
+/// White.
 fn flat_reference(level: f64, back: bool) -> [u8; 3] {
+    flat_reference_in(white().map(f64::from), level, back)
+}
+
+/// [`flat_reference`] in the base `colour` (linear, B, G, R).
+fn flat_reference_in(colour: [f64; 3], level: f64, back: bool) -> [u8; 3] {
     let flat = 128.0 / 255.0 * 2.0 - 1.0;
     reference_shade(
+        colour,
         [0.0, 0.0, 1.0],
         [1.0, 0.0, 0.0],
         [0.0, 0.0, -DEPTH],
@@ -762,6 +788,137 @@ fn back_faces_use_the_flipped_normal_and_darker_albedo() {
         (0..3).all(|c| drawn[c] + 10 < front[c]),
         "{drawn:?} {front:?}"
     );
+}
+
+// --- the picked colour ---
+
+/// The judged off-white, linear, B, G, R, as `COLOUR` holds it.
+const JUDGED: [f64; 3] = [0.854_99, 0.863_16, 0.879_62];
+/// 블루 as the app's swatches hold it (R, G, B hex; `garim-app`'s
+/// `Swatch::bgr`). Only White is tied to the app, by its test
+/// `the_white_swatch_is_the_masks_white`.
+const BLUE: u32 = 0x4c7fd6;
+
+fn rgb(hex: u32) -> Bgr {
+    Bgr {
+        red: (hex >> 16) as u8,
+        green: (hex >> 8) as u8,
+        blue: hex as u8,
+    }
+}
+
+/// The sRGB decode, written out here apart from the product's table.
+fn decode(v: u8) -> f64 {
+    let c = f64::from(v) / 255.0;
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// The base colour for `picked` (linear, B, G, R), computed apart from
+/// the product: the judged off-white times the ratio of the decodes of
+/// the picked value and White's (f9, f8, f7 in B, G, R).
+fn base_colour(picked: Bgr) -> [f64; 3] {
+    let white = [0xf9, 0xf8, 0xf7];
+    let value = [picked.blue, picked.green, picked.red];
+    std::array::from_fn(|c| JUDGED[c] * decode(value[c]) / decode(white[c]))
+}
+
+#[test]
+fn white_maps_to_the_constant_bit_for_bit() {
+    assert_eq!(MASK_WHITE, rgb(0xf7f8f9));
+    assert_eq!(
+        mask_colour(MASK_WHITE).map(f32::to_bits),
+        COLOUR.map(f32::to_bits)
+    );
+}
+
+#[test]
+fn the_lin_table_equals_the_srgb_decode() {
+    for (v, &entry) in LIN.iter().enumerate() {
+        let exact = decode(v as u8);
+        let rounded = exact as f32;
+        assert_eq!(entry.to_bits(), rounded.to_bits(), "entry {v}");
+        if exact > 0.0 {
+            // Far from a rounding midpoint, so a last-place difference
+            // between two platforms' `powf` cannot move the entry.
+            let f = f64::from(rounded);
+            let up = f64::from(f32::from_bits(rounded.to_bits() + 1));
+            let down = f64::from(f32::from_bits(rounded.to_bits() - 1));
+            let gap = (exact - (f + up) / 2.0)
+                .abs()
+                .min((exact - (f + down) / 2.0).abs());
+            assert!(gap > 1e-12 * exact, "entry {v} lies near a midpoint");
+        }
+    }
+}
+
+#[test]
+fn the_mapping_is_monotone_and_bounded() {
+    let grey = |v: u8| Bgr {
+        blue: v,
+        green: v,
+        red: v,
+    };
+    for v in 0..u8::MAX {
+        let (low, high) = (mask_colour(grey(v)), mask_colour(grey(v + 1)));
+        assert!((0..3).all(|c| low[c] <= high[c]), "{v}: {low:?} {high:?}");
+    }
+    assert_eq!(mask_colour(grey(0)), [0.0; 3]);
+    let top = mask_colour(grey(u8::MAX));
+    assert!(top.iter().all(|c| c.is_finite()), "{top:?}");
+    // The worst case of `tone`'s comment, from the constants: the largest
+    // channel at 0xFF (red, about 0.9457), the brightest albedo, the
+    // brightest light, sheen and fuzz at their largest.
+    let largest = top.iter().copied().fold(0.0_f32, f32::max);
+    assert!((largest - 0.9457).abs() < 1e-4, "{largest}");
+    let albedo = largest * ALBEDO_MAX * ALBEDO_GAIN;
+    let irradiance = AMBIENT * (1.0 + HEMI * 0.25) + DIFFUSE;
+    let extra = 0.025 + 0.05 * (0.3 + albedo);
+    let shading = albedo * irradiance + extra;
+    assert!(shading < X_MAX, "{shading}");
+    assert!(largest * CORD_LEVEL < X_MAX);
+}
+
+#[test]
+fn a_flat_blue_patch_matches_the_reference_shade() {
+    let frame = size(64, 48);
+    let hand = quad(frame, (21.5, 13.5), (41.5, 33.5), 0.0, true);
+    let asset = hand.asset();
+    let blue = rgb(BLUE);
+    let mut out = uniform(frame, BACKGROUND);
+    draw_one_coloured(&asset, &far_proxy(), &ahead(), mask_colour(blue), &mut out).unwrap();
+    let drawn = pixel(&mut out, 32, 24);
+    let expected = flat_reference_in(base_colour(blue), 1.0, false);
+    assert!(close(drawn, expected, 1), "{drawn:?} {expected:?}");
+    // Blue over red by far: an undecoded `v / 255` would put red near 0.3
+    // linear instead of about 0.07.
+    assert!(drawn[0] > drawn[2] + 100, "{drawn:?}");
+}
+
+#[test]
+fn a_cord_pixel_at_full_alpha_is_tone_of_colour_times_cord_level() {
+    let frame = size(96, 64);
+    let mut hand = quad(frame, (80.5, 50.5), (85.5, 55.5), 0.0, true);
+    // 15 cm in front of the quad, 5 cm from the camera: a radius of about
+    // one pixel, so alpha 1 on the cord's centre line.
+    hand.cords = vec![cord_along(frame, 30.0, (10.0, 70.0), 15.0)];
+    let blue = rgb(BLUE);
+    let mut out = uniform(frame, BACKGROUND);
+    draw_one_coloured(
+        &hand.asset(),
+        &far_proxy(),
+        &ahead(),
+        mask_colour(blue),
+        &mut out,
+    )
+    .unwrap();
+    let level = 0.9 * (0.48 * 1.1 + 0.66 * 0.6);
+    let expected = base_colour(blue).map(|c| curve(c * level));
+    let drawn = pixel(&mut out, 40, 30);
+    assert!(close(drawn, expected, 1), "{drawn:?} {expected:?}");
 }
 
 #[test]
@@ -918,12 +1075,12 @@ fn a_failed_draw_leaves_nothing_the_next_frame_reads() {
     let mut used = uniform(frame, BACKGROUND);
     {
         let prepared = prepare(&asset, &proxy, &first, frame, &mut slot).unwrap();
-        draw_prepared(&prepared, &mut strip, &mut used.frame_mut()).unwrap();
-        assert!(draw_prepared(&prepared, &mut strip, &mut wrong.frame_mut()).is_err());
+        draw_prepared(&prepared, white(), &mut strip, &mut used.frame_mut()).unwrap();
+        assert!(draw_prepared(&prepared, white(), &mut strip, &mut wrong.frame_mut()).is_err());
     }
     let mut again = pattern(frame);
     let prepared = prepare(&asset, &proxy, &second, frame, &mut slot).unwrap();
-    draw_prepared(&prepared, &mut strip, &mut again.frame_mut()).unwrap();
+    draw_prepared(&prepared, white(), &mut strip, &mut again.frame_mut()).unwrap();
     let mut fresh = pattern(frame);
     draw_one(&asset, &proxy, &second, &mut fresh).unwrap();
     assert_eq!(bytes(&mut again), bytes(&mut fresh));
@@ -960,7 +1117,7 @@ fn a_frame_that_does_not_match_the_scratch_is_refused() {
     for other in [size(96, 65), size(97, 64)] {
         let mut out = uniform(other, BACKGROUND);
         let before = bytes(&mut out);
-        let result = draw_prepared(&prepared, &mut strip, &mut out.frame_mut());
+        let result = draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut());
         assert_eq!(result, Err(RETRY));
         assert_eq!(bytes(&mut out), before);
     }
@@ -979,7 +1136,7 @@ fn a_strip_of_another_size_is_refused_before_any_write() {
     let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
     let mut out = uniform(frame, BACKGROUND);
     let before = bytes(&mut out);
-    let result = draw_prepared(&prepared, &mut strip, &mut out.frame_mut());
+    let result = draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut());
     assert_eq!(result, Err(RETRY));
     assert_eq!(bytes(&mut out), before);
 }
@@ -1025,7 +1182,7 @@ fn cover_faces(
     // Stable: equal areas keep the faces' order.
     prepared.sort_by_key(|(_, area)| *area);
     for (mask, _) in &prepared {
-        draw_prepared(mask, &mut strip, out)?;
+        draw_prepared(mask, white(), &mut strip, out)?;
     }
     Ok(())
 }
@@ -1490,7 +1647,7 @@ fn a_draw_writes_nothing_in_row_padding() {
         pose(yaw(-0.6), [-6.0, -1.0, -10.0], 1.0),
     ] {
         let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
-        drawn += draw_prepared(&prepared, &mut strip, &mut out.frame_mut()).unwrap();
+        drawn += draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut()).unwrap();
     }
     assert!(drawn > 500, "{drawn}");
     let bytes = bytes(&mut out);
