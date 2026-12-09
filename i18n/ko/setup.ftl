@@ -2,11 +2,8 @@
 # on first run (ui-spec section 4.1). One message per identifier in
 # `window::setup_view::SETUP_IDS`.
 
-# draft (FR-2): not yet confirmed by the maintainer
-setup-access-title = 이제 마스크를 직접 쓰지 않아도 돼요
-# draft (FR-2): not yet confirmed by the maintainer
-setup-access-body = 카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.
-# draft (FR-2): not yet confirmed by the maintainer
+setup-access-title = 카메라 사용을 허용해 주세요
+setup-access-body = 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.
 setup-access-button = 시작하기
 
 # The step label and the progress bar's accessible name.
@@ -25,12 +22,10 @@ setup-checking = Garim Camera를 확인하고 있어요
 
 # The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.
+setup-install-title = 이제 마스크를 직접 쓰지 않아도 돼요
+setup-install-body-15 = 먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.
 # draft (FR-3): not yet confirmed by the maintainer
-setup-install-title = Garim Camera를 설치해 주세요
-# draft (FR-3): not yet confirmed by the maintainer
-setup-install-body-15 = 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.
-# draft (FR-3): not yet confirmed by the maintainer
-setup-install-body-14 = 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.
+setup-install-body-14 = 먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-open-settings = 시스템 설정 열기
 # draft (FR-3): not yet confirmed by the maintainer
