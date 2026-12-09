@@ -348,15 +348,17 @@ Camera), so there is nothing to resume for steps 1 and 2; one value is
 stored for the end of step 3 (`guide = done`). The same view is the repair
 screen when Garim Camera goes missing later.
 
-The visual is meant to be, in step 1, the thing the user has to
-operate: the System Settings switch; and an illustration only in step 2
-(a bare face becoming a masked face). 0.1.0 draws neither; what it shows in their
+The visual is meant to be, on step 1's install screen (the screen that
+opens the guide), an illustration (a bare face becoming a masked face)
+together with the thing the user has to operate, the System Settings
+switch; step 1's other screens keep the mask glyph; step 2 has no
+illustration of its own (the system's prompt follows its button). 0.1.0 draws neither; what it shows in their
 place is in the rules below.
 
 | Step | Headline and sentence (ko / en) | Action |
 | --- | --- | --- |
-| 1 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
-| 2 | "이제 마스크를 직접 쓰지 않아도 돼요" · "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "No need to put on a mask yourself" · "Allow camera access and Garim puts a mask on your face on screen." | 시작하기 / Get started (then the OS camera prompt) |
+| 1 (macOS) | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "No need to put on a mask yourself" · macOS 15 and later: "First, install Garim Camera. Turn it on in System Settings > General > Login Items & Extensions > Camera Extensions to finish. A "blocked" alert is fine." · macOS 14: "First, install Garim Camera. Allow it in System Settings > Privacy & Security > Security to finish. A "blocked" alert is fine." The macOS 14 Korean sentence and all the English are drafts for the maintainer's wording pass. (Wording changed on 2026-12-09 on the maintainer's word; entered by the coordinator.) The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
+| 2 | "카메라 사용을 허용해 주세요" · "허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "Allow camera access" · "Then Garim puts a mask on your face on screen." (the English is a draft) | 시작하기 / Get started (then the OS camera prompt; Get started is a draft) |
 | 3 | No screen: one sentence in the preview's strip, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요" / "Choose Garim Camera in your meeting app's camera settings" (rules below) | the strip's close button |
 
 The rules of the setup view (entered by the coordinator on 2026-12-08
@@ -474,7 +476,7 @@ under the maintainer's delegation; wording to be reviewed by them):
 
   | When | Headline · sentence (ko) | Button |
   | --- | --- | --- |
-  | Not installed yet | "Garim Camera를 설치해 주세요" · macOS 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
+  | Not installed yet | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14 (a draft): "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
   | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
   | Switched on, but this Garim cannot see the camera | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요." | 가림 종료 |
   | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
@@ -543,6 +545,13 @@ under the maintainer's delegation; wording to be reviewed by them):
   yet: a later "reopen Garim" screen would read 1 of 2, and the bar
   must not run backwards).
   (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
+- Known debts of this wording (accepted for 0.1.0): the first screen is
+  also the repair screen, so someone whose Garim Camera was removed
+  later reads the opening line and "먼저" again; a screen reader
+  announces only the headline, which no longer names the action (the
+  body's first sentence does); two paths never show the opening line
+  (the access step alone after the wait ran out; Garim Camera in place
+  and access never asked).
 - "Where do I choose?" comes with Help: its section on choosing the
   camera also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no

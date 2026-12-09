@@ -1559,7 +1559,8 @@ fn releasing_jobs<'b, 'a>(lines: &'b [&'a str]) -> Vec<(usize, &'b [&'a str])> {
 }
 
 /// What is wrong with the releasing jobs' job-level `if:`; empty when there
-/// is at least one and each one's only `if:` is exactly [`PUBLISH_IF`].
+/// is at least one and each one's only `if:` is exactly [`PUBLISH_IF`],
+/// on one line.
 fn publish_guard_problems(workflow: &str) -> Vec<String> {
     let workflow = workflow.replace("\r\n", "\n");
     let lines: Vec<&str> = workflow.lines().collect();
@@ -1577,6 +1578,18 @@ fn publish_guard_problems(workflow: &str) -> Vec<String> {
             problems.push(format!(
                 "the job `{}`'s job-level `if:` lines are {ifs:?}, not [`{PUBLISH_IF}`]",
                 code_of(job[0])
+            ));
+        }
+        // A deeper line under `if:` continues the condition (a plain
+        // scalar folded onto the next line, such as `|| always()`).
+        let ifs = blocks_at(&job[1..], at + 2)
+            .into_iter()
+            .filter(|b| code_of(b[0]).starts_with("if:"));
+        for line in ifs.flat_map(|b| b[1..].iter().filter(|l| is_code(l))) {
+            problems.push(format!(
+                "the job `{}`'s job-level `if:` goes on: `{}`",
+                code_of(job[0]),
+                code_of(line)
             ));
         }
     }
@@ -1609,6 +1622,10 @@ fn the_release_workflow_publishes_only_on_a_tag_push() -> Result<(), Box<dyn std
         ),
         (job(&format!("{line}{line}"), ""), not_guarded),
         (
+            job(&format!("{line}      || always()\n"), ""),
+            "`publish:`'s job-level `if:` goes on: `|| always()`",
+        ),
+        (
             format!("{}  again:\n    steps:\n{release}", job(&line, "")),
             "`again:`'s job-level `if:` lines are []",
         ),
@@ -1621,8 +1638,25 @@ fn the_release_workflow_publishes_only_on_a_tag_push() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// Whether a line of a job's `permissions` is one that grants no write:
+/// `permissions:` opening a block, `permissions: read-all`,
+/// `permissions: {}`, or `<scope>: read` / `<scope>: none`. Anything else
+/// (a write, an alias such as `*w`, a flow mapping) is not.
+fn reads_only(line: &str) -> bool {
+    matches!(
+        line,
+        "permissions:" | "permissions: read-all" | "permissions: {}"
+    ) || line.split_once(": ").is_some_and(|(scope, level)| {
+        scope != "permissions"
+            && !scope.is_empty()
+            && scope.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            && matches!(level, "read" | "none")
+    })
+}
+
 /// What is wrong with the workflow's permissions: the workflow grants
-/// `contents: read` and nothing else, and only a releasing job may write.
+/// `contents: read` and nothing else, and a job that does not make a
+/// release grants itself only what [`reads_only`] accepts.
 fn permission_problems(workflow: &str) -> Vec<String> {
     let workflow = workflow.replace("\r\n", "\n");
     let lines: Vec<&str> = workflow.lines().collect();
@@ -1646,7 +1680,7 @@ fn permission_problems(workflow: &str) -> Vec<String> {
             .filter(|b| code_of(b[0]).starts_with("permissions:"))
             .flat_map(|b| b.iter().filter(|l| is_code(l)).map(|l| code_of(l)))
             .collect();
-        if granted.iter().any(|g| g.contains("write")) && !releasing.contains(&job[0]) {
+        if !granted.iter().all(|g| reads_only(g)) && !releasing.contains(&job[0]) {
             problems.push(format!(
                 "the job `{}` may write: {granted:?}",
                 code_of(job[0])
@@ -1657,7 +1691,7 @@ fn permission_problems(workflow: &str) -> Vec<String> {
 }
 
 /// The token every job gets reads only; the job that makes the draft
-/// release is the one that may write.
+/// release is the one that may write, in this and every other workflow.
 #[test]
 fn only_the_releasing_job_may_write() -> Result<(), Box<dyn std::error::Error>> {
     let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
@@ -1689,9 +1723,59 @@ fn only_the_releasing_job_may_write() -> Result<(), Box<dyn std::error::Error>> 
             file("contents: read", "    permissions: write-all\n"),
             "the job `build:` may write",
         ),
+        // A YAML alias carries `publish`'s grant to another job without
+        // the word `write`.
+        (
+            file("contents: read", "    permissions: *w\n").replace(
+                "    permissions:\n      contents: write\n",
+                "    permissions: &w\n      contents: write\n",
+            ),
+            "the job `build:` may write",
+        ),
     ];
     assert_cases(permission_problems, &passing, &failing);
+
+    for (name, text) in other_workflow_files()? {
+        let problems = other_workflow_problems(&name, &text);
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+    }
+    let other = "on:\n  push:\npermissions:\n  contents: read\njobs:\n  lint:\n    permissions:\n      contents: write\n    steps:\n      - run: true\n";
+    let releases = other.replace(
+        "      - run: true\n",
+        &format!("      - uses: {RELEASE_ACTION}@v3\n"),
+    );
+    assert_cases(
+        |w| other_workflow_problems("again.yml", w),
+        &[other.replace("contents: write", "contents: read")],
+        &[
+            (other.to_owned(), "again.yml: the job `lint:` may write"),
+            (
+                releases,
+                "again.yml: the job `lint:` makes a release; only release.yml's `publish` may",
+            ),
+        ],
+    );
     Ok(())
+}
+
+/// What is wrong with a workflow file other than `release.yml`, each
+/// problem prefixed with the file's name: its permissions
+/// ([`permission_problems`]), or a job that makes a release (only
+/// `release.yml`'s `publish` may, which `permission_problems` would
+/// otherwise let write).
+fn other_workflow_problems(name: &str, workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    permission_problems(workflow)
+        .into_iter()
+        .chain(releasing_jobs(&lines).into_iter().map(|(_, job)| {
+            format!(
+                "the job `{}` makes a release; only release.yml's `publish` may",
+                code_of(job[0])
+            )
+        }))
+        .map(|p| format!("{name}: {p}"))
+        .collect()
 }
 
 /// The quoted strings of the first `<key> = [ … ]` list in `lines`, which
@@ -2474,17 +2558,26 @@ fn job_by_key<'b, 'a>(lines: &'b [&'a str], key: &str) -> Option<(usize, &'b [&'
         .find(|(_, j)| job_key(j) == key)
 }
 
-/// Every workflow file but `release.yml`, as text.
-fn other_workflows() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+/// Every workflow file but `release.yml`: its name and its text.
+fn other_workflow_files() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
-    let mut texts = Vec::new();
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if name != "release.yml" {
-            texts.push(repo_lines(&format!(".github/workflows/{name}"))?.join("\n"));
+            let text = repo_lines(&format!(".github/workflows/{name}"))?.join("\n");
+            files.push((name, text));
         }
     }
-    Ok(texts)
+    Ok(files)
+}
+
+/// Every workflow file but `release.yml`, as text.
+fn other_workflows() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    Ok(other_workflow_files()?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect())
 }
 
 /// Whether `used` (a `uses:` value) is `owner/repo@<40 hex> # v…`.
@@ -2586,8 +2679,8 @@ fn environment_problems(release: &str, others: &[String]) -> Vec<String> {
     }
 }
 
-/// A release workflow that passes every check on the `sign` job; the
-/// failing fixtures are edits of it.
+/// A release workflow that passes every check on the `sign` and `publish`
+/// jobs; the failing fixtures are edits of it.
 fn release_fixture() -> String {
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let [key_check, minisign, script] =
@@ -2599,6 +2692,10 @@ fn release_fixture() -> String {
     steps:
       - run: true
   build:
+    needs: tag
+    steps:
+      - run: true
+  macos-dmg:
     needs: tag
     steps:
       - run: true
@@ -2628,19 +2725,23 @@ fn release_fixture() -> String {
           path: garim-update.txt
           if-no-files-found: error
   publish:
-    needs: [build, sign]
+    needs: [sign, macos-dmg]
     {PUBLISH_IF}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@{sha} # v8.0.2
-        with:
-          path: artifacts
-          pattern: archive-*
       - uses: actions/download-artifact@{sha} # v8.0.2
         with:
           name: update-manifest
           path: artifacts
-      - name: Checksums
-        run: true
+      - name: GitHub Release (draft)
+        uses: {RELEASE_ACTION}@{sha} # v3.0.5
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: artifacts/garim-update.txt
 "
     )
 }
@@ -2669,8 +2770,8 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
         ),
         (
             good.replace(
-                "    needs: [build",
-                "    environment: release\n    needs: [build",
+                "    needs: [sign",
+                "    environment: release\n    needs: [sign",
             ),
             "release.yml: publish: environment: release",
         ),
@@ -2681,8 +2782,8 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
         ),
         (
             good.replace(
-                "    needs: [build",
-                "    \"environment\": release\n    needs: [build",
+                "    needs: [sign",
+                "    \"environment\": release\n    needs: [sign",
             ),
             // As `{:?}` prints it.
             r#"release.yml: publish: \"environment\": release"#,
@@ -2838,7 +2939,10 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
             "occurs 4 times",
         ),
         (
-            good.replace("        run: true\n", "        run: echo ${{ secrets['X'] }}\n"),
+            good.replace(
+                "    steps:\n      - run: true\n  sign:\n",
+                "    steps:\n      - run: echo ${{ secrets['X'] }}\n  sign:\n",
+            ),
             twice,
         ),
         (
@@ -2850,16 +2954,16 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             good.replace(
-                "    needs: [build, sign]\n",
-                &format!("    needs: [build, sign]\n    env:\n      {UPDATE_KEY_ENV}\n"),
+                "    needs: [sign, macos-dmg]\n",
+                &format!("    needs: [sign, macos-dmg]\n    env:\n      {UPDATE_KEY_ENV}\n"),
             ),
             twice,
         ),
         (
             good.replace(&format!("          {UPDATE_KEY_ENV}\n"), "          X: 1\n")
                 .replace(
-                    "    needs: [build, sign]\n",
-                    &format!("    needs: [build, sign]\n    env:\n      {UPDATE_KEY_ENV}\n"),
+                    "    needs: [sign, macos-dmg]\n",
+                    &format!("    needs: [sign, macos-dmg]\n    env:\n      {UPDATE_KEY_ENV}\n"),
                 ),
             "is not in a step `env:` of `sign`",
         ),
@@ -2872,8 +2976,8 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             good.replace(
-                "        run: true\n",
-                "        run: true # ${{ toJSON(secrets) }}\n",
+                "    steps:\n      - run: true\n  sign:\n",
+                "    steps:\n      - run: true # ${{ toJSON(secrets) }}\n  sign:\n",
             ),
             twice,
         ),
@@ -3260,8 +3364,8 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             good.replace(
-                "    needs: [build, sign]\n",
-                "    needs: [build, sign]\n    continue-on-error: true\n",
+                "    needs: [sign, macos-dmg]\n",
+                "    needs: [sign, macos-dmg]\n    continue-on-error: true\n",
             ),
             "the job `publish` has `continue-on-error:`",
         ),
@@ -3324,77 +3428,445 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What could let `publish` make a draft without the signed manifest:
-/// `needs` without `build` and `sign`, or not exactly one unskippable
-/// download of `update-manifest` into `artifacts` before `Checksums` (so
-/// `SHA256SUMS` lists it).
-fn publish_manifest_problems(workflow: &str) -> Vec<String> {
+/// What `publish` waits for, as a set: the signed manifest it attaches,
+/// and the one build of the platform being released (the unsigned disk
+/// image). The Linux and Windows jobs run on every run as checks and do
+/// not hold a macOS release back.
+const PUBLISH_NEEDS: [&str; 2] = ["macos-dmg", "sign"];
+
+/// What could let a draft be made without the manifest or the image's
+/// build, or by a second job: `publish`'s `needs` not exactly
+/// [`PUBLISH_NEEDS`] (or in a form [`job_needs`] does not read), or the
+/// jobs that make a release not exactly `publish` (the release action
+/// reuses a tag's draft, so a second job would add its files to it).
+fn publish_needs_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    let releasing: Vec<&str> = releasing_jobs(&lines)
+        .into_iter()
+        .map(|(_, j)| code_of(j[0]))
+        .collect();
+    if releasing != ["publish:"] {
+        problems.push(format!(
+            "the jobs that make a release are {releasing:?}, not [\"publish:\"]"
+        ));
+    }
+    let Some((at, job)) = job_by_key(&lines, "publish") else {
+        problems.push("no job has the key `publish`".to_owned());
+        return problems;
+    };
+    match job_needs(job, at) {
+        None => {
+            problems.push("`publish`'s `needs:` is in a form this test does not read".to_owned())
+        }
+        Some(needs) => {
+            let needs: std::collections::BTreeSet<&str> = needs.into_iter().collect();
+            if needs != std::collections::BTreeSet::from(PUBLISH_NEEDS) {
+                problems.push(format!("`publish` needs {needs:?}, not {PUBLISH_NEEDS:?}"));
+            }
+        }
+    }
+    problems
+}
+
+/// A tag's draft waits for the signed manifest and the macOS image's
+/// build, and nothing else; and `publish` is the one job that makes it.
+#[test]
+fn publish_needs_exactly_the_manifest_and_the_mac_image() -> Result<(), Box<dyn std::error::Error>>
+{
+    let release = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let problems = publish_needs_problems(&release);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = release_fixture();
+    let needs = "    needs: [sign, macos-dmg]\n";
+    let block = |extra: &str| {
+        good.replace(
+            needs,
+            &format!("    needs:\n      - macos-dmg\n      - sign\n{extra}"),
+        )
+    };
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    // The job `publish` was before this file's macOS-only release.
+    let again = format!(
+        "  again:\n    needs: [build, windows-setup]\n    {PUBLISH_IF}\n    permissions:\n      contents: write\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/download-artifact@{sha} # v8.0.2\n        with:\n          path: artifacts\n          pattern: archive-*\n          merge-multiple: true\n      - name: GitHub Release (draft)\n        uses: {RELEASE_ACTION}@{sha} # v3.0.5\n        with:\n          draft: true\n          generate_release_notes: true\n          files: artifacts/*\n"
+    );
+    let failing = [
+        (
+            good.replace(needs, "    needs: [sign]\n"),
+            "`publish` needs {\"sign\"}",
+        ),
+        (
+            good.replace(needs, "    needs: [sign, macos-dmg, build]\n"),
+            "`publish` needs {\"build\", \"macos-dmg\", \"sign\"}",
+        ),
+        (
+            block("      - build\n"),
+            "`publish` needs {\"build\", \"macos-dmg\", \"sign\"}",
+        ),
+        (good.replace(needs, ""), "`publish` needs {}"),
+        (
+            good.replace(needs, "    needs: ${{ x }}\n"),
+            "in a form this test does not read",
+        ),
+        (
+            format!("{good}{again}"),
+            "the jobs that make a release are [\"publish:\", \"again:\"]",
+        ),
+    ];
+    assert_cases(publish_needs_problems, &[good.clone(), block("")], &failing);
+    Ok(())
+}
+
+/// `publish`'s steps, in order: the signed manifest's download and the
+/// draft release, each step's every code line (trimmed, comments dropped)
+/// with a `uses:` line cut after its `@`, as [`publish_step_lines`] gives
+/// them. The pins are held by `every_release_action_is_pinned_by_commit`.
+const PUBLISH_STEPS: [&[&str]; 2] = [
+    &[
+        "- uses: actions/download-artifact@",
+        "with:",
+        "name: update-manifest",
+        "path: artifacts",
+    ],
+    &[
+        "- name: GitHub Release (draft)",
+        "uses: softprops/action-gh-release@",
+        "with:",
+        "draft: true",
+        "generate_release_notes: true",
+        "fail_on_unmatched_files: true",
+        "files: artifacts/garim-update.txt",
+    ],
+];
+
+/// The steps of the job `publish`, each as its trimmed code lines, a
+/// `uses:` line cut after its `@` (so a pin update by Dependabot changes
+/// nothing, as with [`SIGN_STEPS`]); empty when no job has the key
+/// `publish`.
+fn publish_step_lines(lines: &[&str]) -> Vec<Vec<String>> {
+    let Some((at, job)) = job_by_key(lines, "publish") else {
+        return Vec::new();
+    };
+    job_steps(job, at)
+        .into_iter()
+        .map(|step| {
+            step.iter()
+                .filter(|l| is_code(l))
+                .map(|l| {
+                    let code = code_of(l);
+                    let key = code.strip_prefix("- ").unwrap_or(code);
+                    match (key.starts_with("uses:"), code.find('@')) {
+                        (true, Some(pin)) => code[..=pin].to_owned(),
+                        _ => code.to_owned(),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// What `publish`'s steps are, when they are not [`PUBLISH_STEPS`].
+fn publish_steps_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let found = publish_step_lines(&lines);
+    if found == PUBLISH_STEPS {
+        Vec::new()
+    } else {
+        vec![format!(
+            "`publish`'s steps are {found:?}, not {PUBLISH_STEPS:?}"
+        )]
+    }
+}
+
+/// [`publish_step_lines`] drops a step's pin and nothing else.
+#[test]
+fn publish_step_lines_drop_only_the_pin() {
+    let base = "jobs:\n  publish:\n    steps:\n      - uses: o/a@0123456789abcdef0123456789abcdef01234567 # v1\n        with:\n          k: v\n      - name: second\n        run: true\n";
+    let step_lines = |text: &str| {
+        let lines = workflow_lines(text);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        publish_step_lines(&lines)
+    };
+    let expected = [
+        vec!["- uses: o/a@", "with:", "k: v"],
+        vec!["- name: second", "run: true"],
+    ];
+    let first = "      - uses: o/a@0123456789abcdef0123456789abcdef01234567 # v1\n        with:\n          k: v\n";
+    let second = "      - name: second\n        run: true\n";
+    let pinned_again = base.replace(
+        "0123456789abcdef0123456789abcdef01234567 # v1",
+        "fedcba9876543210fedcba9876543210fedcba98 # v2",
+    );
+    let changed = [
+        base.replace("k: v", "k: w"),
+        base.replace("          k: v\n", "          k: v\n          l: v\n"),
+        base.replace(
+            "          k: v\n",
+            "          k: v\n        continue-on-error: true\n",
+        ),
+        format!("{base}      - run: false\n"),
+        base.replace(second, ""),
+        base.replace(first, "")
+            .replace(second, &format!("{second}{first}")),
+    ];
+    for crlf in [false, true] {
+        let form = |t: &str| {
+            if crlf {
+                t.replace('\n', "\r\n")
+            } else {
+                t.to_owned()
+            }
+        };
+        assert_eq!(step_lines(&form(base)), expected, "{crlf}");
+        assert_eq!(step_lines(&form(&pinned_again)), expected, "{crlf}");
+        for text in &changed {
+            assert_ne!(step_lines(&form(text)), expected, "{text:?}");
+        }
+    }
+}
+
+/// `publish` downloads the signed manifest and makes the draft from it,
+/// and does nothing else (no sums, no other artifact).
+#[test]
+fn publish_steps_are_exactly_these() -> Result<(), Box<dyn std::error::Error>> {
+    let release = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let problems = publish_steps_problems(&release);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = release_fixture();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let download = format!(
+        "      - uses: actions/download-artifact@{sha} # v8.0.2\n        with:\n          name: update-manifest\n          path: artifacts\n"
+    );
+    let release_step = "      - name: GitHub Release (draft)\n";
+    let not_these = "`publish`'s steps are";
+    let failing = [
+        (format!("{good}      - run: true\n"), not_these),
+        (
+            good.replace(
+                release_step,
+                &format!(
+                    "      - name: Checksums\n        run: (cd artifacts && sha256sum -- * > SHA256SUMS)\n{release_step}"
+                ),
+            ),
+            not_these,
+        ),
+        (
+            good.replace(
+                &download,
+                &format!(
+                    "      - uses: actions/download-artifact@{sha} # v8.0.2\n        with:\n          path: artifacts\n          pattern: archive-*\n          merge-multiple: true\n{download}"
+                ),
+            ),
+            not_these,
+        ),
+        (format!("{}{download}", good.replace(&download, "")), not_these),
+    ];
+    assert_cases(
+        publish_steps_problems,
+        std::slice::from_ref(&good),
+        &failing,
+    );
+    Ok(())
+}
+
+/// The `with:` of the release step: a draft, never published by the run,
+/// of exactly the signed manifest, failing when that file is missing
+/// (the action's default only warns, which would make an empty draft).
+const RELEASE_WITH: [&str; 4] = [
+    "draft: true",
+    "generate_release_notes: true",
+    "fail_on_unmatched_files: true",
+    "files: artifacts/garim-update.txt",
+];
+
+/// What could let `publish` make something other than a draft of the
+/// manifest: its release steps not exactly one whose `with:` is
+/// [`RELEASE_WITH`].
+fn release_step_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "publish") else {
+        return vec!["no job has the key `publish`".to_owned()];
+    };
+    let withs: Vec<Vec<&str>> = job_steps(job, at)
+        .into_iter()
+        .filter(|s| uses(s, RELEASE_ACTION))
+        .map(step_with)
+        .collect();
+    if withs == [RELEASE_WITH] {
+        Vec::new()
+    } else {
+        vec![format!(
+            "`publish`'s release steps have `with:` {withs:?}, not [{RELEASE_WITH:?}]"
+        )]
+    }
+}
+
+/// A tag's run makes a draft that holds the signed manifest alone; a
+/// person publishes it after the disk image has been attached.
+#[test]
+fn the_release_step_makes_a_draft() -> Result<(), Box<dyn std::error::Error>> {
+    let release = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let problems = release_step_problems(&release);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = release_fixture();
+    let not_this = "`publish`'s release steps have `with:`";
+    let files = "          files: artifacts/garim-update.txt\n";
+    let failing = [
+        (good.replace("draft: true", "draft: false"), not_this),
+        (good.replace("          draft: true\n", ""), not_this),
+        (
+            good.replace("          fail_on_unmatched_files: true\n", ""),
+            not_this,
+        ),
+        (
+            good.replace(
+                "fail_on_unmatched_files: true",
+                "fail_on_unmatched_files: false",
+            ),
+            not_this,
+        ),
+        (
+            good.replace(files, &format!("          tag_name: v1.2.3\n{files}")),
+            not_this,
+        ),
+        (
+            good.replace(files, &format!("          make_latest: true\n{files}")),
+            not_this,
+        ),
+        (
+            good.replace(
+                files,
+                "          files: |\n            artifacts/garim-update.txt\n            artifacts/garim-0.1.0.tar.gz\n",
+            ),
+            not_this,
+        ),
+        (
+            good.replace("files: artifacts/garim-update.txt", "files: artifacts/*"),
+            not_this,
+        ),
+    ];
+    assert_cases(release_step_problems, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `publish`'s job-level code lines, `needs:` aside (its own test holds
+/// it), as whole lines in order: no `env:`, no matrix, no other runner,
+/// and `permissions:` as a block.
+const PUBLISH_JOB_LINES: [&str; 4] = [
+    PUBLISH_IF,
+    "permissions:",
+    "runs-on: ubuntu-24.04",
+    "steps:",
+];
+
+/// What `publish` holds at job level beyond [`PUBLISH_JOB_LINES`], a
+/// value continued on a deeper line (outside `steps:`, `permissions:` and a
+/// block-sequence `needs:`), or a `permissions:` block other than
+/// `contents: write` alone.
+fn publish_job_key_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let Some((at, job)) = job_by_key(&lines, "publish") else {
         return vec!["no job has the key `publish`".to_owned()];
     };
     let mut problems = Vec::new();
-    let needs = job_needs(job, at).unwrap_or_default();
-    if !(needs.contains(&"build") && needs.contains(&"sign")) {
-        problems.push(format!("`publish` needs {needs:?}, not build and sign"));
-    }
-    let steps = job_steps(job, at);
-    let downloads: Vec<usize> = (0..steps.len())
-        .filter(|&i| {
-            let with = step_with(steps[i]);
-            uses(steps[i], "actions/download-artifact")
-                && with.contains(&"name: update-manifest")
-                && with.contains(&"path: artifacts")
-                && !step_keys(steps[i]).iter().any(|k| skips(k))
-        })
+    let keys: Vec<&str> = keys_at(job, at + 2)
+        .into_iter()
+        .filter(|k| !k.starts_with("needs:"))
         .collect();
-    let checksums = steps
-        .iter()
-        .position(|s| step_keys(s).contains(&"name: Checksums"));
-    match (&downloads[..], checksums) {
-        ([d], Some(c)) if *d < c => {}
-        _ => problems.push(format!(
-            "`publish` downloads update-manifest at steps {downloads:?}, not once before Checksums ({checksums:?})"
-        )),
+    if keys != PUBLISH_JOB_LINES {
+        problems.push(format!(
+            "`publish`'s job-level lines are {keys:?}, not {PUBLISH_JOB_LINES:?}"
+        ));
+    }
+    // A deeper line under any other key continues its value (a plain
+    // scalar folded onto the next line), which the whole-line check above
+    // does not see.
+    for block in blocks_at(&job[1..], at + 2) {
+        let key = code_of(block[0]);
+        if matches!(key, "steps:" | "permissions:" | "needs:") {
+            continue;
+        }
+        for line in block[1..].iter().filter(|l| is_code(l)) {
+            problems.push(format!(
+                "`publish`'s job-level `{key}` goes on: `{}`",
+                code_of(line)
+            ));
+        }
+    }
+    let granted: Vec<&str> = child(job, at + 2, "permissions:").map_or_else(Vec::new, |b| {
+        b[1..]
+            .iter()
+            .filter(|l| is_code(l))
+            .map(|l| code_of(l))
+            .collect()
+    });
+    if granted != ["contents: write"] {
+        problems.push(format!(
+            "`publish`'s permissions are {granted:?}, not [\"contents: write\"]"
+        ));
     }
     problems
 }
 
-/// The draft release carries the signed manifest, listed in its sums, or
-/// is not made at all.
+/// The one job that writes holds nothing at job level that is not needed
+/// to make the draft, and may write releases and nothing else.
 #[test]
-fn publish_needs_the_signed_manifest() -> Result<(), Box<dyn std::error::Error>> {
+fn publish_job_keys_are_exactly_these() -> Result<(), Box<dyn std::error::Error>> {
     let release = repo_lines(".github/workflows/release.yml")?.join("\n");
-    let problems = publish_manifest_problems(&release);
+    let problems = publish_job_key_problems(&release);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
 
     let good = release_fixture();
-    let download = "      - uses: actions/download-artifact@0123456789abcdef0123456789abcdef01234567 # v8.0.2\n        with:\n          name: update-manifest\n          path: artifacts\n";
-    let not_once = "`publish` downloads update-manifest at steps";
+    let permissions = "    permissions:\n      contents: write\n";
+    let runs_on = "    runs-on: ubuntu-24.04\n";
+    let lines = "`publish`'s job-level lines are";
     let failing = [
         (
-            good.replace("needs: [build, sign]", "needs: build"),
-            "`publish` needs [\"build\"]",
-        ),
-        (good.replace(download, ""), not_once),
-        (
-            good.replace(download, "").replace(
-                "        run: true\n",
-                &format!("        run: true\n{download}"),
-            ),
-            not_once,
+            good.replace(permissions, "    permissions: write-all\n"),
+            lines,
         ),
         (
             good.replace(
-                "          name: update-manifest\n          path: artifacts\n",
-                "          name: update-manifest\n          path: artifacts\n        if: false\n",
+                permissions,
+                &format!("{permissions}      id-token: write\n"),
             ),
-            not_once,
+            "`publish`'s permissions are [\"contents: write\", \"id-token: write\"]",
+        ),
+        (
+            good.replace(runs_on, &format!("    env:\n      X: 1\n{runs_on}")),
+            lines,
+        ),
+        (
+            good.replace(
+                runs_on,
+                &format!("    strategy:\n      fail-fast: false\n{runs_on}"),
+            ),
+            lines,
+        ),
+        (good.replace(runs_on, "    runs-on: ubuntu-latest\n"), lines),
+        (
+            good.replace("    permissions:\n", "    permissions: &w\n"),
+            lines,
+        ),
+        // A plain scalar folded onto the next line: `|| always()` would
+        // run `publish` after `macos-dmg` failed.
+        (
+            good.replace(
+                &format!("    needs: [sign, macos-dmg]\n    {PUBLISH_IF}\n"),
+                &format!("    needs: [sign, macos-dmg]\n    {PUBLISH_IF}\n      || always()\n"),
+            ),
+            "goes on: `|| always()`",
         ),
     ];
     assert_cases(
-        publish_manifest_problems,
+        publish_job_key_problems,
         std::slice::from_ref(&good),
         &failing,
     );
@@ -3628,7 +4100,8 @@ fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::
 /// The installer tests' line: it writes the setup program the upload takes.
 const WINDOWS_SETUP_TESTS: &str = r#"run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}""#;
 
-/// The upload's name: `publish` takes `archive-*`.
+/// The upload's name. The setup programs are a workflow artifact of every
+/// run, built and tested as a check; `publish` does not attach them.
 const WINDOWS_SETUP_ARTIFACT: &str = "name: archive-windows-${{ matrix.arch }}";
 
 /// Where the installer tests leave the setup program they ran.
@@ -3837,93 +4310,6 @@ fn the_windows_setup_job_reads_no_cache() -> Result<(), Box<dyn std::error::Erro
         std::slice::from_ref(&real),
         &failing,
     );
-    Ok(())
-}
-
-/// The artifacts `windows-setup`'s two rows upload.
-const WINDOWS_SETUP_ARTIFACTS: [&str; 2] = ["archive-windows-x64", "archive-windows-arm64"];
-
-/// Whether `name` matches the artifact pattern `pattern`, where `*` stands
-/// for any run of characters.
-fn glob_matches(pattern: &str, name: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        let Some(at) = rest.find(part) else {
-            return false;
-        };
-        rest = &rest[at + part.len()..];
-    }
-    rest.ends_with(last)
-}
-
-/// What lets `publish` make a draft without the Windows setup programs:
-/// `needs` without `windows-setup`, or one of [`WINDOWS_SETUP_ARTIFACTS`]
-/// that no unskipped download of `publish` takes, by its `pattern:` or its
-/// `name:`.
-fn publish_windows_setup_problems(workflow: &str) -> Vec<String> {
-    let lines = workflow_lines(workflow);
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let Some((at, job)) = job_by_key(&lines, "publish") else {
-        return vec!["no job has the key `publish`".to_owned()];
-    };
-    let mut problems = Vec::new();
-    let needs = job_needs(job, at).unwrap_or_default();
-    if !needs.contains(&WINDOWS_SETUP) {
-        problems.push(format!("`publish` needs {needs:?}, not `{WINDOWS_SETUP}`"));
-    }
-    let downloads: Vec<Vec<&str>> = job_steps(job, at)
-        .into_iter()
-        .filter(|s| uses(s, "actions/download-artifact") && !step_keys(s).iter().any(|k| skips(k)))
-        .map(step_with)
-        .collect();
-    for artifact in WINDOWS_SETUP_ARTIFACTS {
-        let taken = downloads.iter().flatten().any(|k| {
-            k.strip_prefix("pattern: ")
-                .is_some_and(|p| glob_matches(p, artifact))
-                || k.strip_prefix("name: ") == Some(artifact)
-        });
-        if !taken {
-            problems.push(format!("`publish` downloads no `{artifact}`"));
-        }
-    }
-    problems
-}
-
-#[test]
-fn publish_needs_the_windows_setup() -> Result<(), Box<dyn std::error::Error>> {
-    let real = release_text()?;
-    let without = real.replace(
-        "needs: [build, windows-setup, sign]",
-        "needs: [build, sign]",
-    );
-    let narrow = real.replace("pattern: archive-*", "pattern: archive-x86_64-*");
-    assert_cases(
-        publish_windows_setup_problems,
-        std::slice::from_ref(&real),
-        &[
-            (without, "`publish` needs [\"build\", \"sign\"]"),
-            (narrow, "`publish` downloads no `archive-windows-x64`"),
-        ],
-    );
-    for (pattern, name, expected) in [
-        ("archive-*", "archive-windows-x64", true),
-        ("archive-*-x64", "archive-windows-x64", true),
-        ("*", "archive-windows-arm64", true),
-        ("archive-windows-x64", "archive-windows-x64", true),
-        ("archive-x86_64-*", "archive-windows-x64", false),
-        ("archive-*-x64", "archive-windows-arm64", false),
-        ("archive-windows-x64", "archive-windows-x64-test", false),
-    ] {
-        assert_eq!(glob_matches(pattern, name), expected, "{pattern} {name}");
-    }
     Ok(())
 }
 

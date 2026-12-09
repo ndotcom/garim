@@ -12,11 +12,12 @@
 
 use garim_core::{FacePose, FrameMut, FrameSize, StageError};
 
-use crate::MaskShape;
 use crate::mask_draw::{
-    CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, prepare_mask,
+    CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, mask_colour,
+    prepare_mask,
 };
 use crate::mask_geometry::HeadProxy;
+use crate::{MASK_WHITE, MaskShape};
 
 /// Map size of the synthetic mask, in texels.
 const MAP_WIDTH: usize = 33;
@@ -304,8 +305,9 @@ impl MaskBench {
             .map(|(slot, pose)| prepare_mask(&self.shape, pose, size, slot).ok());
         let masks = [prepared.next().flatten(), prepared.next().flatten()];
         let mut opaque = 0;
+        let colour = mask_colour(MASK_WHITE);
         for mask in masks.iter().flatten() {
-            opaque += draw_prepared(mask, &mut self.strip, out)?;
+            opaque += draw_prepared(mask, colour, &mut self.strip, out)?;
         }
         Ok(opaque)
     }

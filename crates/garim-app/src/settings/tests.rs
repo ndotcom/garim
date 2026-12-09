@@ -670,6 +670,14 @@ fn swatches_match_the_design_tokens() {
     );
 }
 
+/// The dental mask draws its judged off-white at the colour
+/// `garim_render::MASK_WHITE` names, and scales every other colour
+/// against it: that colour must be the White swatch, the default.
+#[test]
+fn the_white_swatch_is_the_masks_white() {
+    assert_eq!(Swatch::White.bgr(), garim_render::MASK_WHITE);
+}
+
 #[test]
 fn pipeline_settings_follow_the_user_settings() {
     let settings = all_changed();

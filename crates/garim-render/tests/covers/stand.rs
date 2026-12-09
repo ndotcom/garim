@@ -569,9 +569,12 @@ fn switch_turned_off_and_on_in_place_never_stands_even_after_a_new_keep() {
 }
 
 /// A new cover colour under the hold forgets the kept frame, so a stand
-/// never shows a frame drawn with the old colour (the region blur does not
-/// use the colour yet, so this asserts on the behaviour: the request is
-/// drawn live, nothing stood), until a frame of the new colour is kept.
+/// never shows a frame drawn with the old colour, until a frame of the new
+/// colour is kept. This cover has no mask shape, so its `Mask` region is
+/// blurred and the colour changes no pixel here: the test asserts on the
+/// behaviour (the request is drawn live, nothing stood). That the masked
+/// frame after the change is drawn in the new colour is
+/// `mask_drawn.rs`'s `a_colour_change_shows_on_the_next_frame_and_forgets_the_kept_one`.
 #[test]
 fn a_colour_change_under_the_hold_never_stands_on_a_frame_of_the_old_colour() {
     let camera = camera();
