@@ -50,7 +50,7 @@ const START_ALLOWANCE_MS: u64 = 10_000;
 /// Firefox's and qBittorrent's handling). A host's `helper_runs` probe
 /// holds the lock shared for an instant, which must not end a helper that
 /// is starting.
-const ATTEMPTS: u32 = 20;
+const ATTEMPTS: u32 = 70;
 /// See [`ATTEMPTS`].
 const PAUSE: Duration = Duration::from_millis(50);
 

@@ -111,7 +111,9 @@ use garim_capture::Access;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
 use crate::i18n::Strings;
-use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
+use crate::keeper::{
+    CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
+};
 use crate::platform::{
     self, Address, LockWatch, NoTray, ReopenHook, SettingsLayout, Settled, System, TrayLabels,
 };
@@ -141,6 +143,18 @@ use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 /// LinuxBroadcast polls its loop the same way
 /// (`crates/app/src/ui/mod.rs`, `request_repaint_after`).
 const REPAINT: Duration = Duration::from_millis(33);
+
+/// How long the quit waits for the keeper to stop the loop
+/// ([`Keeper::quit_and_wait`]) before the process exits. Measured on macOS
+/// (an M1, a real camera streaming, a release build): 24 of 25 stops took
+/// 0.1 to 0.3 s, one took 1.86 s on a heavily loaded machine; three
+/// seconds covers that by more than a second. Windows' own code bounds a
+/// stop at about 1.3 s and a frame (the camera's close bound and twice the
+/// capture timeout). A wait that runs out is no worse than not waiting:
+/// the process exits and the driver's "not running" picture covers the
+/// loop (ADR-0012 rule 1). The one-instance lock's retries are tied to it
+/// (`instance::ATTEMPTS`, a test there).
+pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(3);
 
 /// The widest the refused Quit's dialog grows; its sentence wraps inside.
 const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
@@ -927,8 +941,12 @@ struct App {
     /// Dock reopen on macOS (ui-spec 4.3), so Garim takes the system's
     /// reopen event itself ([`platform::on_reopen`]).
     hidden: bool,
-    /// A quit is going ahead: the close request it causes must not hide.
+    /// A quit is going ahead (the tray's Quit, or a close that went ahead):
+    /// the close request it causes must not hide, and nothing shows the
+    /// window again.
     quitting: bool,
+    /// How long `on_exit` waits for the loop to stop: [`EXIT_WAIT`].
+    exit_wait: Duration,
     /// Whether a drawn `ui` ran since the last `logic`; when not, `logic`
     /// tells the tray, so a pass without `ui` never leaves it behind.
     ui_ran: bool,
@@ -1115,6 +1133,7 @@ impl App {
             whole_frame_picture,
             hidden: false,
             quitting: false,
+            exit_wait: EXIT_WAIT,
             ui_ran: false,
             refusal: None,
             confirm: None,
@@ -1833,8 +1852,18 @@ impl App {
     /// from a logic-only pass too (`epi_integration.rs`,
     /// `update_logic_only`), so a minimised window closed from the Dock
     /// hides as well.
+    ///
+    /// A close that goes ahead cannot be undone (eframe cancels a close
+    /// only on a `CancelClose` in the same pass, sent only below), so it
+    /// begins the keeper's stop here, sets `quitting` so that a tray Open
+    /// later in this pass cannot show the window again, and hides the
+    /// window: eframe applies the pass's commands before it calls
+    /// `on_exit`, which then waits for the stop with nothing on screen.
     fn on_close_request(&mut self, ctx: &egui::Context) {
         if self.quitting || close_action(self.presence()) == CloseAction::Quit {
+            self.quitting = true;
+            self.keeper.begin_quit();
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1915,12 +1944,13 @@ impl App {
     /// (HasteClip, Mister Download Manager: the reopen's show and the
     /// close's hide meet in one frame and the hide is applied last); the
     /// tray's own Open keeps its place after the close. "Quitting" is
-    /// [`App::quitting`]: the tray's Quit that went ahead. A close with no
-    /// tray drops the notices as a close request; Cmd-Q and the system's
-    /// Quit do not set `quitting`, so a reopen in such a pass sends the
-    /// show commands to a window that is closing, which is expected to
-    /// change nothing (no `CancelClose` is sent), and logs `in-place`
-    /// while the window is closing; this is not tested (a hands-on row).
+    /// [`App::quitting`]: the tray's Quit, or a close, that went ahead. A
+    /// close with no tray drops the notices as a close request; Cmd-Q and
+    /// the system's Quit do not set `quitting`, so a reopen in such a pass
+    /// sends the show commands to a window that is closing, which is
+    /// expected to change nothing (no `CancelClose` is sent), and logs
+    /// `in-place` while the window is closing; this is not tested (a
+    /// hands-on row).
     fn drain_opened_again(&mut self, ctx: &egui::Context, closing: bool) {
         let asked = self.opened_again.try_iter().count() > 0;
         if !asked {
@@ -2413,10 +2443,25 @@ impl eframe::App for App {
 
     /// Every orderly end comes here: the close that quits, the tray's
     /// Quit, and on macOS Cmd-Q and the Dock's Quit (winit's `terminate:`
-    /// leads to eframe's `save_and_destroy`). A pending choice is written.
+    /// leads to eframe's `save_and_destroy`). A pending choice is written
+    /// first; then the quit waits, at most `exit_wait`, for the keeper to
+    /// stop the loop, so the camera is closed and the pipeline joined
+    /// before the process exits. Cmd-Q and the Dock's Quit begin the stop
+    /// here, with the window still on screen for the wait.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.saved.flush();
         self.guide.flush(self.saved.path.as_deref());
+        let began = Instant::now();
+        match self.keeper.quit_and_wait(self.exit_wait) {
+            QuitOutcome::Stopped => {
+                let waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(waited_ms, "quit: the loop stopped");
+            }
+            QuitOutcome::StillStopping => {
+                let bound_ms = u64::try_from(self.exit_wait.as_millis()).unwrap_or(u64::MAX);
+                tracing::warn!(bound_ms, "quit: the loop was still stopping");
+            }
+        }
     }
 }
 

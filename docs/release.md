@@ -57,8 +57,10 @@ alone; nothing else of the run is attached.
 - The signed, notarised and stapled disk image is made on the
   maintainer's Mac by `platform/macos/scripts/release.sh` from the run's
   unsigned image and licence page (`platform/macos/README.md`, "Release"),
-  and attached to the draft by hand, with a checksum file once
-  `release.sh` writes one (a separate change). There is no combined
+  and attached to the draft by hand together with the checksum file
+  `release.sh` writes beside it, `Garim-<x.y.z>-macos-arm64.dmg.sha256`
+  (one line, `<64 hex>  <image name>`; `shasum -a 256 -c` verifies it
+  beside the image). There is no combined
   checksum file: a platform's file is attached where it is made, with a
   checksum written by the tool that made it (ADR-0003, amendment of
   2026-12-09).
@@ -107,9 +109,10 @@ gh api 'repos/ndotcom/garim/releases?per_page=100' --jq '.[]|select(.tag_name=="
 
 - The first prints 1: exactly one release carries the tag.
 - The second lists the draft's files with GitHub's SHA-256 of each. The
-  names are exactly `garim-update.txt` and `Garim-<x.y.z>-macos-arm64.dmg`,
-  plus the image's checksum file once `release.sh` writes one. The
-  image's hex equals the `sha256` line `release.sh` printed.
+  names are exactly `garim-update.txt`, `Garim-<x.y.z>-macos-arm64.dmg`
+  and `Garim-<x.y.z>-macos-arm64.dmg.sha256`. The image's hex equals the
+  `sha256` line `release.sh` printed, and the hex inside the checksum
+  file (`gh release download v<x.y.z> -p '*.dmg.sha256' -O -`).
 - `--paginate` is not used: `length` would then be counted per page.
 
 Why: the app reads `releases/latest/download/garim-update.txt` (ADR-0026),
