@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
     CameraChoice, Keeper, Listing, LockHandle, LoopSignals, LoopSource, LoopView, PASS_LEASE,
-    Phase, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE, StartError, Started,
-    TICK, Timing,
+    Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE, StartError,
+    Started, TICK, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_capture::{Access, Device, DeviceId};
@@ -176,6 +176,9 @@ struct Faults {
     reader_gone_after: Duration,
     /// The keeper's [`Timing::reader_unknown_after`]; zero unless set.
     reader_unknown_after: Duration,
+    /// The source's drop panics after it told the test: the keeper thread
+    /// unwinds out of its last statement.
+    source_drop_panics: bool,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -242,6 +245,10 @@ type Clock = Arc<Mutex<Duration>>;
 impl Drop for FakeSource {
     fn drop(&mut self) {
         let _ = self.dropped.send(());
+        assert!(
+            !self.faults.source_drop_panics,
+            "scripted source drop panic"
+        );
     }
 }
 
@@ -1261,6 +1268,112 @@ fn quit_does_not_wait_for_the_pipeline() {
     let returned = dropped.recv_timeout(BOUND);
     rig.last_feed().close();
     assert!(returned.is_ok(), "dropping the keeper waited for the loop");
+}
+
+/// A bound that no test reaches: a call given it returns only because the
+/// loop stopped.
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// A bound a held stop always outlasts, well below the harness's hold guard.
+const SHORT: Duration = Duration::from_millis(200);
+
+/// Starts loop 1 and waits until it has sent a frame.
+fn running_rig() -> Rig {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig
+}
+
+#[test]
+fn quit_and_wait_returns_stopped_after_the_camera_is_closed() {
+    let rig = running_rig();
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+    // No wait after the return: the close and the source's drop are done.
+    assert!(rig.each_closed.try_recv().is_ok(), "the camera is open");
+    assert!(rig.source_dropped.try_recv().is_ok(), "the thread runs on");
+}
+
+#[test]
+fn quit_and_wait_with_no_loop_is_stopped() {
+    let rig = rig();
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+    assert!(rig.source_dropped.try_recv().is_ok(), "the thread runs on");
+    assert_eq!(rig.closed(), 0);
+}
+
+#[test]
+fn quit_and_wait_returns_as_soon_as_the_loop_stopped() {
+    let rig = running_rig();
+    let outcome = rig.answers(|keeper| keeper.quit_and_wait(HOUR));
+    assert_eq!(outcome, QuitOutcome::Stopped);
+}
+
+#[test]
+fn a_second_quit_and_wait_is_stopped_at_once() {
+    let rig = running_rig();
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+    let again = rig.answers(|keeper| keeper.quit_and_wait(HOUR));
+    assert_eq!(again, QuitOutcome::Stopped);
+}
+
+#[test]
+fn quit_and_wait_gives_up_at_its_bound_on_a_stuck_loop() {
+    let mut rig = stuck_rig();
+    let outcome = rig.keeper().quit_and_wait(SHORT);
+    // At once: the harness's hold fails the test after its guard.
+    rig.last_feed().close();
+    assert_eq!(outcome, QuitOutcome::StillStopping);
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+}
+
+#[test]
+fn quit_and_wait_during_a_held_start_gives_up_and_the_started_loop_is_closed_later() {
+    let mut rig = rig_attempting(Arc::new(|_| Attempt::HoldThenStart));
+    rig.show();
+    rig.gate.wait_entered();
+    let outcome = rig.keeper().quit_and_wait(SHORT);
+    rig.gate.open();
+    assert_eq!(outcome, QuitOutcome::StillStopping);
+    rig.feed();
+    rig.wait_closed(GUARD);
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+}
+
+#[test]
+fn a_quit_during_a_stop_already_running_gives_up_then_ends_on_release() {
+    let mut rig = stuck_rig();
+    rig.keeper().not_shown();
+    // The stop has begun: the camera is closed, the join is held.
+    rig.wait_closed(BOUND);
+    let outcome = rig.keeper().quit_and_wait(SHORT);
+    rig.last_feed().close();
+    assert_eq!(outcome, QuitOutcome::StillStopping);
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+}
+
+#[test]
+fn quit_and_wait_returns_when_the_keeper_thread_panicked() {
+    let rig = rig_with_faults(Faults {
+        source_drop_panics: true,
+        ..Faults::default()
+    });
+    rig.wait_turn();
+    let outcome = rig.answers(|keeper| keeper.quit_and_wait(HOUR));
+    assert_eq!(outcome, QuitOutcome::Stopped);
+    assert!(rig.source_dropped.try_recv().is_ok(), "the source lives");
+}
+
+#[test]
+fn begin_quit_returns_without_waiting() {
+    let mut rig = stuck_rig();
+    rig.answers(Keeper::begin_quit);
+    // The stop it began closes the camera before the held join.
+    rig.wait_closed(BOUND);
+    rig.last_feed().close();
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
 }
 
 #[test]

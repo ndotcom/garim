@@ -1039,8 +1039,10 @@ fn close_without_a_tray_quits() {
         for visible in [Some(true), Some(false)] {
             let sent = logic(&ctx, &mut app, visible, true);
             assert!(!sent.contains(&ViewportCommand::CancelClose), "{case}");
-            assert!(!sent.contains(&ViewportCommand::Visible(false)), "{case}");
-            assert!(!app.hidden, "{case}");
+            // The close goes ahead; the window leaves the screen for the
+            // quit's wait, without counting as hidden to the tray.
+            assert!(sent.contains(&ViewportCommand::Visible(false)), "{case}");
+            assert!(!app.hidden && app.quitting, "{case}");
         }
     }
 }
@@ -1055,8 +1057,8 @@ fn closing_quits_when_the_tray_presence_is_unknown() {
     for visible in [Some(true), Some(false)] {
         let sent = logic(&ctx, &mut app, visible, true);
         assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
-        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
-        assert!(!app.hidden);
+        assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+        assert!(!app.hidden && app.quitting);
     }
 }
 
@@ -1069,6 +1071,79 @@ fn a_close_request_in_a_logic_only_pass_hides() {
     assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.hidden);
+}
+
+/// A [`Scripted`] app with a tray whose first loop runs (its output held
+/// at `held` when given), with one known reader, shown; the step sender,
+/// kept so that no later start fails for want of a step.
+fn scripted_running(
+    held: Option<std::sync::mpsc::Receiver<()>>,
+) -> (Reading, std::sync::mpsc::Sender<Step>) {
+    let (mut run, steps, _) = scripted(System::Macos, settings());
+    let step = held.map_or(Step::Start, Step::StartHeld);
+    steps.send(step).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    (run, steps)
+}
+
+/// The loop's camera is closed: its slot is empty.
+fn camera_closed(run: &Reading) -> bool {
+    run.camera.lock().expect("the camera slot").is_none()
+}
+
+#[test]
+fn a_close_that_quits_begins_the_stop_and_hides_the_window() {
+    let (mut run, _steps) = scripted_running(None);
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(run.app.quitting && !run.app.hidden);
+    // Without `on_exit`: the shown window and the reader would keep the
+    // loop, so only the quit the close began stops it.
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+    assert!(camera_closed(&run), "the camera is open");
+}
+
+#[test]
+fn a_close_that_hides_begins_no_stop() {
+    let (mut run, _steps) = scripted_running(None);
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(run.app.hidden && !run.app.quitting);
+    // The keeper still turns, and the reader keeps the loop running.
+    assert!(run.app.keeper.wait_for_turn(GUARD), "the keeper ended");
+    assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
+    assert!(!camera_closed(&run), "the camera was closed");
+}
+
+#[test]
+fn on_exit_returns_only_after_the_loop_stopped() {
+    let (mut run, _steps) = scripted_running(None);
+    eframe::App::on_exit(&mut run.app, None);
+    // No wait after the return: the stop has run to its end.
+    assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Idle);
+    assert!(camera_closed(&run), "the camera is open");
+}
+
+#[test]
+fn on_exit_gives_up_at_its_bound_and_has_written_the_settings() {
+    let scratch = Scratch::new("exit-held");
+    let (release, held) = std::sync::mpsc::channel();
+    let (mut run, _steps) = scripted_running(Some(held));
+    let path = Some(scratch.file());
+    run.app.saved = Saved::new(UserSettings::default(), CameraChoice::Automatic, path);
+    run.app.choose(styled(CoverStyle::Emoji), later());
+    run.app.exit_wait = Duration::from_millis(100);
+    // The output thread waits at its gate, so the stop's join is held.
+    let warned = warnings_during(|| eframe::App::on_exit(&mut run.app, None));
+    let phase = run.app.keeper.view().phase;
+    // At once: the held output thread gives up after its guard.
+    drop(release);
+    assert_eq!(warned, 1, "the give-up was not said");
+    assert_ne!(phase, crate::keeper::Phase::Idle, "the stop was not held");
+    assert_eq!(written(&scratch.file()), Some(styled(CoverStyle::Emoji)));
 }
 
 /// The system may still deliver full passes to a hidden window; none of
@@ -1540,7 +1615,9 @@ fn a_reopen_in_the_same_pass_as_a_close_request_without_a_tray_shows_nothing() {
     let sent = logic(&ctx, &mut app, Some(true), true);
     assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
-    assert!(!app.quitting && !app.hidden);
+    // The close that goes ahead sets `quitting`; the window is not hidden
+    // to the tray.
+    assert!(app.quitting && !app.hidden);
 }
 
 /// The tray's Quit, refused (an application reads Garim Camera), and a
@@ -2738,9 +2815,7 @@ fn no_configuration_directory_changes_the_cover_and_writes_nothing() {
         let at = item_at(&ctx, &mut app, "Coarse");
         click(&ctx, at, |ui| app.both(ui));
         logic(&ctx, &mut app, Some(true), true);
-        eframe::App::on_exit(&mut app, None);
     });
-    assert_eq!(warned, 1, "one warning at the first change");
     let chosen = UserSettings {
         mosaic: MosaicSize::Coarse,
         ..styled(CoverStyle::Mosaic)
@@ -2749,6 +2824,13 @@ fn no_configuration_directory_changes_the_cover_and_writes_nothing() {
     app.keeper.not_shown();
     app.keeper.shown(Instant::now());
     assert_eq!(start_number(&app, &seen, 2), chosen.pipeline(false));
+    // Last, since the exit stops the keeper for good.
+    let warned_at_exit = warnings_during(|| eframe::App::on_exit(&mut app, None));
+    assert_eq!(
+        warned + warned_at_exit,
+        1,
+        "one warning at the first change"
+    );
 }
 
 /// What the controls do not show passes through as it was loaded.
@@ -8326,9 +8408,11 @@ fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
     assert!(!guide_on_covered(&mut run));
     eframe::App::on_exit(&mut run.app, None);
     assert!(!path.exists(), "the close was written");
-    // The next run on the same file shows it again.
-    run.app.guide = GuideState::from(load_guide(&path));
-    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    // The next run on the same file shows it again: a new app, since the
+    // exit stopped this one's keeper for good.
+    let mut next = guided_covered(Some(path.clone()));
+    next.app.guide = GuideState::from(load_guide(&path));
+    drawn_delivering(&mut next, guide_on_a_covered_picture);
 }
 
 /// The app's own state keeps the close from acting under a dialog: egui
