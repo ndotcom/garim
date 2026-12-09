@@ -48,10 +48,10 @@ behaviour are in section 10 and need ADRs.
    흐려지거나 화면이 잠깐 멈춰요" / "One face is blurred, or the picture
    stops for a moment". First paragraph: "마스크 방식에서는 마스크를
    제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를
-   믿을 수 없게 되면 잠깐 마지막 화면을 그대로 보내기도 해요." / "With
-   the Mask style, Garim blurs a face until it can place the mask. If a
-   mask can no longer be trusted, it may send the last picture for a
-   moment." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
+   믿을 수 없게 되면 몇 초 동안 조금 전 화면을 그대로 보내기도 해요." /
+   "With the Mask style, Garim blurs a face until it can place the mask.
+   If a mask can no longer be trusted, it may send an earlier picture
+   for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
    흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시
    시도해요. 가림 창을 닫아 둔 동안에는 화면 위의 안내가 보이지 않아요."
    / "If masks can't be used at all, faces stay blurred. Choose another
