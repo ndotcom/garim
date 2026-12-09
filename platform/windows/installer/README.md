@@ -102,18 +102,18 @@ The release workflow (`.github/workflows/release.yml`) builds the two setup
 programs in its job `windows-setup`, one row per architecture, runs the
 installer's tests on them (the same tests as CI's, without the compile-only
 step) and uploads the very files the tests installed, upgraded and removed,
-as the artifacts `archive-windows-x64` and `archive-windows-arm64`. The
-workflow's `publish` job attaches them to a draft release on a tag's push,
-once `build`, `windows-setup` and `sign` have succeeded. A manual run of
-the workflow uploads the same artifacts and publishes nothing; they are
-unsigned builds of whatever commit the run was started on.
+as the artifacts `archive-windows-x64` and `archive-windows-arm64`: a
+workflow artifact of every run, on a tag's push and on a manual run
+alike. The workflow's `publish` job does not attach them: the first
+release is macOS only (`docs/roadmap.md`), and when Windows is released its Setups are attached with
+a checksum written by the tool that made them (ADR-0003's amendment of
+2026-12-09). They are unsigned builds of whatever commit the run was
+started on.
 
 The setup programs are not Authenticode-signed.
 
-The release page also carries `SHA256SUMS`. Comparing a download with it
-(`Get-FileHash -Algorithm SHA256 <file>`) shows whether the file was
-damaged on the way. It is not proof of where the file came from: the list
-is not signed and sits beside the files it lists.
+What a release's draft holds, and how it is checked before it is
+published, is in `docs/release.md`.
 
 ## Running Setup without a window
 

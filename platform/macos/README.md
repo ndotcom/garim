@@ -256,9 +256,11 @@ unsigned image from it, and uploads the page as the artifact
 "garim-macos-arm64-unsigned-dmg"; `fetch-licence-page.sh` finds the job
 and the page's artifact by those names, so a rename in the workflow breaks
 it. The workflow's `publish` job runs only on a tag's push, never on a
-manual run, needs the `build` and `sign` jobs, and takes only the other
-systems' archives and the signed update manifest (`garim-update.txt`),
-never the page or the unsigned image.
+manual run, needs `sign` and `macos-dmg`, and attaches only the signed
+update manifest (`garim-update.txt`), never the page or the unsigned
+image; the Linux archives and the Windows Setups are built as checks and
+not attached. What the draft must hold before it is published is checked
+as `docs/release.md` says ("Check the draft before publishing").
 
 The signed image is made within 90 days of the tag's push, the default
 time GitHub keeps a run's artifacts. After that the page is gone, and the
