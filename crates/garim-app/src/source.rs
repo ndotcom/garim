@@ -122,19 +122,27 @@ const FPS: NonZeroU32 = match NonZeroU32::new(30) {
 ///
 /// `capture_timeout` is five frame periods at 30 fps, as OBS's V4L2 input
 /// waits five periods of the negotiated rate
-/// (`plugins/linux-v4l2/v4l2-input.c:305` at 6b658101); Blink mutes a
-/// track after 25 frame intervals and Chromium's capture delegates poll at
-/// one second, so the precedents disagree. Garim takes the short end
+/// (`plugins/linux-v4l2/v4l2-input.c:305` at 6b658101); Blink's frame
+/// monitor would mute a track after 25 frame intervals, 100 for a first
+/// frame, and is disabled by default
+/// (`third_party/blink/renderer/modules/mediastream/video_track_adapter.cc`
+/// at chromium be84007); Chromium's capture delegates poll at one
+/// second, so the precedents disagree. Garim takes the short end
 /// because `Pipeline::start` requires `capture_timeout < output_limit`, a
 /// constraint none of them has. `output_limit` is the driver's freshness
-/// limit (ADR-0011).
+/// limit (ADR-0011). The precedents on how long to wait for a first frame
+/// are at `WARM_UP` in `crates/garim-capture/src/macos/reopen.rs`.
 ///
 /// Known limit: OBS counts periods of the negotiated rate and only logs;
 /// here the value is fixed and each timeout sends a neutral frame, so a
 /// camera that falls to 6 fps or lower in dim light mixes neutral frames
 /// into the picture. Every start also meets the timeout while the camera
 /// warms up (cameras measured on 2026-12-02 took 0.13 to 0.82 s to their
-/// first frame); the frames then are neutral, as they should be.
+/// first frame); the frames then are neutral, as they should be. Some
+/// starts go without frames for two to five seconds more (one USB camera
+/// on one Mac, measured on 2026-12-09; a bare AVFoundation session once
+/// got one frame and then none for 2.2 s): the loop then times out again
+/// and again and sends the neutral frame for that long.
 const LIMITS: Limits = Limits {
     capture_timeout: Duration::from_millis(167),
     output_limit: Duration::from_millis(333),
