@@ -858,6 +858,17 @@ function Get-WorkspaceVersion {
     throw 'no version in [workspace.package] of Cargo.toml'
 }
 
+# The value of one directive in garim.iss's [Setup], trimmed: the line of
+# that section beginning "<Name>=".
+function Get-SetupDirective([string]$Name) {
+    $inSetup = $false
+    foreach ($line in (Read-TextLines $Iss)) {
+        if ($line -match '^\[') { $inSetup = $line.Trim() -eq '[Setup]'; continue }
+        if ($inSetup -and $line.StartsWith("$Name=")) { return $line.Substring($Name.Length + 1).Trim() }
+    }
+    throw "no $Name= in [Setup] of garim.iss"
+}
+
 function Get-NativeTree([string]$ForArch) { if ($ForArch -eq 'arm64') { return 'arm64ec' } return 'x64' }
 
 # The filters package.ps1 takes, gathered into one directory.
@@ -987,6 +998,66 @@ function Invoke-FullRun {
         } finally { $base.Dispose() }
         if ($icon -ne $hostFile) { throw "DisplayIcon is '$icon', not '$hostFile'" }
         "ok: DisplayIcon is $hostFile"
+    }
+
+    Invoke-Test 'setup_and_the_uninstall_entry_name_the_publisher' {
+        Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        # The sign is built from its code point: this file is ASCII.
+        $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
+        # Inno Setup 6.7.1's Setup recreates the key at every install, with
+        # Publisher and URLInfoAbout from AppPublisher and AppPublisherURL;
+        # HelpLink and URLUpdateInfo are written only when their directives
+        # are set.
+        $base = Open-View '64'
+        try {
+            $key = $base.OpenSubKey($UninstallKey)
+            if (-not $key) { throw "no uninstall key $UninstallKey" }
+            try {
+                $values = @{}
+                foreach ($name in 'Publisher', 'URLInfoAbout', 'HelpLink', 'URLUpdateInfo') { $values[$name] = $key.GetValue($name) }
+            } finally { $key.Dispose() }
+        } finally { $base.Dispose() }
+        if ($values['Publisher'] -cne 'Netwalk Studio') { throw "Publisher is '$($values['Publisher'])'" }
+        'ok: Publisher is Netwalk Studio'
+        # The address is read from the script under test, so that this file
+        # holds none (the_gating_tests_fetch_nothing_from_the_internet);
+        # setup_names_its_publisher_and_copyright_holder holds its value.
+        $address = Get-SetupDirective 'AppPublisherURL'
+        if ($values['URLInfoAbout'] -cne $address) { throw "URLInfoAbout is '$($values['URLInfoAbout'])', not '$address'" }
+        "ok: URLInfoAbout is $address, garim.iss's AppPublisherURL"
+        foreach ($name in 'HelpLink', 'URLUpdateInfo') {
+            if ($null -ne $values[$name]) { throw "$name is set: '$($values[$name])'" }
+            "ok: no $name"
+        }
+        # Setup's version resource: the text FileVersion is the directive's
+        # own value, x.y.z.0. Inno Setup 6.7.1's compiler writes each string
+        # over a placeholder of fixed length, a run of spaces, in its
+        # pre-built Setup and uninstaller: a shorter value keeps the rest of
+        # the spaces, and a longer one would be cut to the placeholder's
+        # length. So the strings are compared with trailing spaces ignored
+        # (TrimEnd(' ') only), which still finds a value that was cut.
+        $setupInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($release.Setup)
+        $company = "$($setupInfo.CompanyName)".TrimEnd(' ')
+        if ($company -cne 'Netwalk Studio') { throw "Setup's CompanyName is '$company'" }
+        "ok: Setup's CompanyName is Netwalk Studio"
+        $legal = "$($setupInfo.LegalCopyright)".TrimEnd(' ')
+        if ($legal -cne $copyright) { throw "Setup's LegalCopyright is '$legal'" }
+        "ok: Setup's LegalCopyright is the copyright line"
+        $fileVersion = "$($setupInfo.FileVersion)".TrimEnd(' ')
+        if ($fileVersion -cne "$($release.Version).0") { throw "Setup's FileVersion is '$fileVersion', not '$($release.Version).0'" }
+        "ok: Setup's FileVersion is $($release.Version).0"
+        # The uninstaller is given no file version; its binary product
+        # version is x.y.z.0, while its text ProductVersion is x.y.z.
+        $uninstaller = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $InstallDir 'unins000.exe'))
+        $company = "$($uninstaller.CompanyName)".TrimEnd(' ')
+        if ($company -cne 'Netwalk Studio') { throw "unins000.exe's CompanyName is '$company'" }
+        "ok: unins000.exe's CompanyName is Netwalk Studio"
+        $legal = "$($uninstaller.LegalCopyright)".TrimEnd(' ')
+        if ($legal -cne $copyright) { throw "unins000.exe's LegalCopyright is '$legal'" }
+        "ok: unins000.exe's LegalCopyright is the copyright line"
+        $parts = @($uninstaller.ProductMajorPart, $uninstaller.ProductMinorPart, $uninstaller.ProductBuildPart, $uninstaller.ProductPrivatePart) -join '.'
+        if ($parts -cne "$($release.Version).0") { throw "unins000.exe's product version is $parts, not $($release.Version).0" }
+        "ok: unins000.exe's product version is $parts"
     }
 
     Invoke-Test 'the_installed_filter_serves_each_reader' {
