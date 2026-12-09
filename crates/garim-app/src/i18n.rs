@@ -1921,14 +1921,18 @@ mod tests {
         }
     }
 
-    /// The access step's three strings are ui-spec 4.1's table, and the
-    /// Garim Camera step's and the checking frame's are its table of the
-    /// Garim Camera step's screens, character for
-    /// character (the Korean particles after "Garim Camera", "가림" and
-    /// "Mac" included); each is a draft in both files, its mark on the line
-    /// directly above its entry. Read by lines, so LF and CRLF alike.
+    /// The setup strings, character for character (the Korean particles
+    /// after "Garim Camera", "가림" and "Mac" included). The Korean of
+    /// `SETUP_KOREAN_APPROVED` is the maintainer's text of 2026-12-09 and
+    /// carries no draft mark, not even above the comment over its entry
+    /// (Fluent attaches the whole comment run to the entry); every other
+    /// line, in both files, is a draft with its mark directly above it.
+    /// Read by lines, so LF and CRLF alike.
     #[test]
-    fn the_setup_strings_are_the_specs_and_marked_drafts() {
+    fn the_setup_strings_are_exact_and_marked_as_the_maintainer_left_them() {
+        for id in SETUP_KOREAN_APPROVED {
+            assert!(SETUP_IDS.contains(&id), "{id}");
+        }
         let fr2 = "# draft (FR-2): not yet confirmed by the maintainer";
         let fr3 = "# draft (FR-3): not yet confirmed by the maintainer";
         let expected = SETUP_ACCESS_TEXTS
@@ -1941,30 +1945,50 @@ mod tests {
             ids.push(id);
             assert_eq!(english.label(id), en, "{id}");
             assert_eq!(korean.label(id), ko, "{id}");
-            for source in [EN_SETUP, KO_SETUP] {
+            for (source, is_korean) in [(EN_SETUP, false), (KO_SETUP, true)] {
                 let lines: Vec<&str> = source
                     .lines()
                     .map(|line| line.trim_end_matches('\r'))
                     .collect();
                 let at = lines.iter().position(|line| scanned_id(line) == Some(id));
                 let at = at.unwrap_or_else(|| panic!("{id} missing"));
-                assert!(at > 0 && lines[at - 1] == mark, "{id}");
+                if is_korean && SETUP_KOREAN_APPROVED.contains(&id) {
+                    let mut comments = lines[..at]
+                        .iter()
+                        .rev()
+                        .take_while(|line| line.starts_with('#'));
+                    assert!(
+                        !comments.any(|line| line.starts_with("# draft")),
+                        "{id} is approved in ko and keeps a draft mark"
+                    );
+                } else {
+                    assert!(at > 0 && lines[at - 1] == mark, "{id}");
+                }
             }
         }
         assert_eq!(ids, SETUP_IDS);
     }
 
+    /// The setup ids whose Korean the maintainer approved on 2026-12-09.
+    const SETUP_KOREAN_APPROVED: [&str; 5] = [
+        "setup-access-title",
+        "setup-access-body",
+        "setup-access-button",
+        "setup-install-title",
+        "setup-install-body-15",
+    ];
+
     /// The access step's strings: id, English, Korean.
     const SETUP_ACCESS_TEXTS: [(&str, &str, &str); 3] = [
         (
             "setup-access-title",
-            "No need to put on a mask yourself",
-            "이제 마스크를 직접 쓰지 않아도 돼요",
+            "Allow camera access",
+            "카메라 사용을 허용해 주세요",
         ),
         (
             "setup-access-body",
-            "Allow camera access and Garim puts a mask on your face on screen.",
-            "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
+            "Then Garim puts a mask on your face on screen.",
+            "허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
         ),
         ("setup-access-button", "Get started", "시작하기"),
     ];
@@ -1983,18 +2007,18 @@ mod tests {
         ),
         (
             "setup-install-title",
-            "Install Garim Camera",
-            "Garim Camera를 설치해 주세요",
+            "No need to put on a mask yourself",
+            "이제 마스크를 직접 쓰지 않아도 돼요",
         ),
         (
             "setup-install-body-15",
-            "Turn on Garim Camera in System Settings > General > Login Items & Extensions > Camera Extensions to finish. A \"blocked\" alert is fine.",
-            "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.",
+            "First, install Garim Camera. Turn it on in System Settings > General > Login Items & Extensions > Camera Extensions to finish. A \"blocked\" alert is fine.",
+            "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.",
         ),
         (
             "setup-install-body-14",
-            "Allow Garim Camera in System Settings > Privacy & Security > Security to finish. A \"blocked\" alert is fine.",
-            "시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.",
+            "First, install Garim Camera. Allow it in System Settings > Privacy & Security > Security to finish. A \"blocked\" alert is fine.",
+            "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요.",
         ),
         (
             "setup-open-settings",
