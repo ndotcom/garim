@@ -611,6 +611,19 @@ impl Reading {
         driver.as_ref().expect("a virtual camera").set_room(false);
     }
 
+    /// Gives the virtual camera of the loop whose output last started room
+    /// again: it takes every frame from now on.
+    fn take_frames(&self) {
+        self.fake_driver().set_room(true);
+    }
+
+    /// The driver of the virtual camera of the loop whose output last
+    /// started.
+    fn fake_driver(&self) -> garim_vcam::fake::FakeDriver {
+        let driver = self.driver.lock().expect("the driver slot");
+        driver.clone().expect("a virtual camera")
+    }
+
     /// Posts a capture error of `kind` into the running loop, as a backend
     /// does when its camera fails. Marked `Retry` so the loop's inference
     /// thread does not pause the rig's capture timeout before it reads the
@@ -912,6 +925,7 @@ fn covered_facts() -> Facts {
         inference_failed: false,
         start_failed: false,
         transport_start_failed: false,
+        refused_long: false,
         normal_camera_in_use: false,
         garim_camera_app: None,
         normal_camera_app: None,
@@ -12603,4 +12617,273 @@ fn tab_from_the_help_region_returns_to_the_bar() {
         let back = app.strings.label("window-back");
         assert_eq!(focused_name(&tree), Some(back), "{system:?}");
     }
+}
+
+// Frames the driver refuses (`Facts::refused_long`). Time is stepped per
+// pass, 300 ms apart, and every pass follows a frame the loop composed, so
+// the loop stays live by the window's status clock.
+
+const BADGE_COVERED: &str = "state-badge-face-covered";
+const BADGE_NOT_CONNECTED: &str = "state-badge-not-connected";
+
+/// A shown window on a live loop with `readers`, kept while the count is
+/// unknown, whose detector finds one face under a style that asks for no
+/// landmarks: its own row is face covered.
+fn one_face_run(readers: ReaderCount) -> Reading {
+    let found = Found::OneFace {
+        landmarker_asked: Arc::new(AtomicBool::new(false)),
+    };
+    let mosaic = styled(CoverStyle::Mosaic).pipeline(false);
+    reading_finding(mosaic, readers, true, found)
+}
+
+/// The output thread's count of frames handed to the transport.
+fn composed_frames(view: &crate::keeper::LoopView) -> u64 {
+    view.status.map_or(0, |status| status.composed_frames)
+}
+
+/// Delivers a frame captured at `millis` and waits until the loop has
+/// handed a frame composed after it to the transport, whatever the outcome.
+fn composed_at(run: &Reading, millis: u64) {
+    let before = composed_frames(&run.app.keeper.view());
+    run.deliver(millis);
+    let seen = run
+        .app
+        .keeper
+        .wait_for_view(|view| composed_frames(view) > before, 50);
+    assert!(seen.is_some(), "the loop composed nothing");
+}
+
+/// A drawn pass dated `at`; its tree.
+fn tree_at(run: &mut Reading, at: Instant) -> Tree {
+    frame(&run.ctx, Vec::new(), |ui| run.app.both_at(ui, at))
+}
+
+/// Pass times stepped 300 ms apart from a start, with the frame delivered
+/// before each pass.
+struct Stepped {
+    start: Instant,
+    millis: u64,
+}
+
+impl Stepped {
+    fn new() -> Stepped {
+        Stepped {
+            start: Instant::now(),
+            millis: 0,
+        }
+    }
+
+    /// The next pass time, 300 ms after the last.
+    fn next(&mut self) -> Instant {
+        self.millis += 300;
+        self.start + Duration::from_millis(self.millis)
+    }
+
+    /// Delivers a frame, then draws a pass 300 ms after the last; its tree.
+    fn drawn(&mut self, run: &mut Reading) -> Tree {
+        let at = self.next();
+        composed_at(run, self.millis);
+        tree_at(run, at)
+    }
+
+    /// Delivers a frame, then runs a logic-only pass of a hidden window
+    /// 300 ms after the last.
+    fn unseen(&mut self, run: &mut Reading) {
+        let at = self.next();
+        composed_at(run, self.millis);
+        logic_at(&run.ctx, &mut run.app, Some(false), at);
+    }
+
+    /// Drawn passes until one reads face covered.
+    fn until_covered(&mut self, run: &mut Reading) {
+        for _ in 0..20 {
+            let tree = self.drawn(run);
+            if badge_is(run, &tree, BADGE_COVERED) {
+                return;
+            }
+        }
+        panic!("never covered");
+    }
+}
+
+/// The badge of each of `n` drawn passes, in order.
+fn badges(run: &mut Reading, time: &mut Stepped, n: usize) -> Vec<Option<String>> {
+    (0..n).map(|_| badge_of(&time.drawn(run))).collect()
+}
+
+fn label(run: &Reading, id: &str) -> Option<String> {
+    Some(run.app.strings.label(id))
+}
+
+/// Guards the fact against a reading keyed on "nothing sent": Garim's
+/// Linux camera helper holds the device, every send answers `NotFeeding`
+/// and no frame is refused. The window says what its picture is, and the
+/// tray rests (nobody reads).
+#[test]
+fn resting_with_the_window_shown_keeps_the_pictures_row_and_the_tray_rests() {
+    let mut run = one_face_run(ReaderCount::Known(0));
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    let driver = run.fake_driver();
+    driver.set_resting(true);
+    driver.set_present(false);
+    time.drawn(&mut run);
+    driver.set_present(true);
+    let covered = label(&run, BADGE_COVERED);
+    assert!(
+        badges(&mut run, &mut time, 10)
+            .iter()
+            .all(|b| *b == covered)
+    );
+    let resting = run.app.strings.label("state-badge-resting");
+    assert_eq!(last(&run.record), Some((Glyph::HollowMask, resting)));
+}
+
+/// Guards the fact against a reading keyed on "nothing sent": every start
+/// of the transport fails as on first setup while the driver is held back,
+/// so every send answers `NotFeeding` and no frame is refused.
+#[test]
+fn a_transport_whose_starts_fail_keeps_the_pictures_row_past_the_bound() {
+    let mut run = one_face_run(ReaderCount::Unknown);
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    let driver = run.fake_driver();
+    driver.set_start_fails(Some(StageError {
+        stage: Stage::Output,
+        recovery: Recovery::WaitForDevice,
+    }));
+    driver.set_present(false);
+    time.drawn(&mut run);
+    driver.set_present(true);
+    let covered = label(&run, BADGE_COVERED);
+    assert!(
+        badges(&mut run, &mut time, 10)
+            .iter()
+            .all(|b| *b == covered)
+    );
+}
+
+/// Guards the fact against a reading keyed on "nothing sent": no frame
+/// arrives for 0.9 s and none is refused.
+#[test]
+fn a_late_loop_raises_no_row() {
+    let mut run = one_face_run(ReaderCount::Unknown);
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    let covered = label(&run, BADGE_COVERED);
+    for _ in 0..3 {
+        let at = time.next();
+        assert_eq!(badge_of(&tree_at(&mut run, at)), covered);
+    }
+}
+
+/// Guards the fact against a reading keyed on "nothing sent": the driver
+/// goes away, so no frame is refused. In this rig the session stays
+/// `Owner` and every start before a send fails, so each send answers
+/// `NotFeeding` (not a send error, whose neutral frame would read 준비 중),
+/// and the row stays the picture's own; never "not connected".
+#[test]
+fn a_driver_gone_raises_no_refusal_row() {
+    let mut run = one_face_run(ReaderCount::Unknown);
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    run.fake_driver().set_present(false);
+    let covered = label(&run, BADGE_COVERED);
+    let seen = badges(&mut run, &mut time, 10);
+    assert!(seen.iter().all(|b| *b == covered), "{seen:?}");
+}
+
+#[test]
+fn refusals_read_not_connected_after_two_seconds_and_covered_again_on_the_first_frame_taken() {
+    let mut run = one_face_run(ReaderCount::Unknown);
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    run.refuse_frames();
+    // The first refusal is seen on the first of these passes; 2 s later is
+    // the eighth's 2.1 s.
+    let seen = badges(&mut run, &mut time, 10);
+    let (covered, not_connected) = (label(&run, BADGE_COVERED), label(&run, BADGE_NOT_CONNECTED));
+    assert!(seen[..7].iter().all(|b| *b == covered), "{seen:?}");
+    assert!(seen[7..].iter().all(|b| *b == not_connected), "{seen:?}");
+    run.take_frames();
+    assert_eq!(badge_of(&time.drawn(&mut run)), covered);
+}
+
+#[test]
+fn refusals_read_not_connected_on_the_tray_while_the_window_is_hidden() {
+    let mut run = one_face_run(ReaderCount::Unknown);
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    let hide = input(Some(true), true, Vec::new());
+    let at = time.next();
+    let _ = run.ctx.run_logic(&hide, |ctx| run.app.on_logic(ctx, at));
+    assert!(run.app.hidden);
+    run.refuse_frames();
+    let covered = run.app.strings.label(BADGE_COVERED);
+    for _ in 0..7 {
+        time.unseen(&mut run);
+        assert_eq!(last(&run.record), Some((Glyph::SolidMask, covered.clone())));
+    }
+    for _ in 0..3 {
+        time.unseen(&mut run);
+    }
+    let not_connected = run.app.strings.label(BADGE_NOT_CONNECTED);
+    assert_eq!(last(&run.record), Some((Glyph::MaskWithDot, not_connected)));
+}
+
+/// Waits until a loop of a later generation than `after` runs and its
+/// output has sent its first frame (so its virtual camera is in the slot).
+fn await_sending(run: &Reading, after: Option<u64>) {
+    await_view(run, |view| {
+        after.is_none_or(|old| view.generation > old)
+            && view.phase == crate::keeper::Phase::Running
+            && view.status.is_some_and(|status| status.sent >= 1)
+    });
+}
+
+/// The old loop ends inside a run of refusals; the new loop's first pass
+/// sees a run as long or longer with the same run count, which only the
+/// loop's own clock tells apart from the old one. The new loop's start is
+/// held in the scripted source while the pass that asks for it runs, so
+/// no pass sees the new loop before its run is that long.
+#[test]
+fn a_new_loop_does_not_inherit_a_run() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_sending(&run, None);
+    let mut time = Stepped::new();
+    run.refuse_frames();
+    badges(&mut run, &mut time, 4);
+    let old = run.app.keeper.view();
+    let old_run = old.status.map(|s| (s.refused_runs, s.refused_in_run));
+    assert!(old_run.is_some_and(|(runs, in_run)| runs == 1 && in_run >= 4));
+    // Settings ends the window's demand; with no reader the loop stops.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    let at = time.next();
+    tree_at(&mut run, at);
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+    *run.count.lock().expect("the count") = ReaderCount::Known(1);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    // More than 2 s after the old run was first seen; the start it asks
+    // for waits for its step.
+    let at = time.start + Duration::from_secs(10);
+    tree_at(&mut run, at);
+    await_start(&run, &starts, 2);
+    steps.send(Step::Start).expect("sent");
+    await_sending(&run, Some(old.generation));
+    run.refuse_frames();
+    time.millis = 10_000;
+    for _ in 0..6 {
+        composed_at(&run, time.millis);
+        time.millis += 1;
+    }
+    let new = run.app.keeper.view().status;
+    assert!(new.is_some_and(|s| s.refused_runs == 1 && s.refused_in_run >= 6));
+    let seen = badges(&mut run, &mut time, 10);
+    let not_connected = label(&run, BADGE_NOT_CONNECTED);
+    assert!(seen[..7].iter().all(|b| *b != not_connected), "{seen:?}");
+    assert_eq!(seen[9], not_connected, "{seen:?}");
 }

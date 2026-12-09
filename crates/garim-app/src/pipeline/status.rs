@@ -114,6 +114,21 @@ pub struct Status {
     /// `NothingToSend`); a frame sent again that was not taken is not
     /// counted.
     pub not_sent: u64,
+    /// Runs of sends the driver refused for want of room
+    /// (`SendOutcome::Dropped`, a full driver queue): raised by one at each
+    /// refused send, a frame sent again and a neutral frame included, that
+    /// follows any other outcome or is the loop's first. Only grows in a
+    /// loop's life, so a reader that sees it change knows that a run ended
+    /// and another began since its last read, even when `refused_in_run`
+    /// is no lower than it was.
+    pub refused_runs: u64,
+    /// The length, in sends, of the current unbroken run of refusals
+    /// counted in `refused_runs`. Ended (set to 0) by any other outcome of
+    /// a send or a send again: a frame the driver took (`Sent`), a
+    /// transport not fed (`NotFeeding`), a publish that failed
+    /// (`NothingToSend`), or a send error. A send again that found nothing
+    /// to send reached no driver and changes neither count.
+    pub refused_in_run: u64,
     /// Frame-and-plan pairs replaced in the mailbox before the output took
     /// them.
     pub dropped_pairs: u64,
@@ -316,6 +331,8 @@ impl Status {
         neutral_at: 0,
         neutral_causes: NeutralCounts::ZERO,
         not_sent: 0,
+        refused_runs: 0,
+        refused_in_run: 0,
         dropped_pairs: 0,
         capture_timeouts: 0,
         late: 0,
@@ -324,6 +341,19 @@ impl Status {
         transport_start: None,
         timing: Timing::ZERO,
     };
+
+    /// Counts one send's outcome in `refused_runs` and `refused_in_run`:
+    /// `refused` is whether the driver refused it for want of room.
+    pub(super) fn count_refusal(&mut self, refused: bool) {
+        if !refused {
+            self.refused_in_run = 0;
+            return;
+        }
+        if self.refused_in_run == 0 {
+            self.refused_runs += 1;
+        }
+        self.refused_in_run += 1;
+    }
 }
 
 /// One `tracing` event per state that changed between `before` and `after`

@@ -3833,6 +3833,8 @@ mod tests {
             neutral_at: 0,
             neutral_causes: garim_app::pipeline::NeutralCounts::ZERO,
             not_sent: 0,
+            refused_runs: 0,
+            refused_in_run: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,
             late: 0,

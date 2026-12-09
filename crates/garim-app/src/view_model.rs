@@ -194,8 +194,9 @@ pub(crate) fn driver_hold(
 /// sentence is not shown (it is never shown on "Garim Camera missing", and
 /// the hold is a missing camera not yet called missing). Any other session
 /// keeps its facts, its first-run sentence included; so does every
-/// session without `hold`. The one place both the drawn and the unseen
-/// facts pass.
+/// session without `hold`. Nor are refusals shown under the hold
+/// ([`Facts::refused_long`]): the hold reads as not judged yet. The one
+/// place both the drawn and the unseen facts pass.
 pub(crate) fn held(facts: Facts, hold: bool) -> Facts {
     if !hold || facts.session != SessionState::DriverAbsent {
         return facts;
@@ -203,6 +204,7 @@ pub(crate) fn held(facts: Facts, hold: bool) -> Facts {
     Facts {
         session: SessionState::Unknown,
         guide: false,
+        refused_long: false,
         ..facts
     }
 }
@@ -349,6 +351,12 @@ pub struct Facts {
     /// tells a start in flight (session `NotFeeding`, `false` here) from a
     /// Garim Camera that cannot be fed (`NotFeeding`, `true`; ADR-0023).
     pub transport_start_failed: bool,
+    /// The driver has refused the running loop's sends for want of room in
+    /// one unbroken run for longer than [`REFUSED_AFTER`] by the window's
+    /// clock, and was still refusing them within [`STALE_AFTER`]
+    /// ([`RefusedClock`]): Garim's frames are not reaching the Garim Camera.
+    /// `false` with no status.
+    pub refused_long: bool,
     /// A meeting app reads a camera other than the Garim Camera.
     pub normal_camera_in_use: bool,
     /// The app reading the Garim Camera, when known.
@@ -494,7 +502,8 @@ pub enum Row {
     GarimCameraMissing,
     /// The Garim Camera is listed, but the transport's start failed, so no
     /// frame reaches it (ui-spec section 4, "Garim Camera cannot be fed";
-    /// ADR-0023). The live picture is still shown here.
+    /// ADR-0023); or the driver has refused every frame for a while
+    /// ([`Facts::refused_long`]). The live picture is still shown here.
     NotFeeding,
     /// Another program's frames are what the Garim Camera's readers see
     /// (ADR-0011).
@@ -733,7 +742,10 @@ impl StateView {
 ///     on the user's chosen camera ([`Facts::chosen_camera_not_found`]),
 ///     else [`Row::CameraCannotOpen`].
 /// 15. Face covering could not start.
-/// 16. Otherwise by the policy of the picture on screen, or of the last
+/// 16. The driver has refused the loop's frames for want of room for
+///     longer than [`REFUSED_AFTER`] ([`Facts::refused_long`]) while the
+///     Garim Camera may have a reader, as in rule 13: [`Row::NotFeeding`].
+/// 17. Otherwise by the policy of the picture on screen, or of the last
 ///     composed frame when none is, whether or not an application reads
 ///     the Garim Camera. `Holding` reads as covered (ui-spec sections 3 and
 ///     9); `Neutral` and nothing composed yet are [`Row::Preparing`].
@@ -797,9 +809,9 @@ impl StateView {
 /// - Rule 13: another program's picture is what the reader sees
 ///   (ADR-0011), so then the row is never "face covered". With no reader,
 ///   and none the keeper waits for, no one holds that program's frames,
-///   and the window says what its own picture is (rule 16).
+///   and the window says what its own picture is (rule 17).
 /// - Rule 14 needs a live loop (a silent or stopping one reads stopped by
-///   rule 9) that shows nothing or the neutral frame, read as rule 16 reads
+///   rule 9) that shows nothing or the neutral frame, read as rule 17 reads
 ///   it, the picture on screen first: a standing error can outlive frames,
 ///   and the row must not sit over a covered picture, not even for one
 ///   pass. It comes after the Garim Camera rows, which name a nearer cause
@@ -878,7 +890,21 @@ impl StateView {
 ///   found" in [`Facts::camera_unavailable`]: a running loop never carries
 ///   that kind, and if one ever did, its camera went away under it, which
 ///   the camera row says.
-/// - Rule 16 reads the picture's own policy first, because the state shown
+/// - Rule 16 sits below rule 13, so where the session names another feeder
+///   (ADR-0011) that row stays; it is for refusals the session does not
+///   name, as with a reader count the system does not give. It sits below
+///   rules 14 and 15, which name a cause the user can act on, and above
+///   the picture's own rows, which would say the face is covered while
+///   nothing reaches a reader. Only the macOS transport refuses for want of
+///   room; its extension takes frames whether or not anyone reads, so a
+///   full queue means the extension is not taking Garim's frames. With the
+///   reader count known to be zero nobody misses a frame, so the rule does
+///   not apply. Accepted limits: a stalled extension with a counted reader
+///   reads rule 13's row after the driver's own two seconds; a reader count
+///   that changes mid-stall can show this row for a pass before rule 13's;
+///   samples the extension takes and then discards are not refusals, so
+///   they are not seen here.
+/// - Rule 17 reads the picture's own policy first, because the state shown
 ///   must be the state of the frame on screen. It holds whether or not an
 ///   application reads the Garim Camera: the window says what its own
 ///   picture is, and the tray says what is sent to others.
@@ -916,7 +942,15 @@ pub fn window_row(facts: &Facts) -> Row {
         Row::NotFeeding
     } else if facts.session == SessionState::NotOwner && reader_may_hold {
         Row::OtherFeeder
-    } else if running_on_unavailable_camera(facts) {
+    } else {
+        live_row(facts, reader_may_hold)
+    }
+}
+
+/// Rules 14 to 17 of [`window_row`], once no Garim Camera row above them
+/// applies; `reader_may_hold` as rule 13 reads it.
+fn live_row(facts: &Facts, reader_may_hold: bool) -> Row {
+    if running_on_unavailable_camera(facts) {
         if facts.reopening {
             Row::Starting
         } else if facts.chosen_camera_not_found {
@@ -926,6 +960,8 @@ pub fn window_row(facts: &Facts) -> Row {
         }
     } else if facts.inference_failed {
         Row::InferenceUnavailable
+    } else if facts.refused_long && reader_may_hold {
+        Row::NotFeeding
     } else {
         row_for_policy(facts.picture.or(facts.composed))
     }
@@ -949,7 +985,7 @@ fn failed_start_row(facts: &Facts) -> Option<Row> {
 
 /// Rule 14 of [`window_row`]: a live loop shows nothing or the neutral
 /// frame while its camera is busy, gone, or gives no usable picture. The
-/// picture on screen is read first, as rule 16 reads it, so the strip
+/// picture on screen is read first, as rule 17 reads it, so the strip
 /// never sits over a covered picture, not even for one pass.
 fn running_on_unavailable_camera(facts: &Facts) -> bool {
     facts.camera_unavailable
@@ -1416,6 +1452,77 @@ impl StatusClock {
     }
 }
 
+/// How long the window must have seen one unbroken run of sends the driver
+/// refused for want of room ([`RefusedClock`]) before it says that nothing
+/// reaches the Garim Camera ([`Facts::refused_long`]). The same two seconds
+/// as the macOS driver's own judgement of "nothing removed" (`garim-vcam`'s
+/// `taken` module), which follows rosylilly/ugoe's virtual camera: it counts
+/// 2 s (`CONSUMER_TIMEOUT`) from the last frame taken before it tells its
+/// user that no app takes the camera, judging over that long because a
+/// slower receiver skips frames and a shorter notice would flicker.
+/// CarGuo's iOS-Simulator-Camera-Extend also gives a sink 2 s without an
+/// acknowledgement; Unity Capture's receiver gives a sender 1 s; OBS's
+/// macOS camera does not look at a full queue at all. Garim's clock starts
+/// at the first refusal the window sees, later than the driver's judge, so
+/// that with a counted reader the driver's "another feeder" judgement comes
+/// first.
+pub const REFUSED_AFTER: Duration = Duration::from_secs(2);
+
+/// When the window first saw the current run of refused sends
+/// ([`Status::refused_runs`], [`Status::refused_in_run`]) and when it last
+/// saw that run grow. Fed on every pass, drawn or not; holds the time it is
+/// given and reads no clock. Meant as one clock per
+/// [`crate::pipeline::Pipeline`]. It starts again only when the counts say
+/// that a new run began: `refused_runs` changed (a run ended and another
+/// began between two passes, whatever its length now) or `refused_in_run`
+/// went down. A gap between passes does not start it again, since the counts
+/// prove the run unbroken across it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RefusedClock {
+    run: Option<RefusedRun>,
+}
+
+/// The counts last seen, when the run was first seen and when it last grew.
+#[derive(Clone, Copy, Debug)]
+struct RefusedRun {
+    runs: u64,
+    in_run: u64,
+    first_seen: Instant,
+    last_grew: Instant,
+}
+
+impl RefusedClock {
+    /// Records the counts as seen at `now` and returns
+    /// [`Facts::refused_long`]: a run is under way, it was first seen more
+    /// than [`REFUSED_AFTER`] ago, and it grew within [`STALE_AFTER`] (a run
+    /// that stopped growing is a loop that stopped sending, not a driver
+    /// that refuses). A `now` earlier than an instant already seen counts as
+    /// that instant.
+    pub fn seen(&mut self, refused_runs: u64, refused_in_run: u64, now: Instant) -> bool {
+        let run = match self.run {
+            Some(run) if run.runs == refused_runs && refused_in_run >= run.in_run => RefusedRun {
+                in_run: refused_in_run,
+                last_grew: if refused_in_run > run.in_run {
+                    now
+                } else {
+                    run.last_grew
+                },
+                ..run
+            },
+            _ => RefusedRun {
+                runs: refused_runs,
+                in_run: refused_in_run,
+                first_seen: now,
+                last_grew: now,
+            },
+        };
+        self.run = Some(run);
+        refused_in_run > 0
+            && now.saturating_duration_since(run.first_seen) > REFUSED_AFTER
+            && now.saturating_duration_since(run.last_grew) <= STALE_AFTER
+    }
+}
+
 /// How long the picture must have stood or been blurred under the mask
 /// style, with gaps shorter than [`MASK_NOTE_HIDE_DELAY`] merged, before
 /// [`Row::FaceCovered`] carries its strip. A 0.3 s still is ordinary under
@@ -1563,6 +1670,7 @@ mod tests {
             inference_failed: false,
             start_failed: false,
             transport_start_failed: false,
+            refused_long: false,
             normal_camera_in_use: false,
             garim_camera_app: Some(app("Zoom")),
             normal_camera_app: None,
@@ -2465,6 +2573,8 @@ mod tests {
                 neutral_at: 0,
                 neutral_causes: NeutralCounts::ZERO,
                 not_sent: 3,
+                refused_runs: 0,
+                refused_in_run: 0,
                 dropped_pairs: 0,
                 capture_timeouts: 0,
                 late: 0,
@@ -2680,6 +2790,8 @@ mod tests {
                 neutral_at: 0,
                 neutral_causes: NeutralCounts::ZERO,
                 not_sent: 0,
+                refused_runs: 0,
+                refused_in_run: 0,
                 dropped_pairs: 0,
                 capture_timeouts: 0,
                 late: 0,
@@ -3557,6 +3669,7 @@ mod tests {
                 inference_failed: pick(&[false, true], &mut i),
                 start_failed: pick(&[false, true], &mut i),
                 transport_start_failed: pick(&[false, true], &mut i),
+                refused_long: false,
                 normal_camera_in_use: pick(&[false, true], &mut i),
                 garim_camera_app,
                 normal_camera_app,
@@ -4810,6 +4923,7 @@ mod tests {
                 inference_failed: false,
                 start_failed: pick(&[false, true], &mut i),
                 transport_start_failed: session == SessionState::NotFeeding,
+                refused_long: false,
                 normal_camera_in_use: pick(&[false, true], &mut i),
                 garim_camera_app: None,
                 normal_camera_app: None,
@@ -4849,7 +4963,7 @@ mod tests {
         } else if f.capture_error == Some(CaptureErrorKind::Permission) {
             Some(Row::CameraPermissionOff)
         } else if f.picture.is_none() && f.composed == Some(AS_IS) && reaches_rule_16(f) {
-            // Rule 16: no picture on screen, the last composed frame as is.
+            // Rule 17: no picture on screen, the last composed frame as is.
             Some(Row::BareFaceShownHere)
         } else {
             None
@@ -5214,6 +5328,8 @@ mod tests {
             neutral_at: 0,
             neutral_causes: NeutralCounts::ZERO,
             not_sent: 0,
+            refused_runs: 0,
+            refused_in_run: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,
             late: 0,
@@ -5304,6 +5420,180 @@ mod tests {
         // A new loop counts from zero again.
         assert_eq!(clock.seen(1, start + OVER + OVER), Duration::ZERO);
         assert_eq!(clock.seen(1, start + OVER + OVER + OVER), OVER);
+    }
+
+    // The refusal clock and its rule (rule 16).
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn the_refused_clock_restarts_on_a_new_run_and_not_on_a_gap() {
+        let start = Instant::now();
+        let mut clock = RefusedClock::default();
+        assert!(!clock.seen(1, 1, start));
+        assert!(clock.seen(1, 30, start + ms(2500)));
+        // Minutes between two feeds of one unbroken run: no restart.
+        assert!(clock.seen(1, 9000, start + Duration::from_secs(300)));
+        let later = start + Duration::from_secs(301);
+        assert!(!clock.seen(2, 1, later), "a new run restarted it");
+        assert!(clock.seen(2, 50, later + ms(2500)));
+        assert!(!clock.seen(2, 3, later + ms(3000)), "a shorter run is new");
+    }
+
+    /// Two seconds of refusals, then none for 1.5 s: the loop stopped
+    /// sending, which the driver did not refuse.
+    #[test]
+    fn a_run_that_stopped_is_not_a_refusal() {
+        let start = Instant::now();
+        let mut clock = RefusedClock::default();
+        clock.seen(1, 1, start);
+        clock.seen(1, 5, start + ms(1000));
+        assert!(!clock.seen(1, 5, start + ms(2500)));
+        assert!(clock.seen(1, 6, start + ms(3000)), "growing again");
+    }
+
+    #[test]
+    fn refusals_under_two_seconds_change_nothing() {
+        let start = Instant::now();
+        let mut clock = RefusedClock::default();
+        for millis in (0..=2000).step_by(100) {
+            assert!(!clock.seen(1, millis + 1, start + ms(millis)), "{millis}");
+        }
+        assert!(clock.seen(1, 2002, start + ms(2001)));
+    }
+
+    /// The counts of the second feed are no lower than the first's, so only
+    /// the run counter tells that the run broke between the two.
+    #[test]
+    fn a_run_that_breaks_and_regrows_between_two_feeds_is_a_new_run() {
+        let start = Instant::now();
+        let mut clock = RefusedClock::default();
+        clock.seen(1, 10, start);
+        clock.seen(1, 20, start + ms(1500));
+        assert!(!clock.seen(2, 25, start + ms(2500)));
+        assert!(!clock.seen(2, 40, start + ms(4400)));
+        assert!(clock.seen(2, 45, start + ms(4600)));
+    }
+
+    fn refused(facts: Facts) -> Facts {
+        Facts {
+            refused_long: true,
+            ..facts
+        }
+    }
+
+    /// An unknown count, a counted reader with no other feeder named, and a
+    /// reader the keeper still waits for.
+    #[test]
+    fn refusals_for_two_seconds_read_not_connected_when_a_reader_may_hold() {
+        for (readers, reader_lately) in [
+            (Readers::Unknown, false),
+            (Readers::Reading, false),
+            (Readers::NoReader, true),
+        ] {
+            let input = refused(Facts {
+                readers,
+                reader_lately,
+                ..facts()
+            });
+            assert_eq!(window_row(&input), Row::NotFeeding, "{readers:?}");
+            let badge = Message::plain("state-badge-not-connected");
+            assert_eq!(view(&input).badge, badge, "{readers:?}");
+        }
+    }
+
+    #[test]
+    fn not_owner_keeps_its_row_over_refusals() {
+        for readers in [Readers::Reading, Readers::Unknown] {
+            let input = refused(Facts {
+                session: SessionState::NotOwner,
+                readers,
+                ..facts()
+            });
+            assert_eq!(window_row(&input), Row::OtherFeeder, "{readers:?}");
+        }
+    }
+
+    #[test]
+    fn the_camera_and_inference_rows_win_over_refusals() {
+        let cases = [
+            (reopen(false), Row::CameraCannotOpen),
+            (reopen(true), Row::Starting),
+            (
+                Facts {
+                    chosen_camera_not_found: true,
+                    ..camera_unavailable()
+                },
+                Row::ChosenCameraAbsent,
+            ),
+            (
+                Facts {
+                    inference_failed: true,
+                    ..facts()
+                },
+                Row::InferenceUnavailable,
+            ),
+        ];
+        for (input, row) in cases {
+            assert_ne!(input.readers, Readers::NoReader);
+            assert_eq!(window_row(&refused(input)), row);
+        }
+    }
+
+    #[test]
+    fn refusals_with_no_reader_change_nothing() {
+        let input = refused(Facts {
+            readers: Readers::NoReader,
+            reader_lately: false,
+            ..facts()
+        });
+        assert_eq!(window_row(&input), Row::FaceCovered);
+    }
+
+    #[test]
+    fn the_bare_face_driver_absent_not_started_and_held_rows_win_over_refusals() {
+        let cases = [
+            (
+                Facts {
+                    published: Some(AS_IS),
+                    ..facts()
+                },
+                Row::BareFaceSent,
+            ),
+            (
+                Facts {
+                    picture: Some(AS_IS),
+                    readers: Readers::Unknown,
+                    ..facts()
+                },
+                Row::BareFaceShownHere,
+            ),
+            (
+                Facts {
+                    session: SessionState::DriverAbsent,
+                    ..facts()
+                },
+                Row::GarimCameraMissing,
+            ),
+            (
+                Facts {
+                    session: SessionState::NotStarted,
+                    ..facts()
+                },
+                Row::Starting,
+            ),
+        ];
+        for (input, row) in cases {
+            assert_eq!(window_row(&refused(input)), row);
+        }
+        let absent = refused(Facts {
+            session: SessionState::DriverAbsent,
+            readers: Readers::Unknown,
+            ..facts()
+        });
+        assert_eq!(window_row(&held(absent, true)), Row::FaceCovered, "held");
     }
 
     // The mask note's strip clock.
