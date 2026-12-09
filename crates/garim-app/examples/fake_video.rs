@@ -13,10 +13,14 @@
 //! follows the system. `--setup <screen>` starts the window on one setup
 //! screen (the screens are macOS's; on other systems the example draws
 //! them all the same), its seams built from fakes fixed in that state: `access`
-//! (camera access waits for the system's answer), `checking` (the camera
+//! (the camera access step: camera access waits for the system's answer,
+//! with Garim Camera already set up and listed, so it reads "Step 2 of
+//! 2"), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
 //! `restart-garim`, `restart-mac`, `move` (not run from
-//! `/Applications`), `blocked` (a policy forbids it) and `failed`. No
+//! `/Applications`), `blocked` (a policy forbids it), `failed`, `finding`
+//! (the extension came into place and Garim is finding the camera) and
+//! `unreadable` (the extension's state could not be read). No
 //! loop runs behind a setup screen, so the picture stands still. A click
 //! there changes no state: the fakes count a request and stay as they
 //! are; "Open System Settings" opens the real pane; "Quit Garim" quits
@@ -76,7 +80,7 @@ use support::{Feed, FeedSource, Setup, moving_face, one, script};
 const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji] \
-    [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed] \
+    [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed]";
 
 /// The newer release `--update newer` answers with.
@@ -130,6 +134,8 @@ enum Screen {
     Move,
     Blocked,
     Failed,
+    Finding,
+    Unreadable,
 }
 
 /// The command line, checked.
@@ -214,17 +220,20 @@ fn screen_named(name: &str) -> Option<Screen> {
         "move" => Screen::Move,
         "blocked" => Screen::Blocked,
         "failed" => Screen::Failed,
+        "finding" => Screen::Finding,
+        "unreadable" => Screen::Unreadable,
         _ => return None,
     })
 }
 
 /// The state and listing the fake driver setup is fixed in for `screen`;
-/// `None` leaves the fake as made (`Unknown`, launch step not ended), which
-/// the window draws as "checking", and which the camera access screen
-/// never reads.
+/// `None` leaves the fake as made (`Unknown`, not looked for yet, the
+/// camera system free to open), which the window draws as "checking". The camera access screen comes only
+/// once Garim Camera is set up and listed.
 fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
     let state = match screen {
-        Screen::Access | Screen::Checking => return None,
+        Screen::Access => return Some((DriverSetup::Approved, Some(true))),
+        Screen::Checking => return None,
         Screen::Install => DriverSetup::NotRequested,
         Screen::SwitchOn => DriverSetup::AwaitingApproval,
         Screen::RestartGarim => DriverSetup::ApprovedNotVisible,
@@ -232,6 +241,8 @@ fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
         Screen::Move => DriverSetup::Failed(SetupFailure::NotInstalledBundle),
         Screen::Blocked => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
         Screen::Failed => DriverSetup::Failed(SetupFailure::Other),
+        Screen::Finding => DriverSetup::Finding,
+        Screen::Unreadable => DriverSetup::Failed(SetupFailure::StateUnreadable),
     };
     Some((state, Some(false)))
 }
@@ -399,12 +410,18 @@ mod tests {
             ("move", Screen::Move),
             ("blocked", Screen::Blocked),
             ("failed", Screen::Failed),
+            ("finding", Screen::Finding),
+            ("unreadable", Screen::Unreadable),
         ];
         let mut states = Vec::new();
         for (name, screen) in names {
             assert_eq!(parsed(&["--setup", name]).unwrap().setup, Some(screen));
             match screen {
-                Screen::Access | Screen::Checking => {
+                Screen::Access => {
+                    let done = Some((DriverSetup::Approved, Some(true)));
+                    assert_eq!(driver_state(screen), done, "{name}");
+                }
+                Screen::Checking => {
                     assert_eq!(driver_state(screen), None, "{name}");
                 }
                 _ => {
@@ -415,7 +432,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(states.len(), 7);
+        assert_eq!(states.len(), 9);
     }
 
     #[test]

@@ -23,7 +23,7 @@ setup-progress-2 = 2단계 중 2단계
 # draft (FR-3): not yet confirmed by the maintainer
 setup-checking = Garim Camera를 확인하고 있어요
 
-# Step 2 (macOS): one headline and sentence per screen; where the path in
+# The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-install-title = Garim Camera를 설치해 주세요
@@ -63,3 +63,11 @@ setup-failed-title = Garim Camera를 설치하지 못했어요
 setup-failed-body = 다시 시도해도 안 되면 가림을 다시 설치해 주세요.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-try-again = 다시 시도
+# draft (FR-3): not yet confirmed by the maintainer
+setup-finding-title = Garim Camera를 찾고 있어요
+# draft (FR-3): not yet confirmed by the maintainer
+setup-finding-body = Garim Camera가 켜졌어요. 가림이 찾을 때까지 잠시만 기다려 주세요.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-unreadable-title = Garim Camera의 상태를 확인하지 못했어요
+# draft (FR-3): not yet confirmed by the maintainer
+setup-unreadable-body = 잠시 뒤에 다시 시도해 주세요.

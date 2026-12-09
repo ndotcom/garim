@@ -64,31 +64,40 @@
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
 //!   from three places (About's rows in [`App::draw_sub`], the permission
-//!   panel's 카메라 설정 열기 in [`App::draw`], step 2's 시스템 설정 열기
+//!   panel's 카메라 설정 열기 in [`App::draw`], the Garim Camera step's 시스템 설정 열기
 //!   in [`App::draw_setup`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
 //!   stored only by its confirmation's 그대로 보여주기 button. Every other
 //!   way the confirmation closes (its other button, Escape, the backdrop,
 //!   hiding the window, the window losing focus, leaving Settings, the
 //!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
-//! - While camera access reads pending, the main screen shows the setup
-//!   step ([`view_model::setup_step`]) in place of the preview and the
-//!   controls. Towards the keeper such a pass is a hidden window's, as
-//!   Settings' is: no loop is asked for and nothing is started; the step's
-//!   button only asks the system ([`CameraAccess`]). The status is read on
-//!   the first pass, on the pass after the access's wake, right after the
-//!   step's own request, and, after a wake whose read still says pending,
-//!   on each pass until it is decided; never otherwise. The tray reads
-//!   "setup needed" while the step is, or would be, shown.
-//! - Once access is granted, the camera driver's facts choose the checking
-//!   frame or a screen of step 2 the same way ([`view_model::setup_step`]):
-//!   they are read once per pass at the start of `logic`, drawn or not,
-//!   and kept for the pass. No such pass asks for a loop. While the
-//!   driver is unsettled after its first look the main view holds the
-//!   "Garim Camera missing" row back through one function,
+//! - The camera driver's facts choose the checking frame or a screen of
+//!   the Garim Camera step (step 1) in place of the preview and the
+//!   controls ([`view_model::setup_step`]), whatever the camera access:
+//!   Garim Camera is set up first. They are read once per pass at the
+//!   start of `logic`, drawn or not, in one snapshot, and kept for the
+//!   pass. While the driver holds the camera system back (`may_open`
+//!   false) no look for the camera is coming and nothing may start: the
+//!   state's own screen, or checking, is shown with no clock running, and
+//!   the driver is asked to read the extension's state again every
+//!   [`REREAD_EVERY`] while that frame shows. While the driver is
+//!   unsettled after its first look and access is granted, the main view
+//!   holds the "Garim Camera missing" row back through one function,
 //!   [`view_model::held`], on the drawn pass ([`Preview::set_hold`]) and
 //!   on the unseen facts alike ([`App::unseen`]); past [`UNSETTLED_LIMIT`]
-//!   nothing is held back and no checking frame is shown.
+//!   ([`FINDING_LIMIT`] for the finding frame) nothing is held back and no
+//!   checking or finding frame is shown.
+//! - Once no Garim Camera step remains and camera access reads pending,
+//!   the main screen shows the camera access step (step 2) the same way;
+//!   a refused access shows the main view and its permission panel. The
+//!   access step's button only asks the system ([`CameraAccess`]). The
+//!   status is read on the first pass, on the pass after the access's
+//!   wake, right after the step's own request, and, after a wake whose
+//!   read still says pending, on each pass until it is decided; never
+//!   otherwise. Towards the keeper a pass of any setup step is a hidden
+//!   window's, as Settings' is: no loop is asked for and nothing is
+//!   started. The tray reads "setup needed" while a step other than
+//!   checking and the finding frame is, or would be, shown.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -99,7 +108,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
-use garim_vcam::DriverSetupHandle;
+use garim_vcam::{DriverSetup, DriverSetupHandle};
 
 use crate::i18n::Strings;
 use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
@@ -167,21 +176,48 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 /// The longest the window waits for the camera driver's facts to settle
 /// (ui-spec 4.1: the checking frame, and the "Garim Camera missing" row
-/// held back), counted from the first pass that finds them unsettled once
-/// the driver's launch step has ended (that step is bounded by the driver
-/// itself, at 11 s, before this clock starts). Derived from the driver's
-/// own bounds on macOS (`garim-vcam`'s camera-extension setup): one read
-/// of the extension's state is bounded at 5 s, a request's first answer is
+/// held back), counted from the first pass that finds them unsettled while
+/// the driver lets the camera system open. Before then no look for the
+/// camera is coming and nothing may start, so the clock does not run: the
+/// state's own screen, or checking, stays for as long as the gate is held
+/// (the driver bounds that itself). Derived from the driver's own bounds
+/// on macOS (`garim-vcam`'s camera-extension setup): one read of the
+/// extension's state is bounded at 5 s, a request's first answer is
 /// capped at 5 s, and a switched-on copy seen unlisted settles for 15 s,
 /// 25 s together; the reader watch's first look comes within its own
 /// interval after it is followed. 30 s leaves a margin. Past it the main
 /// view takes over and its start says what it finds; a settle whose
 /// re-reads keep failing stays unknown for as long as they fail, and a
-/// later answer of the driver can still bring step 2 back.
+/// later answer of the driver can still bring the Garim Camera step back.
+/// The finding frame has its own limit, [`FINDING_LIMIT`].
 const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
 
+/// The longest the window shows the finding frame (the driver's
+/// `Finding`) before the main view takes over, counted from the pass that
+/// first finds the state `Finding`. The longest ordinary wait for the
+/// camera to be listed after the extension came into place is twice the
+/// driver's settle (`SETTLE`, 15 s; the confirm timer of a completed
+/// request uses the same), plus the reader watch's look interval
+/// (`BACKSTOP`, 5 s), plus one read's bound (`READ_BOUND`, 5 s): 40 s;
+/// 45 s leaves a margin. The driver bounds `Finding` itself at 30 s, so
+/// this is the second line, for a driver whose reads all fail or whose
+/// watch never looks.
+const FINDING_LIMIT: Duration = Duration::from_secs(45);
+
+/// How often the window asks the driver to read the extension's state
+/// again while the camera system may not open and the main screen shows
+/// a setup frame. The same spacing as the driver's own retry of a failed
+/// read (its read's bound), so one number says how stale the guide can
+/// be. The common path does not wait for it: coming back from System
+/// Settings re-reads at once ([`App::refresh_on_show`]), and on macOS 15.1
+/// and later the system tells the driver of a change; this is for a window
+/// that stays visible without the focus. LemurCam re-reads every 2.5 s
+/// while its setup window is open (`SetupView.swift` at 575040b3).
+const REREAD_EVERY: Duration = Duration::from_secs(5);
+
 /// How long after the user's install or try-again the window may still
-/// open System Settings by itself when step 2 turns to "approval awaited"
+/// open System Settings by itself when the Garim Camera step turns to
+/// "approval awaited"
 /// (ui-spec 4.1). The driver answers a request within its 5 s cap, and the
 /// read of the extension's state that shows that answer is bounded at 5 s
 /// (`garim-vcam`'s camera-extension setup): 10 s together. A change to
@@ -275,7 +311,7 @@ impl CameraAccess {
 /// atomic loads and a short lock; a request and a refresh are queued).
 pub struct DriverSetupSeam {
     /// The driver's facts now: its state, whether its camera is listed,
-    /// whether its launch step has ended.
+    /// whether the camera system may open; one snapshot.
     pub(crate) facts: Box<dyn Fn() -> DriverFacts>,
     /// The user's button: one activation request.
     pub(crate) request: Box<dyn Fn()>,
@@ -301,10 +337,13 @@ impl DriverSetupSeam {
     pub fn of(handle: DriverSetupHandle) -> DriverSetupSeam {
         let (asker, refresher, waker) = (handle.clone(), handle.clone(), handle.clone());
         DriverSetupSeam {
-            facts: Box::new(move || DriverFacts {
-                state: handle.state(),
-                listed: handle.camera_listed(),
-                launch_step_ended: handle.launch_step_ended(),
+            facts: Box::new(move || {
+                let snapshot = handle.snapshot();
+                DriverFacts {
+                    state: snapshot.state,
+                    listed: snapshot.listed,
+                    may_open: snapshot.may_open,
+                }
             }),
             request: Box::new(move || asker.request()),
             refresh: Box::new(move || refresher.refresh()),
@@ -949,27 +988,37 @@ struct App {
     /// The driver's facts as read at the start of this pass's `logic`
     /// ([`App::read_driver`]), kept for the pass so `logic` and `ui` agree.
     driver_now: DriverFacts,
-    /// The previous pass showed a setup kind (step 1, checking or step 2):
+    /// The previous pass showed a setup kind (a Garim Camera screen,
+    /// checking or the camera access step):
     /// [`view_model::setup_step`]'s `after_step`.
     after_step: bool,
     /// Since when the driver's facts have been unsettled
-    /// ([`view_model::driver_unsettled`]), counted only once its launch
-    /// step has ended; `None` while they are settled.
+    /// ([`view_model::driver_unsettled`]), counted only while the camera
+    /// system may open, and again from the pass that enters or leaves
+    /// `Finding`; `None` while they are settled or the gate is held.
     unsettled_since: Option<Instant>,
-    /// They have been unsettled for longer than [`UNSETTLED_LIMIT`]; stays
-    /// set until they settle.
+    /// They have been unsettled for longer than [`UNSETTLED_LIMIT`] (for
+    /// `Finding`, [`FINDING_LIMIT`]); stays set until they settle, the gate
+    /// is held, or the state enters or leaves `Finding`.
     unsettled_long: bool,
-    /// The last drawn main-screen pass drew the checking frame or step 2.
+    /// Since when the main screen has shown a setup frame under a held
+    /// gate with the window not hidden: the start of the current
+    /// [`REREAD_EVERY`] ([`App::reread_under_a_held_gate`]).
+    reread_since: Option<Instant>,
+    /// The last drawn main-screen pass drew the checking frame or the Garim
+    /// Camera step.
     driver_shown: bool,
     /// The window's focus as this pass's `logic` read it (`None`: the
     /// system cannot tell).
     focused_now: Option<bool>,
-    /// Some pass since the last drawn pass of checking or step 2 read the
+    /// Some pass since the last drawn pass of checking or the Garim Camera
+    /// step read the
     /// window without focus, or could not tell: a drawn pass of those that
     /// reads it focused has regained it.
     focus_lost: bool,
     /// When Install or Try again asked the system to install Garim Camera:
-    /// the switch's pane in System Settings is opened once step 2 shows
+    /// the switch's pane in System Settings is opened once the Garim Camera
+    /// step shows
     /// that approval is awaited, within [`OPEN_AFTER_REQUEST_LIMIT`] of it
     /// (ui-spec 4.1).
     open_after_request: Option<Instant>,
@@ -996,6 +1045,11 @@ struct App {
 struct Cameras {
     list: Option<Arc<CameraList>>,
     seen: u64,
+    /// The listing count when the camera system could first open; `None`
+    /// before then. A listing made while it was held back lists none of
+    /// the system's cameras, and a chosen camera would read "not
+    /// connected" from it, so only one made since counts.
+    listed_at_open: Option<u64>,
 }
 
 impl Cameras {
@@ -1008,10 +1062,30 @@ impl Cameras {
         }
     }
 
+    /// The camera system may open from now on, `listed` listings in: the
+    /// list read so far is dropped, and only a later listing is read.
+    fn open_at(&mut self, listed: u64) {
+        self.listed_at_open = Some(listed);
+        self.list = None;
+        self.seen = listed;
+    }
+
+    /// Whether a listing was made since the camera system could open, by
+    /// the count `listed`.
+    fn listed_since_open(&self, listed: u64) -> bool {
+        self.listed_at_open.is_some_and(|at| listed > at)
+    }
+
     /// Whether Settings shows its camera group for `stored`
-    /// ([`view_model::camera_group`]).
+    /// ([`view_model::camera_group`]): never before the camera system
+    /// could open (nothing can be chosen before it may start).
     fn group_shown(&self, stored: &CameraChoice) -> bool {
-        view_model::camera_group(self.list.as_deref(), self.seen > 0, stored)
+        self.listed_at_open.is_some()
+            && view_model::camera_group(
+                self.list.as_deref(),
+                self.listed_since_open(self.seen),
+                stored,
+            )
     }
 }
 
@@ -1063,6 +1137,7 @@ impl App {
             after_step: false,
             unsettled_since: None,
             unsettled_long: false,
+            reread_since: None,
             driver_shown: false,
             focused_now: None,
             focus_lost: false,
@@ -1215,6 +1290,7 @@ impl App {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
         self.read_setup(now);
+        self.reread_under_a_held_gate(now);
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -1314,25 +1390,74 @@ impl App {
     }
 
     /// Reads the driver's facts at `now`, once per pass, at the start of
-    /// `logic` (two atomic loads and a short lock; never blocks or
-    /// prompts), and moves the unsettled clock: it starts on the first
-    /// pass that finds the facts unsettled once the launch step has ended,
-    /// and stops when they settle. When the launch step is seen to end
-    /// while Settings is shown, the cameras are listed once more: a list
-    /// asked before then found the camera system held back.
+    /// `logic` (one snapshot; on macOS before the gate opens a few loads
+    /// and a clock read; never blocks or prompts), and moves the unsettled
+    /// clock: it runs only while the camera system may open (under a held
+    /// gate nothing may start and no look is coming, so it is cleared),
+    /// starts again when the state enters or leaves `Finding`, and stops
+    /// when the facts settle. Its limit is [`FINDING_LIMIT`] for `Finding`,
+    /// [`UNSETTLED_LIMIT`] otherwise. The first pass that may open marks
+    /// the listing count ([`App::mark_the_open`]).
     fn read_driver(&mut self, now: Instant) {
-        let ended_before = self.driver_now.launch_step_ended;
+        let before = self.driver_now;
         let facts = (self.driver.facts)();
         self.driver_now = facts;
-        if !view_model::driver_unsettled(facts) {
+        let finding = |facts: DriverFacts| facts.state == DriverSetup::Finding;
+        let unsettled = view_model::driver_unsettled(facts);
+        if !unsettled || !facts.may_open || finding(before) != finding(facts) {
             self.unsettled_since = None;
             self.unsettled_long = false;
-        } else if facts.launch_step_ended {
-            let since = *self.unsettled_since.get_or_insert(now);
-            self.unsettled_long |= now.saturating_duration_since(since) > UNSETTLED_LIMIT;
         }
-        if !ended_before && facts.launch_step_ended && self.screen == Screen::Settings {
+        if unsettled && facts.may_open {
+            let limit = if finding(facts) {
+                FINDING_LIMIT
+            } else {
+                UNSETTLED_LIMIT
+            };
+            let since = *self.unsettled_since.get_or_insert(now);
+            self.unsettled_long |= now.saturating_duration_since(since) > limit;
+        }
+        if self.cameras.listed_at_open.is_none() && facts.may_open {
+            self.mark_the_open(before.may_open);
+        }
+    }
+
+    /// The first pass on which the camera system may open. Where it was
+    /// open from the first pass (Windows, Linux, an installed Mac) no
+    /// listing can have been made under a held gate, and every listing
+    /// counts. Where this pass sees the gate open after a held one, the
+    /// keeper's listing count is marked, the list read so far is dropped,
+    /// and, with Settings shown, a new list is asked: one asked before
+    /// found the camera system held back.
+    fn mark_the_open(&mut self, open_before: bool) {
+        if open_before {
+            self.cameras.listed_at_open = Some(0);
+            return;
+        }
+        self.cameras.open_at(self.keeper.view().cameras_listed);
+        if self.screen == Screen::Settings {
             self.keeper.list_cameras();
+        }
+    }
+
+    /// Asks the driver to read the extension's state again every
+    /// [`REREAD_EVERY`] at `now` while the window is not hidden, the main
+    /// screen shows a setup frame and the camera system may not open
+    /// (nothing else re-reads then while the window keeps no focus);
+    /// otherwise the spacing starts again.
+    fn reread_under_a_held_gate(&mut self, now: Instant) {
+        let waiting = !self.hidden
+            && self.screen == Screen::Main
+            && !self.driver_now.may_open
+            && self.setup().is_some();
+        if !waiting {
+            self.reread_since = None;
+            return;
+        }
+        let since = *self.reread_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= REREAD_EVERY {
+            (self.driver.refresh)();
+            self.reread_since = Some(now);
         }
     }
 
@@ -1416,7 +1541,7 @@ impl App {
     /// such pass after a main view ends the window's demand, no pass runs
     /// [`Preview::pass`], and the tray is told the unseen facts with the
     /// window asking for no loop. The driver is asked for a new read on
-    /// the first pass of checking or step 2 and on a regained focus
+    /// the first pass of checking or the Garim Camera step and on a regained focus
     /// ([`App::refresh_on_show`]). The step's button acts as
     /// [`App::take_step_button`] says, and a remembered "open System
     /// Settings" is acted on ([`App::open_when_approval_is_awaited`]),
@@ -1453,8 +1578,9 @@ impl App {
     }
 
     /// Asks the driver for a new read of the extension's state when this
-    /// drawn pass of `step` is the first to show checking or step 2 (from
-    /// the main view or step 1), or when it finds the window focused after
+    /// drawn pass of `step` is the first to show checking or the Garim
+    /// Camera step (from the main view or the camera access step), or when
+    /// it finds the window focused after
     /// some pass since the last such drawn pass, drawn or logic-only, found
     /// it unfocused or could not tell (the user may come back from System
     /// Settings). A hidden window and a logic-only pass never come here.
@@ -1469,12 +1595,13 @@ impl App {
         }
     }
 
-    /// The step's button was pressed at `now` on `step`: step 1 asks for
-    /// camera access and reads the status at once, so an answer given
+    /// The step's button was pressed at `now` on `step`: the camera access
+    /// step asks for camera access and reads the status at once, so an answer given
     /// inside the request, which wakes nobody, is seen; install and try
     /// again ask the driver to install Garim Camera and remember to open
     /// System Settings once approval is awaited; still off opens the
-    /// switch's pane; restart Garim and move to Applications quit as the
+    /// switch's pane; the unreadable screen's try again asks the driver
+    /// only for a new read of the extension's state; restart Garim and move to Applications quit as the
     /// tray's Quit does (refused only while an application is known to
     /// read Garim Camera).
     fn take_step_button(&mut self, ctx: &egui::Context, step: SetupStep, now: Instant) {
@@ -1490,11 +1617,14 @@ impl App {
             SetupStep::Driver(DriverStep::SwitchOn) => {
                 (self.open)(Address::CameraExtensionSettings);
             }
+            SetupStep::Driver(DriverStep::Unreadable) => (self.driver.refresh)(),
             SetupStep::Driver(DriverStep::RestartGarim | DriverStep::MoveToApplications) => {
                 self.quit_from_tray(ctx, now);
             }
             SetupStep::Checking
-            | SetupStep::Driver(DriverStep::RestartMac | DriverStep::Blocked) => {}
+            | SetupStep::Driver(
+                DriverStep::RestartMac | DriverStep::Blocked | DriverStep::Finding,
+            ) => {}
         }
     }
 
@@ -1864,9 +1994,11 @@ impl App {
         }
         // A start that has just failed may be a chosen camera's, or a
         // format the camera group could help with: a list is asked once,
-        // and only while none was made (the keeper lists again by itself
-        // on a camera's arrival after the first).
-        if facts.start_failed && !self.start_failed_seen && facts.cameras_listed == 0 {
+        // and only while none was made since the camera system could open
+        // (the keeper lists again by itself on a camera's arrival after
+        // the first).
+        let listed = self.cameras.listed_since_open(facts.cameras_listed);
+        if facts.start_failed && !self.start_failed_seen && !listed {
             self.keeper.list_cameras();
         }
         self.start_failed_seen = facts.start_failed;

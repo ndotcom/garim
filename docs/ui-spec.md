@@ -63,6 +63,11 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
 | Hollow mask | 쉬는 중 / Resting | No application reads Garim Camera. It is the tray's word: the tray says what is sent to others. The camera may be on for the window's own preview (entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) |
 
+While the setup guide's checking frame stands, shown or not, the tray
+reads 준비 중; on a setup step it reads 설정 필요. A launch with camera
+access not asked begins on the checking frame (the guide waits for Garim
+Camera's state first), so the tray reads 준비 중 for that moment.
+
 The running glyphs mean "frames are being sent for an application that
 reads Garim Camera, or that read it until a few seconds ago": with the
 window not shown the camera stops a moment after the last application
@@ -324,51 +329,63 @@ banner that pushes the layout down.
 
 ### 4.1 First run: two focused screens and one sentence, in the same window
 
-Until setup is done the window shows a setup view in steps 1 and 2,
-instead of the preview and the controls; step 3 is one sentence in the
+Until setup is done the window shows a setup view in steps 1 and 2
+(Garim Camera, then camera access), instead of the preview and the
+controls; step 3 is one sentence in the
 preview's strip (see the rules below).
 Each screen of steps 1 and 2 has, top to bottom: a progress bar, the
 step label ("1단계", "2단계"), one headline, one sentence, one visual
 (in 0.1.0 the mask glyph, on every screen of both steps),
 and one full-width button at the bottom in the accent colour (two of
-step 2's screens have no button, see the rules below). It is not a
+step 1's screens have no button, see the rules below). It is not a
 separate wizard: the
 view is computed at every launch from facts (camera permission, Garim
 Camera), so there is nothing to resume for steps 1 and 2; one value is
 stored for the end of step 3 (`guide = done`). The same view is the repair
 screen when Garim Camera goes missing later.
 
-The visual is meant to be an illustration only in step 1 (a bare face
-becoming a masked face), and in step 2 the thing the user has to operate:
-the System Settings switch. 0.1.0 draws neither; what it shows in their
+The visual is meant to be, in step 1, the thing the user has to
+operate: the System Settings switch; and an illustration only in step 2
+(a bare face becoming a masked face). 0.1.0 draws neither; what it shows in their
 place is in the rules below.
 
 | Step | Headline and sentence (ko / en) | Action |
 | --- | --- | --- |
-| 1 | "이제 마스크를 직접 쓰지 않아도 돼요" · "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "No need to put on a mask yourself" · "Allow camera access and Garim puts a mask on your face on screen." | 시작하기 / Get started (then the OS camera prompt) |
-| 2 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
+| 1 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
+| 2 | "이제 마스크를 직접 쓰지 않아도 돼요" · "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "No need to put on a mask yourself" · "Allow camera access and Garim puts a mask on your face on screen." | 시작하기 / Get started (then the OS camera prompt) |
 | 3 | No screen: one sentence in the preview's strip, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요" / "Choose Garim Camera in your meeting app's camera settings" (rules below) | the strip's close button |
 
 The rules of the setup view (entered by the coordinator on 2026-12-08
 under the maintainer's delegation; wording to be reviewed by them):
 
-- Step 1: while step 1 is shown Garim opens no camera; 시작하기 asks
-  the system for camera access (the system's prompt follows); no loop
-  starts and no camera opens until the setup view has left. A refused
-  access leaves the setup view for the main view, whose permission
-  panel says what to do. On macOS, until step 2 is built, step 1 is
-  shown without the progress bar and the step label.
-  Step 1 is shown only where camera access has not been asked yet; where
-  the system has no such question (Windows, Linux) or it was answered,
-  the view starts at the next step. On macOS "not asked yet" means that
+- Step 2, camera access: while step 2 is shown Garim opens no camera;
+  시작하기 asks the system for camera access (the system's prompt
+  follows); no loop starts and no camera opens until the setup view has
+  left. A refused access leaves the setup view for the main view, whose
+  permission panel says what to do.
+  Step 2 is shown only where camera access has not been asked yet and no
+  step of Garim Camera remains; where the system has no such question
+  (Windows, Linux) or it was answered, it is not shown. Camera access
+  that has not been asked never reaches the main view: when no step of
+  Garim Camera remains, step 2 is shown. On macOS "not asked yet" means that
   camera access read undetermined before this process's first start
   (macOS has one value for "never asked" and "asked, not answered"). A
   Garim with no window (started by an application that reads Garim
   Camera) starts its loop as always, whatever step the guide is at.
 - A refused camera permission keeps section 4's panel; the setup view
-  does not repeat it. Order: permission, then Garim Camera, then the
-  meeting app.
-- Step 2 on macOS follows the camera extension's state: not needed, not
+  does not repeat it. A refused access does not hide step 1: the
+  permission panel appears on the main view after it. Order: Garim
+  Camera, then camera permission, then the meeting app. A process that
+  has looked at the system's camera devices before the extension exists
+  for it does not gain Garim Camera until it is started again
+  (ADR-0012), so the guide brings the extension into place before
+  anything asks for the camera. (Order changed on 2026-12-09 after the
+  maintainer's first install on a second Mac; entered by the
+  coordinator under the maintainer's delegation; wording to be reviewed
+  by them.)
+- Step 1 on macOS is shown whatever the camera permission's state
+  (setting the extension up needs no camera access), and follows the
+  camera extension's state: not needed, not
   requested, waiting for approval, approved, or failed with a closed
   kind; further states are added as the macOS lane's design finds them
   (for instance "completes after the Mac restarts"). If macOS needs
@@ -376,15 +393,17 @@ under the maintainer's delegation; wording to be reviewed by them):
   offers Quit. 시스템 설정 열기 opens System Settings at the extension's
   switch through a local settings address; it is one of the closed list
   of addresses the app may open (ADR-0007), and no web address.
-- Step 2 is absent on Windows: the installer registers Garim Camera
+- Step 1 is absent on Windows: the installer registers Garim Camera
   (ADR-0009, ADR-0019, ADR-0021; section 10 item 6), and nothing in the
   app installs it. If Garim Camera is missing later the view says to
   install Garim again. The installer's finished page does not start
   Garim: first run on Windows begins when the user opens Garim from the
   Start menu (entered by the coordinator on 2026-12-08 under the
-  maintainer's delegation; wording to be reviewed by them). Step 2 is
+  maintainer's delegation; wording to be reviewed by them). Step 1 is
   absent on Linux with PipeWire too.
-  Without step 2 there is one screen and no progress bar.
+  Without step 1 the only possible setup screen is camera access, with
+  no progress bar; on Windows and Linux the system has no such question
+  today, so no setup view is shown.
 - Steps 1 and 2 are required and replace the preview and the controls;
   the top bar keeps Settings, Help and Close (the person stuck at a
   step is the one who needs Help; Back returns to the step, as from
@@ -412,11 +431,11 @@ under the maintainer's delegation; wording to be reviewed by them):
   application that reads while Garim's window is hidden is not seen, so
   the guide ends only with the window open.
 - The window itself asks for no loop while step 1 or 2 is shown (no
-  camera runs behind a view without a picture; in step 1 this keeps the
+  camera runs behind a view without a picture; in step 2 this keeps the
   system's prompt behind the button). An application that reads Garim
   Camera starts the loop as always.
-- In 0.1.0 step 1 shows the mask glyph large in place of the
-  illustration. Step 2 shows the same glyph on each of its screens, the
+- In 0.1.0 step 2 shows the mask glyph large in place of the
+  illustration. Step 1 shows the same glyph on each of its screens, the
   blocked and failed ones included, in the accent colour (maintainer,
   2026-12-08), and the path to the switch in words (fixed sentences per
   macOS version) in place of a drawn picture. The glyph is the tray's
@@ -430,7 +449,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
   Garim Camera"), no button, and no camera. If nothing settles within
   30 seconds after the host's launch step, the main view takes over and
-  says what its start finds. After the first answer an unsettled state
+  says what its start finds; when the wait runs out and camera access
+  has not been asked, step 2 is shown, with no progress bar (the old
+  order, as the fallback of a state that never settles). After the first answer an unsettled state
   keeps the main view and holds the "Garim Camera missing" row back:
   the window keeps the row and the picture it would show with the
   camera present, without the first-run sentence, so a moment in which
@@ -441,7 +462,7 @@ under the maintainer's delegation; wording to be reviewed by them):
   restarted), the window stays on the checking frame and starts no
   loop, so the camera does not come on and then get taken away. A
   window that was showing its preview keeps it.
-- Step 2's screens follow the state the macOS lane's handle reports:
+- Step 1's screens follow the state the macOS lane's handle reports:
 
   | When | Headline · sentence (ko) | Button |
   | --- | --- | --- |
@@ -467,8 +488,13 @@ under the maintainer's delegation; wording to be reviewed by them):
   when no extension is installed yet.
 - The progress bar has two segments, one per step, the reached ones in
   the brand orange (the design system's "step progress"); it shows on
-  steps 1 and 2 while the system has the driver step and Garim Camera
-  is not listed.
+  step 1 while the system has the driver step and Garim Camera is not
+  listed, and on step 2 as 2 of 2 (both segments reached) only when the
+  system has the driver step and Garim Camera is listed; otherwise step
+  2 shows none (the wait for Garim Camera's state ran out; or the
+  extension reads approved and this process does not list the camera
+  yet: a later "reopen Garim" screen would read 1 of 2, and the bar
+  must not run backwards).
   (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
 - "Where do I choose?" comes with Help: its section on choosing the
   camera also says which camera to choose in a browser.

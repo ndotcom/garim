@@ -59,6 +59,10 @@ const BLOCKED_BODY_ID: &str = "setup-blocked-body";
 const FAILED_TITLE_ID: &str = "setup-failed-title";
 const FAILED_BODY_ID: &str = "setup-failed-body";
 const TRY_AGAIN_ID: &str = "setup-try-again";
+const FINDING_TITLE_ID: &str = "setup-finding-title";
+const FINDING_BODY_ID: &str = "setup-finding-body";
+const UNREADABLE_TITLE_ID: &str = "setup-unreadable-title";
+const UNREADABLE_BODY_ID: &str = "setup-unreadable-body";
 
 /// The identifiers of `setup.ftl`, in the files' order, for the tests that
 /// hold the files and the code to the same list.
@@ -91,6 +95,10 @@ pub(crate) const SETUP_IDS: &[&str] = &[
     FAILED_TITLE_ID,
     FAILED_BODY_ID,
     TRY_AGAIN_ID,
+    FINDING_TITLE_ID,
+    FINDING_BODY_ID,
+    UNREADABLE_TITLE_ID,
+    UNREADABLE_BODY_ID,
 ];
 
 /// What the user did in the step in one pass.
@@ -113,16 +121,18 @@ struct Content {
     title: Option<&'static str>,
     /// The sentence.
     body: &'static str,
-    /// The button's label; two screens of step 2 and the checking frame
-    /// have none.
+    /// The button's label; three screens of the Garim Camera step and the
+    /// checking frame have none.
     button: Option<&'static str>,
-    /// Whether the mask is drawn above the text: on step 1 and every
-    /// screen of step 2, not in the checking frame.
+    /// Whether the mask is drawn above the text: on the camera access step
+    /// and every screen of the Garim Camera step, not in the checking
+    /// frame.
     mask: bool,
 }
 
 /// The content of `step`, with the sentence of System Settings' `settings`
-/// layout where the path to the switch differs (ui-spec 4.1, step 2).
+/// layout where the path to the switch differs (ui-spec 4.1, the Garim
+/// Camera step).
 fn content(step: SetupStep, settings: SettingsLayout) -> Content {
     use DriverStep as S;
     let by_layout = |newer, sonoma| match settings {
@@ -159,6 +169,8 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
             S::MoveToApplications => screen(MOVE_TITLE_ID, MOVE_BODY_ID, Some(QUIT_ID)),
             S::Blocked => screen(BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None),
             S::Failed => screen(FAILED_TITLE_ID, FAILED_BODY_ID, Some(TRY_AGAIN_ID)),
+            S::Finding => screen(FINDING_TITLE_ID, FINDING_BODY_ID, None),
+            S::Unreadable => screen(UNREADABLE_TITLE_ID, UNREADABLE_BODY_ID, Some(TRY_AGAIN_ID)),
         },
     }
 }
@@ -209,8 +221,9 @@ pub(crate) fn setup_view(
 /// The headline, if `content` has one, and the sentence, centred in
 /// `area`'s width as one column from `top` down. The headline is a polite
 /// live region, and so is the sentence of the checking frame, which has no
-/// headline: a step that changes by itself (step 1 to checking to step 2)
-/// is announced without moving the focus.
+/// headline: a step that changes by itself (checking to a Garim Camera
+/// screen, or to the camera access step) is announced without moving the
+/// focus.
 fn text_block(
     ui: &Ui,
     (area, top): (Rect, f32),
@@ -491,11 +504,11 @@ mod tests {
         .inner
     }
 
-    /// The tree of one pass showing `step` in step 2's progress and
-    /// `layout`.
+    /// The tree of one pass showing `step` (a Garim Camera screen) in step
+    /// 1's progress and `layout`.
     fn tree_of(strings: &Strings, step: SetupStep, layout: SettingsLayout) -> Tree {
         frame(&themed(), Vec::new(), |ui| {
-            showing(ui, strings, (step, Some((2, 2)), layout));
+            showing(ui, strings, (step, Some((1, 2)), layout));
         })
     }
 
@@ -597,6 +610,21 @@ mod tests {
     }
 
     #[test]
+    fn finding_shows_its_headline_sentence_and_no_button() {
+        assert_screen(DriverStep::Finding, FINDING_TITLE_ID, FINDING_BODY_ID, None);
+    }
+
+    #[test]
+    fn unreadable_shows_its_headline_sentence_and_its_button() {
+        assert_screen(
+            DriverStep::Unreadable,
+            UNREADABLE_TITLE_ID,
+            UNREADABLE_BODY_ID,
+            Some(TRY_AGAIN_ID),
+        );
+    }
+
+    #[test]
     fn each_layout_has_its_own_sentence() {
         let strings = english();
         let cases = [
@@ -630,13 +658,13 @@ mod tests {
     fn the_progress_is_one_step_label_and_not_a_focus_stop() {
         let strings = english();
         for (progress, name, label, step) in [
-            ((1, 2), PROGRESS_1_ID, STEP_1_ID, STEP),
             (
-                (2, 2),
-                PROGRESS_2_ID,
-                STEP_2_ID,
+                (1, 2),
+                PROGRESS_1_ID,
+                STEP_1_ID,
                 SetupStep::Driver(DriverStep::Install),
             ),
+            ((2, 2), PROGRESS_2_ID, STEP_2_ID, STEP),
         ] {
             let tree = frame(&themed(), Vec::new(), |ui| {
                 showing(
@@ -838,7 +866,8 @@ mod tests {
     );
 
     /// Every screen with its headline, sentence and button ids, in both
-    /// layouts; step 1 and step 2 with their progress, checking without.
+    /// layouts; the Garim Camera screens and the camera access step with
+    /// their progress, checking without.
     fn every_screen() -> Vec<Screen> {
         let mut all = Vec::new();
         for layout in LAYOUTS {
@@ -882,17 +911,24 @@ mod tests {
                     FAILED_BODY_ID,
                     Some(TRY_AGAIN_ID),
                 ),
+                (DriverStep::Finding, FINDING_TITLE_ID, FINDING_BODY_ID, None),
+                (
+                    DriverStep::Unreadable,
+                    UNREADABLE_TITLE_ID,
+                    UNREADABLE_BODY_ID,
+                    Some(TRY_AGAIN_ID),
+                ),
             ];
             for (step, title, body, button) in driver {
                 let ids = [Some(title), Some(body), button];
-                all.push((SetupStep::Driver(step), Some((2, 2)), layout, ids));
+                all.push((SetupStep::Driver(step), Some((1, 2)), layout, ids));
             }
             let access = [
                 Some(ACCESS_TITLE_ID),
                 Some(ACCESS_BODY_ID),
                 Some(ACCESS_BUTTON_ID),
             ];
-            all.push((STEP, Some((1, 2)), layout, access));
+            all.push((STEP, Some((2, 2)), layout, access));
             all.push((STEP, None, layout, access));
             all.push((
                 SetupStep::Checking,
@@ -1157,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mask_is_drawn_on_step_1_and_every_driver_screen_and_not_while_checking() {
+    fn the_mask_is_drawn_on_the_access_step_and_every_driver_screen_and_not_while_checking() {
         let strings = english();
         for (step, progress, layout, _) in every_screen() {
             let tree = frame(&themed(), Vec::new(), |ui| {

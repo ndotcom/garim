@@ -1921,8 +1921,9 @@ mod tests {
         }
     }
 
-    /// Step 1's three strings are ui-spec 4.1's table, and step 2's and the
-    /// checking frame's are its table of step 2's screens, character for
+    /// The access step's three strings are ui-spec 4.1's table, and the
+    /// Garim Camera step's and the checking frame's are its table of the
+    /// Garim Camera step's screens, character for
     /// character (the Korean particles after "Garim Camera", "가림" and
     /// "Mac" included); each is a draft in both files, its mark on the line
     /// directly above its entry. Read by lines, so LF and CRLF alike.
@@ -1930,10 +1931,10 @@ mod tests {
     fn the_setup_strings_are_the_specs_and_marked_drafts() {
         let fr2 = "# draft (FR-2): not yet confirmed by the maintainer";
         let fr3 = "# draft (FR-3): not yet confirmed by the maintainer";
-        let expected = SETUP_STEP_1_TEXTS
+        let expected = SETUP_ACCESS_TEXTS
             .iter()
             .map(|row| (row, fr2))
-            .chain(SETUP_STEP_2_TEXTS.iter().map(|row| (row, fr3)));
+            .chain(SETUP_GARIM_CAMERA_TEXTS.iter().map(|row| (row, fr3)));
         let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
         let mut ids = Vec::new();
         for (&(id, en, ko), mark) in expected {
@@ -1953,8 +1954,8 @@ mod tests {
         assert_eq!(ids, SETUP_IDS);
     }
 
-    /// Step 1's strings: id, English, Korean.
-    const SETUP_STEP_1_TEXTS: [(&str, &str, &str); 3] = [
+    /// The access step's strings: id, English, Korean.
+    const SETUP_ACCESS_TEXTS: [(&str, &str, &str); 3] = [
         (
             "setup-access-title",
             "No need to put on a mask yourself",
@@ -1968,9 +1969,9 @@ mod tests {
         ("setup-access-button", "Get started", "시작하기"),
     ];
 
-    /// The progress, the checking frame and step 2's strings: id,
-    /// English, Korean.
-    const SETUP_STEP_2_TEXTS: [(&str, &str, &str); 24] = [
+    /// The progress, the checking frame and the Garim Camera step's
+    /// strings: id, English, Korean.
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 28] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
@@ -2067,6 +2068,26 @@ mod tests {
             "다시 시도해도 안 되면 가림을 다시 설치해 주세요.",
         ),
         ("setup-try-again", "Try again", "다시 시도"),
+        (
+            "setup-finding-title",
+            "Finding Garim Camera",
+            "Garim Camera를 찾고 있어요",
+        ),
+        (
+            "setup-finding-body",
+            "Garim Camera is on. Give Garim a moment to find it.",
+            "Garim Camera가 켜졌어요. 가림이 찾을 때까지 잠시만 기다려 주세요.",
+        ),
+        (
+            "setup-unreadable-title",
+            "Couldn't check Garim Camera",
+            "Garim Camera의 상태를 확인하지 못했어요",
+        ),
+        (
+            "setup-unreadable-body",
+            "Try again in a moment.",
+            "잠시 뒤에 다시 시도해 주세요.",
+        ),
     ];
 
     #[test]
