@@ -927,7 +927,8 @@ Test-Case 'setup_names_its_publisher_and_copyright_holder' {
     $moved = $text.Replace("AppPublisher=Netwalk Studio$newline", '').Replace("ArchitecturesAllowed=x64os$newline", "ArchitecturesAllowed=x64os${newline}AppPublisher=Netwalk Studio$newline")
     Assert-True ($moved -cne $text) 'the planted move changed nothing'
     Assert-Throws { Assert-SetupNames $utf8.GetBytes($moved) $copyright } 'AppPublisher inside an #if block'
-    $updates = $text.Replace("AppPublisherURL=https://netwalk.me$newline", "AppPublisherURL=https://netwalk.me${newline}AppUpdatesURL=https://netwalk.me$newline")
+    $link = 'AppPublisherURL=https://netwalk.me'
+    $updates = $text.Replace($link + $newline, $link + $newline + 'AppUpdatesURL=https://netwalk.me' + $newline)
     Assert-True ($updates -cne $text) 'the planted updates link changed nothing'
     Assert-Throws { Assert-SetupNames $utf8.GetBytes($updates) $copyright } 'set in \[Setup\]: AppUpdatesURL'
     $plain = $text.Replace($copyright, $copyright.Replace([string][char]0x00A9, '(c)'))
@@ -1208,8 +1209,11 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
     $fetchers = @(('Invoke-' + 'WebRequest'), ('Invoke-' + 'RestMethod'), ('Start-' + 'BitsTransfer'), ('cu' + 'rl'), ('Web' + 'Client'))
     # The loopback listener; the two permalinks, named for comparison; a
     # reserved name that never resolves (RFC 2606), given to package.ps1 as
-    # the source address; and the usage text's placeholder.
-    $allowed = @('https://aka.ms/vc14/vc_redist.x64.exe', 'https://aka.ms/vc14/vc_redist.arm64.exe', 'https://example.invalid/garim', 'https://...')
+    # the source address; the usage text's placeholder; and the publisher's
+    # address, named for comparison with garim.iss's AppPublisherURL (Setup
+    # stores it in the uninstall entry; nothing requests it).
+    $allowed = @('https://aka.ms/vc14/vc_redist.x64.exe', 'https://aka.ms/vc14/vc_redist.arm64.exe', 'https://example.invalid/garim', 'https://...',
+        'https://netwalk.me')
     # The rule itself: a foreign address beside an allowed one, joined as
     # an expected list would be, is found and nothing else is; an allowed
     # address with more after it is foreign. The foreign name is joined so
@@ -1218,6 +1222,7 @@ Test-Case 'the_gating_tests_fetch_nothing_from_the_internet' {
     $found = Get-ForeignAddresses "'$($allowed[0])|$foreignSample' (`"$($allowed[1])`")" $allowed
     Assert-Equal $foreignSample ($found -join ',') 'the rule on a sample line'
     Assert-Equal "$($allowed[0])x" ((Get-ForeignAddresses "'$($allowed[0])x'" $allowed) -join ',') 'the rule on a longer address'
+    Assert-Equal "$($allowed[4])/x" ((Get-ForeignAddresses "'$($allowed[4])/x'" $allowed) -join ',') "the rule on a longer publisher's address"
     Assert-Equal 0 (Get-ForeignAddresses "'$($allowed[0])|$($allowed[1])' http://127.0.0.1:80/a" $allowed).Count 'the rule on allowed addresses'
     foreach ($name in 'installer.tests.ps1', 'installer_scripts.tests.ps1', 'listener.ps1') {
         $lines = Read-SourceLines (Join-Path $PSScriptRoot $name)
