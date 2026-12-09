@@ -359,6 +359,10 @@ source_line_is() {
     [[ $(lines cmake) == *" $want" ]]
 }
 image_in_out() { [[ $(ls -A "$out_dir") == "$1" && -f $out_dir/$1 ]]; }
+# release_in_out <image>: --out holds exactly the signed image and its checksum file.
+release_in_out() {
+    [[ $(ls -A "$out_dir") == "$1"$'\n'"$1.sha256" && -f $out_dir/$1 && -f $out_dir/$1.sha256 ]]
+}
 
 # ---- the signed path -------------------------------------------------------------
 
@@ -419,9 +423,24 @@ grep -qxF 'profiles: link link, regular files: 0' <<<"$signed_side" && ok=1
 report no_profile_content_is_copied_into_the_work_directory $ok "$(grep profiles <<<"$signed_side" || true)"
 
 ok=0
-[[ -n $signed_side ]] && ! grep -q '^out=[1-9]' <<<"$signed_side" && image_in_out Garim-0.1.0-macos-arm64.dmg &&
+[[ -n $signed_side ]] && ! grep -q '^out=[1-9]' <<<"$signed_side" && release_in_out Garim-0.1.0-macos-arm64.dmg &&
     left_clean && ok=1
 report the_image_reaches_out_only_after_every_check $ok
+
+# The checksum file is the text-mode line of `shasum -a 256`: the digest, two
+# spaces, the image's name; one line with its newline (wc -l counts it).
+release_image=Garim-0.1.0-macos-arm64.dmg
+sum_file=$tmp/out/signed/$release_image.sha256
+hex=$(sed -n 's/^sha256 //p' <<<"$signed_output")
+ok=0
+[[ $(ls -A "$tmp/out/signed") == "$release_image"$'\n'"$release_image.sha256" && $hex =~ ^[0-9a-f]{64}$ &&
+    $(<"$sum_file") == "$hex  $release_image" && $(wc -l <"$sum_file" | tr -d ' ') == 1 &&
+    $signed_output == *$'\n'"sha256 $hex"$'\n'"$release_image.sha256"$'\n'* ]] &&
+    (cd "$tmp/out/signed" && shasum -a 256 --strict -c "$release_image.sha256" >/dev/null) && ok=1
+report the_signed_form_writes_the_images_checksum_beside_it $ok "$(cat "$sum_file" 2>&1)"
+ok=0
+[[ -f $sum_file && $(<"$sum_file") != */* && $(<"$sum_file") == *"  $release_image" ]] && ok=1
+report the_checksum_names_the_file_without_a_directory $ok "$(cat "$sum_file" 2>&1)"
 
 ok=1
 for secret in "$fixture_identity" "$fixture_team" "Example Name" "$tmp/home" "PROFILE CONTENT"; do
@@ -436,7 +455,7 @@ ok=0
 report the_active_toolchain_is_printed_with_home_as_a_tilde $ok
 run_release annotated "$tmp/repo-annotated" "${signed[@]}"
 ok=0
-[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
 report an_annotated_tag_at_head_is_the_tag $ok "status $status"
 
 STUB_CHECK_FAILS_ON=/mnt/ run_release failing-mounted "$tmp/repo" "${signed[@]}"
@@ -507,9 +526,79 @@ ok=0
     $output == *"appeared in --out during the run"* ]] && left_clean && ok=1
 report an_image_that_appears_in_out_during_the_run_is_not_overwritten $ok "status $status"
 
+STUB_APPEAR=Garim-0.1.0-macos-arm64.dmg.sha256 run_release appearing-sum "$tmp/repo" "${signed[@]}"
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg.sha256 &&
+    $(cat "$out_dir/Garim-0.1.0-macos-arm64.dmg.sha256") == appeared &&
+    $output == *"Garim-0.1.0-macos-arm64.dmg.sha256 appeared in --out during the run; it was not overwritten"* ]] &&
+    left_clean && ok=1
+report a_checksum_file_that_appears_during_the_run_is_not_overwritten_and_nothing_is_moved $ok "status $status"
+
+# An mv that, on the second of its calls into --out (the checksum's; the
+# image's is the first, make-dmg.sh's goes elsewhere), lets a file appear
+# at the target before it moves.
+mkdir "$tmp/appearing-mv"
+printf '%s\n' '#!/bin/bash' \
+    '[[ ${!#%/} == "$STUB_OUT" ]] || exec /bin/mv "$@"' \
+    'n=$(($(cat "$STUB_STATE/mv-count" 2>/dev/null || echo 0) + 1))' \
+    'echo "$n" >"$STUB_STATE/mv-count"' \
+    'from=$(($# - 1))' \
+    '((n != 2)) || echo appeared >"$STUB_OUT/$(basename "${!from}")"' \
+    'exec /bin/mv "$@"' >"$tmp/appearing-mv/mv"
+chmod +x "$tmp/appearing-mv/mv"
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/appearing-mv
+run_release appearing-between "$tmp/repo" "${signed[@]}"
+extra_path=""
+ok=0
+[[ $status == 1 && $(cat "$out_dir/Garim-0.1.0-macos-arm64.dmg.sha256") == appeared &&
+    -f $out_dir/Garim-0.1.0-macos-arm64.dmg &&
+    $output == *"Garim-0.1.0-macos-arm64.dmg is in --out without its checksum"*"Garim-0.1.0-macos-arm64.dmg.sha256 appeared in --out during the run; it was not overwritten"* ]] &&
+    left_clean && ok=1
+report a_checksum_file_that_appears_between_the_two_moves_leaves_the_image_and_says_so $ok "status $status: $output"
+
+# A shasum whose check fails: the checksum just moved is taken back out.
+mkdir "$tmp/nonverifying-shasum"
+printf '%s\n' '#!/bin/bash' 'for a; do [[ $a != -c ]] || exit 1; done' 'exec /usr/bin/shasum "$@"' \
+    >"$tmp/nonverifying-shasum/shasum"
+chmod +x "$tmp/nonverifying-shasum/shasum"
+extra_path=$tmp/nonverifying-shasum
+run_release nonverifying "$tmp/repo" "${signed[@]}"
+extra_path=""
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg &&
+    $output == *"Garim-0.1.0-macos-arm64.dmg in --out does not match the image that was built; it is not to be uploaded: remove it and run again"* ]] &&
+    left_clean && ok=1
+report a_checksum_that_does_not_verify_is_removed_and_the_image_is_not_to_be_uploaded $ok "status $status: $output"
+
+# An mv that, after its first move into --out (the image's), changes one
+# byte of the image there, keeping its size (the size check after the move
+# would catch a longer file first); real shasum. The check must read the
+# image in --out, not the one in the work directory.
+mkdir "$tmp/changing-mv"
+printf '%s\n' '#!/bin/bash' \
+    '[[ ${!#%/} == "$STUB_OUT" ]] || exec /bin/mv "$@"' \
+    'n=$(($(cat "$STUB_STATE/mv-count" 2>/dev/null || echo 0) + 1))' \
+    'echo "$n" >"$STUB_STATE/mv-count"' \
+    'from=$(($# - 1))' \
+    '/bin/mv "$@" || exit' \
+    '((n != 1)) || printf x | dd of="$STUB_OUT/$(basename "${!from}")" bs=1 seek=0 conv=notrunc 2>/dev/null' \
+    >"$tmp/changing-mv/mv"
+chmod +x "$tmp/changing-mv/mv"
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/changing-mv
+run_release changed-after-move "$tmp/repo" "${signed[@]}"
+extra_path=""
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg &&
+    $output == *"Garim-0.1.0-macos-arm64.dmg in --out does not match the image that was built; it is not to be uploaded"* ]] &&
+    left_clean && ok=1
+report an_image_changed_in_out_after_the_move_does_not_verify_and_its_checksum_is_removed $ok "status $status: $output"
+
 # ---- the unsigned paths -------------------------------------------------------
 
 run_release unsigned-at-tag "$tmp/repo" "${unsigned[@]}"
+unsigned_at_tag_output=$output
 ok=0
 [[ $status == 0 && -z $(lines '(security|codesign|xcrun|spctl|sign\.sh|gh) ') &&
     $(lines check-bundle.sh) == *"check-bundle.sh <WORK>/mnt/Garim.app "* &&
@@ -535,6 +624,20 @@ ok=0
 ((at_tag_named)) && image_in_out "Garim-0.1.0-macos-arm64-unsigned-${head:0:12}.dmg" &&
     [[ $(lines 'hdiutil create') == *"-volname Garim\ 0.1.0\ unsigned "* ]] && ok=1
 report the_unsigned_images_are_not_named_like_the_release $ok "$(ls -A "$out_dir")"
+ok=0
+[[ $(ls -A "$tmp/out/unsigned-at-tag") == Garim-0.1.0-macos-arm64-unsigned.dmg &&
+    $(ls -A "$tmp/out/unsigned-off-tag") == "Garim-0.1.0-macos-arm64-unsigned-${head:0:12}.dmg" &&
+    $unsigned_at_tag_output != *.sha256* && $output != *.sha256* ]] && ok=1
+report an_unsigned_run_writes_no_checksum_file $ok "$(ls -A "$tmp/out/unsigned-at-tag" "$tmp/out/unsigned-off-tag")"
+
+# The refusal of an existing checksum file is the signed form's only.
+mkdir -p "$tmp/out/unsigned-stray-sum"
+printf 'stray\n' >"$tmp/out/unsigned-stray-sum/Garim-0.1.0-macos-arm64-unsigned.dmg.sha256"
+run_release unsigned-stray-sum "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 0 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64-unsigned.dmg$'\n'Garim-0.1.0-macos-arm64-unsigned.dmg.sha256 &&
+    $(cat "$out_dir/Garim-0.1.0-macos-arm64-unsigned.dmg.sha256") == stray ]] && left_clean && ok=1
+report an_unsigned_run_accepts_an_existing_checksum_file_in_out $ok "status $status: $output"
 
 STUB_NO_PAGE=1 run_release no-page "$tmp/repo-before" "${unsigned[@]}"
 ok=0
@@ -630,6 +733,14 @@ ok=0
 [[ $status == 64 && -z $(lines cargo) && $(cat "$tmp/out/existing/Garim-0.1.0-macos-arm64.dmg") == old ]] &&
     left_clean && ok=1
 report an_existing_image_in_out_is_refused $ok "status $status"
+mkdir -p "$tmp/out/existing-sum"
+printf 'old sum\n' >"$tmp/out/existing-sum/Garim-0.1.0-macos-arm64.dmg.sha256"
+run_release existing-sum "$tmp/repo" "${signed[@]}"
+ok=0
+[[ $status == 64 && -z $(lines cargo) && $(cat "$tmp/out/existing-sum/Garim-0.1.0-macos-arm64.dmg.sha256") == "old sum" &&
+    $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg.sha256 && $output == *".sha256 exists; it is not overwritten"* ]] &&
+    left_clean && ok=1
+report an_existing_checksum_file_is_refused_before_anything_is_built $ok "status $status: $output"
 refused a_missing_profile_is_refused 64 "not a regular non-empty file" "$tmp/repo" \
     "${signed[@]}" --app-profile "$tmp/home/profiles/missing.provisionprofile"
 refused a_missing_notary_profile_is_refused 64 "usage:" "$tmp/repo" \
@@ -674,7 +785,7 @@ extra_env=(CARGO_HOME="$tmp/cargo-home" CARGO_TERM_COLOR=always CARGO_NET_RETRY=
 run_release ordinary-variables "$tmp/repo" "${signed[@]}"
 extra_env=()
 ok=0
-[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
 report ordinary_cargo_and_rustup_variables_are_accepted $ok "status $status: $output"
 
 # The configuration line: a file under HOME is named with ~, one above the
@@ -702,7 +813,7 @@ echo built >"$tmp/repo/target/a b/left over"
 echo built >"$tmp/repo/platform/macos/build/left-over"
 run_release ignored-build "$tmp/repo" "${signed[@]}"
 ok=0
-[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
 report ignored_build_directories_are_accepted $ok "status $status: $output"
 cp "$tmp/repo/.git/info/exclude" "$tmp/exclude.saved"
 echo '.cargo/config' >>"$tmp/repo/.git/info/exclude"
