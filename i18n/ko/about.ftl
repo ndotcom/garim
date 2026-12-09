@@ -39,3 +39,5 @@ about-update-releases = 릴리스 페이지 열기
 about-licences = 오픈소스 라이선스
 # draft (licences row): not yet confirmed by the maintainer
 about-licences-note = 가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요.
+# The copyright line: the maintainer's own text. The year is part of the text; a later year is added, 2026 stays.
+about-copyright = Copyright © 2026 Netwalk Studio

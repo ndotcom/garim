@@ -605,6 +605,159 @@ function Assert-LogHas([string]$Log, [string]$Pattern) {
     if (-not (Select-String -LiteralPath $Log -Pattern $Pattern -Quiet)) { throw "no line matching '$Pattern' in $Log" }
 }
 
+# The icon groups (RT_GROUP_ICON) of a program or library, loaded as data
+# only (nothing of it runs): each group's name ("#<id>" for a number,
+# "name:<text>" for a string), in the order of the file's resource
+# directory, which lists named entries first, sorted, then numbered ones;
+# and for the first group, the one the shell shows (build_icon_res.rs cites
+# the rule), its languages, its bytes, and the bytes of each icon (RT_ICON)
+# it names by id (null when there is no such icon). Every byte is copied
+# before the file is freed.
+function Read-IconResources([string]$File) {
+    if (-not ('GarimTest.IconResources' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace GarimTest {
+    public class IconResources {
+        public List<string> Groups = new List<string>();
+        public List<ushort> Languages = new List<ushort>();
+        public byte[] Group;
+        public Dictionary<int, byte[]> Icons = new Dictionary<int, byte[]>();
+
+        delegate bool NameProc(IntPtr module, IntPtr type, IntPtr name, IntPtr param);
+        delegate bool LanguageProc(IntPtr module, IntPtr type, IntPtr name, ushort language, IntPtr param);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+        [DllImport("kernel32.dll")]
+        static extern bool FreeLibrary(IntPtr module);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool EnumResourceNamesW(IntPtr module, IntPtr type, NameProc proc, IntPtr param);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool EnumResourceLanguagesW(IntPtr module, IntPtr type, IntPtr name, LanguageProc proc, IntPtr param);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LockResource(IntPtr data);
+        [DllImport("kernel32.dll")]
+        static extern uint SizeofResource(IntPtr module, IntPtr resource);
+
+        static readonly IntPtr RtIcon = (IntPtr)3;
+        static readonly IntPtr RtGroupIcon = (IntPtr)14;
+
+        // IS_INTRESOURCE: a name below 0x10000 is a number, not a pointer.
+        static bool IsNumber(IntPtr name) { return (name.ToInt64() >> 16) == 0; }
+
+        static byte[] Copy(IntPtr module, IntPtr name, IntPtr type) {
+            IntPtr found = FindResourceW(module, name, type);
+            if (found == IntPtr.Zero) return null;
+            IntPtr loaded = LoadResource(module, found);
+            IntPtr data = loaded == IntPtr.Zero ? IntPtr.Zero : LockResource(loaded);
+            if (data == IntPtr.Zero) return null;
+            byte[] bytes = new byte[SizeofResource(module, found)];
+            Marshal.Copy(data, bytes, 0, bytes.Length);
+            return bytes;
+        }
+
+        public static IconResources Read(string path) {
+            // LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE.
+            IntPtr module = LoadLibraryExW(path, IntPtr.Zero, 0x2 | 0x20);
+            if (module == IntPtr.Zero) throw new Win32Exception();
+            IconResources read = new IconResources();
+            try {
+                // A name pointer is valid only inside the callback, so the
+                // first group is read there. Nothing in it throws.
+                NameProc names = delegate(IntPtr m, IntPtr t, IntPtr name, IntPtr p) {
+                    read.Groups.Add(IsNumber(name) ? "#" + name.ToInt64() : "name:" + Marshal.PtrToStringUni(name));
+                    if (read.Groups.Count == 1) {
+                        LanguageProc languages = delegate(IntPtr m2, IntPtr t2, IntPtr n2, ushort language, IntPtr p2) {
+                            read.Languages.Add(language);
+                            return true;
+                        };
+                        EnumResourceLanguagesW(module, RtGroupIcon, name, languages, IntPtr.Zero);
+                        GC.KeepAlive(languages);
+                        read.Group = Copy(module, name, RtGroupIcon);
+                    }
+                    return true;
+                };
+                if (!EnumResourceNamesW(module, RtGroupIcon, names, IntPtr.Zero)) {
+                    int error = Marshal.GetLastWin32Error();
+                    // 1812, 1813: no resources at all, no icon group.
+                    if (error != 1812 && error != 1813) throw new Win32Exception(error);
+                }
+                GC.KeepAlive(names);
+                if (read.Group != null && read.Group.Length >= 6) {
+                    int count = BitConverter.ToUInt16(read.Group, 4);
+                    for (int i = 0; i < count && 6 + 14 * (i + 1) <= read.Group.Length; i++) {
+                        int id = BitConverter.ToUInt16(read.Group, 6 + 14 * i + 12);
+                        read.Icons[id] = Copy(module, (IntPtr)id, RtIcon);
+                    }
+                }
+            } finally {
+                FreeLibrary(module);
+            }
+            return read;
+        }
+    }
+}
+'@
+    }
+    return [GarimTest.IconResources]::Read($File)
+}
+
+# '' when $File carries the icon of the .ico file $Ico as the one icon group,
+# number 1, in language 0x0409 alone, whose entries are the .ico's directory
+# entries in order (their first 12 bytes) and whose icons are the .ico's
+# images byte for byte; otherwise one sentence saying what differs. With
+# -MainIconSizesOnly (Setup's own programs): the group the shell shows is
+# the one named MAINICON, and its entries have the .ico's widths and heights
+# in some order; other groups may exist. Inno Setup 6.7.1's Setup and
+# uninstaller hold the groups MAINICON, Z_GROUPICON and Z_GROUPICON_DARK,
+# and SetupIconFile replaces MAINICON's images with its own encoding.
+function Get-IconProblem([string]$File, [string]$Ico, [switch]$MainIconSizesOnly) {
+    $read = Read-IconResources $File
+    $icoBytes = [IO.File]::ReadAllBytes($Ico)
+    $count = [BitConverter]::ToUInt16($icoBytes, 4)
+    $groups = $read.Groups -join ', '
+    if ($read.Groups.Count -eq 0) { return 'no icon group' }
+    if ($MainIconSizesOnly) {
+        if ($read.Groups[0] -cne 'name:MAINICON') { return "the icon group the shell shows is $($read.Groups[0]), not name:MAINICON (groups: $groups)" }
+    } elseif ($read.Groups.Count -ne 1 -or $read.Groups[0] -cne '#1') {
+        return "$($read.Groups.Count) icon groups: $groups, not #1 alone"
+    }
+    $group = $read.Group
+    if ($null -eq $group -or $group.Length -lt 6) { return 'the icon group cannot be read' }
+    $groupCount = [BitConverter]::ToUInt16($group, 4)
+    if ($groupCount -eq 0) { return 'the icon group has no entries' }
+    if ($group.Length -lt 6 + 14 * $groupCount) { return "the icon group is $($group.Length) bytes for $groupCount entries" }
+    if ($MainIconSizesOnly) {
+        $want = @(0..($count - 1) | ForEach-Object { "$($icoBytes[6 + 16 * $_])x$($icoBytes[7 + 16 * $_])" } | Sort-Object) -join ' '
+        $have = @(0..($groupCount - 1) | ForEach-Object { "$($group[6 + 14 * $_])x$($group[7 + 14 * $_])" } | Sort-Object) -join ' '
+        if ($have -ne $want) { return "the icon group's sizes are '$have', the .ico's '$want'" }
+        return ''
+    }
+    if ($read.Languages.Count -ne 1 -or $read.Languages[0] -ne 0x0409) { return "the icon group's languages are $($read.Languages -join ', '), not 1033 alone" }
+    if ($groupCount -ne $count) { return "the icon group has $groupCount entries, the .ico $count" }
+    for ($i = 0; $i -lt $count; $i++) {
+        if ([Convert]::ToBase64String($group, 6 + 14 * $i, 12) -ne [Convert]::ToBase64String($icoBytes, 6 + 16 * $i, 12)) {
+            return "the icon group's entry $i differs from the .ico's"
+        }
+        $id = [int][BitConverter]::ToUInt16($group, 6 + 14 * $i + 12)
+        $icon = if ($read.Icons.ContainsKey($id)) { $read.Icons[$id] } else { $null }
+        if ($null -eq $icon) { return "no icon $id for the group's entry $i" }
+        $size = [int][BitConverter]::ToUInt32($icoBytes, 6 + 16 * $i + 8)
+        $offset = [int][BitConverter]::ToUInt32($icoBytes, 6 + 16 * $i + 12)
+        if ([Convert]::ToBase64String($icon) -ne [Convert]::ToBase64String($icoBytes, $offset, $size)) {
+            return "icon $id differs from the .ico's image $i"
+        }
+    }
+    return ''
+}
+
 # --- Tests ---
 
 $script:Results = New-Object Collections.Generic.List[object]
@@ -803,6 +956,37 @@ function Invoke-FullRun {
     Invoke-Test 'a_silent_install_is_installed' {
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
         Assert-State Installed $release.Version $release.FileList
+    }
+
+    Invoke-Test 'the_installed_host_carries_the_app_icon' {
+        Assert-ExitCode 0 (Invoke-Setup $release.Setup)
+        $ico = Join-Path $Repository 'assets\icon\garim.ico'
+        $hostFile = Join-Path $InstallDir 'garim-app.exe'
+        $problem = Get-IconProblem $hostFile $ico
+        if ($problem) { throw "garim-app.exe: $problem" }
+        'ok: the installed garim-app.exe carries the app icon as group 1'
+        # The check can fail: a file without an icon is told apart.
+        $problem = Get-IconProblem (Join-Path $InstallDir 'onnxruntime.dll') $ico
+        if ($problem -ne 'no icon group') { throw "onnxruntime.dll: '$problem', not 'no icon group'" }
+        'ok: the control onnxruntime.dll has no icon group'
+        # garim-vcam's example, built by the installer job: a Rust program
+        # this repository builds for Windows without the icon.
+        $problem = Get-IconProblem $TestHost $ico
+        if ($problem -ne 'no icon group') { throw "section_host.exe: '$problem', not 'no icon group'" }
+        'ok: section_host.exe has no icon group'
+        foreach ($file in $release.Setup, (Join-Path $InstallDir 'unins000.exe')) {
+            $problem = Get-IconProblem $file $ico -MainIconSizesOnly
+            if ($problem) { throw "$(Split-Path -Leaf $file): $problem" }
+            "ok: $(Split-Path -Leaf $file) shows MAINICON with the app icon's sizes"
+        }
+        $base = Open-View '64'
+        try {
+            $key = $base.OpenSubKey($UninstallKey)
+            if (-not $key) { throw "no uninstall key $UninstallKey" }
+            try { $icon = [string]$key.GetValue('DisplayIcon') } finally { $key.Dispose() }
+        } finally { $base.Dispose() }
+        if ($icon -ne $hostFile) { throw "DisplayIcon is '$icon', not '$hostFile'" }
+        "ok: DisplayIcon is $hostFile"
     }
 
     Invoke-Test 'the_installed_filter_serves_each_reader' {
