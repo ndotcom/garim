@@ -8,3 +8,5 @@ crates/garim-vision/tests/fixtures/pose/*.txt -text
 crates/garim-vision/tests/fixtures/landmarks/*.txt -text
 tests/fixtures/updater/** -text
 fuzz/seeds/update_manifest/** -text
+# The update check's public keys: the app and the release job read the same bytes on every OS.
+crates/garim-app/src/updater/keys/* -text

@@ -732,7 +732,8 @@ Opened from the last row of Settings, in the same window. Top to bottom:
    did not have to wear one, as long as the screen showed one? So I made
    Garim. Others must have the same trouble, so it is free for anyone.
    I hope it helps."
-2. **만든이**: 윤성훈. "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요.
+2. **만든이**: 윤성훈 (English window: Sunghoon Yoon; maintainer,
+   2026-12-09). "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요.
    개발 문의는 언제든 환영해요." Two rows: 홈페이지 (`netwalk.me`) and
    이메일 (`sh@netwalk.me`).
 3. 버전 · 오픈소스 라이선스. The 버전 row carries the update check of
@@ -745,8 +746,15 @@ Opened from the last row of Settings, in the same window. Top to bottom:
    Public License, version 3 or later, and comes with no warranty. The
    parts it includes keep their own licences; the licence texts come
    with Garim.") Both are drafts. It names no folder, opens nothing and
-   reads nothing; showing the licences folder through the system is a
-   later change on the maintainer's word. 문제 진단 is not in 0.1.0.
+   reads nothing (it stays text-only: maintainer, 2026-12-09). Under the
+   licences sentence, one more muted line of plain text, the same on
+   every system and in both languages, not a link: `Copyright © 2026
+   Netwalk Studio` (the maintainer's text; their words of 2026-12-09:
+   "Netwalk Studio 로 하자. 내 브랜드임"). The year is part of the text,
+   not read from a clock; the first release of a later year adds that
+   year and keeps 2026 (GNU Maintainers' guide 6.5: "Don't delete old
+   year numbers"), together with the macOS bundle's line. 문제 진단 is
+   not in 0.1.0.
 
 - The update check (ADR-0026; Garim never checks by itself, and never
   downloads or installs). At the end of the 버전 row stands one button,

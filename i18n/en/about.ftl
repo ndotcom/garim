@@ -49,3 +49,5 @@ about-update-releases = Open the releases page
 about-licences = Open-source licences
 # draft (licences row): not yet confirmed by the maintainer
 about-licences-note = Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences; the licence texts come with Garim.
+# The copyright line: the maintainer's own text. The year is part of the text; a later year is added, 2026 stays.
+about-copyright = Copyright © 2026 Netwalk Studio
