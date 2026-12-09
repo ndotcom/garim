@@ -3966,9 +3966,10 @@ fn a_resent_show_as_is_frame_is_still_reported_as_show_as_is() {
     }
 }
 
-// The face-landmark stage under the health-mask style's hold. The switch is
-// off everywhere in the product; these tests turn it on through
-// `Settings.render` (`mask_hold_settings`). The scripted landmarker records
+// The face-landmark stage under the health-mask style's hold. The product
+// turns it on under the Mask style (`UserSettings::pipeline`); these tests
+// turn it on through `Settings.render` (`mask_hold_settings`), with the
+// harness's own margin and colour. The scripted landmarker records
 // every crop it is handed, so a test sees whether the follower started a
 // face from its detection or followed it from its last points.
 
@@ -5048,6 +5049,8 @@ fn after_a_fatal_landmark_run_and_after_a_closing_the_picture_says_masks_are_una
         FIRST_RUN + 1..=FIRST_RUN + 2,
         MaskHint::Unavailable,
     );
+    // A fatal run closes the stage at once: no build after it.
+    assert_eq!(fatal.landmarker.builds(), 1);
 
     let mut closed = mask_hold(Setup {
         landmarks: script(retry_on_frames_4_to_6),
@@ -5083,6 +5086,10 @@ fn during_a_restarts_back_off_the_picture_says_blurred_not_unavailable() {
         MaskHint::Blurred,
     );
     assert_eq!(harness.landmarker.builds(), 1);
+    // A frame captured when the back-off has run out builds again.
+    let after = FIRST_RUN + 4;
+    send_hinted(&mut harness, after, time_of(FIRST_RUN) + 30_000);
+    assert_eq!(harness.landmarker.builds(), 2);
 }
 
 #[test]
@@ -5127,14 +5134,16 @@ fn a_new_camera_start_builds_the_landmarker_again() {
     assert_eq!(started.landmarker.builds(), 1);
 }
 
-/// The product's own settings (the Mask style, its hold off) with a
-/// landmark build that would fail and a face in view: no picture says
-/// anything of masks, and no landmarker is built. This is the proof that
-/// nothing of the hint is reachable while `mask_hold` is false.
+/// The product's own settings (the Mask style) with the hold switched off
+/// explicitly, a landmark build that would fail and a face in view: no
+/// picture says anything of masks, and no landmarker is built. This is the
+/// proof that nothing of the hint is reachable while `mask_hold` is false.
 #[test]
 fn with_the_hold_off_no_picture_says_blurred_or_unavailable() {
+    let mut settings = garim_app::settings::UserSettings::default().pipeline(false);
+    settings.render.mask_hold = false;
     let mut harness = Setup {
-        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        settings,
         landmarker_builds: script(|_| Some(POSE_FATAL)),
         ..previewed()
     }
@@ -5142,6 +5151,146 @@ fn with_the_hold_off_no_picture_says_blurred_or_unavailable() {
     hinted_start(&mut harness);
     hinted_covered(&mut harness, 1..=8, MaskHint::NoBlur);
     assert_eq!(harness.landmarker.builds(), 0);
+}
+
+/// The product's default settings (the Mask style, its hold on) with no
+/// landmark model: the build fails on frame 1, which is neutral, and from
+/// then on every face is blurred, never bare, and the picture says masks
+/// are unavailable. One build only.
+#[test]
+fn a_missing_landmark_model_sends_neutral_once_then_blurs_every_face() {
+    let builds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut make = garim_app::pipeline::landmark_factory_or_none(None);
+    let counted = Arc::clone(&builds);
+    let mut harness = Setup {
+        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        ..previewed()
+    }
+    .start_with_landmarker(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        make()
+    });
+    hinted_start(&mut harness);
+    hinted_neutral(&mut harness, 1, time_of(1));
+    hinted_covered(&mut harness, 2..=8, MaskHint::Unavailable);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+}
+
+/// The product's default settings, a face followed, and the landmark run
+/// on its first run failing: the neutral frame at once, as under the
+/// tests' own hold settings (`mask_hold_sends_neutral_frame_when_landmarks_
+/// error_or_time_out`), which differ from these in margin and colour only.
+#[test]
+fn the_products_default_settings_send_neutral_when_the_landmark_run_errors() {
+    let mut harness = Setup {
+        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        landmarks: script(|n| {
+            if n == FIRST_RUN {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..FIRST_RUN {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    let sent = harness.send(FIRST_RUN, time_of(FIRST_RUN));
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(sent.fallback, Some(Fallback::NeutralPolicy));
+    assert_eq!(harness.landmarker.calls(), 1);
+}
+
+/// The user's settings under `style`, as the window hands them to the loop.
+fn user_style(style: garim_core::CoverStyle) -> Settings {
+    garim_app::settings::UserSettings {
+        style,
+        ..garim_app::settings::UserSettings::default()
+    }
+    .pipeline(false)
+}
+
+/// The loop runs under another style with a face in view; the style is
+/// set to Mask and the landmarker's build does not return. While it is
+/// held the neutral frame comes at the output limit (no frame made under
+/// the old style is sent again after the first neutral one); after it
+/// returns the face is blurred, never bare, until the gate lets it be
+/// masked, which only a hold switched on by the style can do.
+#[test]
+fn a_slow_landmark_build_after_a_switch_to_mask_goes_neutral_and_never_sends_a_bare_face() {
+    let track = READY_FACE.generate().1;
+    let rect = READY_FACE.rect;
+    let mut harness = Setup {
+        settings: user_style(garim_core::CoverStyle::Mosaic),
+        limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
+        landmarker_build_holds: script(|k| k == 0),
+        ..real_gate_setup(&[&READY_FACE], |_| 0)
+    }
+    .start();
+    let sent = sent_frame(&mut harness, 1, time_of(1));
+    assert!(covered(&sent, 1, rect), "premise: {sent:?}");
+    harness
+        .pipeline()
+        .set_settings(user_style(garim_core::CoverStyle::Mask));
+    harness.deliver(2, time_of(2));
+    harness.landmarker.wait_held(1);
+    harness.skip_sent();
+    // Frame 1 sent again may come first: it raced the build.
+    let mut sent = harness.next();
+    if frame_number(&sent.bytes) == Some(1) {
+        sent = harness.next();
+    }
+    for neutral in [sent, harness.next()] {
+        assert!(is_neutral(&neutral), "{neutral:?}");
+        assert_eq!(frame_number(&neutral.bytes), None);
+    }
+    harness.landmarker.release();
+    for n in 3..40 {
+        let sent = sent_frame(&mut harness, n, time_of(n));
+        if masked(&sent, n, &track) {
+            return;
+        }
+        assert_eq!(bare_pixels(&sent, n, rect), 0, "frame {n}: {sent:?}");
+        let policy = [PolicyOutput::Covered, PolicyOutput::Holding];
+        assert!(policy.contains(&sent.policy), "frame {n}: {sent:?}");
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+    panic!("the face was never masked after the switch");
+}
+
+/// A stand under the Mask style; the user then picks another style. The
+/// next frame sent is the live capture of its own frame, covered, never
+/// the kept picture.
+#[test]
+fn leaving_the_mask_style_during_a_stand_sends_a_live_frame_next() {
+    let rect = READY_FACE.rect;
+    let mut harness = Setup {
+        verdicts: script(masked_on_the_first_run),
+        ..real_gate_setup(&[&READY_FACE], |_| 0)
+    }
+    .start();
+    harness.next();
+    for n in 1..=FIRST_RUN {
+        harness.send(n, time_of(n));
+    }
+    let masked_draw = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(harness.cover.draws(FIRST_RUN), masked_draw, "premise");
+    harness.deliver(STOOD, time_of(STOOD));
+    let stood = harness.next_composed();
+    assert_eq!(frame_number(&stood.bytes), Some(FIRST_RUN), "premise");
+    harness.wait_status(|status| status.published_stood);
+    harness
+        .pipeline()
+        .set_settings(user_style(garim_core::CoverStyle::WholeFace));
+    let n = STOOD + 1;
+    let sent = harness.send(n, time_of(n));
+    assert!(covered(&sent, n, rect), "{sent:?}");
+    assert!(!harness.cover.stand_requested(n));
 }
 
 #[test]

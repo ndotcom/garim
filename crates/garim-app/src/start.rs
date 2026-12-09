@@ -15,7 +15,7 @@
 //! together, and optionally with them `--landmark-model <path>`: with
 //! `--self-check` the self-check loads all three; without it the window's
 //! camera loop loads the runtime and the detector's model, and the landmark
-//! model's path is carried in `Paths` and read by no one else. Any other
+//! model when the Mask style's hold asks for landmarks. Any other
 //! start opens the window, through the opener
 //! `main` passes in, once the one-instance lock `main` also passes in is
 //! taken; no mode here opens a camera itself. A window start or a
@@ -54,8 +54,8 @@ pub enum Mode {
     /// No `--self-check`: open the window, whose loop loads the runtime
     /// and the detector's model from the paths of `--onnxruntime` and
     /// `--model`, or, without them, from the installation
-    /// (`install::installed`). The loop does not read the landmark model's
-    /// path; only the self-check does.
+    /// (`install::installed`). The loop reads the landmark model's path
+    /// when the Mask style's hold first asks for landmarks.
     Idle(Option<Paths>),
     /// Load the runtime and build the detector and, when the paths name
     /// one, the landmarker, then exit: from the paths of `--onnxruntime`,

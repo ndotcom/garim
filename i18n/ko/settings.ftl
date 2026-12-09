@@ -18,7 +18,8 @@ settings-face-lost-blur = 화면 전체를 강하게 흐리기
 settings-face-lost-cover = 화면 전체를 가리기
 settings-face-lost-freeze = 마지막 화면에서 멈추기
 settings-face-lost-as-is = 그대로 보여주기
-settings-face-lost-note = 잠깐 놓친 정도면 마스크를 그대로 둬요.
+settings-face-lost-note = 잠깐 놓친 정도면 계속 가려 둬요.
+settings-mask-note = 마스크는 하관을 가려 줘요.
 # draft (F3): not yet confirmed by the maintainer
 settings-freeze-detail = 얼굴을 가린 마지막 화면에서 멈춰요. 그 화면에서 가려지지 않은 얼굴이나 얼굴 일부는 최대 1분 동안 그대로 보이고, 1분이 지나거나 가리기 설정을 바꾸면 화면 전체를 가려요.
 settings-as-is-detail = 얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.

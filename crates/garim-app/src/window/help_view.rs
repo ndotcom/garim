@@ -55,7 +55,7 @@ pub(crate) struct Section {
 
 /// The page's sections in order. A later caller may open Help at a
 /// section by its index here (ui-spec section 2, item 5); none does yet.
-pub(crate) const SECTIONS: [Section; 8] = [
+pub(crate) const SECTIONS: [Section; 9] = [
     Section {
         heading: "help-choose-title",
         paragraphs: &["help-choose-1", "help-choose-2"],
@@ -71,6 +71,10 @@ pub(crate) const SECTIONS: [Section; 8] = [
     Section {
         heading: "help-blurred-title",
         paragraphs: &["help-blurred-1", "help-blurred-2"],
+    },
+    Section {
+        heading: "help-mask-blur-title",
+        paragraphs: &["help-mask-blur-1", "help-mask-blur-2"],
     },
     Section {
         heading: "help-bare-title",
@@ -106,6 +110,9 @@ pub(crate) const HELP_IDS: &[&str] = &[
     "help-blurred-title",
     "help-blurred-1",
     "help-blurred-2",
+    "help-mask-blur-title",
+    "help-mask-blur-1",
+    "help-mask-blur-2",
     "help-bare-title",
     "help-bare-1",
     "help-bare-2",

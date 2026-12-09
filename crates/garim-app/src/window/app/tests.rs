@@ -251,10 +251,11 @@ impl LoopSignals for CountSignals {
 enum Found {
     /// No face.
     NoFaces,
-    /// One face, fixed in the frame's middle. The mask hold is off in
-    /// these tests (`UserSettings::pipeline` sets `mask_hold: false`), so
-    /// no style asks for landmarks and the landmarker is never asked for;
-    /// `landmarker_asked` is set if it is all the same.
+    /// One face, fixed in the frame's middle. The tests that use it run
+    /// under a style other than Mask (`UserSettings::pipeline` turns the
+    /// mask hold on under Mask alone), so no style asks for landmarks and
+    /// the landmarker is never asked for; `landmarker_asked` is set if it
+    /// is all the same.
     OneFace { landmarker_asked: Arc<AtomicBool> },
 }
 
@@ -354,7 +355,9 @@ impl ReadingSource {
                 Ok(made)
             },
             move || Ok(found.detector()),
-            // The hold is off in these tests, so this is never called.
+            // Fails as a missing model would; the tests that find a face run
+            // under a style other than Mask, so it is not called for them
+            // (`Found::OneFace` records a call).
             move || -> Result<garim_vision::Landmarker, StageError> {
                 if let Some(asked) = &asked {
                     asked.store(true, Ordering::SeqCst);
@@ -8717,8 +8720,11 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
         },
         Arc::clone(&owner),
     ));
+    // A style that asks for no landmarks: this test is about the strips,
+    // and its rig's landmarker must never be asked for (`Found::OneFace`).
+    let mosaic = styled(CoverStyle::Mosaic).pipeline(false);
     let mut app = App::new(
-        spawn(source, settings()),
+        spawn(source, mosaic),
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
         recording(System::Macos).0,
@@ -11966,6 +11972,9 @@ fn help_region<'a>(tree: &'a Tree, app: &App) -> (NodeId, &'a Node) {
     node_of(tree, Role::Group, &title).expect("no Help region")
 }
 
+/// The index of Help's last section.
+const LAST_SECTION: usize = help_view::SECTIONS.len() - 1;
+
 /// The bounds of the heading of section `index` of Help in `tree`.
 fn help_heading(tree: &Tree, app: &App, index: usize) -> Rect {
     let name = app.strings.label(help_view::SECTIONS[index].heading);
@@ -12160,11 +12169,14 @@ fn the_help_title_is_announced_and_is_the_only_live_node() {
 }
 
 #[test]
-fn help_shows_its_eight_sections_in_order_in_each_language() {
+fn help_shows_its_sections_in_order_in_each_language() {
     for locale in [Locale::En, Locale::Ko] {
         let (ctx, mut app) = on_help(System::Windows, locale);
         let tree = pass_of(&ctx, &mut app);
-        let tops: Vec<f32> = (0..8).map(|i| help_heading(&tree, &app, i).top()).collect();
+        let count = help_view::SECTIONS.len();
+        let tops: Vec<f32> = (0..count)
+            .map(|i| help_heading(&tree, &app, i).top())
+            .collect();
         assert!(tops.is_sorted_by(|a, b| a < b), "{locale:?}: {tops:?}");
         for (index, section) in help_view::SECTIONS.iter().enumerate() {
             let next = tops.get(index + 1).copied().unwrap_or(f32::INFINITY);
@@ -12205,7 +12217,7 @@ fn help_asks_no_address_and_has_no_link_or_button_below_the_bar() {
             assert!(bounds(node).bottom() <= tokens::size::TOPBAR, "{system:?}");
         }
         let mut trees = Vec::new();
-        for index in 0..8 {
+        for index in 0..help_view::SECTIONS.len() {
             let at = help_heading(&pass_of(&ctx, &mut app), &app, index).center();
             trees.extend(click_all(&ctx, &mut app, at));
         }
@@ -12235,7 +12247,7 @@ fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
         }
         let area = bounds(help_region(&tree, &app).1);
         let inside = |tree: &Tree, app: &App| {
-            let rect = help_heading(tree, app, 7);
+            let rect = help_heading(tree, app, LAST_SECTION);
             rect.top() >= area.top() && rect.bottom() <= area.bottom()
         };
         if locale == Locale::Pseudo {
@@ -12301,17 +12313,20 @@ fn help_can_be_scrolled_to_its_end_by_keyboard_alone() {
     let tree = pass_of(&ctx, &mut app);
     let area = bounds(help_region(&tree, &app).1);
     let inside = |rect: Rect| rect.top() >= area.top() && rect.bottom() <= area.bottom();
-    assert!(!inside(help_heading(&tree, &app, 7)), "the page fits");
+    assert!(
+        !inside(help_heading(&tree, &app, LAST_SECTION)),
+        "the page fits"
+    );
     tab_to(&ctx, &mut app, &title);
     let mut tree = pass_of(&ctx, &mut app);
     for _ in 0..20 {
-        if inside(help_heading(&tree, &app, 7)) {
+        if inside(help_heading(&tree, &app, LAST_SECTION)) {
             break;
         }
         tree = key_then_settle(&ctx, &mut app, key(Key::PageDown));
     }
     assert!(
-        inside(help_heading(&tree, &app, 7)),
+        inside(help_heading(&tree, &app, LAST_SECTION)),
         "Page Down never reached the end"
     );
     let tree = key_then_settle(&ctx, &mut app, key(Key::Home));
@@ -12330,7 +12345,7 @@ fn the_arrow_keys_scroll_and_keep_the_focus_on_the_region() {
     let tree = pass_of(&ctx, &mut app);
     let area = bounds(help_region(&tree, &app).1);
     assert!(
-        help_heading(&tree, &app, 7).bottom() > area.bottom(),
+        help_heading(&tree, &app, LAST_SECTION).bottom() > area.bottom(),
         "the page fits"
     );
     tab_to(&ctx, &mut app, &title);
