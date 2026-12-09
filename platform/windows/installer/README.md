@@ -87,8 +87,8 @@ installer's tests on them (the same tests as CI's, without the compile-only
 step) and uploads the very files the tests installed, upgraded and removed,
 as the artifacts `archive-windows-x64` and `archive-windows-arm64`: a
 workflow artifact of every run, on a tag's push and on a manual run
-alike. The workflow's `publish` job does not attach them: release 0.1.0
-is macOS only, and when Windows is released its Setups are attached with
+alike. The workflow's `publish` job does not attach them: the first
+release is macOS only (`docs/roadmap.md`), and when Windows is released its Setups are attached with
 a checksum written by the tool that made them (ADR-0003's amendment of
 2026-12-09). They are unsigned builds of whatever commit the run was
 started on.
