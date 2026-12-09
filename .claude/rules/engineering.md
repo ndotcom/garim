@@ -199,6 +199,20 @@ Two things are not development controls and stay:
   the log lines of `platform/macos/ContainerApp` (a command-line tool with
   no window, replaced by lane B1's host) and its
   `NSSystemExtensionUsageDescription`, which macOS reads from the bundle.
+  A second exception (entered by the coordinator on 2026-12-09 under the
+  maintainer's delegation; to be reviewed by them): the identity a
+  package states about itself to the operating system, where the system
+  reads one fixed value from the file and offers no per-language table
+  that Garim uses: the product's name, the holder's name ("Netwalk
+  Studio", the maintainer's decision of 2026-12-09), the copyright line,
+  the homepage's address and the version. They are proper names, digits
+  and a legal line, the same in every language. The places: the macOS
+  bundle's `NSHumanReadableCopyright` (`platform/macos/HostApp/Info.plist.in`),
+  the Windows setup program's `AppName`, `AppPublisher`, `AppPublisherURL`
+  and `AppCopyright` (`platform/windows/installer/garim.iss`), and the
+  version resource of the Windows executables. A sentence, a label or
+  anything that reads differently in Korean is not covered and goes
+  through `fluent`.
 
 ## Self-review checklist
 
