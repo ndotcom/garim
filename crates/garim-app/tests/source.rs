@@ -2497,6 +2497,19 @@ fn a_start_that_succeeds_after_a_held_one_counts_no_retry() {
 }
 
 #[test]
+fn an_ordinary_launch_first_start_is_not_held() {
+    let retries = UserRetries::new();
+    let mut gated = gated(false, Access::Granted);
+    gated.gate.attach(retries.handle.clone());
+    // The launch step ends with the extension in place before the first
+    // start, as on a Mac whose extension is already approved.
+    open(&gated.setup);
+    assert_eq!(start(&mut gated.gate).err(), Some(MADE_SOURCE_FAILS));
+    assert!(calls(&gated).contains(&"start".to_owned()), "made, started");
+    assert_eq!(retries.count(), 0);
+}
+
+#[test]
 fn the_gate_follows_may_open() {
     let gated = gated(false, Access::Granted);
     gated.setup.end_step();

@@ -73,12 +73,13 @@
 //!   step has ended and the camera extension is in place, or the driver
 //!   cannot say, its own clock exits included); the gate then opens at the
 //!   first gate call that finds it so (`start`, `readers`, `cameras`) and
-//!   never closes (ADR-0012, amendment of 2026-12-08, "No device call
-//!   before the answer": a process that had listed the devices before its
-//!   request did not see the replaced camera within 10 s). A start while
-//!   it is held fails and makes nothing; the gate asks for a new start when
-//!   it opens. The one call before that is the access status read, which
-//!   that amendment names as the measured exception.
+//!   never closes (ADR-0012, amendment of 2026-12-09). A start while it is
+//!   held fails and makes nothing; the gate asks for a new start when it
+//!   opens. The rule rests on what the amendment of 2026-12-08 measured
+//!   ("No device call before the answer": a process that had listed the
+//!   devices before its request did not see the replaced camera within
+//!   10 s). The one call before the gate opens is the access status read,
+//!   which that amendment of 2026-12-08 names as the measured exception.
 
 use std::cell::{Cell, OnceCell};
 use std::num::{NonZeroU8, NonZeroU32};
@@ -594,7 +595,8 @@ pub(crate) const HELD: StageError = StageError {
 
 /// The source `main` gives the window. It holds the camera system back
 /// until this process's driver setup says it may be made
-/// (`SetupSnapshot::may_open`, ADR-0012), and makes the real source then:
+/// (`SetupSnapshot::may_open`, ADR-0012, amendment of 2026-12-09), and
+/// makes the real source then:
 /// at once where that is already so (every system but macOS), otherwise
 /// at the first gate call that finds it so. `start` first waits for the
 /// launch step, up to [`garim_vcam::LAUNCH_STEP_LIMIT`], but never for the
@@ -770,8 +772,18 @@ impl<S: LoopSource> LoopSource for Gate<S> {
     /// made source's error; `Output`, `Fatal`, when no source can be made
     /// because an earlier `make` panicked.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        // The launch step's own wait comes before the gate's question: at an
+        // ordinary launch `may_open` is false until that step ends, so
+        // asking first would fail the first start `HELD` on every Mac whose
+        // extension is already approved and bring it back only through the
+        // retry. The wait is the launch step's own, bounded, as before. A
+        // start under a held gate is rare: the window asks for none while
+        // it shows a setup frame.
         if !self.tried.get() && !self.setup.launch_step_ended() && !self.setup.wait_launch_step() {
-            tracing::warn!("the launch step ran out; the gate opens");
+            // Not "the gate opens": the limit is a clock exit, but a step
+            // that ends just after the wait, with the extension not in
+            // place, leaves the gate held.
+            tracing::warn!("the launch step ran out");
         }
         if !self.tried.get() && !self.may_make() {
             self.held_start.set(true);
@@ -837,7 +849,8 @@ impl RealSource {
     /// (`garim_vcam::system_driver_setup`), so it is for a start with a
     /// window only. Where that setup says at once that the camera system may
     /// be made (Windows, Linux) it makes the real source here; on macOS it
-    /// makes it once the setup says so (ADR-0012). A failure to find the installation or to
+    /// makes it once the setup says so (ADR-0012, amendment of 2026-12-09).
+    /// A failure to find the installation or to
     /// decode the pictures is kept and met by each start as
     /// [`LoopSource::start`] describes. Call it once per process: each
     /// source made keeps another reader watch. Reader demand is off
