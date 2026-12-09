@@ -71,6 +71,12 @@ and both macOS shapes; the spike only picks between them.
      no host runs; the race that leaves (an open delivered to a host
      that is just starting or exiting) is for B1's spike to close
      (added 2026-12-04, with the reopen handler).
+     [2026-12-09; pending: #608: with the orderly quit (pull request #608) the window
+     for an open delivered to a host that is exiting is as long as the
+     stop (0.1 to 0.3 s measured on the development Mac, at most 3 s): a
+     reopen that reaches the quitting process is ignored; a known limit
+     of 0.1.0. (Entered by the coordinator on 2026-12-09; wording to be
+     reviewed by the maintainer.)]
    - Any local process can post that notification or start the host:
      accepted, since such a start opens no camera and ends after 30 s.
      A local process that asks LaunchServices to open Garim while it
