@@ -24,7 +24,7 @@ setup-progress-2 = Step 2 of 2
 # draft (FR-3): not yet confirmed by the maintainer
 setup-checking = Checking Garim Camera
 
-# Step 2 (macOS): one headline and sentence per screen; where the path in
+# The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-install-title = Install Garim Camera
@@ -64,3 +64,11 @@ setup-failed-title = Couldn't install Garim Camera
 setup-failed-body = If trying again doesn't help, install Garim again.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-try-again = Try again
+# draft (FR-3): not yet confirmed by the maintainer
+setup-finding-title = Finding Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-finding-body = Garim Camera is on. Give Garim a moment to find it.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-unreadable-title = Couldn't check Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-unreadable-body = Try again in a moment.
