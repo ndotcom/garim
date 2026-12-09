@@ -163,13 +163,15 @@ impl Masks<'_> {
             .any(|(i, r)| matches!(r.draw(), RegionDraw::Mask(_)) && !self.masks(i, r.draw()))
     }
 
-    /// Draws the masks over `out`, far to near; stops at the first that
-    /// covers no pixel fully, drops it (its region is blurred from now on)
-    /// and returns `true`: the caller draws the frame again from its first
+    /// Draws the masks over `out` in `colour` (linear, B, G, R:
+    /// `mask_colour`'s), far to near; stops at the first that covers no
+    /// pixel fully, drops it (its region is blurred from now on) and
+    /// returns `true`: the caller draws the frame again from its first
     /// step. `Err` as the draw returns it; `out` may then hold part of a
     /// mask and is not sent.
     pub(super) fn draw(
         &mut self,
+        colour: [f32; 3],
         strip: &mut MaskStrip,
         out: &mut FrameMut<'_>,
     ) -> Result<bool, StageError> {
@@ -177,7 +179,7 @@ impl Masks<'_> {
             let Some(mask) = &self.masks[index] else {
                 continue;
             };
-            if draw_prepared(&mask.prepared, strip, out)? == 0 {
+            if draw_prepared(&mask.prepared, colour, strip, out)? == 0 {
                 self.masks[index] = None;
                 return Ok(true);
             }

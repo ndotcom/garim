@@ -11,7 +11,9 @@ use garim_core::CoverStyle;
 pub struct RenderSettings {
     /// How each face region is covered (가리는 방식).
     pub style: CoverStyle,
-    /// The cover colour, used by every fill and by the whole-frame cover.
+    /// The cover colour, used by every fill, by the whole-frame cover and
+    /// as the dental mask's base colour ([`MASK_WHITE`] draws its own
+    /// off-white).
     pub colour: Bgr,
     /// The block size of [`CoverStyle::Mosaic`].
     pub mosaic: MosaicSize,
@@ -81,6 +83,17 @@ pub struct Bgr {
     /// Red.
     pub red: u8,
 }
+
+/// The picked colour at which the dental mask draws its own judged
+/// off-white: the app's White swatch (R, G, B = f7, f8, f9; `garim-app`'s
+/// test `the_white_swatch_is_the_masks_white` ties the two). Every other
+/// colour is scaled against it per channel, so no picked colour can fail:
+/// any `Bgr` maps to a drawable base colour.
+pub const MASK_WHITE: Bgr = Bgr {
+    blue: 0xf9,
+    green: 0xf8,
+    red: 0xf7,
+};
 
 impl Bgr {
     /// The colour as one opaque BGRA pixel.

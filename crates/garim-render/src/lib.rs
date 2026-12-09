@@ -33,5 +33,5 @@ mod whole_frame;
 pub use artwork::{Artwork, CoverArtwork};
 pub use frame_cover::FrameCover;
 pub use mask_geometry::{MaskShape, MaskTestPoints};
-pub use settings::{Bgr, EmojiChoice, MosaicSize, RenderSettings};
+pub use settings::{Bgr, EmojiChoice, MASK_WHITE, MosaicSize, RenderSettings};
 pub use whole_frame::{CoverPicture, FittedPicture};

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The 3D mask drawn into the output: the raster of `mask_geometry`'s
-//! posed mesh, shaded with a fixed light at a constant white level, with
+//! posed mesh, shaded with a fixed light at a constant level in the
+//! colour the user picked ([`mask_colour`]), with
 //! the folds its maps carry, blended into BGRA8 by its sub-sample
 //! coverage, and its ear cords.
 //!
@@ -27,7 +28,8 @@
 //!   and [`MaskStrip::new`].
 //! - `f32` with basic operations and `sqrt` only: no `powf`, `exp`, `powi`
 //!   or `mul_add` at run time (the tone curve is the table of
-//!   `tone_table.rs`; x^8 is three squarings), so the output is the same
+//!   `tone_table.rs`, the sRGB decode that of `lin_table.rs`; x^8 is
+//!   three squarings), so the output is the same
 //!   on every platform.
 //! - No panicking index and no `unwrap`; a frame that does not match is
 //!   `Err(RETRY)` before any write, and nothing here passes the camera
@@ -47,6 +49,7 @@
 //!   cover calls on a new capture generation and when it is told to forget
 //!   poses; ADR-0025).
 
+mod lin_table;
 mod tone_table;
 
 #[cfg(test)]
@@ -64,7 +67,29 @@ use crate::mask_geometry::raster::{
 use crate::mask_geometry::{
     Facing, HeadProxy, MaskMesh, MaskShape, PosedBuffers, PosedMask, Snapped, pose_mask,
 };
+use crate::settings::{Bgr, MASK_WHITE};
+use lin_table::LIN;
 use tone_table::{TONE, X_MAX};
+
+/// The dental mask's base colour for the picked colour `picked`: linear,
+/// in B, G, R order, `COLOUR` scaled per channel by the ratio of the
+/// picked value's sRGB decode to that of [`MASK_WHITE`]'s, so White draws
+/// the judged off-white exactly (`x / x` is 1 and `c * 1` is `c` in IEEE
+/// 754) and every other colour shifts by White's own tint. That is a
+/// glTF-style base-colour factor whose identity is the palette's White,
+/// applied as the RGB white-balance gains of darktable's `temperature`
+/// module and LibRaw's `scale_colors` (ADR-0025's note of 2026-12-09).
+/// Total over every `Bgr`: never NaN, each channel at most `COLOUR[c] *
+/// LIN[255] / LIN[white_c]` (the test `the_mapping_is_monotone_and_bounded`).
+/// Three table reads, three divisions, three multiplies; no allocation.
+pub(crate) fn mask_colour(picked: Bgr) -> [f32; 3] {
+    let ratio = |v: u8, white: u8| LIN[usize::from(v)] / LIN[usize::from(white)];
+    [
+        COLOUR[0] * ratio(picked.blue, MASK_WHITE.blue),
+        COLOUR[1] * ratio(picked.green, MASK_WHITE.green),
+        COLOUR[2] * ratio(picked.red, MASK_WHITE.red),
+    ]
+}
 
 /// Rows drawn per strip: the strip's samples are bounded by the frame's
 /// width; the value changes speed, not output.
@@ -103,7 +128,8 @@ const BAKED_AO: f32 = 0.3;
 const NORMAL_MAP: f32 = 1.0;
 const ALBEDO_GAIN: f32 = 0.64;
 const BACK_ALBEDO: f32 = 0.85;
-/// The mask's colour, linear, in B, G, R order.
+/// The mask's colour at [`MASK_WHITE`], linear, in B, G, R order: the
+/// judged off-white, which [`mask_colour`] scales for every other colour.
 const COLOUR: [f32; 3] = [0.854_99, 0.863_16, 0.879_62];
 /// Luma weights in B, G, R order.
 const LUMA: [f32; 3] = [0.0722, 0.7152, 0.2126];
@@ -525,9 +551,10 @@ fn cord_box(points: &[CordPoint], size: FrameSize) -> Option<CordBox> {
     (pixels.width() > 0 && pixels.height() > 0).then_some(CordBox { pixels, margin })
 }
 
-/// Draws a prepared mask (with the asset it was prepared with) into `out`
-/// (which already holds the cover's output beneath it) and returns how
-/// many pixels it covers fully.
+/// Draws a prepared mask (with the asset it was prepared with) in
+/// `colour` (linear, B, G, R: [`mask_colour`]'s) into `out` (which already
+/// holds the cover's output beneath it) and returns how many pixels it
+/// covers fully.
 ///
 /// `Err(RETRY)`, before any write, when `out` is not BGRA8 or its size is
 /// not the one `prepared` was posed for and `strip` was built for;
@@ -546,6 +573,7 @@ fn cord_box(points: &[CordPoint], size: FrameSize) -> Option<CordBox> {
 /// frame) and does not send `out`.
 pub(crate) fn draw_prepared(
     prepared: &Prepared<'_, '_>,
+    colour: [f32; 3],
     strip: &mut MaskStrip,
     out: &mut FrameMut<'_>,
 ) -> Result<u32, StageError> {
@@ -557,9 +585,9 @@ pub(crate) fn draw_prepared(
     }
     let mut opaque = 0_u32;
     for rows in strips(prepared.area, STRIP_ROWS) {
-        let drawn = draw_strip(prepared, rows, &mut strip.samples, out)?;
+        let drawn = draw_strip(prepared, colour, rows, &mut strip.samples, out)?;
         opaque = opaque.saturating_add(drawn);
-        draw_cords(prepared, rows, &strip.samples, out)?;
+        draw_cords(prepared, colour, rows, &strip.samples, out)?;
     }
     Ok(opaque)
 }
@@ -606,6 +634,7 @@ fn resolve_pixel(
 /// sub-sample is drawn), for the cords.
 fn draw_strip(
     prepared: &Prepared<'_, '_>,
+    colour: [f32; 3],
     rows: PixelBox,
     samples: &mut [Sample],
     out: &mut FrameMut<'_>,
@@ -626,9 +655,9 @@ fn draw_strip(
             if corners.triangle != Some(hit.triangle) {
                 corners = Corners::of(asset, prepared, &hit);
             }
-            let colour = shade(asset, &corners, &hit);
+            let shaded = shade(asset, colour, &corners, &hit);
             let bytes = line.get_mut(4 * x..4 * x + 4).ok_or(RETRY)?;
-            blend(bytes, colour, hit.coverage);
+            blend(bytes, shaded, hit.coverage);
             opaque = opaque.saturating_add(u32::from(hit.coverage == 4));
         }
     }
@@ -647,9 +676,12 @@ fn blend(bytes: &mut [u8], colour: [u8; 3], coverage: u8) {
 }
 
 /// The linear value's 8-bit sRGB through the tone table. The shading's
-/// largest value: albedo <= COLOUR max x ALBEDO_MAX x ALBEDO_GAIN = 0.845;
-/// irradiance <= AMBIENT x (1 + HEMI x 0.25) + DIFFUSE = 1.182; sheen and
-/// fuzz add <= 0.025 + 0.05 x (0.3 + 0.845) = 0.082; so <= 1.08 < X_MAX.
+/// largest value, for any picked colour: [`mask_colour`] gives at most
+/// 0.9457 (red at 0xFF), so albedo <= 0.9457 x ALBEDO_MAX x ALBEDO_GAIN =
+/// 0.908; irradiance <= AMBIENT x (1 + HEMI x 0.25) + DIFFUSE = 1.182;
+/// sheen and fuzz add <= 0.025 + 0.05 x (0.3 + 0.908) = 0.085; so <= 1.159
+/// < X_MAX; a cord <= 0.9457 x CORD_LEVEL = 0.79. The test
+/// `the_mapping_is_monotone_and_bounded` computes this from the constants.
 /// Larger values (none) would be clamped.
 fn tone(x: f32) -> u8 {
     let scaled = x * ((TONE.len() - 1) as f32 / X_MAX) + 0.5;
@@ -782,10 +814,11 @@ fn texel(maps: &MaskMaps<'_>, at: [f32; 2]) -> Texel {
     }
 }
 
-/// The mask's colour at one fragment, as 8-bit sRGB in B, G, R order: the
-/// prototype renderer's shading term by term (ambient with hemisphere and
-/// occlusion, wrapped diffuse with the horizon self-shadow, sheen, fuzz).
-fn shade(asset: &MaskAsset<'_>, corners: &Corners, hit: &Hit) -> [u8; 3] {
+/// The mask's colour at one fragment, as 8-bit sRGB in B, G, R order, for
+/// the base `colour` (linear, B, G, R): the prototype renderer's shading
+/// term by term (ambient with hemisphere and occlusion, wrapped diffuse
+/// with the horizon self-shadow, sheen, fuzz).
+fn shade(asset: &MaskAsset<'_>, colour: [f32; 3], corners: &Corners, hit: &Hit) -> [u8; 3] {
     let s = surface(corners, hit);
     let t = texel(&asset.maps, s.map);
     let view = normalise(s.position.map(|v| -v));
@@ -810,7 +843,7 @@ fn shade(asset: &MaskAsset<'_>, corners: &Corners, hit: &Hit) -> [u8; 3] {
     let grazing = 1.0 - dot(np, view).clamp(0.0, 1.0);
     let fuzz = grazing * grazing * grazing;
     let irradiance = AMBIENT * hemi * ao + DIFFUSE * diffuse * vis;
-    let albedo = COLOUR.map(|c| c * albedo);
+    let albedo = colour.map(|c| c * albedo);
     let extra = 0.025 * sheen * vis + 0.05 * fuzz * (0.3 + dot(albedo, LUMA));
     albedo.map(|a| tone(a * irradiance + extra))
 }
@@ -839,11 +872,12 @@ fn eighth(x: f32) -> f32 {
 /// shading fragment is in front by more than its margin.
 fn draw_cords(
     prepared: &Prepared<'_, '_>,
+    colour: [f32; 3],
     rows: PixelBox,
     samples: &[Sample],
     out: &mut FrameMut<'_>,
 ) -> Result<(), StageError> {
-    let level = COLOUR.map(|c| tone(c * CORD_LEVEL));
+    let level = colour.map(|c| tone(c * CORD_LEVEL));
     for (points, cord) in prepared.cords.chunks(CORD_POINTS).zip(prepared.cord_boxes) {
         let Some(cord) = cord else {
             continue;
