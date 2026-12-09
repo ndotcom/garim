@@ -5,7 +5,9 @@
 # ADR-0019 in release form, checked by check-bundle.sh, then (signed) signed,
 # notarised and stapled; the image made by make-dmg.sh, then (signed)
 # signed, notarised and stapled; then the image mounted read-only and the
-# app inside checked again. The image is moved to --out last. Nothing is
+# app inside checked again. The image is moved to --out last; the signed
+# form leaves beside it <image>.sha256 (its SHA-256 in the line
+# `shasum -a 256` writes), the unsigned forms only the image. Nothing is
 # published: uploading and publishing are the maintainer's steps
 # (README.md, "Release").
 #
@@ -20,7 +22,8 @@
 #                        workflow rendered for the tag's push
 #                        (fetch-licence-page.sh); SOURCE.txt names the tag;
 #                        check-bundle.sh --release on the bundle and on the
-#                        mounted app. Image Garim-<version>-macos-arm64.dmg.
+#                        mounted app. Image Garim-<version>-macos-arm64.dmg
+#                        and Garim-<version>-macos-arm64.dmg.sha256.
 #   unsigned, at the tag the release workflow's run of the tag's push (or a
 #                        manual run of it started on the tag's ref): the
 #                        same SOURCE.txt and checks; signing, notarising and
@@ -78,6 +81,7 @@ source "$scripts/lib-identity.sh"
 usage() {
     echo "usage: $0 --unsigned --third-party-licences <file> --out <dir>" >&2
     echo "       $0 --app-profile <file> --extension-profile <file> --notary-profile <name> --out <dir>" >&2
+    echo "  leaves the image in <dir>; the signed form also its <image>.sha256" >&2
     exit 64
 }
 refuse() {
@@ -249,6 +253,9 @@ else
     image_name=Garim-$version-macos-arm64-unsigned-${head:0:12}.dmg volume="Garim $version unsigned"
 fi
 [[ ! -e $out/$image_name && ! -L $out/$image_name ]] || refuse "$out/$image_name exists; it is not overwritten"
+# The signed image's checksum file (step 12).
+sum=$image_name.sha256
+((unsigned)) || [[ ! -e $out/$sum && ! -L $out/$sum ]] || refuse "$out/$sum exists; it is not overwritten"
 
 if ((!unsigned)); then
     [[ $version != 0.0.0 ]] || fail "version 0.0.0 is not released"
@@ -410,16 +417,43 @@ mounted=0
 step="12 (move the image to --out)"
 size=$(stat -f %z "$image")
 sha256=$(shasum -a 256 <"$image" | cut -c1-64)
+# The signed form leaves the image's checksum beside it, in the text-mode
+# line of `shasum -a 256` (the name without a directory), so that
+# `shasum -a 256 -c` in the download's directory checks the image. It is
+# written in the work directory, and nothing is moved while either output
+# exists in --out. The commands of this part fail with their own message:
+# the ERR trap would name only the step.
+if ((!unsigned)); then
+    step="12 (write the image's checksum)"
+    line="$sha256  $image_name"
+    printf '%s  %s\n' "$sha256" "$image_name" >"$work/$sum" || fail "$sum could not be written"
+    [[ ! -e $out/$sum && ! -L $out/$sum ]] || fail "$sum appeared in --out during the run; it was not overwritten"
+fi
 [[ ! -e $out/$image_name && ! -L $out/$image_name ]] ||
     fail "$image_name appeared in --out during the run; it was not overwritten"
+step="12 (move the image to --out)"
 mv -n "$image" "$out/"
 # mv -n leaves an output that appeared after the line above as it is.
 [[ ! -e $image && -f $out/$image_name && ! -L $out/$image_name && $(stat -f %z "$out/$image_name") == "$size" ]] ||
     fail "$image_name appeared in --out during the run; it was not overwritten"
+if ((!unsigned)); then
+    step="12 (write the image's checksum)"
+    missing="$image_name is in --out without its checksum: $sum appeared in --out during the run; it was not overwritten"
+    mv -n "$work/$sum" "$out/" || fail "$missing"
+    [[ ! -e $work/$sum && -f $out/$sum && ! -L $out/$sum && $(<"$out/$sum") == "$line" ]] || fail "$missing"
+    # The image in --out against the digest of the image that was built: a
+    # file swapped in between the checks and the move fails here.
+    mismatch="$image_name in --out does not match the image that was built; it is not to be uploaded"
+    (cd "$out" && shasum -a 256 --strict -c -- "$sum" >/dev/null) || {
+        rm -- "$out/$sum" || fail "$mismatch, and $out/$sum could not be removed; delete it before uploading"
+        fail "$mismatch: remove it and run again"
+    }
+fi
 echo "$image_name"
 echo "size $size bytes"
 echo "sha256 $sha256"
 if ((!unsigned)); then
+    echo "$sum"
     echo "signed, notarised and stapled"
 elif ((at_tag)); then
     echo "UNSIGNED: not for distribution"
