@@ -1340,6 +1340,10 @@ pub struct Setup {
     pub landmarks: Script<LandmarkStep>,
     /// Build `k` (from 0) of the landmarker fails with this, if any.
     pub landmarker_builds: Script<Option<StageError>>,
+    /// Build `k` (from 0) of the landmarker blocks, before the build script
+    /// is read, until the test releases it (`Probe::release` on
+    /// `Harness::landmarker`; it counts as one of that probe's holds).
+    pub landmarker_build_holds: Script<bool>,
     /// The scripted landmarker's steps for face A and face B per frame
     /// number, in place of `landmarks`, which then goes unused.
     pub face_landmarks: Option<Script<[LandmarkStep; 2]>>,
@@ -1357,6 +1361,7 @@ impl Default for Setup {
             cover: script(|_| CoverStep::Draw),
             landmarks: script(|_| LandmarkStep::Present),
             landmarker_builds: script(|_| None),
+            landmarker_build_holds: script(|_| false),
             face_landmarks: None,
             generated: Arc::default(),
             verdicts: script(|_| [GateStep::NotReady; 2]),
@@ -1456,7 +1461,10 @@ impl Setup {
                 self.face_landmarks.clone(),
                 Arc::clone(&self.generated),
             ),
-            Arc::clone(&self.landmarker_builds),
+            (
+                Arc::clone(&self.landmarker_build_holds),
+                Arc::clone(&self.landmarker_builds),
+            ),
         );
         (probe, make)
     }
@@ -1980,7 +1988,7 @@ fn landmarker_factory(
         Option<Script<[LandmarkStep; 2]>>,
         PointSets,
     ),
-    builds: Script<Option<StageError>>,
+    (holds, builds): (Script<bool>, Script<Option<StageError>>),
 ) -> impl FnMut() -> Result<ScriptedLandmarker, StageError> + Send + use<> {
     let probe = Arc::clone(probe);
     move || {
@@ -1989,7 +1997,11 @@ fn landmarker_factory(
             build = state.builds;
             state.builds += 1;
         });
-        if let Some(error) = builds(u32::try_from(build).unwrap()) {
+        let build = u32::try_from(build).unwrap();
+        if holds(build) {
+            probe.hold();
+        }
+        if let Some(error) = builds(build) {
             return Err(error);
         }
         probe.change(|state| state.alive += 1);

@@ -212,11 +212,11 @@
 //! corners are covered. The mark changes output pixels only, in frames that
 //! go to the fake camera and the preview, which nothing reads here.
 //!
-//! The tool forces the health-mask hold on (`RenderSettings::mask_hold`)
-//! in its own settings and nowhere else; the product's switch is not this
-//! tool's to turn (`UserSettings::pipeline`). Every other setting is the
-//! product's default, with `--face-lost` mapped through the product's own
-//! `UserSettings::pipeline`.
+//! The tool runs the product's default settings, with `--face-lost` mapped
+//! through the product's own `UserSettings::pipeline`: the Mask style, under
+//! which the health-mask hold (`RenderSettings::mask_hold`) is on. The tool
+//! sets the hold on in its own settings as well, so a change of the
+//! product's default style does not silently turn the measured hold off.
 //!
 //! It passes `landmark_factory`, not the product's
 //! `landmark_factory_or_none`: a landmark model that cannot be loaded must
@@ -939,9 +939,9 @@ fn check_models(detector: &DetectorSource, landmarks: &LandmarkSource) -> Result
         .map_err(|error| failed("landmark model", error))
 }
 
-/// The product's settings for `face_lost`, with the health-mask hold forced
-/// on: here only, for this measurement; the product's switch stays off
-/// until the maintainer turns it (`UserSettings::pipeline`).
+/// The product's settings for `face_lost`, with the health-mask hold on:
+/// the default Mask style turns it on (`UserSettings::pipeline`), and it is
+/// set here too, so the measurement never runs without it.
 fn settings(face_lost: FaceLost, artwork: &BundledArtwork) -> Settings {
     let mut settings = UserSettings {
         face_lost,

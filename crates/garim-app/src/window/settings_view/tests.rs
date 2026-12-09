@@ -8,6 +8,7 @@ use crate::platform::System;
 use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use egui::Key;
 use egui::accesskit::{Role, Toggled};
+use garim_core::CoverStyle;
 
 /// The face-lost options with a fourth, test-only one after the option
 /// that asks: it asks nothing and has no line under it.
@@ -239,6 +240,52 @@ fn the_camera_note_is_drawn_only_when_asked() {
             .texts()
             .contains(&note)
     );
+}
+
+/// The sentence about the mask names its style, so it is drawn whatever
+/// style is chosen, directly after the brief-loss note.
+#[test]
+fn the_mask_note_is_shown_under_every_style() {
+    let styles = [
+        CoverStyle::Mask,
+        CoverStyle::WholeFace,
+        CoverStyle::Mosaic,
+        CoverStyle::Emoji,
+    ];
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let (lost, mask) = (
+            strings.label(FACE_LOST_NOTE_ID),
+            strings.label(MASK_NOTE_ID),
+        );
+        for style in styles {
+            let user = UserSettings {
+                style,
+                ..UserSettings::default()
+            };
+            let tree = settings_in(locale, &user, &english_start());
+            let shows = |node: &&egui::accesskit::Node, text: &str| {
+                node.label() == Some(text) || node.value() == Some(text)
+            };
+            let top_of = |text: &str| {
+                let node = tree.nodes.iter().find(|node| shows(node, text));
+                node.map(|node| bounds(node).top())
+            };
+            let (Some(lost_top), Some(mask_top)) = (top_of(&lost), top_of(&mask)) else {
+                panic!("{locale:?} {style:?}: {:?}", tree.texts());
+            };
+            // Directly after: no other named node starts between the two.
+            let between: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|node| (lost_top..mask_top).contains(&bounds(node).top()))
+                .filter(|node| !shows(node, &lost))
+                .filter_map(|node| node.label().or(node.value()))
+                .collect();
+            assert!(lost_top < mask_top, "{locale:?} {style:?}");
+            assert!(between.is_empty(), "{locale:?} {style:?}: {between:?}");
+        }
+    }
 }
 
 /// Without a section there is no camera group at all.

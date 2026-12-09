@@ -38,7 +38,11 @@
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
 //! a scripted detector that reports a "face" where a coloured square moves
 //! across a checkerboard, the real cover drawn over it, and the fake
-//! virtual camera. A feeder thread delivers about 30 synthetic frames a
+//! virtual camera. Under `mask` the demo's moving face is shown blurred,
+//! with the note that it is not masked yet: the mask is drawn only on a
+//! real face's points, and the demo's scripted landmarks are not a real
+//! face's. To see the mask, use a build of the app with a camera. A
+//! feeder thread delivers about 30 synthetic frames a
 //! second to whichever loop the keeper started; the loop stops and starts
 //! with the window as the real one does.
 //!

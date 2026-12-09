@@ -178,12 +178,11 @@ impl UserSettings {
                 emoji: self.emoji,
                 // The cover holds a frame-sized copy only for the freeze.
                 keep_covered: self.face_lost == FaceLost::Freeze,
-                // The health-mask hold stays off until everything holds that
-                // `docs/roadmap.md` lists in section 9 under "The mask gate on
-                // other people's clips; what must hold before the mask hold is
-                // switched on (2026-12-06)"; the switch is the maintainer's to
-                // turn.
-                mask_hold: false,
+                // The health-mask hold (ADR-0004's amendment of 2026-12-05,
+                // ADR-0024, ADR-0025) is on under the Mask style and no
+                // other, so no other style builds a landmarker or keeps the
+                // frame-sized buffer a stand needs.
+                mask_hold: self.style == CoverStyle::Mask,
             },
         }
     }
