@@ -1298,7 +1298,7 @@ mod tests {
 
     /// The Korean About messages that are not the maintainer's own text:
     /// the update check's (ADR-0026's draft wording) and the licences
-    /// row's.
+    /// row's name and sentence.
     const KO_ABOUT_DRAFTS: [&str; 9] = [
         "about-update-check",
         "about-update-sentence",
@@ -1313,9 +1313,9 @@ mod tests {
 
     /// A Korean About message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
-    /// maintainer's own text. In English the note is ui-spec's own text
-    /// and the author's name is the maintainer's; both are unmarked; every
-    /// other English line is a draft.
+    /// maintainer's own text. In English the note is ui-spec's own text,
+    /// and the author's name and the copyright line are the maintainer's;
+    /// all three are unmarked; every other English line is a draft.
     #[test]
     fn the_about_drafts_are_marked() {
         let own = [
@@ -1323,6 +1323,7 @@ mod tests {
             "about-story-2",
             "about-story-3",
             "about-author-name",
+            "about-copyright",
         ];
         for id in ABOUT_IDS {
             let draft = KO_ABOUT_DRAFTS.contains(id);
