@@ -344,6 +344,15 @@ certificate is exported to CI, and CI builds and checks the unsigned
 bundle. The first Windows release is unsigned, and the SignPath
 Foundation application follows the release.
 
+Decided by the maintainer on 2026-12-09 ("윈도우는 나중에 할게. 맥먼저
+완성하는걸로. 하지만 확인은 안하더라도 정식에 가까운 퀄리티는 만들어놔."):
+release 0.1.0 is macOS only. Windows is released later; its work goes on
+meanwhile to near-final quality without waiting for a person's checks.
+What 0.1.0 still needs is in section 9 ("What 0.1.0 still needs"); the
+Windows work and its limits are in section 10. Linux stays unreleased.
+(Entered by the coordinator on 2026-12-09; wording to be reviewed by the
+maintainer.)
+
 ## 4. What the maintainer sees
 
 1. Phase 0: a test picture from Garim Camera in a browser on macOS.
@@ -1901,3 +1910,79 @@ Added to later tasks by the work so far:
 - **The update keys are in the app, and the release rehearsal ran (2026-12-09; #574, 67d7b75; tag `v0.0.1` on the never-merged branch `rehearsal/0.0.1`).** The app holds its two public keys as files the release's `sign` job verifies with; About draws the update row and a press makes one real request. The rehearsal: a manual run of `release.yml` on the branch, then the tag on that run's commit (the maintainer's yes); the tag's run was green whole at its first attempt, `sign` included; the manifest fetched from the draft verifies with key 1 and not with key 2. The macOS lane built, signed and notarised the disk image on the development Mac (no prompt of any kind), installed it over the earlier build and ran it; the Windows lane installed the draft's ARM64 Setup on the guest (16 checks at 0.0.1) and removed it; the coordinator attached the image to the draft. The draft is not published. The maintainer installed the image on their own Mac (a first install): it installs and covers; About shows the update row, "확인하지 못했어요" after a press (no release exists), the licences row and the copyright line.
 - **What the rehearsal found (2026-12-09).** (1) Setup after a FIRST approval of the camera extension: the window shows an unchanging "확인 중" for 15 to 20 s and then asks to reopen Garim; reopening works. It is the design meeting a measured limit (a process that has touched Core Media I/O before the extension exists for it never gains the camera: ADR-0012), reached on every first install; to be fixed before 0.1.0 (keep the host off those calls until the extension is in place; the wait says what is happening; a relaunch by Garim itself as the fallback). (2) Quit does not wait for the frame loop to stop (the keeper's stop races the process's exit), and a signal or a log-out runs none of Garim's exit path; the bounded wait on Quit is planned before 0.1.0, the signal and session-end paths after. (3) On one of three launches that replaced the camera extension, the first 3 s after the camera started were capture timeouts (the neutral picture); not reproduced. (4) Windows: the window needs OpenGL 2.0 from the driver and has no fallback; without it (a virtual machine without 3D acceleration; possibly Remote Desktop) nothing of Garim runs; a known limit for 0.1.0. (5) No agent could look at the installed app's screens (screen control cannot be granted an app this Mac's index does not list); the maintainer's capture stands for About; Help and the menu-bar glyph are not seen.
 - **A trial build with the 3D mask on (2026-12-09; branch `trial/0.0.1-mask3d`, never merged or tagged).** The rehearsal's commit plus one product line (the mask hold on under the mask style), signed and notarised as a zipped app for the maintainer's own Mac, so they can see the mask before deciding whether 0.1.0 switches it on. No agent has seen its picture.
+- **0.1.0 is macOS only (the maintainer, 2026-12-09).** In their words: "윈도우는 나중에 할게. 맥먼저 완성하는걸로. 하지만 확인은 안하더라도 정식에 가까운 퀄리티는 만들어놔." Release 0.1.0 publishes the macOS disk image alone; Windows is released later, and its work goes on to near-final quality meanwhile without waiting for a person's checks (section 10). What a tag's run and publishing do under this decision is in `docs/release.md`. (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+- **What 0.1.0 still needs (2026-12-09), in this order.** (a) The first-install fix: the setup guide asks for Garim Camera first and for camera access second (#587, open; its `ui-spec.md` half is #585, open); the gate that keeps the host off the camera system until the extension is in place (the macOS lane's branch `feat/macos-gate-until-extension-in-place`, part 1 pushed; ADR-0012's amendment is #586, open), with the window's rules for it (the UI lane's second piece). (b) An orderly quit: Quit waits, bounded, for the frame loop to stop (design pending). (c) A second rehearsal, tag `v0.0.2`, by the path of the first. (d) The maintainer's first approval of the camera extension on their own Mac (an M3 Max) with that build, which is the proof (a) still lacks, and their captures of Help and of the menu-bar glyph. (e) The maintainer's decisions still open: the 3D mask (the health-mask style's hold; a trial build was given to them), the guide's new sentences, the wording pass. (f) Before the first public release, the maintainer is shown exactly what goes out. (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+- **Merged since the entries above (2026-12-09).** (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+  - #578 (4f83c23): Windows Setup names its publisher and copyright holder and carries its version.
+  - #580 (4adb6af): a contrast test over every drawn pair; the light focus ring and the positive green meet their thresholds.
+  - #582 (6c9e2fb): the rule that the identity a package states to the system is literal text, in three named places.
+  - #583 (5801489): About's copyright line stands apart and the version row's label is centred; the box shown when the window fails names what follows.
+  - #584 (fb50cd8): `ui-spec.md` states that box and why the window cannot be opened (OpenGL 2.0 or later, no other path).
+- **The 3D mask is switched on for 0.1.0 (the maintainer, 2026-12-09).** Asked, after they had tried a trial build with the hold on (0.0.1 plus one line; not published), whether their "좋아" meant "(가) ZIP을 보셨고 0.1.0에 켠다" or "(나) 아직 안 보셨고 나중에 정한다", they answered "가". Neither question named a limit. Afterwards the coordinator told them it read the answer as accepting, as known limits, the eyes partly covered by the mask and the masks drawn over another detection's blur, and asked them to say if they meant otherwise; their next message answered other questions and did not object. That is the coordinator's reading, told and not objected to; it is not a waiver in their words, and the rows it concerns are put to them with their numbers before the switch. This is the decision only: `mask_hold` is still false on main. The switch is a change of its own (the UI lane; six stages; the privacy reviewer), and it does not merge before an entry here gives, for every sentence above and in ADR-0004's amendment and ADR-0025 that says "before the hold is switched on", one of: met (with the evidence), waived by the maintainer (in their words), or open. Open with the maintainer today: what the six colour swatches do under the 3D mask (its colour is fixed; the chosen colour still paints the whole-frame cover), and the cost of a face nearer than about 23 cm (answered that day: the colour question "1", the 3D mask takes the chosen colour; one face at about 16 cm, 25.8 ms, "1", accepted as a known limit; two faces that near, 56.2 ms, were not in the question and stay open). Measured anew before the switch, on the M1 with a release host: the stages' times with one and two faces near and far, and the standing picture's lengths with the mask that ships. Also approved that day, as shown to them: the setup guide's new sentences (the opening line on the first screen; "카메라 사용을 허용해 주세요" on the access step); they go in as their own change. (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+- **The 3D mask's open rows, put to the maintainer in one sheet (2026-12-09).** Each row was sent with its numbers and a recommendation; they answered "전부 추천" (all as recommended). So, in their words, accepted for 0.1.0 as known limits: a masked face whose eye the mask covers in part (0.5 to 6.5 % by the way of counting; no number is set as a limit, which answers ADR-0025's and this roadmap's "a limit the maintainer sets"); masks drawn over another detection's blur (0.4 to 1.5 %); a mask off the face of a deeply bowed head (1 to 3 of 400 frames, one clip); more of the chin showing than the accepted lower end (0.25 to 3 %); two faces both at about 16 cm (56.2 ms: the picture stutters; one such face was accepted earlier that day); a user whose window is hidden is not told that masks are unavailable (the face is blurred; a tray notice is a later change). Also accepted: the standing picture's bound stays 11 seconds, the lengths measured with the mask that ships being a little above what they had been told (9.99 to 10.19 s; 3.53 to 4.03 s); the set Mask-style budget lines (2, 4, 10 ms) were the flat drawing's and do not bind the dental mask: it is measured again on the M1 and its lines are set by the coordinator and reported. They were also told that only earlier-marked frames that were actually sent were looked at again, and did not object. Asked again whether they had looked at the thrown-back head and found it fine (this roadmap said so; no record of their words had been found), they answered "응 괜찮은거 맞아" that night. The Settings line: shown "마스크는 코와 입, 턱을 가려요. 눈은 가리지 않아요.", they gave their own wording: "마스크는 하관을 가려준다고 해줘"; the line is "마스크는 하관을 가려 줘요." (the English, "The mask covers the lower half of your face.", is a draft for the wording pass). (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+- **Windows, measured with a camera attached to the guest (2026-12-09; the Windows lane).** A Logitech C922 on the Mac was given to the ARM64 guest for two more cold boots and returned. The camera works there as a device and the DirectShow probe lists it beside Garim Camera. The window did not open in either boot (OpenGL: Windows' software 1.1 only; six boots in a row since 10:35 that day; why it opened in three boots that morning is not found), so the host never touched the camera and the rows that need a window (the real-camera rows, the privacy indicator, the window open, minimised and closed) are not done. Direct3D in that guest: the VMware adapter creates a Direct3D 11 device at feature level 11_0 and refuses Direct3D 12; the software adapter creates both. Behind the box the process exits with code 1 after the box is closed, as designed. (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
+
+## 10. Windows, after 0.1.0
+
+(Entered by the coordinator on 2026-12-09; wording to be reviewed by the
+maintainer.) Windows is not in 0.1.0 (the maintainer, 2026-12-09; section
+9). Its work goes on to near-final quality in this order:
+
+1. **Version resources** of the executables and of the filter DLLs.
+2. **Reader demand on Windows** (ADR-0012, "Where"): two of its three
+   entry conditions are met; the third, whether another process of the
+   same user can write a readers record, is not checked. Precedent is
+   gathered in the coordinator's notes: no comparable project verifies the
+   sender (OBS on Windows and macOS, akvirtualcamera, UnityCapture,
+   Microsoft's VirtualCamera sample). An amendment goes to the maintainer.
+3. **A host that stays alive in the tray with no window.**
+4. **A fallback where OpenGL 2.0 is missing.** Measured on 2026-12-09 on
+   the ARM64 guest, three cold boots (the virtual machine's 3D setting on,
+   off, on): only Windows' software OpenGL 1.1 is offered (`GDI Generic`;
+   no pixel format from a driver), egui's painter refuses it, the window
+   does not open and the designed box is shown; Direct3D 11 is present
+   and healthy in the same boots. Why the window opened in that morning's
+   boots is not found. A new graphics dependency needs an ADR and the
+   maintainer's word.
+5. **Camera starts Garim**: the installer writes `HostPath` and the host
+   accepts `--started-by-camera` (ADR-0019, ADR-0021; the filter's half is
+   on main since #256).
+
+What cannot be checked without a real PC or a person (the Windows lane,
+2026-12-09):
+
+- **A. Hardware the guest lacks:** (1) a real camera on Windows (capture,
+  formats, live cover, pacing, indicator, privacy page, a camera held by
+  another app: synthetic sources only so far); (2) an x64 PC (all
+  hands-on rows are Windows 11 ARM64; x64 only CI's device tests); (3)
+  graphics acceleration that is reliably there (window rows, look and
+  pacing of the window); (4) Windows 10 (19044 or later; no image,
+  nothing measured); (5) Remote Desktop and virtual desktop sessions.
+- **B. A person:** (6) the UAC prompt with an administrator's
+  credentials; what UAC and SmartScreen show for the unsigned Setup;
+  Smart App Control's verdict (a clean Windows 11, a real browser
+  download); (7) real meeting apps (Teams, Zoom, Meet in Edge, Chrome and
+  Firefox, in a call; only Edge 158 and Chrome 158 measured, by listing
+  cameras); (8) a Korean Windows desktop; (9) the look on a real display
+  (scaling 125, 150 and 200 %, dark mode, high DPI); (10) an upgrade
+  across real versions over days.
+- **C. A decision or a purchase:** (11) Authenticode signing; (12) the
+  same-user question of reader demand.
+
+A camera attached to the Windows guest turns (1), part of (7) and perhaps
+(3) into agent work; the Logitech camera on the Mac can be given to the
+guest for the real-camera rows.
+
+The Windows build's limits today:
+
+- The covered picture is sent only while Garim's window is on screen
+  (reader demand is macOS only, `platform::reader_demand`): with the
+  window minimised or the screen locked, a reader sees the filter's
+  grey placeholder (the neutral frame), never the raw camera; closing
+  the window quits Garim (by the code; the three window rows are not
+  yet measured on the guest).
+- The window needs OpenGL 2.0 or later from the graphics driver and has
+  no fallback (`ui-spec.md`).
+- Edge 158 and Chrome 158 are the only readers measured against the
+  product's filter (ADR-0012); Teams and Zoom are not measured.
+- Setup is not Authenticode-signed.
