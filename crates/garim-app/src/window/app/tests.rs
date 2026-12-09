@@ -91,6 +91,16 @@ fn spawn(source: Box<dyn LoopSource>, settings: pipeline::Settings) -> Keeper {
     Keeper::spawn_with(source, settings, camera, timing).expect("the keeper starts")
 }
 
+/// `app` with the tests' exit wait, [`GUARD`], longer than the product's
+/// [`EXIT_WAIT`]: on a loaded machine a stop that is only slow must not
+/// make `on_exit` give up and warn in a test that counts warnings. Every
+/// helper that builds an `App` goes through this; a test that means to
+/// give up sets a short `exit_wait` itself.
+fn on_guard(mut app: App) -> App {
+    app.exit_wait = GUARD;
+    app
+}
+
 /// The default settings, saved nowhere.
 fn unsaved() -> Saved {
     Saved::new(UserSettings::default(), CameraChoice::Automatic, None)
@@ -123,7 +133,7 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
     let keeper = spawn(source, settings());
     let strings = Strings::for_system(Locale::En, system);
     (
-        App::new(
+        on_guard(App::new(
             keeper,
             strings,
             english_start(),
@@ -131,7 +141,7 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
             None,
             unsaved(),
             false,
-        ),
+        )),
         starts,
     )
 }
@@ -413,7 +423,7 @@ fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
         reopens: None,
     }));
     let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
-    let app = App::new(
+    let app = on_guard(App::new(
         keeper,
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
@@ -421,7 +431,7 @@ fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
         None,
         unsaved(),
         false,
-    );
+    ));
     (app, count)
 }
 
@@ -556,7 +566,7 @@ fn reading_wrapped(
     let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, System::Macos);
     let language = english_start();
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         strings,
         language,
@@ -564,7 +574,7 @@ fn reading_wrapped(
         None,
         unsaved(),
         false,
-    );
+    ));
     let record = tray_on(&mut app);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -1137,10 +1147,16 @@ fn on_exit_gives_up_at_its_bound_and_has_written_the_settings() {
     run.app.choose(styled(CoverStyle::Emoji), later());
     run.app.exit_wait = Duration::from_millis(100);
     // The output thread waits at its gate, so the stop's join is held.
+    let began = Instant::now();
     let warned = warnings_during(|| eframe::App::on_exit(&mut run.app, None));
+    let took = began.elapsed();
     let phase = run.app.keeper.view().phase;
     // At once: the held output thread gives up after its guard.
     drop(release);
+    // The one real duration asserted in these tests: far above the field's
+    // 100 ms and far below the product's 3 s and the tests' 5 s, so an
+    // `on_exit` that ignores its field fails here.
+    assert!(took < Duration::from_secs(2), "on_exit took {took:?}");
     assert_eq!(warned, 1, "the give-up was not said");
     assert_ne!(phase, crate::keeper::Phase::Idle, "the stop was not held");
     assert_eq!(written(&scratch.file()), Some(styled(CoverStyle::Emoji)));
@@ -1405,7 +1421,7 @@ fn counted_on(timing: Timing) -> (App, Arc<AtomicU64>) {
     let keeper = Keeper::spawn_with(source, settings(), camera, timing).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
     let desktop = recording(System::Macos).0;
-    let app = App::new(
+    let app = on_guard(App::new(
         keeper,
         strings,
         english_start(),
@@ -1413,7 +1429,7 @@ fn counted_on(timing: Timing) -> (App, Arc<AtomicU64>) {
         None,
         unsaved(),
         false,
-    );
+    ));
     (app, starts)
 }
 
@@ -2552,7 +2568,7 @@ fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
     let keeper = spawn(Box::new(Remembers(Arc::clone(&seen))), settings());
     let strings = Strings::for_system(Locale::En, System::Macos);
     let language = english_start();
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         strings,
         language,
@@ -2560,7 +2576,7 @@ fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
         None,
         unsaved(),
         false,
-    );
+    ));
     tray_on(&mut app);
     (app, seen)
 }
@@ -3244,7 +3260,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
     let keeper = spawn(source, as_is);
     let strings = Strings::for_system(Locale::En, System::Macos);
     let desktop = recording(System::Macos).0;
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         strings,
         english_start(),
@@ -3252,7 +3268,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
         None,
         unsaved(),
         false,
-    );
+    ));
     let record = tray_on(&mut app);
     let ctx = themed();
     app.set_screen(&ctx, Screen::Settings);
@@ -3307,7 +3323,7 @@ fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray
         face_lost: FaceLostSetting::ShowAsIs,
         ..settings()
     };
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         spawn(source, as_is),
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
@@ -3315,7 +3331,7 @@ fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray
         None,
         unsaved(),
         false,
-    );
+    ));
     // A recording tray is present unless a test marks it unknown.
     let record = tray_on(&mut app);
     let ctx = themed();
@@ -6564,7 +6580,7 @@ fn scripted_with(
     let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, system);
     let language = english_start();
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         strings,
         language,
@@ -6572,7 +6588,7 @@ fn scripted_with(
         None,
         unsaved(),
         false,
-    );
+    ));
     let record = tray_on(&mut app);
     let run = Reading {
         app,
@@ -7633,7 +7649,7 @@ fn cams_app(
     };
     let keeper =
         Keeper::spawn_with(source, settings(), stored.clone(), timing).expect("the keeper starts");
-    let app = App::new(
+    let app = on_guard(App::new(
         keeper,
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
@@ -7641,7 +7657,7 @@ fn cams_app(
         None,
         Saved::new(UserSettings::default(), stored, path),
         false,
-    );
+    ));
     (app, seen)
 }
 
@@ -7727,7 +7743,7 @@ fn a_stored_camera_survives_a_save_of_another_setting() {
     let user = UserSettings::default();
     let parts = (source, user, stored.clone(), Some(scratch.file()));
     let (keeper, saved) = keeper_and_saved(parts, false, timing).expect("the keeper starts");
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
@@ -7735,7 +7751,7 @@ fn a_stored_camera_survives_a_save_of_another_setting() {
         None,
         saved,
         false,
-    );
+    ));
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
     assert!(
@@ -7777,7 +7793,7 @@ fn reading_on_settings(started_on: CameraChoice) -> Reading {
     let saved = Saved::new(UserSettings::default(), started_on, None);
     let strings = Strings::for_system(Locale::En, System::Macos);
     let (desktop, _) = recording(System::Macos);
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         strings,
         english_start(),
@@ -7785,7 +7801,7 @@ fn reading_on_settings(started_on: CameraChoice) -> Reading {
         None,
         saved,
         false,
-    );
+    ));
     let record = tray_on(&mut app);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -8248,22 +8264,28 @@ fn guide_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
 /// Delivers a frame to the running loop and draws a pass once a frame
 /// composed after it is seen, until a pass draws a tree that meets
 /// `until`; that tree. While no camera is open (a loop starting again),
-/// a pass is drawn and the keeper's turn awaited instead.
+/// or the loop is stopping, a pass is drawn and the keeper's turn awaited
+/// instead.
 fn drawn_delivering(run: &mut Reading, until: impl Fn(&App, &Tree) -> bool) -> Tree {
+    use crate::keeper::Phase;
     let composed = |view: &crate::keeper::LoopView| {
         view.status
             .as_ref()
             .map_or(0, |status| status.composed_frames)
     };
+    let ended =
+        |view: &crate::keeper::LoopView| matches!(view.phase, Phase::Stopping | Phase::Idle);
     for _ in 0..100 {
-        let before = composed(&run.app.keeper.view());
-        if delivered_if_open(run) {
-            // A loop that stops meanwhile composes nothing more: the pass
-            // below then shows what it shows, and the next round goes on.
-            let _ = run
-                .app
-                .keeper
-                .wait_for_view(|view| composed(view) > before, 100);
+        let view = run.app.keeper.view();
+        let (before, generation) = (composed(&view), view.generation);
+        if !ended(&view) && delivered_if_open(run) {
+            // A loop that stops meanwhile composes nothing more, and the
+            // next one counts from zero: the wait ends with that loop, the
+            // pass below shows what it shows, and the next round goes on.
+            let _ = run.app.keeper.wait_for_view(
+                |view| composed(view) > before || view.generation != generation || ended(view),
+                100,
+            );
         } else {
             assert!(run.app.keeper.wait_for_turn(GUARD));
         }
@@ -8406,7 +8428,9 @@ fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
     pass_of(&run.ctx, &mut run.app);
     run.app.set_screen(&run.ctx, Screen::Main);
     assert!(!guide_on_covered(&mut run));
-    eframe::App::on_exit(&mut run.app, None);
+    // The exit's stop finishes inside the bound: no "still stopping".
+    let warned = warnings_during(|| eframe::App::on_exit(&mut run.app, None));
+    assert_eq!(warned, 0, "the exit warned");
     assert!(!path.exists(), "the close was written");
     // The next run on the same file shows it again: a new app, since the
     // exit stopped this one's keeper for good.
@@ -8801,7 +8825,7 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
         },
         Arc::clone(&owner),
     ));
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         spawn(source, settings()),
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
@@ -8809,7 +8833,7 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
         None,
         unsaved(),
         false,
-    );
+    ));
     let record = tray_on(&mut app);
     let run = Reading {
         app,
@@ -9472,7 +9496,7 @@ fn on_the_real_handle(
         starts: Arc::clone(&starts),
     };
     let keeper = spawn(Box::new(counted), settings());
-    let mut app = App::new(
+    let mut app = on_guard(App::new(
         keeper,
         Strings::for_system(Locale::En, System::Macos),
         english_start(),
@@ -9480,7 +9504,7 @@ fn on_the_real_handle(
         None,
         unsaved(),
         false,
-    );
+    ));
     app.access = access;
     app.set_access_wake(waker(ctx));
     (app, script, starts)

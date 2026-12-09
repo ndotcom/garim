@@ -2846,35 +2846,17 @@ fn stop(shared: &Shared, running: Current) {
         no_reader_since: _,
         detector_gone_since: _,
     } = running;
-    let (reader, kept_stopper, kept_signals, reopening) = {
-        let mut state = shared.lock();
-        state.phase = Phase::Stopping;
-        state.can_reopen = false;
-        state.started_on = None;
-        state.reader_last_known = None;
-        let taken = (
-            state.reader.take(),
-            state.stopper.take(),
-            state.signals.take(),
-            state.reopening.take(),
-        );
-        shared.announce(state);
-        taken
-    };
+    let (reader, kept_stopper, kept_signals, reopening) = begin_stopping(shared);
     if let Some(stopper) = &stopper {
         stopper.stop();
     }
     pipeline.request_stop();
     // The two durations of a stop, so a slow quit names its cause.
-    let closing = (shared.now)();
-    close_camera(camera);
-    let close_ms = millis_since(shared, closing);
+    let close_ms = timed_ms(shared, || close_camera(camera));
     tracing::info!(close_ms, "loop stop: camera closed");
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     drop((reopening, reopen));
-    let joining = (shared.now)();
-    pipeline.stop();
-    let join_ms = millis_since(shared, joining);
+    let join_ms = timed_ms(shared, || pipeline.stop());
     tracing::info!(join_ms, "loop stop: pipeline joined");
     let last = handle.status();
     let kept_handle = {
@@ -2890,9 +2872,39 @@ fn stop(shared: &Shared, running: Current) {
     drop((kept_handle, handle));
 }
 
-/// Whole milliseconds on the keeper's clock from `since` to now.
-fn millis_since(shared: &Shared, since: Instant) -> u64 {
-    let elapsed = (shared.now)().saturating_duration_since(since);
+/// What a stop takes out of the state for the window's side: the preview's
+/// reader and stopper, the loop's signals and its `reopening`.
+type TakenAtStop = (
+    Option<PreviewReader>,
+    Option<PreviewStop>,
+    Option<Arc<dyn LoopSignals>>,
+    Option<Reopening>,
+);
+
+/// `stop`'s first critical section: the window sees `Stopping`, can no
+/// longer reopen, and the state's copies of the loop's handles are taken.
+fn begin_stopping(shared: &Shared) -> TakenAtStop {
+    let mut state = shared.lock();
+    state.phase = Phase::Stopping;
+    state.can_reopen = false;
+    state.started_on = None;
+    state.reader_last_known = None;
+    let taken = (
+        state.reader.take(),
+        state.stopper.take(),
+        state.signals.take(),
+        state.reopening.take(),
+    );
+    shared.announce(state);
+    taken
+}
+
+/// Runs `step` and returns how long it took, in whole milliseconds on the
+/// keeper's clock.
+fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
+    let began = (shared.now)();
+    step();
+    let elapsed = (shared.now)().saturating_duration_since(began);
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 

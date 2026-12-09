@@ -1361,9 +1361,46 @@ fn quit_and_wait_returns_when_the_keeper_thread_panicked() {
         ..Faults::default()
     });
     rig.wait_turn();
-    let outcome = rig.answers(|keeper| keeper.quit_and_wait(HOUR));
+    // The join, and so its log line, happen on the thread that calls.
+    let (outcome, errors) = rig.answers(|keeper| errors_logged(|| keeper.quit_and_wait(HOUR)));
     assert_eq!(outcome, QuitOutcome::Stopped);
     assert!(rig.source_dropped.try_recv().is_ok(), "the source lives");
+    let panicked = errors
+        .lines()
+        .filter(|line| line.contains("the keeper thread panicked"))
+        .count();
+    assert_eq!(panicked, 1, "{errors}");
+}
+
+/// Runs `call` and returns its answer with the ERROR lines logged on this
+/// thread meanwhile, through a subscriber scoped to this thread. Only this
+/// test's thread ever reaches the line it looks for, so no other thread
+/// can have settled that line's callsite before the capture.
+fn errors_logged<T>(call: impl FnOnce() -> T) -> (T, String) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || Sink(Arc::clone(&sink)))
+        .finish();
+    let answer = tracing::subscriber::with_default(subscriber, call);
+    let text = String::from_utf8_lossy(&lines.lock().unwrap()).into_owned();
+    (answer, text)
+}
+
+/// Appends what the subscriber writes to the shared buffer.
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
