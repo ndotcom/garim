@@ -11,6 +11,7 @@ use crate::i18n::{LanguageChoice, Locale};
 use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
+use crate::theme::contrast::ratio;
 use crate::updater::{FailureKind, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
@@ -20,9 +21,10 @@ use crate::window::test_support::{
 };
 use crate::window::tray::recording::{Record, Recording};
 use egui::accesskit::{Live, Node, NodeId, Role};
+use egui::epaint::TextShape;
 use egui::{
-    Event, Key, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, pos2,
-    vec2,
+    Color32, Event, Key, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportId,
+    ViewportInfo, pos2, vec2,
 };
 use garim_capture::Access;
 use garim_capture::fake::{FakePicture, Layout};
@@ -1950,6 +1952,60 @@ fn the_confirmation_dialog_is_named_by_its_title_and_described_by_its_sentence()
     let body = app.strings.label(settings_view::CONFIRM_BODY_ID);
     assert_eq!(dialog.label(), Some(title.as_str()));
     assert_eq!(dialog.description(), Some(body.as_str()));
+}
+
+/// The colour each section of a painted text is drawn in, as epaint
+/// resolves it: the shape's override, else the section's own colour, the
+/// placeholder standing for the shape's fallback.
+fn painted_colours(text: &TextShape) -> Vec<Color32> {
+    let sections = text.galley.job.sections.iter();
+    let own = sections.map(|section| match section.format.color {
+        Color32::PLACEHOLDER => text.fallback_color,
+        colour => colour,
+    });
+    own.map(|colour| text.override_text_color.unwrap_or(colour))
+        .collect()
+}
+
+/// The confirmation's stock button 가린 채로 두기 (enabled; the other one is
+/// disabled when the dialog opens, and an inactive component is exempt), as
+/// painted: its label against the dialog's fill and against each state's
+/// button fill, 4.5:1 or more in both themes.
+#[test]
+fn the_confirmations_keep_button_is_painted_legibly_in_both_themes() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (ctx, mut app, _) = on_settings(UserSettings::default());
+        ctx.set_theme(theme);
+        app.confirm = Some(Confirm {
+            focus_pending: true,
+            shown_at: None,
+        });
+        let tree = shown_twice(&ctx, |ui| app.both(ui));
+        let keep = app.strings.label("confirm-as-is-keep");
+        let painted = painted_texts(&tree, &keep);
+        let [label] = painted[..] else {
+            panic!("{theme:?}: {keep} painted {} times", painted.len());
+        };
+        assert_eq!(label.opacity_factor, 1.0, "{theme:?}");
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let widgets = &visuals.widgets;
+        let grounds = [
+            ("window", visuals.window_fill()),
+            ("inactive", widgets.inactive.weak_bg_fill),
+            ("hovered", widgets.hovered.weak_bg_fill),
+            ("active", widgets.active.weak_bg_fill),
+        ];
+        let rgb = |colour: Color32| {
+            assert_eq!(colour.a(), 0xff, "{theme:?} {colour:?}");
+            [colour.r(), colour.g(), colour.b()]
+        };
+        for colour in painted_colours(label) {
+            for (ground, fill) in grounds {
+                let measured = ratio(rgb(colour), rgb(fill));
+                assert!(measured >= 4.5, "{theme:?} on {ground}: {measured}");
+            }
+        }
+    }
 }
 
 /// On Windows and Linux the strip's close button and the window's are both

@@ -1,7 +1,8 @@
 /* Garim UI styles. Token values and component metrics follow SEED Design 3.5.0
    (Apache-2.0, Copyright Danggeun Market Inc.), adapted for a small desktop window.
    Garim uses SEED's neutral and positive roles, and its brand colour #ff6600 as the one accent,
-   for the main button, radios, progress and selection ticks (ADR-0005).
+   for the main button, radios, progress, the selection badge and the setup screen's picture
+   (ADR-0005).
    The UI typeface is Pretendard (SIL OFL 1.1); scripts it lacks fall back to the system font. */
 .app {
   box-sizing: border-box;

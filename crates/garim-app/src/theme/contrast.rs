@@ -23,6 +23,16 @@
 //! Inactive components are exempt: the disabled look (`fg-disabled`) is not
 //! held to a threshold.
 //!
+//! Not a row: egui's own scroll bar in Settings, About and Help (their
+//! `ScrollArea`). Its colours are egui's, not tokens, so the scan cannot see
+//! it. Garim keeps egui 0.37's default, `ScrollStyle::floating`: the bar is
+//! not drawn (opacity 0) until the pointer is over the scroll area, then
+//! drawn at opacity 0.6 and in full while the pointer is on the bar; its
+//! handle takes the widget visuals' `fg_stroke` colour. Scrolling does not
+//! depend on it: the wheel and the trackpad scroll the area, and an item
+//! the keyboard focuses is brought into view (`group::bring_into_view`). It
+//! shows the position only while the pointer is over the area.
+//!
 //! A pair either meets its threshold or is a recorded exception, pinned with
 //! its measured ratio and recorded again in `design/tokens.json`'s
 //! `contrast` section. A token the window starts to draw fails
@@ -171,6 +181,9 @@ const ACCENT_MARKS: &str = "ADR-0005: the accent is limited to the bold label of
 const PRESSED: &str = "a transient state of the same button; reported 2026-12-09";
 const CHOSEN_LOOK: &str =
     "the maintainer chose today's look over a 3:1 version, having seen both (2026-12-09)";
+
+const SWATCH_EDGE: &str = "the same faint stroke as the unselected radio's ring; recorded with \
+                           it by the coordinator, who told the maintainer (2026-12-09)";
 
 const TRACK: &str = "bg-neutral-weak-alpha";
 const BLOCK: &str = "bg-layer-default";
@@ -341,7 +354,34 @@ const ROWS: &[Row] = &[
          block",
     )
     .painted_on("mask-white")
-    .below((Some(1.43), None), "1.4.11", CHOSEN_LOOK),
+    .below((Some(1.43), None), "1.4.11", SWATCH_EDGE),
+    pair(
+        "stroke-neutral-weak",
+        BLOCK,
+        Mark,
+        "the pale mask-colour swatch's edge (controls::swatch): the beige swatch on the light \
+         block",
+    )
+    .painted_on("mask-beige")
+    .below((Some(2.01), None), "1.4.11", SWATCH_EDGE),
+    pair(
+        "stroke-neutral-weak",
+        BLOCK,
+        Mark,
+        "the pale mask-colour swatch's edge (controls::swatch): the pink swatch on the light \
+         block",
+    )
+    .painted_on("mask-pink")
+    .below((Some(2.11), None), "1.4.11", SWATCH_EDGE),
+    pair(
+        "stroke-neutral-weak",
+        BLOCK,
+        Mark,
+        "the pale mask-colour swatch's edge (controls::swatch): the sky swatch on the light \
+         block",
+    )
+    .painted_on("mask-sky")
+    .below((Some(2.08), None), "1.4.11", SWATCH_EDGE),
     pair(
         "stroke-neutral-weak",
         BLOCK,
@@ -350,7 +390,7 @@ const ROWS: &[Row] = &[
          block",
     )
     .painted_on("mask-black")
-    .below((None, Some(2.59)), "1.4.11", CHOSEN_LOOK),
+    .below((None, Some(2.59)), "1.4.11", SWATCH_EDGE),
     // The segmented control's chosen state.
     pair(
         "palette-gray-00",
@@ -441,6 +481,18 @@ fn the_formula_matches_wcags_own_values() {
 fn every_drawn_pair_meets_its_threshold_or_is_a_recorded_exception() {
     let mut wrong = Vec::new();
     for row in ROWS {
+        if let Expect::Below {
+            light: None,
+            dark: None,
+            ..
+        } = row.expect
+        {
+            wrong.push(format!(
+                "{} ({}): an exception in no theme",
+                row.name(),
+                row.what
+            ));
+        }
         for (theme, palette) in THEMES {
             let measured = measure(row, palette);
             let threshold = row.kind.threshold();
@@ -463,8 +515,15 @@ fn every_drawn_pair_meets_its_threshold_or_is_a_recorded_exception() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-const SWATCHES: &str = "the swatches; their ticks are held by \
-                        window/controls/tests.rs, each_swatch_tick_has_3_to_1_contrast";
+/// The swatches' fills. `each_swatch_tick_has_3_to_1_contrast`
+/// (window/controls/tests.rs) holds only the tick against its swatch. The
+/// swatch against the block is held here: by an edge row where the fill
+/// alone is below 3:1 (the pale ones, recorded), and otherwise by the
+/// fill's own contrast;
+/// [`every_swatch_stands_apart_from_the_block_by_its_fill_or_an_edge_row`]
+/// checks that every swatch is one or the other in both themes.
+const SWATCHES: &str = "the swatches: the tick by each_swatch_tick_has_3_to_1_contrast, the \
+                        swatch against the block by its fill or an edge row here";
 
 /// Drawn tokens whose pairs another test holds.
 const OWN_TEST: &[(&str, &str)] = &[
@@ -480,7 +539,10 @@ const OWN_TEST: &[(&str, &str)] = &[
     ),
 ];
 
-/// Drawn tokens that no threshold applies to.
+/// Drawn tokens that no threshold applies to. The setup screen's mask
+/// picture (`setup_view::mask`, `bg-brand-solid` on the block) is
+/// decoration too, but its token is placed by other rows, so this list
+/// cannot hold it.
 const DECORATION: &[(&str, &str)] = &[
     (
         "palette-gray-300",
@@ -502,6 +564,24 @@ const DECORATION: &[(&str, &str)] = &[
          label goes, this becomes a state cue",
     ),
 ];
+
+#[test]
+fn every_swatch_stands_apart_from_the_block_by_its_fill_or_an_edge_row() {
+    let swatches = LIGHT.named().map(|(name, _)| name);
+    let mut bare = Vec::new();
+    for name in swatches.iter().filter(|name| name.starts_with("mask-")) {
+        let edged = ROWS
+            .iter()
+            .any(|row| row.a == "stroke-neutral-weak" && row.b == BLOCK && row.a_on == Some(*name));
+        for (theme, palette) in THEMES {
+            let fill = ratio(solid(token(palette, name)), solid(token(palette, BLOCK)));
+            if fill < 3.0 && !edged {
+                bare.push(format!("{name}, {theme}: fill {fill:.4} and no edge row"));
+            }
+        }
+    }
+    assert!(bare.is_empty(), "\n{}", bare.join("\n"));
+}
 
 /// The `.rs` files under `dir`, at any depth, but those named `tests.rs`.
 fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
