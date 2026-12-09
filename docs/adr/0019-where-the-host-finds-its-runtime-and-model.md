@@ -184,7 +184,12 @@ key not to be virtualized (`REG_KEY_DONT_VIRTUALIZE`), and installs into a
 directory that carries no low integrity label (a program whose file is
 labelled low starts at low integrity whoever starts it). Garim Camera's
 filter starts the host from that value and from nowhere else (ADR-0021,
-amendment "the filter starts the host"). Order of work: the installer
+amendment "the filter starts the host"). [Changed
+2026-12-09 (#619): the shipped filter does not call the start step: a
+reader's run only records that it wants the host. The call returns with
+the change that completes the conditions of this note; from then on both
+that call and the value are needed for a start. (Entered by the
+coordinator; wording to be reviewed by the maintainer.)] Order of work: the installer
 writes the value only once ALL of these hold (amended on 2026-12-02: the
 first alone would let an installer start a host that never quits and that
 nothing on screen accounts for): the app accepts the argument the filter

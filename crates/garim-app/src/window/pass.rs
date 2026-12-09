@@ -26,8 +26,8 @@ use garim_vcam::ReaderCount;
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
 use crate::pipeline::{InferenceState, MaskHint, PreviewReader};
 use crate::view_model::{
-    self, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock, Picture, Readers, Row, STALE_AFTER,
-    StartFailure, StateView, StatusClock,
+    self, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock, Picture, Readers, RefusedClock, Row,
+    STALE_AFTER, StartFailure, StateView, StatusClock,
 };
 use crate::window::picture::{PictureFacts, PreviewTexture};
 
@@ -62,7 +62,14 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// ([`Preview::set_guide`]); unseen facts never carry it.
 /// Nothing reports the normal camera or application names before a later
 /// phase, so `normal_camera_in_use` is `false` and no name is set.
-pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>) -> Facts {
+/// `refused_long` is [`Facts::refused_long`] from the loop's refusal clock
+/// ([`RefusedClock`]), which the caller feeds once per pass.
+pub fn facts(
+    view: &LoopView,
+    liveness: Liveness,
+    picture: Option<PictureFacts>,
+    refused_long: bool,
+) -> Facts {
     let status = view.status.as_ref();
     let standing = status.and_then(|status| status.capture_standing);
     Facts {
@@ -85,6 +92,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>)
             .is_some_and(|status| matches!(status.inference, InferenceState::Failed(_))),
         start_failed: view.start_error.is_some(),
         transport_start_failed: status.is_some_and(|status| status.transport_start.is_some()),
+        refused_long: refused_long && status.is_some(),
         normal_camera_in_use: false,
         garim_camera_app: None,
         normal_camera_app: None,
@@ -208,9 +216,9 @@ pub fn shown_liveness(view: &LoopView, still_for: Duration) -> Liveness {
 /// and with camera permission off no camera frame is captured). Deciding
 /// with "no picture" and any other row would be wrong: the as-is row without
 /// a picture asks for none, yet with its picture it shows it.
-fn may_show_preview(view: &LoopView, liveness: Liveness) -> bool {
+fn may_show_preview(view: &LoopView, liveness: Liveness, refused_long: bool) -> bool {
     // Only the picture is read: the camera group changes no picture.
-    let without = view_model::window_view(&facts(view, liveness, None), false);
+    let without = view_model::window_view(&facts(view, liveness, None, refused_long), false);
     liveness == Liveness::Live && !matches!(without.picture, Picture::Panel { .. })
 }
 
@@ -259,6 +267,9 @@ pub struct Preview {
     picture_loop: Option<u64>,
     /// One clock per loop, with that loop's generation.
     clock: Option<(u64, StatusClock)>,
+    /// One refusal clock per loop, with that loop's generation, fed on
+    /// drawn and unseen passes alike.
+    refused: Option<(u64, RefusedClock)>,
     /// The face-covered row's strip clock, with the generation of the loop
     /// it was started for; dropped with the picture.
     strip_clock: Option<(u64, MaskNoteClock)>,
@@ -309,13 +320,14 @@ impl Preview {
         let view = keeper.view();
         self.adopt_reader(keeper, &view);
         let liveness = self.settle(&view, now);
-        if may_show_preview(&view, liveness) {
+        let refused_long = self.refused_long(&view, now.0);
+        if may_show_preview(&view, liveness, refused_long) {
             self.take_picture(ctx, view.generation);
         } else {
             self.clear_picture();
         }
         let group = camera_group(&view);
-        self.output(&view, liveness, group, now.0)
+        self.output(&view, liveness, refused_long, group, now.0)
     }
 
     /// The liveness of `view` at `now`, after applying the gap rule: the
@@ -368,7 +380,8 @@ impl Preview {
     pub fn unseen_facts(&mut self, keeper: &Keeper, now: Instant) -> Facts {
         let view = keeper.view();
         let liveness = shown_liveness(&view, self.still_for(&view, now));
-        facts(&view, liveness, None)
+        let refused_long = self.refused_long(&view, now);
+        facts(&view, liveness, None, refused_long)
     }
 
     /// The user closed the strip of the view last returned.
@@ -448,6 +461,25 @@ impl Preview {
         })
     }
 
+    /// [`Facts::refused_long`] for the running loop at `now`, on that loop's
+    /// own refusal clock (a new loop starts a new one, so no run is carried
+    /// over from another loop).
+    fn refused_long(&mut self, view: &LoopView, now: Instant) -> bool {
+        let Some(status) = view.status.as_ref() else {
+            return false;
+        };
+        if self
+            .refused
+            .as_ref()
+            .is_none_or(|(generation, _)| *generation != view.generation)
+        {
+            self.refused = Some((view.generation, RefusedClock::default()));
+        }
+        self.refused
+            .as_mut()
+            .is_some_and(|(_, clock)| clock.seen(status.refused_runs, status.refused_in_run, now))
+    }
+
     fn clear_picture(&mut self) {
         if let Some((_, reader)) = &self.reader {
             reader.want(false);
@@ -461,11 +493,13 @@ impl Preview {
     /// preview clears the picture, and is then chosen again without it, so
     /// the facts always describe what is drawn. The mask note joins the
     /// facts after the row is known; it changes the strip only, never the
-    /// row.
+    /// row. `refused_long` was read once for this pass: the facts are built
+    /// twice when the picture is cleared, and the clock is fed once.
     fn output(
         &mut self,
         view: &LoopView,
         liveness: Liveness,
+        refused_long: bool,
         camera_group: bool,
         now: Instant,
     ) -> PassOutput {
@@ -477,7 +511,7 @@ impl Preview {
         let guided = |picture| {
             let joined = Facts {
                 guide,
-                ..facts(view, liveness, picture)
+                ..facts(view, liveness, picture, refused_long)
             };
             view_model::held(joined, hold)
         };
@@ -574,6 +608,8 @@ mod tests {
             neutral_at: 0,
             neutral_causes: NeutralCounts::ZERO,
             not_sent: 0,
+            refused_runs: 0,
+            refused_in_run: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,
             late: 0,
@@ -667,7 +703,7 @@ mod tests {
                 readers: count,
                 ..running()
             };
-            facts(&view, Liveness::Live, None).readers
+            facts(&view, Liveness::Live, None, false).readers
         };
         assert_eq!(readers(ReaderCount::Known(0)), Readers::NoReader);
         assert_eq!(readers(ReaderCount::Known(2)), Readers::Reading);
@@ -681,7 +717,7 @@ mod tests {
             start_error: failed_start(permission),
             ..idle()
         };
-        let shown = facts(&view, Liveness::NotStarted, None);
+        let shown = facts(&view, Liveness::NotStarted, None, false);
         assert!(shown.start_failed);
         assert_eq!(shown.capture_error, Some(CaptureErrorKind::Permission));
         let output = StageError {
@@ -692,7 +728,7 @@ mod tests {
             start_error: failed_start(output),
             ..idle()
         };
-        let shown = facts(&view, Liveness::NotStarted, None);
+        let shown = facts(&view, Liveness::NotStarted, None, false);
         assert!(shown.start_failed);
         assert_eq!(shown.capture_error, None);
     }
@@ -708,7 +744,7 @@ mod tests {
             start_error: failed_start(StageError::capture(CaptureErrorKind::Permission)),
             ..running()
         };
-        let shown = facts(&view, Liveness::Live, None);
+        let shown = facts(&view, Liveness::Live, None, false);
         assert_eq!(shown.capture_error, Some(CaptureErrorKind::Permission));
     }
 
@@ -719,7 +755,7 @@ mod tests {
             ..running()
         };
         let picture = PictureFacts::live(PolicyOutput::NoPerson);
-        let shown = facts(&view, Liveness::Live, Some(picture));
+        let shown = facts(&view, Liveness::Live, Some(picture), false);
         assert_eq!(shown.published, Some(BLUR));
         assert_eq!(shown.picture, Some(PolicyOutput::NoPerson));
         assert_eq!(shown.composed, Some(PolicyOutput::Covered));
@@ -738,8 +774,8 @@ mod tests {
             }),
             ..running()
         };
-        assert!(facts(&view, Liveness::Live, None).inference_failed);
-        assert!(!facts(&running(), Liveness::Live, None).inference_failed);
+        assert!(facts(&view, Liveness::Live, None, false).inference_failed);
+        assert!(!facts(&running(), Liveness::Live, None, false).inference_failed);
     }
 
     #[test]
@@ -752,9 +788,9 @@ mod tests {
             }),
             ..running()
         };
-        assert!(!may_show_preview(&permission, Liveness::Live));
-        assert!(may_show_preview(&running(), Liveness::Live));
-        assert!(!may_show_preview(&running(), Liveness::Stopped));
+        assert!(!may_show_preview(&permission, Liveness::Live, false));
+        assert!(may_show_preview(&running(), Liveness::Live, false));
+        assert!(!may_show_preview(&running(), Liveness::Stopped, false));
         // An as-is loop whose picture is not on screen yet asks for none
         // without it, and still takes it: with it, its row shows it.
         let as_is = LoopView {
@@ -765,7 +801,7 @@ mod tests {
             readers: ReaderCount::Known(0),
             ..running()
         };
-        assert!(may_show_preview(&as_is, Liveness::Live));
+        assert!(may_show_preview(&as_is, Liveness::Live, false));
     }
 
     /// A live loop whose transport's start failed, so the session is
@@ -788,9 +824,9 @@ mod tests {
 
     #[test]
     fn facts_carry_the_transports_failed_start() {
-        assert!(facts(&not_connected(), Liveness::Live, None).transport_start_failed);
-        assert!(!facts(&running(), Liveness::Live, None).transport_start_failed);
-        assert!(!facts(&idle(), Liveness::NotStarted, None).transport_start_failed);
+        assert!(facts(&not_connected(), Liveness::Live, None, false).transport_start_failed);
+        assert!(!facts(&running(), Liveness::Live, None, false).transport_start_failed);
+        assert!(!facts(&idle(), Liveness::NotStarted, None, false).transport_start_failed);
     }
 
     /// The row asks for the live picture: the pass takes it, and the view it
@@ -798,14 +834,14 @@ mod tests {
     #[test]
     fn the_not_connected_row_keeps_the_preview() {
         let view = not_connected();
-        assert!(may_show_preview(&view, Liveness::Live));
+        assert!(may_show_preview(&view, Liveness::Live, false));
         let ctx = egui::Context::default();
         let mut preview = Preview::new();
         let rows = [[0_u8; 8]; 2];
         let rows = rows.iter().map(|row| row.as_slice());
         let covered = PictureFacts::live(PolicyOutput::Covered);
         preview.texture.upload(&ctx, [2, 2], rows, covered);
-        let shown = preview.output(&view, Liveness::Live, false, Instant::now());
+        let shown = preview.output(&view, Liveness::Live, false, false, Instant::now());
         assert_eq!(shown.view.row, view_model::Row::NotFeeding);
         let strip = shown.view.strip().map(view_model::Message::id);
         assert_eq!(strip, Some("state-strip-not-feeding"));
@@ -838,7 +874,13 @@ mod tests {
         let guide = Some(view_model::GUIDE_STRIP_ID);
         for shown in [false, true, false] {
             preview.set_guide(shown);
-            let output = preview.output(&nobody_reads(), Liveness::Live, false, Instant::now());
+            let output = preview.output(
+                &nobody_reads(),
+                Liveness::Live,
+                false,
+                false,
+                Instant::now(),
+            );
             assert_eq!(output.view.row, Row::FaceCovered, "{shown}");
             assert_eq!(output.facts.guide, shown);
             let strip = output.view.strip().map(view_model::Message::id);
@@ -849,7 +891,7 @@ mod tests {
         }
         // A pass whose facts read a reader carries no sentence.
         preview.set_guide(true);
-        let output = preview.output(&running(), Liveness::Live, false, Instant::now());
+        let output = preview.output(&running(), Liveness::Live, false, false, Instant::now());
         assert!(output.facts.guide);
         assert_eq!(output.view.row, Row::FaceCovered);
         assert_eq!(output.view.strip(), None);
@@ -887,7 +929,7 @@ mod tests {
                 preview.texture.upload(&ctx, [2, 2], pixels, covered);
                 preview.picture_loop = Some(view.generation);
             }
-            let shown = preview.output(&view, liveness, false, now);
+            let shown = preview.output(&view, liveness, false, false, now);
             rows.push((shown.view.row, shown.texture.is_some()));
         }
         rows
@@ -994,7 +1036,7 @@ mod tests {
                 &view,
                 (now, SystemTime::UNIX_EPOCH + since + self.wall_ahead),
             );
-            if let Some(picture) = picture.filter(|_| may_show_preview(&view, liveness)) {
+            if let Some(picture) = picture.filter(|_| may_show_preview(&view, liveness, false)) {
                 let rows = [[0_u8; 8]; 2];
                 let rows = rows.iter().map(|row| row.as_slice());
                 self.preview
@@ -1002,7 +1044,7 @@ mod tests {
                     .upload(&self.ctx, [2, 2], rows, picture);
                 self.preview.picture_loop = Some(generation);
             }
-            let shown = self.preview.output(&view, liveness, false, now);
+            let shown = self.preview.output(&view, liveness, false, false, now);
             let mut painted = self.ctx.run_ui(egui::RawInput::default(), |_| {});
             painted.textures_delta.clear();
             assert_eq!(shown.view.row, Row::FaceCovered);
@@ -1208,7 +1250,7 @@ mod tests {
     /// liveness the pass would give it.
     fn row_of(view: &LoopView) -> Row {
         let liveness = shown_liveness(view, Duration::ZERO);
-        view_model::window_view(&facts(view, liveness, None), false).row
+        view_model::window_view(&facts(view, liveness, None, false), false).row
     }
 
     /// No loop, after a start that returned `start_error`.
@@ -1298,20 +1340,20 @@ mod tests {
                 // The policy's row for the neutral frame, which has no strip.
                 CaptureErrorKind::Timeout => (Row::Preparing, None),
             };
-            let read = facts(&view, Liveness::Live, None);
+            let read = facts(&view, Liveness::Live, None, false);
             let shown = view_model::window_view(&read, false);
             assert_eq!(shown.row, expected, "{kind:?}");
             assert_eq!(read.camera_unavailable, unavailable, "{kind:?}");
             assert_eq!(shown.strip().map(|message| message.id()), strip, "{kind:?}");
         }
-        assert!(!facts(&running(), Liveness::Live, None).camera_unavailable);
+        assert!(!facts(&running(), Liveness::Live, None, false).camera_unavailable);
     }
 
     /// The fact is the standing kind only, set with `camera_unavailable`.
     #[test]
     fn only_other_and_an_unusable_picture_size_read_as_camera_silent() {
         for kind in KINDS {
-            let read = facts(&standing(kind), Liveness::Live, None);
+            let read = facts(&standing(kind), Liveness::Live, None, false);
             let silent = matches!(
                 kind,
                 CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered
@@ -1319,7 +1361,7 @@ mod tests {
             assert_eq!(read.camera_silent, silent, "{kind:?}");
             assert!(!read.camera_silent || read.camera_unavailable, "{kind:?}");
         }
-        assert!(!facts(&running(), Liveness::Live, None).camera_silent);
+        assert!(!facts(&running(), Liveness::Live, None, false).camera_silent);
     }
 
     #[test]
@@ -1374,7 +1416,7 @@ mod tests {
         let view = after(failed_start(StageError::capture(
             CaptureErrorKind::NotFound,
         )));
-        assert!(!facts(&view, Liveness::NotStarted, None).chosen_camera_not_found);
+        assert!(!facts(&view, Liveness::NotStarted, None, false).chosen_camera_not_found);
         assert_eq!(row_of(&view), Row::CameraCannotOpen);
     }
 
@@ -1383,7 +1425,7 @@ mod tests {
         let view = chosen(after(failed_start(StageError::capture(
             CaptureErrorKind::NotFound,
         ))));
-        assert!(facts(&view, Liveness::NotStarted, None).chosen_camera_not_found);
+        assert!(facts(&view, Liveness::NotStarted, None, false).chosen_camera_not_found);
         assert_eq!(row_of(&view), Row::ChosenCameraAbsent);
     }
 
@@ -1393,13 +1435,13 @@ mod tests {
         let view = chosen(after(failed_start(StageError::capture(
             CaptureErrorKind::Busy,
         ))));
-        let read = facts(&view, Liveness::NotStarted, None);
+        let read = facts(&view, Liveness::NotStarted, None, false);
         assert!(!read.chosen_camera_not_found);
         let shown = view_model::window_view(&read, true);
         assert_eq!(shown.row, Row::CameraCannotOpen);
         assert_eq!(shown.action, Some(view_model::Action::TryAgain));
         let running = chosen(standing(CaptureErrorKind::Busy));
-        assert!(!facts(&running, Liveness::Live, None).chosen_camera_not_found);
+        assert!(!facts(&running, Liveness::Live, None, false).chosen_camera_not_found);
         assert_eq!(row_of(&running), Row::CameraCannotOpen);
     }
 
@@ -1416,7 +1458,7 @@ mod tests {
             }),
             ..running()
         });
-        assert!(facts(&view, Liveness::Live, None).chosen_camera_not_found);
+        assert!(facts(&view, Liveness::Live, None, false).chosen_camera_not_found);
         assert_eq!(row_of(&view), Row::ChosenCameraAbsent);
     }
 
@@ -1426,15 +1468,17 @@ mod tests {
     fn only_a_capture_not_found_reads_as_the_chosen_camera_not_found() {
         let not_found = StageError::capture(CaptureErrorKind::NotFound);
         let ended_by_itself = chosen(after(ended(not_found)));
-        assert!(!facts(&ended_by_itself, Liveness::NotStarted, None).chosen_camera_not_found);
+        assert!(
+            !facts(&ended_by_itself, Liveness::NotStarted, None, false).chosen_camera_not_found
+        );
         for kind in KINDS {
             let view = chosen(after(failed_start(StageError::capture(kind))));
-            let read = facts(&view, Liveness::NotStarted, None).chosen_camera_not_found;
+            let read = facts(&view, Liveness::NotStarted, None, false).chosen_camera_not_found;
             assert_eq!(read, kind == CaptureErrorKind::NotFound, "{kind:?}");
         }
         for stage in OTHER_STAGES {
             let view = chosen(after(failed_start(fatal(stage))));
-            assert!(!facts(&view, Liveness::NotStarted, None).chosen_camera_not_found);
+            assert!(!facts(&view, Liveness::NotStarted, None, false).chosen_camera_not_found);
         }
     }
 
@@ -1445,7 +1489,7 @@ mod tests {
             camera_outdated: true,
             ..running()
         };
-        let read = facts(&view, Liveness::Live, None);
+        let read = facts(&view, Liveness::Live, None, false);
         assert_eq!((read.cameras_listed, read.camera_outdated), (3, true));
     }
 
@@ -1457,7 +1501,10 @@ mod tests {
                 reader_lately: lately,
                 ..running()
             };
-            assert_eq!(facts(&view, Liveness::Live, None).reader_lately, lately);
+            assert_eq!(
+                facts(&view, Liveness::Live, None, false).reader_lately,
+                lately
+            );
         }
     }
 
@@ -1469,7 +1516,7 @@ mod tests {
                 reopening,
                 ..standing(CaptureErrorKind::Busy)
             };
-            let read = facts(&view, Liveness::Live, None);
+            let read = facts(&view, Liveness::Live, None, false);
             assert_eq!((read.can_reopen, read.reopening), (can_reopen, reopening));
         }
         let view = LoopView {
@@ -1478,7 +1525,7 @@ mod tests {
             ..standing(CaptureErrorKind::Busy)
         };
         assert_eq!(row_of(&view), Row::Starting);
-        let read = facts(&idle(), Liveness::NotStarted, None);
+        let read = facts(&idle(), Liveness::NotStarted, None, false);
         assert!(!read.can_reopen && !read.reopening);
     }
 
@@ -1491,7 +1538,7 @@ mod tests {
             (Phase::Stopping, false),
         ] {
             let view = LoopView { phase, ..running() };
-            let read = facts(&view, Liveness::NotStarted, None);
+            let read = facts(&view, Liveness::NotStarted, None, false);
             assert_eq!(read.loop_exists_or_starting, exists, "{phase:?}");
         }
     }
@@ -1509,7 +1556,10 @@ mod tests {
                 access,
                 ..after(permission)
             };
-            assert_eq!(facts(&view, Liveness::NotStarted, None).access, access);
+            assert_eq!(
+                facts(&view, Liveness::NotStarted, None, false).access,
+                access
+            );
             let row = if access == Some(Access::Pending) {
                 Row::CameraAccessAsking
             } else {
@@ -1538,7 +1588,7 @@ mod tests {
             };
             let view = after(ended(gone));
             assert_eq!(row_of(&view), Row::Stopped, "{recovery:?}");
-            let read = facts(&view, Liveness::NotStarted, None);
+            let read = facts(&view, Liveness::NotStarted, None, false);
             assert!(read.stopped_on_detector, "{recovery:?}");
         }
         for view in [
@@ -1547,7 +1597,7 @@ mod tests {
             after(failed_start(fatal(Stage::Detect))),
             running(),
         ] {
-            let read = facts(&view, Liveness::NotStarted, None);
+            let read = facts(&view, Liveness::NotStarted, None, false);
             assert!(!read.stopped_on_detector, "{view:?}");
         }
     }

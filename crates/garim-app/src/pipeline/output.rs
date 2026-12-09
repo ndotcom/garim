@@ -707,6 +707,7 @@ where
         self.force_neutral = result.is_err();
         context.shared.update_status(|status| {
             status.composed_frames += 1;
+            status.count_refusal(result == Ok(SendOutcome::Dropped));
             status.timing.late_sends += u64::from(late);
             if sent {
                 status.sent += 1;
@@ -947,6 +948,7 @@ where
         }
         context.shared.update_status(|status| {
             status.composed_frames += 1;
+            status.count_refusal(result == Ok(SendOutcome::Dropped));
             status.late += u64::from(counts.late);
             status.timing.sent_late += u64::from(counts.sent_late);
             if let Some(bucket) = counts.closed {
@@ -1009,8 +1011,8 @@ mod tests {
     use garim_vcam::fake::FakeCamera;
 
     use super::{
-        Held, LATE, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt, on_timeout,
-        too_old,
+        Counts, Held, LATE, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt,
+        on_timeout, too_old,
     };
     use crate::pipeline::handoff::{Pair, Slot};
     use crate::pipeline::preview::{self, MaskHint, PreviewReader, PreviewTap};
@@ -2316,5 +2318,124 @@ mod tests {
         let counts = status_of(&context).neutral_causes;
         assert_eq!(counts.of(NeutralCause::CaptureError), 5);
         assert_eq!(counts.of(NeutralCause::NoPairInTime), 5);
+    }
+
+    /// `(refused_runs, refused_in_run)` of the status.
+    fn refusals(context: &Context) -> (u64, u64) {
+        let status = status_of(context);
+        (status.refused_runs, status.refused_in_run)
+    }
+
+    /// The output after its start-up frame and one refused pair: a run of
+    /// one.
+    fn refusing(
+        context: &Context,
+    ) -> Output<FakeCamera, NoDraw, impl FnMut(RenderSettings) -> Result<NoDraw, StageError>> {
+        let mut output = started(context, || NoDraw, None);
+        output.camera.set_room(false);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(context, &ordinary(&mut frames));
+        assert_eq!(refusals(context), (1, 1));
+        output
+    }
+
+    #[test]
+    fn a_run_of_refusals_is_counted_and_a_new_run_raises_the_run_counter() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        assert_eq!(refusals(&context), (0, 0), "the start-up frame was taken");
+        let mut frames = Frames::new(context.size);
+        output.camera.set_room(false);
+        for _ in 0..3 {
+            output.send_pair(&context, &ordinary(&mut frames));
+        }
+        assert_eq!(refusals(&context), (1, 3));
+        output.camera.set_room(true);
+        output.send_pair(&context, &ordinary(&mut frames));
+        output.camera.set_room(false);
+        for _ in 0..2 {
+            output.send_pair(&context, &ordinary(&mut frames));
+        }
+        assert_eq!(refusals(&context), (2, 2));
+    }
+
+    #[test]
+    fn a_sent_frame_ends_the_run() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = refusing(&context);
+        output.camera.set_room(true);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(refusals(&context), (1, 0));
+    }
+
+    /// The room is given back first where needed: the fake checks room
+    /// before a scripted send error.
+    #[test]
+    fn an_error_or_not_feeding_or_a_failed_publish_ends_the_run() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let mut frames = Frames::new(size);
+        let context = self::context(size);
+        let mut output = refusing(&context);
+        output.camera.set_room(true);
+        output.camera.fail_next_send(SEND_FAILED);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(refusals(&context), (1, 0), "a send error");
+        let context = self::context(size);
+        let mut output = refusing(&context);
+        output.camera.stop();
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(status_of(&context).not_sent, 2);
+        assert_eq!(refusals(&context), (1, 0), "not feeding");
+        let context = self::context(size);
+        let mut output = refusing(&context);
+        let nothing = Ok(garim_vcam::SendOutcome::NothingToSend);
+        output.record(&context, nothing, None, true, Counts::default(), None);
+        assert_eq!(refusals(&context), (1, 0), "a failed publish");
+    }
+
+    /// Send errors in a row (the frame after the first is the neutral one
+    /// it owes) keep the run ended and begin none.
+    #[test]
+    fn send_errors_in_a_row_keep_the_run_ended() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = refusing(&context);
+        output.camera.set_room(true);
+        let mut frames = Frames::new(context.size);
+        for _ in 0..3 {
+            output.camera.fail_next_send(SEND_FAILED);
+            output.send_pair(&context, &ordinary(&mut frames));
+            assert_eq!(status_of(&context).output, Some(SEND_FAILED));
+            assert_eq!(refusals(&context), (1, 0));
+        }
+    }
+
+    /// A refused frame is not sendable again, so a send again is refused
+    /// only first in a run; the refused pair after it continues that run.
+    #[test]
+    fn a_refused_resend_continues_the_run() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert!(output.held.is_some());
+        output.camera.set_room(false);
+        assert!(output.refresh_tick(&context), "the send again was tried");
+        assert_eq!(refusals(&context), (1, 1));
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(refusals(&context), (1, 2));
+    }
+
+    #[test]
+    fn a_refused_neutral_frame_continues_the_run() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = refusing(&context);
+        output.after_wait(&context, Timeout::Limit);
+        assert_eq!(
+            status_of(&context).not_sent,
+            2,
+            "the neutral frame was sent"
+        );
+        assert_eq!(refusals(&context), (1, 2));
     }
 }
