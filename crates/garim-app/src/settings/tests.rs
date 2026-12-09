@@ -729,6 +729,56 @@ fn pipeline_settings_follow_the_user_settings() {
     }
 }
 
+/// The product's default style is Mask, so its default settings run the
+/// health-mask hold.
+#[test]
+fn the_default_settings_have_the_hold_on() {
+    assert!(UserSettings::default().pipeline(false).render.mask_hold);
+    assert!(UserSettings::default().pipeline(true).render.mask_hold);
+}
+
+/// The hold depends on the style alone: on under Mask, off under every
+/// other style, whatever else is chosen; the colour reaches the render
+/// settings unchanged.
+#[test]
+fn the_hold_is_on_exactly_under_the_mask_style() {
+    for style in ALL_STYLES {
+        for face_lost in ALL_FACE_LOST {
+            for face_lost_fill in ALL_FILLS {
+                for colour in ALL_SWATCHES {
+                    for margin in ALL_MARGINS {
+                        for mosaic in ALL_MOSAICS {
+                            for emoji in ALL_EMOJI {
+                                for language in ALL_LANGUAGES {
+                                    let settings = UserSettings {
+                                        style,
+                                        colour,
+                                        mosaic,
+                                        emoji,
+                                        face_lost,
+                                        face_lost_fill,
+                                        margin,
+                                        language,
+                                    };
+                                    for picture in [true, false] {
+                                        let render = settings.pipeline(picture).render;
+                                        assert_eq!(
+                                            render.mask_hold,
+                                            style == CoverStyle::Mask,
+                                            "{settings:?} {picture}"
+                                        );
+                                        assert_eq!(render.colour, colour.bgr(), "{settings:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn language_round_trips_and_an_unknown_value_is_system() {
     let scratch = Scratch::new("language");

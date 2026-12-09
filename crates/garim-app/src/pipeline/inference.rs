@@ -1094,8 +1094,13 @@ mod tests {
         lock(&context.shared.status).0.capture_timeouts
     }
 
+    /// The product's default settings with the health-mask hold off: the
+    /// tests here turn the hold on where they are about it, and read these
+    /// as the settings off the style.
     fn settings() -> Settings {
-        crate::settings::UserSettings::default().pipeline(false)
+        let mut settings = crate::settings::UserSettings::default().pipeline(false);
+        settings.render.mask_hold = false;
+        settings
     }
 
     /// The pair carries the settings it is handed with, not those current

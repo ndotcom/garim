@@ -625,6 +625,14 @@ mod runs {
         }
     }
 
+    /// `settings` with the health-mask hold off. The product's default
+    /// Mask style turns it on; these runs measure the lockstep feed, not
+    /// the landmark stage, and their landmarker cannot be built.
+    fn hold_off(mut settings: garim_app::pipeline::Settings) -> garim_app::pipeline::Settings {
+        settings.render.mask_hold = false;
+        settings
+    }
+
     fn run(setup: Scripted) -> Ran {
         let signals = setup.signals;
         let seen = setup.seen;
@@ -658,8 +666,8 @@ mod runs {
                 .collect(),
             stages: Stages {
                 detector,
-                // The product's default settings keep the hold off: the
-                // landmarker is never asked for.
+                // The settings below keep the hold off: the landmarker is
+                // never asked for.
                 landmarker: move || Err::<garim_vision::Landmarker, _>(never),
                 cover: move |_| {
                     Ok(CopyingCover {
@@ -667,7 +675,7 @@ mod runs {
                     })
                 },
             },
-            settings: UserSettings::default().pipeline(false),
+            settings: hold_off(UserSettings::default().pipeline(false)),
             signals,
             guard: setup.guard,
         };

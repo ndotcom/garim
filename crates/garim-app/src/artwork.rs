@@ -209,7 +209,7 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// health-mask style, the condition under which the landmark stage runs)
 /// gets the dental mask's shape, whose slots and strip it allocates at
 /// build (about 2.25 MB at 1280x720), never per frame; any other cover gets
-/// none, so the product's default pays nothing for it. The loop builds a
+/// none, so the other styles pay nothing for it. The loop builds a
 /// new cover whenever the render settings change, so turning the hold on
 /// builds one with the shape. Should the compiled shape fail its own checks
 /// (`MaskShape::dental` is `None`), every `Mask` region is blurred and
