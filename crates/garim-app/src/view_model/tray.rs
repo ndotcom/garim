@@ -505,6 +505,18 @@ mod tests {
             let setup = Message::plain("state-badge-setup-needed");
             assert_eq!(shown.sentence, setup, "{wanted}");
         }
+        // While the window shows the Garim Camera step before the
+        // permission panel, the tray agrees.
+        let unlisted = crate::view_model::DriverFacts {
+            state: garim_vcam::DriverSetup::NotRequested,
+            listed: Some(false),
+            launch_step_ended: true,
+        };
+        let step = crate::view_model::setup_step(Access::Refused, unlisted, false, false);
+        assert_eq!(step, Some(SetupStep::Driver(DriverStep::Install)));
+        let shown = tray_view(&refused, true, step);
+        assert_eq!(shown.glyph, Glyph::MaskWithDot);
+        assert_eq!(shown.sentence, Message::plain("state-badge-setup-needed"));
     }
 
     /// Hidden, with nothing known of readers: the prompt is not resting,
@@ -1280,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_reads_starting_while_checking_and_setup_needed_in_step_2() {
+    fn the_tray_reads_starting_while_checking_and_setup_needed_in_the_garim_camera_step() {
         let preparing = Message::plain("state-badge-preparing");
         for input in [idle(), facts()] {
             for wanted in [true, false] {
@@ -1307,7 +1319,7 @@ mod tests {
     ];
 
     #[test]
-    fn normal_camera_in_use_during_step_2_keeps_the_camera_glyph() {
+    fn normal_camera_in_use_during_the_garim_camera_step_keeps_the_camera_glyph() {
         let input = facts_for(Row::NormalCameraInUse);
         let steps = DRIVER_STEPS
             .map(SetupStep::Driver)
