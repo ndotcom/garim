@@ -6,37 +6,33 @@
 
 Garim is a webcam filter that covers your face with a mask or a blur. Meeting
 apps and browsers see its output as a camera named **Garim Camera**. It is free
-software under GPL-3.0-or-later.
-
-## Status
-
-0.1.0 is the first release. It is for **macOS 14 or later on Apple silicon**
-only. Windows is built and tested in CI and will be released later. Linux is
-paused. There are no dates.
+software under GPL-3.0-or-later. 0.1.0, the first release, is for **macOS 14
+or later on Apple silicon** only. Windows is built and tested in CI and will be
+released later; Linux is paused. There are no dates.
 
 ## Install on macOS
 
-1. Download `Garim-0.1.0-macos-arm64.dmg` from the
-   [releases page](https://github.com/ndotcom/garim/releases).
+1. Download `Garim-0.1.0-macos-arm64.dmg` and its checksum file
+   `Garim-0.1.0-macos-arm64.dmg.sha256` from the
+   [releases page](https://github.com/ndotcom/garim/releases); in their folder
+   `shasum -a 256 -c Garim-0.1.0-macos-arm64.dmg.sha256` prints `OK`.
    <!-- pending: 0.1.0 published with its disk image -->
 2. Open the disk image and drag Garim into Applications. Garim Camera can only
    be installed from the Applications folder.
-3. Open Garim. It lives in the menu bar and has no Dock icon.
-4. The setup guide asks you to turn on Garim Camera in System Settings
-   (General > Login Items & Extensions > Camera Extensions on macOS 15 and
-   later; Privacy & Security > Security on macOS 14). A "blocked" alert at
-   this step is expected.
-5. Allow Garim to use the camera when macOS asks.
-6. In your meeting app or browser, choose **Garim Camera** as the camera.
+3. Open Garim. It lives in the menu bar and has no Dock icon. The setup guide
+   first asks you to turn on Garim Camera in System Settings (General > Login
+   Items & Extensions > Camera Extensions on macOS 15 and later; Privacy &
+   Security > Security on macOS 14). A "blocked" alert at this step is
+   expected. Then it asks for camera access.
+4. In your meeting app or browser, choose **Garim Camera** as the camera.
 
 ## What it does
 
 **Cover styles** (the first control under the preview):
 
-- **Mask**: a 3D health mask over the nose, mouth and chin, in the colour you
-  choose (six colours). The eyes stay visible by design.
-  <!-- pending: mask_hold switched on (crates/garim-app/src/settings.rs) -->
-  <!-- pending: #604, the 3D mask takes the chosen colour -->
+- **Mask**: a 3D health mask over the lower half of your face, in the colour
+  chosen under **Mask colour** (six colours). The eyes stay visible by design.
+  <!-- pending: the 3D mask switched on (#613, branch feat/mask-hold-on) -->
 - **Face**: the whole face covered in one of the same six colours.
 - **Mosaic**: the face pixelated; fine, medium or coarse.
 - **Emoji**: the face covered by one of six emoji.
@@ -44,66 +40,84 @@ paused. There are no dates.
 Settings also has the cover size (snug, roomy, very roomy), the camera, and
 the language.
 
-**When the face is lost for a moment** (a head turn, a hand), Garim keeps it
-covered and enlarges the cover for a short grace period. Under Mask, a face
-whose mask cannot be placed right now is blurred, or the picture stands still
-on an earlier covered frame for at most 11 seconds.
-<!-- pending: mask_hold switched on (the blur and the standing picture apply only with it) -->
+**When the face is lost** for a moment (a head turn, a hand), Garim keeps it
+covered. When no face is found after that, the output follows the setting
+**When no face is found**:
 
-**When no face is found** after that, the output follows your setting:
-
-- Blur the whole picture strongly (the default).
-- Cover the whole picture with a solid frame.
-- Freeze on the last picture in which every face was covered, for at most a
+- **Blur the whole picture strongly** (the default).
+- **Cover the whole picture** with a solid frame.
+- **Freeze on the last picture** in which faces were covered, for at most a
   minute; then the whole picture is covered.
-- Show as is. This is the only setting under which a bare face is sent on
+- **Show as is**. This is the only setting under which a bare face is sent on
   purpose. Garim asks before switching to it, and the window and menu bar
   warn while it happens.
 
-0.1.0 has no person detector, so an empty room is treated the same way: after
-start-up it gets the face-not-found picture (by default, blurred).
+0.1.0 has no person detector, so an empty room is never passed through:
+after half a second of grey at start-up it gets the "When no face is found"
+picture (by default, the whole picture strongly blurred).
 
 Start-up, a camera change and any error send a plain grey picture, never the
 raw camera picture. While Garim is not running, Garim Camera shows a plain
-grey picture too.
-
-**Backgrounds**: 0.1.0 does not replace or blur the background.
+grey picture with no explanation.
 
 **Menu bar**: Garim's icon shows its state. Its menu opens the window,
 Settings and Help, and quits Garim. While an app is known to be using Garim
-Camera, Quit asks you to stop the video in that app first.
-
-**Camera use**: Garim opens your camera only while an app is reading Garim
-Camera or Garim's window is open.
+Camera, Quit asks you to stop the video in that app first. Quitting waits up
+to 3 seconds for the camera to close. Garim opens your camera only while an
+app is reading Garim Camera or Garim's window is open.
 
 ## What Garim does not do
 
 - **No face recognition.** Garim finds where faces are. It never works out
   who someone is, and every face in the picture is covered.
-- **No network**, except the update check: a "Check now" button in About,
-  off until you press it. It asks GitHub once whether a newer version exists
-  and offers to open the releases page. It downloads and installs nothing.
-  There is no telemetry.
-- **Nothing is recorded or saved.** No camera frame is written to disk or
-  sent anywhere.
+- **No network**, except the update check you start with "Check now" in
+  About: it asks GitHub whether a newer version exists and downloads and
+  installs nothing. There is no telemetry.
+- **Nothing is recorded or saved.** No camera frame is written or sent.
 - **It is not an anonymity tool.** Garim covers your face for how you look in
-  a call. The eyes stay visible under Mask, and your voice and name are
-  untouched.
+  a call; under Mask the eyes stay visible, and your voice and name are untouched.
 
 ## Known limits of 0.1.0
 
-- The eyes are visible under Mask, and on a small share of frames the mask's
-  upper edge covers part of an eye. <!-- pending: mask_hold switched on -->
-- On a deeply bowed head the mask can sit off the face on a few frames.
-  <!-- pending: mask_hold switched on -->
-- A face very near the camera (about 16 cm) makes the picture stutter.
-  <!-- pending: mask_hold switched on -->
-- While a mask cannot be trusted, the picture may stand still for up to 11
-  seconds, or the face is blurred instead of masked.
-  <!-- pending: mask_hold switched on -->
-- If you turn on Garim Camera in System Settings while Garim's window is
-  closed, open Garim's window once so it notices.
-- An empty room is never passed through (see above).
+The mask <!-- pending: the 3D mask switched on -->
+
+- The eyes are not covered. On a small share of frames the mask's upper edge
+  covers part of an eye, more often with the chin raised.
+- On a deeply bowed head the mask can sit off the face for a few frames, and a
+  little more of the chin can show. Where two faces overlap, one face's mask
+  can be drawn over the other's blur.
+- A face about 16 cm from the camera makes the picture stutter; so can two
+  masked faces on a busy computer. No face goes out bare for it.
+- While a mask cannot be trusted, that face is blurred, or the picture stands
+  on an earlier covered frame for up to 11 seconds (1 second when others are
+  masked). Turned to profile and staying there, the picture stands for up to
+  11 seconds, then that face is blurred.
+- With Mask, **Freeze on the last picture** usually shows the whole-picture
+  cover.
+- If masks cannot be used at all, faces stay blurred and only Garim's window
+  says why. Choosing another style and then Mask again makes Garim try again.
+
+Setup and use
+
+- If you turn on Garim Camera while Garim's window is closed, open the window
+  once so Garim notices. If you turn Garim Camera off and on while Garim runs,
+  allow camera access later in System Settings, or Garim asks to be reopened
+  after setup, quit Garim and open it again. <!-- pending: "asks to be reopened" dropped if the second rehearsal proves the first-install fix -->
+- Rarely, the first seconds after the camera starts show the grey picture.
+- If Garim Camera stops showing Garim's frames for a reason Garim cannot see,
+  the meeting app shows grey while Garim's window still says the face is
+  covered. If the other side sees grey, quit Garim and open it again. Where
+  Garim can see it, the window says **Not connected**. <!-- pending: the #136 fix -->
+- Opening Garim at the moment it is quitting can do nothing; open it again.
+  After Cmd-Q, the Dock's Quit or a log-out, the window can stay on screen,
+  unchanging, for up to 3 seconds.
+- To remove Garim, move it from Applications to the Trash; macOS then asks to
+  remove Garim Camera too. Deleted another way, Garim Camera stays: put Garim
+  back in Applications and remove it with the Finder. Settings stay in
+  `~/Library/Application Support/garim/`.
+  <!-- pending: verified at the second rehearsal -->
+- Not in 0.1.0: Intel Macs, background replacement or blur, person detection,
+  a high-contrast theme, text that follows the display scaling.
 
 ## Build from source
 
@@ -113,12 +127,11 @@ Garim is a Rust workspace (stable toolchain, edition 2024):
 cargo build --workspace
 cargo nextest run --workspace --all-features   # or: cargo test --workspace
 cargo lint                                      # clippy, all targets, -D warnings
-cargo fmt --all
 ```
 
 The macOS app bundle and the Garim Camera extension are built, signed and
-installed as `platform/macos/README.md` describes. The camera extension only
-runs when the app is signed and installed in `/Applications`.
+installed as `platform/macos/README.md` describes; the extension only runs
+from a signed app in `/Applications`.
 
 ## Reporting a problem
 
@@ -131,7 +144,5 @@ Garim is licensed under GPL-3.0-or-later (`LICENSE`). Copied or ported code
 and assets are listed in `THIRD_PARTY.md`; the bundled models and their
 licences are in `models/` and `models/MANIFEST.toml`. The installed app
 carries these licences in `Garim.app/Contents/Resources/licenses`.
-
-## The name
 
 가림 (Garim) is Korean for "covering".
