@@ -352,7 +352,8 @@ function Get-DependentNames([string[]]$Lines) {
 # "Ordinal <n>"), unless it is a module's line, which starts the next
 # module (two modules with no blank line between them). "Summary" ends the
 # listing. The names are written to the pipeline one by one: callers take
-# them with @(...).
+# them with @(...). No image of Garim's delay-loads a module today, so the
+# delay-load section's layout is held by the test's listing alone.
 function Get-ImportedFunctionNames([string[]]$Lines) {
     $names = New-Object Collections.Generic.List[string]
     $state = 'outside'
@@ -390,18 +391,20 @@ function Get-ImportedFunctions([string]$Dumpbin, [string]$Path) {
 
 # The names among $Names ("<dll>!<function>") whose function starts a
 # process: one beginning with CreateProcess or ShellExecute, WinExec, or
-# ntdll's lower-level NtCreateUserProcess, ZwCreateUserProcess and
-# RtlCreateUserProcess, whatever the module (an API set can carry
+# one beginning with ntdll's lower-level NtCreateProcess, ZwCreateProcess,
+# NtCreateUserProcess, ZwCreateUserProcess or RtlCreateUserProcess (so
+# their Ex forms too), whatever the module (an API set can carry
 # CreateProcessW), compared case-sensitively. One by one on the pipeline.
 function Get-ProcessStartImports([string[]]$Names) {
+    $prefixes = @('CreateProcess', 'ShellExecute', 'NtCreateProcess', 'ZwCreateProcess',
+        'NtCreateUserProcess', 'ZwCreateUserProcess', 'RtlCreateUserProcess')
     foreach ($name in @($Names | Where-Object { $_ })) {
         $function = $name.Substring($name.IndexOf('!') + 1)
-        if ($function.StartsWith('CreateProcess', [StringComparison]::Ordinal) -or
-            $function.StartsWith('ShellExecute', [StringComparison]::Ordinal) -or
-            $function -ceq 'WinExec' -or $function -ceq 'NtCreateUserProcess' -or
-            $function -ceq 'ZwCreateUserProcess' -or $function -ceq 'RtlCreateUserProcess') {
-            $name
+        $starts = $function -ceq 'WinExec'
+        foreach ($prefix in $prefixes) {
+            if ($function.StartsWith($prefix, [StringComparison]::Ordinal)) { $starts = $true }
         }
+        if ($starts) { $name }
     }
 }
 
@@ -412,8 +415,9 @@ function Get-ProcessStartImports([string[]]$Names) {
 # (src/host_start.h says why); the step that would is compiled into the
 # same library and only an unreferenced function keeps its import out. So
 # this rests on the linker dropping unreferenced functions: the filter's
-# link says /OPT:REF in every configuration (CMakeLists.txt), with /Gy
-# from /O2.
+# link says /OPT:REF (CMakeLists.txt), which takes effect in a Release
+# build (/O2 gives /Gy), the one built, checked and packaged; a Debug
+# filter keeps the step's code and fails this rule.
 function Get-FilterImportProblems([string[]]$Names) {
     $all = @($Names | Where-Object { $_ })
     if ($all.Count -eq 0) { 'no imported function listed' }

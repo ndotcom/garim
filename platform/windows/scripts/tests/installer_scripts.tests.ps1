@@ -577,7 +577,8 @@ Test-Case 'a_filter_that_imports_a_process_start_is_refused' {
     Assert-Equal '' (@(Get-FilterImportProblems $usual) -join ' | ') 'the usual list'
     foreach ($start in 'kernel32.dll!CreateProcessW', 'advapi32.dll!CreateProcessAsUserW',
         'api-ms-win-core-processthreads-l1-1-0.dll!CreateProcessA', 'shell32.dll!ShellExecuteExW', 'kernel32.dll!WinExec',
-        'ntdll.dll!NtCreateUserProcess', 'ntdll.dll!ZwCreateUserProcess', 'ntdll.dll!RtlCreateUserProcess') {
+        'ntdll.dll!NtCreateUserProcess', 'ntdll.dll!ZwCreateUserProcess', 'ntdll.dll!RtlCreateUserProcess',
+        'ntdll.dll!NtCreateProcessEx') {
         $problems = @(Get-FilterImportProblems ($usual + @($start)))
         Assert-Equal 1 $problems.Count "problems with $start"
         Assert-Equal "$start starts a process" $problems[0] "the problem with $start"
@@ -589,8 +590,8 @@ Test-Case 'a_filter_that_imports_a_process_start_is_refused' {
     Assert-Equal 1 $noKernel32.Count 'problems without kernel32'
     Assert-Equal 'no kernel32.dll function listed' $noKernel32[0] 'the problem without kernel32'
     # Names that only resemble a start are not one.
-    Assert-Equal '' (@(Get-ProcessStartImports @('ntdll.dll!NtCreateUserProcessEx', 'kernel32.dll!createprocessw',
-                'kernel32.dll!WinExecute', 'kernel32.dll!GetProcessId')) -join ',') 'look-alikes'
+    Assert-Equal '' (@(Get-ProcessStartImports @('ntdll.dll!NtCreateFile', 'ntdll.dll!NtCreateSection',
+                'kernel32.dll!createprocessw', 'kernel32.dll!WinExecute', 'kernel32.dll!GetProcessId')) -join ',') 'look-alikes'
     Assert-Equal 'kernel32.dll!CreateProcessW,ntdll.dll!RtlCreateUserProcess' (@(Get-ProcessStartImports @('kernel32.dll!GetLastError',
                 'kernel32.dll!CreateProcessW', 'ntdll.dll!RtlCreateUserProcess')) -join ',') 'the starts among others'
 }

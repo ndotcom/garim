@@ -15,9 +15,9 @@
 # least one kernel32.dll function. The control: every start_job_helper.exe
 # under build/*/Release, which links the same objects and calls the start
 # step, must list a function that starts a process (Get-ProcessStartImports,
-# the rule's own test), and at least one must exist; the first one's kernel32.dll functions are printed as read,
-# so the log shows the reader at work. Exit 1 on any failure, 2 when no DLL
-# was found.
+# the rule's own test), and at least one must exist; the first one's
+# kernel32.dll functions are printed as read, so the log shows the reader
+# at work. Exit 1 on any failure, 2 when no DLL was found.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 # package.ps1's functions, in a module of their own so that its parameters
