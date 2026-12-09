@@ -5,7 +5,8 @@
 # fake repository, the copy and the list of installed files, the fluent
 # reader, the import rules, the reader of imported functions and the
 # filters' rule on them, the required runtime version, the version, tag
-# and output names, the PE header reader and the CLSID reader; check_install.ps1's
+# and output names, the PE header reader, the CLSID reader and the reader
+# of garim.iss's runtime address by architecture; check_install.ps1's
 # comparisons on fake listings; the text of installer\garim.iss; the filters'
 # version resource template and how CMakeLists.txt uses it; that no source
 # of the filter calls the host-start step; and, with cmake
@@ -1369,6 +1370,102 @@ Test-Case 'setup_contacts_one_address_only' {
             Assert-True ($Matches[1] -notmatch '\b(external|download|extractarchive)\b') "a [Files] entry that fetches: $line"
         }
     }
+}
+
+# $Lines as a list a test can change.
+function Copy-Lines([string[]]$Lines) {
+    $list = New-Object Collections.Generic.List[string]
+    $list.AddRange($Lines)
+    return , $list
+}
+
+# A copy of garim.iss's lines with one change, written under $scratch with
+# $Eol between lines; returns its path.
+function New-PlantedIss([string]$Name, [Collections.Generic.List[string]]$Lines, [string]$Eol = "`n") {
+    $path = Join-Path $scratch "planted-iss\$Name.iss"
+    Write-TestFile $path ($Lines.ToArray() -join $Eol)
+    return $path
+}
+
+Test-Case 'the_runtime_address_is_read_by_architecture' {
+    Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe' (Get-RuntimeAddress $issPath 'arm64') 'arm64 address'
+    Assert-Equal 'https://aka.ms/vc14/vc_redist.x64.exe' (Get-RuntimeAddress $issPath 'x64') 'x64 address'
+
+    # Where the block is in the real file, each place checked before it is
+    # changed below.
+    $real = Read-TextLines $issPath
+    $at = @(for ($i = 0; $i -lt $real.Count; $i++) { if ($real[$i] -match '^\s*RuntimeAddress\s*=') { $i } })
+    Assert-Equal 2 $at.Count 'RuntimeAddress assignments in garim.iss'
+    $open = $at[0] - 1
+    $elseAt = $at[1] - 1
+    Assert-Equal '#if Arch == "arm64"' $real[$open] 'the line before the first assignment'
+    Assert-Equal '#else' $real[$elseAt] 'the line before the second assignment'
+    $end = $at[1] + 1
+    while ($end -lt $real.Count -and $real[$end] -cne '#endif') { $end++ }
+    Assert-True ($end -lt $real.Count -and $end -le $at[1] + 3) 'no #endif just after the second assignment'
+
+    # The two addresses swapped: the reader follows the branches, so the
+    # assertions on the real file above pin which is which.
+    $swapped = Copy-Lines $real
+    $swapped[$at[0]] = $real[$at[1]]
+    $swapped[$at[1]] = $real[$at[0]]
+    foreach ($eol in "`n", "`r`n") {
+        $path = New-PlantedIss "swapped-$($eol.Length)" $swapped $eol
+        Assert-Equal 'https://aka.ms/vc14/vc_redist.x64.exe' (Get-RuntimeAddress $path 'arm64') "swapped arm64 address, line end of $($eol.Length)"
+        Assert-Equal 'https://aka.ms/vc14/vc_redist.arm64.exe' (Get-RuntimeAddress $path 'x64') "swapped x64 address, line end of $($eol.Length)"
+    }
+
+    $none = Copy-Lines $real
+    $none.RemoveAt($at[0])
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'none-in-arm64' $none) 'x64' } 'arm64 branch .* 0 times'
+    $neither = Copy-Lines $real
+    $neither.RemoveAt($at[1])
+    $neither.RemoveAt($at[0])
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'none-at-all' $neither) 'arm64' } 'no RuntimeAddress assignment'
+    $two = Copy-Lines $real
+    $two.Insert($at[1] + 1, $real[$at[1]])
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'two-in-x64' $two) 'arm64' } 'x64 branch .* 2 times'
+    $foreign = Copy-Lines $real
+    # An address the gating tests already name (they hold every address in
+    # this file to a list), and not one on aka.ms. The pattern spells the
+    # scheme without its slashes for the same reason.
+    $foreign[$at[1]] = "  RuntimeAddress = 'https://example.invalid/garim';"
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'not-aka-ms' $foreign) 'arm64' } 'does not begin with https:..aka\.ms/'
+    $noElse = Copy-Lines $real
+    $noElse.RemoveAt($elseAt)
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'no-else' $noElse) 'arm64' } 'has no #else'
+    $x64First = Copy-Lines $real
+    $x64First[$open] = '#if Arch == "x64"'
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'opens-with-x64' $x64First) 'arm64' } 'opens with ''#if Arch == "x64"'''
+    $elif = Copy-Lines $real
+    $elif[$elseAt] = '#elif Arch == "x64"'
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'elif' $elif) 'x64' } '''#elif Arch == "x64"'' in the RuntimeAddress block'
+    $outside = Copy-Lines $real
+    $outside.Insert($end + 1, "RuntimeAddress = 'https://aka.ms/vc14/vc_redist.x64.exe';")
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'outside' $outside) 'x64' } 'assigned outside the'
+    $indented = Copy-Lines $real
+    $indented[$elseAt] = '  #else'
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'indented' $indented) 'x64' } 'does not start its line'
+    # A preprocessor expression in the address: the compiled Setup would
+    # fetch what it expands to, which the text does not show. The address
+    # is joined so that the gating tests' scanner does not read its start
+    # as an address of its own.
+    $expression = Copy-Lines $real
+    $expression[$at[0]] = "  RuntimeAddress = '" + 'https:' + "//aka.ms/{#Path}';"
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'expression' $expression) 'x64' } 'arm64 address .* holds characters other than'
+    # A nested condition in the arm64 branch: around its assignment, and
+    # after it.
+    $nested = Copy-Lines $real
+    $nested.Insert($at[0] + 1, '#endif')
+    $nested.Insert($at[0], '#ifdef X')
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'nested-around' $nested) 'arm64' } 'opens with ''#ifdef X'''
+    $nested = Copy-Lines $real
+    $nested.Insert($at[0] + 1, '#endif')
+    $nested.Insert($at[0] + 1, '#ifdef X')
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'nested-after' $nested) 'arm64' } '''#ifdef X'' in the RuntimeAddress block'
+    $above = Copy-Lines $real
+    $above.Insert($open, "RuntimeAddress = 'https://aka.ms/vc14/vc_redist.x64.exe';")
+    Assert-Throws { Get-RuntimeAddress (New-PlantedIss 'above' $above) 'x64' } 'assigned outside the'
 }
 
 Test-Case 'the_runtime_installer_is_started_with_exec_from_the_run_directory' {
