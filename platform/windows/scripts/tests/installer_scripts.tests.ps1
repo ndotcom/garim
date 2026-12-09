@@ -555,6 +555,20 @@ Test-Case 'imported_functions_are_read_from_a_dumpbin_listing' {
     )
     Assert-Equal 'kernel32.dll!CreateProcessW' (@(Get-ImportedFunctionNames $start) -join ',') 'a process start'
     Assert-Equal 0 @(Get-ImportedFunctionNames @()).Count 'names in an empty listing'
+    # A module's line ends the names of the module before it, blank line or not.
+    $joined = @(
+        '  Section contains the following imports:', '',
+        '    KERNEL32.dll',
+        '             180012000 Import Address Table',
+        '                     0 Index of first forwarder reference', '',
+        '                         4E1 QueryPerformanceCounter',
+        '    ADVAPI32.dll',
+        '             180012300 Import Address Table',
+        '                     0 Index of first forwarder reference', '',
+        '                          2B RegOpenKeyExW', '',
+        '  Summary'
+    )
+    Assert-Equal 'kernel32.dll!QueryPerformanceCounter,advapi32.dll!RegOpenKeyExW' (@(Get-ImportedFunctionNames $joined) -join ',') 'two modules with no blank line between'
 }
 
 Test-Case 'a_filter_that_imports_a_process_start_is_refused' {
@@ -562,29 +576,85 @@ Test-Case 'a_filter_that_imports_a_process_start_is_refused' {
         'advapi32.dll!RegOpenKeyExW', 'oleaut32.dll!#6')
     Assert-Equal '' (@(Get-FilterImportProblems $usual) -join ' | ') 'the usual list'
     foreach ($start in 'kernel32.dll!CreateProcessW', 'advapi32.dll!CreateProcessAsUserW',
-        'api-ms-win-core-processthreads-l1-1-0.dll!CreateProcessA', 'shell32.dll!ShellExecuteExW', 'kernel32.dll!WinExec') {
+        'api-ms-win-core-processthreads-l1-1-0.dll!CreateProcessA', 'shell32.dll!ShellExecuteExW', 'kernel32.dll!WinExec',
+        'ntdll.dll!NtCreateUserProcess', 'ntdll.dll!ZwCreateUserProcess', 'ntdll.dll!RtlCreateUserProcess') {
         $problems = @(Get-FilterImportProblems ($usual + @($start)))
         Assert-Equal 1 $problems.Count "problems with $start"
-        Assert-True ($problems[0].Contains($start)) "the problem names ${start}: $($problems[0])"
+        Assert-Equal "$start starts a process" $problems[0] "the problem with $start"
     }
-    Assert-Equal 1 @(Get-FilterImportProblems @()).Count 'problems with an empty list'
-    Assert-Equal 1 @(Get-FilterImportProblems @('ole32.dll!CoTaskMemAlloc', 'advapi32.dll!RegOpenKeyExW')).Count 'problems without kernel32'
+    $empty = @(Get-FilterImportProblems @())
+    Assert-Equal 1 $empty.Count 'problems with an empty list'
+    Assert-Equal 'no imported function listed' $empty[0] 'the problem with an empty list'
+    $noKernel32 = @(Get-FilterImportProblems @('ole32.dll!CoTaskMemAlloc', 'advapi32.dll!RegOpenKeyExW'))
+    Assert-Equal 1 $noKernel32.Count 'problems without kernel32'
+    Assert-Equal 'no kernel32.dll function listed' $noKernel32[0] 'the problem without kernel32'
+    # Names that only resemble a start are not one.
+    Assert-Equal '' (@(Get-ProcessStartImports @('ntdll.dll!NtCreateUserProcessEx', 'kernel32.dll!createprocessw',
+                'kernel32.dll!WinExecute', 'kernel32.dll!GetProcessId')) -join ',') 'look-alikes'
+    Assert-Equal 'kernel32.dll!CreateProcessW,ntdll.dll!RtlCreateUserProcess' (@(Get-ProcessStartImports @('kernel32.dll!GetLastError',
+                'kernel32.dll!CreateProcessW', 'ntdll.dll!RtlCreateUserProcess')) -join ',') 'the starts among others'
+}
+
+Test-Case 'the_import_rule_sees_every_function_through_the_callers_form' {
+    # Every caller takes these functions' results with @(...), so each must
+    # write its names one by one: an array written as one object would be
+    # one element, and the rule would see one string.
+    $listing = @(
+        'Dump of file C:\build\garim-camera-x64.dll', '', 'File Type: DLL', '',
+        '  Section contains the following imports:', '',
+        '    KERNEL32.dll',
+        '             180012000 Import Address Table',
+        '             180015A58 Import Name Table',
+        '                     0 time date stamp',
+        '                     0 Index of first forwarder reference', '',
+        '                         4E1 QueryPerformanceCounter',
+        '                         5C8 SetWaitableTimer',
+        '                         27A GetLastError',
+        '                          E5 CreateProcessW', '',
+        '  Summary', '', '        1000 .data'
+    )
+    $expected = @('kernel32.dll!QueryPerformanceCounter', 'kernel32.dll!SetWaitableTimer', 'kernel32.dll!GetLastError',
+        'kernel32.dll!CreateProcessW')
+    $names = @(Get-ImportedFunctionNames $listing)
+    Assert-Equal 4 $names.Count 'names through @()'
+    for ($i = 0; $i -lt 4; $i++) { Assert-Equal $expected[$i] $names[$i] "name $i" }
+    Assert-Equal 0 @(Get-ImportedFunctionNames @('Dump of file C:\build\x.dll', '', 'File Type: DLL', '', '  Summary')).Count 'names in a listing with no sections'
+    $problems = @(Get-FilterImportProblems @(Get-ImportedFunctionNames $listing))
+    Assert-Equal 1 $problems.Count 'problems with the last of several kernel32 functions a start'
+    Assert-Equal 'kernel32.dll!CreateProcessW starts a process' $problems[0] 'the problem'
+    # Through the reader of a tool's output, as check_binaries.ps1 and
+    # Assert-Imports call it: a stand-in for dumpbin that prints the listing.
+    $listingFile = Join-Path $scratch 'imports listing.txt'
+    Write-TestFile $listingFile (($listing -join "`r`n") + "`r`n")
+    $tool = Join-Path $scratch 'fake dumpbin.cmd'
+    Write-TestFile $tool ("@type `"$listingFile`"`r`n@exit 0`r`n")
+    $read = @(Get-ImportedFunctions $tool 'filter.dll')
+    Assert-Equal 4 $read.Count 'names read through a tool'
+    for ($i = 0; $i -lt 4; $i++) { Assert-Equal $expected[$i] $read[$i] "name $i read through a tool" }
+    $failing = Join-Path $scratch 'failing dumpbin.cmd'
+    Write-TestFile $failing "@exit 1`r`n"
+    Assert-Throws { Get-ImportedFunctions $failing 'filter.dll' } 'dumpbin /imports failed \(1\)'
 }
 
 # The lines of $Lines, from the file $Leaf under src\, that name a function
 # of the host-start step (allowed only in host_start.*) or take the start
-# wish (allowed only in frame_source.*), comments included.
+# wish (allowed only in frame_source.*), comments included, one by one on
+# the pipeline. An unqualified call of start (the sources sit inside
+# namespace garim) is the word start directly followed by "(" with no
+# identifier character, ".", ">" or ":" before it, so begin_own_start(,
+# va_start(, restart( and a member's .start( or ->start( are not one.
 function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
-    $hits = @()
-    if ($Leaf -eq 'host_start.cpp' -or $Leaf -eq 'host_start.h') { return , $hits }
-    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(')
+    if ($Leaf -eq 'host_start.cpp' -or $Leaf -eq 'host_start.h') { return }
+    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_host_path(')
     if ($Leaf -ne 'frame_source.cpp' -and $Leaf -ne 'frame_source.h') { $needles += 'take_start_wish(' }
+    $hits = @()
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         foreach ($needle in $needles) {
             if ($Lines[$i].Contains($needle)) { $hits += "${Leaf}:$($i + 1): $needle" }
         }
+        if ($Lines[$i] -cmatch '(?<![A-Za-z0-9_.>:])start\(') { $hits += "${Leaf}:$($i + 1): start(" }
     }
-    return , $hits
+    return $hits
 }
 
 Test-Case 'nothing_in_the_filter_calls_the_start_step' {
@@ -598,8 +668,14 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     foreach ($file in $files) { $hits += @(Get-StartStepMentions $file.Name (Read-SourceLines $file.FullName)) }
     Assert-Equal '' ($hits -join ' | ') 'mentions of the start step'
     foreach ($planted in 'product_start_step(now, gap, stamp, reason);', 'submit_start(request);', 'run_start(context);',
-        'run_queued(instance, context);', 'garim::start(request);', 'source_.take_start_wish(run, epoch);') {
+        'run_queued(instance, context);', 'garim::start(request);', 'source_.take_start_wish(run, epoch);',
+        'const ProductTarget target = product_target();', 'read_host_path(target.root, target.key, target.value, request);',
+        '  start(*request);', 'if (!start(request)) {') {
         Assert-Equal 1 @(Get-StartStepMentions 'filter.cpp' @('// a line', $planted)).Count "planted: $planted"
+    }
+    foreach ($other in 'begin_own_start(wait_, stamp);', 'settle_start(epoch, outcome, stamp);', 'va_start(args, format);',
+        'restart();', 'timer.start();', 'timer->start();', '// a start (the first) of the host') {
+        Assert-Equal 0 @(Get-StartStepMentions 'filter.cpp' @($other)).Count "not a call of start: $other"
     }
     Assert-Equal 0 @(Get-StartStepMentions 'frame_source.cpp' @('bool FrameSource::take_start_wish(uint64_t run) {')).Count 'the wish in its own file'
     Assert-Equal 0 @(Get-StartStepMentions 'host_start.cpp' @('StepOutcome start_step(')).Count 'the step in its own file'

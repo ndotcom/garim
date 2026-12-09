@@ -24,10 +24,13 @@
 // run-time switch is something outside the build that can turn a start
 // on, and an option nobody builds with would be code no compiler checks.
 // The step is merged with its tests ahead of its caller, as LLVM's
-// incremental development allows (llvm/docs/DeveloperPolicy.md,
-// "Incremental Development", L565-589 at 3c6d1fb1), against the Linux
-// kernel's advice to make new code active at once
-// (Documentation/process/5.Posting.rst L123-129 at b83b037f).
+// incremental development allows for changes made ahead of a major one
+// (llvm/docs/DeveloperPolicy.md, "Incremental Development", L565-595 at
+// 3c6d1fb1; that sentence at L589-592), against the Linux kernel's advice
+// to make new code active at once (Documentation/process/5.Posting.rst
+// L123-129 at b83b037f). LLVM's own default for a new pass not yet active
+// is a flag that is off by default (the same file, L1080-1095); that is the
+// build option or switch not taken here, for the reason above.
 //
 // Every target is a parameter (registry root, key, the facts, the drive
 // type, the submitter), so the tests call the same code a caller would.

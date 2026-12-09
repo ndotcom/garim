@@ -840,11 +840,12 @@ prepare and check it; none builds anything.
   (`dumpbin /imports`) and fails one that lists none, lists no
   `kernel32.dll` function, or imports a function that starts a process
   (a name beginning with `CreateProcess` or `ShellExecute`, or `WinExec`,
+  `NtCreateUserProcess`, `ZwCreateUserProcess` or `RtlCreateUserProcess`,
   from any module); `check_binaries.ps1` applies the same rule to the
   built filters, with `start_job_helper.exe` as the control that does
   import `CreateProcessW`. The rule rests on the linker dropping
-  unreferenced functions (`/OPT:REF`, the default of a Release link without
-  `/DEBUG`): the step that would start the host is compiled into the same
+  unreferenced functions (the filter's link says `/OPT:REF`, in every
+  configuration): the step that would start the host is compiled into the same
   library. A `-TestHooks` package's `-ReplaceNative` file is copied in
   after the check and is not looked at. That check is a tripwire, not the guarantee: a library
   loaded at run time or reached through COM is not seen; what the code may

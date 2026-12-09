@@ -79,6 +79,10 @@ add_library(garim-camera SHARED $<TARGET_OBJECTS:garim_camera_core> src/garim-ca
 set_target_properties(garim-camera PROPERTIES OUTPUT_NAME "garim-camera-${garim_suffix}")
 target_link_libraries(garim-camera PRIVATE ${GARIM_SYSTEM_LIBS})
 garim_flags(garim-camera)
+# The filters' import check (Get-FilterImportProblems in scripts/package.ps1)
+# rests on the linker dropping unreferenced functions, so it is stated for
+# every configuration; arm64x.cmake's link of the Arm64X image is this target.
+target_link_options(garim-camera PRIVATE /OPT:REF)
 
 # The version resource: product, maker, copyright line and version
 # (src/garim-camera.rc.in), added to the DLL as OBS Studio adds its virtual

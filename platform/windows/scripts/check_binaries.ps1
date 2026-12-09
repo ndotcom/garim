@@ -14,15 +14,16 @@
 # package.ps1: the filter does not start the host), and each must list at
 # least one kernel32.dll function. The control: every start_job_helper.exe
 # under build/*/Release, which links the same objects and calls the start
-# step, must list a function beginning with CreateProcess, and at least one
-# must exist; the first one's kernel32.dll functions are printed as read,
+# step, must list a function that starts a process (Get-ProcessStartImports,
+# the rule's own test), and at least one must exist; the first one's kernel32.dll functions are printed as read,
 # so the log shows the reader at work. Exit 1 on any failure, 2 when no DLL
 # was found.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 # package.ps1's functions, in a module of their own so that its parameters
 # and variables stay out of this script; Get-WorkspaceVersion,
-# Get-ImportedFunctions and Get-FilterImportProblems are used.
+# Get-ImportedFunctions, Get-FilterImportProblems and Get-ProcessStartImports
+# are used.
 Import-Module (New-Module -Name GarimPackage -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList (Join-Path $PSScriptRoot 'package.ps1')) -Force
 $workspace = Get-WorkspaceVersion ([IO.Path]::GetFullPath((Join-Path $root '..\..\Cargo.toml')))
 # The sign is built from its code point: this file is ASCII.
@@ -118,10 +119,10 @@ foreach ($helper in $helpers) {
         Write-Output "  kernel32.dll functions as read: $(@($functions | Where-Object { $_.StartsWith('kernel32.dll!', [StringComparison]::Ordinal) }) -join ', ')"
         $first = $false
     }
-    $starts = @($functions | Where-Object { $_.Substring($_.IndexOf('!') + 1).StartsWith('CreateProcess', [StringComparison]::Ordinal) })
+    $starts = @(Get-ProcessStartImports $functions)
     if ($starts.Count -eq 0) {
         $failed = $true
-        Write-Output '  FAILED: no function beginning with CreateProcess listed'
+        Write-Output '  FAILED: no function that starts a process listed'
     } else {
         Write-Output "  ok: $($starts -join ', ')"
     }

@@ -349,7 +349,10 @@ function Get-DependentNames([string[]]$Lines) {
 # Characteristics and the HMODULE address) run to the first blank line and
 # are skipped; then each line up to the next blank line is one function,
 # named by its last field ("<hint> <name>", "<address> <hint> <name>", or
-# "Ordinal <n>"). "Summary" ends the listing.
+# "Ordinal <n>"), unless it is a module's line, which starts the next
+# module (two modules with no blank line between them). "Summary" ends the
+# listing. The names are written to the pipeline one by one: callers take
+# them with @(...).
 function Get-ImportedFunctionNames([string[]]$Lines) {
     $names = New-Object Collections.Generic.List[string]
     $state = 'outside'
@@ -362,8 +365,9 @@ function Get-ImportedFunctionNames([string[]]$Lines) {
             $trimmed -eq 'Section contains the following delay load imports:') {
             $state = 'between'; continue
         }
-        if ($state -eq 'between') {
-            if ($line -match '^\s{4}(\S+\.(dll|drv|exe))$') { $module = $Matches[1].ToLowerInvariant(); $state = 'header' }
+        $isModule = $line -match '^\s{4}(\S+\.(dll|drv|exe))$'
+        if (($state -eq 'between' -or $state -eq 'names') -and $isModule) {
+            $module = $Matches[1].ToLowerInvariant(); $state = 'header'
         } elseif ($state -eq 'header') {
             if ($trimmed -eq '') { $state = 'names' }
         } elseif ($state -eq 'names') {
@@ -373,42 +377,50 @@ function Get-ImportedFunctionNames([string[]]$Lines) {
             else { $names.Add("$module!$($fields[-1])") }
         }
     }
-    return , $names.ToArray()
+    return $names.ToArray()
 }
 
 # The functions a binary imports, statically or delay-loaded, as
-# Get-ImportedFunctionNames gives them.
+# Get-ImportedFunctionNames gives them, one by one on the pipeline.
 function Get-ImportedFunctions([string]$Dumpbin, [string]$Path) {
     $output = @(& $Dumpbin /nologo /imports $Path)
     if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed ($LASTEXITCODE) on $Path" }
-    return , (Get-ImportedFunctionNames ([string[]]$output))
+    return Get-ImportedFunctionNames ([string[]]$output)
 }
 
-# What is wrong with a filter's imported functions, one line each: nothing
-# listed or no kernel32.dll function (a reader that sees nothing must not
-# pass), or a function that starts a process: a name beginning with
-# CreateProcess or ShellExecute, or WinExec, whatever the module (an API set
-# can carry CreateProcessW), compared case-sensitively. The filter does not
-# start the host (src/host_start.h says why); the step that would is
-# compiled into the same library and only an unreferenced function keeps its
-# import out. So this rests on the linker dropping unreferenced functions:
-# /OPT:REF, the default of a Release link without /DEBUG (a link with /DEBUG
-# needs /OPT:REF spelled out), with /Gy from /O2.
-function Get-FilterImportProblems([string[]]$Names) {
-    $all = @($Names | Where-Object { $_ })
-    $problems = New-Object Collections.Generic.List[string]
-    if ($all.Count -eq 0) { $problems.Add('no imported function listed') }
-    elseif (-not @($all | Where-Object { $_.StartsWith('kernel32.dll!', [StringComparison]::Ordinal) })) {
-        $problems.Add('no kernel32.dll function listed')
-    }
-    foreach ($name in $all) {
+# The names among $Names ("<dll>!<function>") whose function starts a
+# process: one beginning with CreateProcess or ShellExecute, WinExec, or
+# ntdll's lower-level NtCreateUserProcess, ZwCreateUserProcess and
+# RtlCreateUserProcess, whatever the module (an API set can carry
+# CreateProcessW), compared case-sensitively. One by one on the pipeline.
+function Get-ProcessStartImports([string[]]$Names) {
+    foreach ($name in @($Names | Where-Object { $_ })) {
         $function = $name.Substring($name.IndexOf('!') + 1)
         if ($function.StartsWith('CreateProcess', [StringComparison]::Ordinal) -or
-            $function.StartsWith('ShellExecute', [StringComparison]::Ordinal) -or $function -ceq 'WinExec') {
-            $problems.Add("$name starts a process")
+            $function.StartsWith('ShellExecute', [StringComparison]::Ordinal) -or
+            $function -ceq 'WinExec' -or $function -ceq 'NtCreateUserProcess' -or
+            $function -ceq 'ZwCreateUserProcess' -or $function -ceq 'RtlCreateUserProcess') {
+            $name
         }
     }
-    return , $problems.ToArray()
+}
+
+# What is wrong with a filter's imported functions, one line each on the
+# pipeline: nothing listed or no kernel32.dll function (a reader that sees
+# nothing must not pass), or a function that starts a process
+# (Get-ProcessStartImports). The filter does not start the host
+# (src/host_start.h says why); the step that would is compiled into the
+# same library and only an unreferenced function keeps its import out. So
+# this rests on the linker dropping unreferenced functions: the filter's
+# link says /OPT:REF in every configuration (CMakeLists.txt), with /Gy
+# from /O2.
+function Get-FilterImportProblems([string[]]$Names) {
+    $all = @($Names | Where-Object { $_ })
+    if ($all.Count -eq 0) { 'no imported function listed' }
+    elseif (-not @($all | Where-Object { $_.StartsWith('kernel32.dll!', [StringComparison]::Ordinal) })) {
+        'no kernel32.dll function listed'
+    }
+    foreach ($name in @(Get-ProcessStartImports $all)) { "$name starts a process" }
 }
 
 # The names a program finds beside the host: the stage list's top-level
