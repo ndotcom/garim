@@ -19,6 +19,14 @@ if(GARIM_ARCH STREQUAL "")
 endif()
 set(BUILD_AS_ARM64X "" CACHE STRING "ARM64 or ARM64EC: this tree's half of the Arm64X image")
 
+# Garim's version, for the filters' version resource: x.y.z as text and as
+# the four numbers x,y,z,0. A change of Cargo.toml configures the tree again.
+include(cmake/version.cmake)
+set(garim_cargo_toml "${CMAKE_CURRENT_SOURCE_DIR}/../../Cargo.toml")
+garim_workspace_version(GARIM_VERSION_TEXT "${garim_cargo_toml}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${garim_cargo_toml}")
+string(REPLACE "." "," GARIM_VERSION_COMMAS "${GARIM_VERSION_TEXT},0")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -64,10 +72,27 @@ elseif(BUILD_AS_ARM64X STREQUAL "ARM64EC")
   set(garim_suffix "arm64x")
 endif()
 
+# Resource scripts: the filters' version resource below, and the test
+# holders' further down. Enabled here, before the ARM64EC tree returns.
+enable_language(RC)
 add_library(garim-camera SHARED $<TARGET_OBJECTS:garim_camera_core> src/garim-camera.def)
 set_target_properties(garim-camera PROPERTIES OUTPUT_NAME "garim-camera-${garim_suffix}")
 target_link_libraries(garim-camera PRIVATE ${GARIM_SYSTEM_LIBS})
 garim_flags(garim-camera)
+
+# The version resource: product, maker, copyright line and version
+# (src/garim-camera.rc.in), added to the DLL as OBS Studio adds its virtual
+# camera module's (obsproject/obs-studio,
+# plugins/win-dshow/virtualcam-module/CMakeLists.txt at 4ab64d00 (L77,
+# L81)). The ARM64 tree's DLL is given none: it ships nowhere, and the
+# Arm64X image is linked in the ARM64EC tree, so it carries exactly that
+# tree's resource.
+if(NOT BUILD_AS_ARM64X STREQUAL "ARM64")
+  set(GARIM_FILTER_NAME "garim-camera-${garim_suffix}")
+  set(GARIM_FILTER_FILE "${GARIM_FILTER_NAME}.dll")
+  configure_file(src/garim-camera.rc.in "${CMAKE_CURRENT_BINARY_DIR}/garim-camera.rc" @ONLY)
+  target_sources(garim-camera PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/garim-camera.rc")
+endif() # NOT BUILD_AS_ARM64X STREQUAL "ARM64"
 
 include(cmake/arm64x.cmake)
 
@@ -96,8 +121,8 @@ garim_flags(registers_nothing)
 
 # A program that holds an installed file, for the installer's in-use tests:
 # one source, three images (a version resource naming it, one whose
-# description is a space, and none, so it can stand in for the host).
-enable_language(RC)
+# description is a space, and none, so it can stand in for the host). RC is
+# enabled above, with the filter.
 add_executable(garim-test-holder tests/holder.cpp tests/holder.rc)
 add_executable(garim-test-holder-blank tests/holder.cpp tests/holder.rc)
 target_compile_definitions(garim-test-holder-blank PRIVATE GARIM_HOLDER_BLANK)

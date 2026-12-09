@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The version resource of the filters garim-camera-x86.dll,
+// garim-camera-x64.dll and garim-camera-arm64x.dll. CMakeLists.txt fills in
+// the @-names: the version from cmake/version.cmake, the file's own name.
+//
+// The strings are the identity the filter states to Windows: the host's
+// (crates/garim-app/build_version_res.rs) except the description, which is
+// the camera's name, the one identity.h gives every application's camera
+// list. A filter that carries a version resource usually appends the file's
+// kind (OBS Studio,
+// plugins/win-dshow/virtualcam-module/cmake/windows/obs-module.rc.in at
+// db895092 (L9): "OBS Virtual Camera output module"; LAV Filters,
+// decoder/LAVVideo/LAVVideo.rc2 at d8d8a0ce (L60): "LAV Video Decoder -
+// DirectShow Video Decoder"); Garim writes the name alone so that a module
+// list and a camera list say the same words, and Windows shows the file's
+// kind beside it. The copyright line equals the macOS bundle's
+// NSHumanReadableCopyright, and installer_scripts.tests.ps1 holds it so.
+//
+// The file is UTF-8 without a byte order mark, which the resource compiler
+// reads in the system's ANSI code page until told otherwise; the pragma
+// below tells it (Microsoft, "Pragma Directives" of the resource compiler;
+// the winres crate writes the same pragma ahead of every version block,
+// mxre/winres lib.rs at 1807bec3 (L465-467), and its own example
+// copyright carries the sign (L132)).
+
+#pragma code_page(65001)
+
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @GARIM_VERSION_COMMAS@
+PRODUCTVERSION @GARIM_VERSION_COMMAS@
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Netwalk Studio"
+      VALUE "FileDescription", "Garim Camera"
+      VALUE "FileVersion", "@GARIM_VERSION_TEXT@"
+      VALUE "InternalName", "@GARIM_FILTER_NAME@"
+      VALUE "LegalCopyright", "Copyright © 2026 Netwalk Studio. GPL-3.0-or-later."
+      VALUE "OriginalFilename", "@GARIM_FILTER_FILE@"
+      VALUE "ProductName", "Garim"
+      VALUE "ProductVersion", "@GARIM_VERSION_TEXT@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
