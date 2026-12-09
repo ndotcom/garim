@@ -80,7 +80,7 @@ that weakens one needs an ADR and explicit user approval.
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
   proposal; not built at this writing: a condition of merging the
   Windows tray's presence and reader demand on Windows; wording to be
-  reviewed by them). (Entered by the coordinator on 2026-12-10 on the
+  reviewed by them). (Entered by the coordinator on 2026-12-09 on the
   maintainer's word of 2026-12-09; wording to be reviewed by them.)
 - `NoPerson`: nobody in the picture; the scene passes through with the
   background effect.
