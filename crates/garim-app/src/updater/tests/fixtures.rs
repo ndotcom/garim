@@ -8,6 +8,9 @@
 /// The test public key (minisign 2.0.0, `-G -E -W`).
 pub(crate) const TEST_KEY: &str = "RWT10eSkoK0IxMw97goZP9+vjKxv7QEod1zIj0XEeshoFQ9XxBs1PTDn";
 
+/// The public key of [`OTHER_KEY`]'s signature: a second test key.
+pub(crate) const OTHER_TEST_KEY: &str = "RWTj9AuBLXEeBWNSsfygvOphEK1v54pl4rrscwE/D5AJRp6L9TiaFOhY";
+
 /// A manifest of `format = 1`, `version = "0.1.1"`, `released = "2026-12-08"`,
 /// `min_reader = "0.1.0"`, signed with the test key.
 pub(crate) const GOOD: &[u8] = b"\

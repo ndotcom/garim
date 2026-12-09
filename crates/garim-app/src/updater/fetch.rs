@@ -20,8 +20,8 @@ use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::http::header::LOCATION;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::unversioned::resolver::{DefaultResolver, Resolver};
-use ureq::unversioned::transport::{Connector, DefaultConnector};
+use ureq::unversioned::resolver::Resolver;
+use ureq::unversioned::transport::Connector;
 
 use super::manifest::MAX_BODY;
 use super::{FailureKind, Get, Reply};
@@ -32,7 +32,12 @@ pub(crate) struct Fetch {
 }
 
 impl Fetch {
+    /// Not in the crate's test build: a unit test's handle has no real
+    /// client, and tests reach the wire code through [`Fetch::through`].
+    #[cfg(not(test))]
     pub(crate) fn new() -> Fetch {
+        use ureq::unversioned::resolver::DefaultResolver;
+        use ureq::unversioned::transport::DefaultConnector;
         Fetch::through(DefaultConnector::new(), DefaultResolver::default())
     }
 

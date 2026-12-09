@@ -330,7 +330,8 @@ pub struct UpdateSeam {
 }
 
 impl UpdateSeam {
-    /// No key compiled in: always [`UpdateState::Unavailable`], so About
+    /// No update check: for examples and tests, and what a key that does
+    /// not decode gives. Always [`UpdateState::Unavailable`], so About
     /// draws no row; asking and a wake do nothing. Never fails.
     pub fn unavailable() -> UpdateSeam {
         UpdateSeam {
@@ -341,8 +342,8 @@ impl UpdateSeam {
     }
 
     /// Over the product's handle: reads its state, forwards an ask to
-    /// [`UpdateHandle::check`] (which refuses while a check runs or no key
-    /// exists) and gives it the wake. Opens nothing itself. Never fails.
+    /// [`UpdateHandle::check`] (which refuses while a check runs or when no
+    /// key decoded) and gives it the wake. Opens nothing itself. Never fails.
     pub fn of(handle: UpdateHandle) -> UpdateSeam {
         let (asker, waker) = (handle.clone(), handle.clone());
         UpdateSeam {
@@ -1609,7 +1610,8 @@ impl App {
     }
 
     /// The update check's look for this pass of About, from one read of
-    /// the seam's state; `None` (no row) off About and while no key exists.
+    /// the seam's state; `None` (no row) off About and while the state is
+    /// [`UpdateState::Unavailable`].
     /// A check seen running marks the visit, so its answer is shown when it
     /// comes; a result is shown only in a marked visit, else the row looks
     /// idle.
