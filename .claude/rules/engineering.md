@@ -203,14 +203,18 @@ Two things are not development controls and stay:
   maintainer's delegation; to be reviewed by them): the identity a
   package states about itself to the operating system, where the system
   reads one fixed value from the file and offers no per-language table
-  that Garim uses: the product's name, the holder's name ("Netwalk
+  that Garim uses: the product's name, the camera's name ("Garim
+  Camera", the name every application lists the virtual camera under;
+  added 2026-12-09 for the camera filters' own files, to be reviewed
+  with the rest), the holder's name ("Netwalk
   Studio", the maintainer's decision of 2026-12-09), the copyright line,
   the homepage's address and the version. They are proper names, digits
   and a legal line, the same in every language. The places: the macOS
   bundle's `NSHumanReadableCopyright` (`platform/macos/HostApp/Info.plist.in`),
   the Windows setup program's `AppName`, `AppPublisher`, `AppPublisherURL`
   and `AppCopyright` (`platform/windows/installer/garim.iss`), and the
-  version resource of the Windows executables. A sentence, a label or
+  version resource of the Windows executables and of the camera
+  filters' DLLs. A sentence, a label or
   anything that reads differently in Korean is not covered and goes
   through `fluent`.
 
