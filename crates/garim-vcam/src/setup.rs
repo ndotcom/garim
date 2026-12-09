@@ -47,7 +47,9 @@ pub enum DriverSetup {
     /// first approval; a copy switched on in System Settings while Garim
     /// waited): the camera is being found. Followed by `Approved`, or by
     /// `ApprovedNotVisible` when the settle time passes; it also ends when
-    /// the copy turns out to be off again. Never begins when the launch
+    /// the copy turns out to be off again, or at its own bound of twice the
+    /// settle time, after which the state is whatever is then known
+    /// (`Unknown`, or `Failed(StateUnreadable)`). Never begins when the launch
     /// itself found the copy on, nor once the watch has looked.
     Finding,
 }
@@ -91,8 +93,8 @@ pub struct SetupSnapshot {
     /// The camera system may be made: the launch step has ended and the
     /// extension is in place, or the driver cannot say (not an installed
     /// bundle; its state unreadable three times running; the driver broken
-    /// by a panic, or not answering for longer than the launch step's
-    /// limit). Once `true` it stays `true` for the process. A change made by
+    /// by a panic after the launch step, or not answering for longer than
+    /// the launch step's limit). Once `true` it stays `true` for the process. A change made by
     /// the clock alone (that limit passing) is seen only when the snapshot is
     /// next read: it wakes nobody. `true` where the step does not exist.
     pub may_open: bool,

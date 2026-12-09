@@ -168,6 +168,8 @@ pub(super) struct Inputs<'a> {
     pub finding: bool,
     /// Three reads in a row failed and none has answered since.
     pub unreadable: bool,
+    /// A switched-on copy is known: read, or this run's request completed.
+    pub in_place: bool,
 }
 
 /// The value the guide draws; the first row that applies wins. "Listed"
@@ -189,15 +191,18 @@ pub(super) fn fold(i: &Inputs<'_>) -> DriverSetup {
     if i.finding {
         return DriverSetup::Finding;
     }
-    if i.read.switched_on() {
+    // Said even when older entries are still held: they are no longer news.
+    if i.unreadable {
+        return DriverSetup::Failed(SetupFailure::StateUnreadable);
+    }
+    // In place, not only read as on: a completion whose re-read still shows
+    // the copy off is not "waiting for approval".
+    if i.in_place {
         return if i.settled {
             DriverSetup::ApprovedNotVisible
         } else {
             DriverSetup::Unknown
         };
-    }
-    if i.unreadable {
-        return DriverSetup::Failed(SetupFailure::StateUnreadable);
     }
     if *i.read == Read::Failed && i.installed {
         // The retries run (`Machine::count_failure`).
@@ -394,6 +399,8 @@ pub(super) enum Timer {
     /// The end of the time a completion is trusted over a read; the id of
     /// the completed request.
     Confirm(u64),
+    /// The end of `Finding`'s own bound; the id stored in `finding_until`.
+    FindingEnd(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -453,9 +460,9 @@ enum ReadFailure {
     NoAnswer,
 }
 
-/// The machine. One case stays unbounded by design: an episode whose
-/// re-reads all fail stays `Unknown` for the run, with at most one read
-/// per look of the watch.
+/// The machine. An episode whose re-reads all fail does not stay `Unknown`:
+/// the first failure starts the retry chain, and after its third counted
+/// failure the value is `Failed(StateUnreadable)` until a read answers.
 pub(super) struct Machine {
     bounds: Bounds,
     installed: bool,
@@ -489,6 +496,13 @@ pub(super) struct Machine {
     /// The extension came into place after the launch step and before the
     /// watch looked; see `fold`'s `Finding` row.
     finding: bool,
+    /// The id of the pending `Timer::FindingEnd` while `finding` is true.
+    finding_until: Option<u64>,
+    /// Counts `Finding`'s stretches, for their timers' ids.
+    findings: u64,
+    /// The current `NeedsApproval` answer came while no copy was read as
+    /// switched on: a first install's, not an update's.
+    approval_without_copy: bool,
     /// Failed reads counted in a row (at most one per retry); 3 is the exit.
     fail_streak: u8,
     /// The id that the pending `Timer::Retry` carries.
@@ -524,6 +538,9 @@ impl Machine {
             completed_here: false,
             confirming: None,
             finding: false,
+            finding_until: None,
+            findings: 0,
+            approval_without_copy: false,
             fail_streak: 0,
             retry_alive: None,
             retry_read: None,
@@ -550,6 +567,7 @@ impl Machine {
             settled: self.settled(),
             finding: self.finding && self.in_place(),
             unreadable: self.fail_streak >= 3,
+            in_place: self.in_place(),
         });
         SetupSnapshot {
             state,
@@ -579,7 +597,7 @@ impl Machine {
             self.reread = false;
             self.submit_read(&mut out);
         }
-        self.follow_finding(was_in_place);
+        self.follow_finding(was_in_place, &mut out);
         self.opened |= self.phase == Phase::Ended
             && (self.in_place() || !self.installed || self.fail_streak >= 3);
         out
@@ -589,14 +607,32 @@ impl Machine {
     /// launch step and before the watch has looked (the watch is made only
     /// once the camera system may open, so this is the one stretch in which
     /// nothing looks for the camera yet). It ends with a listed camera, at
-    /// the settle, or when the copy is no longer in place.
-    fn follow_finding(&mut self, was_in_place: bool) {
+    /// the settle, when the copy is no longer in place, or at its own bound
+    /// (`Timer::FindingEnd`), which ends it when every later read fails or
+    /// no watch ever looks. The bound is twice the settle time: the longest
+    /// ordinary `Finding` is the settle path (the first look, the settle,
+    /// then a confirming read that waits up to one look of the watch and
+    /// its own bound), which stays below it, so `Finding` does not turn to
+    /// "checking" just before the guide would say "restart".
+    fn follow_finding(&mut self, was_in_place: bool, out: &mut Vec<Effect>) {
         let in_place = self.in_place();
-        if !was_in_place && in_place && self.phase == Phase::Ended && self.listed.is_none() {
+        let began =
+            !was_in_place && in_place && self.phase == Phase::Ended && self.listed.is_none();
+        if began {
             self.finding = true;
         }
         if self.listed == Some(true) || !in_place || self.settled() {
             self.finding = false;
+        }
+        if !self.finding {
+            self.finding_until = None;
+        } else if began {
+            self.findings += 1;
+            self.finding_until = Some(self.findings);
+            out.push(Effect::After(
+                Timer::FindingEnd(self.findings),
+                self.bounds.settle * 2,
+            ));
         }
     }
 
@@ -803,6 +839,20 @@ impl Machine {
                 self.answer = None;
                 self.capped = false;
             }
+            // A first install's "needs approval" is past once its copy reads
+            // as on, even before the request's "completed" arrives; the
+            // request stays alive for that. Not while another entry still
+            // awaits approval: the user may have switched an older copy on
+            // instead of approving the new one, whose approval then still
+            // waits. An update's (asked while the old copy was on) is never
+            // ended by a read.
+            if self.approval_without_copy
+                && self.answer == Some(Answer::NeedsApproval)
+                && !self.read.entries().iter().any(|e| e.awaiting)
+            {
+                self.answer = None;
+                self.approval_without_copy = false;
+            }
         } else if self.confirming.is_none() {
             self.completed_here = false;
         }
@@ -859,6 +909,9 @@ impl Machine {
         };
         self.request_answered = true;
         self.answer = Some(answer);
+        if answer == Answer::NeedsApproval {
+            self.approval_without_copy = !self.read.switched_on();
+        }
         if matches!(
             *event,
             Event::Finished {
@@ -876,6 +929,7 @@ impl Machine {
         }
         if last {
             self.request_alive = None;
+            self.approval_without_copy = false;
             out.push(Effect::Release(id));
         }
         self.reread = true;
@@ -912,11 +966,16 @@ impl Machine {
                 self.confirming = None;
                 self.reread = true;
             }
+            Timer::FindingEnd(id) if self.finding_until == Some(id) => {
+                self.finding = false;
+                self.finding_until = None;
+            }
             Timer::ReadBound(_)
             | Timer::Cap(_)
             | Timer::Settle(_)
             | Timer::Retry(_)
-            | Timer::Confirm(_) => {}
+            | Timer::Confirm(_)
+            | Timer::FindingEnd(_) => {}
         }
     }
 
@@ -981,6 +1040,7 @@ impl Machine {
         self.request_alive = Some(id);
         self.request_answered = false;
         self.capped = false;
+        self.approval_without_copy = false;
         out.push(Effect::SubmitActivation(id));
         out.push(Effect::After(Timer::Cap(id), self.bounds.cap));
         Some(id)
@@ -1078,7 +1138,8 @@ pub(super) struct Shared {
     /// by `publish` and by `handle` after a caught panic.
     word: AtomicU32,
     /// A step panicked: the driver can no longer say whether the extension
-    /// is in place, so the camera system may open.
+    /// is in place, so the camera system may open once the launch step has
+    /// ended (`broken_after_launch`).
     broken: AtomicBool,
     /// When the running `handle` began, in nanoseconds since `made` (at
     /// least 1); 0 while none runs. Known limit: it sees only `handle`, not
@@ -1245,7 +1306,8 @@ impl Driver {
     }
 
     /// The last publication, with "may open" also true when the driver is
-    /// broken or the clock says it cannot answer: the launch step's limit
+    /// broken after its launch step has ended, or the clock says it cannot
+    /// answer: the launch step's limit
     /// passed without the step's own end, or one step has run longer than
     /// that limit. A clock exit is noticed only here, so it wakes nobody;
     /// once seen it is kept, so "may open" never goes back.
@@ -1256,8 +1318,8 @@ impl Driver {
             if !shared.clock_opened.load(Ordering::Acquire) && shared.clock_exit() {
                 shared.clock_opened.fetch_or(true, Ordering::AcqRel);
             }
-            snapshot.may_open = shared.broken.load(Ordering::Acquire)
-                || shared.clock_opened.load(Ordering::Acquire);
+            snapshot.may_open =
+                shared.broken_after_launch() || shared.clock_opened.load(Ordering::Acquire);
         }
         snapshot
     }
@@ -1326,26 +1388,39 @@ impl Shared {
             // A dispatch block may not unwind (dispatch2 runs it through an
             // `extern "C"` function), and the wake, a `System` or the
             // machine could panic. After a caught panic the driver is
-            // broken: the word keeps its last stored facts with "may open"
-            // set, the machine whatever the step left (its lock is taken
-            // through the poison), and the effects not yet carried out are
-            // dropped. A launch step that panicked is not ended here, since
-            // the system's answer may still be to come: the launch-step
-            // limit ends it for `Driver::launch_step_ended`, and the
-            // guide's value stays as it was.
+            // broken: the word keeps its last stored facts, with "may open"
+            // set once the launch step has ended; the machine keeps
+            // whatever the step left (its lock is taken through the
+            // poison), and the effects not yet carried out are dropped. A
+            // launch step that panicked is not ended here, since the
+            // system's answer may still be to come: the launch-step limit
+            // ends it for `Driver::launch_step_ended` and opens the gate
+            // (`clock_exit`), and the guide's value stays as it was.
             if catch_unwind(AssertUnwindSafe(|| self.handle_unguarded(event))).is_err() {
                 tracing::error!("the setup driver's step panicked");
                 self.broken.store(true, Ordering::Release);
                 // The wake may panic again; it runs no machine code.
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    let before = self.word.fetch_or(MAY_OPEN, Ordering::AcqRel);
-                    if before & MAY_OPEN == 0 {
-                        self.call_wake();
+                    if self.broken_after_launch() {
+                        let before = self.word.fetch_or(MAY_OPEN, Ordering::AcqRel);
+                        if before & MAY_OPEN == 0 {
+                            self.call_wake();
+                        }
                     }
                 }));
             }
         });
         self.busy_since.store(0, Ordering::Release);
+    }
+
+    /// A step panicked and the launch step has ended by its own flag: only
+    /// then does "broken" open the gate. During the launch step the
+    /// system's answer may still come, so a panic then waits for the
+    /// step's end or for the launch-step limit (`clock_exit`), as any
+    /// stuck launch does. Both facts only ever turn true, so this never
+    /// goes back.
+    fn broken_after_launch(&self) -> bool {
+        self.broken.load(Ordering::Acquire) && *lock(&self.ended)
     }
 
     /// Nanoseconds since the driver was made.
@@ -1443,7 +1518,7 @@ impl Shared {
 
     fn publish(&self, snapshot: SetupSnapshot) {
         let mut word = pack(snapshot);
-        if self.broken.load(Ordering::Acquire) {
+        if self.broken_after_launch() {
             word |= MAY_OPEN;
         }
         if self.word.swap(word, Ordering::AcqRel) != word {
