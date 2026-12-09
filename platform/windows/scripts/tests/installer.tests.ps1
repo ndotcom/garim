@@ -8,6 +8,9 @@
 #
 #   scripts/tests/installer.tests.ps1 -Arch x64|arm64 -Only RuntimeOnRunner [-OutDir <dir>]
 #   scripts/tests/installer.tests.ps1 -Arch x64|arm64 -Only Compile [-OutDir <dir>]
+#   scripts/tests/installer.tests.ps1 -Arch x64|arm64 -Only RuntimeAddress [-OutDir <dir>]
+#   scripts/tests/installer.tests.ps1 -Arch x64|arm64 -Only RuntimeRule -RuntimePackage <file> [-OutDir <dir>]
+#       [-OnnxRuntime <dir>]
 #   scripts/tests/installer.tests.ps1 -Arch x64|arm64 -SourceUrl <https://...> [-OutDir <dir>]
 #       [-HostExe <garim-app.exe>] [-OnnxRuntime <dir>] [-FiltersBuild <dir>] [-TestHost <section_host.exe>]
 #
@@ -24,6 +27,21 @@
 # -Only Compile compiles installer\garim.iss against a stage of stand-in
 #   files, then requires the compile to fail for each missing or spoiled
 #   define.
+# -Only RuntimeAddress prints one line, "garim-runtime-address: <address>":
+#   the address installer\garim.iss fetches Microsoft's C++ runtime package
+#   from on -Arch. It changes nothing on the machine but its work directory
+#   (-OutDir, created as by every mode).
+# -Only RuntimeRule applies Setup's rule for Microsoft's package to the file
+#   -RuntimePackage names: a test Setup compiled from stand-in files must
+#   accept it, and must refuse it by the signer's name when another name is
+#   expected. Microsoft's address serves whatever version is current; the
+#   mode is for a run that downloads that package and applies Setup's rule
+#   to it. The runtime minimum compiled in is onnxruntime.dll's (-OnnxRuntime
+#   or $env:GARIM_INSTALLER_ORT_DIR), else 14.40, which is not the shipped
+#   Setup's. It needs an elevated shell and a machine with no Garim (it
+#   refuses otherwise and never removes one), starts the test Setup twice,
+#   and removes HKLM\SOFTWARE\GarimTest before, between and after; the
+#   package itself is never started.
 # Without -Only it builds every variant with package.ps1, each into its own
 # directory under -OutDir, and runs the tests. Before each test the machine
 # is forced to the state where no Garim is installed; this removes C:\Program
@@ -48,11 +66,12 @@ param(
     [ValidateSet('x64', 'arm64')][string]$Arch,
     [string]$SourceUrl,
     [string]$OutDir,
-    [ValidateSet('RuntimeOnRunner', 'Compile')][string]$Only,
+    [ValidateSet('RuntimeOnRunner', 'Compile', 'RuntimeAddress', 'RuntimeRule')][string]$Only,
     [string]$HostExe,
     [string]$OnnxRuntime,
     [string]$FiltersBuild,
-    [string]$TestHost
+    [string]$TestHost,
+    [string]$RuntimePackage
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -70,7 +89,12 @@ $Iss = Join-Path $WindowsDir 'installer\garim.iss'
 # package.ps1's functions, in a module of their own so that its parameters
 # do not replace this script's.
 Import-Module (New-Module -Name GarimPackage -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList $Package) -Force
-if (-not $Arch) { throw 'usage: installer.tests.ps1 -Arch x64|arm64 (-Only RuntimeOnRunner|Compile | -SourceUrl <https://...>)' }
+if (-not $Arch) {
+    throw ('usage: installer.tests.ps1 -Arch x64|arm64 (-Only RuntimeOnRunner|Compile|RuntimeAddress | ' +
+        '-Only RuntimeRule -RuntimePackage <file> | -SourceUrl <https://...>)')
+}
+if ($RuntimePackage -and $Only -ne 'RuntimeRule') { throw '-RuntimePackage is used only with -Only RuntimeRule' }
+if ($Only -eq 'RuntimeRule' -and -not $RuntimePackage) { throw 'usage: installer.tests.ps1 -Arch x64|arm64 -Only RuntimeRule -RuntimePackage <file>' }
 if (-not $OutDir) {
     if (-not $env:RUNNER_TEMP) { throw '-OutDir is required when RUNNER_TEMP is not set' }
     $OutDir = Join-Path $env:RUNNER_TEMP 'garim-installer'
@@ -811,10 +835,13 @@ function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
     return $exit
 }
 
-function Invoke-CompileTests {
-    $root = Join-Path $OutDir 'compile'
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-    $stage = Join-Path $root 'stage\Garim'
+# A stage ISCC can compile garim.iss against without a build: under $Root
+# (removed first), stage\Garim with an empty file wherever package.ps1 would
+# copy a real one, and messages.iss.inc generated from the fluent files.
+# Returns one object, (Stage, Messages); nothing else reaches the pipeline.
+function New-StandInStage([string]$Root) {
+    if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
+    $stage = Join-Path $Root 'stage\Garim'
     $native = Get-NativeFilterName $Arch
     foreach ($name in 'garim-app.exe', 'onnxruntime.dll', 'filters\garim-camera-x86.dll', "filters\$native",
         'licenses\LICENSE', 'licenses\SOURCE.txt') {
@@ -822,9 +849,15 @@ function Invoke-CompileTests {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
         [IO.File]::WriteAllText($path, '')
     }
-    $messages = Join-Path $root 'messages.iss.inc'
+    $messages = Join-Path $Root 'messages.iss.inc'
     & (Join-Path $Scripts 'installer_messages.ps1') -I18nDir (Join-Path $Repository 'i18n') -Out $messages | Out-Null
-    $release = Get-IsccDefines '0.0.0' $Arch $stage $Clsid 14 44 $messages $false
+    return [pscustomobject]@{ Stage = $stage; Messages = $messages }
+}
+
+function Invoke-CompileTests {
+    $root = Join-Path $OutDir 'compile'
+    $standIn = New-StandInStage $root
+    $release = Get-IsccDefines '0.0.0' $Arch $standIn.Stage $Clsid 14 44 $standIn.Messages $false
     $out = Join-Path $root 'out'
 
     Invoke-Test 'the_installer_script_compiles' -NoReset {
@@ -847,6 +880,147 @@ function Invoke-CompileTests {
             if ($exit -ne 2) { throw "expected ISCC exit 2 (a compile error), got $exit" }
         }
     }
+}
+
+# --- Setup's rule for Microsoft's runtime package ---
+#
+# A test build of Setup with the VerifyOnly value set copies the file it
+# names into a run directory through the same code the runtime page's
+# button uses, applies the same rule there, logs the outcome, removes the
+# run directory and ends without installing or starting anything
+# (installer\garim.iss, VerifyOnly). The full run's rows and the
+# RuntimeRule mode both run it through these functions.
+
+function Assert-LogLacks([string]$Log, [string]$Text) {
+    if (Select-String -LiteralPath $Log -SimpleMatch -Pattern $Text -Quiet) { throw "'$Text' is in $Log" }
+}
+
+# The names of the run directories in Program Files.
+function Get-RunDirNames {
+    $names = @(Get-ChildItem -LiteralPath (Split-Path -Parent $InstallDir) -Directory -Force |
+            Where-Object { $_.Name -match '^Garim Setup [0-9A-Fa-f]{16}$' } | ForEach-Object { $_.Name })
+    return , $names
+}
+
+# Runs the test build $Setup with VerifyOnly set to $File (and the other
+# GarimTest values in $Values) and returns (Run, Lines): the runtime lines
+# of its log, printed. The run must have written a log, removed its run
+# directory, started nothing, downloaded nothing and installed nothing.
+# Callers pass $Setup by name and $File first: a Setup bound by position
+# could be the file under test, which would then be started. A missing
+# $Setup throws rather than being Mandatory, which would prompt and hang a
+# session that is not non-interactive.
+function Invoke-VerifyOnly([string]$File, [hashtable]$Values = @{},
+    [string]$Setup = $(throw 'Invoke-VerifyOnly: -Setup is required')) {
+    Set-Value '64' 'SOFTWARE\GarimTest' 'VerifyOnly' $File 'String'
+    foreach ($name in $Values.Keys) {
+        $kind = if ($Values[$name] -is [string]) { 'String' } else { 'DWord' }
+        Set-Value '64' 'SOFTWARE\GarimTest' $name $Values[$name] $kind
+    }
+    $before = Get-RunDirNames
+    $run = Invoke-Setup $Setup
+    if (-not (Test-Path -LiteralPath $run.Log)) {
+        throw "Setup wrote no log, exit $($run.ExitCode): did it refuse this machine's architecture (ArchitecturesAllowed)?"
+    }
+    $after = Get-RunDirNames
+    $left = @($after | Where-Object { $before -notcontains $_ })
+    if ($left.Count -gt 0) { throw "a run directory was left: $($left -join ', ')" }
+    $messages = Get-LogMessages $run.Log
+    $lines = @($messages | Where-Object { $_ -match '^garim-(runtime-|test-(run-dir|outcome))' })
+    foreach ($line in $lines) { Say "  $line" }
+    foreach ($line in $lines) {
+        if ($line -match '^garim-test-run-dir-path: (.+)$' -and (Test-Path -LiteralPath $Matches[1])) {
+            throw "the run directory is still there: $($Matches[1])"
+        }
+    }
+    if (@($lines | Where-Object { $_ -match '^garim-runtime-(install|download)' }).Count -gt 0) { throw 'a VerifyOnly run downloaded or started something' }
+    Assert-LogLacks $run.Log 'Downloading temporary file'
+    Assert-State Absent
+    return [pscustomobject]@{ Run = $run; Lines = $lines }
+}
+
+function Assert-RuntimeLine($Result, [string]$Pattern) {
+    if (@($Result.Lines | Where-Object { $_ -match $Pattern }).Count -eq 0) {
+        throw "no line matching '$Pattern' (found: $($Result.Lines -join ' | '))"
+    }
+}
+
+function Get-SignerName([string]$File) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $File
+    if (-not $signature.SignerCertificate) { return '' }
+    return $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+}
+
+# Applies Setup's rule for Microsoft's package to $Package with a test
+# Setup compiled from stand-in files under $WorkDir, twice: as Setup
+# would (the rule must accept it) and with another signer's name expected
+# (the rule must refuse it by name, which shows the name comparison at
+# work on this very file). Throws with what was read when either fails.
+# $RuntimeMin (Major, Minor) is the runtime minimum compiled in. Writes
+# nothing to the pipeline; prints what it read.
+#
+# It never resets the machine: on a machine with Garim installed it refuses
+# before changing anything, where a reset would uninstall that Garim.
+function Test-RuntimePackage([string]$Package, [string]$WorkDir, $RuntimeMin) {
+    if (-not (Test-Path -LiteralPath $Package -PathType Leaf)) { throw "no such file: $Package" }
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'this needs an elevated shell: Setup writes HKLM and runs as an administrator'
+    }
+    try { Assert-State Absent } catch {
+        throw "the machine is not in the state this check needs (no Garim installed; it never resets a machine): $($_.Exception.Message)"
+    }
+    try {
+        # A value left by an interrupted run would be read as a hook.
+        Remove-Key '64' 'SOFTWARE\GarimTest'
+        $standIn = New-StandInStage $WorkDir
+        $defines = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage $Clsid $RuntimeMin.Major $RuntimeMin.Minor $standIn.Messages $true
+        $out = Join-Path $WorkDir 'out'
+        $exit = Invoke-Compile $defines $out 'runtime-rule-setup'
+        if ($exit -ne 0) { throw "ISCC exit $exit compiling the test Setup" }
+        $setup = Join-Path $out 'runtime-rule-setup.exe'
+        Say "test Setup $setup, runtime minimum $($RuntimeMin.Major).$($RuntimeMin.Minor)"
+
+        $item = Get-Item -LiteralPath $Package
+        $hash = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash
+        Say "package $Package"
+        Say "  signer: $(Get-SignerName $Package)"
+        Say "  file version: $($item.VersionInfo.FileVersion); product name: $($item.VersionInfo.ProductName)"
+        Say "  size: $($item.Length) bytes; SHA-256: $hash"
+
+        Say 'the rule, as Setup applies it:'
+        $accept = Invoke-VerifyOnly $Package -Setup $setup
+        if (@($accept.Lines | Where-Object { $_ -match '^garim-runtime-' }).Count -eq 0) {
+            throw ("Setup logged no garim-runtime- line in $($accept.Run.Log): did it refuse to start because this machine " +
+                "is not -Arch $Arch (ArchitecturesAllowed)?")
+        }
+        Assert-RuntimeLine $accept '^garim-runtime-copy: ok$'
+        Assert-RuntimeLine $accept '^garim-runtime-signature: ok$'
+        Assert-RuntimeLine $accept '^garim-runtime-identity: ok$'
+
+        Remove-Key '64' 'SOFTWARE\GarimTest'
+        Say "the rule, with another signer's name expected:"
+        $control = Invoke-VerifyOnly $Package @{ ExpectedSigner = 'Not Microsoft' } -Setup $setup
+        Assert-RuntimeLine $control '^garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$'
+    } finally {
+        Remove-Key '64' 'SOFTWARE\GarimTest'
+    }
+}
+
+# The runtime minimum the RuntimeRule mode compiles in: onnxruntime.dll's
+# when ONNX Runtime is given, as the shipped Setup has it, else the floor
+# this script trusts. The difference matters only if ONNX Runtime were
+# built with a toolset newer than the package Microsoft serves: the shipped
+# Setup would then refuse Microsoft's own download, and only a run with the
+# real minimum sees it.
+function Get-RuleRuntimeMin {
+    if ($OnnxRuntime) {
+        $fromDll = Get-RequiredRuntime
+        Say "runtime minimum: $($fromDll.Major).$($fromDll.Minor) (onnxruntime.dll in $OnnxRuntime)"
+        return $fromDll
+    }
+    Say "runtime minimum: $($TrustedRuntimeFloor.Major).$($TrustedRuntimeFloor.Minor) (no ONNX Runtime given: not the shipped Setup's minimum)"
+    return [pscustomobject]$TrustedRuntimeFloor
 }
 
 # --- The full run ---
@@ -1514,10 +1688,6 @@ function Invoke-FullRun {
 
     # --- A program that holds Garim's files ---
 
-    function Assert-LogLacks([string]$Log, [string]$Text) {
-        if (Select-String -LiteralPath $Log -SimpleMatch -Pattern $Text -Quiet) { throw "'$Text' is in $Log" }
-    }
-
     # Setup names nobody when it runs in session 0 (as SYSTEM, from a
     # scheduled task, or over SSH): every real holder is then reported as
     # another account's. The real-holder tests expect that there.
@@ -2007,53 +2177,6 @@ function Invoke-FullRun {
     # RuntimeInstallerExitCode also set, it logs what the page would do
     # after that exit code. No test here downloads anything.
 
-    # The runtime lines of a VerifyOnly run, printed; the run must have
-    # removed its run directory, started nothing, downloaded nothing and
-    # installed nothing.
-    # The names of the run directories in Program Files.
-    function Get-RunDirNames {
-        $names = @(Get-ChildItem -LiteralPath (Split-Path -Parent $InstallDir) -Directory -Force |
-                Where-Object { $_.Name -match '^Garim Setup [0-9A-Fa-f]{16}$' } | ForEach-Object { $_.Name })
-        return , $names
-    }
-
-    function Invoke-VerifyOnly([string]$File, [hashtable]$Values = @{}) {
-        Set-Value '64' 'SOFTWARE\GarimTest' 'VerifyOnly' $File 'String'
-        foreach ($name in $Values.Keys) {
-            $kind = if ($Values[$name] -is [string]) { 'String' } else { 'DWord' }
-            Set-Value '64' 'SOFTWARE\GarimTest' $name $Values[$name] $kind
-        }
-        $before = Get-RunDirNames
-        $run = Invoke-Setup $test.Setup
-        $after = Get-RunDirNames
-        $left = @($after | Where-Object { $before -notcontains $_ })
-        if ($left.Count -gt 0) { throw "a run directory was left: $($left -join ', ')" }
-        $messages = Get-LogMessages $run.Log
-        $lines = @($messages | Where-Object { $_ -match '^garim-(runtime-|test-(run-dir|outcome))' })
-        foreach ($line in $lines) { Say "  $line" }
-        foreach ($line in $lines) {
-            if ($line -match '^garim-test-run-dir-path: (.+)$' -and (Test-Path -LiteralPath $Matches[1])) {
-                throw "the run directory is still there: $($Matches[1])"
-            }
-        }
-        if (@($lines | Where-Object { $_ -match '^garim-runtime-(install|download)' }).Count -gt 0) { throw 'a VerifyOnly run downloaded or started something' }
-        Assert-LogLacks $run.Log 'Downloading temporary file'
-        Assert-State Absent
-        return [pscustomobject]@{ Run = $run; Lines = $lines }
-    }
-
-    function Assert-RuntimeLine($Result, [string]$Pattern) {
-        if (@($Result.Lines | Where-Object { $_ -match $Pattern }).Count -eq 0) {
-            throw "no line matching '$Pattern' (found: $($Result.Lines -join ' | '))"
-        }
-    }
-
-    function Get-SignerName([string]$File) {
-        $signature = Get-AuthenticodeSignature -LiteralPath $File
-        if (-not $signature.SignerCertificate) { return '' }
-        return $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-    }
-
     # An unsigned program of this build: the stand-in for a file that is
     # nobody's.
     $unsigned = $nativeHolder
@@ -2061,7 +2184,7 @@ function Invoke-FullRun {
     Invoke-Test 'the_rule_refuses_an_unsigned_file' {
         $status = (Get-AuthenticodeSignature -LiteralPath $unsigned).Status
         if ($status -ne 'NotSigned') { throw "the stand-in is $status, not unsigned" }
-        $result = Invoke-VerifyOnly $unsigned
+        $result = Invoke-VerifyOnly $unsigned -Setup $test.Setup
         Assert-RuntimeLine $result '^garim-runtime-copy: ok$'
         Assert-RuntimeLine $result '^garim-runtime-signature: invalid '
         if (@($result.Lines | Where-Object { $_ -match '^garim-runtime-(identity|signature: ok)' }).Count -gt 0) { throw 'the rule went past its first test' }
@@ -2077,7 +2200,7 @@ function Invoke-FullRun {
     } else {
         Invoke-Test 'the_rule_refuses_a_file_another_publisher_signed' {
             Say "  ISCC.exe is signed by $isccSigner"
-            $result = Invoke-VerifyOnly $iscc
+            $result = Invoke-VerifyOnly $iscc -Setup $test.Setup
             Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the chain does not end in Microsoft''s application root'
         }
     }
@@ -2107,7 +2230,7 @@ function Invoke-FullRun {
     } else {
         Invoke-Test 'the_rule_accepts_a_microsoft_redistributable_on_this_machine' {
             Say "  $($newest.File), version $($newest.Version), signed by $(Get-SignerName $newest.File)"
-            $result = Invoke-VerifyOnly $newest.File
+            $result = Invoke-VerifyOnly $newest.File -Setup $test.Setup
             Assert-RuntimeLine $result '^garim-runtime-copy: ok$'
             Assert-RuntimeLine $result '^garim-runtime-signature: ok$'
             Assert-RuntimeLine $result '^garim-runtime-identity: ok$'
@@ -2128,9 +2251,65 @@ function Invoke-FullRun {
     } else {
         Invoke-Test 'the_rule_refuses_a_microsoft_root_signer_of_another_name' {
             Say "  $($signerCase.File), version $($signerCase.Version)"
-            $result = Invoke-VerifyOnly $signerCase.File @{ ExpectedSigner = 'Not Microsoft' }
+            $result = Invoke-VerifyOnly $signerCase.File @{ ExpectedSigner = 'Not Microsoft' } -Setup $test.Setup
             Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$'
         }
+    }
+
+    # The -Only RuntimeRule mode on the same cached package. The two rows
+    # above already apply the rule to this file; this one is for what they
+    # do not: the mode compiles its test Setup from stand-in files with the
+    # test hooks, which nothing else does, and it is run end to end (its
+    # arguments, its no-Garim precondition, its exit code), as a run that
+    # downloads the package Microsoft serves at that address and applies
+    # Setup's rule to it would run it; a refusal there means Setup would
+    # refuse Microsoft's own download for a user. So none of the three
+    # is a duplicate of the others. It is started as a process of its own,
+    # not called: a function called from here could read this function's
+    # variables ($test, $required, $newest) and pass where the mode alone
+    # would fail. Its own -OutDir keeps its numbered logs from overwriting
+    # this run's; its lines are printed with a prefix, which also keeps its
+    # ::group:: lines from closing this row's group. Besides its exit code
+    # the row requires the rule's own lines from both of the mode's runs,
+    # so a mode that ended 0 without applying the rule fails it.
+    if (-not $newest) {
+        Skip-Test 'the_runtime_rule_mode_checks_the_cached_package' $noCached
+    } else {
+        Invoke-Test 'the_runtime_rule_mode_checks_the_cached_package' {
+            $modeOut = Join-Path $OutDir 'runtime-rule-mode'
+            # The child's errors arrive on standard error, which must not
+            # stop this script before they are printed.
+            $ErrorActionPreference = 'Continue'
+            $output = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $PSCommandPath -Arch $Arch `
+                    -Only RuntimeRule -RuntimePackage $newest.File -OnnxRuntime $OnnxRuntime -OutDir $modeOut 2>&1 |
+                    ForEach-Object { "$_" })
+            $exit = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            foreach ($line in $output) { Say "  mode: $line" }
+            if ($exit -ne 0) { throw "the RuntimeRule mode exited $exit" }
+            foreach ($pattern in 'garim-runtime-identity: ok$',
+                'garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$') {
+                if (@($output | Where-Object { $_ -match $pattern }).Count -eq 0) { throw "the RuntimeRule mode printed no line matching '$pattern'" }
+            }
+        }
+    }
+
+    # The -Only RuntimeAddress mode, on both runners (it needs no package):
+    # its output is exactly one line, the address garim.iss names for this
+    # architecture after the prefix a workflow would read it by. Started as a
+    # process of its own, as the row above starts its mode.
+    Invoke-Test 'the_runtime_address_mode_prints_one_line' -NoReset {
+        $expected = "garim-runtime-address: $(Get-RuntimeAddress $Iss $Arch)"
+        # The child's errors arrive on standard error, which must not stop
+        # this script before they are printed.
+        $ErrorActionPreference = 'Continue'
+        $out = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $PSCommandPath -Arch $Arch `
+                -Only RuntimeAddress -OutDir (Join-Path $OutDir 'runtime-address-mode') 2>&1 | ForEach-Object { "$_" })
+        $exit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        foreach ($line in $out) { Say "  mode: $line" }
+        if ($exit -ne 0) { throw "the RuntimeAddress mode exited $exit" }
+        if ($out.Count -ne 1 -or $out[0] -cne $expected) { throw "the RuntimeAddress mode printed $($out.Count) line(s), not exactly '$expected'" }
     }
 
     # A redistributable of another architecture, Microsoft's and new enough:
@@ -2143,7 +2322,7 @@ function Invoke-FullRun {
         $otherFile = $others[0].File
         Invoke-Test 'the_rule_refuses_the_other_architecture' {
             Say "  $otherFile, version $($others[0].Version)"
-            $result = Invoke-VerifyOnly $otherFile
+            $result = Invoke-VerifyOnly $otherFile -Setup $test.Setup
             Assert-RuntimeLine $result '^garim-runtime-signature: ok$'
             Assert-RuntimeLine $result '^garim-runtime-identity: not-the-redistributable \(another architecture\)$'
         }
@@ -2194,7 +2373,7 @@ function Invoke-FullRun {
                         if ((Get-Item -LiteralPath $source -Force).LinkType -ne 'SymbolicLink') { throw 'the stand-in is not a symbolic link' }
                     }
                 }
-                $result = Invoke-VerifyOnly $source
+                $result = Invoke-VerifyOnly $source -Setup $test.Setup
                 Assert-RuntimeLine $result "^garim-runtime-copy: failed \($([regex]::Escape($case[1]))\)$"
                 if (@($result.Lines | Where-Object { $_ -match '^garim-runtime-(signature|identity)' }).Count -gt 0) { throw 'the rule ran on a refused file' }
             } finally {
@@ -2241,7 +2420,7 @@ function Invoke-FullRun {
                 $status = (Get-AuthenticodeSignature -LiteralPath $signed).Status
                 $name = Get-SignerName $signed
                 if ($status -ne 'Valid' -or $name -cne 'Microsoft Corporation') { throw "the stand-in is $status, signed by '$name'" }
-                $result = Invoke-VerifyOnly $signed
+                $result = Invoke-VerifyOnly $signed -Setup $test.Setup
                 Assert-RuntimeLine $result '^garim-runtime-signature: not-microsoft \(the chain does not end in Microsoft''s application root'
             } finally {
                 $failures = New-Object Collections.Generic.List[string]
@@ -2266,7 +2445,7 @@ function Invoke-FullRun {
     }
 
     Invoke-Test 'the_run_directory_has_the_install_directorys_rules_and_goes' {
-        $result = Invoke-VerifyOnly $unsigned
+        $result = Invoke-VerifyOnly $unsigned -Setup $test.Setup
         $paths = @($result.Lines | ForEach-Object { if ($_ -match '^garim-test-run-dir-path: (.+)$') { $Matches[1] } })
         $sddls = @($result.Lines | ForEach-Object { if ($_ -match '^garim-test-run-dir-sddl: (.+)$') { $Matches[1] } })
         if ($paths.Count -ne 1 -or $sddls.Count -ne 1) { throw 'the run directory was not logged once' }
@@ -2388,7 +2567,7 @@ function Invoke-FullRun {
             Remove-Key '64' $TestRuntimePrefix
             Set-RuntimePrefix $TestRuntimePrefix
             if ($row[1]) { foreach ($v in '32', '64') { Set-TestRuntime $v $Arch $required.Major $required.Minor } }
-            $result = Invoke-VerifyOnly $unsigned @{ RuntimeInstallerExitCode = $row[0] }
+            $result = Invoke-VerifyOnly $unsigned @{ RuntimeInstallerExitCode = $row[0] } -Setup $test.Setup
             $outcome = @($result.Lines | ForEach-Object { if ($_ -match '^garim-test-outcome: (.+)$') { $Matches[1] } })
             $state = if ($row[1]) { 'present' } else { 'missing' }
             if (($outcome -join '|') -ne $row[2]) { throw "exit $($row[0]) with the runtime $state gave '$($outcome -join '|')', not '$($row[2])'" }
@@ -2401,6 +2580,20 @@ try {
     switch ($Only) {
         'RuntimeOnRunner' { Invoke-RuntimeOnRunner }
         'Compile' { Invoke-CompileTests; $failed = Write-Summary }
+        'RuntimeAddress' { Say "garim-runtime-address: $(Get-RuntimeAddress $Iss $Arch)" }
+        'RuntimeRule' {
+            # As the full run takes ONNX Runtime.
+            if (-not $OnnxRuntime) { $OnnxRuntime = $env:GARIM_INSTALLER_ORT_DIR }
+            # Setup is given the path through the registry, so it must not
+            # depend on this shell's current location.
+            $RuntimePackage = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RuntimePackage)
+            # -NoReset: a reset would uninstall a Garim before the mode's
+            # own precondition could refuse the machine.
+            Invoke-Test 'the_rule_accepts_the_package_and_refuses_it_for_another_signer_name' -NoReset {
+                Test-RuntimePackage $RuntimePackage (Join-Path $OutDir 'runtime-rule') (Get-RuleRuntimeMin)
+            }
+            $failed = Write-Summary
+        }
         default { Invoke-FullRun; $failed = Write-Summary }
     }
 } finally {
