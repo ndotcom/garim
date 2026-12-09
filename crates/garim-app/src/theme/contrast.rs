@@ -102,13 +102,16 @@ enum Expect {
     },
 }
 
-/// One drawn pair: `a` on `b`, tokens by JSON name. A translucent `a` is
-/// painted over `b`; a translucent `b` over `under` first.
+/// One drawn pair: `a` against `b`, tokens by JSON name. A translucent `a`
+/// is painted over `b`, or over `a_on` where it is drawn inside another
+/// fill and compared with the `b` beside it; a translucent `b` is painted
+/// over `under` first.
 #[derive(Clone, Copy)]
 struct Row {
     a: &'static str,
     b: &'static str,
     under: Option<&'static str>,
+    a_on: Option<&'static str>,
     kind: Kind,
     /// Where it is drawn.
     what: &'static str,
@@ -120,6 +123,7 @@ const fn pair(a: &'static str, b: &'static str, kind: Kind, what: &'static str) 
         a,
         b,
         under: None,
+        a_on: None,
         kind,
         what,
         expect: Expect::Meets,
@@ -130,6 +134,13 @@ impl Row {
     const fn on(self, under: &'static str) -> Row {
         Row {
             under: Some(under),
+            ..self
+        }
+    }
+
+    const fn painted_on(self, a_on: &'static str) -> Row {
+        Row {
+            a_on: Some(a_on),
             ..self
         }
     }
@@ -314,7 +325,7 @@ const ROWS: &[Row] = &[
         "settings_view::radiomark's dot; controls::badge's tick",
     )
     .below((Some(2.94), Some(2.94)), "1.4.11", ACCENT_MARKS),
-    // The unselected radio's ring.
+    // Faint boundaries in stroke-neutral-weak.
     pair(
         "stroke-neutral-weak",
         BLOCK,
@@ -322,6 +333,24 @@ const ROWS: &[Row] = &[
         "settings_view::radiomark, off",
     )
     .below((Some(1.35), Some(2.15)), "1.4.11", CHOSEN_LOOK),
+    pair(
+        "stroke-neutral-weak",
+        BLOCK,
+        Mark,
+        "the pale mask-colour swatch's edge (controls::swatch): the white swatch on the light \
+         block",
+    )
+    .painted_on("mask-white")
+    .below((Some(1.43), None), "1.4.11", CHOSEN_LOOK),
+    pair(
+        "stroke-neutral-weak",
+        BLOCK,
+        Mark,
+        "the pale mask-colour swatch's edge (controls::swatch): the black swatch on the dark \
+         block",
+    )
+    .painted_on("mask-black")
+    .below((None, Some(2.59)), "1.4.11", CHOSEN_LOOK),
     // The segmented control's chosen state.
     pair(
         "palette-gray-00",
@@ -338,6 +367,22 @@ const ROWS: &[Row] = &[
         "controls::segment, the chosen name against an unchosen one",
     )
     .below((Some(2.58), Some(1.22)), "1.4.11", CHOSEN_LOOK),
+    pair(
+        "stroke-neutral-muted",
+        TRACK,
+        Mark,
+        "controls::segment, the chosen pill's 1 pt edge against the track",
+    )
+    .on(BLOCK)
+    .painted_on("palette-gray-00")
+    .below((Some(1.04), Some(1.44)), "1.4.11", CHOSEN_LOOK),
+    pair(
+        "stroke-neutral-muted",
+        "palette-gray-00",
+        Mark,
+        "controls::segment, the chosen pill's 1 pt edge against the pill",
+    )
+    .below((Some(1.15), Some(1.17)), "1.4.11", CHOSEN_LOOK),
 ];
 
 const THEMES: [(&str, &Palette); 2] = [("light", &LIGHT), ("dark", &DARK)];
@@ -358,7 +403,8 @@ fn measure(row: &Row, palette: &Palette) -> f64 {
         Some(under) => over(b, solid(token(palette, under))),
         None => solid(b),
     };
-    ratio(over(token(palette, row.a), ground), ground)
+    let a_ground = row.a_on.map_or(ground, |name| solid(token(palette, name)));
+    ratio(over(token(palette, row.a), a_ground), ground)
 }
 
 /// The ratio recorded for `row` in `theme`, if it is an exception there.
@@ -450,9 +496,10 @@ const DECORATION: &[(&str, &str)] = &[
         "about_view::weak_button, disabled: an inactive component is exempt",
     ),
     (
-        "stroke-neutral-muted",
-        "controls::segment, the chosen pill's 1 pt edge: part of the chosen \
-         state recorded below 3:1 (palette-gray-00 on bg-neutral-weak-alpha)",
+        "bg-neutral-weak-alpha",
+        "setup_view::progress_bar's unreached segments: the step is also given in text \
+         beside the bar (the step label), so the bar is not needed to know the step; if that \
+         label goes, this becomes a state cue",
     ),
 ];
 
