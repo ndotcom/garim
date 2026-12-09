@@ -811,7 +811,7 @@ The wording is to be reviewed by the maintainer.
   the copy on or at the settle's length). `may_open`: the launch step has ended and the
   extension is in place, or the driver cannot say: not an installed
   bundle; the launch step's limit passed without the step's own end, or
-  one driver step has run longer than it (`busy_since`); a caught panic;
+  one driver step has run longer than it; a caught panic;
   three failed reads 5 s apart (`Failed(StateUnreadable)` while they
   stand). Latched: the gate never closes (`StateUnreadable` itself
   stands only while the failures do). An exit by the clock wakes nobody:
@@ -835,7 +835,9 @@ The wording is to be reviewed by the maintainer.
   to the tray; and its refresh on regained focus.
 - **A held start.** `start` does not wait for "in place"; it returns a
   non-fatal "held" (`Output`, `WaitForDevice`) having made nothing, and
-  the gate asks the keeper for that start when it opens. While held,
+  when a `readers()` or `cameras()` call opens the gate after a start
+  was refused, the gate asks the keeper for that start (a later start
+  that succeeds by itself asks for nothing). While held,
   `readers()` answers none, nothing on the frame path changes and no
   camera of any kind is opened. Nothing of Garim's is sent while held;
   the extension, if it runs, shows its own "Garim is not running"
@@ -859,13 +861,13 @@ The wording is to be reviewed by the maintainer.
 - **Precedents.** No project was found that holds device calls back for a
   first approval (searched: OBS, closeup, mosaico-cam, LemurCam,
   silhouette, ldenoue/cameraextension, about twenty smaller ones); the
-  decision rests on Garim's own measurements. OBS sets its "installed"
-  flag when the request completes
-  (`plugins/mac-virtualcam/src/obs-plugin/plugin-main.mm` L105-107 at
-  d6101e1) and looks the device up at its start (L262-264, L376-417),
-  and tells the user that a restart may be needed
-  (`plugins/mac-virtualcam/src/obs-plugin/data/locale/en-US.ini` at
-  6b65810); it refuses to start its virtual camera output while approval
+  decision rests on Garim's own measurements. OBS
+  (`plugins/mac-virtualcam/src/obs-plugin/plugin-main.mm` at d6101e1)
+  submits the request when its output is created (L262-264), sets its
+  "installed" flag when the request completes (L105-107) and looks the
+  device up at its start (L376-417), and tells the user that a restart
+  may be needed (`plugins/mac-virtualcam/src/obs-plugin/data/locale/en-US.ini`
+  L2-3 at d6101e1); it refuses to start its virtual camera output while approval
   is pending (L117-119, L301 at 552a88a8). Line numbers here refer to
   the commit named with them. hkay-dev/closeup notes that the
   list is built at the process's first lookup (`docs/notes.md:42` at
@@ -876,10 +878,12 @@ The wording is to be reviewed by the maintainer.
   that fails (`src/platforms/macos/macosextensioncontroller.mm` L41-48 at
   de078a96); DuckDuckGo takes its callbacks as one change and re-reads
   (`SystemExtensionManager.swift` L370-433 at 8ec86549), once after
-  300 ms (`DuckDuckGoVPNAppDelegate.swift:545-549` at 8ec86549, as the
-  design cites it; not in the research note); Mozilla VPN takes the
-  callback itself as the answer. Garim's reads at once, at 1 s and at
-  2 s are its own steps, without precedent. Both wait for
+  300 ms (`macOS/DuckDuckGoVPN/DuckDuckGoVPNAppDelegate.swift:545-549`
+  at 8ec86549); Mozilla VPN takes the callback itself as the answer.
+  Garim's reads at once, at 1 s and at 2 s are its own steps, without
+  precedent: three reads spanning 2 s cover a lag several times
+  DuckDuckGo's 300 ms, and a read was answered in 0.06 to 0.3 s in the
+  logs of 2026-12-09, so the three do not overlap. Both wait for
   the request's answer (Mozilla VPN L514-529 at 646f3e6; DuckDuckGo
   L478-576 at 3121b78). Three attempts follow sing-box (three tries 1 s
   apart, `SystemExtension.swift:102-119` at 09a1dae5), spaced by the
@@ -890,7 +894,7 @@ The wording is to be reviewed by the maintainer.
   (`camera-activation.m:154-162` at feaebce5) and isocast
   (`virtual_camera.m` L308 at dd2d1038) give up at once; IVPN
   (`addon.m:217-226,263` at 2e579a89) and LemurCam
-  (`CameraExtensionController.swift:430-431`) keep the last state (for
+  (`CameraExtensionController.swift:430-431` at 575040b3) keep the last state (for
   DuckDuckGo, Windscribe, IVPN and DefGuard only the read function was
   read, not its callers).
 - **Stated limits.** With Garim's window closed to the tray, a later
@@ -899,7 +903,7 @@ The wording is to be reviewed by the maintainer.
   until then a reader gets no picture, and a reader's attempt to start
   Garim does not show the window. The window's 5 s `refresh()` runs while the window
   runs passes, which macOS may slow for a covered window (not measured).
-  `busy_since` sees only the driver's own step. A copy switched off within
+  The limit on a running step sees only the driver's own step. A copy switched off within
   the settle's length after an approval reads as in place for that long.
   A first approval on a clean machine is not yet measured: route (a) is
   to be proved by a first approval on the maintainer's M3 Max with the
