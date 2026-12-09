@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The loop keeper: the one thread that starts and stops the frame loop
-//! for the window, so the user interface thread never waits for a camera.
+//! for the window, so the user interface thread never waits for a camera
+//! (at quit only, and for a bounded time: [`Keeper::quit_and_wait`]).
 //!
 //! The camera runs while the window is shown, for its preview, and stops
 //! when the window is closed, hidden or minimised, unless a reader of Garim
@@ -244,6 +245,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use garim_capture::{Access, Device, DeviceId};
@@ -877,10 +879,38 @@ pub struct StartError {
 }
 
 /// The window's handle on the keeper thread. Owned by the window on the
-/// user interface thread; it holds no join handle, so dropping it never
-/// waits.
+/// user interface thread; dropping it never waits (the thread's join
+/// handle, kept for [`Keeper::quit_and_wait`], is dropped unjoined).
 pub struct Keeper {
     shared: Arc<Shared>,
+    /// Taken and joined by [`Keeper::quit_and_wait`] once the thread ended.
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// What [`Keeper::quit_and_wait`] found at its return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuitOutcome {
+    /// The keeper thread ended: a running loop was stopped (its camera
+    /// closed, its pipeline joined or left after its own bound) and the
+    /// source was dropped.
+    Stopped,
+    /// The bound ran out with the thread still inside a start or a stop;
+    /// it goes on alone, and the process may end with it (the driver's
+    /// "not running" picture covers that, ADR-0012 rule 1).
+    StillStopping,
+}
+
+/// Marks the keeper thread's end when dropped. Made in the thread's closure
+/// before `run` is called, so it drops after `run` and the source it owns
+/// have dropped, also when `run` unwinds.
+struct ThreadEnd(Arc<Shared>);
+
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.thread_ended = true;
+        self.0.announce(state);
+    }
 }
 
 struct Shared {
@@ -985,6 +1015,9 @@ struct State {
     /// Lists made.
     cameras_listed: u64,
     quit: bool,
+    /// The keeper thread has returned from `run` and dropped its source
+    /// ([`ThreadEnd`]).
+    thread_ended: bool,
     /// Something changed that the keeper thread should look at now.
     poked: bool,
     /// Turns the keeper thread finished.
@@ -1462,11 +1495,57 @@ impl Keeper {
         });
         shared.lock().camera = camera;
         let thread = Arc::clone(&shared);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("garim-keeper".to_owned())
-            .spawn(move || run(&thread, source, &timing))
+            .spawn(move || {
+                let _end = ThreadEnd(Arc::clone(&thread));
+                run(&thread, source, &timing);
+            })
             .map_err(|_| KEEPER_FATAL)?;
-        Ok(Keeper { shared })
+        Ok(Keeper {
+            shared,
+            thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Asks the keeper thread to stop the loop and end: sets the quit flag
+    /// and wakes it, and returns at once. Idempotent; nothing undoes it, so
+    /// no loop starts afterwards. A quit is seen between turns: a start or
+    /// a stop under way finishes first, and a loop it started is stopped.
+    pub fn begin_quit(&self) {
+        let mut state = self.shared.lock();
+        state.quit = true;
+        self.shared.poke(state);
+    }
+
+    /// [`Keeper::begin_quit`], then waits at most `bound` for the keeper
+    /// thread to end. Ended: joins it (a panic of the thread is logged,
+    /// without its payload) and returns [`QuitOutcome::Stopped`], as every
+    /// later call does at once. Not ended at the bound: returns
+    /// [`QuitOutcome::StillStopping`] and leaves the thread to finish
+    /// alone. Never panics.
+    pub fn quit_and_wait(&self, bound: Duration) -> QuitOutcome {
+        self.begin_quit();
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), bound, |state| !state.thread_ended)
+            .unwrap_or_else(PoisonError::into_inner);
+        let ended = state.thread_ended;
+        drop(state);
+        if !ended {
+            return QuitOutcome::StillStopping;
+        }
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // The thread has passed its last statement: the join is immediate.
+        if handle.is_some_and(|handle| handle.join().is_err()) {
+            tracing::error!("the keeper thread panicked");
+        }
+        QuitOutcome::Stopped
     }
 
     /// A full pass of the window's user interface happened at `now`: the
@@ -1765,9 +1844,7 @@ impl Keeper {
 /// driver's own "not running" picture covers that (ADR-0012 rule 1).
 impl Drop for Keeper {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.quit = true;
-        self.shared.poke(state);
+        self.begin_quit();
     }
 }
 
@@ -1810,6 +1887,7 @@ impl State {
             cameras: None,
             cameras_listed: 0,
             quit: false,
+            thread_ended: false,
             poked: false,
             turns: 0,
             changes: 0,
@@ -2768,29 +2846,18 @@ fn stop(shared: &Shared, running: Current) {
         no_reader_since: _,
         detector_gone_since: _,
     } = running;
-    let (reader, kept_stopper, kept_signals, reopening) = {
-        let mut state = shared.lock();
-        state.phase = Phase::Stopping;
-        state.can_reopen = false;
-        state.started_on = None;
-        state.reader_last_known = None;
-        let taken = (
-            state.reader.take(),
-            state.stopper.take(),
-            state.signals.take(),
-            state.reopening.take(),
-        );
-        shared.announce(state);
-        taken
-    };
+    let (reader, kept_stopper, kept_signals, reopening) = begin_stopping(shared);
     if let Some(stopper) = &stopper {
         stopper.stop();
     }
     pipeline.request_stop();
-    close_camera(camera);
+    // The two durations of a stop, so a slow quit names its cause.
+    let close_ms = timed_ms(shared, || close_camera(camera));
+    tracing::info!(close_ms, "loop stop: camera closed");
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     drop((reopening, reopen));
-    pipeline.stop();
+    let join_ms = timed_ms(shared, || pipeline.stop());
+    tracing::info!(join_ms, "loop stop: pipeline joined");
     let last = handle.status();
     let kept_handle = {
         let mut state = shared.lock();
@@ -2803,6 +2870,42 @@ fn stop(shared: &Shared, running: Current) {
         taken
     };
     drop((kept_handle, handle));
+}
+
+/// What a stop takes out of the state for the window's side: the preview's
+/// reader and stopper, the loop's signals and its `reopening`.
+type TakenAtStop = (
+    Option<PreviewReader>,
+    Option<PreviewStop>,
+    Option<Arc<dyn LoopSignals>>,
+    Option<Reopening>,
+);
+
+/// `stop`'s first critical section: the window sees `Stopping`, can no
+/// longer reopen, and the state's copies of the loop's handles are taken.
+fn begin_stopping(shared: &Shared) -> TakenAtStop {
+    let mut state = shared.lock();
+    state.phase = Phase::Stopping;
+    state.can_reopen = false;
+    state.started_on = None;
+    state.reader_last_known = None;
+    let taken = (
+        state.reader.take(),
+        state.stopper.take(),
+        state.signals.take(),
+        state.reopening.take(),
+    );
+    shared.announce(state);
+    taken
+}
+
+/// Runs `step` and returns how long it took, in whole milliseconds on the
+/// keeper's clock.
+fn timed_ms(shared: &Shared, step: impl FnOnce()) -> u64 {
+    let began = (shared.now)();
+    step();
+    let elapsed = (shared.now)().saturating_duration_since(began);
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Drops the camera, which closes it; a panic in that drop is logged (no
