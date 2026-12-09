@@ -66,7 +66,11 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 While the setup guide's checking frame stands, shown or not, the tray
 reads 준비 중; on a setup step it reads 설정 필요. A launch with camera
 access not asked begins on the checking frame (the guide waits for Garim
-Camera's state first), so the tray reads 준비 중 for that moment.
+Camera's state first), so the tray reads 준비 중 for that moment. The
+guide's "finding" screen (4.1) reads 준비 중 too, since it asks nothing
+of the user; its "state unreadable" screen reads 설정 필요 like the other
+setup steps. (Entered by the coordinator on 2026-12-09 from the two
+lanes' designs; wording to be reviewed by the maintainer.)
 
 The running glyphs mean "frames are being sent for an application that
 reads Garim Camera, or that read it until a few seconds ago": with the
@@ -336,7 +340,7 @@ preview's strip (see the rules below).
 Each screen of steps 1 and 2 has, top to bottom: a progress bar, the
 step label ("1단계", "2단계"), one headline, one sentence, one visual
 (in 0.1.0 the mask glyph, on every screen of both steps),
-and one full-width button at the bottom in the accent colour (two of
+and one full-width button at the bottom in the accent colour (three of
 step 1's screens have no button, see the rules below). It is not a
 separate wizard: the
 view is computed at every launch from facts (camera permission, Garim
@@ -448,7 +452,10 @@ under the maintainer's delegation; wording to be reviewed by them):
   extension's first answer the window shows a checking frame: the setup
   frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
   Garim Camera"), no button, and no camera. If nothing settles within
-  30 seconds after the host's launch step, the main view takes over and
+  30 seconds after the camera system may start (the host's launch step
+  has ended and Garim Camera is in place, or the driver cannot say;
+  ADR-0012; before that the checking frame stands with no limit of the
+  window's, and the driver's own bounds end it), the main view takes over and
   says what its start finds; when the wait runs out and camera access
   has not been asked, step 2 is shown, with no progress bar (the old
   order, as the fallback of a state that never settles). After the first answer an unsettled state
@@ -457,7 +464,8 @@ under the maintainer's delegation; wording to be reviewed by them):
   camera present, without the first-run sentence, so a moment in which
   the camera is not listed never takes a working preview away.
 - While the extension's state is unsettled right after a setup step
-  (the user has just switched the extension on; the system takes up to
+  and this process has already looked at the camera devices (the user
+  has just switched the extension on; the system takes up to
   15 seconds to list the camera or to say that Garim must be
   restarted), the window stays on the checking frame and starts no
   loop, so the camera does not come on and then get taken away. A
@@ -473,9 +481,14 @@ under the maintainer's delegation; wording to be reviewed by them):
   | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
   | Blocked by an administrator's policy | "이 Mac에서는 설치할 수 없어요" · "관리자가 Garim Camera 설치를 막아 두었어요." | none |
   | Any other failure | "Garim Camera를 설치하지 못했어요" · "다시 시도해도 안 되면 가림을 다시 설치해 주세요." | 다시 시도 |
+  | Switched on in this run, Garim is finding the camera | "Garim Camera를 찾고 있어요" · "Garim Camera가 켜졌어요. 가림이 찾을 때까지 잠시만 기다려 주세요." (English: "Finding Garim Camera" · "Garim Camera is on. Give Garim a moment to find it.") | none |
+  | The extension's state could not be read | "Garim Camera의 상태를 확인하지 못했어요" · "잠시 뒤에 다시 시도해 주세요." (English: "Couldn't check Garim Camera" · "Try again in a moment.") | 다시 시도 (reads the state again; it does not ask to install) |
 
-  The screens "restart the Mac" and "an administrator has blocked it"
-  have no button; every other screen has one. 시스템 설정 열기 is one
+  The four strings of the last two rows are drafts for the maintainer's
+  wording pass.
+
+  The screens "restart the Mac", "an administrator has blocked it" and
+  "finding" have no button; every other screen has one. 시스템 설정 열기 is one
   label on both the install screen and the still-off screen: on the
   install screen the button asks the system to install Garim Camera,
   and the window opens System Settings when the system reports that
@@ -486,6 +499,40 @@ under the maintainer's delegation; wording to be reviewed by them):
   serves. Not measured: the macOS 14 address and sentences; macOS 15
   (the newer address is measured on 26.6.2 only); the newer address
   when no extension is installed yet.
+- "Finding" is shown while the driver reports that Garim Camera is being
+  found: the extension came into place in this process after its launch
+  step had ended and before the process looked at the camera devices (a
+  first approval; a copy switched on in System Settings while Garim
+  waited). It has no button and no action. It normally ends within 2 to
+  3 seconds (the longest ordinary one about 25 seconds), and by the
+  driver's own bound within 30 seconds; the driver then reports what is
+  true: Garim Camera listed (the guide goes on), "reopen Garim", "state
+  unreadable", or not known (the checking frame, whose own 30-second
+  limit then starts afresh). As a second line, the window stops showing
+  "finding" 45 seconds after it first read that state (shown or not;
+  time on other screens before does not count), as the checking frame
+  gives way: to step 2 if camera access was never asked, else to the
+  main view, which says what its start finds.
+- "State unreadable" is shown when the system did not answer about the
+  extension's state three times running (reads about 5 seconds apart);
+  the camera system has then been allowed to start without knowing the
+  state. It is shown only while Garim Camera is not listed. Its 다시
+  시도 is that same read: never a request to install, and it never
+  opens System Settings.
+- On macOS, while the window shows a setup frame on its main screen, is
+  not hidden, and the camera system may not yet start, the window asks
+  the driver to read the extension's state again every 5 seconds
+  (never on Windows or Linux, and never once the camera system may
+  start). In that time the checking frame's
+  30-second limit and "finding"'s 45 seconds do not run, so a user who
+  stays on "install" or "switch it on" for minutes loses nothing.
+- While Garim Camera is not in place Garim opens no camera of any kind
+  (ADR-0012). A stated limit: with Garim's window closed to the tray, a
+  later switch-on is noticed only by the system's own notice (macOS 15.1
+  and later; not established for a camera extension) or when the window
+  is shown again; opening Garim's window once is the remedy.
+  (Entered by the coordinator on 2026-12-09 from the two lanes' designs;
+  wording to be reviewed by the maintainer.)
 - The progress bar has two segments, one per step, the reached ones in
   the brand orange (the design system's "step progress"); it shows on
   step 1 while the system has the driver step and Garim Camera is not
@@ -657,7 +704,7 @@ operating-system notification needs a permission and can be switched off.
 
 | Setting | Values |
 | --- | --- |
-| 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
+| 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
 | 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기, with the line under it: "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요."; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." Choosing 그대로 보여주기 asks first (7.0). |
 | ↳ 가릴 화면 (shown under 화면 전체를 가리기 while it is chosen) | 단색 (default) / 이미지. 이미지 shows the chosen picture's thumbnail and name with "이미지 바꾸기", which opens the background picker (4.4). It starts with the image chosen for 배경, or the first default image |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |

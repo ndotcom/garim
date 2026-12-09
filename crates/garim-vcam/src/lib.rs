@@ -85,7 +85,8 @@ pub use reader_watch::ReaderWatch;
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use reader_watch::system_reader_watch;
 pub use setup::{
-    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, SetupFailure, Wake, system_driver_setup,
+    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, SetupFailure, SetupSnapshot, Wake,
+    system_driver_setup,
 };
 pub use start::STARTED_BY_CAMERA_ARGUMENT;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};

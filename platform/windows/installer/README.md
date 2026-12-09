@@ -79,24 +79,41 @@ of the Windows account that ran Setup. It is Inno Setup's own value,
 written by the engine in every Setup it builds; Garim's script neither
 sets nor reads it (seen on Windows 11 ARM64, 2026-12-09).
 
+## What the host says it is
+
+The host's file properties come from a version resource that its build
+script writes into the same compiled resource as the icon
+(`crates/garim-app/build_version_res.rs`): the company Netwalk Studio,
+the file description and product name Garim, the internal name
+`garim-app`, the original file name `garim-app.exe`, the copyright line
+above, and the file and product versions. Both versions are Garim's
+version: as text `x.y.z` (`0.1.0`), as numbers `x.y.z.0`. Setup's own
+text file version is `x.y.z.0`; the host's is `x.y.z`. The file
+description is the product's name alone because Windows shows it as the
+program's name (in Task Manager, for one). The Windows build therefore
+needs a version of exactly three numbers: a pre-release suffix fails it.
+The test `crates/garim-app/tests/version_resource.rs` holds the writer to
+what Microsoft's resource compiler writes, and the device test
+`the_installed_host_states_what_it_is` reads the installed file.
+
 ## Release builds
 
 The release workflow (`.github/workflows/release.yml`) builds the two setup
 programs in its job `windows-setup`, one row per architecture, runs the
 installer's tests on them (the same tests as CI's, without the compile-only
 step) and uploads the very files the tests installed, upgraded and removed,
-as the artifacts `archive-windows-x64` and `archive-windows-arm64`. The
-workflow's `publish` job attaches them to a draft release on a tag's push,
-once `build`, `windows-setup` and `sign` have succeeded. A manual run of
-the workflow uploads the same artifacts and publishes nothing; they are
-unsigned builds of whatever commit the run was started on.
+as the artifacts `archive-windows-x64` and `archive-windows-arm64`: a
+workflow artifact of every run, on a tag's push and on a manual run
+alike. The workflow's `publish` job does not attach them: the first
+release is macOS only (`docs/roadmap.md`), and when Windows is released its Setups are attached with
+a checksum written by the tool that made them (ADR-0003's amendment of
+2026-12-09). They are unsigned builds of whatever commit the run was
+started on.
 
 The setup programs are not Authenticode-signed.
 
-The release page also carries `SHA256SUMS`. Comparing a download with it
-(`Get-FileHash -Algorithm SHA256 <file>`) shows whether the file was
-damaged on the way. It is not proof of where the file came from: the list
-is not signed and sits beside the files it lists.
+What a release's draft holds, and how it is checked before it is
+published, is in `docs/release.md`.
 
 ## Running Setup without a window
 
@@ -384,9 +401,26 @@ paragraph separators U+2028 and U+2029, the direction marks U+200E,
 U+200F, U+202A to U+202E, U+2066 to U+2069 and U+061C, the zero-width
 characters U+200B to U+200D and U+2060, U+FEFF, and `/`, `:`, `;`, `%`
 and `&` become spaces; it is cut to 60 characters and trimmed.
-Nothing is sent and nothing is kept. Garim is recognised by its host's
-file name (`garim-app`: measured on Windows 11, a console program of
-that file name with no version resource is named so).
+Nothing is sent and nothing is kept.
+
+Setup tells Garim from another program by the path of the holder's
+process, not by the name Windows gives it, which follows the program's
+description and language. It opens the process with the least access
+that reads the path, and compares the path with the installed host's;
+the path is never shown or logged. A process it cannot open or read is
+treated as any other program: it is named, or the general sentence is
+shown. The refusal itself never depends on this. Garim is recognised
+when the path Windows reports for the holder's process equals the
+installed host's path (ASCII case ignored); a copy of the same name
+running from elsewhere is not. What Windows reports for a Garim started
+through a short (8.3) path or through a link to its folder is not
+measured; where it differs, Garim is named like any other program. The
+device test `the_real_host_holding_is_recognised_as_garim` shows that the
+installed host is recognised, and
+`a_same_named_program_elsewhere_is_not_garim` that a program of the same
+name elsewhere is not; `a_holder_whose_process_cannot_be_opened_is_named`
+and `a_live_holder_that_is_not_garim_is_named` show that a holder whose
+process has ended, and a running program that is not Garim, are named.
 
 Other installers show the list differently. Inno Setup's own
 close-applications page lists the holders it finds, one per line, uncut,

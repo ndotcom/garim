@@ -1971,7 +1971,7 @@ mod tests {
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 24] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 28] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
@@ -2068,6 +2068,26 @@ mod tests {
             "다시 시도해도 안 되면 가림을 다시 설치해 주세요.",
         ),
         ("setup-try-again", "Try again", "다시 시도"),
+        (
+            "setup-finding-title",
+            "Finding Garim Camera",
+            "Garim Camera를 찾고 있어요",
+        ),
+        (
+            "setup-finding-body",
+            "Garim Camera is on. Give Garim a moment to find it.",
+            "Garim Camera가 켜졌어요. 가림이 찾을 때까지 잠시만 기다려 주세요.",
+        ),
+        (
+            "setup-unreadable-title",
+            "Couldn't check Garim Camera",
+            "Garim Camera의 상태를 확인하지 못했어요",
+        ),
+        (
+            "setup-unreadable-body",
+            "Try again in a moment.",
+            "잠시 뒤에 다시 시도해 주세요.",
+        ),
     ];
 
     #[test]
