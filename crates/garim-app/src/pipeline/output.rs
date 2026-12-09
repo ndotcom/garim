@@ -1745,6 +1745,32 @@ mod tests {
             send_masked(&mut output, &context, &mut frames, 2);
         });
         assert_eq!(starts(&text), 1, "after a frame that stood: {text}");
+        // A frame sent again between two masked frames composes nothing:
+        // no line, and the bit stays as the frame's own send left it.
+        let text = crate::test_log::captured(|| {
+            assert!(output.refresh_tick(&context), "premise: sent again");
+        });
+        assert!(output.mask_shown, "the frame sent again changed the bit");
+        let text = text
+            + &crate::test_log::captured(|| {
+                send_masked(&mut output, &context, &mut frames, 1);
+            });
+        assert_eq!(starts(&text), 0, "a frame sent again: {text}");
+        // A plan with a `Mask` region drawn by a cover built for another
+        // style, or with the hold off: no mask, so no line.
+        output.send_neutral(&context, NeutralCause::NoPairInTime);
+        let others = [
+            with_cover(CoverStyle::Mosaic, true),
+            with_cover(CoverStyle::Mask, false),
+        ];
+        for current in others {
+            *lock(&context.shared.settings) = current;
+            let text = crate::test_log::captured(|| {
+                send_masked(&mut output, &context, &mut frames, 2);
+            });
+            assert_eq!(starts(&text), 0, "{:?}: {text}", current.render);
+        }
+        *lock(&context.shared.settings) = settings();
         let mut blurring = started(&context, || StandsOrBlursMasks, None);
         let text = crate::test_log::captured(|| {
             send_masked(&mut blurring, &context, &mut frames, 3);

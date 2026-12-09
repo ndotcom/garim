@@ -5305,7 +5305,7 @@ fn leaving_the_mask_style_during_a_stand_sends_a_live_frame_next() {
 /// whole-frame cover (ADR-0004's amendment names this a known cost). No
 /// frame shows the camera's face.
 #[test]
-fn the_freeze_under_the_default_style_sends_the_kept_frame_or_the_solid_cover_never_a_bare_face() {
+fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_never_a_bare_face() {
     let settings = garim_app::settings::UserSettings {
         face_lost: garim_app::settings::FaceLost::Freeze,
         ..garim_app::settings::UserSettings::default()

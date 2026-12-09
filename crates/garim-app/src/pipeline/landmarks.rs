@@ -11,7 +11,7 @@
 //! here, never a path or an error's text.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use garim_core::{Frame, MESH_POINTS, MeshPoint, Recovery, Stage, StageError};
 use garim_vision::{LandmarkCrop, Landmarker, LandmarkerLoadError};
@@ -49,27 +49,36 @@ pub fn landmark_factory(
     source: LandmarkSource,
 ) -> impl FnMut() -> Result<Landmarker, StageError> + Send + 'static {
     move || {
-        timed(|| {
-            let runtime = loaded_runtime(&source.runtime_library, POSE_FATAL)?;
-            let model =
-                verified_model(&source.model, &source.model_sha256, "landmarks", POSE_FATAL)?;
-            Landmarker::new(runtime, &model).map_err(|error| {
-                let (kind, failed) = landmarker_failed(&error);
-                tracing::error!(kind, "the face landmarker could not be built");
-                failed
-            })
-        })
+        let origin = Instant::now();
+        timed(
+            || origin.elapsed(),
+            || {
+                let runtime = loaded_runtime(&source.runtime_library, POSE_FATAL)?;
+                let model =
+                    verified_model(&source.model, &source.model_sha256, "landmarks", POSE_FATAL)?;
+                Landmarker::new(runtime, &model).map_err(|error| {
+                    let (kind, failed) = landmarker_failed(&error);
+                    tracing::error!(kind, "the face landmarker could not be built");
+                    failed
+                })
+            },
+        )
     }
 }
 
 /// Runs `build` and, when it succeeds, logs how many milliseconds it took
-/// (the runtime's load, the model's read and hash, and the build). The
-/// clock is read here, in the factory, which is not policy code: the
-/// build's own length is what is measured, and nothing decides by it.
-fn timed<T>(build: impl FnOnce() -> Result<T, StageError>) -> Result<T, StageError> {
-    let started = Instant::now();
+/// (the runtime's load, the model's read and hash, and the build), read
+/// from `clock` (a monotonic time) before and after it. The factory hands
+/// it the real clock: it is not policy code, the build's own length is
+/// what is measured, and nothing decides by it.
+fn timed<T>(
+    mut clock: impl FnMut() -> Duration,
+    build: impl FnOnce() -> Result<T, StageError>,
+) -> Result<T, StageError> {
+    let started = clock();
     let built = build()?;
-    let build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let took = clock().saturating_sub(started);
+    let build_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
     tracing::info!(build_ms, "the face landmarker was built");
     Ok(built)
 }
@@ -153,15 +162,58 @@ mod tests {
     /// wrapper it builds through is driven with stand-ins.
     #[test]
     fn a_successful_build_logs_its_time_once_and_a_failed_one_does_not() {
+        // A stepped clock: the stand-in build moves it on by 250 ms, so the
+        // line says 250 only if the clock is read before and after it.
+        let now = std::cell::Cell::new(Duration::from_secs(10));
+        let clock = || now.get();
+        let build = || {
+            now.set(now.get() + Duration::from_millis(250));
+            Ok::<u8, _>(7)
+        };
         let mut result = None;
-        let text = crate::test_log::captured(|| result = Some(timed(|| Ok::<u8, _>(7))));
+        let text = crate::test_log::captured(|| result = Some(timed(clock, build)));
         assert_eq!(result, Some(Ok(7)));
         let built: Vec<&str> = text.lines().filter(|l| l.contains("was built")).collect();
         assert_eq!(built.len(), 1, "{text}");
         assert!(built[0].contains("INFO"), "{text}");
-        assert!(built[0].contains("build_ms="), "{text}");
-        let text = crate::test_log::captured(|| result = Some(timed(|| Err(POSE_FATAL))));
+        assert!(built[0].trim_end().ends_with(" build_ms=250"), "{text}");
+        let failing = || Err(POSE_FATAL);
+        let text = crate::test_log::captured(|| result = Some(timed(clock, failing)));
         assert_eq!(result, Some(Err(POSE_FATAL)));
         assert!(!text.contains("was built"), "{text}");
+    }
+
+    /// The product's factory builds through [`timed`]: inside
+    /// `landmark_factory`'s body a line starts with `timed(`, before the
+    /// lines that load the runtime, read the model and build. Read by lines
+    /// from text with either line ending, so a CRLF checkout reads alike.
+    #[test]
+    fn the_landmark_factory_builds_through_timed() {
+        let source = include_str!("landmarks.rs").replace("\r\n", "\n");
+        for ending in ["\n", "\r\n"] {
+            let text = source.replace('\n', ending);
+            let lines: Vec<&str> = text
+                .lines()
+                .map(|line| line.trim_end_matches('\r'))
+                .collect();
+            let start = lines
+                .iter()
+                .position(|line| line.starts_with("pub fn landmark_factory("))
+                .expect("the factory");
+            let length = lines[start..]
+                .iter()
+                .position(|line| *line == "}")
+                .expect("the factory's end");
+            let body = &lines[start..start + length];
+            let at = |part: &str| {
+                body.iter()
+                    .position(|line| line.trim_start().starts_with(part))
+            };
+            let timed = at("timed(").expect("no build through `timed(`");
+            for part in ["let runtime = ", "let model", "Landmarker::new("] {
+                let found = at(part).unwrap_or_else(|| panic!("{part} {ending:?}"));
+                assert!(timed < found, "{part} before `timed(` {ending:?}");
+            }
+        }
     }
 }
