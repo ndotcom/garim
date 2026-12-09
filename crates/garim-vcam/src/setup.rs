@@ -8,17 +8,21 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// What the setup guide draws. `Copy`; read with [`DriverSetupHandle::state`].
+/// What the setup guide draws. `Copy`; read with [`DriverSetupHandle::state`]
+/// or, with the other facts of the same publication, with
+/// [`DriverSetupHandle::snapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverSetup {
     /// Windows, Linux and others: this step does not exist there. Not "ready":
     /// those systems report a missing driver through `SessionState`.
     NotApplicable,
     /// macOS: not known yet. Lasts until the launch step has ended (at most
-    /// the read's 5 s plus the request's cap) AND the reader watch has looked
-    /// once; also during each episode in which a switched-on copy is seen
-    /// unlisted, until its settle time has passed and a read made during it
-    /// has confirmed the copy. Drawn as "checking".
+    /// the read's 5 s plus the request's cap); while the extension's state
+    /// could not be read and fewer than three reads in a row have failed;
+    /// and while a switched-on copy is known but the camera is not listed,
+    /// until the settle time has passed and a read made during it has
+    /// confirmed the copy (this includes the time before the reader watch's
+    /// first look when the launch found the copy on). Drawn as "checking".
     Unknown,
     /// The system knows no usable copy, and the camera is not listed.
     NotRequested,
@@ -35,8 +39,17 @@ pub enum DriverSetup {
     /// Mac". Not rebuilt by a later process (that one reads `AwaitingApproval`).
     AfterRestart,
     /// This run's request failed or gave no answer within its cap, or no
-    /// request can succeed from here.
+    /// request can succeed from here, or the extension's state could not be
+    /// read ([`SetupFailure::StateUnreadable`]).
     Failed(SetupFailure),
+    /// macOS: the extension came into place in this process after its
+    /// launch step had ended and before the reader watch first looked (a
+    /// first approval; a copy switched on in System Settings while Garim
+    /// waited): the camera is being found. Followed by `Approved`, or by
+    /// `ApprovedNotVisible` when the settle time passes; it also ends when
+    /// the copy turns out to be off again. Never begins when the launch
+    /// itself found the copy on, nor once the watch has looked.
+    Finding,
 }
 
 /// Why setting up failed. The system's error number is logged; no text of
@@ -53,10 +66,40 @@ pub enum SetupFailure {
     /// Anything else, including an error from another domain and a request
     /// the system did not answer within its cap.
     Other,
+    /// The system did not answer about the extension's state, three times
+    /// running (reads about 5 s apart). The camera system has been allowed
+    /// to start without knowing it ([`SetupSnapshot::may_open`]). Not final:
+    /// the caller may retry with [`DriverSetupHandle::refresh`], and the
+    /// first read that answers replaces this value.
+    StateUnreadable,
 }
 
-/// Asked for a repaint after a change of [`DriverSetupHandle::state`] or
-/// [`DriverSetupHandle::camera_listed`]. Runs on any thread with no lock of
+/// The driver's facts as one published value, read at once, so a reader
+/// never pairs a state from one publication with a flag from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupSnapshot {
+    /// As [`DriverSetupHandle::state`].
+    pub state: DriverSetup,
+    /// As [`DriverSetupHandle::camera_listed`].
+    pub listed: Option<bool>,
+    /// A switched-on copy of the extension is known: the last read that
+    /// answered found one, or this run's own request completed (trusted over
+    /// a read that still shows the copy off, for up to the settle time after
+    /// the completion). Turns `false` again when a read shows the copy off.
+    /// `true` where the step does not exist.
+    pub in_place: bool,
+    /// The camera system may be made: the launch step has ended and the
+    /// extension is in place, or the driver cannot say (not an installed
+    /// bundle; its state unreadable three times running; the driver broken
+    /// by a panic, or not answering for longer than the launch step's
+    /// limit). Once `true` it stays `true` for the process. A change made by
+    /// the clock alone (that limit passing) is seen only when the snapshot is
+    /// next read: it wakes nobody. `true` where the step does not exist.
+    pub may_open: bool,
+}
+
+/// Asked for a repaint after a change of [`DriverSetupHandle::snapshot`]
+/// (other than one made by the clock alone). Runs on any thread with no lock of
 /// the handle held; it must only ask for a repaint.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -125,7 +168,7 @@ impl DriverSetupHandle {
             #[cfg(target_os = "macos")]
             Inner::System(ref driver) => driver.state(),
             #[cfg(any(test, feature = "fake"))]
-            Inner::Fake(ref fake) => fake.face().0,
+            Inner::Fake(ref fake) => fake.snapshot().state,
         }
     }
 
@@ -140,7 +183,29 @@ impl DriverSetupHandle {
             #[cfg(target_os = "macos")]
             Inner::System(ref driver) => driver.camera_listed(),
             #[cfg(any(test, feature = "fake"))]
-            Inner::Fake(ref fake) => fake.face().1,
+            Inner::Fake(ref fake) => fake.snapshot().listed,
+        }
+    }
+
+    /// The state, "camera listed", "in place" and "may open" of one
+    /// publication. Any thread; never blocks or prompts. On macOS one atomic
+    /// load once `may_open` is `true`; before that a few more loads and a
+    /// clock read, and, once the launch step's limit has passed, the short
+    /// lock of [`Self::launch_step_ended`]. Elsewhere a constant:
+    /// `NotApplicable`, not listed, in place, may open.
+    pub fn snapshot(&self) -> SetupSnapshot {
+        match *self.inner {
+            #[cfg(not(target_os = "macos"))]
+            Inner::NotApplicable => SetupSnapshot {
+                state: DriverSetup::NotApplicable,
+                listed: None,
+                in_place: true,
+                may_open: true,
+            },
+            #[cfg(target_os = "macos")]
+            Inner::System(ref driver) => driver.snapshot(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fake(ref fake) => fake.snapshot(),
         }
     }
 
@@ -268,7 +333,7 @@ mod fake {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use super::{DriverSetup, DriverSetupHandle, Inner, Wake};
+    use super::{DriverSetup, DriverSetupHandle, Inner, SetupSnapshot, Wake};
 
     /// The fake's state, behind the handle's `Arc`.
     pub(super) struct FakeState {
@@ -280,8 +345,7 @@ mod fake {
     }
 
     pub(super) struct Face {
-        state: DriverSetup,
-        listed: Option<bool>,
+        snapshot: SetupSnapshot,
         pub(super) ended: bool,
         wake: Option<Wake>,
     }
@@ -297,9 +361,8 @@ mod fake {
             self.face.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        pub(super) fn face(&self) -> (DriverSetup, Option<bool>) {
-            let face = self.lock();
-            (face.state, face.listed)
+        pub(super) fn snapshot(&self) -> SetupSnapshot {
+            self.lock().snapshot
         }
 
         pub(super) fn count(counter: &AtomicUsize) {
@@ -311,11 +374,17 @@ mod fake {
     /// launch-step limit: `launch_step_ended` answers only whether the test has
     /// ended the step. `wait_launch_step` never blocks and answers the same, so
     /// a step that never ends is modelled by it returning `false` at once.
+    /// Its snapshot starts `Unknown`, not listed, in place and may open; the
+    /// last two change only through the control's setters.
     pub fn fake_driver_setup() -> (DriverSetupHandle, FakeDriverSetup) {
         let inner = Arc::new(Inner::Fake(FakeState {
             face: Mutex::new(Face {
-                state: DriverSetup::Unknown,
-                listed: None,
+                snapshot: SetupSnapshot {
+                    state: DriverSetup::Unknown,
+                    listed: None,
+                    in_place: true,
+                    may_open: true,
+                },
                 ended: false,
                 wake: None,
             }),
@@ -353,14 +422,34 @@ mod fake {
             }
         }
 
-        /// What `state` and `camera_listed` answer from now on; then calls
-        /// the wake set with `set_wake`, if any, with no lock held.
+        /// What `state` and `camera_listed` (and the snapshot's same two
+        /// fields) answer from now on; then calls the wake set with
+        /// `set_wake`, if any, with no lock held.
         pub fn set(&self, state: DriverSetup, listed: Option<bool>) {
+            self.update(|snapshot| {
+                snapshot.state = state;
+                snapshot.listed = listed;
+            });
+        }
+
+        /// What the snapshot's `in_place` answers from now on; then wakes
+        /// as [`Self::set`] does.
+        pub fn set_in_place(&self, in_place: bool) {
+            self.update(|snapshot| snapshot.in_place = in_place);
+        }
+
+        /// What the snapshot's `may_open` answers from now on; then wakes
+        /// as [`Self::set`] does. Unlike the system's driver, the fake lets
+        /// a test turn it back to `false`.
+        pub fn set_may_open(&self, may_open: bool) {
+            self.update(|snapshot| snapshot.may_open = may_open);
+        }
+
+        fn update(&self, change: impl FnOnce(&mut SetupSnapshot)) {
             let Some(fake) = self.fake() else { return };
             let wake = {
                 let mut face = fake.lock();
-                face.state = state;
-                face.listed = listed;
+                change(&mut face.snapshot);
                 face.wake.clone()
             };
             if let Some(wake) = wake {
@@ -412,6 +501,54 @@ mod tests {
         assert!(setup.launch_step_ended());
         assert!(setup.wait_launch_step());
         assert_eq!(LAUNCH_STEP_LIMIT, Duration::ZERO);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn elsewhere_the_snapshot_may_open() {
+        assert_eq!(
+            system_driver_setup().snapshot(),
+            SetupSnapshot {
+                state: DriverSetup::NotApplicable,
+                listed: None,
+                in_place: true,
+                may_open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_fake_snapshot_follows_its_setters() {
+        let (setup, control) = fake_driver_setup();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        setup.set_wake(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        let start = SetupSnapshot {
+            state: DriverSetup::Unknown,
+            listed: None,
+            in_place: true,
+            may_open: true,
+        };
+        assert_eq!(setup.snapshot(), start);
+        control.set_in_place(false);
+        control.set_may_open(false);
+        control.set(DriverSetup::Finding, Some(false));
+        assert_eq!(
+            setup.snapshot(),
+            SetupSnapshot {
+                state: DriverSetup::Finding,
+                listed: Some(false),
+                in_place: false,
+                may_open: false,
+            }
+        );
+        assert_eq!(setup.state(), DriverSetup::Finding);
+        assert_eq!(setup.camera_listed(), Some(false));
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        control.set_may_open(true);
+        assert!(setup.snapshot().may_open);
     }
 
     #[cfg(not(target_os = "macos"))]

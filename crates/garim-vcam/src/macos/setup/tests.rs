@@ -3,9 +3,11 @@
 //! timers as events, and the shell over a fake `System`. No test constructs
 //! `Apple`, submits anything, opens a camera or sleeps, and no test reads the
 //! clock itself (the driver's shell does, for its launch-step limit). The
-//! bounded real waits are two: the 10 ms condition-variable timeout of
-//! `wait_launch_step_returns_false_when_the_step_never_ends`, and the 2 s
-//! `recv_timeout` of `wait_launch_step_is_woken_when_the_step_ends`.
+//! bounded real waits are: the 10 ms condition-variable timeout of
+//! `wait_launch_step_returns_false_when_the_step_never_ends`; the 2 s
+//! `recv_timeout` of `wait_launch_step_is_woken_when_the_step_ends`; and
+//! the channel waits of the `Blocking` system (`HOLD`, 300 ms), which a
+//! passing run ends as soon as the other side sends.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
@@ -41,11 +43,14 @@ fn inputs(read: &Read) -> Inputs<'_> {
         read,
         installed: true,
         settled: false,
+        finding: false,
+        unreadable: false,
     }
 }
 
 /// `fold(i)`, after checking that the same inputs before the watch's first
-/// look are `Unknown`: every row has its `listed: None` case.
+/// look fold as an unlisted camera does: after the launch step, "listed"
+/// counts only when it is `Some(true)`.
 fn folded(i: Inputs<'_>) -> DriverSetup {
     let unlooked = Inputs {
         listed: None,
@@ -53,7 +58,13 @@ fn folded(i: Inputs<'_>) -> DriverSetup {
         read: i.read,
         ..i
     };
-    assert_eq!(fold(&unlooked), DriverSetup::Unknown);
+    let unlisted = Inputs {
+        listed: Some(false),
+        answer: i.answer,
+        read: i.read,
+        ..i
+    };
+    assert_eq!(fold(&unlooked), fold(&unlisted));
     fold(&i)
 }
 
@@ -83,7 +94,7 @@ fn fold_is_unknown_until_the_launch_step_has_ended() {
     for read in every_read() {
         for answer in every_answer() {
             for listed in [None, Some(false), Some(true)] {
-                for (installed, settled) in [(true, true), (false, false)] {
+                for (installed, settled, flags) in [(true, true, true), (false, false, false)] {
                     let i = Inputs {
                         launch_ended: false,
                         listed,
@@ -91,6 +102,8 @@ fn fold_is_unknown_until_the_launch_step_has_ended() {
                         read: &read,
                         installed,
                         settled,
+                        finding: flags,
+                        unreadable: flags,
                     };
                     assert_eq!(fold(&i), DriverSetup::Unknown);
                 }
@@ -100,22 +113,77 @@ fn fold_is_unknown_until_the_launch_step_has_ended() {
 }
 
 #[test]
-fn fold_is_unknown_until_the_watch_has_looked() {
-    for read in every_read() {
-        for answer in every_answer() {
-            for (installed, settled) in [(true, true), (true, false), (false, false)] {
-                let i = Inputs {
-                    launch_ended: true,
-                    listed: None,
-                    answer,
-                    read: &read,
-                    installed,
-                    settled,
-                };
-                assert_eq!(fold(&i), DriverSetup::Unknown);
-            }
-        }
-    }
+fn the_fold_names_each_state_with_listed_unknown() {
+    let unlooked = |read, answer, installed| Inputs {
+        listed: None,
+        answer,
+        installed,
+        ..inputs(read)
+    };
+    let off = Read::Entries(vec![OFF]);
+    let none = Read::Entries(vec![]);
+    let on = Read::Entries(vec![ON]);
+    // Rows 9 to 11.
+    assert_eq!(
+        fold(&unlooked(&off, None, true)),
+        DriverSetup::AwaitingApproval
+    );
+    assert_eq!(
+        fold(&unlooked(&Read::Failed, None, false)),
+        DriverSetup::Failed(SetupFailure::NotInstalledBundle)
+    );
+    assert_eq!(
+        fold(&unlooked(&none, None, true)),
+        DriverSetup::NotRequested
+    );
+    // Rows 2 to 4.
+    let answered = |answer| fold(&unlooked(&on, Some(answer), true));
+    assert_eq!(
+        answered(Answer::NeedsApproval),
+        DriverSetup::AwaitingApproval
+    );
+    assert_eq!(answered(Answer::AfterRestart), DriverSetup::AfterRestart);
+    assert_eq!(
+        answered(Answer::Failed(SetupFailure::InvalidBundle)),
+        DriverSetup::Failed(SetupFailure::InvalidBundle)
+    );
+    // Rows 6 and 7: a copy found on; finding, or not yet looked.
+    let finding = Inputs {
+        finding: true,
+        ..unlooked(&on, None, true)
+    };
+    assert_eq!(fold(&finding), DriverSetup::Finding);
+    assert_eq!(fold(&unlooked(&on, None, true)), DriverSetup::Unknown);
+    // Row 8.
+    let unreadable = Inputs {
+        unreadable: true,
+        ..unlooked(&Read::Failed, None, true)
+    };
+    assert_eq!(
+        fold(&unreadable),
+        DriverSetup::Failed(SetupFailure::StateUnreadable)
+    );
+    assert_eq!(
+        fold(&unlooked(&Read::Failed, None, true)),
+        DriverSetup::Unknown
+    );
+}
+
+#[test]
+fn finding_outranks_a_switched_on_read_and_yields_to_a_listed_camera() {
+    let on = Read::Entries(vec![ON]);
+    let finding = Inputs {
+        finding: true,
+        settled: true,
+        ..inputs(&on)
+    };
+    assert_eq!(folded(finding), DriverSetup::Finding);
+    let listed = Inputs {
+        finding: true,
+        listed: Some(true),
+        ..inputs(&on)
+    };
+    assert_eq!(folded(listed), DriverSetup::Approved);
 }
 
 fn listed_with(read: &Read, answer: Answer) -> Inputs<'_> {
@@ -288,9 +356,23 @@ fn a_failed_read_outside_an_installed_bundle_is_not_installed_bundle() {
 }
 
 #[test]
-fn a_failed_read_in_an_installed_bundle_is_not_requested() {
+fn a_failed_read_in_an_installed_bundle_is_unknown_until_it_is_unreadable() {
     let read = Read::Failed;
-    assert_eq!(folded(inputs(&read)), DriverSetup::NotRequested);
+    assert_eq!(folded(inputs(&read)), DriverSetup::Unknown);
+    let unreadable = Inputs {
+        unreadable: true,
+        ..inputs(&read)
+    };
+    assert_eq!(
+        folded(unreadable),
+        DriverSetup::Failed(SetupFailure::StateUnreadable)
+    );
+    let listed = Inputs {
+        unreadable: true,
+        listed: Some(true),
+        ..inputs(&read)
+    };
+    assert_eq!(folded(listed), DriverSetup::Approved);
 }
 
 #[test]
@@ -560,6 +642,7 @@ fn the_step_submits_one_read_bounded_at_five_seconds() {
     assert_eq!(
         machine.step(Event::Start { installed: true }),
         [
+            Effect::Observe,
             Effect::SubmitRead(1),
             Effect::After(Timer::ReadBound(1), Duration::from_secs(5))
         ]
@@ -607,9 +690,9 @@ fn a_read_that_never_answers_ends_the_step_at_its_bound() {
     assert!(effects.contains(&Effect::LaunchEnded));
     assert!(effects.contains(&Effect::Release(read)));
     assert_eq!(activations_in(&effects), [] as [u64; 0]);
-    assert_eq!(machine.face().0, DriverSetup::Unknown, "not looked yet");
+    assert_eq!(machine.face().0, DriverSetup::Unknown, "the retries run");
     machine.step(Event::Listed(false));
-    assert_eq!(machine.face().0, DriverSetup::NotRequested);
+    assert_eq!(machine.face().0, DriverSetup::Unknown, "the retries run");
 }
 
 #[test]
@@ -1044,6 +1127,463 @@ fn a_failed_refresh_keeps_the_last_entries() {
     assert_eq!(machine.read, Read::Entries(vec![OFF]));
 }
 
+// --- in place, may open, finding --------------------------------------------
+
+/// (state, listed, in place, may open), as the shell publishes them.
+type Facts = (DriverSetup, Option<bool>, bool, bool);
+
+fn facts(machine: &Machine) -> Facts {
+    let s = machine.snapshot();
+    (s.state, s.listed, s.in_place, s.may_open)
+}
+
+/// The id of the read `event` made `machine` submit.
+fn read_after(machine: &mut Machine, event: Event) -> u64 {
+    one(reads_in(&machine.step(event)))
+}
+
+/// A launched machine with nothing known but `entries` and no look; the
+/// button's request answered "completed" after "needs approval"; the
+/// request's id and the read the completion submitted.
+fn approved_here(entries: &[Entry]) -> (Machine, u64, u64) {
+    let mut machine = launched(entries);
+    let activation = requested(&mut machine);
+    let read = read_after(&mut machine, Event::NeedsApproval { id: activation });
+    machine.step(found(read, entries));
+    let read = read_after(&mut machine, completed(activation));
+    (machine, activation, read)
+}
+
+#[test]
+fn in_place_follows_a_switched_on_read_or_this_runs_completion() {
+    let mut machine = launched(&[OFF]);
+    assert!(!machine.snapshot().in_place);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF, ON]));
+    assert!(machine.snapshot().in_place, "a switched-on copy read");
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[GOING]));
+    assert!(!machine.snapshot().in_place, "an uninstalling copy is not");
+    let (machine, _, _) = approved_here(&[]);
+    assert!(machine.snapshot().in_place, "this run's completion");
+}
+
+#[test]
+fn may_open_needs_the_launch_step_and_in_place_and_latches() {
+    let (mut machine, read) = started();
+    let activation = one(activations_in(&machine.step(found(read, &[ON]))));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::Unknown, None, true, false),
+        "in place, but the launch step runs"
+    );
+    let read = read_after(&mut machine, completed(activation));
+    assert_eq!(facts(&machine), (DriverSetup::Unknown, None, true, true));
+    machine.step(found(read, &[ON]));
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF]));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::AwaitingApproval, None, false, true),
+        "no longer in place; may open stays"
+    );
+    let mut held = launched(&[OFF]);
+    held.step(Event::Listed(false));
+    assert!(!held.snapshot().may_open, "ended, but not in place");
+}
+
+#[test]
+fn a_host_that_is_not_installed_may_open_at_once() {
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    machine.step(Event::Start { installed: false });
+    assert_eq!(
+        facts(&machine),
+        (
+            DriverSetup::Failed(SetupFailure::NotInstalledBundle),
+            None,
+            false,
+            true
+        )
+    );
+}
+
+#[test]
+fn a_first_approval_publishes_finding_then_approved() {
+    let mut machine = launched(&[]);
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::NotRequested, None, false, false)
+    );
+    let activation = requested(&mut machine);
+    machine.step(Event::NeedsApproval { id: activation });
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::AwaitingApproval, None, false, false)
+    );
+    machine.step(completed(activation));
+    assert_eq!(facts(&machine), (DriverSetup::Finding, None, true, true));
+    machine.step(Event::Listed(true));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::Approved, Some(true), true, true)
+    );
+}
+
+#[test]
+fn finding_ends_in_approved_not_visible_at_the_settle() {
+    let (mut machine, _, read) = approved_here(&[]);
+    machine.step(found(read, &[ON]));
+    let episode = one(settles_in(&machine.step(Event::Listed(false))));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::Finding, Some(false), true, true)
+    );
+    let read = read_after(&mut machine, Event::Listed(false));
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.face().0, DriverSetup::Finding);
+    machine.step(Event::Timer(Timer::Settle(episode)));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::ApprovedNotVisible, Some(false), true, true)
+    );
+}
+
+/// Steps `events` and returns the state after each.
+fn states_after(machine: &mut Machine, events: Vec<Event>) -> Vec<DriverSetup> {
+    events
+        .into_iter()
+        .map(|event| {
+            machine.step(event);
+            machine.face().0
+        })
+        .collect()
+}
+
+#[test]
+fn a_launch_that_finds_the_copy_on_never_publishes_finding() {
+    let (mut machine, read) = started();
+    let mut states = states_after(&mut machine, vec![found(read, &[ON])]);
+    let activation = machine.request_alive.unwrap();
+    let read = read_after(&mut machine, completed(activation));
+    states.push(machine.face().0);
+    states.extend(states_after(
+        &mut machine,
+        vec![
+            found(read, &[ON]),
+            Event::Listed(false),
+            Event::Listed(true),
+        ],
+    ));
+    assert!(!states.contains(&DriverSetup::Finding), "{states:?}");
+    assert_eq!(machine.face().0, DriverSetup::Approved);
+}
+
+#[test]
+fn off_and_on_after_a_look_never_publishes_finding() {
+    let mut machine = launched(&[ON]);
+    machine.step(Event::Listed(true));
+    let read = read_after(&mut machine, Event::Listed(false));
+    machine.step(found(read, &[OFF]));
+    assert!(!machine.snapshot().in_place);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[ON]));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::Unknown, Some(false), true, true)
+    );
+}
+
+#[test]
+fn a_copy_switched_on_while_held_publishes_finding() {
+    let mut machine = launched(&[OFF]);
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::AwaitingApproval, None, false, false)
+    );
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[ON]));
+    assert_eq!(facts(&machine), (DriverSetup::Finding, None, true, true));
+}
+
+#[test]
+fn finding_ends_when_the_copy_is_switched_off_again() {
+    let mut machine = launched(&[OFF]);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.face().0, DriverSetup::Finding);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF]));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::AwaitingApproval, None, false, true)
+    );
+    assert!(!machine.finding);
+}
+
+#[test]
+fn a_completion_counts_as_in_place_when_every_later_read_fails() {
+    let (mut machine, activation, read) = approved_here(&[]);
+    machine.step(failed(read, 1));
+    assert_eq!(facts(&machine), (DriverSetup::Finding, None, true, true));
+    let read = read_after(&mut machine, Event::Timer(Timer::Confirm(activation)));
+    machine.step(failed(read, 1));
+    assert!(machine.snapshot().in_place, "a failed read never clears it");
+    assert!(machine.snapshot().may_open);
+}
+
+#[test]
+fn a_completion_then_a_read_showing_it_off_is_not_in_place() {
+    let (mut machine, _, read) = approved_here(&[]);
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.confirming, None, "a read showed the copy on");
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF]));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::AwaitingApproval, None, false, true)
+    );
+}
+
+#[test]
+fn a_read_right_after_completion_that_shows_it_off_keeps_in_place_until_confirmed_or_settled() {
+    let mut machine = launched(&[]);
+    let activation = requested(&mut machine);
+    let effects = machine.step(completed(activation));
+    assert!(effects.contains(&Effect::After(
+        Timer::Confirm(activation),
+        Bounds::PRODUCT.settle
+    )));
+    assert!(effects.contains(&Effect::After(Timer::Burst(1), Duration::from_secs(1))));
+    assert!(effects.contains(&Effect::After(Timer::Burst(2), Duration::from_secs(2))));
+    machine.step(found(one(reads_in(&effects)), &[OFF]));
+    assert_eq!(facts(&machine), (DriverSetup::Finding, None, true, true));
+    let read = read_after(&mut machine, Event::Timer(Timer::Burst(1)));
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.confirming, None, "confirmed by a read");
+    assert_eq!(facts(&machine), (DriverSetup::Finding, None, true, true));
+}
+
+#[test]
+fn a_copy_switched_off_during_confirmation_ends_finding_at_the_confirm_timer() {
+    let (mut machine, activation, read) = approved_here(&[]);
+    machine.step(found(read, &[OFF]));
+    for step in [1, 2] {
+        let read = read_after(&mut machine, Event::Timer(Timer::Burst(step)));
+        machine.step(found(read, &[OFF]));
+        assert_eq!(machine.face().0, DriverSetup::Finding, "burst {step}");
+    }
+    let read = read_after(&mut machine, Event::Timer(Timer::Confirm(activation)));
+    assert_eq!(machine.face().0, DriverSetup::Finding, "until the read");
+    machine.step(found(read, &[OFF]));
+    let after = facts(&machine);
+    assert_ne!(after.0, DriverSetup::Finding);
+    assert_eq!(after, (DriverSetup::AwaitingApproval, None, false, true));
+}
+
+#[test]
+fn a_late_confirm_timer_of_an_earlier_completion_is_ignored() {
+    let (mut machine, first, read) = approved_here(&[]);
+    machine.step(found(read, &[ON]));
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF]));
+    let second = requested(&mut machine);
+    let read = read_after(&mut machine, completed(second));
+    machine.step(found(read, &[OFF]));
+    let effects = machine.step(Event::Timer(Timer::Confirm(first)));
+    assert_eq!(reads_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.confirming, Some(second));
+    assert!(machine.snapshot().in_place);
+}
+
+// --- failed reads ------------------------------------------------------------
+
+const THREE_FAILED: &str =
+    "the extension's state could not be read three times; the camera system starts without it";
+const OBSERVED: &str = "the system reported a change of the camera extension";
+
+fn retries_in(effects: &[Effect]) -> Vec<(u64, Duration)> {
+    effects
+        .iter()
+        .filter_map(|e| match *e {
+            Effect::After(Timer::Retry(id), delay) => Some((id, delay)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fails `read`, fires the retry it schedules, and returns the retry's read.
+fn fail_and_retry(machine: &mut Machine, read: u64) -> u64 {
+    let (retry, delay) = one_retry(&machine.step(failed(read, 1)));
+    assert_eq!(delay, Duration::from_secs(5));
+    read_after(machine, Event::Timer(Timer::Retry(retry)))
+}
+
+fn one_retry(effects: &[Effect]) -> (u64, Duration) {
+    let retries = retries_in(effects);
+    assert_eq!(retries.len(), 1, "{effects:?}");
+    retries[0]
+}
+
+#[test]
+fn three_failed_reads_five_seconds_apart_open_the_gate_and_say_so() {
+    let (mut machine, read) = started();
+    let read = fail_and_retry(&mut machine, read);
+    assert_eq!(facts(&machine), (DriverSetup::Unknown, None, false, false));
+    let read = fail_and_retry(&mut machine, read);
+    assert_eq!(facts(&machine), (DriverSetup::Unknown, None, false, false));
+    let mut effects = Vec::new();
+    let lines = log_record::logged(|| effects = machine.step(failed(read, 1)));
+    assert_eq!(
+        info_and_above(&lines),
+        [(tracing::Level::WARN, THREE_FAILED.to_owned())]
+    );
+    assert!(retries_in(&effects).is_empty(), "no further retry");
+    assert_eq!(
+        facts(&machine),
+        (
+            DriverSetup::Failed(SetupFailure::StateUnreadable),
+            None,
+            false,
+            true
+        )
+    );
+    machine.step(Event::Listed(true));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::Approved, Some(true), false, true)
+    );
+}
+
+#[test]
+fn reads_that_fail_three_times_then_answer_awaiting_fold_to_awaiting_approval() {
+    let (mut machine, read) = started();
+    let read = fail_and_retry(&mut machine, read);
+    let read = fail_and_retry(&mut machine, read);
+    machine.step(failed(read, 1));
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF]));
+    assert_eq!(
+        facts(&machine),
+        (DriverSetup::AwaitingApproval, None, false, true)
+    );
+    assert_eq!(machine.fail_streak, 0);
+}
+
+#[test]
+fn failed_reads_outside_the_retry_chain_are_not_counted() {
+    let mut machine = launched(&[OFF]);
+    let read = read_after(&mut machine, Event::Refresh);
+    let (retry, _) = one_retry(&machine.step(failed(read, 1)));
+    for _ in 0..5 {
+        let read = read_after(&mut machine, Event::Refresh);
+        assert!(retries_in(&machine.step(failed(read, 1))).is_empty());
+        let read = read_after(&mut machine, Event::Observed);
+        machine.step(Event::Timer(Timer::ReadBound(read)));
+    }
+    assert_eq!(machine.fail_streak, 1);
+    assert_eq!(machine.face().0, DriverSetup::AwaitingApproval);
+    let read = read_after(&mut machine, Event::Timer(Timer::Retry(retry)));
+    machine.step(failed(read, 1));
+    assert_eq!(machine.fail_streak, 2, "the retry's own read counts");
+}
+
+#[test]
+fn a_retry_adopts_a_read_that_is_already_alive() {
+    let mut machine = launched(&[OFF]);
+    let read = read_after(&mut machine, Event::Refresh);
+    let (retry, _) = one_retry(&machine.step(failed(read, 1)));
+    let alive = read_after(&mut machine, Event::Refresh);
+    let effects = machine.step(Event::Timer(Timer::Retry(retry)));
+    assert_eq!(reads_in(&effects), [] as [u64; 0]);
+    machine.step(failed(alive, 1));
+    assert_eq!(machine.fail_streak, 2);
+}
+
+#[test]
+fn a_read_that_answers_ends_the_retry_chain() {
+    let (mut machine, read) = started();
+    let (retry, _) = one_retry(&machine.step(failed(read, 1)));
+    let read = read_after(&mut machine, Event::Timer(Timer::Retry(retry)));
+    let effects = machine.step(found(read, &[]));
+    assert!(retries_in(&effects).is_empty());
+    assert_eq!((machine.fail_streak, machine.retry_alive), (0, None));
+    assert_eq!(machine.face().0, DriverSetup::NotRequested);
+    assert_eq!(
+        reads_in(&machine.step(Event::Timer(Timer::Retry(retry)))),
+        [] as [u64; 0],
+        "a late retry submits nothing"
+    );
+}
+
+#[test]
+fn a_failed_refresh_starts_the_retry_chain() {
+    let mut machine = launched(&[OFF]);
+    let read = read_after(&mut machine, Event::Refresh);
+    assert_eq!(
+        one_retry(&machine.step(failed(read, 1))),
+        (read, Duration::from_secs(5))
+    );
+    assert_eq!(machine.fail_streak, 1);
+}
+
+// --- the observer and the cap ----------------------------------------------
+
+#[test]
+fn an_observed_change_reads_three_times_over_two_seconds() {
+    let mut machine = launched(&[OFF]);
+    let mut effects = Vec::new();
+    let lines = log_record::logged(|| effects = machine.step(Event::Observed));
+    assert_eq!(info_and_above(&lines), [info(OBSERVED)]);
+    assert!(effects.contains(&Effect::After(Timer::Burst(1), Duration::from_secs(1))));
+    assert!(effects.contains(&Effect::After(Timer::Burst(2), Duration::from_secs(2))));
+    let mut reads = vec![one(reads_in(&effects))];
+    machine.step(found(reads[0], &[OFF]));
+    for step in [1, 2] {
+        let read = read_after(&mut machine, Event::Timer(Timer::Burst(step)));
+        machine.step(found(read, &[OFF]));
+        reads.push(read);
+    }
+    assert_eq!(reads.len(), 3);
+    // A burst step while a read is alive waits for that read's answer.
+    let alive = read_after(&mut machine, Event::Refresh);
+    assert_eq!(
+        reads_in(&machine.step(Event::Timer(Timer::Burst(1)))),
+        [] as [u64; 0]
+    );
+    assert_eq!(reads_in(&machine.step(found(alive, &[OFF]))).len(), 1);
+}
+
+#[test]
+fn a_capped_request_does_not_outrank_a_copy_that_is_on() {
+    let mut machine = launched(&[OFF]);
+    machine.step(Event::Listed(false));
+    let activation = requested(&mut machine);
+    let read = read_after(&mut machine, Event::Timer(Timer::Cap(activation)));
+    assert_eq!(machine.face().0, DriverSetup::Failed(SetupFailure::Other));
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.answer, None);
+    assert_eq!(
+        machine.face().0,
+        DriverSetup::Unknown,
+        "on, not yet settled"
+    );
+    // A later request's own answer is not the cap's.
+    let activation = requested(&mut machine);
+    let read = read_after(&mut machine, Event::NeedsApproval { id: activation });
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.face().0, DriverSetup::AwaitingApproval);
+}
+
+#[test]
+fn a_capped_request_followed_by_a_read_showing_it_off_stays_failed() {
+    let mut machine = launched(&[OFF]);
+    machine.step(Event::Listed(false));
+    let activation = requested(&mut machine);
+    let read = read_after(&mut machine, Event::Timer(Timer::Cap(activation)));
+    machine.step(found(read, &[OFF]));
+    assert_eq!(machine.face().0, DriverSetup::Failed(SetupFailure::Other));
+}
+
 // --- the driver -------------------------------------------------------------
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -1055,14 +1595,21 @@ const NEVER: Bounds = Bounds {
     cap: HOUR,
     settle: HOUR,
     wait: HOUR,
+    retry: HOUR,
+    burst: [HOUR, HOUR],
 };
 
 /// A `System` that records each submit and never answers. Its `InFlight`
-/// carries no request: nothing is made or submitted.
+/// carries no request: nothing is made or submitted. It keeps each `tell`
+/// it is given and registers nothing.
 struct Fake {
     submits: Arc<Mutex<Vec<(Kind, u64)>>>,
     refuses: bool,
+    tells: Tells,
+    observes: bool,
 }
+
+type Tells = Arc<Mutex<Vec<Tell>>>;
 
 impl Fake {
     fn record(&self, reply: Reply) -> Option<InFlight> {
@@ -1079,17 +1626,30 @@ impl System for Fake {
     fn submit_activation(&self, _: &DispatchQueue, reply: Reply) -> Option<InFlight> {
         self.record(reply)
     }
+
+    fn observe(&self, _: &DispatchQueue, tell: Tell) -> Option<Observation> {
+        lock(&self.tells).push(tell);
+        self.observes.then(|| Observation::new(None))
+    }
 }
 
 type Submits = Arc<Mutex<Vec<(Kind, u64)>>>;
 
 fn fake(refuses: bool) -> (Box<Fake>, Submits) {
+    let (system, submits, _) = fake_observed(refuses, true);
+    (system, submits)
+}
+
+fn fake_observed(refuses: bool, observes: bool) -> (Box<Fake>, Submits, Tells) {
     let submits = Submits::default();
+    let tells = Tells::default();
     let system = Box::new(Fake {
         submits: Arc::clone(&submits),
         refuses,
+        tells: Arc::clone(&tells),
+        observes,
     });
-    (system, submits)
+    (system, submits, tells)
 }
 
 /// A driver over the fake whose `Start` has run.
@@ -1125,19 +1685,19 @@ fn wake_is_called_once_per_change_of_the_value() {
     let (driver, submits) = driver_with(NEVER, false);
     let wakes = counted_wakes(&driver);
     send(&driver, found(1, &[]));
-    assert_eq!(wakes.load(Ordering::Relaxed), 0, "still Unknown");
-    send(&driver, Event::Listed(false));
     assert_eq!(driver.state(), DriverSetup::NotRequested);
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
     send(&driver, Event::Listed(false));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2, "listed changed");
+    send(&driver, Event::Listed(false));
     send(&driver, Event::Refresh);
-    assert_eq!(wakes.load(Ordering::Relaxed), 1, "nothing changed");
+    assert_eq!(wakes.load(Ordering::Relaxed), 2, "nothing changed");
     driver.request();
     barrier(&driver);
     let activation = lock(&submits).last().map_or(0, |&(_, id)| id);
     send(&driver, Event::NeedsApproval { id: activation });
     assert_eq!(driver.state(), DriverSetup::AwaitingApproval);
-    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -1175,8 +1735,19 @@ fn a_timer_that_cannot_be_scheduled_is_stepped_at_once() {
     let driver = Driver::with_schedule(system, NEVER, || true, |_, _, _| false);
     barrier(&driver);
     assert!(driver.launch_step_ended());
-    assert_eq!(*lock(&submits), [(Kind::Read, 1)]);
+    // Every bound ends at once, the retries' too: three reads, counted in
+    // milliseconds, and the gate opens (the safe direction).
+    assert_eq!(
+        *lock(&submits),
+        [(Kind::Read, 1), (Kind::Read, 2), (Kind::Read, 3)]
+    );
     assert_eq!(lock(&driver.shared.machine).read, Read::Failed);
+    let snapshot = driver.snapshot();
+    assert_eq!(
+        snapshot.state,
+        DriverSetup::Failed(SetupFailure::StateUnreadable)
+    );
+    assert!(snapshot.may_open);
 }
 
 #[test]
@@ -1403,7 +1974,9 @@ fn replacing_on_a_read_or_in_a_panicking_body_answers_replace() {
 
 #[test]
 fn every_face_survives_its_encoding() {
-    use SetupFailure::{BlockedByPolicy, InvalidBundle, NotInstalledBundle, Other};
+    use SetupFailure::{
+        BlockedByPolicy, InvalidBundle, NotInstalledBundle, Other, StateUnreadable,
+    };
     for value in [
         DriverSetup::NotApplicable,
         DriverSetup::Unknown,
@@ -1416,12 +1989,68 @@ fn every_face_survives_its_encoding() {
         DriverSetup::Failed(BlockedByPolicy),
         DriverSetup::Failed(InvalidBundle),
         DriverSetup::Failed(Other),
+        DriverSetup::Failed(StateUnreadable),
+        DriverSetup::Finding,
     ] {
         assert_eq!(decode(encode(value)), value);
     }
     for listed in [None, Some(false), Some(true)] {
         assert_eq!(decode_listed(encode_listed(listed)), listed);
     }
+}
+
+#[test]
+fn the_snapshot_is_one_word() {
+    use SetupFailure::{BlockedByPolicy, InvalidBundle, NotInstalledBundle, Other};
+    let states = [
+        DriverSetup::NotApplicable,
+        DriverSetup::Unknown,
+        DriverSetup::NotRequested,
+        DriverSetup::AwaitingApproval,
+        DriverSetup::Approved,
+        DriverSetup::ApprovedNotVisible,
+        DriverSetup::AfterRestart,
+        DriverSetup::Failed(NotInstalledBundle),
+        DriverSetup::Failed(BlockedByPolicy),
+        DriverSetup::Failed(InvalidBundle),
+        DriverSetup::Failed(Other),
+        DriverSetup::Failed(SetupFailure::StateUnreadable),
+        DriverSetup::Finding,
+    ];
+    for state in states {
+        for listed in [None, Some(false), Some(true)] {
+            for in_place in [false, true] {
+                for may_open in [false, true] {
+                    let snapshot = SetupSnapshot {
+                        state,
+                        listed,
+                        in_place,
+                        may_open,
+                    };
+                    assert_eq!(unpack(pack(snapshot)), snapshot);
+                }
+            }
+        }
+    }
+    // The handle's three readers decode the same word.
+    let (driver, _) = driver_with(NEVER, false);
+    send(&driver, found(1, &[ON]));
+    send(&driver, completed(2));
+    send(&driver, Event::Listed(false));
+    let snapshot = driver.snapshot();
+    assert_eq!(
+        (
+            snapshot.state,
+            snapshot.listed,
+            snapshot.in_place,
+            snapshot.may_open
+        ),
+        (DriverSetup::Unknown, Some(false), true, true)
+    );
+    assert_eq!(
+        (driver.state(), driver.camera_listed()),
+        (snapshot.state, snapshot.listed)
+    );
 }
 
 fn in_flight_ids(driver: &Driver) -> Vec<u64> {
@@ -1507,24 +2136,63 @@ fn a_panicking_wake_does_not_end_the_process() {
         );
     }));
     send(&driver, Event::Listed(false));
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    // The panic marks the driver broken, which opens the gate and wakes
+    // again (that wake does not panic).
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(driver.camera_listed(), Some(false));
+    assert!(driver.snapshot().may_open);
     send(&driver, found(1, &[]));
     assert_eq!(driver.state(), DriverSetup::NotRequested);
-    assert_eq!(calls.load(Ordering::Relaxed), 2, "the next change wakes");
+    assert_eq!(calls.load(Ordering::Relaxed), 3, "the next change wakes");
+    assert!(driver.snapshot().may_open, "broken stays broken");
 }
 
-/// A `System` whose submits panic, as a fault inside a step would.
-struct Panicking;
+/// A `System` whose reads from the `from`th on panic, as a fault inside a
+/// step would.
+struct Panicking {
+    from: usize,
+    reads: AtomicUsize,
+}
+
+impl Panicking {
+    fn new(from: usize) -> Box<Panicking> {
+        Box::new(Panicking {
+            from,
+            reads: AtomicUsize::new(0),
+        })
+    }
+}
 
 impl System for Panicking {
-    fn submit_read(&self, _: &DispatchQueue, _: Reply) -> Option<InFlight> {
-        panic!("a submit that panics");
+    fn submit_read(&self, _: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+        assert!(read < self.from, "a submit that panics");
+        Some(InFlight::new(reply.id, None, Delegate::new(reply)))
     }
 
     fn submit_activation(&self, _: &DispatchQueue, _: Reply) -> Option<InFlight> {
         panic!("a submit that panics");
     }
+
+    fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
+        None
+    }
+}
+
+#[test]
+fn a_panic_after_the_launch_opens_the_gate() {
+    let driver = Driver::new(Panicking::new(2), NEVER, || true);
+    barrier(&driver);
+    let wakes = counted_wakes(&driver);
+    send(&driver, found(1, &[OFF]));
+    assert!(!driver.snapshot().may_open, "ended, not in place");
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    driver.refresh();
+    barrier(&driver);
+    let snapshot = driver.snapshot();
+    assert!(snapshot.may_open);
+    assert_eq!(snapshot.state, DriverSetup::AwaitingApproval);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2, "the panic's own wake");
 }
 
 #[test]
@@ -1536,8 +2204,8 @@ fn a_launch_step_that_panicked_ends_at_the_limit() {
         wait: Duration::ZERO,
         ..NEVER
     };
-    let at_once = Driver::new(Box::new(Panicking), limit_passed, || true);
-    let within = Driver::new(Box::new(Panicking), NEVER, || true);
+    let at_once = Driver::new(Panicking::new(1), limit_passed, || true);
+    let within = Driver::new(Panicking::new(1), NEVER, || true);
     barrier(&at_once);
     barrier(&within);
     assert!(at_once.launch_step_ended(), "the limit has passed");
@@ -1574,6 +2242,352 @@ fn a_launch_step_held_up_on_its_queue_ends_at_the_limit() {
     drop(held);
     barrier(&at_once);
     barrier(&within);
+}
+
+// --- may open by the clock, and the observer --------------------------------
+
+#[test]
+fn a_launch_step_that_never_ends_may_open_at_its_limit() {
+    let limit_passed = Bounds {
+        wait: Duration::ZERO,
+        ..NEVER
+    };
+    let (driver, _) = driver_with(limit_passed, false);
+    let snapshot = driver.snapshot();
+    assert_eq!(
+        (snapshot.state, snapshot.in_place, snapshot.may_open),
+        (DriverSetup::Unknown, false, true)
+    );
+    let (within, _) = driver_with(NEVER, false);
+    assert!(!within.snapshot().may_open);
+}
+
+/// A `System` whose `at`th read blocks its queue until the test releases
+/// it, as a system call that does not return would. It says when it
+/// blocks. Both waits are bounded by `HOLD`, which a passing run never
+/// reaches.
+struct Blocking {
+    at: usize,
+    reads: AtomicUsize,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+const HOLD: Duration = Duration::from_millis(300);
+
+/// The driver, the receiver told when the queue blocks, and the sender
+/// that releases it.
+fn blocking(at: usize, bounds: Bounds) -> (Driver, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, blocked) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let system = Box::new(Blocking {
+        at,
+        reads: AtomicUsize::new(0),
+        entered: Mutex::new(entered),
+        release: Mutex::new(released),
+    });
+    (Driver::new(system, bounds, || true), blocked, release)
+}
+
+impl System for Blocking {
+    fn submit_read(&self, _: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        if self.reads.fetch_add(1, Ordering::Relaxed) + 1 == self.at {
+            let _ = lock(&self.entered).send(());
+            let _ = lock(&self.release).recv_timeout(HOLD);
+        }
+        Some(InFlight::new(reply.id, None, Delegate::new(reply)))
+    }
+
+    fn submit_activation(&self, _: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        Some(InFlight::new(reply.id, None, Delegate::new(reply)))
+    }
+
+    fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
+        None
+    }
+}
+
+#[test]
+fn a_queue_held_after_the_launch_may_open_at_the_limit() {
+    let limit_passed = Bounds {
+        wait: Duration::ZERO,
+        ..NEVER
+    };
+    for (bounds, opens) in [(limit_passed, true), (NEVER, false)] {
+        let (driver, blocked, release) = blocking(2, bounds);
+        barrier(&driver);
+        send(&driver, found(1, &[OFF]));
+        assert!(!driver.snapshot().may_open, "the step ended by itself");
+        driver.refresh();
+        assert_eq!(blocked.recv_timeout(HOLD), Ok(()));
+        assert_eq!(driver.snapshot().may_open, opens, "{bounds:?}");
+        release.send(()).unwrap();
+        barrier(&driver);
+        assert_eq!(driver.snapshot().may_open, opens, "{bounds:?}");
+    }
+}
+
+#[test]
+fn a_clock_exit_keeps_may_open_after_the_step_ends() {
+    let limit_passed = Bounds {
+        wait: Duration::ZERO,
+        ..NEVER
+    };
+    let (driver, blocked, release) = blocking(1, limit_passed);
+    assert_eq!(blocked.recv_timeout(HOLD), Ok(()));
+    assert!(driver.snapshot().may_open, "held past the limit");
+    release.send(()).unwrap();
+    barrier(&driver);
+    send(&driver, found(1, &[OFF]));
+    let snapshot = driver.snapshot();
+    assert_eq!(snapshot.state, DriverSetup::AwaitingApproval);
+    assert!(!snapshot.in_place);
+    assert!(snapshot.may_open, "a clock exit never goes back");
+    assert!(
+        !lock(&driver.shared.machine).opened,
+        "the machine's own latch"
+    );
+}
+
+#[test]
+fn the_observer_is_registered_once_and_its_notice_is_queued() {
+    let (system, submits, tells) = fake_observed(false, true);
+    let driver = Driver::new(system, NEVER, || true);
+    barrier(&driver);
+    send(&driver, found(1, &[OFF]));
+    send(&driver, Event::Refresh);
+    send(&driver, Event::Listed(false));
+    assert_eq!(lock(&tells).len(), 1);
+    assert!(lock(&driver.shared.observation).is_some());
+    let before = lock(&submits).len();
+    // The system's thread: the notice is queued, not stepped inline.
+    std::thread::scope(|scope| {
+        scope.spawn(|| (lock(&tells)[0])());
+    });
+    barrier(&driver);
+    assert!(lock(&driver.shared.seen).contains(&Event::Observed));
+    assert_eq!(lock(&submits).len(), before, "a read was still alive");
+    assert_eq!(lock(&tells).len(), 1, "registered once");
+    let gone = Arc::downgrade(&driver.shared);
+    drop(driver);
+    assert!(
+        gone.upgrade().is_none(),
+        "the notice holds the driver weakly"
+    );
+    (lock(&tells)[0])();
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirement; the class adds no
+    // `Drop`; its ivar is a `String`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AllocAnyThread]
+    #[name = "GarimTestSetupExtensionInfo"]
+    #[ivars = String]
+    struct Identified;
+
+    // The one getter of `OSSystemExtensionInfo` the observer reads.
+    impl Identified {
+        #[unsafe(method_id(bundleIdentifier))]
+        fn bundle_identifier(&self) -> Retained<NSString> {
+            NSString::from_str(self.ivars())
+        }
+    }
+);
+
+#[test]
+fn the_observer_tells_only_of_garims_extension() {
+    if !objc2::available!(macos = 15.1) {
+        return;
+    }
+    let told = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&told);
+    let observer = Observer::new(Box::new(move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+    }));
+    let info = |identifier: &str| {
+        let allocated = Identified::alloc().set_ivars(identifier.to_owned());
+        // SAFETY: the ivars are set before `NSObject`'s designated
+        // initialiser runs, which `define_class!` requires.
+        let info: Retained<Identified> = unsafe { msg_send![super(allocated), init] };
+        info
+    };
+    let ours = info(EXTENSION_ID);
+    let other = info("me.netwalk.garim.test-other-extension");
+    // SAFETY: each selector is one the class defines, with an object
+    // argument; the stand-in answers the only message the observer sends
+    // it, `bundleIdentifier`, with the type the bindings declare (`NSString`,
+    // non-null).
+    unsafe {
+        let _: () = msg_send![&*observer, systemExtensionWillBecomeEnabled: &*ours];
+        let _: () = msg_send![&*observer, systemExtensionWillBecomeDisabled: &*ours];
+        let _: () = msg_send![&*observer, systemExtensionWillBecomeInactive: &*ours];
+        let _: () = msg_send![&*observer, systemExtensionWillBecomeEnabled: &*other];
+    }
+    assert_eq!(told.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn no_observer_is_not_an_error() {
+    let (system, submits, tells) = fake_observed(false, false);
+    let driver = Driver::new(system, NEVER, || true);
+    barrier(&driver);
+    assert_eq!(lock(&tells).len(), 1, "asked once");
+    assert!(lock(&driver.shared.observation).is_none());
+    send(&driver, found(1, &[OFF]));
+    driver.refresh();
+    barrier(&driver);
+    assert_eq!(driver.state(), DriverSetup::AwaitingApproval);
+    assert_eq!(*lock(&submits), [(Kind::Read, 1), (Kind::Read, 2)]);
+}
+
+#[test]
+fn the_published_sequences() {
+    type Row = (DriverSetup, Option<bool>, bool, bool);
+    fn row(driver: &Driver) -> Row {
+        let s = driver.snapshot();
+        (s.state, s.listed, s.in_place, s.may_open)
+    }
+    /// Sends each event and returns the facts and the wake count after it.
+    fn run(driver: &Driver, events: Vec<Event>) -> Vec<(Row, usize)> {
+        let wakes = counted_wakes(driver);
+        events
+            .into_iter()
+            .map(|event| {
+                send(driver, event);
+                (row(driver), wakes.load(Ordering::Relaxed))
+            })
+            .collect()
+    }
+    use DriverSetup::{Approved, ApprovedNotVisible, AwaitingApproval, Finding, NotRequested};
+    use DriverSetup::{Failed, Unknown};
+    let (f, t) = (false, true);
+
+    // (i) A first install: the button, the approval, the first look.
+    let (driver, _) = driver_with(NEVER, false);
+    assert_eq!(row(&driver), (Unknown, None, f, f));
+    let first = run(
+        &driver,
+        vec![
+            found(1, &[]),
+            Event::Request,
+            Event::NeedsApproval { id: 2 },
+            found(3, &[OFF]),
+            completed(2),
+            Event::Listed(false),
+            found(4, &[ON]),
+            Event::Listed(false),
+            found(5, &[ON]),
+            Event::Timer(Timer::Settle(1)),
+        ],
+    );
+    assert_eq!(
+        first,
+        [
+            ((NotRequested, None, f, f), 1),
+            ((NotRequested, None, f, f), 1),
+            ((AwaitingApproval, None, f, f), 2),
+            ((AwaitingApproval, None, f, f), 2),
+            ((Finding, None, t, t), 3),
+            ((Finding, Some(false), t, t), 4),
+            ((Finding, Some(false), t, t), 4),
+            ((Finding, Some(false), t, t), 4),
+            ((Finding, Some(false), t, t), 4),
+            ((ApprovedNotVisible, Some(false), t, t), 5),
+        ]
+    );
+    // (i), the camera listed at the first look.
+    let (driver, _) = driver_with(NEVER, false);
+    let listed = run(
+        &driver,
+        vec![
+            found(1, &[]),
+            Event::Request,
+            completed(2),
+            Event::Listed(true),
+        ],
+    );
+    assert_eq!(listed[2], ((Finding, None, t, t), 2));
+    assert_eq!(listed[3], ((Approved, Some(true), t, t), 3));
+
+    // (ii) and (iii): the launch finds the copy on; its request completes
+    // (an update's replacement answers before the step ends, the same way).
+    let (driver, _) = driver_with(NEVER, false);
+    let ordinary = run(
+        &driver,
+        vec![found(1, &[ON]), completed(2), Event::Listed(true)],
+    );
+    assert_eq!(
+        ordinary,
+        [
+            ((Unknown, None, t, f), 1),
+            ((Unknown, None, t, t), 2),
+            ((Approved, Some(true), t, t), 3),
+        ]
+    );
+
+    // (iv) Off and on under a running host: no `Finding`.
+    let off_and_on = run(
+        &driver,
+        vec![
+            found(3, &[ON]),
+            Event::Listed(false),
+            found(4, &[OFF]),
+            Event::Refresh,
+            found(5, &[ON]),
+        ],
+    );
+    assert_eq!(
+        off_and_on,
+        [
+            ((Approved, Some(true), t, t), 0),
+            ((Unknown, Some(false), t, t), 1),
+            ((AwaitingApproval, Some(false), f, t), 2),
+            ((AwaitingApproval, Some(false), f, t), 2),
+            ((Unknown, Some(false), t, t), 3),
+        ]
+    );
+
+    // (iv') Off before the launch, switched on while held.
+    let (driver, _) = driver_with(NEVER, false);
+    let held = run(
+        &driver,
+        vec![found(1, &[OFF]), Event::Refresh, found(2, &[ON])],
+    );
+    assert_eq!(
+        held,
+        [
+            ((AwaitingApproval, None, f, f), 1),
+            ((AwaitingApproval, None, f, f), 1),
+            ((Finding, None, t, t), 2),
+        ]
+    );
+
+    // (v) Reads fail from the launch.
+    let (driver, _) = driver_with(NEVER, false);
+    let failing = run(
+        &driver,
+        vec![
+            failed(1, 1),
+            Event::Timer(Timer::Retry(1)),
+            failed(2, 1),
+            Event::Timer(Timer::Retry(2)),
+            failed(3, 1),
+            Event::Listed(true),
+        ],
+    );
+    let unreadable = Failed(SetupFailure::StateUnreadable);
+    assert_eq!(
+        failing,
+        [
+            ((Unknown, None, f, f), 0),
+            ((Unknown, None, f, f), 0),
+            ((Unknown, None, f, f), 0),
+            ((Unknown, None, f, f), 0),
+            ((unreadable, None, f, t), 1),
+            ((Approved, Some(true), f, t), 2),
+        ]
+    );
 }
 
 // --- what the driver logs ---------------------------------------------------
