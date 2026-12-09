@@ -25,7 +25,11 @@
 //! returns and tray-icon adds it again; if that fails, only starting Garim
 //! again shows the window. Where the user has switched the overflow's
 //! button off, an overflow icon is held and cannot be reached; starting
-//! Garim again shows the window there too.
+//! Garim again shows the window there too. A camera loop that an
+//! application reading Garim Camera keeps goes on while the window is
+//! hidden, and also while the icon is lost; in that time nothing of
+//! Garim's on screen says what is sent until the icon returns. Only new
+//! starts for a reader wait for the icon.
 //!
 //! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
@@ -164,15 +168,16 @@ impl Icons {
     }
 }
 
-/// What the shell last said of the icon, logged when it changes: two
-/// optional booleans ("not yet seen" is logged as none) under a fixed
-/// message, and nothing else, never the sentence.
+/// What the last show and the last probe of the icon came to, logged when
+/// it changes: two optional booleans ("not yet seen" is logged as none)
+/// under a fixed message, and nothing else, never the sentence.
 ///
 /// A refused change of the icon is read as a lost icon, as System Informer
 /// reads a failed modify ("Explorer probably died and we lost our icon",
 /// `SystemInformer/notifico.c` L1318-1323 at 35c940a8). Setting the
 /// unchanged tooltip again on a timer, down to every 250 ms, is what
-/// LibreHardwareMonitor does (`NotifyIconAdv.cs` L539-610 at 9e2d677c).
+/// LibreHardwareMonitor does (the timer's interval at `MainForm.cs`
+/// L424-436, the modify at `NotifyIconAdv.cs` L539-610, at 9e2d677c).
 /// The icon's rectangle is not used: Qt's source notes that
 /// `Shell_NotifyIconGetRect` answers S_FALSE for an icon in the overflow
 /// on Windows 10 (`qwindowssystemtrayicon.cpp` L316-337 at 91a3d8b3), so
@@ -333,10 +338,10 @@ impl TrayHandle for WinTray {
     }
 
     /// `Present` while the newest show took and the newest probe since, if
-    /// any, was not refused; `Unknown` otherwise. One refusal reads `Unknown` until
-    /// the next success. The value is as old as the last refresh, and a
-    /// close, handled before a pass's tray work, reads the value of an
-    /// earlier pass.
+    /// any, was not refused; `Unknown` otherwise. One refusal reads
+    /// `Unknown` until the next success. The value is as old as the last
+    /// refresh, and a close, handled before a pass's tray work, reads the
+    /// value of an earlier pass.
     fn presence(&self) -> TrayPresence {
         self.signals.presence()
     }
@@ -972,10 +977,11 @@ mod tests {
     }
 
     /// `show` and `refresh` feed the signals, and `refresh` probes with the
-    /// tooltip rather than the icon's rectangle. Read from the source
-    /// before the test module, by lines, with either line ending; the
-    /// needles are assembled with `concat!` so this test's own text does
-    /// not count.
+    /// tooltip rather than the icon's rectangle; `show` keeps that tooltip,
+    /// without which `refresh` would never probe and the presence would
+    /// stay as the last show left it. Read from the source before the test
+    /// module, by lines, with either line ending; the needles are assembled
+    /// with `concat!` so this test's own text does not count.
     #[test]
     fn show_and_refresh_feed_the_signals() {
         for ending in ["\n", "\r\n"] {
@@ -1012,6 +1018,7 @@ mod tests {
             assert!(!refresh.contains(concat!("rect", "(")), "{refresh}");
             let show = body(concat!("    fn ", "show("));
             assert!(show.contains(concat!("observe_show", "(took)")), "{show}");
+            assert!(show.contains(concat!("self.tooltip", " = Some(")), "{show}");
             let presence = body(concat!("    fn ", "presence("));
             assert!(
                 presence.contains(concat!("signals", ".presence()")),
