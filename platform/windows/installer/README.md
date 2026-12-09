@@ -96,6 +96,14 @@ The test `crates/garim-app/tests/version_resource.rs` holds the writer to
 what Microsoft's resource compiler writes, and the device test
 `the_installed_host_states_what_it_is` reads the installed file.
 
+The installed filters (`filters\garim-camera-x86.dll` and the native
+one) state the same company, product name, copyright line and versions,
+with the description "Garim Camera", the camera's name in every
+application's list, and their own file names as internal and original
+names. Their build compiles `src/garim-camera.rc.in`
+(`platform/windows/README.md`); the device test
+`the_installed_filters_state_what_they_are` reads the installed files.
+
 ## Release builds
 
 The release workflow (`.github/workflows/release.yml`) builds the two setup
