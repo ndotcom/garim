@@ -363,6 +363,62 @@ elevation through the UAC
 prompt; whether a fresh Windows holds "Microsoft Root Certificate
 Authority 2011" in its root store.
 
+**Microsoft's current package.** The address is a permalink: Microsoft
+serves whatever version is current there, and changes it without notice.
+The rows above apply the rule only to a package the runner already holds
+(none on the ARM runner), so they cannot see what Setup would do with the
+package a user's press fetches today. Two modes of the test script are
+for a run that downloads it:
+
+```powershell
+scripts/tests/installer.tests.ps1 -Arch x64 -Only RuntimeAddress
+scripts/tests/installer.tests.ps1 -Arch x64 -Only RuntimeRule -RuntimePackage <file> [-OnnxRuntime <dir>]
+```
+
+`-Only RuntimeAddress` prints one line, `garim-runtime-address: <address>`,
+the address `garim.iss` names for the architecture (read from the
+`#if Arch == "arm64"` block; any other shape of that block is an error).
+`-Only RuntimeRule` compiles a test Setup from stand-in files and applies
+Setup's own rule to the file: the rule must accept it (`garim-runtime-copy`,
+`-signature` and `-identity` all `ok`), and, run again with the test
+build's `ExpectedSigner` naming someone else, must refuse it by the
+signer's name, which shows the name comparison at work on that very file.
+It prints the rule's lines, the signer's name, the file version, the
+product name, the size and the SHA-256, and exits 0 when both hold, 1
+otherwise. The runtime minimum compiled in is ONNX Runtime's
+(`-OnnxRuntime` or `GARIM_INSTALLER_ORT_DIR`), as in the shipped Setup;
+without it the mode says so and uses 14.40, and then cannot see an ONNX
+Runtime built with a toolset newer than Microsoft's current package. The
+two modes are for a run that downloads the package Microsoft serves at
+that address and applies Setup's rule to it: a refusal there means Setup
+would refuse Microsoft's own download for a user without the runtime (a
+new signer's name, product name, size or packaging). That run is
+`.github/workflows/runtime-rule.yml`, on the x64 and the ARM64 runner:
+every Monday, by hand, and on a pull request that touches
+`platform/windows/installer/`, `platform/windows/scripts/`, ONNX Runtime's
+fetch script or the workflow itself. It reads the
+address with `-Only RuntimeAddress`, downloads it, and runs
+`-Only RuntimeRule` on the file with ONNX Runtime fetched; it gates
+nothing, and what a red run means is in `docs/release.md`, "The weekly
+runtime-rule check". The script's full run (without `-Only`) starts
+`-Only RuntimeAddress` on each runner it runs on and requires its one
+line; it
+starts `-Only RuntimeRule` once on the cached package, and requires the
+rule's lines from both of its runs, so that mode's compile and its whole
+path run in every run of the installer tests on the x64 runner, when its
+image holds a cached package of this architecture (the ARM runner has none
+and skips that row). CI runs these scripts under PowerShell 7; they are
+written for Windows PowerShell 5.1 as well, which CI does not run.
+`-Only RuntimeRule` needs an elevated shell, Inno Setup, and a test machine
+with no Garim installed: it refuses a machine with Garim and never removes
+it. It starts only the test Setup, which installs nothing; the package
+itself is never started. It removes `HKLM\SOFTWARE\GarimTest` before,
+between and after its two runs. Its work directory, `-OutDir`, keeps the
+test build of Setup made from stand-in files (`runtime-rule`) and Setup's
+logs (`logs`, which hold local paths) until it is removed; and if Setup is
+killed at its time limit, its run directory `Garim Setup <16 hex digits>`
+in Program Files (a copy of the package) may stay.
+
 ## When another program holds Garim's files
 
 A browser or a meeting app that has listed cameras keeps Garim Camera loaded
