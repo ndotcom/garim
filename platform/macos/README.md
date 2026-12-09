@@ -367,10 +367,11 @@ section 6(d) asks for next to the object code; ONNX Runtime's source is
 named in `THIRD_PARTY.md`.
 
 The checksum is not a signature: it tells a damaged download, not where
-a file came from; the image's notarised signature does that. An image in
-`--out` without its `.sha256`, or the message that the image in `--out`
-does not match the image that was built, means the run did not finish:
-remove the image and run again. A checksum file is never written by hand.
+a file came from; the image's Developer ID signature, which Apple
+notarised, does that. A signed image in `--out` without its `.sha256`, or
+the message that the image in `--out` does not match the image that was
+built, means the run did not finish: remove the image and run again. A
+checksum file is never written by hand.
 
 Two builds of one version carry one `CFBundleVersion` and do not replace
 each other on a Mac, so a fix is always a new version.

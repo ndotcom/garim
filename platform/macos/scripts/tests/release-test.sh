@@ -571,9 +571,34 @@ ok=0
     left_clean && ok=1
 report a_checksum_that_does_not_verify_is_removed_and_the_image_is_not_to_be_uploaded $ok "status $status: $output"
 
+# An mv that, after its first move into --out (the image's), changes one
+# byte of the image there, keeping its size (the size check after the move
+# would catch a longer file first); real shasum. The check must read the
+# image in --out, not the one in the work directory.
+mkdir "$tmp/changing-mv"
+printf '%s\n' '#!/bin/bash' \
+    '[[ ${!#%/} == "$STUB_OUT" ]] || exec /bin/mv "$@"' \
+    'n=$(($(cat "$STUB_STATE/mv-count" 2>/dev/null || echo 0) + 1))' \
+    'echo "$n" >"$STUB_STATE/mv-count"' \
+    'from=$(($# - 1))' \
+    '/bin/mv "$@" || exit' \
+    '((n != 1)) || printf x | dd of="$STUB_OUT/$(basename "${!from}")" bs=1 seek=0 conv=notrunc 2>/dev/null' \
+    >"$tmp/changing-mv/mv"
+chmod +x "$tmp/changing-mv/mv"
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/changing-mv
+run_release changed-after-move "$tmp/repo" "${signed[@]}"
+extra_path=""
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg &&
+    $output == *"Garim-0.1.0-macos-arm64.dmg in --out does not match the image that was built; it is not to be uploaded"* ]] &&
+    left_clean && ok=1
+report an_image_changed_in_out_after_the_move_does_not_verify_and_its_checksum_is_removed $ok "status $status: $output"
+
 # ---- the unsigned paths -------------------------------------------------------
 
 run_release unsigned-at-tag "$tmp/repo" "${unsigned[@]}"
+unsigned_at_tag_output=$output
 ok=0
 [[ $status == 0 && -z $(lines '(security|codesign|xcrun|spctl|sign\.sh|gh) ') &&
     $(lines check-bundle.sh) == *"check-bundle.sh <WORK>/mnt/Garim.app "* &&
@@ -602,8 +627,17 @@ report the_unsigned_images_are_not_named_like_the_release $ok "$(ls -A "$out_dir
 ok=0
 [[ $(ls -A "$tmp/out/unsigned-at-tag") == Garim-0.1.0-macos-arm64-unsigned.dmg &&
     $(ls -A "$tmp/out/unsigned-off-tag") == "Garim-0.1.0-macos-arm64-unsigned-${head:0:12}.dmg" &&
-    $output != *.sha256* ]] && ok=1
+    $unsigned_at_tag_output != *.sha256* && $output != *.sha256* ]] && ok=1
 report an_unsigned_run_writes_no_checksum_file $ok "$(ls -A "$tmp/out/unsigned-at-tag" "$tmp/out/unsigned-off-tag")"
+
+# The refusal of an existing checksum file is the signed form's only.
+mkdir -p "$tmp/out/unsigned-stray-sum"
+printf 'stray\n' >"$tmp/out/unsigned-stray-sum/Garim-0.1.0-macos-arm64-unsigned.dmg.sha256"
+run_release unsigned-stray-sum "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 0 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64-unsigned.dmg$'\n'Garim-0.1.0-macos-arm64-unsigned.dmg.sha256 &&
+    $(cat "$out_dir/Garim-0.1.0-macos-arm64-unsigned.dmg.sha256") == stray ]] && left_clean && ok=1
+report an_unsigned_run_accepts_an_existing_checksum_file_in_out $ok "status $status: $output"
 
 STUB_NO_PAGE=1 run_release no-page "$tmp/repo-before" "${unsigned[@]}"
 ok=0

@@ -438,9 +438,10 @@ mv -n "$image" "$out/"
     fail "$image_name appeared in --out during the run; it was not overwritten"
 if ((!unsigned)); then
     step="12 (write the image's checksum)"
-    missing="$image_name is in --out without its checksum: $sum appeared in --out during the run; it was not overwritten"
-    mv -n "$work/$sum" "$out/" || fail "$missing"
-    [[ ! -e $work/$sum && -f $out/$sum && ! -L $out/$sum && $(<"$out/$sum") == "$line" ]] || fail "$missing"
+    mv -n "$work/$sum" "$out/" || fail "$image_name is in --out without its checksum: $sum could not be moved"
+    # mv -n leaves a checksum file that appeared after the check above as it is.
+    [[ ! -e $work/$sum && -f $out/$sum && ! -L $out/$sum && $(<"$out/$sum") == "$line" ]] ||
+        fail "$image_name is in --out without its checksum: $sum appeared in --out during the run; it was not overwritten"
     # The image in --out against the digest of the image that was built: a
     # file swapped in between the checks and the move fails here.
     mismatch="$image_name in --out does not match the image that was built; it is not to be uploaded"
