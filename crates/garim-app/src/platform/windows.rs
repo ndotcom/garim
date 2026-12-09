@@ -11,11 +11,21 @@
 //!   is shown and at each refresh.
 //! - A left click opens the window; a right click opens the menu, whose
 //!   ids and order are shared with macOS (`tray_menu`).
-//! - Windows does not tell whether the icon is on screen in a way Garim
-//!   can trust, so the presence is `Unknown` and closing the window
-//!   quits. What can be seen (whether the last show took, whether the
-//!   shell reports the icon's place) is logged as two booleans when it
-//!   changes.
+//! - Windows tells whether it holds the icon only by answering a change of
+//!   it: the presence is `Present` while the newest show took and the
+//!   newest answer since (each refresh sets the tooltip again and reads the
+//!   answer) was not a refusal, and `Unknown` otherwise, so closing the
+//!   window hides it only behind an icon the shell just confirmed. An icon
+//!   in the overflow is held, and counts, though the user sees it only
+//!   after opening the overflow. The two facts are logged as two booleans
+//!   when they change.
+//!
+//! Limits of that: Garim does not show its window by itself when the icon
+//! is lost while the window is hidden. The icon comes back when Explorer
+//! returns and tray-icon adds it again; if that fails, only starting Garim
+//! again shows the window. Where the user has switched the overflow's
+//! button off, an overflow icon is held and cannot be reached; starting
+//! Garim again shows the window there too.
 //!
 //! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
@@ -154,24 +164,57 @@ impl Icons {
     }
 }
 
-/// What was last observed of the icon, logged when it changes: whether
-/// the last show took, and whether the shell reported the icon's place.
-/// Two optional booleans ("not yet seen" is logged as none) under a fixed
+/// What the shell last said of the icon, logged when it changes: two
+/// optional booleans ("not yet seen" is logged as none) under a fixed
 /// message, and nothing else, never the sentence.
+///
+/// A refused change of the icon is read as a lost icon, as System Informer
+/// reads a failed modify ("Explorer probably died and we lost our icon",
+/// `SystemInformer/notifico.c` L1318-1323 at 35c940a8). Setting the
+/// unchanged tooltip again on a timer, down to every 250 ms, is what
+/// LibreHardwareMonitor does (`NotifyIconAdv.cs` L539-610 at 9e2d677c).
+/// The icon's rectangle is not used: Qt's source notes that
+/// `Shell_NotifyIconGetRect` answers S_FALSE for an icon in the overflow
+/// on Windows 10 (`qwindowssystemtrayicon.cpp` L316-337 at 91a3d8b3), so
+/// such an icon would read lost; Microsoft calls it "active, but not
+/// visible in the notification area" ("Notification area"), and it counts.
 #[derive(Default)]
 struct Signals {
+    /// Whether the newest show took (the icon and the tooltip).
     took: Option<bool>,
-    rect: Option<bool>,
+    /// The newest verdict on "the shell holds the icon": after a show,
+    /// whether it took; after a probe, the probe's answer.
+    held: Option<bool>,
 }
 
 impl Signals {
-    fn observe(&mut self, took: Option<bool>, rect: Option<bool>) {
-        let next = Signals {
-            took: took.or(self.took),
-            rect: rect.or(self.rect),
-        };
-        if (next.took, next.rect) != (self.took, self.rect) {
-            tracing::info!(took = ?next.took, rect = ?next.rect, "tray icon observed");
+    fn observe_show(&mut self, took: bool) {
+        self.observe(Signals {
+            took: Some(took),
+            held: Some(took),
+        });
+    }
+
+    fn observe_probe(&mut self, ok: bool) {
+        self.observe(Signals {
+            took: self.took,
+            held: Some(ok),
+        });
+    }
+
+    /// `Present` only while both are true; never `Absent`, since a refusal
+    /// does not say that the system has no tray host.
+    fn presence(&self) -> TrayPresence {
+        if self.took == Some(true) && self.held == Some(true) {
+            TrayPresence::Present
+        } else {
+            TrayPresence::Unknown
+        }
+    }
+
+    fn observe(&mut self, next: Signals) {
+        if (next.took, next.held) != (self.took, self.held) {
+            tracing::info!(took = ?next.took, held = ?next.held, "tray icon observed");
             *self = next;
         }
     }
@@ -188,6 +231,10 @@ struct WinTray {
     glyph: Glyph,
     events: mpsc::Receiver<TrayEvent>,
     signals: Signals,
+    /// The tooltip text of the newest `show` call, as it was passed to the
+    /// tray (cut by `tray_texts`); what `refresh` sets again. `None`
+    /// before the first show.
+    tooltip: Option<String>,
 }
 
 /// Builds the icon. A failure is logged once, as its kind only.
@@ -232,6 +279,7 @@ fn build(
         glyph,
         events,
         signals: Signals::default(),
+        tooltip: None,
     }))
 }
 
@@ -272,9 +320,11 @@ impl TrayHandle for WinTray {
         }
         let (tooltip, line) = tray_texts(&shown.sentence);
         let tip = self.tray.set_tooltip(Some(tooltip));
+        // Kept whether or not it took: it is the text `refresh` probes with.
+        self.tooltip = Some(tooltip.to_owned());
         self.state.set_text(line);
         let took = icon.is_ok() && tip.is_ok();
-        self.signals.observe(Some(took), None);
+        self.signals.observe_show(took);
         took
     }
 
@@ -282,20 +332,34 @@ impl TrayHandle for WinTray {
         self.events.try_iter().collect()
     }
 
+    /// `Present` while the newest show took and the newest probe since, if
+    /// any, was not refused; `Unknown` otherwise. One refusal reads `Unknown` until
+    /// the next success. The value is as old as the last refresh, and a
+    /// close, handled before a pass's tray work, reads the value of an
+    /// earlier pass.
     fn presence(&self) -> TrayPresence {
-        TrayPresence::Unknown
+        self.signals.presence()
     }
 
     /// Follows the taskbar's theme: a changed reading sets the glyph's
     /// other icon, and is recorded only once that took, so a refused one
     /// is set again at the next refresh.
+    ///
+    /// Then probes: it sets the newest show's tooltip again and records
+    /// whether the shell took it (nothing before the first show). This
+    /// also writes the newest tooltip again after Explorer returns, since
+    /// tray-icon re-adds its icon only with a tooltip whose set succeeded.
+    /// A hung Explorer blocks the probe as it blocks a show.
     fn refresh(&mut self) {
         let read = theme_of(read_taskbar_value());
         if read != self.theme {
             let set = self.tray.set_icon(Some(self.icons.of(self.glyph, read)));
             self.theme = next_theme(self.theme, read, set.is_ok());
         }
-        self.signals.observe(None, Some(self.tray.rect().is_some()));
+        if let Some(text) = &self.tooltip {
+            let held = self.tray.set_tooltip(Some(text)).is_ok();
+            self.signals.observe_probe(held);
+        }
     }
 }
 
@@ -853,24 +917,107 @@ mod tests {
         assert!(!station_is_visible(Some(!VISIBLE)));
     }
 
+    #[test]
+    fn presence_is_unknown_until_a_show_took() {
+        let mut signals = Signals::default();
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_show(true);
+        assert_eq!(signals.presence(), TrayPresence::Present);
+    }
+
+    #[test]
+    fn a_show_that_did_not_take_reads_unknown_even_after_a_good_probe() {
+        let mut signals = Signals::default();
+        signals.observe_show(false);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+    }
+
+    #[test]
+    fn a_refused_probe_reads_unknown_until_the_next_success() {
+        let mut signals = Signals::default();
+        signals.observe_show(true);
+        signals.observe_probe(false);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Present);
+        signals.observe_probe(false);
+        signals.observe_show(true);
+        assert_eq!(signals.presence(), TrayPresence::Present);
+    }
+
     /// One line per change, carrying the two booleans; no line while
     /// nothing changes.
     #[test]
     fn the_signals_are_logged_once_per_change() {
         let mut signals = Signals::default();
-        let first = crate::test_log::captured(|| signals.observe(Some(true), None));
+        let first = crate::test_log::captured(|| signals.observe_show(true));
         assert!(first.contains("tray icon observed"), "{first}");
         assert!(first.contains("took=Some(true)"), "{first}");
-        assert!(first.contains("rect=None"), "{first}");
+        assert!(first.contains("held=Some(true)"), "{first}");
         let same = crate::test_log::captured(|| {
-            signals.observe(Some(true), None);
-            signals.observe(None, None);
+            signals.observe_show(true);
+            signals.observe_probe(true);
         });
         assert!(same.is_empty(), "{same}");
-        let rect = crate::test_log::captured(|| signals.observe(None, Some(false)));
-        assert!(rect.contains("took=Some(true)"), "{rect}");
-        assert!(rect.contains("rect=Some(false)"), "{rect}");
-        assert_eq!(rect.lines().count(), 1, "{rect}");
+        let refused = crate::test_log::captured(|| signals.observe_probe(false));
+        assert!(refused.contains("took=Some(true)"), "{refused}");
+        assert!(refused.contains("held=Some(false)"), "{refused}");
+        assert_eq!(refused.lines().count(), 1, "{refused}");
+        let mut fresh = Signals::default();
+        let failed = crate::test_log::captured(|| fresh.observe_show(false));
+        assert!(failed.contains("took=Some(false)"), "{failed}");
+        assert!(failed.contains("held=Some(false)"), "{failed}");
+    }
+
+    /// `show` and `refresh` feed the signals, and `refresh` probes with the
+    /// tooltip rather than the icon's rectangle. Read from the source
+    /// before the test module, by lines, with either line ending; the
+    /// needles are assembled with `concat!` so this test's own text does
+    /// not count.
+    #[test]
+    fn show_and_refresh_feed_the_signals() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("windows.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let end = lines
+                .iter()
+                .position(|l| *l == concat!("#[cfg(", "test)]"))
+                .unwrap_or(lines.len());
+            let lines = &lines[..end];
+            let body = |head: &str| -> String {
+                let impl_line = concat!("impl TrayHandle for ", "WinTray {");
+                let Some(from) = lines.iter().position(|l| *l == impl_line) else {
+                    panic!("windows.rs has no line `{impl_line}`");
+                };
+                let Some(start) = lines[from..].iter().position(|l| l.starts_with(head)) else {
+                    panic!("the impl has no line starting with `{head}`");
+                };
+                let start = from + start;
+                let Some(length) = lines[start..].iter().position(|l| *l == "    }") else {
+                    panic!("`{head}` has no line that is exactly four spaces and `}}`");
+                };
+                lines[start..start + length].join("\n")
+            };
+            let refresh = body(concat!("    fn ", "refresh("));
+            assert!(refresh.contains(concat!("set_tooltip", "(")), "{refresh}");
+            assert!(
+                refresh.contains(concat!("set_tooltip", "(Some(text)).is_ok()")),
+                "{refresh}"
+            );
+            assert!(refresh.contains(concat!("observe_probe", "(")), "{refresh}");
+            assert!(!refresh.contains(concat!("rect", "(")), "{refresh}");
+            let show = body(concat!("    fn ", "show("));
+            assert!(show.contains(concat!("observe_show", "(took)")), "{show}");
+            let presence = body(concat!("    fn ", "presence("));
+            assert!(
+                presence.contains(concat!("signals", ".presence()")),
+                "{presence}"
+            );
+        }
     }
 
     /// The real call, twice (the first reply was freed and a second one is

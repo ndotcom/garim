@@ -920,7 +920,7 @@ mod tests {
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.
         ("platform/windows.rs", "took=?next.took", 1),
-        ("platform/windows.rs", "rect=?next.rect", 1),
+        ("platform/windows.rs", "held=?next.held", 1),
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
