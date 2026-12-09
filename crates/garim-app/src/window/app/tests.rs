@@ -12807,6 +12807,44 @@ fn a_driver_gone_raises_no_refusal_row() {
     assert!(seen.iter().all(|b| *b == covered), "{seen:?}");
 }
 
+/// Guards the fact against a send error read as a refusal: a failed
+/// hand-off (`Retry`, as a present driver's) makes the output send the
+/// neutral frame, whose row is "preparing", and it ends a run of
+/// refusals, so the refusal row ("not connected") is never read, however
+/// long the errors last. In the second half the switch is set before room
+/// returns, so every hand-off after the refusals fails and none is taken.
+/// The pass in which the first error happens still reads covered: its
+/// preview was offered before the hand-off.
+#[test]
+fn send_errors_read_preparing_never_not_connected() {
+    let mut run = one_face_run(ReaderCount::Unknown);
+    let mut time = Stepped::new();
+    time.until_covered(&mut run);
+    let covered = label(&run, BADGE_COVERED);
+    let preparing = label(&run, "state-badge-preparing");
+    let failed = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::Retry,
+    };
+    run.fake_driver().set_send_fails(Some(failed));
+    // 3 s of errors: past the 2 s bound of the refusal row.
+    let seen = badges(&mut run, &mut time, 10);
+    assert_eq!(seen[0], covered, "{seen:?}");
+    assert!(seen[1..].iter().all(|b| *b == preparing), "{seen:?}");
+    run.fake_driver().set_send_fails(None);
+    time.until_covered(&mut run);
+    run.refuse_frames();
+    // 0.9 s of refusals: under the bound.
+    let seen = badges(&mut run, &mut time, 3);
+    assert!(seen.iter().all(|b| *b == covered), "{seen:?}");
+    run.fake_driver().set_send_fails(Some(failed));
+    run.take_frames();
+    // To 3.0 s after the first refusal.
+    let seen = badges(&mut run, &mut time, 8);
+    assert_eq!(seen[0], covered, "{seen:?}");
+    assert!(seen[1..].iter().all(|b| *b == preparing), "{seen:?}");
+}
+
 #[test]
 fn refusals_read_not_connected_after_two_seconds_and_covered_again_on_the_first_frame_taken() {
     let mut run = one_face_run(ReaderCount::Unknown);

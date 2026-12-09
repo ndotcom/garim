@@ -4509,3 +4509,777 @@ fn no_product_line_looks_up_a_name() -> Result<(), Box<dyn std::error::Error>> {
     assert!(found.is_empty(), "a name lookup in product code: {found:?}");
     Ok(())
 }
+
+// The weekly run of Setup's rule for Microsoft's C++ runtime package
+// (`runtime-rule.yml`): a monitor of a file Microsoft serves, not a check of
+// a change, so it gates nothing; these tests pin what it runs, so that a
+// green run means the rule accepted the package the address serves today.
+
+const RUNTIME_RULE: &str = ".github/workflows/runtime-rule.yml";
+
+/// The schedule: weekly, off the hour.
+const RUNTIME_RULE_CRON: &str = "- cron: '17 5 * * 1'";
+
+/// The pull requests the workflow runs on: those that touch the rule, the
+/// scripts that run it, ONNX Runtime's fetch, or the workflow.
+const RUNTIME_RULE_PATHS: [&str; 4] = [
+    "platform/windows/installer/**",
+    "platform/windows/scripts/**",
+    "scripts/fetch_onnxruntime.py",
+    ".github/workflows/runtime-rule.yml",
+];
+
+/// The matrix rows, compared without whitespace: one per architecture.
+const RUNTIME_RULE_ROWS: [&str; 2] = [
+    "- { os: windows-latest, arch: x64, rid: win-x64 }",
+    "- { os: windows-11-arm, arch: arm64, rid: win-arm64 }",
+];
+
+/// The job's steps: a step's name, or its action without the version.
+const RUNTIME_RULE_STEPS: [&str; 8] = [
+    "uses: actions/checkout@",
+    "uses: actions/setup-python@",
+    "uses: actions/cache@",
+    "name: fetch ONNX Runtime",
+    "name: the address",
+    "name: download Microsoft's package",
+    "name: Setup's rule on that package",
+    "name: Setup's logs",
+];
+
+/// Lines the address step holds: the mode's output captured as an array
+/// (a one-line output would otherwise be a string, whose `-match` is a
+/// boolean), exactly one line matching the anchored pattern, and the
+/// output written from that line's match, not from a literal.
+const RUNTIME_ADDRESS_LINES: [&str; 7] = [
+    r#"$out = @(pwsh -NoProfile -NonInteractive -File scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeAddress 2>&1 | ForEach-Object { "$_" })"#,
+    "$exit = $LASTEXITCODE",
+    r"$pattern = '^garim-runtime-address: (https://aka\.ms/\S+)$'",
+    r"$found = @($out | Where-Object { $_ -match $pattern })",
+    r#"if ($exit -ne 0 -or $found.Count -ne 1) { Write-Output "the address: the mode exited $exit and printed $($found.Count) address lines, not one"; exit 1 }"#,
+    "$null = $found[0] -match $pattern",
+    r#"Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "address=$($Matches[1])""#,
+];
+
+/// Lines the download step holds: one message prefix for every failure,
+/// the address from the address step, the file the rule step reads, the
+/// dead short link and the file's first two bytes.
+const RUNTIME_DOWNLOAD_LINES: [&str; 6] = [
+    r#"function Fail([string]$Why) { Write-Output "could not download Microsoft's package: $Why"; exit 1 }"#,
+    "curl.exe --version",
+    r#"$answer = curl.exe --silent --show-error --location --max-time 90 --output "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" --write-out '%{http_code} %{url_effective}' $env:ADDRESS"#,
+    r#"if ($finalHost -eq 'www.bing.com') { Fail "the short link leads to a search page, so it does not exist: $final" }"#,
+    r#"if ($head.Count -lt 2 -or $head[0] -ne 0x4D -or $head[1] -ne 0x5A) { Fail 'the file does not start with MZ, so it is not a Windows program' }"#,
+    r#"$item = Get-Item -LiteralPath "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" -ErrorAction SilentlyContinue"#,
+];
+
+/// The download step's `env:`.
+const RUNTIME_DOWNLOAD_ENV: &str = "ADDRESS: ${{ steps.address.outputs.address }}";
+
+/// The rule step's whole body. It passes only when the mode exits 0 and
+/// printed the rule's acceptance, the control's refusal by the signer's
+/// name and the minimum read from ONNX Runtime (the patterns are
+/// `installer.tests.ps1`'s own; the rule's lines are printed indented).
+const RUNTIME_RULE_BODY: &str = r#"if (-not $env:GARIM_INSTALLER_ORT_DIR) { Write-Output 'runtime-rule: did not run (no ONNX Runtime directory)'; exit 1 }
+$ErrorActionPreference = 'Continue'
+$out = @(pwsh -NoProfile -NonInteractive -File scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeRule -RuntimePackage "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" 2>&1 | ForEach-Object { "$_" })
+$exit = $LASTEXITCODE
+$out
+$ran = @($out -match '^\s+garim-runtime-(copy|signature|identity): ').Count -gt 0
+$accepted = @($out -match 'garim-runtime-identity: ok$').Count -gt 0
+$control = @($out -match 'garim-runtime-signature: not-microsoft \(the signer is not Microsoft Corporation\)$').Count -gt 0
+$minimum = @($out -match 'runtime minimum: \d+\.\d+ \(onnxruntime\.dll in ').Count -gt 0
+if ($exit -eq 0 -and $accepted -and $control -and $minimum) { Write-Output 'runtime-rule: accepted'; exit 0 }
+if ($ran) { Write-Output 'runtime-rule: refused' } else { Write-Output 'runtime-rule: did not run' }
+exit 1"#;
+
+/// The workflow, as LF text ending in a newline.
+fn runtime_rule_text() -> Result<String, Box<dyn std::error::Error>> {
+    let lines = repo_lines(RUNTIME_RULE).map_err(|e| format!("cannot read {RUNTIME_RULE}: {e}"))?;
+    Ok(lines.join("\n") + "\n")
+}
+
+/// The trimmed code lines of `block`, its first line excluded.
+fn code_lines<'a>(block: &[&'a str]) -> Vec<&'a str> {
+    block[1..]
+        .iter()
+        .filter(|l| is_code(l))
+        .map(|l| code_of(l))
+        .collect()
+}
+
+/// The top-level block whose first line is `key`.
+fn top_block<'b, 'a>(lines: &'b [&'a str], key: &str) -> Option<&'b [&'a str]> {
+    blocks_at(lines, 0)
+        .into_iter()
+        .find(|b| code_of(b[0]) == key)
+}
+
+/// The paths of `on: pull_request: paths:`, as written after `- `.
+fn runtime_rule_paths<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    top_block(lines, "on:")
+        .and_then(|on| child(on, 2, "pull_request:"))
+        .and_then(|pr| child(pr, 4, "paths:"))
+        .map_or_else(Vec::new, |p| {
+            code_lines(p)
+                .into_iter()
+                .map(|l| l.strip_prefix("- ").unwrap_or(l))
+                .collect()
+        })
+}
+
+/// The one job of `runtime-rule.yml`, or why there is not exactly one.
+fn runtime_rule_job<'b, 'a>(lines: &'b [&'a str]) -> Result<(usize, &'b [&'a str]), String> {
+    match workflow_jobs(lines)[..] {
+        [(at, job)] if job_key(job) == "runtime-rule" => Ok((at, job)),
+        ref jobs => Err(format!(
+            "the jobs are {:?}, not [\"runtime-rule\"]",
+            jobs.iter().map(|(_, j)| job_key(j)).collect::<Vec<_>>()
+        )),
+    }
+}
+
+/// The step `name: <name>` of the job.
+fn named_step<'b, 'a>(steps: &[&'b [&'a str]], name: &str) -> Option<&'b [&'a str]> {
+    let key = format!("name: {name}");
+    steps
+        .iter()
+        .copied()
+        .find(|s| step_keys(s).contains(&key.as_str()))
+}
+
+/// The body of a step's `run: |` block, without its indentation and as
+/// written (a `#` in it is the script's, not a YAML comment); `None` when
+/// the step has no such block.
+fn run_body(step: &[&str]) -> Option<Vec<String>> {
+    let key_indent = indent(step[0]) + 2;
+    let at = step.iter().position(|l| {
+        indent(l) == key_indent && l.trim_end() == format!("{}run: |", " ".repeat(key_indent))
+    })?;
+    let mut body: Vec<&str> = step[at + 1..]
+        .iter()
+        .take_while(|l| l.trim().is_empty() || indent(l) > key_indent)
+        .copied()
+        .collect();
+    while body.last().is_some_and(|l| l.trim().is_empty()) {
+        body.pop();
+    }
+    let depth = body
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| indent(l))
+        .min()
+        .unwrap_or(0);
+    Some(
+        body.iter()
+            .map(|l| l.get(depth..).unwrap_or_default().trim_end().to_owned())
+            .collect(),
+    )
+}
+
+/// What is wrong with the workflow's triggers: other than the weekly
+/// schedule, `workflow_dispatch` with nothing under it, and pull requests
+/// filtered by exactly [`RUNTIME_RULE_PATHS`] and nothing else.
+fn runtime_rule_trigger_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some(on) = top_block(&lines, "on:") else {
+        return vec!["the workflow has no `on:` block".to_owned()];
+    };
+    let mut problems = Vec::new();
+    let triggers = keys_at(on, 2);
+    if triggers != ["schedule:", "workflow_dispatch:", "pull_request:"] {
+        problems.push(format!(
+            "the triggers are {triggers:?}, not schedule, workflow_dispatch and pull_request"
+        ));
+    }
+    let schedule = child(on, 2, "schedule:").map_or_else(Vec::new, code_lines);
+    if schedule != [RUNTIME_RULE_CRON] {
+        problems.push(format!(
+            "the schedule is {schedule:?}, not [{RUNTIME_RULE_CRON:?}]"
+        ));
+    }
+    let dispatch = child(on, 2, "workflow_dispatch:").map_or_else(Vec::new, code_lines);
+    if !dispatch.is_empty() {
+        problems.push(format!("workflow_dispatch has {dispatch:?}"));
+    }
+    let filters = child(on, 2, "pull_request:").map_or_else(Vec::new, |pr| keys_at(pr, 4));
+    if filters != ["paths:"] {
+        problems.push(format!("pull_request has {filters:?}, not [\"paths:\"]"));
+    }
+    let paths = runtime_rule_paths(&lines);
+    if paths != RUNTIME_RULE_PATHS {
+        problems.push(format!(
+            "the paths are {paths:?}, not {RUNTIME_RULE_PATHS:?}"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn the_runtime_rule_triggers_are_exactly_these() -> Result<(), Box<dyn std::error::Error>> {
+    let real = runtime_rule_text()?;
+    let cron = format!("    {RUNTIME_RULE_CRON}\n");
+    let pr = "  pull_request:\n";
+    let dispatch = "  workflow_dispatch:\n";
+    let failing = [
+        (
+            real.replace("'17 5 * * 1'", "'0 0 31 2 *'"),
+            "the schedule is",
+        ),
+        (
+            real.replace(&cron, &format!("{cron}    - cron: '0 6 * * 1'\n")),
+            "the schedule is",
+        ),
+        (
+            real.replace(pr, &format!("{pr}    branches: [main]\n")),
+            "pull_request has",
+        ),
+        (
+            real.replace(pr, &format!("{pr}    types: [opened]\n")),
+            "pull_request has",
+        ),
+        (
+            real.replace(pr, &format!("{pr}    paths-ignore:\n      - docs/**\n")),
+            "pull_request has",
+        ),
+        (
+            real.replace("    paths:\n", "    paths:\n      - '**'\n"),
+            "the paths are",
+        ),
+        (
+            real.replace(dispatch, &format!("  push:\n{dispatch}")),
+            "the triggers are",
+        ),
+        (
+            real.replace(
+                dispatch,
+                &format!("  workflow_run:\n    workflows: [CI]\n{dispatch}"),
+            ),
+            "the triggers are",
+        ),
+        (
+            real.replace(pr, "  pull_request_target:\n"),
+            "the triggers are",
+        ),
+        (
+            real.replace(dispatch, "  workflow_dispatch:\n    inputs:\n      x:\n"),
+            "workflow_dispatch has",
+        ),
+    ];
+    assert_cases(
+        runtime_rule_trigger_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// What is wrong with the workflow's jobs: not one job `runtime-rule`
+/// whose strategy is `fail-fast: false` and a matrix of exactly
+/// [`RUNTIME_RULE_ROWS`] under `include:` and nothing else.
+fn runtime_rule_job_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (at, job) = match runtime_rule_job(&lines) {
+        Ok(found) => found,
+        Err(problem) => return vec![problem],
+    };
+    let mut problems = Vec::new();
+    let strategy = child(job, at + 2, "strategy:");
+    let keys = strategy.map_or_else(Vec::new, |s| keys_at(s, at + 4));
+    if keys != ["fail-fast: false", "matrix:"] {
+        problems.push(format!(
+            "the strategy is {keys:?}, not fail-fast: false and a matrix"
+        ));
+    }
+    let matrix = strategy.and_then(|s| child(s, at + 4, "matrix:"));
+    let keys = matrix.map_or_else(Vec::new, |m| keys_at(m, at + 6));
+    if keys != ["include:"] {
+        problems.push(format!("the matrix has {keys:?}, not [\"include:\"]"));
+    }
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let rows: Vec<String> = matrix
+        .and_then(|m| child(m, at + 6, "include:"))
+        .map_or_else(Vec::new, |i| {
+            code_lines(i).into_iter().map(squeeze).collect()
+        });
+    if rows != RUNTIME_RULE_ROWS.map(squeeze) {
+        problems.push(format!(
+            "the matrix rows are {rows:?}, not {RUNTIME_RULE_ROWS:?}"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn the_runtime_rule_workflow_has_one_job_on_both_architectures()
+-> Result<(), Box<dyn std::error::Error>> {
+    let real = runtime_rule_text()?;
+    let arm = "          - { os: windows-11-arm, arch: arm64, rid: win-arm64 }\n";
+    let rows = "the matrix rows are";
+    let failing = [
+        (
+            format!("{real}  second:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"),
+            "the jobs are",
+        ),
+        (
+            real.replace(
+                arm,
+                &format!("{arm}          - {{ os: windows-2022, arch: x64, rid: win-x64 }}\n"),
+            ),
+            rows,
+        ),
+        (real.replace(arm, ""), rows),
+        (
+            real.replace(
+                "        include:\n",
+                "        exclude:\n          - os: windows-11-arm\n        include:\n",
+            ),
+            "the matrix has",
+        ),
+        (
+            real.replace("      fail-fast: false\n", ""),
+            "the strategy is",
+        ),
+    ];
+    assert_cases(
+        runtime_rule_job_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// Whether a key can skip a step or a job, its name quoted or not (YAML
+/// reads `'if':` as `if:`).
+fn runtime_rule_skips(key: &str) -> bool {
+    skips(&key.replace(['\'', '"'], ""))
+}
+
+/// What could skip a step of the job, let it fail unseen or run it
+/// elsewhere than designed: a top-level `defaults:`; a job-level `if:` or
+/// `continue-on-error:`; job `defaults:` other than `pwsh` in
+/// `platform/windows`; a step's `if:` or `continue-on-error:` other than
+/// the upload's `if: failure()`; a step's `shell:` other than the fetch
+/// step's `shell: bash`; a step's `working-directory:` other than the
+/// fetch step's workspace; a checkout with anything but its `uses:` (a
+/// `ref:` would check out other code than the run's).
+fn runtime_rule_skip_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    if top_block(&lines, "defaults:").is_some() {
+        problems.push("the workflow has a top-level `defaults:`".to_owned());
+    }
+    let (at, job) = match runtime_rule_job(&lines) {
+        Ok(found) => found,
+        Err(problem) => return vec![problem],
+    };
+    for key in keys_at(job, at + 2)
+        .into_iter()
+        .filter(|k| runtime_rule_skips(k))
+    {
+        problems.push(format!("the job has `{key}`"));
+    }
+    let defaults = child(job, at + 2, "defaults:").map_or_else(Vec::new, code_lines);
+    if defaults != ["run:", "shell: pwsh", "working-directory: platform/windows"] {
+        problems.push(format!("the job's defaults are {defaults:?}"));
+    }
+    for step in job_steps(job, at) {
+        let keys = step_keys(step);
+        let upload = uses(step, "actions/upload-artifact");
+        let fetch = keys.contains(&"name: fetch ONNX Runtime");
+        if uses(step, "actions/checkout") && keys.len() != 1 {
+            problems.push(format!(
+                "the checkout step's keys are {keys:?}, not its `uses:` alone"
+            ));
+        }
+        for key in keys {
+            let allowed = (upload && key == "if: failure()")
+                || (fetch && key == "shell: bash")
+                || (fetch && key == "working-directory: ${{ github.workspace }}");
+            let watched = runtime_rule_skips(key)
+                || key.starts_with("shell:")
+                || key.starts_with("working-directory:");
+            if watched && !allowed {
+                problems.push(format!("the step `{}` has `{key}`", code_of(step[0])));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_runtime_rule_job_skips_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let real = runtime_rule_text()?;
+    let job = "    timeout-minutes: 30\n";
+    let rule = "      - name: Setup's rule on that package\n";
+    let shell = "        shell: pwsh -command \". '{0}'; exit 0\"\n";
+    let failing = [
+        (
+            real.replace(job, &format!("{job}    if: false\n")),
+            "the job has `if: false`",
+        ),
+        (
+            real.replace(job, &format!("{job}    continue-on-error: true\n")),
+            "the job has `continue-on-error: true`",
+        ),
+        (
+            real.replace(rule, &format!("{rule}        if: false\n")),
+            "has `if: false`",
+        ),
+        (
+            real.replace(rule, &format!("{rule}        continue-on-error: true\n")),
+            "has `continue-on-error: true`",
+        ),
+        (
+            real.replace(rule, &format!("{rule}{shell}")),
+            "has `shell: pwsh -command",
+        ),
+        (
+            real.replace(rule, &format!("{rule}        shell: bash\n")),
+            "has `shell: bash`",
+        ),
+        (
+            real.replace("        if: failure()\n", "        if: always()\n"),
+            "has `if: always()`",
+        ),
+        (
+            real.replace(
+                "        shell: pwsh\n",
+                "        shell: pwsh -command \". '{0}'; exit 0\"\n",
+            ),
+            "the job's defaults are",
+        ),
+        (
+            real.replace("jobs:\n", "defaults:\n  run:\n    shell: bash\njobs:\n"),
+            "a top-level `defaults:`",
+        ),
+        (
+            real.replace(rule, &format!("{rule}        'if': false\n")),
+            "has `'if': false`",
+        ),
+        (
+            real.replace(
+                rule,
+                &format!("{rule}        \"continue-on-error\": true\n"),
+            ),
+            "has `\"continue-on-error\": true`",
+        ),
+        (
+            real.replace(
+                "      - uses: actions/checkout@v7\n",
+                "      - uses: actions/checkout@v7\n        with:\n          ref: v0.1.0\n",
+            ),
+            "the checkout step's keys are",
+        ),
+        (
+            real.replace(rule, &format!("{rule}        working-directory: /tmp\n")),
+            "has `working-directory: /tmp`",
+        ),
+    ];
+    assert_cases(
+        runtime_rule_skip_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// A step's name, or its action without the version.
+fn step_identity(step: &[&str]) -> String {
+    let keys = step_keys(step);
+    let name = keys.iter().find(|k| k.starts_with("name: "));
+    match (name, keys.iter().find(|k| k.starts_with("uses: "))) {
+        (Some(name), _) => (*name).to_owned(),
+        (None, Some(action)) => action
+            .find('@')
+            .map_or(*action, |p| &action[..=p])
+            .to_owned(),
+        (None, None) => code_of(step[0]).to_owned(),
+    }
+}
+
+/// Which of `lines` the trimmed `body` lacks, each as a problem of `step`.
+fn missing_lines(step: &str, body: &[String], lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| !body.iter().any(|b| b.trim() == **l))
+        .map(|l| format!("the step `{step}` lacks the line `{l}`"))
+        .collect()
+}
+
+/// What is wrong with the job's steps: not exactly [`RUNTIME_RULE_STEPS`]
+/// in that order; an address step without `id: address` or one of
+/// [`RUNTIME_ADDRESS_LINES`]; a download step whose `env:` is not
+/// [`RUNTIME_DOWNLOAD_ENV`] alone or that lacks one of
+/// [`RUNTIME_DOWNLOAD_LINES`].
+fn runtime_rule_order_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (at, job) = match runtime_rule_job(&lines) {
+        Ok(found) => found,
+        Err(problem) => return vec![problem],
+    };
+    let steps = job_steps(job, at);
+    let mut problems = Vec::new();
+    let found: Vec<String> = steps.iter().map(|s| step_identity(s)).collect();
+    if found != RUNTIME_RULE_STEPS {
+        problems.push(format!(
+            "the steps are {found:?}, not {RUNTIME_RULE_STEPS:?}"
+        ));
+    }
+    match named_step(&steps, "the address") {
+        Some(step) => {
+            if !step_keys(step).contains(&"id: address") {
+                problems.push("the address step has no `id: address`".to_owned());
+            }
+            let body = run_body(step).unwrap_or_default();
+            problems.extend(missing_lines("the address", &body, &RUNTIME_ADDRESS_LINES));
+        }
+        None => problems.push("no step `the address`".to_owned()),
+    }
+    match named_step(&steps, "download Microsoft's package") {
+        Some(step) => {
+            let env = child(step, indent(step[0]) + 2, "env:").map_or_else(Vec::new, code_lines);
+            if env != [RUNTIME_DOWNLOAD_ENV] {
+                problems.push(format!(
+                    "the download's env is {env:?}, not [{RUNTIME_DOWNLOAD_ENV:?}]"
+                ));
+            }
+            let body = run_body(step).unwrap_or_default();
+            problems.extend(missing_lines("download", &body, &RUNTIME_DOWNLOAD_LINES));
+        }
+        None => problems.push("no step `download Microsoft's package`".to_owned()),
+    }
+    problems
+}
+
+#[test]
+fn the_runtime_rule_steps_are_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    let real = runtime_rule_text()?;
+    let start = real
+        .find("      - name: download Microsoft's package\n")
+        .ok_or("no download step")?;
+    let end = real
+        .find("      - name: Setup's rule on that package\n")
+        .ok_or("no rule step")?;
+    let download = &real[start..end];
+    let swapped = real.replace(download, "").replace(
+        "      - name: the address\n",
+        &format!("{download}      - name: the address\n"),
+    );
+    let between = real.replace(
+        "      - name: Setup's rule on that package\n",
+        "      - name: something else\n        run: Write-Output x\n      - name: Setup's rule on that package\n",
+    );
+    let without = |line: &str| {
+        real.lines()
+            .filter(|l| l.trim() != line)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    };
+    let steps = "the steps are";
+    let lacks = "lacks the line";
+    let failing = [
+        (swapped, steps),
+        (between, steps),
+        (without(RUNTIME_DOWNLOAD_LINES[3]), lacks),
+        (without(RUNTIME_DOWNLOAD_LINES[4]), lacks),
+        (without(RUNTIME_DOWNLOAD_LINES[0]), lacks),
+        (
+            real.replace(
+                "--write-out '%{http_code} %{url_effective}' $env:ADDRESS",
+                "--write-out '%{http_code} %{url_effective}' https://aka.ms/vc14/vc_redist.x64.exe",
+            ),
+            lacks,
+        ),
+        (
+            real.replace(
+                r#"--output "$env:RUNNER_TEMP\vc_redist.${{ matrix.arch }}.exe" --write-out"#,
+                r#"--output "$env:RUNNER_TEMP\other.exe" --write-out"#,
+            ),
+            lacks,
+        ),
+        (
+            real.replace(
+                RUNTIME_DOWNLOAD_ENV,
+                "ADDRESS: https://aka.ms/vc14/vc_redist.x64.exe",
+            ),
+            "the download's env is",
+        ),
+        (
+            real.replace(
+                RUNTIME_ADDRESS_LINES[0],
+                &RUNTIME_ADDRESS_LINES[0].replacen("@(", "(", 1),
+            ),
+            lacks,
+        ),
+        (
+            real.replace(RUNTIME_ADDRESS_LINES[2], "$found = $out -match $pattern"),
+            lacks,
+        ),
+        (
+            real.replace("        id: address\n", ""),
+            "no `id: address`",
+        ),
+        (
+            real.replace(
+                r#"-Value "address=$($Matches[1])""#,
+                r#"-Value "address=https://aka.ms/x""#,
+            ),
+            lacks,
+        ),
+    ];
+    assert_cases(
+        runtime_rule_order_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// What is wrong with the rule step: missing, with an `env:`, without
+/// `timeout-minutes: 15` (two Setup runs of 5 minutes and a compile), or a
+/// body other than [`RUNTIME_RULE_BODY`].
+fn runtime_rule_body_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (at, job) = match runtime_rule_job(&lines) {
+        Ok(found) => found,
+        Err(problem) => return vec![problem],
+    };
+    let steps = job_steps(job, at);
+    let Some(step) = named_step(&steps, "Setup's rule on that package") else {
+        return vec!["no step `Setup's rule on that package`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    if step_keys(step).iter().any(|k| k.starts_with("env:")) {
+        problems.push("the rule step has an `env:`".to_owned());
+    }
+    if !step_keys(step).contains(&"timeout-minutes: 15") {
+        problems.push("the rule step has no `timeout-minutes: 15`".to_owned());
+    }
+    let body = run_body(step).map(|b| b.join("\n"));
+    if body.as_deref() != Some(RUNTIME_RULE_BODY) {
+        problems.push(format!(
+            "the rule step's body is {body:?}, not the designed one"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn the_runtime_rule_step_body_is_exact() -> Result<(), Box<dyn std::error::Error>> {
+    let real = runtime_rule_text()?;
+    let body = "the rule step's body is";
+    let last = "          exit 1\n";
+    let failing = [
+        (real.replace(last, &format!("{last}          exit 0\n")), body),
+        (
+            real.replace("if ($exit -eq 0 -and", "if ($exit -ne 1 -and"),
+            body,
+        ),
+        (
+            real.lines()
+                .filter(|l| !l.contains("$minimum = @("))
+                .map(|l| format!("{l}\n"))
+                .collect(),
+            body,
+        ),
+        (
+            real.replace(
+                r#"2>&1 | ForEach-Object { "$_" })
+          $exit"#,
+                r#"2>&1 | ForEach-Object { "$_" } | Out-Null)
+          $exit"#,
+            ),
+            body,
+        ),
+        (
+            real.replace(
+                r#"$out = @(pwsh -NoProfile -NonInteractive -File scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeRule"#,
+                r#"$out = (pwsh -NoProfile -NonInteractive -File scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only RuntimeRule"#,
+            ),
+            body,
+        ),
+        (
+            real.replace(
+                "      - name: Setup's rule on that package\n",
+                "      - name: Setup's rule on that package\n        env:\n          GARIM_INSTALLER_ORT_DIR: x\n",
+            ),
+            "the rule step has an `env:`",
+        ),
+    ];
+    assert_cases(
+        runtime_rule_body_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
+
+/// What is wrong with the pull-request filter's paths: none; a glob other
+/// than a trailing `/**`; a path, or the directory before `/**`, that is
+/// not in the repository (a filter that names nothing never runs).
+fn runtime_rule_path_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let paths = runtime_rule_paths(&lines);
+    if paths.is_empty() {
+        return vec!["the pull-request filter names no path".to_owned()];
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut problems = Vec::new();
+    for path in paths {
+        let (plain, dir) = match path.strip_suffix("/**") {
+            Some(dir) => (dir, true),
+            None => (path, false),
+        };
+        if plain.contains(['*', '?', '[', '!']) {
+            problems.push(format!(
+                "the path `{path}` has a glob other than a trailing `/**`"
+            ));
+        } else if (dir && !root.join(plain).is_dir()) || (!dir && !root.join(plain).is_file()) {
+            problems.push(format!("the path `{path}` is not in the repository"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_runtime_rule_paths_exist() -> Result<(), Box<dyn std::error::Error>> {
+    let real = runtime_rule_text()?;
+    let absent = "is not in the repository";
+    let failing = [
+        (
+            real.replace("scripts/fetch_onnxruntime.py", "scripts/fetch_onnx.py"),
+            absent,
+        ),
+        (
+            real.replace(
+                "platform/windows/installer/**",
+                "platform/windows/install/**",
+            ),
+            absent,
+        ),
+        (
+            real.replace("platform/windows/scripts/**", "platform/*/scripts/**"),
+            "has a glob other than",
+        ),
+        (
+            real.replace(
+                "    paths:\n",
+                "    paths:\n      - platform/windows/installer/garim.iss/**\n",
+            ),
+            absent,
+        ),
+    ];
+    assert_cases(
+        runtime_rule_path_problems,
+        std::slice::from_ref(&real),
+        &failing,
+    );
+    Ok(())
+}
