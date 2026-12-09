@@ -7,10 +7,44 @@
 # api-ms-win-crt), since the DLL loads into other applications' processes.
 # The Arm64X image must say ARM64X in its headers; every DLL must carry
 # control-flow guard, dynamic base and NX, and the x64 DLL CET
-# compatibility. Exit 1 on any failure,
-# 2 when no DLL was found.
+# compatibility. Every DLL that ships (x86, x64, Arm64X) must state
+# Garim's identity and version in its version resource; the ARM64 tree's
+# DLL, only the native half of the Arm64X image, states none. Exit 1 on
+# any failure, 2 when no DLL was found.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+# package.ps1's functions, in a module of their own so that its parameters
+# and variables stay out of this script; Get-WorkspaceVersion is used.
+Import-Module (New-Module -Name GarimPackage -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList (Join-Path $PSScriptRoot 'package.ps1')) -Force
+$workspace = Get-WorkspaceVersion ([IO.Path]::GetFullPath((Join-Path $root '..\..\Cargo.toml')))
+# The sign is built from its code point: this file is ASCII.
+$copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
+
+# What is wrong with $Dll's version resource, one line each. The ARM64
+# half ships nowhere and is given no resource. The Arm64X image takes one
+# resource, the ARM64EC tree's: its link shows that (a second would fail
+# it), and the strings checked here show that it is the right one.
+function Get-VersionProblems([IO.FileInfo]$Dll) {
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Dll.FullName)
+    if ($Dll.Name -eq 'garim-camera-arm64.dll') {
+        if ([string]$info.FileDescription -cne '') { "the ARM64 half describes itself as '$($info.FileDescription)'" }
+        return
+    }
+    $expected = [ordered]@{
+        CompanyName = 'Netwalk Studio'; FileDescription = 'Garim Camera'; ProductName = 'Garim'
+        InternalName = $Dll.BaseName; OriginalFilename = $Dll.Name; LegalCopyright = $copyright
+        FileVersion = $workspace; ProductVersion = $workspace
+    }
+    foreach ($name in $expected.Keys) {
+        $value = [string]$info.$name
+        if ($value -cne $expected[$name]) { "$name is '$value', not '$($expected[$name])'" }
+    }
+    $file = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+    if ($file -cne "$workspace.0") { "the file version is $file, not $workspace.0" }
+    $product = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
+    if ($product -cne "$workspace.0") { "the product version is $product, not $workspace.0" }
+}
+
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $dumpbin = @(& $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe')[0]
 if (-not $dumpbin) { throw 'dumpbin not found' }
@@ -44,6 +78,9 @@ foreach ($dll in $dlls) {
     foreach ($name in 'DllCanUnloadNow', 'DllGetClassObject', 'DllRegisterServer', 'DllUnregisterServer') {
         if ($exports -notcontains $name) { $problems += "missing export $name" }
     }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($dll.FullName)
+    Write-Output "  version: '$($info.FileDescription)' $($info.FileVersion) ($($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart))"
+    $problems += @(Get-VersionProblems $dll)
     if ($problems) {
         $failed = $true
         $problems | ForEach-Object { Write-Output "  FAILED: $_" }

@@ -132,6 +132,19 @@ function Read-TextLines([string]$Path) {
     return , @([IO.File]::ReadAllText($Path, $Utf8NoBom) -split '\r?\n')
 }
 
+# Garim's version: `version` in the [workspace.package] table of the
+# repository's Cargo.toml ($CargoToml). The scripts' one reader; the build
+# reads it with cmake\version.cmake, and the tests hold the two to the
+# same value.
+function Get-WorkspaceVersion([string]$CargoToml) {
+    $inPackage = $false
+    foreach ($line in [IO.File]::ReadAllLines($CargoToml)) {
+        if ($line -cmatch '^\[') { $inPackage = $line.Trim() -ceq '[workspace.package]'; continue }
+        if ($inPackage -and $line -cmatch '^version\s*=\s*"([^"]+)"') { return $Matches[1] }
+    }
+    throw "no version in [workspace.package] of $CargoToml"
+}
+
 # A path as given on the command line, made absolute against PowerShell's
 # current location (which [IO.File] does not follow), so that cmdlets and
 # .NET calls mean the same file.

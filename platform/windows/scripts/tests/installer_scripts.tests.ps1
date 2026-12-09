@@ -5,7 +5,10 @@
 # fake repository, the copy and the list of installed files, the fluent
 # reader, the import rules, the required runtime version, the version, tag
 # and output names, the PE header reader and the CLSID reader; check_install.ps1's
-# comparisons on fake listings; and the text of installer\garim.iss. Written for Windows PowerShell
+# comparisons on fake listings; the text of installer\garim.iss; the filters'
+# version resource template and how CMakeLists.txt uses it; and, with cmake
+# from PATH (required when CI is set), that cmake\version.cmake reads the
+# workspace version as package.ps1 does. Written for Windows PowerShell
 # 5.1 and PowerShell 7, from anywhere:
 #
 #   powershell.exe -NoProfile -File platform\windows\scripts\tests\installer_scripts.tests.ps1
@@ -953,6 +956,177 @@ Test-Case 'setup_file_version_is_the_version_in_four_numbers' {
     Assert-Equal ($first + 2) $second 'the second define follows #else'
     Assert-Equal '#define VersionInfoNumbers AppVersion + ".0"' $lines[$second] 'the release define'
     Assert-Equal '#endif' $lines[$second + 1] 'the line after the second define'
+}
+
+# The filters' version resource (src\garim-camera.rc.in, which CMake fills
+# in) and the build that gives it to them.
+$filterRcPath = Join-Path $repository 'platform\windows\src\garim-camera.rc.in'
+$cmakeListsPath = Join-Path $repository 'platform\windows\CMakeLists.txt'
+$versionCmakePath = Join-Path $repository 'platform\windows\cmake\version.cmake'
+
+# The text of the one VALUE "<Name>", "<text>" line of the template's text.
+function Get-RcValue([string[]]$Lines, [string]$Name) {
+    $found = @($Lines | ForEach-Object { [regex]::Match($_, "^\s*VALUE\s+""$Name""\s*,\s*""([^""]*)""\s*$") } |
+            Where-Object { $_.Success })
+    if ($found.Count -ne 1) { throw "garim-camera.rc.in: $($found.Count) VALUE lines for $Name" }
+    return $found[0].Groups[1].Value
+}
+
+# Throws unless the template's bytes are UTF-8 without a byte order mark,
+# switch the resource compiler to UTF-8 before the version block, describe a
+# DLL, carry the macOS bundle's copyright line (from the plist's text) and
+# describe the filter by the camera's name (from identity.h's text). The
+# resource compiler reads a script without a byte order mark in the
+# system's ANSI code page until #pragma code_page says otherwise, and the
+# copyright sign would come out as two other characters.
+function Assert-FilterResource([byte[]]$Bytes, [string]$PlistText, [string]$IdentityText) {
+    Assert-True (-not ($Bytes.Count -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)) 'garim-camera.rc.in starts with a byte order mark'
+    $lines = @((ConvertFrom-StrictUtf8 $Bytes 'garim-camera.rc.in') -split '\r?\n' | ForEach-Object { $_.Trim() })
+    $pragma = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -ceq '#pragma code_page(65001)') { $i } })
+    $block = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -cmatch '^VS_VERSION_INFO\s+VERSIONINFO$') { $i } })
+    Assert-Equal 1 $pragma.Count '#pragma code_page(65001) lines'
+    Assert-Equal 1 $block.Count 'VERSIONINFO lines'
+    Assert-True ($pragma[0] -lt $block[0]) '#pragma code_page(65001) stands after the VERSIONINFO line'
+    Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^FILETYPE\s+VFT_DLL$' }).Count 'FILETYPE VFT_DLL lines'
+    # The version and the names are CMake's to fill in: a number written
+    # here would pass every other check while the workspace is at 0.0.0.
+    foreach ($field in 'FILEVERSION', 'PRODUCTVERSION') {
+        Assert-Equal 1 @($lines | Where-Object { $_ -ceq "$field @GARIM_VERSION_COMMAS@" }).Count "$field @GARIM_VERSION_COMMAS@ lines"
+    }
+    $filled = [ordered]@{
+        FileVersion = '@GARIM_VERSION_TEXT@'; ProductVersion = '@GARIM_VERSION_TEXT@'
+        InternalName = '@GARIM_FILTER_NAME@'; OriginalFilename = '@GARIM_FILTER_FILE@'
+    }
+    foreach ($name in $filled.Keys) { Assert-Equal $filled[$name] (Get-RcValue $lines $name) $name }
+    $copyright = 'Copyright ' + [char]0x00A9 + ' 2026 Netwalk Studio. GPL-3.0-or-later.'
+    $mac = Get-PlistCopyright $PlistText 'Info.plist.in'
+    Assert-True ($mac -ceq $copyright) "the copyright line differs: change garim-camera.rc.in's LegalCopyright in step with NSHumanReadableCopyright ('$mac')"
+    Assert-Equal $mac (Get-RcValue $lines 'LegalCopyright') 'LegalCopyright'
+    $name = @($IdentityText -split '\r?\n' | ForEach-Object { [regex]::Match($_, '^\s*inline constexpr wchar_t kFriendlyName\[\] = L"([^"]*)";\s*$') } |
+            Where-Object { $_.Success })
+    Assert-Equal 1 $name.Count 'kFriendlyName lines in identity.h'
+    Assert-Equal $name[0].Groups[1].Value (Get-RcValue $lines 'FileDescription') 'FileDescription'
+}
+
+Test-Case 'the_filters_version_resource_states_what_the_filter_is' {
+    $bytes = [IO.File]::ReadAllBytes($filterRcPath)
+    $plist = Join-Path $repository 'platform\macos\HostApp\Info.plist.in'
+    $plistText = ConvertFrom-StrictUtf8 ([IO.File]::ReadAllBytes($plist)) $plist
+    $identity = Join-Path $repository 'platform\windows\src\identity.h'
+    $identityText = ConvertFrom-StrictUtf8 ([IO.File]::ReadAllBytes($identity)) $identity
+    Assert-FilterResource $bytes $plistText $identityText
+    $text = ConvertFrom-StrictUtf8 $bytes 'garim-camera.rc.in'
+    $sign = [string][char]0x00A9
+    Assert-Equal 1 ($text.Length - $text.Replace($sign, '').Length) 'copyright signs in garim-camera.rc.in'
+
+    # Planted cases, on copies of the three texts.
+    $plain = $text.Replace($sign, '(c)')
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($plain) $plistText $identityText } 'LegalCopyright: expected'
+    $plistPlain = $plistText.Replace($sign, '(c)')
+    Assert-True ($plistPlain -cne $plistText) 'the planted (c) in the plist changed nothing'
+    Assert-Throws { Assert-FilterResource $bytes $plistPlain $identityText } 'the copyright line differs'
+    $otherName = $identityText.Replace('kFriendlyName[] = L"Garim Camera";', 'kFriendlyName[] = L"Garim Webcam";')
+    Assert-True ($otherName -cne $identityText) 'the planted camera name changed nothing'
+    Assert-Throws { Assert-FilterResource $bytes $plistText $otherName } 'FileDescription: expected'
+    $app = $text.Replace('VFT_DLL', 'VFT_APP')
+    Assert-True ($app -cne $text) 'the planted file type changed nothing'
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($app) $plistText $identityText } 'FILETYPE VFT_DLL lines'
+    $fixedText = $text.Replace('@GARIM_VERSION_TEXT@', '0.0.0')
+    Assert-True ($fixedText -cne $text) 'the planted text version changed nothing'
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($fixedText) $plistText $identityText } 'FileVersion: expected'
+    $fixedNumbers = $text.Replace('FILEVERSION @GARIM_VERSION_COMMAS@', 'FILEVERSION 0,0,0,0')
+    Assert-True ($fixedNumbers -cne $text) 'the planted file version numbers changed nothing'
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($fixedNumbers) $plistText $identityText } 'FILEVERSION @GARIM_VERSION_COMMAS@ lines'
+    $noPragma = $text.Replace('#pragma code_page(65001)', '')
+    Assert-True ($noPragma -cne $text) 'the planted removal of the pragma changed nothing'
+    $late = $noPragma.Replace('VS_VERSION_INFO VERSIONINFO', "VS_VERSION_INFO VERSIONINFO`n#pragma code_page(65001)")
+    Assert-True ($late -cne $noPragma) 'the planted late pragma changed nothing'
+    Assert-Throws { Assert-FilterResource $utf8.GetBytes($late) $plistText $identityText } 'stands after the VERSIONINFO line'
+    Assert-Throws { Assert-FilterResource ([byte[]]($bytes + [byte]0xFF)) $plistText $identityText } 'not valid UTF-8'
+    Assert-Throws { Assert-FilterResource ([byte[]](@([byte]0xEF, [byte]0xBB, [byte]0xBF) + $bytes)) $plistText $identityText } 'byte order mark'
+}
+
+Test-Case 'only_the_shipped_filters_are_given_the_version_resource' {
+    # The ARM64 tree's DLL is only the native half of the Arm64X image and
+    # ships nowhere; the Arm64X image is linked in the ARM64EC tree and
+    # carries that tree's resource. RC is enabled before the ARM64EC tree
+    # returns.
+    $lines = @(Read-SourceLines $cmakeListsPath | ForEach-Object { $_.Trim() })
+    $index = {
+        param([string]$Line)
+        $found = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -ceq $Line) { $i } })
+        Assert-Equal 1 $found.Count "lines '$Line' in CMakeLists.txt"
+        return $found[0]
+    }
+    $guard = & $index 'if(NOT BUILD_AS_ARM64X STREQUAL "ARM64")'
+    $end = & $index 'endif() # NOT BUILD_AS_ARM64X STREQUAL "ARM64"'
+    $configure = & $index 'configure_file(src/garim-camera.rc.in "${CMAKE_CURRENT_BINARY_DIR}/garim-camera.rc" @ONLY)'
+    $sources = & $index 'target_sources(garim-camera PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/garim-camera.rc")'
+    Assert-True ($guard -lt $configure -and $configure -lt $sources -and $sources -lt $end) 'the resource is configured and added inside the guard, in that order'
+    Assert-True ((& $index 'set(garim_suffix "arm64x")') -lt $guard) 'the guard follows the final file name'
+    $rc = & $index 'enable_language(RC)'
+    $library = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith('add_library(garim-camera SHARED ')) { $i } })
+    Assert-Equal 1 $library.Count 'add_library(garim-camera SHARED lines'
+    Assert-Equal ($library[0] - 1) $rc 'enable_language(RC) stands directly before add_library(garim-camera'
+    Assert-True ($rc -lt (& $index 'return() # the ARM64EC tree exists only for the Arm64X DLL')) 'enable_language(RC) stands before the ARM64EC tree returns'
+}
+
+# Runs cmake\version.cmake as a script on $Manifest. Its standard error (a
+# refusal's message) is dropped; the exit code is what is checked.
+function Invoke-VersionScript([string]$CMake, [string]$Manifest) {
+    $ErrorActionPreference = 'Continue'
+    $out = @(& $CMake "-DCARGO_TOML=$Manifest" -P $versionCmakePath 2>$null | ForEach-Object { "$_" })
+    return [pscustomobject]@{ Exit = $LASTEXITCODE; Output = ($out -join "`n") }
+}
+
+$cmakeOnPath = @(Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue)
+if ($cmakeOnPath.Count -eq 0 -and -not $env:CI) {
+    [Console]::Out.WriteLine('skip the_build_reads_the_workspace_version_as_the_scripts_do : cmake is not on PATH')
+} else {
+    Test-Case 'the_build_reads_the_workspace_version_as_the_scripts_do' {
+        Assert-True ($cmakeOnPath.Count -gt 0) 'cmake is not on PATH'
+        $cmake = $cmakeOnPath[0].Source
+        $manifest = Join-Path $repository 'Cargo.toml'
+        $run = Invoke-VersionScript $cmake $manifest
+        Assert-Equal 0 $run.Exit 'the exit code on the repository Cargo.toml'
+        Assert-Equal (Get-WorkspaceVersion $manifest) $run.Output 'the version CMake reads'
+
+        # Planted manifests, in a directory of $scratch (removed with it).
+        $dir = Join-Path $scratch 'cmake version'
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $planted = Join-Path $dir 'Cargo.toml'
+        # The manifest's lines, with CRLF line ends.
+        $writeLines = { param([string[]]$Lines) Write-TestFile $planted (($Lines -join "`r`n") + "`r`n") }
+        # Another table's version before the right one, another key before it.
+        $write = {
+            param([string]$Version)
+            & $writeLines @('[package]', 'version = "9.9.9"', '', '[workspace.package]', 'edition = "2024"',
+                "version = ""$Version""", 'license = "GPL-3.0-or-later"')
+        }
+        foreach ($good in '1.22.333', '0.0.65535') {
+            & $write $good
+            $run = Invoke-VersionScript $cmake $planted
+            Assert-Equal 0 $run.Exit "the exit code for $good"
+            Assert-Equal $good $run.Output "the version CMake reads for $good"
+            Assert-Equal $good (Get-WorkspaceVersion $planted) "the version the scripts read for $good"
+        }
+        foreach ($bad in '01.2.3', '1.2.65536', '1.2.3-rc.1', '1.2', '99999999999999999999.0.0') {
+            & $write $bad
+            $run = Invoke-VersionScript $cmake $planted
+            Assert-True ($run.Exit -ne 0) "CMake took the version $bad (exit $($run.Exit), output '$($run.Output)')"
+        }
+        # A version only in a later table is not the workspace's.
+        & $writeLines @('[workspace.package]', 'edition = "2024"', '', '[foo]', 'version = "2.0.0"')
+        $run = Invoke-VersionScript $cmake $planted
+        Assert-True ($run.Exit -ne 0) "CMake took [foo]'s version (exit $($run.Exit), output '$($run.Output)')"
+        Assert-Throws { Get-WorkspaceVersion $planted } 'no version in \[workspace.package\]'
+        # A later table's version does not replace the workspace's.
+        & $writeLines @('[workspace.package]', 'version = "1.2.3"', '', '[x]', 'version = "5.0.0"')
+        $run = Invoke-VersionScript $cmake $planted
+        Assert-Equal 0 $run.Exit 'the exit code with a later [x] version'
+        Assert-Equal '1.2.3' $run.Output 'the version CMake reads with a later [x] version'
+        Assert-Equal '1.2.3' (Get-WorkspaceVersion $planted) 'the version the scripts read with a later [x] version'
+    }
 }
 
 # The lines of one function or procedure of garim.iss, trimmed: from its

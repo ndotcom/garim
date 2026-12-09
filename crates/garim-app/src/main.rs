@@ -72,8 +72,9 @@ fn main() -> ExitCode {
 /// asks a Garim that already runs in this session to show its window
 /// (Windows; ADR-0010): a refused process never opens that event, and a
 /// start by the camera never sets it. Then takes the one-instance lock
-/// beside the settings file, waiting about a second for a Garim that is
-/// quitting (`instance`); when the running Garim keeps it, the start ends
+/// beside the settings file, waiting up to three and a half seconds for a
+/// Garim that is quitting, whose quit waits for its loop to stop
+/// (`instance`); when the running Garim keeps it, the start ends
 /// there. Called only by a window start or a start by a camera reader,
 /// after the Linux restart, so the first process image never holds it.
 fn take_instance_lock(

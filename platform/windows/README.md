@@ -77,6 +77,14 @@ objects with `/machine:arm64x` and `/defArm64Native`, as Microsoft's "Building
 an Arm64X DLL with CMake" describes. `load_dll <dll>` loads a DLL without the
 registry and checks the factory, the pin category and `DllCanUnloadNow`.
 
+The filters that ship (x86, x64, Arm64X) state in their version resource
+the product (Garim), the maker (Netwalk Studio), the copyright line, the
+description "Garim Camera" and Garim's version, which `cmake/version.cmake`
+reads from `[workspace.package]` of the repository's `Cargo.toml` (`x.y.z`
+only; a suffix fails the configure). CMake fills `src/garim-camera.rc.in`
+in for each tree but the ARM64 one, whose DLL is only the native half of
+the Arm64X image; `check_binaries.ps1` reads the strings back.
+
 Style: `clang-format` with the repository's `.clang-format` (LLVM style, no
 overrides); CI pins clang-format 19.1.5, the version Visual Studio 17.14 ships.
 

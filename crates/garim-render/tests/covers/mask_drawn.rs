@@ -19,7 +19,7 @@ use garim_core::{
     Stage, StageError, TrackId, compose,
 };
 use garim_render::hooks::{sliver_shape, too_much_work_shape};
-use garim_render::{FrameCover, MaskShape, MaskTestPoints};
+use garim_render::{Bgr, FrameCover, MASK_WHITE, MaskShape, MaskTestPoints, RenderSettings};
 
 use crate::common::*;
 use crate::hold::mask_hold;
@@ -39,6 +39,45 @@ fn cover_drawing(shape: Option<MaskShape>) -> FrameCover {
 
 fn dental() -> FrameCover {
     cover_drawing(MaskShape::dental())
+}
+
+/// `dental()` with the mask drawn in `colour`, given to `new` before the
+/// shape is given to `with_mask`.
+fn dental_in(colour: Bgr) -> FrameCover {
+    cover(
+        frame_size(),
+        RenderSettings {
+            colour,
+            ..mask_hold()
+        },
+    )
+    .with_mask(MaskShape::dental())
+    .unwrap()
+}
+
+fn white_dental() -> FrameCover {
+    dental_in(MASK_WHITE)
+}
+
+fn blue_dental() -> FrameCover {
+    dental_in(swatch(BLUE))
+}
+
+/// The app's swatches as R, G, B hex (`garim-app`'s `Swatch::bgr`); only
+/// White is tied to the app, by its test `the_white_swatch_is_the_masks_white`.
+const WHITE: u32 = 0xf7f8f9;
+const BEIGE: u32 = 0xe2cfb5;
+const PINK: u32 = 0xf3bfcb;
+const BLUE: u32 = 0x4c7fd6;
+const SKY: u32 = 0xa7d4f2;
+const BLACK: u32 = 0x26282b;
+
+fn swatch(hex: u32) -> Bgr {
+    Bgr {
+        red: (hex >> 16) as u8,
+        green: (hex >> 8) as u8,
+        blue: hex as u8,
+    }
 }
 
 /// A turn about the vertical axis by `degrees`, then about the horizontal
@@ -685,6 +724,127 @@ fn the_kept_frame_for_a_stand_holds_the_drawn_mask() {
     );
 }
 
+// --- the picked colour ---
+
+/// One face, masked, ahead at 40 cm.
+fn one_face_plan(camera: &FrameBuffer) -> CoverPlan {
+    plan_for(
+        camera,
+        &[drawn_as(rect(50, 15, 60, 60), FIRST)],
+        &[(Slot::First, yawed(0.0, [0.0, 0.0, -40.0]))],
+    )
+}
+
+/// Which pixels `plan` leaves alone with a fresh cover made by `make`:
+/// the camera's own value over an all-black and an all-white camera.
+fn untouched_set(make: fn() -> FrameCover, plan: &CoverPlan) -> Vec<bool> {
+    let black = sent(&mut make(), &uniform(frame_size(), [0, 0, 0, 0xFF]), plan);
+    let white = sent(&mut make(), &uniform(frame_size(), [0xFF; 4]), plan);
+    black
+        .pixels
+        .iter()
+        .zip(&white.pixels)
+        .map(|(b, w)| *b == [0, 0, 0, 0xFF] && *w == [0xFF; 4])
+        .collect()
+}
+
+/// The colour given to `new` is drawn, though the shape is given after it
+/// by `with_mask`: the mask differs from White's wherever it is opaque,
+/// and nothing it leaves alone moves.
+#[test]
+fn mask_takes_the_colour_given_to_new() {
+    let camera = pattern(frame_size());
+    let plan = one_face_plan(&camera);
+    let white = sent(&mut white_dental(), &camera, &plan);
+    let blue = sent(&mut blue_dental(), &camera, &plan);
+    let opaque = opaque_set(white_dental, &plan);
+    let untouched = untouched_set(white_dental, &plan);
+    let mut inside = 0;
+    for (i, (w, b)) in white.pixels.iter().zip(&blue.pixels).enumerate() {
+        if opaque[i] {
+            assert_ne!(w, b, "pixel {i} inside the mask");
+            inside += 1;
+        }
+        if untouched[i] {
+            assert_eq!(w, b, "pixel {i} outside the mask");
+        }
+    }
+    assert!(inside > 300, "{inside}");
+}
+
+/// The sRGB decode, written out here apart from the product's table.
+fn decode(v: u8) -> f64 {
+    let c = f64::from(v) / 255.0;
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 블루 through `FrameCover`: blue over red at every opaque pixel, and red
+/// against White's red (both decoded from the bytes) under the midpoint
+/// between the decoded ratio of 0x4c to 0xf7 (0.07) and the ratio an
+/// undecoded `v / 255` gives (0.31). A swap of the byte order fails both.
+#[test]
+fn a_blue_mask_through_the_frame_cover_is_bluer_than_red() {
+    let camera = pattern(frame_size());
+    let plan = one_face_plan(&camera);
+    let white = sent(&mut white_dental(), &camera, &plan);
+    let blue = sent(&mut blue_dental(), &camera, &plan);
+    let opaque = opaque_set(blue_dental, &plan);
+    let (mut blue_red, mut white_red, mut count) = (0.0, 0.0, 0);
+    for (i, (w, b)) in white.pixels.iter().zip(&blue.pixels).enumerate() {
+        if opaque[i] {
+            assert!(b[0] > b[2], "pixel {i}: {b:?}");
+            blue_red += decode(b[2]);
+            white_red += decode(w[2]);
+            count += 1;
+        }
+    }
+    assert!(count > 300, "{count}");
+    let measured = blue_red / white_red;
+    let decoded = decode(0x4c) / decode(0xf7);
+    let undecoded = f64::from(0x4c_u8) / f64::from(0xf7_u8);
+    let margin = (decoded + undecoded) / 2.0;
+    assert!(
+        measured < margin,
+        "{measured} against {decoded} and {undecoded}"
+    );
+}
+
+/// A colour picked under the hold shows on the next frame: the kept frame
+/// of the old colour is not stood on, and the frame drawn is the new
+/// colour's.
+#[test]
+fn a_colour_change_shows_on_the_next_frame_and_forgets_the_kept_one() {
+    let camera = pattern(frame_size());
+    let area = rect(50, 15, 60, 60);
+    let pose = yawed(0.0, [0.0, 0.0, -40.0]);
+    let mut cover = dental();
+    let old = sent(&mut cover, &camera, &one_face_plan(&camera));
+    cover.set_settings(RenderSettings {
+        colour: swatch(PINK),
+        ..mask_hold()
+    });
+    let next = camera.frame(fixed_generation(1), 1, at(33));
+    let mut standing = fake_plan_standing(
+        next.stamp(),
+        PolicyOutput::Covered,
+        &[drawn_as(area, FIRST)],
+        at(0),
+    );
+    set_mask_pose(&mut standing, Slot::First, pose);
+    let got = compose_on(&mut cover, next, &standing);
+    assert!(!got.stood, "stood on the frame of the old colour");
+    assert!(got.pixels != old.pixels, "the old colour's frame");
+    let pink = sent(
+        &mut dental_in(swatch(PINK)),
+        &camera,
+        &one_face_plan(&camera),
+    );
+    assert!(got.pixels == pink.pixels, "not the new colour's frame");
+}
 /// Goldens: `FrameCover` with the dental shape over the pattern, at
 /// 160x90, no tolerance (the draw is bit-identical on every platform;
 /// rotations are written out, so no trigonometry runs).
@@ -714,50 +874,146 @@ mod goldens {
     }
 
     fn golden(name: &str, regions: &[CoverRegion], poses: &[(Slot, FacePose)]) {
+        golden_in(COLOUR, name, regions, poses);
+    }
+
+    /// `golden` with the dental mask drawn in `colour`.
+    fn golden_in(colour: Bgr, name: &str, regions: &[CoverRegion], poses: &[(Slot, FacePose)]) {
         let camera = pattern(frame_size());
-        let drawn = sent(&mut dental(), &camera, &plan_for(&camera, regions, poses));
+        let drawn = sent(
+            &mut dental_in(colour),
+            &camera,
+            &plan_for(&camera, regions, poses),
+        );
         assert_eq!(drawn.fallback, None, "{name}");
         insta::with_settings!({ snapshot_path => "../snapshots", prepend_module_to_snapshot => false }, {
             insta::assert_binary_snapshot!(&format!("{name}.pam"), pam(&drawn.pixels));
         });
     }
 
-    #[test]
-    fn frame_cover_dental_one_face() {
+    fn one_face() -> ([CoverRegion; 1], [(Slot, FacePose); 1]) {
         let pose = written((0.0, 1.0), [0.0, 0.0, -40.0]);
-        golden(
-            "frame_cover_dental_one_face",
-            &[drawn_as(rect(50, 15, 60, 60), FIRST)],
-            &[(Slot::First, pose)],
-        );
+        (
+            [drawn_as(rect(50, 15, 60, 60), FIRST)],
+            [(Slot::First, pose)],
+        )
     }
 
     /// The far face (smaller region) under the near one.
-    #[test]
-    fn frame_cover_dental_two_faces_overlapping() {
+    fn two_faces_overlapping() -> ([CoverRegion; 2], [(Slot, FacePose); 2]) {
         let far = written((-0.342_020_14, 0.939_692_6), [7.0, 1.0, -48.0]);
         let near = written((0.342_020_14, 0.939_692_6), [-3.0, 0.0, -36.0]);
-        golden(
-            "frame_cover_dental_two_faces_overlapping",
-            &[
+        (
+            [
                 drawn_as(rect(75, 20, 40, 40), FIRST),
                 drawn_as(rect(35, 10, 60, 65), SECOND),
             ],
-            &[(Slot::First, far), (Slot::Second, near)],
-        );
+            [(Slot::First, far), (Slot::Second, near)],
+        )
     }
 
     /// A masked face beside a blurred one.
-    #[test]
-    fn frame_cover_dental_masked_beside_blurred() {
+    fn masked_beside_blurred() -> ([CoverRegion; 2], [(Slot, FacePose); 1]) {
         let pose = written((0.0, 1.0), [-5.0, 0.0, -40.0]);
-        golden(
-            "frame_cover_dental_masked_beside_blurred",
-            &[
+        (
+            [
                 drawn_as(rect(25, 15, 55, 60), FIRST),
                 drawn_as(rect(100, 20, 45, 50), BLUR),
             ],
-            &[(Slot::First, pose)],
+            [(Slot::First, pose)],
+        )
+    }
+
+    #[test]
+    fn frame_cover_dental_one_face() {
+        let (regions, poses) = one_face();
+        golden("frame_cover_dental_one_face", &regions, &poses);
+    }
+
+    #[test]
+    fn frame_cover_dental_two_faces_overlapping() {
+        let (regions, poses) = two_faces_overlapping();
+        golden("frame_cover_dental_two_faces_overlapping", &regions, &poses);
+    }
+
+    #[test]
+    fn frame_cover_dental_masked_beside_blurred() {
+        let (regions, poses) = masked_beside_blurred();
+        golden("frame_cover_dental_masked_beside_blurred", &regions, &poses);
+    }
+
+    // The White swatch draws today's dental mask: the `frame_cover_dental_
+    // white_*` snapshots are byte copies of the three goldens above as they
+    // were recorded while the dental mask ignored the settings' colour, so
+    // they are pictures of the off-white the maintainer approved.
+
+    #[test]
+    fn white_settings_draw_todays_dental_mask_one_face() {
+        let (regions, poses) = one_face();
+        golden_in(
+            MASK_WHITE,
+            "frame_cover_dental_white_one_face",
+            &regions,
+            &poses,
         );
+    }
+
+    #[test]
+    fn white_settings_draw_todays_dental_mask_two_faces_overlapping() {
+        let (regions, poses) = two_faces_overlapping();
+        golden_in(
+            MASK_WHITE,
+            "frame_cover_dental_white_two_faces_overlapping",
+            &regions,
+            &poses,
+        );
+    }
+
+    #[test]
+    fn white_settings_draw_todays_dental_mask_masked_beside_blurred() {
+        let (regions, poses) = masked_beside_blurred();
+        golden_in(
+            MASK_WHITE,
+            "frame_cover_dental_white_masked_beside_blurred",
+            &regions,
+            &poses,
+        );
+    }
+
+    /// One golden per swatch at one pose: how each colour reads on the
+    /// mask, looked at as a picture before it was accepted.
+    fn swatch_golden(name: &str, hex: u32) {
+        let (regions, poses) = one_face();
+        golden_in(swatch(hex), name, &regions, &poses);
+    }
+
+    #[test]
+    fn frame_cover_dental_swatch_white() {
+        swatch_golden("frame_cover_dental_swatch_white", WHITE);
+    }
+
+    #[test]
+    fn frame_cover_dental_swatch_beige() {
+        swatch_golden("frame_cover_dental_swatch_beige", BEIGE);
+    }
+
+    #[test]
+    fn frame_cover_dental_swatch_pink() {
+        swatch_golden("frame_cover_dental_swatch_pink", PINK);
+    }
+
+    #[test]
+    fn frame_cover_dental_swatch_blue() {
+        swatch_golden("frame_cover_dental_swatch_blue", BLUE);
+    }
+
+    #[test]
+    fn frame_cover_dental_swatch_sky() {
+        swatch_golden("frame_cover_dental_swatch_sky", SKY);
+    }
+
+    #[test]
+    fn frame_cover_dental_swatch_black() {
+        swatch_golden("frame_cover_dental_swatch_black", BLACK);
     }
 }

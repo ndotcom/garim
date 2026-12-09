@@ -20,6 +20,7 @@ use crate::MaskShape;
 use crate::artwork::{self, CoverArtwork, Picture};
 use crate::blur::StrongBlur;
 use crate::kept::{Kept, KeptFrom};
+use crate::mask_draw::mask_colour;
 use crate::mosaic;
 use crate::placement::Slots;
 use crate::region_blur::RegionBlur;
@@ -349,10 +350,14 @@ impl FrameCover {
             self.draw_regions(input, out, &Masks::NONE, true)?;
             return Ok(Masks::NONE.blurs_a_mask_region(input.regions()));
         };
+        // Derived from the settings at every draw, so a colour given to
+        // `new`, to `set_settings`, before or after `with_mask` is the one
+        // drawn; nothing is stored.
+        let colour = mask_colour(self.settings.colour);
         let (mut masks, strip) = drawing.prepare(input, self.size);
         loop {
             self.draw_regions(input, out, &masks, true)?;
-            if !masks.draw(strip, out)? {
+            if !masks.draw(colour, strip, out)? {
                 return Ok(masks.blurs_a_mask_region(input.regions()));
             }
         }
