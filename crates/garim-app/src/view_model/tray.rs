@@ -272,6 +272,7 @@ mod tests {
             inference_failed: false,
             start_failed: false,
             transport_start_failed: false,
+            refused_long: false,
             normal_camera_in_use: false,
             garim_camera_app: Some(app("Zoom")),
             normal_camera_app: None,
@@ -750,6 +751,8 @@ mod tests {
                 inference_failed: pick(&[false, true], &mut i),
                 start_failed: pick(&[false, true], &mut i),
                 transport_start_failed: pick(&[false, true], &mut i),
+                // Its row is one `transport_start_failed` already gives.
+                refused_long: false,
                 normal_camera_in_use: pick(&[false, true], &mut i),
                 garim_camera_app,
                 normal_camera_app,
