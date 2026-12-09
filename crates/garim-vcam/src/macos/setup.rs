@@ -19,15 +19,16 @@
 //! switched-on copy exists; every read is bounded and every activation's
 //! first answer is capped, so the launch step always ends, and the shell
 //! counts it ended once the launch-step limit has passed even if its queue
-//! is held up; the delegate
-//! never steps the machine inline; the wake is called once per change of
-//! the face, from the queue, with no lock held. Logs carry numbers and
-//! fixed text only: no version string, path, device name or id.
+//! is held up; the delegate and the observer never step the machine inline;
+//! the wake is called once per change of the published snapshot, from the
+//! queue, with no lock held; "may open" never goes back once true. No
+//! device is touched here. Logs carry numbers and fixed text only: no
+//! version string, path, device name or id.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,13 +38,14 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_system_extensions::{
-    OSSystemExtensionErrorCode, OSSystemExtensionErrorDomain, OSSystemExtensionManager,
-    OSSystemExtensionProperties, OSSystemExtensionReplacementAction, OSSystemExtensionRequest,
-    OSSystemExtensionRequestDelegate, OSSystemExtensionRequestResult,
+    OSSystemExtensionErrorCode, OSSystemExtensionErrorDomain, OSSystemExtensionInfo,
+    OSSystemExtensionManager, OSSystemExtensionProperties, OSSystemExtensionReplacementAction,
+    OSSystemExtensionRequest, OSSystemExtensionRequestDelegate, OSSystemExtensionRequestResult,
+    OSSystemExtensionsWorkspace, OSSystemExtensionsWorkspaceObserver,
 };
 
 use super::Supervisor;
-use crate::setup::{DriverSetup, SetupFailure, Wake};
+use crate::setup::{DriverSetup, SetupFailure, SetupSnapshot, Wake};
 
 #[cfg(test)]
 mod tests;
@@ -71,13 +73,35 @@ pub(super) const SETTLE: Duration = Duration::from_secs(15);
 pub(crate) const LAUNCH_STEP_LIMIT: Duration =
     Duration::from_secs(READ_BOUND.as_secs() + REQUEST_CAP.as_secs() + 1);
 
-/// The four bounds the machine and the shell use.
+/// The gap between reads of a failing chain; after the third failure in a
+/// row the camera system may start without knowing the extension's state.
+/// The count is sing-box's (three tries, `SystemExtension.swift` lines
+/// 102-119 at 09a1dae5, there 1 s apart); the spacing is the read's own
+/// bound, so two reads of the chain never overlap. Others differ: Windscribe
+/// retries once (`systemextensions_mac.mm` lines 329-335 at 8df28931);
+/// DuckDuckGo, DefGuard, plank and isocast give up at once; IVPN and
+/// LemurCam keep the last state. Giving up here is not a report but the
+/// moment the camera system may start, so one failed read should not do it,
+/// and reads that never answer must not hold the camera back for ever.
+pub(super) const RETRY: Duration = READ_BOUND;
+/// The re-reads after the system reports a change of the extension, and
+/// after this run's request completed: the system's properties can lag its
+/// notice (DuckDuckGo waits 300 ms before its re-read,
+/// `DuckDuckGoVPNAppDelegate.swift` lines 545-549 at 8ec86549); Garim's own
+/// two steps reach well past that.
+pub(super) const BURST: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+/// The bounds the machine and the shell use.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Bounds {
     pub read: Duration,
     pub cap: Duration,
+    /// Also how long this run's completion is trusted over a read that shows
+    /// the copy off.
     pub settle: Duration,
     pub wait: Duration,
+    pub retry: Duration,
+    pub burst: [Duration; 2],
 }
 
 impl Bounds {
@@ -86,6 +110,8 @@ impl Bounds {
         cap: REQUEST_CAP,
         settle: SETTLE,
         wait: LAUNCH_STEP_LIMIT,
+        retry: RETRY,
+        burst: BURST,
     };
 }
 
@@ -137,11 +163,20 @@ pub(super) struct Inputs<'a> {
     pub read: &'a Read,
     pub installed: bool,
     pub settled: bool,
+    /// The extension came into place after the launch step, before the
+    /// watch looked, and is still in place.
+    pub finding: bool,
+    /// Three reads in a row failed and none has answered since.
+    pub unreadable: bool,
+    /// A switched-on copy is known: read, or this run's request completed.
+    pub in_place: bool,
 }
 
-/// The value the guide draws; the first row that applies wins.
+/// The value the guide draws; the first row that applies wins. "Listed"
+/// counts only as `Some(true)`: before the watch's first look (it is made
+/// only once the camera system may open) the rows below it decide.
 pub(super) fn fold(i: &Inputs<'_>) -> DriverSetup {
-    if !i.launch_ended || i.listed.is_none() {
+    if !i.launch_ended {
         return DriverSetup::Unknown;
     }
     match i.answer {
@@ -153,12 +188,25 @@ pub(super) fn fold(i: &Inputs<'_>) -> DriverSetup {
     if i.listed == Some(true) {
         return DriverSetup::Approved;
     }
-    if i.read.switched_on() {
+    if i.finding {
+        return DriverSetup::Finding;
+    }
+    // Said even when older entries are still held: they are no longer news.
+    if i.unreadable {
+        return DriverSetup::Failed(SetupFailure::StateUnreadable);
+    }
+    // In place, not only read as on: a completion whose re-read still shows
+    // the copy off is not "waiting for approval".
+    if i.in_place {
         return if i.settled {
             DriverSetup::ApprovedNotVisible
         } else {
             DriverSetup::Unknown
         };
+    }
+    if *i.read == Read::Failed && i.installed {
+        // The retries run (`Machine::count_failure`).
+        return DriverSetup::Unknown;
     }
     if i.read.entries().iter().any(|e| !e.uninstalling) {
         return DriverSetup::AwaitingApproval;
@@ -343,6 +391,16 @@ pub(super) enum Timer {
     ReadBound(u64),
     Cap(u64),
     Settle(u64),
+    /// One re-read step (1 or 2) after a reported change or a completion.
+    Burst(u8),
+    /// The next read of a failing chain; the id of the failed read that
+    /// scheduled it.
+    Retry(u64),
+    /// The end of the time a completion is trusted over a read; the id of
+    /// the completed request.
+    Confirm(u64),
+    /// The end of `Finding`'s own bound; the id stored in `finding_until`.
+    FindingEnd(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,6 +437,8 @@ pub(super) enum Event {
     Listed(bool),
     Request,
     Refresh,
+    /// The system reported a change of Garim's extension.
+    Observed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,6 +448,8 @@ pub(super) enum Effect {
     Release(u64),
     After(Timer, Duration),
     LaunchEnded,
+    /// Ask the system for its notices of extension changes; once.
+    Observe,
 }
 
 /// Why a read gave no entries.
@@ -398,9 +460,9 @@ enum ReadFailure {
     NoAnswer,
 }
 
-/// The machine. One case stays unbounded by design: an episode whose
-/// re-reads all fail stays `Unknown` for the run, with at most one read
-/// per look of the watch.
+/// The machine. An episode whose re-reads all fail does not stay `Unknown`:
+/// the first failure starts the retry chain, and after its third counted
+/// failure the value is `Failed(StateUnreadable)` until a read answers.
 pub(super) struct Machine {
     bounds: Bounds,
     installed: bool,
@@ -424,6 +486,34 @@ pub(super) struct Machine {
     request_answered: bool,
     /// The last read failed; only a change is logged above `debug`.
     read_failing: bool,
+    /// This run's request completed, and no read has shown the copy off
+    /// since (outside `confirming`).
+    completed_here: bool,
+    /// The id of the completion whose `Timer::Confirm` is pending: until it
+    /// fires, or a read shows the copy on, a read that shows it off does
+    /// not clear `completed_here`.
+    confirming: Option<u64>,
+    /// The extension came into place after the launch step and before the
+    /// watch looked; see `fold`'s `Finding` row.
+    finding: bool,
+    /// The id of the pending `Timer::FindingEnd` while `finding` is true.
+    finding_until: Option<u64>,
+    /// Counts `Finding`'s stretches, for their timers' ids.
+    findings: u64,
+    /// The current `NeedsApproval` answer came while no copy was read as
+    /// switched on: a first install's, not an update's.
+    approval_without_copy: bool,
+    /// Failed reads counted in a row (at most one per retry); 3 is the exit.
+    fail_streak: u8,
+    /// The id that the pending `Timer::Retry` carries.
+    retry_alive: Option<u64>,
+    /// The read the last `Timer::Retry` submitted or adopted: only its
+    /// failure is counted.
+    retry_read: Option<u64>,
+    /// The current `Failed(Other)` answer was made by the cap.
+    capped: bool,
+    /// "May open" was true after some step; never goes back.
+    opened: bool,
 }
 
 impl Machine {
@@ -445,34 +535,105 @@ impl Machine {
             request_alive: None,
             request_answered: false,
             read_failing: false,
+            completed_here: false,
+            confirming: None,
+            finding: false,
+            finding_until: None,
+            findings: 0,
+            approval_without_copy: false,
+            fail_streak: 0,
+            retry_alive: None,
+            retry_read: None,
+            capped: false,
+            opened: false,
         }
     }
 
     /// The value and "camera listed".
+    #[cfg(test)]
     pub(super) fn face(&self) -> (DriverSetup, Option<bool>) {
-        let value = fold(&Inputs {
+        let snapshot = self.snapshot();
+        (snapshot.state, snapshot.listed)
+    }
+
+    /// Everything the shell publishes.
+    pub(super) fn snapshot(&self) -> SetupSnapshot {
+        let state = fold(&Inputs {
             launch_ended: self.phase == Phase::Ended,
             listed: self.listed,
             answer: self.answer,
             read: &self.read,
             installed: self.installed,
-            settled: self.settle == Settle::Passed(self.episode)
-                && self.fresh_for == Some(self.episode),
+            settled: self.settled(),
+            finding: self.finding && self.in_place(),
+            unreadable: self.fail_streak >= 3,
+            in_place: self.in_place(),
         });
-        (value, self.listed)
+        SetupSnapshot {
+            state,
+            listed: self.listed,
+            in_place: self.in_place(),
+            may_open: self.opened,
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.settle == Settle::Passed(self.episode) && self.fresh_for == Some(self.episode)
+    }
+
+    /// A switched-on copy is known: read, or completed by this run.
+    fn in_place(&self) -> bool {
+        self.read.switched_on() || self.completed_here
     }
 
     /// Applies one event; not a hot path.
     pub(super) fn step(&mut self, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
         let unlisted_look = event == Event::Listed(false);
+        let was_in_place = self.in_place();
         self.apply(event, &mut out);
         self.settle_episode(unlisted_look, &mut out);
         if self.reread && self.read_alive.is_none() && self.installed {
             self.reread = false;
             self.submit_read(&mut out);
         }
+        self.follow_finding(was_in_place, &mut out);
+        self.opened |= self.phase == Phase::Ended
+            && (self.in_place() || !self.installed || self.fail_streak >= 3);
         out
+    }
+
+    /// `Finding` begins when the extension comes into place after the
+    /// launch step and before the watch has looked (the watch is made only
+    /// once the camera system may open, so this is the one stretch in which
+    /// nothing looks for the camera yet). It ends with a listed camera, at
+    /// the settle, when the copy is no longer in place, or at its own bound
+    /// (`Timer::FindingEnd`), which ends it when every later read fails or
+    /// no watch ever looks. The bound is twice the settle time: the longest
+    /// ordinary `Finding` is the settle path (the first look, the settle,
+    /// then a confirming read that waits up to one look of the watch and
+    /// its own bound), which stays below it, so `Finding` does not turn to
+    /// "checking" just before the guide would say "restart".
+    fn follow_finding(&mut self, was_in_place: bool, out: &mut Vec<Effect>) {
+        let in_place = self.in_place();
+        let began =
+            !was_in_place && in_place && self.phase == Phase::Ended && self.listed.is_none();
+        if began {
+            self.finding = true;
+        }
+        if self.listed == Some(true) || !in_place || self.settled() {
+            self.finding = false;
+        }
+        if !self.finding {
+            self.finding_until = None;
+        } else if began {
+            self.findings += 1;
+            self.finding_until = Some(self.findings);
+            out.push(Effect::After(
+                Timer::FindingEnd(self.findings),
+                self.bounds.settle * 2,
+            ));
+        }
     }
 
     fn apply(&mut self, event: Event, out: &mut Vec<Effect>) {
@@ -495,8 +656,22 @@ impl Machine {
                     self.submit_read(out);
                 }
             }
+            Event::Observed => {
+                tracing::info!("the system reported a change of the camera extension");
+                self.burst(out);
+            }
             answer => self.answer(answer, out),
         }
+    }
+
+    /// Three reads over two seconds: one now (or after the read in flight)
+    /// and one at each burst step, since the system's properties can lag
+    /// the change that was reported.
+    fn burst(&mut self, out: &mut Vec<Effect>) {
+        self.reread = true;
+        let [first, second] = self.bounds.burst;
+        out.push(Effect::After(Timer::Burst(1), first));
+        out.push(Effect::After(Timer::Burst(2), second));
     }
 
     /// A fact the delegate or the shell reported about one request: applied
@@ -545,6 +720,9 @@ impl Machine {
             self.end_launch(out);
             return;
         }
+        // Registered before the read, so a change between the two is not
+        // missed.
+        out.push(Effect::Observe);
         if let Some(id) = self.submit_read(out) {
             self.phase = Phase::Reading(id);
         }
@@ -576,7 +754,34 @@ impl Machine {
                 tracing::warn!("the extension read gave no answer within its bound");
             }
         }
+        self.count_failure(id, out);
         self.read_answered(id, None, out);
+    }
+
+    /// Counts a failed read toward the exit: the first failure after an
+    /// answer, then only the failure of the read each retry made or
+    /// adopted, so three counted failures span at least two retry gaps.
+    /// (If timers cannot be scheduled the shell fires them at once, and
+    /// three failures may then be counted within milliseconds: that opens
+    /// the camera system sooner, the safe direction.) Other failed reads
+    /// while a chain runs are not counted.
+    fn count_failure(&mut self, id: u64, out: &mut Vec<Effect>) {
+        if self.fail_streak == 0 {
+            self.fail_streak = 1;
+        } else if self.retry_read == Some(id) {
+            self.retry_read = None;
+            self.fail_streak += 1;
+        } else {
+            return;
+        }
+        if self.fail_streak >= 3 {
+            tracing::warn!(
+                "the extension's state could not be read three times; the camera system starts without it"
+            );
+        } else {
+            self.retry_alive = Some(id);
+            out.push(Effect::After(Timer::Retry(id), self.bounds.retry));
+        }
     }
 
     /// The alive read answered (`Some` entries) or failed, was not
@@ -602,6 +807,10 @@ impl Machine {
                 }
                 self.read_failing = false;
                 self.read = Read::Entries(entries);
+                self.fail_streak = 0;
+                self.retry_alive = None;
+                self.retry_read = None;
+                self.judge_completion_and_cap();
                 let in_episode = matches!(self.settle,
                     Settle::Running(e) | Settle::Passed(e) if e == self.episode);
                 if in_episode && submitted_in == Some(self.episode) && self.read.switched_on() {
@@ -613,6 +822,39 @@ impl Machine {
         }
         if at_launch {
             self.decide(out);
+        }
+    }
+
+    /// What a read that answered means for this run's completion and the
+    /// cap's answer. A switched-on copy confirms the completion and outranks
+    /// the cap, which said only "no answer in time". No switched-on copy
+    /// clears the completion, except while it is still being confirmed: a
+    /// read right after "completed" can still show the copy off. The cost:
+    /// a copy really switched off within the settle time after a completion
+    /// reads as in place for up to that time.
+    fn judge_completion_and_cap(&mut self) {
+        if self.read.switched_on() {
+            self.confirming = None;
+            if self.capped {
+                self.answer = None;
+                self.capped = false;
+            }
+            // A first install's "needs approval" is past once its copy reads
+            // as on, even before the request's "completed" arrives; the
+            // request stays alive for that. Not while another entry still
+            // awaits approval: the user may have switched an older copy on
+            // instead of approving the new one, whose approval then still
+            // waits. An update's (asked while the old copy was on) is never
+            // ended by a read.
+            if self.approval_without_copy
+                && self.answer == Some(Answer::NeedsApproval)
+                && !self.read.entries().iter().any(|e| e.awaiting)
+            {
+                self.answer = None;
+                self.approval_without_copy = false;
+            }
+        } else if self.confirming.is_none() {
+            self.completed_here = false;
         }
     }
 
@@ -667,11 +909,27 @@ impl Machine {
         };
         self.request_answered = true;
         self.answer = Some(answer);
+        if answer == Answer::NeedsApproval {
+            self.approval_without_copy = !self.read.switched_on();
+        }
+        if matches!(
+            *event,
+            Event::Finished {
+                result: Finish::Completed,
+                ..
+            }
+        ) {
+            self.completed_here = true;
+            self.confirming = Some(id);
+            self.burst(out);
+            out.push(Effect::After(Timer::Confirm(id), self.bounds.settle));
+        }
         if self.phase == Phase::Requesting(id) {
             self.end_launch(out);
         }
         if last {
             self.request_alive = None;
+            self.approval_without_copy = false;
             out.push(Effect::Release(id));
         }
         self.reread = true;
@@ -684,6 +942,7 @@ impl Machine {
                 self.request_alive = None;
                 out.push(Effect::Release(id));
                 self.answer = Some(Answer::Failed(SetupFailure::Other));
+                self.capped = true;
                 self.reread = true;
                 if self.phase == Phase::Requesting(id) {
                     self.end_launch(out);
@@ -695,7 +954,28 @@ impl Machine {
             Timer::Settle(episode) if self.settle == Settle::Running(episode) => {
                 self.settle = Settle::Passed(episode);
             }
-            Timer::ReadBound(_) | Timer::Cap(_) | Timer::Settle(_) => {}
+            Timer::Burst(_) => self.reread = true,
+            Timer::Retry(id) if self.retry_alive == Some(id) => {
+                self.retry_alive = None;
+                self.retry_read = match self.read_alive {
+                    Some((alive, _)) => Some(alive),
+                    None => self.submit_read(out),
+                };
+            }
+            Timer::Confirm(id) if self.confirming == Some(id) => {
+                self.confirming = None;
+                self.reread = true;
+            }
+            Timer::FindingEnd(id) if self.finding_until == Some(id) => {
+                self.finding = false;
+                self.finding_until = None;
+            }
+            Timer::ReadBound(_)
+            | Timer::Cap(_)
+            | Timer::Settle(_)
+            | Timer::Retry(_)
+            | Timer::Confirm(_)
+            | Timer::FindingEnd(_) => {}
         }
     }
 
@@ -759,6 +1039,8 @@ impl Machine {
         let id = self.next_id();
         self.request_alive = Some(id);
         self.request_answered = false;
+        self.capped = false;
+        self.approval_without_copy = false;
         out.push(Effect::SubmitActivation(id));
         out.push(Effect::After(Timer::Cap(id), self.bounds.cap));
         Some(id)
@@ -851,17 +1133,32 @@ pub(super) struct Shared {
     machine: Mutex<Machine>,
     /// At most one read and one activation.
     in_flight: Mutex<Vec<InFlight>>,
-    /// The face, encoded; written on `queue` only.
-    value: AtomicU8,
-    listed: AtomicU8,
+    /// The published snapshot as one word (`pack`), so that a reader gets
+    /// every fact of one publication in one load. Written on `queue` only,
+    /// by `publish` and by `handle` after a caught panic.
+    word: AtomicU32,
+    /// A step panicked: the driver can no longer say whether the extension
+    /// is in place, so the camera system may open once the launch step has
+    /// ended (`broken_after_launch`).
+    broken: AtomicBool,
+    /// When the running `handle` began, in nanoseconds since `made` (at
+    /// least 1); 0 while none runs. Known limit: it sees only `handle`, not
+    /// a delegate's or a foreign block stuck on `queue` (the delegate's
+    /// blocks only queue facts, and the replacement judgement is pure).
+    busy_since: AtomicU64,
+    /// `snapshot` saw a clock exit; never goes back.
+    clock_opened: AtomicBool,
     wake: Mutex<Option<Wake>>,
     ended: Mutex<bool>,
     ended_changed: Condvar,
     /// When the driver was made: the launch step counts as ended once
     /// `bounds.wait` has passed since, even if its own flag never comes
     /// (the queue held up in a system call). The machine reads no clock;
-    /// only these two methods of the shell do.
+    /// only the shell does.
     made: Instant,
+    /// The system's notices of extension changes, registered once by
+    /// `Effect::Observe`; `None` before that or when none will come.
+    observation: Mutex<Option<Observation>>,
     /// What `handle` received, for the tests.
     #[cfg(test)]
     seen: Mutex<Vec<Event>>,
@@ -873,6 +1170,31 @@ pub(super) struct Shared {
 pub(super) trait System: Send + Sync {
     fn submit_read(&self, queue: &DispatchQueue, reply: Reply) -> Option<InFlight>;
     fn submit_activation(&self, queue: &DispatchQueue, reply: Reply) -> Option<InFlight>;
+    /// Registers for the system's notices of extension changes; `tell` is
+    /// called for each that concerns Garim's extension, on any thread, and
+    /// must only queue. `None`: no notice will come (not offered, or not
+    /// registered), which is not an error.
+    fn observe(&self, queue: &DispatchQueue, tell: Tell) -> Option<Observation>;
+}
+
+/// What an observer calls for a notice about Garim's extension.
+pub(super) type Tell = Box<dyn Fn() + Send + Sync>;
+
+/// A registered observer, kept for the driver's life. If the driver is
+/// dropped (tests only; the product's is the process's), the observer may
+/// outlive it in the system's table: its `tell` holds the driver weakly and
+/// then does nothing.
+pub(super) struct Observation {
+    /// `None` only for a test's system, which registers nothing.
+    _observer: Option<Retained<Observer>>,
+}
+
+impl Observation {
+    pub(super) fn new(observer: Option<Retained<Observer>>) -> Observation {
+        Observation {
+            _observer: observer,
+        }
+    }
 }
 
 /// What a request's delegate needs to report one fact back.
@@ -954,12 +1276,15 @@ impl Driver {
             schedule,
             machine: Mutex::new(Machine::new(bounds)),
             in_flight: Mutex::new(Vec::new()),
-            value: AtomicU8::new(encode(DriverSetup::Unknown)),
-            listed: AtomicU8::new(encode_listed(None)),
+            word: AtomicU32::new(pack(Machine::new(bounds).snapshot())),
+            broken: AtomicBool::new(false),
+            busy_since: AtomicU64::new(0),
+            clock_opened: AtomicBool::new(false),
             wake: Mutex::new(None),
             ended: Mutex::new(false),
             ended_changed: Condvar::new(),
             made: Instant::now(),
+            observation: Mutex::new(None),
             #[cfg(test)]
             seen: Mutex::new(Vec::new()),
         });
@@ -973,11 +1298,30 @@ impl Driver {
     }
 
     pub(crate) fn state(&self) -> DriverSetup {
-        decode(self.shared.value.load(Ordering::Acquire))
+        unpack(self.shared.word.load(Ordering::Acquire)).state
     }
 
     pub(crate) fn camera_listed(&self) -> Option<bool> {
-        decode_listed(self.shared.listed.load(Ordering::Acquire))
+        unpack(self.shared.word.load(Ordering::Acquire)).listed
+    }
+
+    /// The last publication, with "may open" also true when the driver is
+    /// broken after its launch step has ended, or the clock says it cannot
+    /// answer: the launch step's limit
+    /// passed without the step's own end, or one step has run longer than
+    /// that limit. A clock exit is noticed only here, so it wakes nobody;
+    /// once seen it is kept, so "may open" never goes back.
+    pub(crate) fn snapshot(&self) -> SetupSnapshot {
+        let shared = &self.shared;
+        let mut snapshot = unpack(shared.word.load(Ordering::Acquire));
+        if !snapshot.may_open {
+            if !shared.clock_opened.load(Ordering::Acquire) && shared.clock_exit() {
+                shared.clock_opened.fetch_or(true, Ordering::AcqRel);
+            }
+            snapshot.may_open =
+                shared.broken_after_launch() || shared.clock_opened.load(Ordering::Acquire);
+        }
+        snapshot
     }
 
     pub(crate) fn request(&self) {
@@ -1035,44 +1379,83 @@ impl Shared {
     }
 
     /// Runs on `queue` only. Steps `event` and every event its effects
-    /// raise at once, then publishes the face; no lock is held while the
+    /// raise at once, then publishes the snapshot; no lock is held while the
     /// effects run or the wake is called.
     fn handle(self: &Arc<Shared>, event: Event) {
+        self.busy_since
+            .store(self.nanos().max(1), Ordering::Release);
         autoreleasepool(|_| {
             // A dispatch block may not unwind (dispatch2 runs it through an
             // `extern "C"` function), and the wake, a `System` or the
-            // machine could panic. After a caught panic the driver stays as
-            // it is: the face atomics keep their last stored value, the
-            // machine whatever the step left (its lock is taken through the
+            // machine could panic. After a caught panic the driver is
+            // broken: the word keeps its last stored facts, with "may open"
+            // set once the launch step has ended; the machine keeps
+            // whatever the step left (its lock is taken through the
             // poison), and the effects not yet carried out are dropped. A
             // launch step that panicked is not ended here, since the
             // system's answer may still be to come: the launch-step limit
-            // ends it for the gate (`Driver::launch_step_ended`), and the
-            // guide's value stays `Unknown`.
+            // ends it for `Driver::launch_step_ended` and opens the gate
+            // (`clock_exit`), and the guide's value stays as it was.
             if catch_unwind(AssertUnwindSafe(|| self.handle_unguarded(event))).is_err() {
                 tracing::error!("the setup driver's step panicked");
+                self.broken.store(true, Ordering::Release);
+                // The wake may panic again; it runs no machine code.
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    if self.broken_after_launch() {
+                        let before = self.word.fetch_or(MAY_OPEN, Ordering::AcqRel);
+                        if before & MAY_OPEN == 0 {
+                            self.call_wake();
+                        }
+                    }
+                }));
             }
         });
+        self.busy_since.store(0, Ordering::Release);
+    }
+
+    /// A step panicked and the launch step has ended by its own flag: only
+    /// then does "broken" open the gate. During the launch step the
+    /// system's answer may still come, so a panic then waits for the
+    /// step's end or for the launch-step limit (`clock_exit`), as any
+    /// stuck launch does. Both facts only ever turn true, so this never
+    /// goes back.
+    fn broken_after_launch(&self) -> bool {
+        self.broken.load(Ordering::Acquire) && *lock(&self.ended)
+    }
+
+    /// Nanoseconds since the driver was made.
+    fn nanos(&self) -> u64 {
+        u64::try_from(self.made.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// The driver cannot answer, by the clock: the launch step's limit has
+    /// passed without the step's own end, or the running `handle` began
+    /// longer than that limit ago.
+    fn clock_exit(&self) -> bool {
+        let limit = u64::try_from(self.bounds.wait.as_nanos()).unwrap_or(u64::MAX);
+        let busy = self.busy_since.load(Ordering::Acquire);
+        (busy != 0 && self.nanos().saturating_sub(busy) >= limit)
+            || (self.made.elapsed() >= self.bounds.wait && !*lock(&self.ended))
     }
 
     fn handle_unguarded(self: &Arc<Shared>, event: Event) {
         #[cfg(test)]
         lock(&self.seen).push(event.clone());
         let mut pending = VecDeque::from([event]);
-        let mut face = None;
+        let mut snapshot = None;
         while let Some(event) = pending.pop_front() {
             let effects = {
                 let mut machine = lock(&self.machine);
                 let effects = machine.step(event);
-                face = Some(machine.face());
+                snapshot = Some(machine.snapshot());
                 effects
             };
             for effect in effects {
                 self.carry_out(effect, &mut pending);
             }
         }
-        if let Some(face) = face {
-            self.publish(face);
+        if let Some(snapshot) = snapshot {
+            self.publish(snapshot);
         }
     }
 
@@ -1120,18 +1503,34 @@ impl Shared {
                 *lock(&self.ended) = true;
                 self.ended_changed.notify_all();
             }
+            Effect::Observe => {
+                let weak = Arc::downgrade(self);
+                let tell: Tell = Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.post(Event::Observed);
+                    }
+                });
+                let observation = self.system.observe(&self.queue, tell);
+                *lock(&self.observation) = observation;
+            }
         }
     }
 
-    fn publish(&self, (value, listed): (DriverSetup, Option<bool>)) {
-        let value_changed = self.value.swap(encode(value), Ordering::AcqRel) != encode(value);
-        let listed_changed =
-            self.listed.swap(encode_listed(listed), Ordering::AcqRel) != encode_listed(listed);
-        if value_changed || listed_changed {
-            let wake = lock(&self.wake).clone();
-            if let Some(wake) = wake {
-                wake();
-            }
+    fn publish(&self, snapshot: SetupSnapshot) {
+        let mut word = pack(snapshot);
+        if self.broken_after_launch() {
+            word |= MAY_OPEN;
+        }
+        if self.word.swap(word, Ordering::AcqRel) != word {
+            self.call_wake();
+        }
+    }
+
+    /// Called with no lock held.
+    fn call_wake(&self) {
+        let wake = lock(&self.wake).clone();
+        if let Some(wake) = wake {
+            wake();
         }
     }
 }
@@ -1149,6 +1548,8 @@ fn encode(value: DriverSetup) -> u8 {
         DriverSetup::Failed(SetupFailure::BlockedByPolicy) => 8,
         DriverSetup::Failed(SetupFailure::InvalidBundle) => 9,
         DriverSetup::Failed(SetupFailure::Other) => 10,
+        DriverSetup::Failed(SetupFailure::StateUnreadable) => 11,
+        DriverSetup::Finding => 12,
     }
 }
 
@@ -1164,6 +1565,8 @@ fn decode(value: u8) -> DriverSetup {
         8 => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
         9 => DriverSetup::Failed(SetupFailure::InvalidBundle),
         10 => DriverSetup::Failed(SetupFailure::Other),
+        11 => DriverSetup::Failed(SetupFailure::StateUnreadable),
+        12 => DriverSetup::Finding,
         _ => DriverSetup::Unknown,
     }
 }
@@ -1181,6 +1584,33 @@ fn decode_listed(listed: u8) -> Option<bool> {
         1 => Some(false),
         2 => Some(true),
         _ => None,
+    }
+}
+
+/// The word's bits: 0-7 the state, 8-9 "listed", 10 "in place", 11 "may
+/// open".
+const IN_PLACE: u32 = 1 << 10;
+const MAY_OPEN: u32 = 1 << 11;
+
+fn pack(snapshot: SetupSnapshot) -> u32 {
+    let mut word =
+        u32::from(encode(snapshot.state)) | u32::from(encode_listed(snapshot.listed)) << 8;
+    if snapshot.in_place {
+        word |= IN_PLACE;
+    }
+    if snapshot.may_open {
+        word |= MAY_OPEN;
+    }
+    word
+}
+
+fn unpack(word: u32) -> SetupSnapshot {
+    let [state, listed, ..] = word.to_le_bytes();
+    SetupSnapshot {
+        state: decode(state),
+        listed: decode_listed(listed & 0b11),
+        in_place: word & IN_PLACE != 0,
+        may_open: word & MAY_OPEN != 0,
     }
 }
 
@@ -1209,6 +1639,38 @@ impl System for Apple {
             OSSystemExtensionRequest::activationRequestForExtension_queue(&identifier, queue)
         };
         Some(submit(request, reply))
+    }
+
+    /// The workspace observer of macOS 15.1 and later. Mozilla VPN registers
+    /// the same observer on 15.1 and later and only warns when that fails
+    /// (`macosextensioncontroller.mm` lines 41-48 at de078a96): no notice is
+    /// a lost hint, not a fault, since the reads go on as before.
+    fn observe(&self, _queue: &DispatchQueue, tell: Tell) -> Option<Observation> {
+        // Checked before the observer class or the workspace class is first
+        // touched: objc2 resolves both at run time, and the workspace and
+        // its observer protocol exist only from macOS 15.1 on.
+        if !objc2::available!(macos = 15.1) {
+            tracing::info!("the system offers no notice of extension changes here");
+            return None;
+        }
+        let observer = Observer::new(tell);
+        // SAFETY: `sharedWorkspace` has no precondition, and the class
+        // exists on this system (checked above). The host carries the
+        // system-extension entitlement the header asks for.
+        let workspace = unsafe { OSSystemExtensionsWorkspace::sharedWorkspace() };
+        // SAFETY: the observer implements the protocol with the header's
+        // types (the coercions below its class), and the returned
+        // `Observation` retains it for the driver's life.
+        match unsafe { workspace.addObserver_error(ProtocolObject::from_ref(&*observer)) } {
+            Ok(()) => Some(Observation::new(Some(observer))),
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "the notice of extension changes could not be registered"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -1322,22 +1784,18 @@ define_class!(
     }
 );
 
-/// The delegate methods' Rust types, each coerced to the type of the
-/// crate's trait method it stands for: a method whose types drift from the
-/// header's does not compile.
+/// The delegate's and the observer's methods' Rust types, each coerced to
+/// the type of the crate's trait method it stands for: a method whose types
+/// drift from the header's does not compile.
 // `define_class!` emits each method as an `extern "C-unwind"` function
 // that also takes the selector; the trait's are Rust functions without it.
 // These helpers line both up argument by argument, so each method's types
 // must equal the trait method's for the crate to compile.
-const fn same_1<A>(_: extern "C-unwind" fn(&Delegate, Sel, A), _: unsafe fn(&Delegate, A)) {}
-const fn same_2<A, B>(
-    _: extern "C-unwind" fn(&Delegate, Sel, A, B),
-    _: unsafe fn(&Delegate, A, B),
-) {
-}
-const fn same_3<A, B, C, R>(
-    _: extern "C-unwind" fn(&Delegate, Sel, A, B, C) -> R,
-    _: unsafe fn(&Delegate, A, B, C) -> R,
+const fn same_1<T, A>(_: extern "C-unwind" fn(&T, Sel, A), _: unsafe fn(&T, A)) {}
+const fn same_2<T, A, B>(_: extern "C-unwind" fn(&T, Sel, A, B), _: unsafe fn(&T, A, B)) {}
+const fn same_3<T, A, B, C, R>(
+    _: extern "C-unwind" fn(&T, Sel, A, B, C) -> R,
+    _: unsafe fn(&T, A, B, C) -> R,
 ) {
 }
 
@@ -1425,6 +1883,82 @@ impl Delegate {
         if let Some(shared) = self.ivars().shared.upgrade() {
             shared.post(fact);
         }
+    }
+}
+
+// --- the observer -----------------------------------------------------------
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirement; the class adds no
+    // `Drop`; its ivar (`Tell`, a `Send + Sync` closure) makes the class and
+    // `Retained<Observer>` `Send + Sync`, which the system's calls on any
+    // thread need.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AllocAnyThread]
+    #[name = "GarimSetupExtensionObserver"]
+    #[ivars = Tell]
+    pub(super) struct Observer;
+
+    // SAFETY: `NSObjectProtocol` has no requirement beyond `NSObject`'s.
+    unsafe impl NSObjectProtocol for Observer {}
+
+    // SAFETY: the three methods of `OSSystemExtensionsWorkspace.h`, with the
+    // Rust types of the crate's `OSSystemExtensionsWorkspaceObserver` trait
+    // (objc2-system-extensions 0.3.2); the coercions below the class check
+    // them, as the delegate's are checked.
+    unsafe impl OSSystemExtensionsWorkspaceObserver for Observer {
+        #[unsafe(method(systemExtensionWillBecomeEnabled:))]
+        fn will_become_enabled(&self, info: &OSSystemExtensionInfo) {
+            self.noticed(info);
+        }
+
+        #[unsafe(method(systemExtensionWillBecomeDisabled:))]
+        fn will_become_disabled(&self, info: &OSSystemExtensionInfo) {
+            self.noticed(info);
+        }
+
+        #[unsafe(method(systemExtensionWillBecomeInactive:))]
+        fn will_become_inactive(&self, info: &OSSystemExtensionInfo) {
+            self.noticed(info);
+        }
+    }
+);
+
+const _: () = {
+    same_1(
+        Observer::will_become_enabled,
+        <Observer as OSSystemExtensionsWorkspaceObserver>::systemExtensionWillBecomeEnabled,
+    );
+    same_1(
+        Observer::will_become_disabled,
+        <Observer as OSSystemExtensionsWorkspaceObserver>::systemExtensionWillBecomeDisabled,
+    );
+    same_1(
+        Observer::will_become_inactive,
+        <Observer as OSSystemExtensionsWorkspaceObserver>::systemExtensionWillBecomeInactive,
+    );
+};
+
+impl Observer {
+    fn new(tell: Tell) -> Retained<Observer> {
+        let allocated = Observer::alloc().set_ivars(tell);
+        // SAFETY: the ivars are set before `NSObject`'s designated
+        // initialiser runs, which `define_class!` requires.
+        unsafe { msg_send![super(allocated), init] }
+    }
+
+    /// Tells the driver of a notice about Garim's extension; others (the
+    /// workspace reports every extension of the app's team) are dropped.
+    /// `tell` only queues: the machine is never stepped here.
+    fn noticed(&self, info: &OSSystemExtensionInfo) {
+        guarded((), || {
+            // SAFETY: the object comes from the system for the duration of
+            // the callback and is read only inside it.
+            let identifier = unsafe { info.bundleIdentifier() };
+            if identifier.to_string() == EXTENSION_ID {
+                (self.ivars())();
+            }
+        });
     }
 }
 

@@ -69,13 +69,17 @@
 //!   the maintainer, and this guard holds until they answer;
 //! - [`RealSource`] is a [`Gate`]: no part of the camera system (capture,
 //!   reader watch, virtual camera) is made or called until this process's
-//!   driver setup has ended its launch step or the launch-step limit has
-//!   passed; the gate then opens at `start`'s wait or at any gate call
-//!   after it (`readers`, `cameras`) (ADR-0012, amendment of 2026-12-08, "No device call
-//!   before the answer": a process that had listed the devices before its
-//!   request did not see the replaced camera within 10 s). The one
-//!   call before that is the access status read, which that amendment
-//!   names as the measured exception.
+//!   driver setup says it may be (`SetupSnapshot::may_open`: the launch
+//!   step has ended and the camera extension is in place, or the driver
+//!   cannot say, its own clock exits included); the gate then opens at the
+//!   first gate call that finds it so (`start`, `readers`, `cameras`) and
+//!   never closes (ADR-0012, amendment of 2026-12-09). A start while it is
+//!   held fails and makes nothing; the gate asks for a new start when it
+//!   opens. The rule rests on what the amendment of 2026-12-08 measured
+//!   ("No device call before the answer": a process that had listed the
+//!   devices before its request did not see the replaced camera within
+//!   10 s). The one call before the gate opens is the access status read,
+//!   which that amendment of 2026-12-08 names as the measured exception.
 
 use std::cell::{Cell, OnceCell};
 use std::num::{NonZeroU8, NonZeroU32};
@@ -574,19 +578,29 @@ impl<C: Capture, M> Source<C, M> {
 /// The error of a start when no source can be made: an earlier `make`
 /// panicked, and its panic reached whichever call made the source: the
 /// keeper's (a start, `readers` or `cameras`), which logged it, or, where
-/// the step had already ended, `Gate::from_parts`'s own caller. No later
+/// the gate was open from the start, `Gate::from_parts`'s own caller. No later
 /// start can do better.
 const NOT_MADE: StageError = StageError {
     stage: Stage::Output,
     recovery: Recovery::Fatal,
 };
 
+/// The error of a start while the camera system is held back because the
+/// camera extension is not in place (`SetupSnapshot::may_open` is false):
+/// nothing was made. The gate asks for a new start when it opens.
+pub(crate) const HELD: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::WaitForDevice,
+};
+
 /// The source `main` gives the window. It holds the camera system back
-/// until this process's driver setup has ended its launch step
-/// ([`DriverSetupHandle::launch_step_ended`]), and makes the real source
-/// then: at once where that step has already ended (every system but
-/// macOS), otherwise at the first gate call after it, or in `start`, which
-/// waits for the step up to [`garim_vcam::LAUNCH_STEP_LIMIT`].
+/// until this process's driver setup says it may be made
+/// (`SetupSnapshot::may_open`, ADR-0012, amendment of 2026-12-09), and
+/// makes the real source then:
+/// at once where that is already so (every system but macOS), otherwise
+/// at the first gate call that finds it so. `start` first waits for the
+/// launch step, up to [`garim_vcam::LAUNCH_STEP_LIMIT`], but never for the
+/// extension to come into place.
 pub struct Gate<S> {
     setup: DriverSetupHandle,
     whole_frame_picture: bool,
@@ -597,6 +611,9 @@ pub struct Gate<S> {
     make: Cell<Option<Box<dyn FnOnce() -> S + Send>>>,
     /// The make has run (or begun and panicked): no start waits again.
     tried: Cell<bool>,
+    /// A start failed [`HELD`] and no start has run since: the make asks
+    /// the keeper for a new one.
+    held_start: Cell<bool>,
     inner: OnceCell<S>,
     /// The keeper's, kept for a source made after `attach`.
     retry: Option<RetryHandle>,
@@ -606,15 +623,15 @@ pub struct Gate<S> {
 
 impl<S: LoopSource> Gate<S> {
     /// A gate over the source `make` makes. `make` runs at most once, and
-    /// only once `setup` says its launch step has ended: here, at once,
-    /// when it has ended already, otherwise at the first gate call after
-    /// that, or in [`LoopSource::start`] after its wait. `set_demand`
+    /// only once `setup`'s snapshot says the camera system may be made:
+    /// here, at once, when it says so already, otherwise at the first gate
+    /// call that finds it so. `set_demand`
     /// writes the reader demand into a made source. `access` answers
     /// [`Gate::access_handle`]; a request through it before the gate opens
     /// is remembered and made when the gate opens, just before the source
     /// is made. A panic of `make` reaches the caller of the gate call that
-    /// made it: the keeper, which catches it, or, where the step has
-    /// already ended (Windows, Linux), the caller of `from_parts` itself on
+    /// made it: the keeper, which catches it, or, where the gate is open
+    /// from the start (Windows, Linux), the caller of `from_parts` itself on
     /// its own thread (for `RealSource::new`, `main`'s). Every later start
     /// then fails `Output`,
     /// `Fatal`.
@@ -634,11 +651,16 @@ impl<S: LoopSource> Gate<S> {
             set_demand,
             make: Cell::new(Some(Box::new(make))),
             tried: Cell::new(false),
+            held_start: Cell::new(false),
             inner: OnceCell::new(),
             retry: None,
             camera: CameraChoice::Automatic,
         };
-        gate.opened();
+        // Made here only where the gate is open from the start (Windows,
+        // Linux): no gate waited, so nothing is announced.
+        if gate.may_make() {
+            gate.make_once(false);
+        }
         gate
     }
 
@@ -673,17 +695,30 @@ impl<S: LoopSource> Gate<S> {
         self.setup.clone()
     }
 
-    /// The source, made now if the launch step has ended; `None` before.
+    /// Whether the source may be made now: it is made already, or the
+    /// driver setup says the camera system may be (every exit, the clock's
+    /// included, is in `may_open`, which never goes back).
+    fn may_make(&self) -> bool {
+        self.inner.get().is_some() || self.setup.snapshot().may_open
+    }
+
+    /// The source, made now if the gate may open; `None` before.
     fn opened(&self) -> Option<&S> {
-        if self.inner.get().is_none() && !self.setup.launch_step_ended() {
+        if !self.may_make() {
             return None;
         }
         self.made()
     }
 
-    /// The source, made now whatever the step says; `None` only when an
-    /// earlier `make` panicked.
+    /// The source, made now whatever the driver setup says; `None` only
+    /// when an earlier `make` panicked.
     fn made(&self) -> Option<&S> {
+        self.make_once(true)
+    }
+
+    /// [`Gate::made`]; a make after the gate waited is logged when
+    /// `announce`.
+    fn make_once(&self, announce: bool) -> Option<&S> {
         if let Some(inner) = self.inner.get() {
             return Some(inner);
         }
@@ -700,25 +735,62 @@ impl<S: LoopSource> Gate<S> {
             inner.attach(retry.clone());
         }
         inner.set_camera(&self.camera);
-        Some(self.inner.get_or_init(|| inner))
+        let inner = self.inner.get_or_init(|| inner);
+        if announce {
+            if self.setup.snapshot().in_place {
+                tracing::info!("the camera system starts: the camera extension is in place");
+            } else {
+                tracing::info!(
+                    "the camera system starts: the camera extension's state is not known"
+                );
+            }
+        }
+        // A start was refused while the gate was held: the gate asks, on the
+        // user's behalf, for the start it refused. `User` because the keeper
+        // re-arms an `Output` error for that cause only (`keeper::rearms`).
+        if self.held_start.take()
+            && let Some(retry) = &self.retry
+        {
+            retry.retry(RetryCause::User);
+        }
+        Some(inner)
     }
 }
 
 impl<S: LoopSource> LoopSource for Gate<S> {
     /// Before the launch step has ended: waits for it, on the keeper's
-    /// thread, up to the driver's bound, and makes the source whatever the
-    /// wait returned, so a step that never ends delays the first start by
-    /// the bound and never hangs it; once a make has run, panicked or
-    /// not, no start waits again. Then the made source's `start`.
+    /// thread, up to the driver's bound, so a step that never ends delays
+    /// the first start by the bound and never hangs it; there is no wait
+    /// for the extension to come into place. Then, while the gate is held,
+    /// fails [`HELD`] and makes nothing; the gate asks for a new start when
+    /// it opens. Otherwise makes the source and hands on its `start`. Once a
+    /// make has run, panicked or not, no start waits or is held again.
     ///
     /// # Errors
     ///
-    /// The made source's error; `Output`, `Fatal`, when no source can be
-    /// made because an earlier `make` panicked.
+    /// [`HELD`] (`Output`, `WaitForDevice`) while the gate is held; the
+    /// made source's error; `Output`, `Fatal`, when no source can be made
+    /// because an earlier `make` panicked.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        // The launch step's own wait comes before the gate's question: at an
+        // ordinary launch `may_open` is false until that step ends, so
+        // asking first would fail the first start `HELD` on every Mac whose
+        // extension is already approved and bring it back only through the
+        // retry. The wait is the launch step's own, bounded, as before. A
+        // start under a held gate is rare: the window asks for none while
+        // it shows a setup frame.
         if !self.tried.get() && !self.setup.launch_step_ended() && !self.setup.wait_launch_step() {
-            tracing::warn!("the launch step ran out; the gate opens");
+            // Not "the gate opens": the limit is a clock exit, but a step
+            // that ends just after the wait, with the extension not in
+            // place, leaves the gate held.
+            tracing::warn!("the launch step ran out");
         }
+        if !self.tried.get() && !self.may_make() {
+            self.held_start.set(true);
+            return Err(HELD);
+        }
+        // This start goes on: no retry is owed for an earlier held one.
+        self.held_start.set(false);
         self.made();
         self.inner.get_mut().ok_or(NOT_MADE)?.start(settings)
     }
@@ -737,7 +809,7 @@ impl<S: LoopSource> LoopSource for Gate<S> {
         self.inner.get().and_then(LoopSource::access)
     }
 
-    /// The source's, made now if the launch step has ended; `None` before.
+    /// The source's, made now if the gate may open; `None` before.
     fn readers(&self) -> Option<ReaderCount> {
         self.opened()?.readers()
     }
@@ -750,7 +822,7 @@ impl<S: LoopSource> LoopSource for Gate<S> {
         }
     }
 
-    /// The source's, made now if the launch step has ended; `None` before,
+    /// The source's, made now if the gate may open; `None` before,
     /// and the keeper lists again only on a new request or a camera's
     /// arrival.
     fn cameras(&self) -> Option<Listing> {
@@ -775,9 +847,10 @@ impl RealSource {
     /// device and loads no library. Decodes the bundled cover pictures
     /// once, here. Gets this process's driver setup
     /// (`garim_vcam::system_driver_setup`), so it is for a start with a
-    /// window only. Where that setup's launch step has already ended
-    /// (Windows, Linux) it makes the real source here; on macOS it makes it
-    /// once the step has ended. A failure to find the installation or to
+    /// window only. Where that setup says at once that the camera system may
+    /// be made (Windows, Linux) it makes the real source here; on macOS it
+    /// makes it once the setup says so (ADR-0012, amendment of 2026-12-09).
+    /// A failure to find the installation or to
     /// decode the pictures is kept and met by each start as
     /// [`LoopSource::start`] describes. Call it once per process: each
     /// source made keeps another reader watch. Reader demand is off
@@ -823,9 +896,9 @@ fn open_real(
         // or the keeper's thread.
         Some(watch) => {
             let watch: &'static ReaderWatch = Box::leak(Box::new(watch));
-            // Once the launch-step limit has passed (at `start`'s wait or any
-            // gate call after it), the step may not have ended here, against
-            // `follow_watch`'s precondition; accepted: the driver may then
+            // Made once the setup's snapshot says the camera system may be,
+            // as `follow_watch` asks. When that came from a clock exit the
+            // step may not have ended here; accepted: the driver may then
             // never see the replaced camera listed, which is the truth of
             // this process.
             setup.follow_watch(watch);
@@ -1283,6 +1356,16 @@ mod tests {
         (slot, asked)
     }
 
+    /// The gate's retry after a held start is `User` because the keeper
+    /// re-arms an `Output` error for that cause only.
+    #[test]
+    fn a_held_start_is_rearmed_by_the_user_only() {
+        use crate::keeper::{RetryCause, rearms};
+        assert!(rearms(&super::HELD, RetryCause::User));
+        assert!(!rearms(&super::HELD, RetryCause::Device));
+        assert!(!rearms(&super::HELD, RetryCause::Permission));
+    }
+
     #[test]
     fn an_open_between_the_status_read_and_the_exchange_leaves_one_request() {
         let (slot, asked) = held_handle(true);
@@ -1303,11 +1386,13 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
-    /// Camera access not asked yet, the driver's launch step ended after
-    /// the gate was made: the keeper's next `readers()` makes the source,
-    /// once, and asks the system for nothing. The setup guide's Garim
-    /// Camera step relies on this: the source, and with it the reader
-    /// watch, is made without waiting for camera access.
+    /// Camera access not asked yet, the gate held from its making, and the
+    /// driver saying after it that the camera system may be made (its
+    /// launch step ended and the extension in place): the keeper's next
+    /// `readers()` makes the source, once, and asks the system for
+    /// nothing. The setup guide's Garim Camera step relies on this: the
+    /// source, and with it the reader watch, is made without waiting for
+    /// camera access.
     #[test]
     fn readers_after_the_launch_step_makes_the_source_once_and_asks_no_access() {
         use crate::keeper::LoopSource;
@@ -1316,6 +1401,8 @@ mod tests {
             recovery: Recovery::Fatal,
         };
         let (handle, control) = garim_vcam::fake::driver_setup();
+        control.set_may_open(false);
+        control.set_in_place(false);
         let capture = garim_capture::fake::FakeCapture::new();
         let script = capture.access();
         script.set(Access::Pending);
@@ -1328,14 +1415,12 @@ mod tests {
         };
         let held = Source::from_parts(capture, Err(refused), Err(refused), ());
         let gate = super::Gate::from_parts(handle, false, held.access_handle(), make, |_, _| {});
-        assert_eq!(made.load(Ordering::SeqCst), 0, "made before the step ended");
+        assert_eq!(made.load(Ordering::SeqCst), 0, "made while held");
         assert!(gate.readers().is_none());
-        assert_eq!(
-            made.load(Ordering::SeqCst),
-            0,
-            "readers made it before the step ended"
-        );
+        assert_eq!(made.load(Ordering::SeqCst), 0, "readers made it while held");
         control.end_step();
+        control.set_in_place(true);
+        control.set_may_open(true);
         let _ = gate.readers();
         assert_eq!(made.load(Ordering::SeqCst), 1);
         let _ = gate.readers();
