@@ -53,7 +53,10 @@ Korean UI at no design cost, under licences we can ship.
   platform and in the wireframes.
 - Bad, because the look is close to Karrot's products; the accent has the
   same value as its signature colour. The owner accepted this.
-- Bad, because white on the accent is 2.9:1; the accent is limited to
+- Bad, because white on the accent is 2.9:1 (3.99:1 on its pressed shade in
+  light, 2.03:1 in dark; and, outside the accent, the unselected radio's
+  ring, the pale swatches' edge and the segmented control's chosen state
+  are below SC 1.4.11's 3:1 by the owner's choice of look, 2026-12-09); the accent is limited to
   the bold label of a screen's main button and to non-text marks.
 - Bad, because three font files add about 4.7 MB to every package.
 - License consequence: SEED Design is Apache-2.0; values taken from it are
