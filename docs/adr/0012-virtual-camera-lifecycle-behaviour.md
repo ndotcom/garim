@@ -273,7 +273,7 @@ when the user starts it. The other systems are unchanged.
 ## Note, 2026-12-02: the Windows filter's start
 
 ADR-0021's amendment "the filter starts the host" is the Windows form of
-item 2. [pending: #619] [2026-12-09 (#619): the shipped filter does not
+item 2. [2026-12-09 (#619): the shipped filter does not
 start the host today: the call that may start it is absent until the
 conditions of ADR-0019's note are complete (ADR-0021). (Entered by the
 coordinator; wording to be reviewed by the maintainer.)] It names the readers that start nothing (session 0, below medium

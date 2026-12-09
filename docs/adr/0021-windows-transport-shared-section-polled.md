@@ -797,7 +797,7 @@ here. A reader's graph starting a real host has not been run.
   and the argument `GARIM_STARTED_BY_CAMERA_ARGUMENT`); no byte of the
   layout changes, and the layout's tests are unchanged. Until an installer
   writes the value the filter starts nothing: the value is the switch.
-  [pending: #619] [Changed 2026-12-09 (#619): the shipped filter does not
+  [Changed 2026-12-09 (#619): the shipped filter does not
   call the start step: a reader's run only records that it wants the host.
   The call returns with the change that completes the conditions of
   ADR-0019's note; from then on both that call and the value are needed
