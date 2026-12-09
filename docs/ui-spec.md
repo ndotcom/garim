@@ -781,7 +781,7 @@ region was detected in that same frame; after a brief loss the kept
 frame has a held region, so the solid cover is sent (ADR-0004's
 amendment of 2026-12-05, "What this costs", items 9 and 15; held by
 the pipeline test
-`the_freeze_under_the_default_style_sends_the_kept_frame_or_the_solid_cover_never_a_bare_face`). The detail
+`the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_never_a_bare_face`). The detail
 string's wording is on the list for the maintainer's wording pass.
 (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
 
