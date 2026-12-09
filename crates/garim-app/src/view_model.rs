@@ -1496,9 +1496,11 @@ impl RefusedClock {
     /// [`Facts::refused_long`]: a run is under way, it was first seen more
     /// than [`REFUSED_AFTER`] ago, and it grew within [`STALE_AFTER`] (a run
     /// that stopped growing is a loop that stopped sending, not a driver
-    /// that refuses). A `now` earlier than an instant already seen counts as
-    /// that instant.
+    /// that refuses). A `now` earlier than the instant the run last grew (or
+    /// began) counts as that instant, so neither instant kept moves back.
     pub fn seen(&mut self, refused_runs: u64, refused_in_run: u64, now: Instant) -> bool {
+        // Neither instant kept ever moves back.
+        let now = self.run.map_or(now, |run| now.max(run.last_grew));
         let run = match self.run {
             Some(run) if run.runs == refused_runs && refused_in_run >= run.in_run => RefusedRun {
                 in_run: refused_in_run,
@@ -5462,6 +5464,15 @@ mod tests {
             assert!(!clock.seen(1, millis + 1, start + ms(millis)), "{millis}");
         }
         assert!(clock.seen(1, 2002, start + ms(2001)));
+    }
+
+    #[test]
+    fn a_now_that_goes_back_counts_as_the_latest_instant_seen() {
+        let start = Instant::now();
+        let mut clock = RefusedClock::default();
+        clock.seen(1, 1, start);
+        assert!(clock.seen(1, 5, start + ms(3000)));
+        assert!(clock.seen(1, 6, start + ms(1000)));
     }
 
     /// The counts of the second feed are no lower than the first's, so only

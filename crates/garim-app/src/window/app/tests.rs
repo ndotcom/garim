@@ -12825,11 +12825,13 @@ fn refusals_read_not_connected_on_the_tray_while_the_window_is_hidden() {
         time.unseen(&mut run);
         assert_eq!(last(&run.record), Some((Glyph::SolidMask, covered.clone())));
     }
+    // From the first pass past 2 s (the eighth, at 2.1 s) on.
+    let not_connected = run.app.strings.label(BADGE_NOT_CONNECTED);
     for _ in 0..3 {
         time.unseen(&mut run);
+        let told = Some((Glyph::MaskWithDot, not_connected.clone()));
+        assert_eq!(last(&run.record), told);
     }
-    let not_connected = run.app.strings.label(BADGE_NOT_CONNECTED);
-    assert_eq!(last(&run.record), Some((Glyph::MaskWithDot, not_connected)));
 }
 
 /// Waits until a loop of a later generation than `after` runs and its
