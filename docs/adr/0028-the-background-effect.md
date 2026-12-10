@@ -280,12 +280,13 @@ a matte of its own.
   the count is forgiven after 30 seconds of capture time and 10 good
   runs, applied at the next failure; an error that cannot be retried (a
   model that cannot be loaded) closes it at once. A run declared hung
-  closes the stage, since its thread cannot be rebuilt in that loop; the
+  closes the stage until that run returns, since its thread cannot be rebuilt in that loop; the
   next loop starts a new thread. A run declared hung that later returns
   (a run in flight across a sleep or a stall of the system) reopens the
   stage; its own matte is discarded by the bound. Switching the effect
   off clears every matte and the smoothing state and reopens a stage
-  closed by counted failures, but not one closed as hung. The inference
+  closed by counted failures, but not one closed as hung, which reopens only when its run returns or
+  when the next loop starts its thread. The inference
   thread, which sees the setting on every frame, drives the clearing.
 - A poisoned lock in the matte store or the mailbox gives no matte,
   never an `Err`.
