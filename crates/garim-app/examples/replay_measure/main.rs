@@ -350,8 +350,10 @@ Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 --matte runs a person-segmentation model (one input 256x144 RGB, one
 channel out) through garim-vision's test hook inside the real pipeline,
 to measure what it costs the face cover; nothing of it reaches the
-product's policy or cover. --matte-every counts detect calls: the
-segmenter runs on calls 0, n, 2n, ... (default 1). --matte-thread
+product's policy or cover. --matte-every counts the detect calls that
+reached the real detector and returned, a failed one included (it is
+not segmented): the segmenter runs on calls 0, n, 2n, ... (default 1).
+--matte-thread
 inference (the default) runs it in the detector's wrapper on the
 inference thread; own runs it on the tool's replay-matte thread, raised
 as the inference thread, and the downscale runs on the detector thread
@@ -859,7 +861,9 @@ impl<C: Cover> MarkingCover<C> {
 }
 
 /// `make`, each cover it builds wrapped; with `matte`, each wrapper gets
-/// its matte side, the compositor and its buffers made with it.
+/// its matte side, the compositor and its buffers made with it (a
+/// compositor that cannot be built is counted and the cover built
+/// without it).
 fn marking<S, C: Cover>(
     mut make: impl FnMut(S) -> Result<C, StageError> + Send + 'static,
     log: Arc<ComposeLog>,
@@ -872,10 +876,7 @@ fn marking<S, C: Cover>(
             inner,
             log: Arc::clone(&log),
             delayer: delayer.clone(),
-            matte: matte
-                .as_ref()
-                .map(matte::CoverMatteParts::build)
-                .transpose()?,
+            matte: matte.as_ref().map(matte::CoverMatteParts::build),
         })
     }
 }
@@ -4680,7 +4681,7 @@ mod tests {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
         for words in [
             "[--matte <segmenter .onnx> [--matte-every <n>] [--matte-thread inference|own] [--composite blur]]",
-            "--matte-every counts detect calls",
+            "--matte-every counts the detect calls that reached the real detector and returned, a failed one included (it is not segmented)",
             "the downscale runs on the detector thread (an assumption of this measurement)",
             "the composite is drawn after the cover, the reverse of the feature's order",
             "no picture is judged for looks",
@@ -4941,7 +4942,7 @@ mod tests {
         matte::text::warnings(&mut text, &report, &[]);
         assert_eq!(
             text,
-            "# WARNING: every matte run failed\n# matte: discard this run\n"
+            "# WARNING: every matte run failed\n# matte verdict: discard this run\n"
         );
     }
 
@@ -4977,7 +4978,7 @@ mod tests {
         assert_eq!(
             text,
             "# WARNING: matte runner rebuild failed 1\n# WARNING: no matte run was made\n\
-             # matte: discard this run\n"
+             # matte verdict: discard this run\n"
         );
     }
 
@@ -5157,7 +5158,7 @@ mod tests {
         matte::text::warnings(&mut text, &one_run, composes.calls());
         assert_eq!(
             text,
-            "# WARNING: the composite panicked 1\n# matte: discard this run\n"
+            "# WARNING: the composite panicked 1\n# matte verdict: discard this run\n"
         );
     }
 
@@ -5519,7 +5520,7 @@ mod tests {
         let text = report(&matte_options(true), 3, &measured).replace("\r\n", "\n");
         let lines: Vec<&str> = text
             .lines()
-            .filter(|line| line.starts_with("# matte: "))
+            .filter(|line| line.starts_with("# matte verdict: "))
             .collect();
         lines.last().unwrap().to_string()
     }
@@ -5528,11 +5529,11 @@ mod tests {
         measured.matte.as_mut().unwrap()
     }
 
-    const DISCARD: &str = "# matte: discard this run";
+    const DISCARD: &str = "# matte verdict: discard this run";
 
     #[test]
     fn a_clean_matte_run_reads_ok() {
-        assert_eq!(matte_verdict(|_| ()), "# matte: ok");
+        assert_eq!(matte_verdict(|_| ()), "# matte verdict: ok");
         // The tool's own verdict is unchanged by the matte line.
         let text = report(&matte_options(true), 3, &measured_with_matte());
         assert_eq!(text.replace("\r\n", "\n").lines().last(), Some("# valid"));
@@ -5633,5 +5634,122 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         let report = parts.sink.totals.report(0);
         assert_eq!((report.runs, report.errors, report.skipped), (1, 0, 1));
+    }
+
+    #[test]
+    fn an_inline_segmenter_panic_is_counted_and_reads_discard() {
+        let recorders = test_recorders(8, 0);
+        let panicking: matte::SegmenterFactory = Arc::new(|| {
+            Ok(
+                Box::new(|_: &[f32], _: &mut [f32]| -> Result<(), StageError> {
+                    panic!("the matte model panicked")
+                }) as matte::Segmenter,
+            )
+        });
+        let parts = segmenting_parts(1, panicking);
+        let make = || {
+            Ok(FixedDetector {
+                found: vec![detection()],
+                fail: None,
+            })
+        };
+        let mut detector = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        )()
+        .unwrap();
+        // The panic still leaves the wrapper's `detect`, as a detect panic
+        // would, and the call is not recorded as returned.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            detect_frame(&mut detector, 6)
+        }));
+        assert!(caught.is_err());
+        assert_eq!(recorders.detects.copy().of(6), Some(Detected::Entered));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 0));
+        let report = parts.sink.totals.report(0);
+        assert_eq!((report.runs, report.segmenter_panicked), (1, 1));
+        let mut text = String::new();
+        matte::text::warnings(&mut text, &report, &[]);
+        assert_eq!(
+            text,
+            "# WARNING: the segmenter panicked 1\n# matte verdict: discard this run\n"
+        );
+    }
+
+    /// The parts of the real second cover, at the size of `cover_at`'s
+    /// frames, with this tool's settings, as `real_cover` builds the first.
+    fn real_composite_parts(size: FrameSize) -> matte::CompositeParts {
+        let artwork = artwork::load().unwrap();
+        matte::CompositeParts {
+            size,
+            render: settings(FaceLost::Blur, &artwork).render,
+            covers: artwork.covers,
+        }
+    }
+
+    #[test]
+    fn the_real_compositor_draws_a_frame() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        put_matte(&table, 3, 0.5);
+        let parts = matte::CoverMatteParts {
+            table: Arc::clone(&table),
+            composite: Some(real_composite_parts(FrameSize::new(40, 30).unwrap())),
+            totals: Arc::new(matte::MatteTotals::default()),
+        };
+        let mut cover = MarkingCover {
+            inner: ShowsFrame(3),
+            log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
+            matte: Some(parts.build()),
+        };
+        let bytes = cover_at(&mut cover, 3, PolicyOutput::Covered);
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert!(
+            matches!(used.composite, Some(matte::Composited::Drawn(_))),
+            "{used:?}"
+        );
+        // Half the cover's 0x40 and half the blur of the input, which is
+        // black away from its corner tags.
+        let middle = &bytes[(15 * 40 + 20) * 4..][..4];
+        assert_ne!(middle[..3], [0x40; 3], "{middle:?}");
+        assert_eq!((shown(&bytes), mark_of(&bytes)), (Some(3), Some(0)));
+    }
+
+    #[test]
+    fn a_compositor_that_cannot_be_built_turns_compositing_off_and_is_counted() {
+        let recorders = test_recorders(0, 8);
+        let totals = Arc::new(matte::MatteTotals::default());
+        // So wide that the product's strong blur refuses its scratch size
+        // (its downscale factor overflows) before anything is allocated.
+        let too_wide = FrameSize::new(400_000, 1).unwrap();
+        let parts = matte::CoverMatteParts {
+            table: Arc::new(matte::MatteTable::new()),
+            composite: Some(real_composite_parts(too_wide)),
+            totals: Arc::clone(&totals),
+        };
+        let mut covers = marking(
+            |()| Ok(ShowsFrame(3)),
+            Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
+            Some(parts),
+        );
+        // The product's cover is still built, without a compositor.
+        let cover = covers(()).unwrap();
+        assert!(cover.matte.as_ref().is_some_and(|m| m.compositor.is_none()));
+        let report = matte::MatteReport {
+            runs: 1,
+            ..totals.report(0)
+        };
+        assert_eq!(report.compositor_build_failed, 1);
+        let mut text = String::new();
+        matte::text::warnings(&mut text, &report, &[]);
+        assert_eq!(
+            text,
+            "# WARNING: compositor build failed 1\n# matte verdict: discard this run\n"
+        );
     }
 }

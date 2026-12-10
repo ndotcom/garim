@@ -249,7 +249,7 @@ fn a_matte_thread_that_does_not_stop_is_left_after_the_bound_and_reported() {
     assert_eq!(
         text,
         "# WARNING: the matte thread did not stop; its last run was left\n\
-         # matte: discard this run\n"
+         # matte verdict: discard this run\n"
     );
     // The thread left behind ends once released; nothing waits for it.
     release.send(()).unwrap();

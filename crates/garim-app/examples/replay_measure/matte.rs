@@ -194,6 +194,11 @@ pub(crate) struct MatteTotals {
     skipped: AtomicU64,
     /// Inline segmenters that could not be built with a detector.
     rebuild_failed: AtomicU64,
+    /// Inline segmenter runs that panicked (the panic itself unwinds out of
+    /// `detect`, as the product's detect panic would).
+    segmenter_panicked: AtomicU64,
+    /// Compositors that could not be built with a cover.
+    compositor_build_failed: AtomicU64,
     thread_panicked: AtomicBool,
     segment: Slept,
     handover: Slept,
@@ -207,6 +212,8 @@ pub(crate) struct MatteReport {
     pub(crate) skipped: u64,
     pub(crate) replaced: u64,
     pub(crate) rebuild_failed: u64,
+    pub(crate) segmenter_panicked: u64,
+    pub(crate) compositor_build_failed: u64,
     pub(crate) thread_panicked: bool,
     /// The matte thread did not stop within [`MATTE_STOP_BOUND`] and was
     /// left running.
@@ -225,6 +232,8 @@ impl MatteTotals {
             skipped: load(&self.skipped),
             replaced,
             rebuild_failed: load(&self.rebuild_failed),
+            segmenter_panicked: load(&self.segmenter_panicked),
+            compositor_build_failed: load(&self.compositor_build_failed),
             thread_panicked: self.thread_panicked.load(Ordering::Relaxed),
             thread_left: false,
             segment: self.segment.snapshot(),
@@ -581,7 +590,15 @@ impl Segmenting {
             }
             Route::Inline { segment, weights } if prepared => {
                 MatteTotals::bump(&totals.runs);
-                if segment(&self.input, weights).is_err() {
+                // Counts a panic of the run without catching it: it unwinds
+                // out of `detect`, where the pipeline catches it.
+                let mut unwinding = OnUnwind {
+                    counter: &totals.segmenter_panicked,
+                    armed: true,
+                };
+                let result = segment(&self.input, weights);
+                unwinding.armed = false;
+                if result.is_err() {
                     MatteTotals::bump(&totals.errors);
                     return;
                 }
@@ -598,6 +615,21 @@ impl Segmenting {
                 MatteTotals::bump(&totals.runs);
                 MatteTotals::bump(&totals.errors);
             }
+        }
+    }
+}
+
+/// Bumps `counter` when dropped while still armed: only by an unwind out of
+/// the call it was armed around.
+struct OnUnwind<'a> {
+    counter: &'a AtomicU64,
+    armed: bool,
+}
+
+impl Drop for OnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            MatteTotals::bump(self.counter);
         }
     }
 }
@@ -668,6 +700,8 @@ pub(crate) struct CoverMatteParts {
     pub(crate) table: Arc<MatteTable>,
     /// `Some` with `--composite blur`.
     pub(crate) composite: Option<CompositeParts>,
+    /// Where a compositor that cannot be built is counted.
+    pub(crate) totals: Arc<MatteTotals>,
 }
 
 /// The second cover's size, settings and artwork.
@@ -687,20 +721,22 @@ pub(crate) struct CoverMatte {
 }
 
 impl CoverMatteParts {
-    /// The matte side of one cover, with its compositor's buffers.
-    ///
-    /// # Errors
-    ///
-    /// When the second cover cannot be built (a size that overflows).
-    pub(crate) fn build(&self) -> Result<CoverMatte, StageError> {
-        let compositor = match &self.composite {
-            None => None,
-            Some(parts) => Some(Compositor::new(parts)?),
-        };
-        Ok(CoverMatte {
+    /// The matte side of one cover, with its compositor's buffers. A
+    /// compositor that cannot be built (a size that overflows) turns
+    /// compositing off for this cover and is counted: the product's cover
+    /// is still built, as it would be without `--composite`.
+    pub(crate) fn build(&self) -> CoverMatte {
+        let compositor = self.composite.as_ref().and_then(|parts| {
+            let built = Compositor::new(parts);
+            if built.is_err() {
+                MatteTotals::bump(&self.totals.compositor_build_failed);
+            }
+            built.ok()
+        });
+        CoverMatte {
             table: Arc::clone(&self.table),
             compositor,
-        })
+        }
     }
 }
 
@@ -945,6 +981,7 @@ impl MatteRun {
             cover: CoverMatteParts {
                 table: Arc::clone(&sink.table),
                 composite: setup.composite,
+                totals: Arc::clone(&sink.totals),
             },
             totals: Arc::clone(&sink.totals),
             segmenting: SegmentingParts {
