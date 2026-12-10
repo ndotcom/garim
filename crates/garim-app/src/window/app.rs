@@ -2014,6 +2014,12 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
+            // ⌘W does what the window's close button does, on every screen.
+            // Under a dialog it does nothing, as a window showing a sheet
+            // cannot be closed; the key is then left in the input.
+            if self.system == System::Macos && !self.dialog_open() && take_command_w(ui) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it.
             if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
@@ -2367,7 +2373,7 @@ impl App {
             .map_or(TrayPresence::Absent, TrayState::presence)
     }
 
-    /// The red button, Cmd-W, the Dock or the Window menu asked to close.
+    /// The red button or ⌘W ([`take_command_w`]) asked to close.
     /// Goes ahead when a quit is under way or nothing could show the window
     /// again; otherwise the window is hidden. eframe honours `CancelClose`
     /// from a logic-only pass too (`epi_integration.rs`,
@@ -2870,6 +2876,36 @@ fn take_command_comma(ui: &Ui) -> bool {
             )
         });
         first.map(|at| input.events.remove(at)).is_some()
+    })
+}
+
+/// Takes every press of ⌘W ("Close the front window", Apple's "Mac
+/// keyboard shortcuts", <https://support.apple.com/en-us/102650>) from this
+/// pass's input, so no widget sees the key. Returns whether there was one.
+///
+/// Only ⌘ with no other modifier counts, as for ⌘-,. Unlike ⌘-, a press
+/// that egui marks as a repeat counts too: egui marks a press as a repeat
+/// while it still holds the key as down, and the release of a key pressed
+/// with ⌘ can be lost when its press hid the window (the system gives the
+/// release to the key window, and a hidden window is not one), so the
+/// first ⌘W after the window returns can carry that mark. A held key does
+/// no harm: the window is hidden on the next pass, and a hidden window
+/// gets no key.
+fn take_command_w(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                Event::Key {
+                    key: Key::W,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(egui::Modifiers::MAC_CMD)
+            )
+        });
+        input.events.len() != before
     })
 }
 
