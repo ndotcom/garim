@@ -55,7 +55,9 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   (AGPL-3.0; GPLv3 §13 would attach AGPL terms, prefer pure-GPL weights such
   as deepcam-cn/yolov5-face), CrowdHuman-trained heads (non-commercial),
   RMBG-2.0 (CC BY-NC), MatAnyone (S-Lab non-commercial), the Google Meet
-  segmentation model (no redistribution licence), DECA/FLAME (non-commercial),
+  segmentation models under Google's Terms of Service (`segm_full_v679`,
+  `segm_lite_v681`; no redistribution licence; ADR-0028), DECA/FLAME
+  (non-commercial),
   anything with no license file.
 - A session may download weights and add them under `models/` when all of
   these hold: an accepted ADR names the model; its licence is one this file
