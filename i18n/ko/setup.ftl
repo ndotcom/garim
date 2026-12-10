@@ -16,9 +16,11 @@ setup-progress-1 = 2단계 중 1단계
 # draft (FR-3): not yet confirmed by the maintainer
 setup-progress-2 = 2단계 중 2단계
 
-# The frame shown while Garim Camera's state is not known yet.
-# draft (FR-3): not yet confirmed by the maintainer
-setup-checking = Garim Camera를 확인하고 있어요
+# The frame shown while Garim Camera's state is not known yet, or while
+# Garim waits for it to settle; `-update` while an update's replacement of
+# Garim Camera is not finished.
+setup-checking = Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요.
+setup-checking-update = 업데이트를 마무리하고 있어요. 잠시만 기다려 주세요.
 
 # The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.

@@ -20,9 +20,13 @@ setup-progress-1 = Step 1 of 2
 # draft (FR-3): not yet confirmed by the maintainer
 setup-progress-2 = Step 2 of 2
 
-# The frame shown while Garim Camera's state is not known yet.
+# The frame shown while Garim Camera's state is not known yet, or while
+# Garim waits for it to settle; `-update` while an update's replacement of
+# Garim Camera is not finished.
 # draft (FR-3): not yet confirmed by the maintainer
-setup-checking = Checking Garim Camera
+setup-checking = Getting Garim Camera ready. One moment.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-checking-update = Finishing the update. One moment.
 
 # The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.

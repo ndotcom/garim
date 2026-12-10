@@ -326,6 +326,13 @@ const ROWS: &[Row] = &[
     .below((Some(2.94), None), "1.4.11", ACCENT_MARKS),
     pair(
         "bg-brand-solid",
+        BLOCK,
+        Mark,
+        "setup_view::ring, the waiting frames' ring",
+    )
+    .below((Some(2.94), None), "1.4.11", ACCENT_MARKS),
+    pair(
+        "bg-brand-solid",
         "palette-static-white",
         Mark,
         "controls::badge's disc on its edge",
