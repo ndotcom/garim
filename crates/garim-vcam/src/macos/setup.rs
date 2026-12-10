@@ -90,6 +90,13 @@ pub(super) const RETRY: Duration = READ_BOUND;
 /// `DuckDuckGoVPNAppDelegate.swift` lines 545-549 at 8ec86549); Garim's own
 /// two steps reach well past that.
 pub(super) const BURST: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+/// How long after this run's replacing request ended (completed, or capped)
+/// a lost listing still counts as the replaced device's. Garim's own number,
+/// measured on an M1 Mac: the old device went 0.08 to 0.23 s before
+/// "completed", and the new one was listed 1.0 to 1.5 s after it, 4 to 5 s
+/// once when eighty processes
+/// loaded the system's camera service; 5 s covers the slowest of those.
+pub(super) const REPLACED_WINDOW: Duration = Duration::from_secs(5);
 
 /// The bounds the machine and the shell use.
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +109,13 @@ pub(super) struct Bounds {
     pub wait: Duration,
     pub retry: Duration,
     pub burst: [Duration; 2],
+    /// After this run's replacing request ended, how long a lost listing
+    /// still counts as the replaced device's.
+    pub replaced_window: Duration,
+    /// One period of the reader watch's own looks: the wait of the check
+    /// that says this process does not list Garim Camera, and how long a
+    /// listing must stay before `replacing` turns false.
+    pub look: Duration,
 }
 
 impl Bounds {
@@ -112,6 +126,8 @@ impl Bounds {
         wait: LAUNCH_STEP_LIMIT,
         retry: RETRY,
         burst: BURST,
+        replaced_window: REPLACED_WINDOW,
+        look: super::device::BACKSTOP,
     };
 }
 
@@ -286,7 +302,10 @@ pub(super) fn judge_replacement(
     match replacement_answer(existing, new) {
         Replacement::Replace => {
             tracing::info!("replacing the installed extension: versions differ");
-            replace
+            Judged {
+                fact: Some(Event::Replacing { id }),
+                ..replace
+            }
         }
         Replacement::Cancel => {
             tracing::info!("kept the installed extension: same versions");
@@ -401,6 +420,18 @@ pub(super) enum Timer {
     Confirm(u64),
     /// The end of `Finding`'s own bound; the id stored in `finding_until`.
     FindingEnd(u64),
+    /// The end of the replacement's window; the id of the replacing request.
+    /// If it cannot be scheduled it fires at once, and only a loss before
+    /// the request ended then counts.
+    ReplacedWindow(u64),
+    /// One look period after the check was armed; the count in
+    /// `lost_check`. If it cannot be scheduled it fires at once, and the
+    /// verdict then rests on the next look that says "not listed".
+    LostCheck(u64),
+    /// One look period after the camera became listed during a replacement;
+    /// the count in `stay_check`. If it cannot be scheduled it fires at
+    /// once, and `replacing` turns false at the first listing (words only).
+    Stayed(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -427,6 +458,12 @@ pub(super) enum Event {
         id: u64,
     },
     ReplacementCancelled {
+        id: u64,
+    },
+    /// The replacement callback of the activation `id` answered "replace".
+    /// A recorded fact, not an answer of the request: the request's end,
+    /// its cap and the launch step do not move with it.
+    Replacing {
         id: u64,
     },
     // From the shell.
@@ -458,6 +495,20 @@ enum ReadFailure {
     Failed { code: isize, sysext: bool },
     NotSubmitted,
     NoAnswer,
+}
+
+/// This run's replacement of the installed extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replaced {
+    /// No replacement was answered in this run, or the one answered did not
+    /// happen (its request failed or ends after a restart of the Mac).
+    None,
+    /// The callback of request `id` answered "replace"; the window is open
+    /// until `Timer::ReplacedWindow(id)`, asked for when that request
+    /// completes or is capped.
+    Open(u64),
+    /// The replacement happened and its window is over.
+    Closed,
 }
 
 /// The machine. An episode whose re-reads all fail does not stay `Unknown`:
@@ -514,6 +565,38 @@ pub(super) struct Machine {
     capped: bool,
     /// "May open" was true after some step; never goes back.
     opened: bool,
+    replaced: Replaced,
+    /// The launch read found a switched-on copy: in place before this run
+    /// did anything (an ordinary launch, or a successor).
+    in_place_at_launch: bool,
+    /// The extension came into place in this run: a replacement completed,
+    /// or a first approval (in place for the first time after the launch
+    /// read showed no switched-on copy, or failed). Set once.
+    came_here: bool,
+    /// No look of this run has said "not listed" yet. With `came_here`
+    /// (set once) this makes the early verdict at most one per run, a
+    /// stated limit: a later replacement's loss waits for the settle time.
+    never_unlisted: bool,
+    /// This run's first look said "not listed" and no look has listed the
+    /// camera since.
+    first_look_missed: bool,
+    /// The count of the pending `Timer::LostCheck` while the check is armed.
+    lost_check: Option<u64>,
+    lost_checks: u64,
+    /// A `Listed(false)` arrived after the event that armed the check.
+    unlisted_since_arming: bool,
+    /// The check's timer fired before such a look: the next `Listed(false)`
+    /// decides.
+    check_fired: bool,
+    /// The check came due with the camera not listed: the settle of the
+    /// episode (current or next) is waived. Cleared only by a listing, or
+    /// when the replacement is forgotten.
+    waive_due: bool,
+    /// The count of the pending `Timer::Stayed`.
+    stay_check: Option<u64>,
+    stay_checks: u64,
+    /// The camera stayed listed for one look period since the replacement.
+    stayed: bool,
 }
 
 impl Machine {
@@ -546,6 +629,19 @@ impl Machine {
             retry_read: None,
             capped: false,
             opened: false,
+            replaced: Replaced::None,
+            in_place_at_launch: false,
+            came_here: false,
+            never_unlisted: true,
+            first_look_missed: false,
+            lost_check: None,
+            lost_checks: 0,
+            unlisted_since_arming: false,
+            check_fired: false,
+            waive_due: false,
+            stay_check: None,
+            stay_checks: 0,
+            stayed: false,
         }
     }
 
@@ -574,7 +670,15 @@ impl Machine {
             listed: self.listed,
             in_place: self.in_place(),
             may_open: self.opened,
+            replacing: self.replacing(),
         }
+    }
+
+    /// This run replaced the extension and no listing has stayed one look
+    /// period since. The old device's listing, lost within a fraction of a
+    /// second, does not clear it.
+    fn replacing(&self) -> bool {
+        !matches!(self.replaced, Replaced::None) && !self.stayed
     }
 
     fn settled(&self) -> bool {
@@ -592,6 +696,7 @@ impl Machine {
         let unlisted_look = event == Event::Listed(false);
         let was_in_place = self.in_place();
         self.apply(event, &mut out);
+        self.follow_first_approval(was_in_place, &mut out);
         self.settle_episode(unlisted_look, &mut out);
         if self.reread && self.read_alive.is_none() && self.installed {
             self.reread = false;
@@ -616,8 +721,14 @@ impl Machine {
     /// "checking" just before the guide would say "restart".
     fn follow_finding(&mut self, was_in_place: bool, out: &mut Vec<Effect>) {
         let in_place = self.in_place();
-        let began =
-            !was_in_place && in_place && self.phase == Phase::Ended && self.listed.is_none();
+        // Not in a replacement: when the last read before "completed" showed
+        // the copy off, "completed" itself makes the edge, and the update's
+        // words (`replacing`) belong there, not the finding frame.
+        let began = !was_in_place
+            && in_place
+            && self.phase == Phase::Ended
+            && self.listed.is_none()
+            && matches!(self.replaced, Replaced::None);
         if began {
             self.finding = true;
         }
@@ -640,12 +751,7 @@ impl Machine {
         match event {
             Event::Start { installed } => self.start(installed, out),
             Event::Timer(timer) => self.timer(timer, out),
-            Event::Listed(listed) => {
-                if self.listed == Some(true) && !listed {
-                    self.reread = true;
-                }
-                self.listed = Some(listed);
-            }
+            Event::Listed(listed) => self.look(listed, out),
             Event::Request => {
                 if self.phase == Phase::Ended && self.request_alive.is_none() {
                     self.submit_activation(out);
@@ -695,6 +801,14 @@ impl Machine {
             }
             Event::NotSubmitted { id } if self.is_read(id) => {
                 self.read_failed(id, ReadFailure::NotSubmitted, out);
+            }
+            // A recorded fact, never an answer: it must not end the launch
+            // step or switch the cap off, since the old device is still
+            // listed when the callback comes.
+            Event::Replacing { id } if self.request_alive == Some(id) => {
+                self.replaced = Replaced::Open(id);
+                self.stayed = false;
+                self.stay_check = None;
             }
             event @ (Event::Failed { id, .. }
             | Event::Finished { id, .. }
@@ -807,6 +921,9 @@ impl Machine {
                 }
                 self.read_failing = false;
                 self.read = Read::Entries(entries);
+                if at_launch && self.read.switched_on() {
+                    self.in_place_at_launch = true;
+                }
                 self.fail_streak = 0;
                 self.retry_alive = None;
                 self.retry_read = None;
@@ -912,13 +1029,14 @@ impl Machine {
         if answer == Answer::NeedsApproval {
             self.approval_without_copy = !self.read.switched_on();
         }
-        if matches!(
+        let completed = matches!(
             *event,
             Event::Finished {
                 result: Finish::Completed,
                 ..
             }
-        ) {
+        );
+        if completed {
             self.completed_here = true;
             self.confirming = Some(id);
             self.burst(out);
@@ -928,25 +1046,91 @@ impl Machine {
             self.end_launch(out);
         }
         if last {
-            self.request_alive = None;
-            self.approval_without_copy = false;
-            out.push(Effect::Release(id));
+            self.request_ended(id, completed, out);
         }
         self.reread = true;
+    }
+
+    /// The last answer of the request `id`: its slot is freed.
+    fn request_ended(&mut self, id: u64, completed: bool, out: &mut Vec<Effect>) {
+        self.request_alive = None;
+        self.approval_without_copy = false;
+        out.push(Effect::Release(id));
+        self.replacement_ended(id, completed, out);
+    }
+
+    /// The end of the request `id`: when it is the replacing one, a
+    /// completion starts the window's last stretch and means the extension
+    /// came into place here; any other end means nothing was replaced, and
+    /// an armed check goes with it.
+    fn replacement_ended(&mut self, id: u64, completed: bool, out: &mut Vec<Effect>) {
+        if self.replaced != Replaced::Open(id) {
+            return;
+        }
+        if completed {
+            out.push(Effect::After(
+                Timer::ReplacedWindow(id),
+                self.bounds.replaced_window,
+            ));
+            self.count_check_from_completed(out);
+            // Unlisted time counted before the replacement says nothing of
+            // the new device: with the pair broken for this step,
+            // `settle_episode` begins a new episode, and the old one's
+            // `Timer::Settle` is stale. (A current episode implies the pair:
+            // the pair's end sets the settle idle.)
+            self.pair = false;
+            self.stay_from_the_end(out);
+            self.came_into_place(out);
+        } else {
+            self.replaced = Replaced::None;
+            self.lost_check = None;
+            self.check_fired = false;
+            self.waive_due = false;
+        }
+    }
+
+    /// The request `id` gave no answer within its cap.
+    fn capped_request(&mut self, id: u64, out: &mut Vec<Effect>) {
+        tracing::warn!("the activation request gave no answer within its cap");
+        self.request_alive = None;
+        out.push(Effect::Release(id));
+        self.answer = Some(Answer::Failed(SetupFailure::Other));
+        self.capped = true;
+        self.reread = true;
+        // The cap does not close the window: the old device may still be
+        // listed, and its loss is the case to judge.
+        if self.replaced == Replaced::Open(id) {
+            out.push(Effect::After(
+                Timer::ReplacedWindow(id),
+                self.bounds.replaced_window,
+            ));
+            self.stay_from_the_end(out);
+        }
+        if self.phase == Phase::Requesting(id) {
+            self.end_launch(out);
+        }
+    }
+
+    /// A check armed, fired or due before the replacing request completed
+    /// judged the old device; the new one is listed about a second after
+    /// "completed" at the earliest. So the check is counted again from
+    /// here, once, and its verdict again needs the period and a later look.
+    fn count_check_from_completed(&mut self, out: &mut Vec<Effect>) {
+        if self.lost_check.is_none() && !self.check_fired && !self.waive_due {
+            return;
+        }
+        self.lost_check = None;
+        self.check_fired = false;
+        self.waive_due = false;
+        if self.listed == Some(false) {
+            self.start_check(out);
+        }
     }
 
     fn timer(&mut self, timer: Timer, out: &mut Vec<Effect>) {
         match timer {
             Timer::Cap(id) if self.request_alive == Some(id) && !self.request_answered => {
-                tracing::warn!("the activation request gave no answer within its cap");
-                self.request_alive = None;
-                out.push(Effect::Release(id));
-                self.answer = Some(Answer::Failed(SetupFailure::Other));
-                self.capped = true;
-                self.reread = true;
-                if self.phase == Phase::Requesting(id) {
-                    self.end_launch(out);
-                }
+                self.capped_request(id, out);
             }
             Timer::ReadBound(id) if self.is_read(id) => {
                 self.read_failed(id, ReadFailure::NoAnswer, out);
@@ -970,12 +1154,23 @@ impl Machine {
                 self.finding = false;
                 self.finding_until = None;
             }
+            Timer::ReplacedWindow(id) if self.replaced == Replaced::Open(id) => {
+                self.replaced = Replaced::Closed;
+            }
+            Timer::LostCheck(n) if self.lost_check == Some(n) => self.check_due(),
+            Timer::Stayed(n) if self.stay_check == Some(n) && self.listed == Some(true) => {
+                self.stay_check = None;
+                self.stayed = true;
+            }
             Timer::ReadBound(_)
             | Timer::Cap(_)
             | Timer::Settle(_)
             | Timer::Retry(_)
             | Timer::Confirm(_)
-            | Timer::FindingEnd(_) => {}
+            | Timer::FindingEnd(_)
+            | Timer::ReplacedWindow(_)
+            | Timer::LostCheck(_)
+            | Timer::Stayed(_) => {}
         }
     }
 
@@ -1005,6 +1200,185 @@ impl Machine {
             (false, false) => {}
         }
         self.pair = pair;
+        // Once per episode: a waiver repeated on every step would ask for a
+        // read after every read's answer. Not while the replacing request is
+        // alive: the replacement has not happened, and its completion counts
+        // the check again (an end without it forgets the check).
+        if self.waive_due
+            && pair
+            && self.settle != Settle::Passed(self.episode)
+            && !self.replacing_request_alive()
+        {
+            self.settle = Settle::Passed(self.episode);
+            self.reread = true;
+            tracing::info!("this process does not list Garim Camera");
+        }
+    }
+
+    /// The request whose replacement callback answered "replace" has not
+    /// ended (neither completed nor capped).
+    fn replacing_request_alive(&self) -> bool {
+        matches!(self.replaced, Replaced::Open(id) if self.request_alive == Some(id))
+    }
+
+    /// One look of the reader watch.
+    fn look(&mut self, listed: bool, out: &mut Vec<Effect>) {
+        let first = self.listed.is_none();
+        if first && listed {
+            tracing::info!("the first look found Garim Camera");
+        } else if first {
+            tracing::info!("the first look did not find Garim Camera");
+        }
+        if listed {
+            self.listed_now(out);
+        } else {
+            self.unlisted_now(first, out);
+        }
+    }
+
+    /// A listing cancels the check and anything it made due, and, in a
+    /// replacement, starts the one look period it must stay for.
+    fn listed_now(&mut self, out: &mut Vec<Effect>) {
+        let newly = self.listed != Some(true);
+        self.listed = Some(true);
+        self.first_look_missed = false;
+        self.lost_check = None;
+        self.check_fired = false;
+        self.waive_due = false;
+        // Until the replacing request ends, a listed camera is the old
+        // device: its listing says nothing of the new one.
+        if newly
+            && !self.replacing_request_alive()
+            && !matches!(self.replaced, Replaced::None)
+            && !self.stayed
+        {
+            self.start_stay(out);
+        }
+    }
+
+    /// One look period that the listing must stay for before `replacing`
+    /// turns false; a new count, so an earlier pending timer is ignored.
+    fn start_stay(&mut self, out: &mut Vec<Effect>) {
+        self.stay_checks += 1;
+        self.stay_check = Some(self.stay_checks);
+        out.push(Effect::After(
+            Timer::Stayed(self.stay_checks),
+            self.bounds.look,
+        ));
+    }
+
+    /// The replacing request ended (completed or capped): a camera listed
+    /// throughout gives no change of listing, so its stay is counted from
+    /// here.
+    fn stay_from_the_end(&mut self, out: &mut Vec<Effect>) {
+        if self.listed == Some(true) && !self.stayed {
+            self.start_stay(out);
+        }
+    }
+
+    /// A look that did not list the camera. The check is armed by the loss
+    /// of the listing this run's first look found while the replacement's
+    /// window is open, or by a first look that missed after the extension
+    /// came into place here; the look that arms it does not count as the
+    /// look after it.
+    fn unlisted_now(&mut self, first: bool, out: &mut Vec<Effect>) {
+        let lost = self.listed == Some(true);
+        if lost {
+            self.reread = true;
+        }
+        if self.lost_check.is_some() || self.check_fired {
+            self.unlisted_since_arming = true;
+            if self.check_fired {
+                self.check_fired = false;
+                self.waive_due = true;
+                self.reread = true;
+            }
+        }
+        let lost_in_replacement =
+            lost && self.never_unlisted && matches!(self.replaced, Replaced::Open(_));
+        self.never_unlisted = false;
+        self.stay_check = None;
+        self.listed = Some(false);
+        if first {
+            self.first_look_missed = true;
+        }
+        if lost_in_replacement {
+            self.arm_check(
+                "the listed Garim Camera went away during the replacement",
+                out,
+            );
+        } else if first {
+            self.arm_first_look_check(out);
+        }
+    }
+
+    /// The first false-to-true edge of "in place" after the launch read
+    /// answered with no switched-on copy, or failed, and with no
+    /// replacement answered: a first approval (a failed launch read cannot
+    /// tell it from a copy that was on all along).
+    fn follow_first_approval(&mut self, was_in_place: bool, out: &mut Vec<Effect>) {
+        let edge = !was_in_place && self.in_place();
+        let past_launch_read = matches!(self.phase, Phase::Requesting(_) | Phase::Ended);
+        if edge
+            && past_launch_read
+            && !self.in_place_at_launch
+            && matches!(self.replaced, Replaced::None)
+        {
+            self.came_into_place(out);
+        }
+    }
+
+    fn came_into_place(&mut self, out: &mut Vec<Effect>) {
+        if !self.came_here {
+            self.came_here = true;
+            self.arm_first_look_check(out);
+        }
+    }
+
+    /// Judged in both orders: at the first look, and when the extension
+    /// comes into place after a first look that missed.
+    fn arm_first_look_check(&mut self, out: &mut Vec<Effect>) {
+        if self.came_here && self.first_look_missed && self.listed == Some(false) {
+            self.arm_check(
+                "Garim Camera is not listed after the extension came into place",
+                out,
+            );
+        }
+    }
+
+    /// One watch period, then a look that says "not listed"; a listing in
+    /// between cancels. `text` is fixed: no name or id is logged.
+    fn arm_check(&mut self, text: &'static str, out: &mut Vec<Effect>) {
+        if self.lost_check.is_some() || self.check_fired {
+            return;
+        }
+        self.start_check(out);
+        tracing::info!("{text}");
+    }
+
+    fn start_check(&mut self, out: &mut Vec<Effect>) {
+        self.lost_checks += 1;
+        self.lost_check = Some(self.lost_checks);
+        self.unlisted_since_arming = false;
+        out.push(Effect::After(
+            Timer::LostCheck(self.lost_checks),
+            self.bounds.look,
+        ));
+    }
+
+    /// The check's period has passed. The verdict also needs a look after
+    /// the arming one, so a tick that races the timer cannot decide alone.
+    fn check_due(&mut self) {
+        self.lost_check = None;
+        if self.listed != Some(false) {
+            return;
+        }
+        if self.unlisted_since_arming {
+            self.waive_due = true;
+            self.reread = true;
+        } else {
+            self.check_fired = true;
+        }
     }
 
     fn end_launch(&mut self, out: &mut Vec<Effect>) {
@@ -1588,9 +1962,10 @@ fn decode_listed(listed: u8) -> Option<bool> {
 }
 
 /// The word's bits: 0-7 the state, 8-9 "listed", 10 "in place", 11 "may
-/// open".
+/// open", 12 "replacing".
 const IN_PLACE: u32 = 1 << 10;
 const MAY_OPEN: u32 = 1 << 11;
+const REPLACING: u32 = 1 << 12;
 
 fn pack(snapshot: SetupSnapshot) -> u32 {
     let mut word =
@@ -1600,6 +1975,9 @@ fn pack(snapshot: SetupSnapshot) -> u32 {
     }
     if snapshot.may_open {
         word |= MAY_OPEN;
+    }
+    if snapshot.replacing {
+        word |= REPLACING;
     }
     word
 }
@@ -1611,6 +1989,7 @@ fn unpack(word: u32) -> SetupSnapshot {
         listed: decode_listed(listed & 0b11),
         in_place: word & IN_PLACE != 0,
         may_open: word & MAY_OPEN != 0,
+        replacing: word & REPLACING != 0,
     }
 }
 

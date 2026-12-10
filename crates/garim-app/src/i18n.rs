@@ -1942,7 +1942,7 @@ mod tests {
 
     /// The setup strings, character for character (the Korean particles
     /// after "Garim Camera", "가림" and "Mac" included). The Korean of
-    /// `SETUP_KOREAN_APPROVED` is the maintainer's text of 2026-12-09 and
+    /// `SETUP_KOREAN_APPROVED` is the maintainer's text and
     /// carries no draft mark, not even above the comment over its entry
     /// (Fluent attaches the whole comment run to the entry); every other
     /// line, in both files, is a draft with its mark directly above it.
@@ -1988,13 +1988,21 @@ mod tests {
         assert_eq!(ids, SETUP_IDS);
     }
 
-    /// The setup ids whose Korean the maintainer approved on 2026-12-09.
-    const SETUP_KOREAN_APPROVED: [&str; 5] = [
+    /// The setup ids whose Korean the maintainer approved: the first five on
+    /// 2026-12-09, the restart's four and the waiting frame's two on
+    /// 2026-12-10.
+    const SETUP_KOREAN_APPROVED: [&str; 11] = [
         "setup-access-title",
         "setup-access-body",
         "setup-access-button",
+        "setup-checking",
+        "setup-checking-update",
         "setup-install-title",
         "setup-install-body-15",
+        "setup-restart-garim-body",
+        "setup-restart",
+        "setup-still-missing-body",
+        "setup-restart-failed-body",
     ];
 
     /// The access step's strings: id, English, Korean.
@@ -2014,15 +2022,20 @@ mod tests {
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 28] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 32] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
         ("setup-progress-2", "Step 2 of 2", "2단계 중 2단계"),
         (
             "setup-checking",
-            "Checking Garim Camera",
-            "Garim Camera를 확인하고 있어요",
+            "Getting Garim Camera ready. One moment.",
+            "Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요.",
+        ),
+        (
+            "setup-checking-update",
+            "Finishing the update. One moment.",
+            "업데이트를 마무리하고 있어요. 잠시만 기다려 주세요.",
         ),
         (
             "setup-install-title",
@@ -2066,8 +2079,19 @@ mod tests {
         ),
         (
             "setup-restart-garim-body",
-            "Garim Camera is on. Quit Garim and open it again.",
-            "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요.",
+            "Garim Camera is on. Restart Garim to finish.",
+            "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요.",
+        ),
+        ("setup-restart", "Restart", "다시 시작"),
+        (
+            "setup-still-missing-body",
+            "Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.",
+            "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
+        ),
+        (
+            "setup-restart-failed-body",
+            "Garim could not restart itself. Quit Garim and open it again.",
+            "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
         ),
         ("setup-quit", "Quit Garim", "가림 종료"),
         (

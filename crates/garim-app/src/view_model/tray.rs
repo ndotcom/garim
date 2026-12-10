@@ -520,8 +520,15 @@ mod tests {
             state: garim_vcam::DriverSetup::NotRequested,
             listed: Some(false),
             may_open: true,
+            replacing: false,
         };
-        let step = crate::view_model::setup_step(Access::Refused, unlisted, false, false);
+        let step = crate::view_model::setup_step(
+            Access::Refused,
+            unlisted,
+            false,
+            false,
+            crate::view_model::Restart::No,
+        );
         assert_eq!(step, Some(SetupStep::Driver(DriverStep::Install)));
         let shown = tray_view(&refused, true, step);
         assert_eq!(shown.glyph, Glyph::MaskWithDot);
@@ -1333,7 +1340,9 @@ mod tests {
             S::Blocked => Some(S::Failed),
             S::Failed => Some(S::Finding),
             S::Finding => Some(S::Unreadable),
-            S::Unreadable => None,
+            S::Unreadable => Some(S::StillMissing),
+            S::StillMissing => Some(S::RestartFailed),
+            S::RestartFailed => None,
         };
         std::iter::successors(Some(S::Install), |&step| after(step)).collect()
     }
@@ -1353,7 +1362,7 @@ mod tests {
         for (index, step) in steps.iter().enumerate() {
             assert!(!steps[..index].contains(step), "{step:?} twice");
         }
-        assert_eq!(steps.len(), 9);
+        assert_eq!(steps.len(), 11);
     }
 
     #[test]

@@ -23,8 +23,9 @@ use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
 use garim_vcam::{DriverSetup, SessionState, SetupFailure};
 
-use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS};
+use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
 use crate::pipeline::Status;
+use crate::platform::Frontmost;
 use crate::settings::MAX_CAMERA_BYTES;
 
 pub mod tray;
@@ -68,6 +69,11 @@ pub enum DriverStep {
     Finding,
     /// The extension's state could not be read: the button reads it again.
     Unreadable,
+    /// A Garim that was started by a Garim restarting itself still cannot
+    /// see the camera: quit and open Garim again.
+    StillMissing,
+    /// Garim could not restart itself: quit and open Garim again.
+    RestartFailed,
 }
 
 /// The camera driver's facts as the window reads them on a pass: one
@@ -84,6 +90,10 @@ pub(crate) struct DriverFacts {
     /// `listed` stays unknown and the state alone decides the screen. Once
     /// `true` it stays `true` in the system's driver.
     pub(crate) may_open: bool,
+    /// An update's replacement of Garim Camera is not finished. It picks
+    /// the checking frame's sentence and nothing else: no rule, step or
+    /// timer reads it.
+    pub(crate) replacing: bool,
 }
 
 impl DriverFacts {
@@ -92,6 +102,7 @@ impl DriverFacts {
         state: DriverSetup::NotApplicable,
         listed: None,
         may_open: true,
+        replacing: false,
     };
 }
 
@@ -121,12 +132,23 @@ impl DriverFacts {
 /// 6. No driver step and access pending: the camera access step.
 /// 7. Otherwise none (a refused access: the main view and its permission
 ///    panel).
+///
+/// Before all of these, in the restart state ([`restart_state`]),
+/// `restart` (the pass's [`restart`] decision) picks the screen: the
+/// waiting frame while the restart fires or holds (decided before the
+/// give-way of rule 1, which does not apply to it: its own bounds are the
+/// app's), screen 3 when it asks, and the two failure screens; `No` is
+/// today's screen. Outside the restart state `restart` is ignored.
 pub(crate) fn setup_step(
     access: Access,
     driver: DriverFacts,
     after_step: bool,
     unsettled_long: bool,
+    restart: Restart,
 ) -> Option<SetupStep> {
+    if let Some(step) = restart_step(driver, restart) {
+        return Some(step);
+    }
     let pending = access == Access::Pending;
     match driver_step(driver, after_step || pending) {
         Some(SetupStep::Checking | SetupStep::Driver(DriverStep::Finding))
@@ -161,6 +183,127 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
         D::Unknown => return (held || after_step).then_some(SetupStep::Checking),
         D::Approved => return held.then_some(SetupStep::Checking),
         D::NotApplicable => return None,
+    };
+    Some(SetupStep::Driver(screen))
+}
+
+/// How far this process's restart of itself has come. Never goes back to
+/// `None`: one attempt per process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// Nothing was launched.
+    None,
+    /// The lock was released and a new instance asked for; its answer, or
+    /// the deadline, is awaited.
+    Launching,
+    /// The restart did not happen and this process holds the lock.
+    Failed,
+}
+
+/// What a pass knows for [`restart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestartFacts {
+    /// This process was started by a Garim that restarted itself.
+    pub(crate) successor: bool,
+    pub(crate) attempt: Attempt,
+    /// The window shows its main screen to the user: not hidden to the
+    /// tray, not reported invisible, not minimised, on the main screen.
+    pub(crate) shown: bool,
+    /// What is in front, read once per pass.
+    pub(crate) frontmost: Frontmost,
+    /// The tray's Quit would go ahead (`tray::quit_allowed`).
+    pub(crate) quit_allowed: bool,
+    /// The keeper's phase is anything but idle ([`loop_alive`]).
+    pub(crate) loop_alive: bool,
+    /// In the restart state with no attempt made, the keeper has not been
+    /// idle for longer than the app's hold limit.
+    pub(crate) held_long: bool,
+    /// Nothing is unsaved in the settings and nothing owed by the guide.
+    pub(crate) saved: bool,
+}
+
+/// What the restart rule decides on a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Restart {
+    /// Not the restart state.
+    No,
+    /// Restart now.
+    Fire,
+    /// Wait on the waiting frame: a loop is stopping, or a launch is
+    /// awaited.
+    Hold,
+    /// Screen 3: the automatic restart may not fire on this pass.
+    Ask,
+    /// Screen 4: a restarted Garim still cannot see the camera.
+    StillMissing,
+    /// Screen 5: the attempt failed.
+    Failed,
+    /// Screen 5: the loop did not stop in time; nothing is launched.
+    GiveUp,
+}
+
+/// Whether `driver` is the restart state: the screen today's
+/// [`setup_step`] gives is "restart Garim" (switched on, the camera not
+/// listed to this process).
+pub(crate) fn restart_state(driver: DriverFacts) -> bool {
+    driver_step(driver, false) == Some(SetupStep::Driver(DriverStep::RestartGarim))
+}
+
+/// Whether a loop holds or may hold the camera: the keeper is starting,
+/// running or still stopping one.
+pub(crate) fn loop_alive(phase: Phase) -> bool {
+    phase != Phase::Idle
+}
+
+/// The restart rule for one pass; `pressed`: screen 3's button was pressed
+/// in this pass. `No` outside the restart state; else the first match:
+/// a successor never restarts (`StillMissing`); a failed attempt stays
+/// failed; a launch under way holds. With no attempt: unless pressed, a
+/// window not shown or anything but a clear front asks; a refused quit
+/// asks; a living loop holds, or gives up once held long; something
+/// unsaved asks unless pressed; else fire. Pure; every pass applies the
+/// guards again.
+pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -> Restart {
+    if !restart_state(driver) {
+        return Restart::No;
+    }
+    if facts.successor {
+        return Restart::StillMissing;
+    }
+    match facts.attempt {
+        Attempt::Failed => return Restart::Failed,
+        Attempt::Launching => return Restart::Hold,
+        Attempt::None => {}
+    }
+    let guarded = !facts.shown || facts.frontmost != Frontmost::Clear;
+    if guarded && !pressed || !facts.quit_allowed {
+        return Restart::Ask;
+    }
+    if facts.loop_alive {
+        return if facts.held_long {
+            Restart::GiveUp
+        } else {
+            Restart::Hold
+        };
+    }
+    if !facts.saved && !pressed {
+        return Restart::Ask;
+    }
+    Restart::Fire
+}
+
+/// The setup step `restart` gives in the restart state; `None` outside it
+/// and for `No`.
+fn restart_step(driver: DriverFacts, restart: Restart) -> Option<SetupStep> {
+    if !restart_state(driver) {
+        return None;
+    }
+    let screen = match restart {
+        Restart::No => return None,
+        Restart::Fire | Restart::Hold => return Some(SetupStep::Checking),
+        Restart::Ask => DriverStep::RestartGarim,
+        Restart::StillMissing => DriverStep::StillMissing,
+        Restart::Failed | Restart::GiveUp => DriverStep::RestartFailed,
     };
     Some(SetupStep::Driver(screen))
 }
@@ -5869,6 +6012,7 @@ mod tests {
             state,
             listed,
             may_open,
+            replacing: false,
         }
     }
 
@@ -5935,7 +6079,7 @@ mod tests {
     fn the_setup_step_table() {
         for (access, facts, after, long) in every_setup_input() {
             assert_eq!(
-                setup_step(access, facts, after, long),
+                setup_step(access, facts, after, long, Restart::No),
                 expected_step(access, facts, after, long),
                 "{access:?} {facts:?} after {after} long {long}"
             );
@@ -5944,7 +6088,9 @@ mod tests {
         // checking, and a settled one on the main view or (access pending)
         // the access step, never a Garim Camera screen.
         for access in ACCESSES {
-            let step = |state, listed| setup_step(access, driver(state, listed), false, false);
+            let step = |state, listed| {
+                setup_step(access, driver(state, listed), false, false, Restart::No)
+            };
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
             assert_eq!(
                 step(DriverSetup::NotRequested, None),
@@ -5974,7 +6120,8 @@ mod tests {
                 Access::Pending,
                 driver(DriverSetup::Unknown, Some(false)),
                 false,
-                false
+                false,
+                Restart::No
             ),
             Some(SetupStep::Checking)
         );
@@ -5984,8 +6131,15 @@ mod tests {
     /// first one.
     #[test]
     fn a_pending_access_waits_for_the_garim_camera_step() {
-        let pending =
-            |state, listed| setup_step(Access::Pending, driver(state, listed), false, false);
+        let pending = |state, listed| {
+            setup_step(
+                Access::Pending,
+                driver(state, listed),
+                false,
+                false,
+                Restart::No,
+            )
+        };
         assert_eq!(
             pending(DriverSetup::NotRequested, Some(false)),
             Some(SetupStep::Driver(DriverStep::Install))
@@ -6000,7 +6154,8 @@ mod tests {
                 Access::Pending,
                 driver(DriverSetup::Unknown, None),
                 true,
-                true
+                true,
+                Restart::No
             ),
             Some(SetupStep::CameraAccess)
         );
@@ -6011,7 +6166,7 @@ mod tests {
         for (access, facts, after, long) in every_setup_input() {
             if access == Access::Pending {
                 assert!(
-                    setup_step(access, facts, after, long).is_some(),
+                    setup_step(access, facts, after, long, Restart::No).is_some(),
                     "{facts:?} after {after} long {long}"
                 );
             }
@@ -6024,7 +6179,7 @@ mod tests {
             if facts.listed == Some(true) {
                 let expected = (access == Access::Pending).then_some(SetupStep::CameraAccess);
                 assert_eq!(
-                    setup_step(access, facts, after, long),
+                    setup_step(access, facts, after, long, Restart::No),
                     expected,
                     "{access:?} {facts:?}"
                 );
@@ -6036,10 +6191,13 @@ mod tests {
     fn an_unsettled_state_after_the_first_look_keeps_the_main_view() {
         let unsettled = driver(DriverSetup::Unknown, Some(false));
         assert!(driver_unsettled(unsettled));
-        assert_eq!(setup_step(Access::Granted, unsettled, false, false), None);
+        assert_eq!(
+            setup_step(Access::Granted, unsettled, false, false, Restart::No),
+            None
+        );
         // Right after a step the window waits on the checking frame.
         assert_eq!(
-            setup_step(Access::Granted, unsettled, true, false),
+            setup_step(Access::Granted, unsettled, true, false, Restart::No),
             Some(SetupStep::Checking)
         );
         // Not looked for yet is unsettled too; a settled state is not, and
@@ -6060,14 +6218,21 @@ mod tests {
         for (access, facts, after, long) in every_setup_input() {
             if access == Access::Refused {
                 assert_eq!(
-                    setup_step(access, facts, after, long),
+                    setup_step(access, facts, after, long, Restart::No),
                     expected_driver_step(facts, after, long),
                     "{facts:?} after {after} long {long}"
                 );
             }
         }
-        let refused =
-            |state, listed| setup_step(Access::Refused, driver(state, listed), false, false);
+        let refused = |state, listed| {
+            setup_step(
+                Access::Refused,
+                driver(state, listed),
+                false,
+                false,
+                Restart::No,
+            )
+        };
         assert_eq!(
             refused(DriverSetup::NotRequested, Some(false)),
             Some(SetupStep::Driver(DriverStep::Install))
@@ -6086,7 +6251,7 @@ mod tests {
                 && facts.state != DriverSetup::NotApplicable;
             if held {
                 assert!(
-                    setup_step(access, facts, after, long).is_some(),
+                    setup_step(access, facts, after, long, Restart::No).is_some(),
                     "{access:?} {facts:?} after {after} long {long}"
                 );
             }
@@ -6098,7 +6263,13 @@ mod tests {
     #[test]
     fn listed_unknown_is_checking_only_when_a_look_is_coming() {
         let step = |state, may_open| {
-            setup_step(Access::Granted, gated(state, None, may_open), false, false)
+            setup_step(
+                Access::Granted,
+                gated(state, None, may_open),
+                false,
+                false,
+                Restart::No,
+            )
         };
         let install = Some(SetupStep::Driver(DriverStep::Install));
         assert_eq!(
@@ -6119,7 +6290,7 @@ mod tests {
         // Under a held gate the wait does not give way.
         let held = gated(DriverSetup::Unknown, None, false);
         assert_eq!(
-            setup_step(Access::Granted, held, true, true),
+            setup_step(Access::Granted, held, true, true, Restart::No),
             Some(SetupStep::Checking)
         );
     }
@@ -6132,7 +6303,7 @@ mod tests {
                 for may_open in [false, true] {
                     let facts = gated(DriverSetup::Finding, listed, may_open);
                     assert_eq!(
-                        setup_step(access, facts, false, false),
+                        setup_step(access, facts, false, false, Restart::No),
                         finding,
                         "{facts:?}"
                     );
@@ -6141,11 +6312,17 @@ mod tests {
             }
             let listed = driver(DriverSetup::Finding, Some(true));
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
-            assert_eq!(setup_step(access, listed, false, false), settled);
+            assert_eq!(
+                setup_step(access, listed, false, false, Restart::No),
+                settled
+            );
         }
         // It gives way past its wait, as checking does.
         let open = driver(DriverSetup::Finding, None);
-        assert_eq!(setup_step(Access::Granted, open, true, true), None);
+        assert_eq!(
+            setup_step(Access::Granted, open, true, true, Restart::No),
+            None
+        );
         assert!(driver_hold(Some(Access::Granted), open, false));
         assert!(!driver_hold(Some(Access::Granted), open, true));
     }
@@ -6156,25 +6333,32 @@ mod tests {
         let screen = Some(SetupStep::Driver(DriverStep::Unreadable));
         for may_open in [false, true] {
             let facts = gated(unreadable, Some(false), may_open);
-            assert_eq!(setup_step(Access::Granted, facts, false, false), screen);
+            assert_eq!(
+                setup_step(Access::Granted, facts, false, false, Restart::No),
+                screen
+            );
         }
         assert_eq!(
             setup_step(
                 Access::Granted,
                 gated(unreadable, None, false),
                 false,
-                false
+                false,
+                Restart::No
             ),
             screen
         );
         // A look on its way: checking; listed: none.
         let coming = driver(unreadable, None);
         assert_eq!(
-            setup_step(Access::Granted, coming, false, false),
+            setup_step(Access::Granted, coming, false, false, Restart::No),
             Some(SetupStep::Checking)
         );
         let listed = driver(unreadable, Some(true));
-        assert_eq!(setup_step(Access::Granted, listed, false, false), None);
+        assert_eq!(
+            setup_step(Access::Granted, listed, false, false, Restart::No),
+            None
+        );
     }
 
     /// Walks `snapshots` as the window reads them, one per pass, under
@@ -6182,7 +6366,7 @@ mod tests {
     fn walk(access: Access, snapshots: &[(DriverFacts, Option<SetupStep>)]) {
         let mut after = false;
         for (index, (facts, expected)) in snapshots.iter().enumerate() {
-            let step = setup_step(access, *facts, after, false);
+            let step = setup_step(access, *facts, after, false, Restart::No);
             assert_eq!(step, *expected, "{access:?} #{index} {facts:?}");
             after = step.is_some();
         }
@@ -6499,9 +6683,289 @@ mod tests {
         }
         // Never one segment.
         for (access, facts, after, long) in every_setup_input() {
-            if let Some(step) = setup_step(access, facts, after, long) {
+            if let Some(step) = setup_step(access, facts, after, long, Restart::No) {
                 let progress = setup_progress(step, facts);
                 assert!(progress.is_none_or(|(_, total)| total == 2), "{step:?}");
+            }
+        }
+    }
+
+    /// The restart state: switched on, this process cannot see the camera.
+    fn restart_driver() -> DriverFacts {
+        driver(DriverSetup::ApprovedNotVisible, Some(false))
+    }
+
+    /// Facts under which the rule fires: shown, nothing in front, quit
+    /// allowed, no loop, nothing unsaved.
+    fn restart_facts() -> RestartFacts {
+        RestartFacts {
+            successor: false,
+            attempt: Attempt::None,
+            shown: true,
+            frontmost: Frontmost::Clear,
+            quit_allowed: true,
+            loop_alive: false,
+            held_long: false,
+            saved: true,
+        }
+    }
+
+    const ATTEMPTS: [Attempt; 3] = [Attempt::None, Attempt::Launching, Attempt::Failed];
+    const EVERY_RESTART: [Restart; 7] = [
+        Restart::No,
+        Restart::Fire,
+        Restart::Hold,
+        Restart::Ask,
+        Restart::StillMissing,
+        Restart::Failed,
+        Restart::GiveUp,
+    ];
+
+    fn restart_step_of(rule: Restart) -> Option<SetupStep> {
+        setup_step(Access::Granted, restart_driver(), false, false, rule)
+    }
+
+    #[test]
+    fn restart_fires_when_shown_clear_and_idle() {
+        for pressed in [false, true] {
+            assert_eq!(
+                restart(restart_driver(), restart_facts(), pressed),
+                Restart::Fire
+            );
+        }
+        // Not shown: asks (the window's own reading of "shown" is the
+        // app's tests').
+        let unseen = RestartFacts {
+            shown: false,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unseen, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_asks_while_system_settings_or_the_password_dialog_is_frontmost() {
+        let busy = RestartFacts {
+            frontmost: Frontmost::Busy,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), busy, false), Restart::Ask);
+        // The guard comes before the loop's: a loop held too long does
+        // not fail the attempt while System Settings is in front.
+        let held = RestartFacts {
+            loop_alive: true,
+            held_long: true,
+            ..busy
+        };
+        assert_eq!(restart(restart_driver(), held, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_does_not_fire_with_frontmost_unknown() {
+        let unknown = RestartFacts {
+            frontmost: Frontmost::Unknown,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unknown, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_holds_while_a_loop_runs() {
+        let alive = RestartFacts {
+            loop_alive: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), alive, false), Restart::Hold);
+        assert_eq!(restart(restart_driver(), alive, true), Restart::Hold);
+        for phase in [Phase::Starting, Phase::Running] {
+            assert!(loop_alive(phase), "{phase:?}");
+        }
+    }
+
+    /// A loop that is still closing the camera counts as alive, unlike
+    /// [`Facts::loop_exists_or_starting`].
+    #[test]
+    fn restart_holds_while_the_loop_is_stopping() {
+        assert!(loop_alive(Phase::Stopping));
+        assert!(!loop_alive(Phase::Idle));
+        let stopping = RestartFacts {
+            loop_alive: loop_alive(Phase::Stopping),
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), stopping, false), Restart::Hold);
+    }
+
+    #[test]
+    fn restart_gives_up_when_held_long() {
+        let long = RestartFacts {
+            loop_alive: true,
+            held_long: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), long, false), Restart::GiveUp);
+        assert_eq!(restart(restart_driver(), long, true), Restart::GiveUp);
+        assert_eq!(
+            restart_step_of(Restart::GiveUp),
+            screen(DriverStep::RestartFailed)
+        );
+        // With no loop the clock means nothing.
+        let idle = RestartFacts {
+            held_long: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), idle, false), Restart::Fire);
+    }
+
+    #[test]
+    fn restart_not_requested_when_quit_refused() {
+        let refused = RestartFacts {
+            quit_allowed: false,
+            ..restart_facts()
+        };
+        for pressed in [false, true] {
+            assert_eq!(restart(restart_driver(), refused, pressed), Restart::Ask);
+        }
+    }
+
+    #[test]
+    fn a_successor_never_restarts_and_shows_still_missing() {
+        for attempt in ATTEMPTS {
+            for pressed in [false, true] {
+                let facts = RestartFacts {
+                    successor: true,
+                    attempt,
+                    ..restart_facts()
+                };
+                let rule = restart(restart_driver(), facts, pressed);
+                assert_eq!(rule, Restart::StillMissing, "{attempt:?} {pressed}");
+            }
+        }
+        assert_eq!(
+            restart_step_of(Restart::StillMissing),
+            screen(DriverStep::StillMissing)
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_shows_its_screen_only_in_the_restart_state() {
+        let failed = RestartFacts {
+            attempt: Attempt::Failed,
+            ..restart_facts()
+        };
+        for pressed in [false, true] {
+            assert_eq!(restart(restart_driver(), failed, pressed), Restart::Failed);
+        }
+        assert_eq!(
+            restart_step_of(Restart::Failed),
+            screen(DriverStep::RestartFailed)
+        );
+        // The camera listed in the meantime: the main view.
+        let listed = driver(DriverSetup::ApprovedNotVisible, Some(true));
+        assert_eq!(restart(listed, failed, false), Restart::No);
+        for rule in EVERY_RESTART {
+            assert_eq!(
+                setup_step(Access::Granted, listed, false, false, rule),
+                None
+            );
+        }
+        // A launch under way holds the waiting frame in the state.
+        let launching = RestartFacts {
+            attempt: Attempt::Launching,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), launching, false), Restart::Hold);
+    }
+
+    #[test]
+    fn a_press_fires_without_the_shown_and_frontmost_guards() {
+        for frontmost in [Frontmost::Busy, Frontmost::Unknown, Frontmost::Clear] {
+            let facts = RestartFacts {
+                shown: false,
+                frontmost,
+                ..restart_facts()
+            };
+            assert_eq!(restart(restart_driver(), facts, true), Restart::Fire);
+            assert_eq!(restart(restart_driver(), facts, false), Restart::Ask);
+        }
+    }
+
+    #[test]
+    fn an_unsaved_choice_asks_instead_of_firing() {
+        let unsaved = RestartFacts {
+            saved: false,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unsaved, false), Restart::Ask);
+        assert_eq!(restart(restart_driver(), unsaved, true), Restart::Fire);
+    }
+
+    /// Everywhere but the restart state the rule says nothing and the
+    /// setup step is today's, whatever the facts and the rule given.
+    #[test]
+    fn the_rule_applies_only_to_approved_not_visible_unlisted() {
+        for (access, facts, after, long) in every_setup_input() {
+            let state = expected_driver_step(facts, false, false)
+                == screen(DriverStep::RestartGarim)
+                && facts.state == DriverSetup::ApprovedNotVisible;
+            let rule = restart(facts, restart_facts(), false);
+            assert_eq!(rule == Restart::Fire, state, "{facts:?}");
+            if !state {
+                assert_eq!(rule, Restart::No, "{facts:?}");
+                for given in EVERY_RESTART {
+                    assert_eq!(
+                        setup_step(access, facts, after, long, given),
+                        expected_step(access, facts, after, long),
+                        "{access:?} {facts:?} {given:?}"
+                    );
+                }
+            }
+        }
+        // In the state, "no" is today's screen.
+        assert_eq!(
+            restart_step_of(Restart::No),
+            screen(DriverStep::RestartGarim)
+        );
+        assert_eq!(
+            restart_step_of(Restart::Ask),
+            screen(DriverStep::RestartGarim)
+        );
+    }
+
+    #[test]
+    fn fire_and_hold_read_the_waiting_frame_and_the_tray_says_preparing() {
+        use tray::{Glyph, tray_view};
+        for rule in [Restart::Fire, Restart::Hold] {
+            let step = restart_step_of(rule);
+            assert_eq!(step, CHECKING_STEP, "{rule:?}");
+            let shown = tray_view(&facts(), false, step);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{rule:?}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
+        }
+        for rule in [
+            Restart::No,
+            Restart::Ask,
+            Restart::StillMissing,
+            Restart::Failed,
+            Restart::GiveUp,
+        ] {
+            let shown = tray_view(&facts(), false, restart_step_of(rule));
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{rule:?}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-setup-needed"));
+        }
+    }
+
+    /// The waiting frame of a restart has its own bounds and stays past
+    /// the unsettled wait, under any access.
+    #[test]
+    fn hold_is_not_given_way_by_unsettled_long() {
+        for access in ACCESSES {
+            for rule in [Restart::Fire, Restart::Hold] {
+                for (after, long) in [(false, true), (true, true)] {
+                    assert_eq!(
+                        setup_step(access, restart_driver(), after, long, rule),
+                        CHECKING_STEP,
+                        "{access:?} {rule:?}"
+                    );
+                }
             }
         }
     }
