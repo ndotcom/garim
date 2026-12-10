@@ -7,8 +7,9 @@
 //! It is shaped for one model only, one RGB input of 256 x 144 and one
 //! channel of probabilities out; the model check refuses any other. The
 //! probabilities live in caller buffers only and are never logged, written
-//! or compared. A failure here is the background's own: the caller draws
-//! the frame as having no matte, never the raw frame.
+//! or compared. A failed run leaves the caller's buffer untouched and
+//! reports `Retry` or `Restart`; what is drawn then is decided where the
+//! matte is used (ADR-0028).
 
 use garim_core::{Frame, PixelFormat, Recovery, Stage, StageError};
 use ort::memory::Allocator;
@@ -120,8 +121,8 @@ impl Segmenter {
     /// [`SegmenterLoadError::Session`] when ONNX Runtime refuses the bytes
     /// or a buffer cannot be made, and
     /// [`SegmenterLoadError::UnexpectedModel`] for another model's input or
-    /// output. The background effect cannot run; the frame is drawn as
-    /// having no matte.
+    /// output. No segmenter exists then; what is drawn without one is
+    /// decided where the matte is used (ADR-0028).
     pub fn new(runtime: &OnnxRuntime, model: &[u8]) -> Result<Segmenter, SegmenterLoadError> {
         let session = load_session(runtime, model).map_err(SegmenterLoadError::Session)?;
         if !check_model(&session) {

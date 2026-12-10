@@ -66,7 +66,10 @@ impl Matte {
         self.stamp
     }
 
-    /// The weights, `width * height` of them, row by row.
+    /// The weights, `width * height` of them, row by row. They mean nothing
+    /// while the matte is unstamped (being written, or left half-written);
+    /// a cover gets a matte only through `CoverInput::matte`, which hands
+    /// out only stamped mattes within the bound.
     pub fn alpha(&self) -> &[u8] {
         &self.alpha
     }
@@ -180,6 +183,17 @@ mod tests {
         assert!(matte.usable_for(stamp(1, 7 + MATTE_AGE_BOUND)));
         assert!(!matte.usable_for(stamp(1, 8 + MATTE_AGE_BOUND)));
         assert!(!matte.usable_for(stamp(1, u64::MAX)));
+        // The same without the constant, so a change of its value fails here.
+        assert!(matte.usable_for(stamp(1, 7)));
+        assert!(matte.usable_for(stamp(1, 8)));
+        assert!(!matte.usable_for(stamp(1, 9)));
+    }
+
+    /// The bound's value is decided in ADR-0028 (item 3): one frame. A larger
+    /// one is the maintainer's to decide, not a tuning knob.
+    #[test]
+    fn the_bound_is_one_frame() {
+        assert_eq!(MATTE_AGE_BOUND, 1);
     }
 
     /// A matte of another capture generation is not used, whatever its
@@ -187,7 +201,7 @@ mod tests {
     /// other dimensions is still usable by its stamp, and the compositor
     /// refuses it where it scales it.
     #[test]
-    fn a_matte_of_another_generation_or_size_is_absent() {
+    fn a_matte_of_another_generation_is_absent_whatever_its_size() {
         let matte = matte_of(1, 7);
         assert!(!matte.usable_for(stamp(2, 7)));
         assert!(!matte.usable_for(stamp(2, 8)));

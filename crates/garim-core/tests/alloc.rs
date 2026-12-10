@@ -12,7 +12,8 @@
 //! for a prediction and an unreported id dropped from it, and
 //! `capture_silence` and `reset` each of a begun and of a never-begun plan.
 //! `compose` allocates nothing for a `Covered` plan it applies or a
-//! `Neutral` plan it refuses.
+//! `Neutral` plan it refuses, nor `compose_with_matte` handing a cover a
+//! matte that was made before counting.
 //!
 //! The health-mask style's two phases (`observe`, then `Observed::plan`)
 //! allocate nothing either, over a script through each of their branches:
@@ -40,10 +41,11 @@ use std::time::Duration;
 
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
-    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose,
-    FaceTrack, Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget,
-    MaskReadiness, Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig,
-    PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill, compose,
+    CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks,
+    FaceLostSetting, FacePose, FaceTrack, Fallback, FrameBuffer, FrameMut, FrameSize, FrameStamp,
+    LandmarkPoint, LandmarkTarget, MaskReadiness, Matte, Observation, OutputLoan, PersonSignal,
+    PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError,
+    TrackId, WholeFrameFill, compose, compose_with_matte,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -408,6 +410,56 @@ fn compose_with_fake_cover_allocates_nothing() {
         ]
     );
     assert_eq!(cover.calls(), 1);
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
+/// Asks for the matte, as a background cover will, and writes the marker.
+struct ReadsMatte {
+    saw: Option<bool>,
+    marker: FakeCover,
+}
+
+impl Cover for ReadsMatte {
+    fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+        self.saw = Some(input.matte().is_some());
+        self.marker.cover(input, out)
+    }
+}
+
+#[test]
+fn compose_with_a_matte_allocates_nothing() {
+    let input = frame_720p();
+    let mut output = frame_720p();
+    let frame = input.frame(fixed_generation(1), 0, at(0));
+    let config = PolicyConfig::default();
+    let tracks = [detected(1, 600, 300)];
+    let face = PolicyInput {
+        stamp: frame.stamp(),
+        inference: Ok(&tracks),
+        person: PersonSignal::Unknown,
+        face_lost: FaceLostSetting::StrongBlur,
+        margin: CoverMargin::Generous,
+    };
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let covered = CoverPolicy::new().update(&face, &config, &mut plan);
+    assert_eq!(covered, PolicyOutput::Covered);
+    let mut matte = Matte::new(256, 144).unwrap();
+    matte.alpha_mut().fill(255);
+    matte.commit(frame.stamp());
+    let mut cover = ReadsMatte {
+        saw: None,
+        marker: FakeCover::marker(),
+    };
+    let mut composed = (PolicyOutput::Neutral, None);
+
+    let counted = allocations_in(|| {
+        let loan = OutputLoan::new(output.frame_mut());
+        let out = compose_with_matte(frame, &plan, Some(&matte), &config, &mut cover, loan);
+        composed = (out.policy(), out.fallback());
+    });
+
+    assert_eq!(composed, (PolicyOutput::Covered, None));
+    assert_eq!(cover.saw, Some(true), "the matte reached the cover");
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }
 
