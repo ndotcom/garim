@@ -98,6 +98,10 @@ pub struct SetupSnapshot {
     /// the clock alone (that limit passing) is seen only when the snapshot is
     /// next read: it wakes nobody. `true` where the step does not exist.
     pub may_open: bool,
+    /// This run replaced the installed extension, and Garim Camera has not
+    /// yet stayed listed for one period of the reader watch. Always `false`
+    /// where there is no camera extension.
+    pub replacing: bool,
 }
 
 /// Asked for a repaint after a change of [`DriverSetupHandle::snapshot`]
@@ -203,6 +207,7 @@ impl DriverSetupHandle {
                 listed: None,
                 in_place: true,
                 may_open: true,
+                replacing: false,
             },
             #[cfg(target_os = "macos")]
             Inner::System(ref driver) => driver.snapshot(),
@@ -387,6 +392,7 @@ mod fake {
                     listed: None,
                     in_place: true,
                     may_open: true,
+                    replacing: false,
                 },
                 ended: false,
                 wake: None,
@@ -446,6 +452,12 @@ mod fake {
         /// a test turn it back to `false`.
         pub fn set_may_open(&self, may_open: bool) {
             self.update(|snapshot| snapshot.may_open = may_open);
+        }
+
+        /// What the snapshot's `replacing` answers from now on; then wakes
+        /// as [`Self::set`] does.
+        pub fn set_replacing(&self, replacing: bool) {
+            self.update(|snapshot| snapshot.replacing = replacing);
         }
 
         fn update(&self, change: impl FnOnce(&mut SetupSnapshot)) {
@@ -516,6 +528,7 @@ mod tests {
                 listed: None,
                 in_place: true,
                 may_open: true,
+                replacing: false,
             }
         );
     }
@@ -533,10 +546,12 @@ mod tests {
             listed: None,
             in_place: true,
             may_open: true,
+            replacing: false,
         };
         assert_eq!(setup.snapshot(), start);
         control.set_in_place(false);
         control.set_may_open(false);
+        control.set_replacing(true);
         control.set(DriverSetup::Finding, Some(false));
         assert_eq!(
             setup.snapshot(),
@@ -545,11 +560,12 @@ mod tests {
                 listed: Some(false),
                 in_place: false,
                 may_open: false,
+                replacing: true,
             }
         );
         assert_eq!(setup.state(), DriverSetup::Finding);
         assert_eq!(setup.camera_listed(), Some(false));
-        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
         control.set_may_open(true);
         assert!(setup.snapshot().may_open);
     }
