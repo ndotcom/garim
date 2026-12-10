@@ -2,11 +2,21 @@
 //! The detector's pre-processing and decoding, and the landmark crop,
 //! without the model, for this crate's tests, benchmarks and allocation
 //! test; and a plausible synthetic face with its detection
-//! ([`plausible_face`]) for the gate's tests here and in `garim-app`. Built
-//! only with the test-only `test-hooks` feature.
+//! ([`plausible_face`]) for the gate's tests here and in `garim-app`; and a
+//! person-matte runner ([`MatteRunner`], [`matte_input`]) for measuring
+//! what a matte costs in the real pipeline. Built only with the test-only
+//! `test-hooks` feature.
+//!
+//! The matte runner is a test hook, not the feature. It is shaped for one
+//! model only, one RGB input of 256 x 144 and one channel of weights out;
+//! it is not a general tensor runner. The matte lives in caller buffers
+//! only and is never logged, written or compared.
 
+mod matte;
 #[cfg(test)]
 mod tests;
+
+pub use matte::{MATTE_HEIGHT, MATTE_INPUT_LEN, MATTE_LEN, MATTE_WIDTH, MatteRunner, matte_input};
 
 use garim_core::{FaceTrack, Frame, FrameSize, MESH_POINTS, MeshPoint};
 
