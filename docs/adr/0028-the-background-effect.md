@@ -1,15 +1,17 @@
 ---
 status: "accepted"
 date: 2026-12-11
-decision-makers: [maintainer]
+decision-makers: [maintainer, coordinator]
 consulted: [UI lane]
 informed: [macOS lane, Windows lane]
 ---
 
 # The background effect: blur or a picture behind the person, from MediaPipe's landscape Selfie Segmenter converted by Garim, on a thread of its own
 
-> **Accepted on the maintainer's answers of 2026-12-10 and 2026-12-11**,
-> quoted with their questions under "The maintainer's word". Decisions
+> **Accepted by the coordinator under the delegation of 2026-12-02
+> (self-approved), on the maintainer's answers of 2026-12-10 and
+> 2026-12-11**, quoted with their questions under "The maintainer's
+> word". The maintainer has not read this text as a whole. Decisions
 > marked **the coordinator's own** were not put to the maintainer as
 > questions; they are to be reviewed by the maintainer with this ADR.
 
@@ -112,12 +114,13 @@ a matte of its own.
   and "Google Terms of Service" on January 21, 2021 (both versions read;
   only the licence line and the date differ). The landscape Selfie file
   is another file of the same line: same authors, same architecture
-  sentence, build strings that cross (the Meet file was built as
-  `selfiesegmentation_web`, this one as `meet_1655`), but 106,449
+  sentence, build strings that cross (the Meet file's build string, `selfiesegmentation_web`, is known from
+  a quotation in Volcomix/virtual-background's issue 2, not from a file
+  Garim read; this file's is `meet_1655`), but 106,449
   parameters against "about 193K" (Google's blog), 250,177 bytes against
-  407,248, one sigmoid channel against a two-channel softmax; and Google
-  published it under Apache-2.0 with its own card three and a half months
-  after the Meet card changed. The Meet files themselves were not
+  407,248, one sigmoid channel against a two-channel softmax; and its own
+  card, dated May 6, 2021, three and a half months after the Meet card
+  changed, says Apache-2.0. The Meet files themselves were not
   downloaded or compared; their sizes are from directory listings.
   Jitsi Meet made the same distinction for the same reason: commit
   `09441c26` (2022-01-06, from PR #9867, "so that the license is no
@@ -194,8 +197,10 @@ a matte of its own.
 - A matte is used for a frame only when it was run on that frame or on
   one at most `MATTE_AGE_BOUND` frames earlier in the capture sequence,
   of the same capture generation; otherwise the frame has no matte
-  (item 4). **The bound's value, one frame, is the coordinator's own**;
-  the looks on the clips may change it, measured and reported. The check
+  (item 4). **The bound's value, one frame, is the maintainer's** (2026-12-11,
+  "전부 응", to a question that said "older than the previous frame's").
+  A smaller bound is a look decision of the coordinator's, measured and
+  reported; a larger one goes to the maintainer. The check
   is in `garim-core`, where a mask's pose is filtered to its own frame.
 - **The maintainer's decision** (2026-12-11, "전부 응", below): a frame
   whose only matte is older than the bound is treated as having no matte.
@@ -232,7 +237,9 @@ a matte of its own.
   closed, and when the model is unavailable (item 5). While no matte
   applies, the window prefers those lines over "얼굴을 못 찾아서 화면을
   흐리게 했어요" and "얼굴을 못 찾아서 화면이 그대로 나가고 있어요"; the UI
-  lane words them.
+  lane words them. Under "show as is" the strip returns to its
+  show-as-is line from the first frame sent with a bare face (the rule
+  requires that line while a bare face is sent).
 - Precedent, start-up: Live Background Removal Lite starts from a zeroed
   mask, so its first frames show no person rather than the room
   (`RenderingContext.cpp:44-53, 176-188`, a748da9: the same choice);
@@ -255,9 +262,12 @@ a matte of its own.
   (item 4) and the window says why. The face models' faults keep the
   neutral frame, and so does an error of the compositor (it is a cover
   `Err`).
-- A fault is a run that returns an error, a panic on the matte thread
-  (caught at its boundary), or a run that has not answered within one
-  second. The loop reads no clock, so the second is one second of
+- A fault is a run that returns an error or a run that has not answered
+  within one second (the two cases the maintainer was asked about). A
+  PANIC on the matte thread is not among them: it is caught at the
+  thread's boundary and, as `engineering.md` says of a panic in
+  inference, sends the neutral frame, until the maintainer decides
+  otherwise; it counts as a failure of the stage. The loop reads no clock, so the second is one second of
   capture time: the run is declared hung when the inference thread posts
   a frame captured at least `HOLD_BOUND` (one second,
   `crates/garim-app/src/pipeline/mod.rs`) after the frame under the run.
@@ -265,12 +275,15 @@ a matte of its own.
   bound of item 3 a hung run already leaves every frame after the next
   without a matte; the declaration changes the status line.
 - The stage's fault rule is the landmark stage's: three counted failures
-  close it (`GIVE_UP_AFTER`); every run error and every panic counts;
+  close it (`GIVE_UP_AFTER`); every run error and every panic counts
+  (a panic also sends the neutral frame, above);
   the count is forgiven after 30 seconds of capture time and 10 good
   runs, applied at the next failure; an error that cannot be retried (a
   model that cannot be loaded) closes it at once. A run declared hung
-  closes the stage for that loop at once, since its thread cannot be
-  rebuilt there; the next loop starts a new thread. Switching the effect
+  closes the stage, since its thread cannot be rebuilt in that loop; the
+  next loop starts a new thread. A run declared hung that later returns
+  (a run in flight across a sleep or a stall of the system) reopens the
+  stage; its own matte is discarded by the bound. Switching the effect
   off clears every matte and the smoothing state and reopens a stage
   closed by counted failures, but not one closed as hung. The inference
   thread, which sees the setting on every frame, drives the clearing.
@@ -412,18 +425,22 @@ changes with this ADR.
 
 **`licensing.md`, now.** In "Never bundle", "the Google Meet segmentation
 model (no redistribution licence)" becomes "the Google Meet segmentation
-models under Google's Terms of Service (`segm_full_v679`,
-`segm_lite_v681`; no redistribution licence; ADR-0028)".
+models under Google's Terms of Service (any file taken from Meet's web
+bundle, such as `segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`;
+no redistribution licence; ADR-0028)".
 
 **`licensing.md`, with the model's slice.** "Bundled in phases 0 to 2:
 YuNet only (MIT model / Apache-2.0 zoo; ADR-0006)." becomes "Bundled:
 YuNet (MIT model / Apache-2.0 zoo; ADR-0006), the Face Landmarker
 (ADR-0024) and the Selfie Segmenter's landscape file (Garim's own
-conversion, ADR-0028)."
+conversion, ADR-0028)."; the sentence after it, "Planned for phase 4 ...",
+loses the Face Landmarker and the Selfie Segmenter, which are then
+bundled.
 
 **`CLAUDE.md`, invariant 5, with the model's slice.** "the Google Meet
 segmentation model" becomes "the Google Meet segmentation models under
-Google's Terms of Service (`segm_full_v679`, `segm_lite_v681`)".
+Google's Terms of Service (any file taken from Meet's web bundle, such as
+`segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)".
 
 **`CLAUDE.md`, invariant 1, with the pipeline's slice.** A sentence of its
 own after the face-lost sentence ("... or show as is."): "With a
@@ -462,7 +479,7 @@ never the raw frame."
   decision, to be reviewed by the maintainer with ADR-0028)."
 - `Neutral`, after "a failed model run is, and sends the neutral frame
   (maintainer, 2026-12-05).": "A fault of the background model alone (an
-  error, no answer within one second of capture time, or a panic) is not
+  error, or no answer within one second of capture time) is not
   an `Err` on the hot path in this sense: the frame is drawn as having no
   matte and the window says why (maintainer, 2026-12-11: "전부 응";
   ADR-0028)."
@@ -519,8 +536,9 @@ scripts carry the file from the slice that adds it."
 
 **ADR-0004, its citation of obs-backgroundremoval (the bullet "reuses its
 last mask with no age limit ...", at `locaal-ai/obs-backgroundremoval`
-4b9a7ee).** It is read at its cited commit and kept as a statement of
-that 2023 code, and it gains: "The same project, rewritten in 2026, draws
+4b9a7ee).** It is to be read at its cited commit `4b9a7ee` before this
+amendment (the research read the 2023 mirror at `75e90ec`) and kept as a
+statement of that 2023 code, and it gains: "The same project, rewritten in 2026, draws
 nothing once a run has failed, rather than the unfiltered background
 (royshil/obs-backgroundremoval 713d236, `MPLSPipeline.cpp:109-116`)."
 
@@ -562,14 +580,15 @@ unavailable.
 - 2026-12-11, asked "3. 가로형의 Selfie Segmenter를 번들해도 될까요?",
   with the two readings of the Meet exclusion set side by side (the Meet
   files under Google's Terms of Service; anything of Meet's lineage) and
-  the evidence of item 1: "3. 응". Item 1, read as the first reading.
+  the coordinator's reading (the first) stated: "3. 응". Item 1, read as the first reading.
 - 2026-12-11, asked three questions, each with a recommendation of yes,
   recorded as: (1) a frame whose only matte is older than the previous
   frame's treated as "아직 못 땄을 때"; (2) with no face found and the
   effect on, the camera picture strongly blurred first and then
   composited under the matte over the chosen background; (3) a fault of
-  the background model alone treated as "아직 못 땄을 때" with the reason
-  shown in the window, instead of the neutral frame: "전부 응". Items 3,
+  the background model alone, "(an error; no answer within a second)",
+  treated as "아직 못 땄을 때" with the reason shown in the window, instead
+  of the neutral frame: "전부 응". Items 3,
   6 and 5.
 - 2026-12-11, asked whether 0.1.0 ships with the background feature or
   as it is with the feature beside it: "배경기능, KF94 마스크 모델링도
@@ -650,8 +669,9 @@ laptop, Windows or Linux.
   remake.
 - Bad, because a fourth loop thread and a hand-over (0.6 ms mean on the
   inference thread); a matte can be absent for a frame under load; the
-  composite must be made several times cheaper than the plain one
-  measured; the limits above; a third kind of state across frames.
+  plain composite measured (8.7 to 9.0 ms) does not fit beside a close
+  face on the output thread, so the product's compositor has to be
+  cheaper, by how much being measured; the limits above; a third kind of state across frames.
 - License consequence: one more Apache-2.0 model in `models/` with its
   `LICENSE` and model card; `THIRD_PARTY.md` and the licence bundle gain
   its entry; the Meet files are named in the never-bundle list.
@@ -673,8 +693,10 @@ laptop, Windows or Linux.
   `a_frame_drawn_without_a_matte_is_never_kept`;
   `a_no_matte_live_frame_stops_a_stand_on_an_older_kept_frame`;
   `a_kept_frame_from_another_background_setting_is_dropped`;
-  `a_matte_thread_panic_is_a_segmenter_fault`;
+  `a_matte_thread_panic_sends_the_neutral_frame_and_counts_as_a_failure`;
   `a_hung_matte_run_is_declared_at_the_bound_and_a_stop_returns`;
+  `a_hung_run_that_returns_reopens_the_stage`;
+  `the_strip_says_show_as_is_from_the_first_bare_frame`;
   `a_left_matte_thread_writes_nothing_the_new_loop_reads`;
   `a_matte_is_not_evicted_before_its_frame_is_composed`;
   `a_late_frame_whose_matte_was_evicted_has_no_matte`;
