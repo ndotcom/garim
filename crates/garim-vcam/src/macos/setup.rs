@@ -91,10 +91,10 @@ pub(super) const RETRY: Duration = READ_BOUND;
 /// two steps reach well past that.
 pub(super) const BURST: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 /// How long after this run's replacing request ended (completed, or capped)
-/// a lost listing still counts as the replaced device's. Garim's own number:
-/// no other project was found to judge this. Measured on an M1 Mac:
-/// the old device went 0.08 to 0.23 s before "completed", and the new one
-/// was listed 1.0 to 1.5 s after it, 4 to 5 s once when eighty processes
+/// a lost listing still counts as the replaced device's. Garim's own number,
+/// measured on an M1 Mac: the old device went 0.08 to 0.23 s before
+/// "completed", and the new one was listed 1.0 to 1.5 s after it, 4 to 5 s
+/// once when eighty processes
 /// loaded the system's camera service; 5 s covers the slowest of those.
 pub(super) const REPLACED_WINDOW: Duration = Duration::from_secs(5);
 
@@ -573,7 +573,9 @@ pub(super) struct Machine {
     /// or a first approval (in place for the first time after the launch
     /// read showed no switched-on copy, or failed). Set once.
     came_here: bool,
-    /// No look of this run has said "not listed" yet.
+    /// No look of this run has said "not listed" yet. With `came_here`
+    /// (set once) this makes the early verdict at most one per run, a
+    /// stated limit: a later replacement's loss waits for the settle time.
     never_unlisted: bool,
     /// This run's first look said "not listed" and no look has listed the
     /// camera since.
@@ -1027,13 +1029,14 @@ impl Machine {
         if answer == Answer::NeedsApproval {
             self.approval_without_copy = !self.read.switched_on();
         }
-        if matches!(
+        let completed = matches!(
             *event,
             Event::Finished {
                 result: Finish::Completed,
                 ..
             }
-        ) {
+        );
+        if completed {
             self.completed_here = true;
             self.confirming = Some(id);
             self.burst(out);
@@ -1043,19 +1046,17 @@ impl Machine {
             self.end_launch(out);
         }
         if last {
-            self.request_alive = None;
-            self.approval_without_copy = false;
-            out.push(Effect::Release(id));
-            let completed = matches!(
-                *event,
-                Event::Finished {
-                    result: Finish::Completed,
-                    ..
-                }
-            );
-            self.replacement_ended(id, completed, out);
+            self.request_ended(id, completed, out);
         }
         self.reread = true;
+    }
+
+    /// The last answer of the request `id`: its slot is freed.
+    fn request_ended(&mut self, id: u64, completed: bool, out: &mut Vec<Effect>) {
+        self.request_alive = None;
+        self.approval_without_copy = false;
+        out.push(Effect::Release(id));
+        self.replacement_ended(id, completed, out);
     }
 
     /// The end of the request `id`: when it is the replacing one, a
@@ -1071,6 +1072,14 @@ impl Machine {
                 Timer::ReplacedWindow(id),
                 self.bounds.replaced_window,
             ));
+            self.count_check_from_completed(out);
+            // Unlisted time counted before the replacement says nothing of
+            // the new device: with the pair broken for this step,
+            // `settle_episode` begins a new episode, and the old one's
+            // `Timer::Settle` is stale. (A current episode implies the pair:
+            // the pair's end sets the settle idle.)
+            self.pair = false;
+            self.stay_from_the_end(out);
             self.came_into_place(out);
         } else {
             self.replaced = Replaced::None;
@@ -1080,26 +1089,48 @@ impl Machine {
         }
     }
 
+    /// The request `id` gave no answer within its cap.
+    fn capped_request(&mut self, id: u64, out: &mut Vec<Effect>) {
+        tracing::warn!("the activation request gave no answer within its cap");
+        self.request_alive = None;
+        out.push(Effect::Release(id));
+        self.answer = Some(Answer::Failed(SetupFailure::Other));
+        self.capped = true;
+        self.reread = true;
+        // The cap does not close the window: the old device may still be
+        // listed, and its loss is the case to judge.
+        if self.replaced == Replaced::Open(id) {
+            out.push(Effect::After(
+                Timer::ReplacedWindow(id),
+                self.bounds.replaced_window,
+            ));
+            self.stay_from_the_end(out);
+        }
+        if self.phase == Phase::Requesting(id) {
+            self.end_launch(out);
+        }
+    }
+
+    /// A check armed, fired or due before the replacing request completed
+    /// judged the old device; the new one is listed about a second after
+    /// "completed" at the earliest. So the check is counted again from
+    /// here, once, and its verdict again needs the period and a later look.
+    fn count_check_from_completed(&mut self, out: &mut Vec<Effect>) {
+        if self.lost_check.is_none() && !self.check_fired && !self.waive_due {
+            return;
+        }
+        self.lost_check = None;
+        self.check_fired = false;
+        self.waive_due = false;
+        if self.listed == Some(false) {
+            self.start_check(out);
+        }
+    }
+
     fn timer(&mut self, timer: Timer, out: &mut Vec<Effect>) {
         match timer {
             Timer::Cap(id) if self.request_alive == Some(id) && !self.request_answered => {
-                tracing::warn!("the activation request gave no answer within its cap");
-                self.request_alive = None;
-                out.push(Effect::Release(id));
-                self.answer = Some(Answer::Failed(SetupFailure::Other));
-                self.capped = true;
-                self.reread = true;
-                // The cap does not close the window: the old device may
-                // still be listed, and its loss is the case to judge.
-                if self.replaced == Replaced::Open(id) {
-                    out.push(Effect::After(
-                        Timer::ReplacedWindow(id),
-                        self.bounds.replaced_window,
-                    ));
-                }
-                if self.phase == Phase::Requesting(id) {
-                    self.end_launch(out);
-                }
+                self.capped_request(id, out);
             }
             Timer::ReadBound(id) if self.is_read(id) => {
                 self.read_failed(id, ReadFailure::NoAnswer, out);
@@ -1202,13 +1233,32 @@ impl Machine {
         self.lost_check = None;
         self.check_fired = false;
         self.waive_due = false;
-        if newly && !matches!(self.replaced, Replaced::None) && !self.stayed {
-            self.stay_checks += 1;
-            self.stay_check = Some(self.stay_checks);
-            out.push(Effect::After(
-                Timer::Stayed(self.stay_checks),
-                self.bounds.look,
-            ));
+        // Until the replacing request ends, a listed camera is the old
+        // device: its listing says nothing of the new one.
+        let old_device = matches!(self.replaced,
+            Replaced::Open(id) if self.request_alive == Some(id));
+        if newly && !old_device && !matches!(self.replaced, Replaced::None) && !self.stayed {
+            self.start_stay(out);
+        }
+    }
+
+    /// One look period that the listing must stay for before `replacing`
+    /// turns false; a new count, so an earlier pending timer is ignored.
+    fn start_stay(&mut self, out: &mut Vec<Effect>) {
+        self.stay_checks += 1;
+        self.stay_check = Some(self.stay_checks);
+        out.push(Effect::After(
+            Timer::Stayed(self.stay_checks),
+            self.bounds.look,
+        ));
+    }
+
+    /// The replacing request ended (completed or capped): a camera listed
+    /// throughout gives no change of listing, so its stay is counted from
+    /// here.
+    fn stay_from_the_end(&mut self, out: &mut Vec<Effect>) {
+        if self.listed == Some(true) && !self.stayed {
+            self.start_stay(out);
         }
     }
 
@@ -1288,6 +1338,11 @@ impl Machine {
         if self.lost_check.is_some() || self.check_fired {
             return;
         }
+        self.start_check(out);
+        tracing::info!("{text}");
+    }
+
+    fn start_check(&mut self, out: &mut Vec<Effect>) {
         self.lost_checks += 1;
         self.lost_check = Some(self.lost_checks);
         self.unlisted_since_arming = false;
@@ -1295,7 +1350,6 @@ impl Machine {
             Timer::LostCheck(self.lost_checks),
             self.bounds.look,
         ));
-        tracing::info!("{text}");
     }
 
     /// The check's period has passed. The verdict also needs a look after
