@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "garim-app"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "block2 0.6.2",
  "criterion",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "garim-camera-helper"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "garim-vcam",
  "tracing",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "garim-capture"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "block2 0.6.2",
  "criterion",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "garim-core"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "criterion",
  "garim-core",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "garim-render"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "criterion",
  "garim-core",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "garim-vcam"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "block2 0.6.2",
  "criterion",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "garim-vision"
-version = "0.0.0"
+version = "0.0.3"
 dependencies = [
  "criterion",
  "garim-core",
