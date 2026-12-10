@@ -24,6 +24,7 @@ use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
 use crate::export::{ExportResult, WriterEnd};
 use crate::fault::{Fault, FaultPlan, FaultReport, Injected};
 use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
+use crate::matte::MatteReport;
 use crate::plan::{Calls, Compose, Crops, Draw, Joined, RowFacts, Verdicts, join};
 use crate::stands::{StandFacts, stand_totals};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
@@ -735,7 +736,7 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
         Mode::Paced => out.push_str(CAVEATS),
         Mode::Lockstep => lockstep_caveats(out),
     }
-    cause_column_lines(out, options.mode);
+    cause_column_lines(out, options);
 }
 
 /// Where [`FAULT_CAVEATS`] says the frames of a back-off are counted in a
@@ -903,10 +904,10 @@ const CAVEATS: &str = "\
 ";
 
 /// The last header lines: what the cause column promises, which names the
-/// reader's bound, then the column names.
-fn cause_column_lines(out: &mut String, mode: Mode) {
+/// reader's bound, the matte's lines with `--matte`, then the column names.
+fn cause_column_lines(out: &mut String, options: &Options) {
     // What bounds the reader's status copy for a row.
-    let copies = match mode {
+    let copies = match options.mode {
         Mode::Paced => format!(
             "the copy no longer held, or after {} copies more did not yet hold",
             crate::CAUSE_TRIES
@@ -931,10 +932,20 @@ fn cause_column_lines(out: &mut String, mode: Mode) {
          row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost \
          row and on a frame sent again: unknown, never guessed\n",
     );
+    if let Some(ask) = &options.matte {
+        crate::matte::text::header_lines(out, ask);
+    }
     out.push_str(
         "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause \
-         cover_blurred trailing\n",
+         cover_blurred trailing",
     );
+    if let Some(ask) = &options.matte {
+        out.push_str(crate::matte::text::MATTE_COLUMNS);
+        if ask.composite {
+            out.push_str(crate::matte::text::COMPOSITE_COLUMNS);
+        }
+    }
+    out.push('\n');
 }
 
 /// The landmark stage's counters, and the gate's.
@@ -1207,6 +1218,9 @@ pub(crate) struct Totals<'a> {
     pub(crate) t0: CaptureTime,
     /// What the export did; `None` without `--export-dir`.
     pub(crate) export: Option<ExportResult>,
+    /// The matte's counts and whether `--composite` was given; `None`
+    /// without `--matte`.
+    pub(crate) matte: Option<(MatteReport, bool)>,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -1247,6 +1261,9 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     let _ = writeln!(out, "{}", cover_blurred_line(run.records));
     counts_totals(out, run);
     slept_totals(out, &run.slept);
+    if let Some((matte, composite)) = &run.matte {
+        crate::matte::text::totals_lines(out, matte, run.composes, *composite, run.feed.lockstep);
+    }
     fault_totals(out, run.faults, run.calls.refusal_failed);
     let unsent_own = own_row_not_sent(run.rows, run.composes, run.first_sends, run.clip_frames);
     plan_totals(out, run.rows, &run.calls, unsent_own);
@@ -1255,6 +1272,9 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     run_stands(out, run);
     if let Some(warning) = landmark_warning(&run.counts) {
         let _ = writeln!(out, "{warning}");
+    }
+    if let Some((matte, _)) = &run.matte {
+        crate::matte::text::warnings(out, matte, run.composes);
     }
     if let Some(error) = run.stopped {
         let _ = writeln!(out, "# stopped: {}", error_words(error));
@@ -1681,6 +1701,7 @@ pub(crate) mod tests {
             regions: 0,
             listed: [None; MOST_REGIONS],
             inner_error: false,
+            matte: None,
         }
     }
 
@@ -2688,6 +2709,7 @@ pub(crate) mod tests {
             faults,
             export: None,
             mode: crate::args::Mode::Paced,
+            matte: None,
         }
     }
 

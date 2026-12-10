@@ -27,6 +27,7 @@ use garim_core::{
 };
 use garim_vision::{CropSource, MAX_FOLLOWED};
 
+use crate::matte::MatteUse;
 use crate::tag::{self, Corners};
 
 /// Regions listed per compose; more are counted.
@@ -69,6 +70,9 @@ pub(crate) struct Compose {
     pub(crate) listed: [Option<RegionPlan>; MOST_REGIONS],
     /// The inner cover returned `Err`; no mark was written.
     pub(crate) inner_error: bool,
+    /// What the output said of the matte, with `--matte` and a cover call
+    /// that drew (`matte.rs`); `None` otherwise.
+    pub(crate) matte: Option<MatteUse>,
 }
 
 fn draw_of(draw: RegionDraw) -> Draw {
@@ -108,6 +112,7 @@ pub(crate) fn compose_of(input: &CoverInput<'_>, sequence: u64) -> Compose {
         regions: u8::try_from(regions.len()).unwrap_or(u8::MAX),
         listed,
         inner_error: false,
+        matte: None,
     }
 }
 
@@ -664,6 +669,7 @@ mod tests {
             regions: 0,
             listed: [None; MOST_REGIONS],
             inner_error: false,
+            matte: None,
         }
     }
 

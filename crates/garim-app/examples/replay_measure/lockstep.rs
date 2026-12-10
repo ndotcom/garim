@@ -678,6 +678,7 @@ mod runs {
             settings: hold_off(UserSettings::default().pipeline(false)),
             signals,
             guard: setup.guard,
+            matte: None,
         };
         let options = lockstep_options(setup.words);
         let Ok(measured) = replay_with(&options, replay, None) else {

@@ -262,6 +262,16 @@
 //! check print `-` or "not applicable". The paced mode starts through
 //! `Pipeline::start` as before, and its report does not change.
 //!
+//! The person matte (`matte.rs`, `--matte` with `--matte-every`,
+//! `--matte-thread` and `--composite blur`): a segmentation model run
+//! through `garim_vision::hooks::MatteRunner` inside the real pipeline, to
+//! measure what it costs the face cover and what a background composite
+//! costs the output thread. The model's bytes are read once before the
+//! run, with no path printed; nothing of the matte reaches the product's
+//! policy or cover, and a failure of it is counted, never a neutral frame.
+//! The composite changes the frames sent, so it cannot be exported. Without
+//! these flags the report is as before them.
+//!
 //! The caller exports `ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1`
 //! (`.cargo/config.toml` sets them for `cargo run`); this tool sets no
 //! environment variable, and the runtime refuses to load without them.
@@ -278,6 +288,7 @@ mod export;
 mod fault;
 mod frames;
 mod lockstep;
+mod matte;
 mod plan;
 mod rows;
 mod stands;
@@ -334,7 +345,29 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--landmark-error-at <frames>] [--landmark-panic-at <frames>]
          [--cover-error-at <frames>]
          [--export-dir <empty directory> --export-max-frames <n>] [--lockstep]
+         [--matte <segmenter .onnx> [--matte-every <n>] [--matte-thread inference|own] [--composite blur]]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
+--matte runs a person-segmentation model (one input 256x144 RGB, one
+channel out) through garim-vision's test hook inside the real pipeline,
+to measure what it costs the face cover; nothing of it reaches the
+product's policy or cover. --matte-every counts the detect calls that
+reached the real detector and returned, a failed one included (it is
+not segmented): the segmenter runs on calls 0, n, 2n, ... (default 1).
+--matte-thread
+inference (the default) runs it in the detector's wrapper on the
+inference thread; own runs it on the tool's replay-matte thread, raised
+as the inference thread, and the downscale runs on the detector thread
+(an assumption of this measurement). --composite blur blends a
+whole-frame strong blur under the drawn frame by the matte: the
+composite is drawn after the cover, the reverse of the feature's order,
+no picture is judged for looks, and its time is an upper estimate.
+--matte-thread own is refused with --lockstep, and --composite is
+refused with an export flag. With --matte each row gains
+  <matte> <matte_age_frames> <matte_age_ms> <segment_ms> <hand-over_ms>
+and with --composite blur also
+  <composite> <composite_ms>
+after <trailing>; the header's legend says what each holds. A run with a
+WARNING about the matte or the composite is thrown out.
 --lockstep stamps each frame with its recorded time on a clock the tool
 drives and delivers the next one only once the row of the one before was
 read: it measures the rule on every frame, what the product decides on a
@@ -643,11 +676,16 @@ struct Seen {
 /// and two counters, no lock, no allocation; and the detect delay, slept
 /// between the frame's "entered" and the real call. A detect fault asked
 /// for the frame fires after "entered", in place of the delay and the real
-/// call.
+/// call. With `--matte` it segments the frame on schedule between the real
+/// call and the record of its outcome, so a segmenter that panics leaves
+/// the call entered and never returned, as the pipeline counts it; a frame
+/// whose detect failed is not segmented, though its call still counts on
+/// the schedule.
 struct SeeingDetector<D> {
     inner: D,
     seen: Seen,
     delayer: Delayer,
+    matte: Option<matte::Segmenting>,
 }
 
 impl<D: Detect> Detect for SeeingDetector<D> {
@@ -688,6 +726,15 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         // at the stop reads as begun and not returned.
         self.delayer.pause(read, 0);
         let result = self.inner.detect(frame);
+        // A frame whose detect failed goes neutral in the product: a matte
+        // of it would be counted against nothing. Its call still counts on
+        // the schedule.
+        if let Some(segmenting) = &mut self.matte {
+            match &result {
+                Ok(_) => segmenting.segment(frame),
+                Err(_) => segmenting.pass(),
+            }
+        }
         let outcome = match &result {
             Ok(found) => Detected::count(found.len()),
             Err(_) => Detected::Error,
@@ -698,17 +745,20 @@ impl<D: Detect> Detect for SeeingDetector<D> {
     }
 }
 
-/// `make`, each detector it builds wrapped.
+/// `make`, each detector it builds wrapped; with `matte`, each wrapper
+/// segments, its buffers (and an inline segmenter) made with it.
 fn seeing<D: Detect>(
     mut make: impl FnMut() -> Result<D, StageError> + Send + 'static,
     seen: Seen,
     delayer: Delayer,
+    matte: Option<matte::SegmentingParts>,
 ) -> impl FnMut() -> Result<SeeingDetector<D>, StageError> + Send + 'static {
     move || {
         make().map(|inner| SeeingDetector {
             inner,
             seen: seen.clone(),
             delayer: delayer.clone(),
+            matte: matte.as_ref().and_then(matte::SegmentingParts::build),
         })
     }
 }
@@ -729,12 +779,15 @@ struct ComposeLog {
 /// The real cover, recording each call's plan and writing the call's
 /// number as the mark into the frame it drew, after sleeping the cover
 /// delay. On a frame named for a cover fault it hands the real cover an
-/// output it must refuse instead, with no delay. Generic so its tests can
-/// wrap a test cover.
+/// output it must refuse instead, with no delay. With `--matte` it reads,
+/// after a draw that succeeded and before the mark, which frame the output
+/// carries and the matte for it, and with `--composite blur` composites
+/// (`matte.rs`). Generic so its tests can wrap a test cover.
 struct MarkingCover<C> {
     inner: C,
     log: Arc<ComposeLog>,
     delayer: Delayer,
+    matte: Option<matte::CoverMatte>,
 }
 
 impl<C: Cover> Cover for MarkingCover<C> {
@@ -762,6 +815,11 @@ impl<C: Cover> Cover for MarkingCover<C> {
         self.delayer.pause(compose.planned, 0);
         let result = self.inner.cover(input, out.reborrow());
         compose.inner_error = result.is_err();
+        // Before the mark, so the composite never blends over it; the
+        // corners it changes are written back inside.
+        if let (Ok(()), Some(matte)) = (&result, &mut self.matte) {
+            compose.matte = Some(matte.after_cover(input, &mut out, compose.planned));
+        }
         // After the inner call, so a frame the cover keeps for a stand or a
         // freeze never carries this call's mark.
         if let (Ok(()), Ok(mark), Some(row0)) = (&result, u16::try_from(sequence), out.row_mut(0)) {
@@ -802,17 +860,23 @@ impl<C: Cover> MarkingCover<C> {
     }
 }
 
-/// `make`, each cover it builds wrapped.
+/// `make`, each cover it builds wrapped; with `matte`, each wrapper gets
+/// its matte side, the compositor and its buffers made with it (a
+/// compositor that cannot be built is counted and the cover built
+/// without it).
 fn marking<S, C: Cover>(
     mut make: impl FnMut(S) -> Result<C, StageError> + Send + 'static,
     log: Arc<ComposeLog>,
     delayer: Delayer,
+    matte: Option<matte::CoverMatteParts>,
 ) -> impl FnMut(S) -> Result<MarkingCover<C>, StageError> + Send + 'static {
     move |settings| {
-        make(settings).map(|inner| MarkingCover {
+        let inner = make(settings)?;
+        Ok(MarkingCover {
             inner,
             log: Arc::clone(&log),
             delayer: delayer.clone(),
+            matte: matte.as_ref().map(matte::CoverMatteParts::build),
         })
     }
 }
@@ -1489,7 +1553,7 @@ fn start<D, L, C>(
         impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     >,
     recorders: &Recorders,
-    lockstep: Option<Clock>,
+    (lockstep, matte): (Option<Clock>, Option<&matte::MatteRun>),
 ) -> Result<Started, Failure>
 where
     D: Detect + 'static,
@@ -1510,6 +1574,7 @@ where
             stages.detector,
             recorders.seen(),
             recorders.detect_delay.clone(),
+            matte.map(|run| run.segmenting.clone()),
         ),
         landmarker: counted(
             stages.landmarker,
@@ -1520,6 +1585,7 @@ where
             stages.cover,
             Arc::clone(&recorders.log),
             recorders.cover_delay.clone(),
+            matte.map(|run| run.cover.clone()),
         ),
     };
     let camera_side = (receiver, move || Ok(virtual_camera));
@@ -1642,6 +1708,9 @@ struct Measured {
     t0: CaptureTime,
     /// What the export did; `None` without `--export-dir`.
     export: Option<ExportResult>,
+    /// The matte's counts, copied once after its thread stopped; `None`
+    /// without `--matte`.
+    matte: Option<matte::MatteReport>,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -1716,9 +1785,14 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
         calls: measured.calls,
     };
     let rows = rows::classify(records, &measured.delivered, &plans);
+    let lockstep = options.mode == Mode::Lockstep;
     for (send, (record, row)) in records.iter().zip(&rows).enumerate() {
         let line = rows::row_line(send, record, row, &measured.delivered, &plans);
         text.push_str(&line);
+        if let Some(ask) = &options.matte {
+            let columns = matte::text::row_columns(record, row, &plans, ask.composite, lockstep);
+            text.push_str(&columns);
+        }
         text.push('\n');
     }
     let first_sends = rows::first_sends(&rows, plans.composes.len());
@@ -1748,6 +1822,10 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             verdicts: &measured.verdicts,
             t0: measured.t0,
             export: measured.export,
+            matte: options
+                .matte
+                .as_ref()
+                .map(|ask| (measured.matte.unwrap_or_default(), ask.composite)),
         },
     );
     text
@@ -1763,13 +1841,18 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let (paths, times) = args::paths_and_times(&options)?;
     let (detector, landmarks) = sources(&options);
     check_models(&detector, &landmarks)?;
+    let segmenter = options
+        .matte
+        .as_ref()
+        .map(|ask| segmenter_factory(&options.library, &ask.model))
+        .transpose()?;
     let start = times[options.start_at];
     let offsets = times[options.start_at..]
         .iter()
         .map(|time| time.saturating_sub(start))
         .collect();
     let frames = paths.len();
-    let measured = measure(&options, paths, offsets, export_dir)?;
+    let measured = measure(&options, (paths, offsets), export_dir, segmenter)?;
     out.write_all(report(&options, frames, &measured).as_bytes())?;
     // A stage that stopped the run is its cause, before a stall it led to.
     match (measured.readings.stopped_by, measured.feed.lockstep_end) {
@@ -1777,6 +1860,38 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
         (None, Some(end)) => Err(Failure::Lockstep(end)),
         (None, None) => Ok(()),
     }
+}
+
+/// The `--matte` model's bytes, read once; a failure names the error's
+/// kind, never the path.
+fn read_matte_model(path: &str) -> Result<Arc<[u8]>, Failure> {
+    std::fs::read(path).map(Arc::from).map_err(|error| {
+        Failure::Setup(format!("cannot read the --matte model ({})", error.kind()))
+    })
+}
+
+/// The segmenter's factory over the `--matte` model with the runtime the
+/// detector's factory initialised from `library`; one runner is built and
+/// dropped here, so a model that does not load stops the tool before the
+/// run, as `check_models` does for the others.
+fn segmenter_factory(library: &str, model: &str) -> Result<matte::SegmenterFactory, Failure> {
+    let bytes = read_matte_model(model)?;
+    let runtime = garim_vision::runtime::onnx_runtime(std::path::Path::new(library))
+        .map_err(|_| Failure::Setup("the runtime for --matte did not load".to_owned()))?;
+    let make: matte::SegmenterFactory = Arc::new(move || {
+        let mut runner = garim_vision::hooks::MatteRunner::new(runtime, &bytes)?;
+        Ok(
+            Box::new(move |input: &[f32], weights: &mut [f32]| runner.run(input, weights))
+                as matte::Segmenter,
+        )
+    });
+    make().map(drop).map_err(|error| {
+        Failure::Setup(format!(
+            "the --matte model could not be built ({})",
+            error_words(error)
+        ))
+    })?;
+    Ok(make)
 }
 
 /// The directory `--export-dir` names, checked before the pipeline starts
@@ -1881,27 +1996,29 @@ fn export_result(finished: Option<Finished>, seen: ExportSeen) -> Option<ExportR
 /// failed run says when the directory may hold files.
 fn measure(
     options: &Options,
-    paths: Vec<String>,
-    offsets: Vec<Duration>,
+    (paths, offsets): (Vec<String>, Vec<Duration>),
     export_dir: Option<PathBuf>,
+    segmenter: Option<matte::SegmenterFactory>,
 ) -> Result<Measured, Failure> {
     let max_frames = options.export.as_ref().map(|ask| ask.max_frames);
     let (exporter, writer) = start_export(export_dir.zip(max_frames))?;
     // Every way out of the replay has dropped the exporter, so the queue is
     // closed and the writer ends once it has written what was queued.
-    let replayed = replay(options, paths, offsets, exporter);
+    let replayed = replay(options, (paths, offsets), exporter, segmenter);
     let finished = writer.map(Writer::finish);
     let mut measured = replayed.map_err(|failure| unfinished(failure, finished.as_ref()))?;
     measured.export = export_result(finished, measured.readings.export);
     Ok(measured)
 }
 
-/// Runs the replay of the clip at `paths` with the real stages.
+/// Runs the replay of the clip at `paths` with the real stages; with
+/// `--matte`, `segmenter` and, with `--composite blur`, the second cover's
+/// artwork and the run's render settings.
 fn replay(
     options: &Options,
-    paths: Vec<String>,
-    offsets: Vec<Duration>,
+    (paths, offsets): (Vec<String>, Vec<Duration>),
     export: Option<Exporter>,
+    segmenter: Option<matte::SegmenterFactory>,
 ) -> Result<Measured, Failure> {
     let artwork = artwork::load().map_err(|error| {
         Failure::Setup(format!(
@@ -1910,8 +2027,19 @@ fn replay(
         ))
     })?;
     let (detector, landmarks) = sources(options);
+    let settings = settings(options.face_lost, &artwork);
+    let composite = options.matte.as_ref().filter(|ask| ask.composite);
+    let matte = segmenter.map(|make| matte::MatteSetup {
+        make,
+        // Cloned before the artwork moves into the product's factory.
+        composite: composite.map(|_| matte::CompositeParts {
+            size: options.size,
+            render: settings.render,
+            covers: artwork.covers.clone(),
+        }),
+    });
     let replay = Replay {
-        settings: settings(options.face_lost, &artwork),
+        settings,
         clip: Clip::of_paths(paths),
         offsets,
         // The real detector, landmarker and cover, as the product builds
@@ -1923,6 +2051,7 @@ fn replay(
         },
         signals: Arc::default(),
         guard: lockstep::GUARD,
+        matte,
     };
     replay_with(options, replay, export)
 }
@@ -1937,6 +2066,8 @@ struct Replay<FD, FL, FC> {
     settings: Settings,
     signals: Arc<Signals>,
     guard: Duration,
+    /// `Some` with `--matte`.
+    matte: Option<matte::MatteSetup>,
 }
 
 /// Runs the replay and ends it in an order that leaves no send outside the
@@ -1974,12 +2105,21 @@ where
         signals.clone(),
     );
     let clock = run.as_ref().map(|run| lockstep::clock_of(&run.nanos));
+    // Before the pipeline starts: an own matte thread signals that its
+    // model is built, or stops the tool here. On every way out after this
+    // the worker is stopped after the pipeline (its `Drop` on an error).
+    let matte_run = match (replay.matte, &options.matte) {
+        (Some(setup), Some(ask)) => {
+            Some(matte::MatteRun::start(setup, ask).map_err(Failure::Setup)?)
+        }
+        _ => None,
+    };
     let started = start(
         options.size,
         replay.settings,
         replay.stages,
         &recorders,
-        clock.clone(),
+        (clock.clone(), matte_run.as_ref()),
     )?;
     let status = started.pipeline.status_handle();
     let (t0, now): (CaptureTime, Clock) = match clock {
@@ -2003,7 +2143,14 @@ where
     };
     stopped.store(true, Ordering::SeqCst);
     let readings = join(reader, "reader");
-    Ok(collect(
+    // The pipeline has stopped (the feed ends with it): the matte thread is
+    // stopped and joined next, and only then is anything read for the
+    // report.
+    let matte = matte_run
+        .map(|run| run.finish(matte::MATTE_STOP_BOUND))
+        .transpose()
+        .map_err(Failure::Setup);
+    let mut measured = collect(
         &recorders,
         fed?,
         readings?,
@@ -2011,7 +2158,9 @@ where
         &started.observer,
         started.face_lost,
         t0,
-    ))
+    );
+    measured.matte = matte?;
+    Ok(measured)
 }
 
 /// The paced feeder on its own thread, then the pipeline's stop; the
@@ -2175,6 +2324,7 @@ fn collect(
         faults,
         t0,
         export: None,
+        matte: None,
     }
 }
 
@@ -2239,6 +2389,7 @@ mod tests {
             |()| Ok(FakeCover::marker()),
             Arc::clone(&recorders.log),
             recorders.cover_delay.clone(),
+            None,
         )(())
         .unwrap();
         for sequence in 0..2 {
@@ -2274,6 +2425,7 @@ mod tests {
             inner: FakeCover::failing(error),
             log: Arc::clone(&recorders.log),
             delayer: recorders.cover_delay.clone(),
+            matte: None,
         };
         let bytes = draw(&mut cover, &input, &mut out);
         assert!(bytes.iter().all(|&byte| byte == 0));
@@ -2307,6 +2459,7 @@ mod tests {
             inner: CountsForgets(0),
             log: Arc::clone(&recorders.log),
             delayer: recorders.cover_delay.clone(),
+            matte: None,
         };
         cover.forget_mask_poses();
         cover.forget_mask_poses();
@@ -2368,6 +2521,7 @@ mod tests {
             inner: Panicking,
             log: Arc::clone(&recorders.log),
             delayer: recorders.cover_delay.clone(),
+            matte: None,
         };
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             draw(&mut cover, &input, &mut out)
@@ -2389,6 +2543,7 @@ mod tests {
             inner: FakeCover::marker(),
             log: Arc::clone(&recorders.log),
             delayer: recorders.cover_delay.clone(),
+            matte: None,
         };
         let bytes = draw(&mut cover, &input, &mut out);
         assert!(
@@ -2409,6 +2564,7 @@ mod tests {
             inner: FakeCover::marker(),
             log: Arc::clone(&recorders.log),
             delayer: recorders.cover_delay.clone(),
+            matte: None,
         };
         draw(&mut cover, &input, &mut out);
         let (composes, _, _) = recorders.take();
@@ -2430,6 +2586,7 @@ mod tests {
             inner: FakeCover::marker(),
             log: Arc::clone(&recorders.log),
             delayer: recorders.cover_delay.clone(),
+            matte: None,
         };
         let at = |ms| CaptureTime::from_duration(Duration::from_millis(ms));
         let frame = input.frame(fixed_generation(1), 2, at(40));
@@ -2531,7 +2688,7 @@ mod tests {
             })
         };
         let mut detector =
-            seeing(make, recorders.seen(), recorders.detect_delay.clone())().unwrap();
+            seeing(make, recorders.seen(), recorders.detect_delay.clone(), None)().unwrap();
         assert_eq!(detect_once(&mut detector, &tagged(10, 4, 5)), Ok(2));
         let detects = recorders.detects.copy();
         for frame in 0..8 {
@@ -2559,6 +2716,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         assert_eq!(detect_once(&mut detector, &tagged(10, 4, 3)), Err(error));
         let detects = recorders.detects.copy();
@@ -2575,6 +2733,7 @@ mod tests {
             inner: PanickingDetector,
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         let input = tagged(10, 4, 6);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2675,6 +2834,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: delayer(delay, 7, delay::Stage::Detect, pause),
+            matte: None,
         };
         // Left over from an earlier frame's landmark runs.
         recorders.runs.store(7, Ordering::SeqCst);
@@ -2750,6 +2910,7 @@ mod tests {
             },
             recorders.seen(),
             recorders.detect_delay.clone(),
+            None,
         )()
         .unwrap();
         let mut landmarker = counted(
@@ -2795,6 +2956,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         let mut landmarker = CountedLandmarker {
             inner: FoundLandmarks,
@@ -2849,6 +3011,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         let landmarker = CountedLandmarker {
             inner: ScriptedLandmarks(results.into_iter()),
@@ -2997,6 +3160,7 @@ mod tests {
             regions: 1,
             listed: [Some(region), None, None, None],
             inner_error: false,
+            matte: None,
         });
         measured.calls = composes.counts(1);
         measured.composes = composes;
@@ -3181,6 +3345,7 @@ mod tests {
             },
             Arc::clone(&recorders.log),
             delayer(delay, 9, delay::Stage::Cover, pause),
+            None,
         )(())
         .unwrap();
         draw(&mut cover, &tagged(10, 4, 3), &mut tagged(10, 4, 0));
@@ -3208,7 +3373,7 @@ mod tests {
             let detect_delay = delayer(delay_of(10, 50), 42, delay::Stage::Detect, detect_pause);
             let landmark_delay =
                 delayer(delay_of(5, 25), 42, delay::Stage::Landmarks, landmark_pause);
-            let mut detectors = seeing(found, recorders.seen(), detect_delay);
+            let mut detectors = seeing(found, recorders.seen(), detect_delay, None);
             let mut landmarkers = counted(|| Ok(FoundLandmarks), recorders.seen(), landmark_delay);
             for &frame in before.iter().chain(&[7]) {
                 // A rebuild before every frame, as after a panic.
@@ -3254,6 +3419,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: delayer(delay_of(50, 0), 0, delay::Stage::Detect, pause),
+            matte: None,
         };
         let expected = StageError {
             stage: Stage::Detect,
@@ -3284,6 +3450,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         let input = tagged(10, 4, 6);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3314,6 +3481,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         let landmarker = CountedLandmarker {
             inner: FoundLandmarks,
@@ -3394,6 +3562,7 @@ mod tests {
             move |()| make(render),
             Arc::clone(&recorders.log),
             recorders.cover_delay.clone(),
+            None,
         )(())
         .unwrap()
     }
@@ -3524,6 +3693,7 @@ mod tests {
             },
             recorders.seen(),
             recorders.detect_delay.clone(),
+            None,
         );
         assert!(detect_once(&mut detectors().unwrap(), &tagged(10, 4, 3)).is_err());
         let mut rebuilt = detectors().unwrap();
@@ -3534,6 +3704,7 @@ mod tests {
             |()| Ok(SizeChecking),
             Arc::clone(&recorders.log),
             recorders.cover_delay.clone(),
+            None,
         );
         let mut out = tagged(10, 4, 0);
         assert!(draw_result(&mut covers(()).unwrap(), &tagged(10, 4, 1), &mut out).is_err());
@@ -3572,6 +3743,7 @@ mod tests {
             inner: FakeCover::writes_nothing(),
             log: Arc::clone(&recorders.log),
             delayer: delayer(delay_of(400, 0), 0, delay::Stage::Cover, pause),
+            matte: None,
         };
         let result = draw_result(&mut cover, &tagged(10, 4, 3), &mut tagged(10, 4, 0));
         let expected = StageError {
@@ -3764,6 +3936,7 @@ mod tests {
             },
             seen: recorders.seen(),
             delayer: recorders.detect_delay.clone(),
+            matte: None,
         };
         let size = FrameSize::new(10, 4).unwrap();
         let untagged = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
@@ -3803,6 +3976,7 @@ mod tests {
             faults: FaultPlan::default(),
             export: None,
             mode: args::Mode::Paced,
+            matte: None,
         }
     }
 
@@ -3868,6 +4042,7 @@ mod tests {
             regions: 0,
             listed: [None; plan::MOST_REGIONS],
             inner_error: false,
+            matte: None,
         });
         let calls = composes.counts(1);
         let table = plan::DetectTable::with_frames(3);
@@ -3908,6 +4083,7 @@ mod tests {
             faults: FaultReport::default(),
             t0: CaptureTime::from_duration(Duration::ZERO),
             export: None,
+            matte: None,
         }
     }
 
@@ -4498,5 +4674,1082 @@ mod tests {
             assert_eq!(text(finished(written, end)), warned);
         }
         assert!(!UNFINISHED.contains('/'));
+    }
+
+    #[test]
+    fn the_usage_text_names_the_matte_flags() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "[--matte <segmenter .onnx> [--matte-every <n>] [--matte-thread inference|own] [--composite blur]]",
+            "--matte-every counts the detect calls that reached the real detector and returned, a failed one included (it is not segmented)",
+            "the downscale runs on the detector thread (an assumption of this measurement)",
+            "the composite is drawn after the cover, the reverse of the feature's order",
+            "no picture is judged for looks",
+            "an upper estimate",
+            "<matte> <matte_age_frames> <matte_age_ms> <segment_ms> <hand-over_ms>",
+            "<composite> <composite_ms>",
+            "--matte-thread own is refused with --lockstep",
+            "--composite is refused with an export flag",
+        ] {
+            assert!(usage.contains(words), "{words}");
+        }
+    }
+
+    /// The parts of a segmenting detector wrapper: inline, every `every`
+    /// detect calls, with `make`'s segmenter.
+    fn segmenting_parts(every: u32, make: matte::SegmenterFactory) -> matte::SegmentingParts {
+        matte::SegmentingParts {
+            every: std::num::NonZeroU32::new(every).unwrap(),
+            calls: Arc::new(AtomicU64::new(0)),
+            sink: matte::MatteSink {
+                table: Arc::new(matte::MatteTable::new()),
+                totals: Arc::new(matte::MatteTotals::default()),
+            },
+            route: matte::RouteParts::Inline(make),
+        }
+    }
+
+    /// A segmenter factory whose runs write `value` into every weight and
+    /// count themselves in `runs`.
+    fn filling(value: f32, runs: &Arc<AtomicU64>) -> matte::SegmenterFactory {
+        let runs = Arc::clone(runs);
+        Arc::new(move || {
+            let runs = Arc::clone(&runs);
+            Ok(Box::new(move |_: &[f32], weights: &mut [f32]| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                weights.fill(value);
+                Ok(())
+            }) as matte::Segmenter)
+        })
+    }
+
+    fn at_ms(ms: u64) -> CaptureTime {
+        CaptureTime::from_duration(Duration::from_millis(ms))
+    }
+
+    /// One detect call on clip frame `index`, captured at 33 ms a frame.
+    fn detect_frame(detector: &mut dyn Detect, index: u16) -> Result<usize, StageError> {
+        let input = tagged(40, 30, index);
+        let frame = input.frame(
+            fixed_generation(1),
+            u64::from(index),
+            at_ms(u64::from(index) * 33),
+        );
+        detector.detect(&frame).map(<[Detection]>::len)
+    }
+
+    #[test]
+    fn the_detector_wrapper_returns_the_inner_detections_and_segments_on_schedule() {
+        let recorders = test_recorders(8, 0);
+        let runs = Arc::new(AtomicU64::new(0));
+        let parts = segmenting_parts(1, filling(0.5, &runs));
+        let make = || {
+            Ok(FixedDetector {
+                found: vec![detection(), detection()],
+                fail: None,
+            })
+        };
+        let mut detector = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        )()
+        .unwrap();
+        for index in 0..3 {
+            assert_eq!(detect_frame(&mut detector, index), Ok(2));
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        let table = &parts.sink.table;
+        let found = table.newest_for(matte::tests::stamp(1, 2, 66), None);
+        assert!(matches!(found, matte::Lookup::Found(made) if made.stamp.sequence() == 2));
+        let report = parts.sink.totals.report(0);
+        assert_eq!((report.runs, report.errors, report.skipped), (3, 0, 0));
+        assert_eq!(report.segment.calls, 3);
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (3, 3));
+    }
+
+    /// A cover drawing frame `shown`'s corner tags on grey 0x40, as a
+    /// cover that drew a live frame (`shown` its plan's) or stood on
+    /// another.
+    struct ShowsFrame(u16);
+
+    impl Cover for ShowsFrame {
+        fn cover(&mut self, _: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+            let size = out.size();
+            let bytes = out.plane_mut().0;
+            bytes.fill(0x40);
+            tag::write_tags(bytes, size.width() as usize, size.height() as usize, self.0);
+            Ok(())
+        }
+    }
+
+    /// A cover filling every byte with one value: the composite's blur in
+    /// these tests.
+    struct Fill(u8);
+
+    impl Cover for Fill {
+        fn cover(&mut self, _: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+            out.plane_mut().0.fill(self.0);
+            Ok(())
+        }
+    }
+
+    /// `inner` behind the wrapper, with the matte side over `table`; with
+    /// `blur`, the composite draws it as the background.
+    fn matte_cover<C: Cover>(
+        inner: C,
+        recorders: &Recorders,
+        table: &Arc<matte::MatteTable>,
+        blur: Option<Box<dyn Cover + Send>>,
+    ) -> MarkingCover<C> {
+        let size = FrameSize::new(40, 30).unwrap();
+        let compositor = blur.map(|blur| matte::Compositor::with_blur(blur, size).unwrap());
+        MarkingCover {
+            inner,
+            log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
+            matte: Some(matte::CoverMatte {
+                table: Arc::clone(table),
+                compositor,
+            }),
+        }
+    }
+
+    /// One cover call for clip frame `index` (sequence `index`, 33 ms a
+    /// frame) under `policy`; the output's bytes, zeroed first.
+    fn cover_at(cover: &mut dyn Cover, index: u16, policy: PolicyOutput) -> Vec<u8> {
+        let input = tagged(40, 30, index);
+        let frame = input.frame(
+            fixed_generation(1),
+            u64::from(index),
+            at_ms(u64::from(index) * 33),
+        );
+        let plan = fake_plan(frame.stamp(), policy, &[]);
+        let mut out = tagged(40, 30, 0);
+        out.frame_mut().plane_mut().0.fill(0);
+        let _ = run_cover(cover, frame, &plan, out.frame_mut());
+        out.frame_mut().plane_mut().0.to_vec()
+    }
+
+    /// Puts a matte of `value` made from clip frame `index`.
+    fn put_matte(table: &matte::MatteTable, index: u64, value: f32) {
+        let made = matte::Made {
+            stamp: matte::tests::stamp(1, index, index * 33),
+            segment: Duration::from_millis(4),
+            handover: None,
+        };
+        table.put(made, &vec![value; garim_vision::hooks::MATTE_LEN]);
+    }
+
+    fn matte_uses(recorders: &Recorders) -> Vec<Option<matte::MatteUse>> {
+        let (composes, _, _) = recorders.take();
+        composes.calls().iter().map(|call| call.matte).collect()
+    }
+
+    #[test]
+    fn every_nth_segments_on_detect_calls_0_n_2n_and_covers_read_ages_0_to_n_minus_1() {
+        let recorders = test_recorders(8, 8);
+        let runs = Arc::new(AtomicU64::new(0));
+        let parts = segmenting_parts(3, filling(1.0, &runs));
+        let make = || {
+            Ok(FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            })
+        };
+        let mut detectors = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        );
+        // A rebuild after frame 3 keeps the schedule's count.
+        let mut detector = detectors().unwrap();
+        for index in 0..7 {
+            if index == 4 {
+                detector = detectors().unwrap();
+            }
+            assert_eq!(detect_frame(&mut detector, index), Ok(0));
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(parts.sink.totals.report(0).skipped, 4);
+        let ages: Vec<(u64, Duration)> = (0..7)
+            .map(|index| {
+                let recorders = test_recorders(0, 8);
+                let mut cover = matte_cover(ShowsFrame(index), &recorders, &parts.sink.table, None);
+                cover_at(&mut cover, index, PolicyOutput::Covered);
+                match matte_uses(&recorders)[0].map(|used| used.matte) {
+                    Some(matte::MatteRead::Used(aged)) => (aged.frames, aged.age),
+                    other => panic!("frame {index}: {other:?}"),
+                }
+            })
+            .collect();
+        let ms = Duration::from_millis;
+        assert_eq!(
+            ages,
+            [
+                (0, ms(0)),
+                (1, ms(33)),
+                (2, ms(66)),
+                (0, ms(0)),
+                (1, ms(33)),
+                (2, ms(66)),
+                (0, ms(0))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_segmenter_error_stores_no_matte_and_is_counted() {
+        let recorders = test_recorders(8, 0);
+        let failing: matte::SegmenterFactory = Arc::new(|| {
+            Ok(Box::new(|_: &[f32], _: &mut [f32]| {
+                Err(StageError {
+                    stage: Stage::Segment,
+                    recovery: Recovery::Retry,
+                })
+            }) as matte::Segmenter)
+        });
+        let parts = segmenting_parts(1, failing);
+        let make = || {
+            Ok(FixedDetector {
+                found: vec![detection()],
+                fail: None,
+            })
+        };
+        let mut detector = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        )()
+        .unwrap();
+        // The detect call is untouched by the matte's failure.
+        assert_eq!(detect_frame(&mut detector, 2), Ok(1));
+        let lookup = parts
+            .sink
+            .table
+            .newest_for(matte::tests::stamp(1, 2, 66), None);
+        assert_eq!(lookup, matte::Lookup::None);
+        let report = parts.sink.totals.report(0);
+        assert_eq!(
+            (report.runs, report.errors, report.segment.calls),
+            (1, 1, 0)
+        );
+        let mut text = String::new();
+        matte::text::warnings(&mut text, &report, &[]);
+        assert_eq!(
+            text,
+            "# WARNING: every matte run failed\n# matte verdict: discard this run\n"
+        );
+    }
+
+    #[test]
+    fn an_inline_runner_that_cannot_be_built_turns_segmenting_off_and_is_counted() {
+        let recorders = test_recorders(8, 0);
+        let refused: matte::SegmenterFactory = Arc::new(|| {
+            Err(StageError {
+                stage: Stage::Segment,
+                recovery: Recovery::Fatal,
+            })
+        });
+        let parts = segmenting_parts(1, refused);
+        let make = || {
+            Ok(FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            })
+        };
+        let mut detector = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        )()
+        .unwrap();
+        assert!(detector.matte.is_none());
+        assert_eq!(detect_frame(&mut detector, 1), Ok(0));
+        let report = parts.sink.totals.report(0);
+        assert_eq!((report.rebuild_failed, report.runs), (1, 0));
+        let mut text = String::new();
+        matte::text::warnings(&mut text, &report, &[]);
+        assert_eq!(
+            text,
+            "# WARNING: matte runner rebuild failed 1\n# WARNING: no matte run was made\n\
+             # matte verdict: discard this run\n"
+        );
+    }
+
+    #[test]
+    fn a_segmenter_panic_is_not_recorded_as_a_returned_detect() {
+        let recorders = test_recorders(8, 0);
+        let panicking: matte::SegmenterFactory = Arc::new(|| {
+            Ok(
+                Box::new(|_: &[f32], _: &mut [f32]| -> Result<(), StageError> {
+                    panic!("the matte model panicked")
+                }) as matte::Segmenter,
+            )
+        });
+        let parts = segmenting_parts(1, panicking);
+        let make = || {
+            Ok(FixedDetector {
+                found: vec![detection()],
+                fail: None,
+            })
+        };
+        let mut detector = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts),
+        )()
+        .unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            detect_frame(&mut detector, 6)
+        }));
+        assert!(caught.is_err());
+        let detects = recorders.detects.copy();
+        assert_eq!(detects.of(6), Some(Detected::Entered));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 0));
+    }
+
+    /// The clip index the corners of `bytes` (40 x 30) agree on.
+    fn shown(bytes: &[u8]) -> Option<u16> {
+        match tag::copy_tags(bytes, 40, 30).map(|tags| tag::read_corners(&tags.patterns)) {
+            Some(tag::Corners::Index { index, .. }) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn mark_of(bytes: &[u8]) -> Option<u16> {
+        tag::copy_tags(bytes, 40, 30).and_then(|tags| tag::read_mark(&tags.mark))
+    }
+
+    #[test]
+    fn a_composited_frame_still_reads_its_corner_index_and_mark() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        // A matte of 0 everywhere: the whole picture is the background.
+        put_matte(&table, 3, 0.0);
+        let mut cover = matte_cover(ShowsFrame(3), &recorders, &table, Some(Box::new(Fill(50))));
+        let bytes = cover_at(&mut cover, 3, PolicyOutput::Covered);
+        assert_eq!((shown(&bytes), mark_of(&bytes)), (Some(3), Some(0)));
+        // Away from the tags and the mark the frame is the blur's, alpha
+        // as the cover drew it.
+        let middle = &bytes[(15 * 40 + 20) * 4..][..4];
+        assert_eq!(middle, [50, 50, 50, 0x40]);
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert!(matches!(used.matte, matte::MatteRead::Used(aged) if aged.frames == 0));
+        assert!(matches!(used.composite, Some(matte::Composited::Drawn(_))));
+    }
+
+    #[test]
+    fn a_stood_frame_reads_stood_and_is_not_composited() {
+        for blur in [None, Some(Box::new(Fill(50)) as Box<dyn Cover + Send>)] {
+            let composite = blur.is_some();
+            let recorders = test_recorders(0, 8);
+            let table = Arc::new(matte::MatteTable::new());
+            put_matte(&table, 5, 0.0);
+            // The output carries frame 2 for a plan made for frame 5.
+            let mut cover = matte_cover(ShowsFrame(2), &recorders, &table, blur);
+            let bytes = cover_at(&mut cover, 5, PolicyOutput::Holding);
+            assert!(
+                bytes
+                    .chunks(4)
+                    .skip(40 + 3)
+                    .take(30)
+                    .all(|p| p == [0x40; 4]),
+                "{composite}"
+            );
+            let used = matte_uses(&recorders)[0];
+            assert_eq!(
+                used,
+                Some(matte::MatteUse {
+                    matte: matte::MatteRead::Stood,
+                    composite: None
+                }),
+                "{composite}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_corner_reads_unknown_and_is_not_composited() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        put_matte(&table, 4, 0.0);
+        // The marker fills every byte, the corners included.
+        let mut cover = matte_cover(
+            FakeCover::marker(),
+            &recorders,
+            &table,
+            Some(Box::new(Fill(50))),
+        );
+        let bytes = cover_at(&mut cover, 4, PolicyOutput::Covered);
+        assert!(
+            bytes
+                .chunks(4)
+                .skip(40)
+                .all(|p| p == [0x5A, 0x5A, 0x5A, 0xFF])
+        );
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert_eq!(
+            (used.matte, used.composite),
+            (matte::MatteRead::Unknown, None)
+        );
+    }
+
+    #[test]
+    fn a_whole_frame_policy_reads_whole_and_is_not_composited() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        put_matte(&table, 4, 0.0);
+        let mut cover = matte_cover(ShowsFrame(4), &recorders, &table, Some(Box::new(Fill(50))));
+        let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        let bytes = cover_at(&mut cover, 4, blur);
+        assert!(bytes.chunks(4).skip(40).take(400).all(|p| p == [0x40; 4]));
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert_eq!(
+            (used.matte, used.composite),
+            (matte::MatteRead::Whole, None)
+        );
+    }
+
+    #[test]
+    fn a_frame_with_no_matte_reads_none_and_is_left_as_drawn() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        // A matte of a later frame only.
+        put_matte(&table, 6, 0.0);
+        let mut cover = matte_cover(ShowsFrame(4), &recorders, &table, Some(Box::new(Fill(50))));
+        let bytes = cover_at(&mut cover, 4, PolicyOutput::Covered);
+        assert!(bytes.chunks(4).skip(40).take(400).all(|p| p == [0x40; 4]));
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert_eq!((used.matte, used.composite), (matte::MatteRead::None, None));
+    }
+
+    /// A panic in the composite is caught in the wrapper, the call returns
+    /// and reads `panicked`, and the frame still reads its corners and its
+    /// mark. The injected panic comes from the blur, before the blend has
+    /// written anything, so this does not prove that corners a blend had
+    /// overwritten are written back; `a_composited_frame_still_reads_its_corner_index_and_mark`
+    /// proves the write-back on the path a panic also takes.
+    #[test]
+    fn a_composite_panic_is_caught_and_reads_panicked() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        put_matte(&table, 3, 0.0);
+        let mut cover = matte_cover(ShowsFrame(3), &recorders, &table, Some(Box::new(Panicking)));
+        let bytes = cover_at(&mut cover, 3, PolicyOutput::Covered);
+        assert_eq!((shown(&bytes), mark_of(&bytes)), (Some(3), Some(0)));
+        let (composes, calls, _) = recorders.take();
+        // Returned: not a panic of the product's cover.
+        assert_eq!((calls.entered, calls.returned), (1, 1));
+        let used = composes.calls()[0].matte.unwrap();
+        assert_eq!(used.composite, Some(matte::Composited::Panicked));
+        let mut text = String::new();
+        let one_run = matte::MatteReport {
+            runs: 1,
+            ..matte::MatteReport::default()
+        };
+        matte::text::warnings(&mut text, &one_run, composes.calls());
+        assert_eq!(
+            text,
+            "# WARNING: the composite panicked 1\n# matte verdict: discard this run\n"
+        );
+    }
+
+    #[test]
+    fn with_no_matte_flag_the_cover_wrappers_out_is_byte_identical() {
+        // What the cover drew, and the mark: nothing else.
+        let mut expected = {
+            let mut bare = ShowsFrame(3);
+            cover_at(&mut bare, 3, PolicyOutput::Covered)
+        };
+        tag::write_mark(&mut expected[..40 * 4], 0);
+        let recorders = test_recorders(0, 8);
+        let mut plain = MarkingCover {
+            inner: ShowsFrame(3),
+            log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
+            matte: None,
+        };
+        assert_eq!(cover_at(&mut plain, 3, PolicyOutput::Covered), expected);
+        // The matte alone, with a matte found, looks it up and draws nothing.
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        put_matte(&table, 3, 0.0);
+        let mut looked_up = matte_cover(ShowsFrame(3), &recorders, &table, None);
+        assert_eq!(cover_at(&mut looked_up, 3, PolicyOutput::Covered), expected);
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert!(matches!(used.matte, matte::MatteRead::Used(_)));
+        assert_eq!(used.composite, None);
+    }
+
+    /// The `--matte` ask, inline, every frame, with `composite`.
+    fn matte_ask(composite: bool) -> args::MatteAsk {
+        args::MatteAsk {
+            model: "/sentinel/person-name/selfie.onnx".to_owned(),
+            every: std::num::NonZeroU32::MIN,
+            thread: args::MatteThread::Inference,
+            composite,
+        }
+    }
+
+    fn matte_options(composite: bool) -> Options {
+        Options {
+            matte: Some(matte_ask(composite)),
+            ..options(false)
+        }
+    }
+
+    /// [`measured`] whose one cover call used a matte one frame old and
+    /// composited it, with the matte's counts.
+    fn measured_with_matte() -> Measured {
+        let mut measured = measured();
+        let first = measured.composes.calls()[0];
+        let mut composes = Composes::with_capacity(4);
+        let aged = matte::Aged {
+            frames: 1,
+            age: Duration::from_millis(33),
+            segment: Duration::from_micros(12_300),
+            handover: None,
+        };
+        composes.record(plan::Compose {
+            matte: Some(matte::MatteUse {
+                matte: matte::MatteRead::Used(aged),
+                composite: Some(matte::Composited::Drawn(Duration::from_micros(4_500))),
+            }),
+            ..first
+        });
+        measured.composes = composes;
+        measured.matte = Some(matte::MatteReport {
+            runs: 2,
+            errors: 0,
+            skipped: 0,
+            segment: crate::delay::SleptTotals {
+                calls: 2,
+                sum: Duration::from_millis(20),
+                min: Some(Duration::from_millis(8)),
+                max: Duration::from_millis(12),
+            },
+            ..matte::MatteReport::default()
+        });
+        measured
+    }
+
+    /// Today's report of [`measured`] without any matte flag, as the tool
+    /// printed it before the matte flags existed, less its two lines that
+    /// depend on the build (a debug build's warning and `# build:`).
+    const GOLDEN: &str = r#"# replay_measure
+# clip: 3 frames, start at 0, fps 30
+# size: 1280x720 BGRA
+# limits: capture timeout 167.0 ms, output limit 333.0 ms
+# delays asked: detect 0 ms + 0..0 ms, landmarks 0 ms + 0..0 ms, cover 0 ms + 0..0 ms; seed 0; generator splitmix64 keyed by stage, frame and run
+# end wait: 433.0 ms
+# faults asked: detect errors -, detect panics -, landmark errors -, landmark panics -, cover errors -
+# face lost: blur
+# mask hold: forced on (development)
+# a run is a statement about the pipeline under the machine's load at that time: read the load check before the rows
+# the feed starts at once after the pipeline's start: the first delivered frames may be dropped while the models are built
+# frames are delivered as BGRA: the product's capture converts from the camera's format on the capture thread, not timed here
+# each frame carries its clip index in its four corners, three pixels each, 12 pixels in all (the tag), a small change the detector sees
+# each composed frame carries its cover call's number in pixels 3 to 5 of its first row (the mark), written after the cover drew; the preview picture would show it, nothing reads the preview here
+# exact for composed rows: planned, stood (unless all four corners are covered: kind ?)
+# inexact: late at the take is not recorded
+# inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
+# inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
+# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies sum and max on the # ring: line time the frame copy only, and the # neutral causes: line counts the extra status copies as cause waits
+# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock and one more mask_ready beside the product's gate (one more face pose); a stage with no delay asked adds one branch per call
+# a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
+# a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
+# the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
+# trailing: sent after the last live row; a stand that ends the clip is marked trailing too
+# a capture timeout makes the policy drop the hold and every face's mask state; a frame with no face detected or held plans neutral for one grace period from the next processed frame; it fires when the next delivery comes more than the capture timeout after the inference thread finished the frame before, and once more for each further capture timeout
+# capture timeouts before the first delivery come from the tool's start, and those after the last delivery from the tool's end wait (the capture stays open), not from the clip
+# plans column: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:uncovered|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, uncovered neither because the mask's nose-and-mouth test refused a face mask_ready alone would have kept, no neither because mask_ready refused it (the product's gate, MaskReady, in the planned frame)
+# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
+# detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed; printed only where the gate was asked, found by pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order (a gate call with nothing to pair with makes the run not valid)
+# the slot and the crop's source are printed with no flag: mask1 or mask2 stands where the word mask stood, and the source is a last word on a region whose track the gate was asked about; nothing else in a row changed with them
+# stand lines: one line per stand that sent a kept frame: consecutive stood rows that show one kept frame, again and lost rows skipped; a lost row is skipped, so it can hide the row that ended a stand; any other row ends the line, a neutral row too even when the policy stands on; a ? row whose plan asked a stand ends it and is counted (stand rows whose kept frame did not read); a stand drawn from start to finish has no line (its rows are counted on the plans line as stand asked and drawn live)
+# why a stand ended is read from the row after it, not proven: trust back (the face masked again with a ready verdict) ends a stand only after the minimum stand of 300 ms from its first frame; the bound is counted from the last live frame before the stand, 11 s while one face is masked or trusted and 1 s with more; a track is gone only past its grace; a neutral cause, a capture timeout, face-not-found and no-person also end a stand; two stands with no live row sent between them read as one line
+# then send <c>: that row's kind, policy, stand flag and plans; a live row with stand 1 after a stand: the kept frame no longer fitted and the policy's stand goes on, drawn (the cover, once it draws a request plan, draws every request plan until a live one arrives)
+# faces: drawn mask in this row, or drawn mask in the last live row before the stand and still present; this is the policy's count unless a live plan was not sent or a held face lost its track id
+# after send <p> at <ms>: the last live frame sent before the stand (a live row whose plan asked a stand is not one), and its frame's capture time in ms since the run's start; the policy counts its bound from its last live plan, which is this frame or a later one that was not sent, so a stand may run past <p>'s capture time plus the bound, never end before it
+# not before: the stand request's time on the stand's first and last row, in ms since the run's start on the capture clock, <0 before it, - for a plan without a request; the policy moves it on almost every frame of a stand
+# cause: why a neutral row with no fallback was sent, as the pipeline's status named that very frame: start-up (the loop's first frame), new-feed (owed after a start that opened a new feed), after-send-error (owed after a failed send), too-old-output-limit (a pair older than the output limit when taken, whose plan may show a kept frame or was made under other settings), too-old-hold-bound (any other pair older than the hold bound when taken), hold-ended (the frame sent again reached the hold bound), no-pair-in-time (no pair within the output limit and nothing to send again), capture-timeout (the pair's frame is the capture's timeout), capture-error (any other capture error, the closed feed's included), cover-unavailable (the cover cannot be built or is in back-off); a frame that turned late while drawn has the fallback cover-failed/output/retry and no cause
+# a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints its own word: both have a fallback and no cause
+# cause column: a word is exact (the status copy the reader took for that row named that very sent frame); - on a neutral row with no fallback means the copy no longer held, or after 1000 copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines
+# cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, no shape, or the mask refused), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed
+# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred trailing
+0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	-
+# sends 1: again 0, live 1, stood 0, kept 0, neutral 0, whole 0, lost 0, ? 0
+# feed: delivered 2, skipped 0, unreadable 0, late max 0.0 ms, late mean 0.0 ms, late over a frame period 0
+# status: sent 1, neutral_sent 0, not_sent 0, dropped_pairs 0, late 0, composed_frames 0, resent 0, sent_late 0, late_sends 0
+# capture timeouts: 0 (0 after the last delivery; the first of them may have ended just before it)
+# neutral causes: start-up 0, new-feed 0, after-send-error 0, too-old-output-limit 0, too-old-hold-bound 0, hold-ended 0, no-pair-in-time 0, capture-timeout 0, capture-error 0, cover-unavailable 0; rows named 0 of 0 bare neutral rows read; cause waits 0; capture-timeout rows named 0
+# cover blurred a mask: 0 rows; unknown 1 rows
+# ring: overwritten 0; reader copies: sum 0.0 ms, max 0.0 ms
+# gate: asked 1, ready 0, ready_to_start 0, nose test refused 0, verdicts unrecorded 0
+# crops: detection 0, tracked 0, unrecorded 0, unpaired 0
+# landmarks: runs 1, returned 1, errors 0, builds 0, failed builds 0
+# delays slept: detect 0 calls, min -, mean -, max -; landmarks 0 calls, min -, mean -, max -; cover 0 calls, min -, mean -, max -
+# faults: detect errors asked 0 fired 0, detect panics asked 0 fired 0, landmark errors asked 0 fired 0, landmark panics asked 0 fired 0, cover errors asked 0 fired 0, refusals failed 0; asked, not delivered: detect -; landmarks -; cover -
+# corners read: 4 1, 3 0, 2 0, 1 0, 0 0, disagree 0, unreadable frames 0
+# cover calls: begun 1, returned 1, inner errors 0, overflow 0
+# plans: composed rows 1, unmarked 0, policy differs 0, stand asked and drawn live 0, stood without a stand asked 0, order rule differs 0, held or stood frames that show a frame whose own row was not sent 0
+# frame totals: delivered 2, not detected 1, detect panics 0, detect errors 0, detected and not composed 0, composed 1, unaccounted 0; composed and refilled neutral 0, composed and not sent first 0, frames with two cover calls 0, composes without a frame 0, composed without a returned detect 0; dropped at the capture pool 0; detect calls begun 1 returned 1, unrecorded 0, recorded twice 0
+# stands: 0, stand rows whose kept frame did not read 0
+# load check: fed late by 0.0 ms on average (max 0.0 ms), 1 of 2 delivered frames never reached the detector
+# valid
+"#;
+
+    /// `text`'s lines, with the two lines that depend on the build left out.
+    fn without_build_lines(text: &str) -> Vec<String> {
+        text.replace("\r\n", "\n")
+            .lines()
+            .filter(|line| {
+                !line.starts_with("# WARNING: a debug build") && !line.starts_with("# build: ")
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_report_without_matte_flags_equals_the_golden_of_main() {
+        let golden: Vec<String> = GOLDEN
+            .replace("\r\n", "\n")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            without_build_lines(&report(&options(false), 3, &measured())),
+            golden
+        );
+        // A matte recorded but not asked for prints nothing.
+        assert_eq!(
+            without_build_lines(&report(&options(false), 3, &measured_with_matte())),
+            golden
+        );
+    }
+
+    /// A line only `--matte` prints.
+    fn matte_line(line: &str) -> bool {
+        line.starts_with("# matte")
+            || line.starts_with("# composite")
+            || line.starts_with("# WARNING: the matte")
+            || line.starts_with("# WARNING: matte")
+            || line.starts_with("# WARNING: the composite")
+            || line.starts_with("# WARNING: every matte")
+            || line.starts_with("# WARNING: no matte")
+    }
+
+    #[test]
+    fn matte_section_is_all_that_differs() {
+        for composite in [false, true] {
+            let measured = measured_with_matte();
+            let without = without_build_lines(&report(&options(false), 3, &measured));
+            let with = without_build_lines(&report(&matte_options(composite), 3, &measured));
+            let fields = if composite { 7 } else { 5 };
+            let mut columns = matte::text::MATTE_COLUMNS.to_owned();
+            if composite {
+                columns.push_str(matte::text::COMPOSITE_COLUMNS);
+            }
+            let stripped: Vec<String> = with
+                .iter()
+                .filter(|line| !matte_line(line))
+                .map(|line| match line.strip_prefix("# columns: ") {
+                    Some(_) => line.strip_suffix(columns.as_str()).unwrap().to_owned(),
+                    None if line.starts_with('#') => line.clone(),
+                    None => {
+                        let cells: Vec<&str> = line.split('\t').collect();
+                        cells[..cells.len() - fields].join("\t")
+                    }
+                })
+                .collect();
+            assert_eq!(stripped, without, "composite {composite}");
+            let row = with.iter().find(|line| line.starts_with("0\t")).unwrap();
+            let tail: Vec<&str> = row.split('\t').rev().take(fields).collect();
+            let expected: &[&str] = if composite {
+                &["4.5", "drawn", "-", "12.3", "33.0", "1", "used"]
+            } else {
+                &["-", "12.3", "33.0", "1", "used"]
+            };
+            assert_eq!(tail, expected, "composite {composite}");
+        }
+    }
+
+    #[test]
+    fn lockstep_prints_dash_for_segment_and_composite_ms_and_counts_in_totals() {
+        let options = Options {
+            mode: args::Mode::Lockstep,
+            ..matte_options(true)
+        };
+        let mut measured = measured_with_matte();
+        measured.feed.lockstep = true;
+        let text = report(&options, 3, &measured).replace("\r\n", "\n");
+        let row = text.lines().find(|line| line.starts_with("0\t")).unwrap();
+        let tail: Vec<&str> = row.split('\t').rev().take(7).collect();
+        assert_eq!(tail, ["-", "drawn", "-", "-", "33.0", "1", "used"]);
+        let line = |start: &str| {
+            text.lines()
+                .find(|line| line.starts_with(start))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            line("# matte: runs"),
+            "# matte: runs 2, errors 0, skipped by schedule 0, replaced in the mailbox 0, runner rebuild failed 0; \
+             segment 2 calls, min -, mean -, max -; hand-over 0 calls, min -, mean -, max -"
+        );
+        assert_eq!(
+            line("# matte per cover call:"),
+            "# matte per cover call: used 1, none 0, evicted 0, stood 0, unknown 0, whole 0"
+        );
+        assert_eq!(
+            line("# composite per cover call:"),
+            "# composite per cover call: drawn 1, blur errors 0, panicked 0; composite 1 calls, min -, mean -, max -"
+        );
+        // Paced, the same times print.
+        let paced = report(&matte_options(true), 3, &measured_with_matte()).replace("\r\n", "\n");
+        assert!(
+            paced.contains("segment 2 calls, min 8.0 ms, mean 10.0 ms, max 12.0 ms"),
+            "{paced}"
+        );
+    }
+
+    #[test]
+    fn rows_sent_again_lost_or_neutral_print_dash_in_the_matte_columns() {
+        let mut measured = measured_with_matte();
+        let live = measured.readings.records[0].clone().unwrap();
+        let again = rows::Read {
+            resent: true,
+            ..live.clone()
+        };
+        let neutral = rows::Read {
+            policy: PolicyOutput::Neutral,
+            tags: Some(sent_tags(0, 9)),
+            ..live.clone()
+        };
+        measured.readings.records = vec![Some(live), Some(again), None, Some(neutral)];
+        let text = report(&matte_options(true), 3, &measured).replace("\r\n", "\n");
+        let rows: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(rows.len(), 4);
+        let tail = |row: &str| row.split('\t').rev().take(7).collect::<Vec<_>>().join(",");
+        assert_eq!(tail(rows[0]), "4.5,drawn,-,12.3,33.0,1,used");
+        for row in &rows[1..] {
+            assert_eq!(tail(row), "-,-,-,-,-,-,-", "{row}");
+        }
+    }
+
+    #[test]
+    fn a_matte_thread_panic_still_prints_the_report_with_its_warning() {
+        let panicking: matte::SegmenterFactory = Arc::new(|| {
+            Ok(
+                Box::new(|_: &[f32], _: &mut [f32]| -> Result<(), StageError> {
+                    panic!("the matte model panicked")
+                }) as matte::Segmenter,
+            )
+        });
+        let ask = args::MatteAsk {
+            thread: args::MatteThread::Own,
+            ..matte_ask(false)
+        };
+        let setup = matte::MatteSetup {
+            make: panicking,
+            composite: None,
+        };
+        let run = matte::MatteRun::start(setup, &ask).unwrap();
+        let mut segmenting = run.segmenting.build().unwrap();
+        let input = tagged(40, 30, 0);
+        segmenting.segment(&input.frame(fixed_generation(1), 0, at_ms(0)));
+        let mut measured = measured();
+        measured.matte = Some(run.finish(matte::tests::JOIN_BOUND).unwrap());
+        let options = Options {
+            matte: Some(ask),
+            ..options(false)
+        };
+        let text = report(&options, 3, &measured).replace("\r\n", "\n");
+        assert!(
+            text.lines()
+                .any(|line| line == "# WARNING: the matte thread panicked"),
+            "{text}"
+        );
+        assert!(text.contains("# matte: runs 1, errors 0,"), "{text}");
+        assert_eq!(text.lines().last(), Some("# valid"));
+    }
+
+    #[test]
+    fn nothing_printed_is_a_path_or_a_matte_value() {
+        let options = matte_options(true);
+        let text = report(&options, 3, &measured_with_matte());
+        let debug = format!("{options:?}");
+        for printed in [&text, &debug] {
+            assert!(!printed.contains("person-name"), "{printed}");
+            assert!(!printed.contains("sentinel"), "{printed}");
+        }
+        let failure = read_matte_model("/sentinel/person-name/missing.onnx")
+            .err()
+            .unwrap();
+        let (status, said) = failure_text(&failure, Vec::new());
+        assert_eq!(status, 2);
+        assert!(
+            said.starts_with("replay_measure: cannot read the --matte model ("),
+            "{said}"
+        );
+        assert!(
+            !said.contains("person-name") && !said.contains("sentinel"),
+            "{said}"
+        );
+        // The weights live in the table and are never handed to the report:
+        // a table full of a sentinel value prints none of it.
+        let table = matte::MatteTable::new();
+        put_matte(&table, 0, 0.123_456);
+        assert!(!format!("{table:?}").contains("0.123"));
+        assert!(!text.contains("0.123"));
+    }
+
+    /// The last `# matte: ` line of the report of [`measured_with_matte`]
+    /// (with `--matte --composite blur`), changed by `change`.
+    fn matte_verdict(change: impl FnOnce(&mut Measured)) -> String {
+        let mut measured = measured_with_matte();
+        change(&mut measured);
+        let text = report(&matte_options(true), 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("# matte verdict: "))
+            .collect();
+        lines.last().unwrap().to_string()
+    }
+
+    fn report_of(measured: &mut Measured) -> &mut matte::MatteReport {
+        measured.matte.as_mut().unwrap()
+    }
+
+    const DISCARD: &str = "# matte verdict: discard this run";
+
+    #[test]
+    fn a_clean_matte_run_reads_ok() {
+        assert_eq!(matte_verdict(|_| ()), "# matte verdict: ok");
+        // The tool's own verdict is unchanged by the matte line.
+        let text = report(&matte_options(true), 3, &measured_with_matte());
+        assert_eq!(text.replace("\r\n", "\n").lines().last(), Some("# valid"));
+    }
+
+    #[test]
+    fn a_run_whose_every_matte_run_failed_reads_discard() {
+        let failed = |m: &mut Measured| report_of(m).errors = report_of(m).runs;
+        assert_eq!(matte_verdict(failed), DISCARD);
+    }
+
+    #[test]
+    fn a_run_with_no_matte_run_reads_discard() {
+        assert_eq!(matte_verdict(|m| report_of(m).runs = 0), DISCARD);
+    }
+
+    #[test]
+    fn a_run_with_a_failed_runner_rebuild_reads_discard() {
+        assert_eq!(matte_verdict(|m| report_of(m).rebuild_failed = 1), DISCARD);
+    }
+
+    #[test]
+    fn a_run_whose_matte_thread_panicked_reads_discard() {
+        assert_eq!(
+            matte_verdict(|m| report_of(m).thread_panicked = true),
+            DISCARD
+        );
+    }
+
+    #[test]
+    fn a_run_whose_composite_panicked_reads_discard() {
+        let panicked = |m: &mut Measured| {
+            let mut call = m.composes.calls()[0];
+            if let Some(used) = &mut call.matte {
+                used.composite = Some(matte::Composited::Panicked);
+            }
+            let mut composes = Composes::with_capacity(4);
+            composes.record(call);
+            m.composes = composes;
+        };
+        assert_eq!(matte_verdict(panicked), DISCARD);
+    }
+
+    #[test]
+    fn a_run_whose_matte_thread_did_not_stop_reads_discard() {
+        assert_eq!(matte_verdict(|m| report_of(m).thread_left = true), DISCARD);
+    }
+
+    #[test]
+    fn a_matte_run_with_no_run_warns_that_none_was_made() {
+        let mut measured = measured_with_matte();
+        report_of(&mut measured).runs = 0;
+        let text = report(&matte_options(false), 3, &measured).replace("\r\n", "\n");
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("# WARNING: ") && matte_line(line))
+            .collect();
+        assert_eq!(warnings, ["# WARNING: no matte run was made"]);
+    }
+
+    #[test]
+    fn a_failed_detect_is_not_segmented() {
+        let recorders = test_recorders(8, 0);
+        let runs = Arc::new(AtomicU64::new(0));
+        let parts = segmenting_parts(2, filling(0.5, &runs));
+        let failing = Arc::new(AtomicBool::new(true));
+        let fails = Arc::clone(&failing);
+        let make = move || {
+            Ok(FixedDetector {
+                found: Vec::new(),
+                fail: fails.load(Ordering::Relaxed).then_some(StageError {
+                    stage: Stage::Detect,
+                    recovery: Recovery::Retry,
+                }),
+            })
+        };
+        let mut detectors = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        );
+        // Call 0 fails: its error comes back and no matte is made.
+        assert!(detect_frame(&mut detectors().unwrap(), 0).is_err());
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        let none = parts
+            .sink
+            .table
+            .newest_for(matte::tests::stamp(1, 0, 0), None);
+        assert_eq!(none, matte::Lookup::None);
+        // The schedule's count still advanced: call 1 is passed over, call
+        // 2 segments.
+        failing.store(false, Ordering::Relaxed);
+        let mut detector = detectors().unwrap();
+        assert_eq!(detect_frame(&mut detector, 1), Ok(0));
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        assert_eq!(detect_frame(&mut detector, 2), Ok(0));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        let report = parts.sink.totals.report(0);
+        assert_eq!((report.runs, report.errors, report.skipped), (1, 0, 1));
+    }
+
+    #[test]
+    fn an_inline_segmenter_panic_is_counted_and_reads_discard() {
+        let recorders = test_recorders(8, 0);
+        let panicking: matte::SegmenterFactory = Arc::new(|| {
+            Ok(
+                Box::new(|_: &[f32], _: &mut [f32]| -> Result<(), StageError> {
+                    panic!("the matte model panicked")
+                }) as matte::Segmenter,
+            )
+        });
+        let parts = segmenting_parts(1, panicking);
+        let make = || {
+            Ok(FixedDetector {
+                found: vec![detection()],
+                fail: None,
+            })
+        };
+        let mut detector = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        )()
+        .unwrap();
+        // The panic still leaves the wrapper's `detect`, as a detect panic
+        // would, and the call is not recorded as returned.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            detect_frame(&mut detector, 6)
+        }));
+        assert!(caught.is_err());
+        assert_eq!(recorders.detects.copy().of(6), Some(Detected::Entered));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 0));
+        let report = parts.sink.totals.report(0);
+        assert_eq!((report.runs, report.segmenter_panicked), (1, 1));
+        let mut text = String::new();
+        matte::text::warnings(&mut text, &report, &[]);
+        assert_eq!(
+            text,
+            "# WARNING: the segmenter panicked 1\n# matte verdict: discard this run\n"
+        );
+    }
+
+    /// The parts of the real second cover, at the size of `cover_at`'s
+    /// frames, with this tool's settings, as `real_cover` builds the first.
+    fn real_composite_parts(size: FrameSize) -> matte::CompositeParts {
+        let artwork = artwork::load().unwrap();
+        matte::CompositeParts {
+            size,
+            render: settings(FaceLost::Blur, &artwork).render,
+            covers: artwork.covers,
+        }
+    }
+
+    #[test]
+    fn the_real_compositor_draws_a_frame() {
+        let recorders = test_recorders(0, 8);
+        let table = Arc::new(matte::MatteTable::new());
+        put_matte(&table, 3, 0.5);
+        let parts = matte::CoverMatteParts {
+            table: Arc::clone(&table),
+            composite: Some(real_composite_parts(FrameSize::new(40, 30).unwrap())),
+            totals: Arc::new(matte::MatteTotals::default()),
+        };
+        let mut cover = MarkingCover {
+            inner: ShowsFrame(3),
+            log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
+            matte: Some(parts.build()),
+        };
+        let bytes = cover_at(&mut cover, 3, PolicyOutput::Covered);
+        let used = matte_uses(&recorders)[0].unwrap();
+        assert!(
+            matches!(used.composite, Some(matte::Composited::Drawn(_))),
+            "{used:?}"
+        );
+        // Half the cover's 0x40 and half the blur of the input, which is
+        // black away from its corner tags.
+        let middle = &bytes[(15 * 40 + 20) * 4..][..4];
+        assert_ne!(middle[..3], [0x40; 3], "{middle:?}");
+        assert_eq!((shown(&bytes), mark_of(&bytes)), (Some(3), Some(0)));
+    }
+
+    #[test]
+    fn a_compositor_that_cannot_be_built_turns_compositing_off_and_is_counted() {
+        let recorders = test_recorders(0, 8);
+        let totals = Arc::new(matte::MatteTotals::default());
+        // So wide that the product's strong blur refuses its scratch size
+        // (its downscale factor overflows) before anything is allocated.
+        let too_wide = FrameSize::new(400_000, 1).unwrap();
+        let parts = matte::CoverMatteParts {
+            table: Arc::new(matte::MatteTable::new()),
+            composite: Some(real_composite_parts(too_wide)),
+            totals: Arc::clone(&totals),
+        };
+        let mut covers = marking(
+            |()| Ok(ShowsFrame(3)),
+            Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
+            Some(parts),
+        );
+        // The product's cover is still built, without a compositor.
+        let cover = covers(()).unwrap();
+        assert!(cover.matte.as_ref().is_some_and(|m| m.compositor.is_none()));
+        let report = matte::MatteReport {
+            runs: 1,
+            ..totals.report(0)
+        };
+        assert_eq!(report.compositor_build_failed, 1);
+        let mut text = String::new();
+        matte::text::warnings(&mut text, &report, &[]);
+        assert_eq!(
+            text,
+            "# WARNING: compositor build failed 1\n# matte verdict: discard this run\n"
+        );
     }
 }

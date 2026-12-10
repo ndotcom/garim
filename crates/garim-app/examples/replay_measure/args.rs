@@ -4,6 +4,7 @@
 //! be replayed here.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use garim_app::settings::FaceLost;
@@ -55,6 +56,111 @@ pub(crate) struct Options {
     pub(crate) export: Option<ExportAsk>,
     /// How frames are fed: at their recorded times, or in lockstep.
     pub(crate) mode: Mode,
+    /// `--matte` and its three companions; `None` unless `--matte` given.
+    pub(crate) matte: Option<MatteAsk>,
+}
+
+/// What `--matte`, `--matte-every`, `--matte-thread` and `--composite`
+/// asked. Its `Debug` leaves the model's path out, as [`ExportAsk`]'s does:
+/// a path can carry a person's name, and `Options` is printed by tests.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MatteAsk {
+    /// The segmenter's model file as given; read once before the run.
+    pub(crate) model: String,
+    /// Segment on detect calls 0, n, 2n, ...
+    pub(crate) every: NonZeroU32,
+    pub(crate) thread: MatteThread,
+    /// `--composite blur`: blend a whole-frame blur under the cover by the
+    /// matte.
+    pub(crate) composite: bool,
+}
+
+impl fmt::Debug for MatteAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatteAsk")
+            .field("every", &self.every)
+            .field("thread", &self.thread)
+            .field("composite", &self.composite)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where the matte model runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatteThread {
+    /// Inside the detector wrapper, on the pipeline's inference thread.
+    Inference,
+    /// On the tool's own `replay-matte` thread; the detector wrapper only
+    /// downscales and posts.
+    Own,
+}
+
+/// The words of the matte flags, before they are checked.
+#[derive(Default)]
+struct MatteWords {
+    model: Option<String>,
+    every: Option<String>,
+    thread: Option<String>,
+    composite: Option<String>,
+}
+
+impl MatteWords {
+    /// The slot of `flag`, if it is a matte flag.
+    fn slot(&mut self, flag: &str) -> Option<&mut Option<String>> {
+        Some(match flag {
+            "--matte" => &mut self.model,
+            "--matte-every" => &mut self.every,
+            "--matte-thread" => &mut self.thread,
+            "--composite" => &mut self.composite,
+            _ => return None,
+        })
+    }
+
+    /// The companions need `--matte`; the own thread is refused in
+    /// lockstep, whose results promise no real time.
+    fn ask(self, lockstep: bool) -> Result<Option<MatteAsk>, String> {
+        let Some(model) = self.model else {
+            let given = [
+                (self.every.is_some(), "--matte-every"),
+                (self.thread.is_some(), "--matte-thread"),
+                (self.composite.is_some(), "--composite"),
+            ];
+            return match given.iter().find(|(given, _)| *given) {
+                Some((_, flag)) => Err(format!("{flag} needs --matte")),
+                None => Ok(None),
+            };
+        };
+        let every = self.every.map_or(Ok(NonZeroU32::MIN), |word| {
+            word.parse()
+                .map_err(|_| "--matte-every must be a whole number of at least 1".to_owned())
+        })?;
+        let thread = match self.thread.as_deref() {
+            None | Some("inference") => MatteThread::Inference,
+            Some("own") if lockstep => {
+                return Err(
+                    "--matte-thread own cannot run in lockstep: its results depend on real time"
+                        .to_owned(),
+                );
+            }
+            Some("own") => MatteThread::Own,
+            Some(word) => {
+                return Err(format!(
+                    "--matte-thread must be inference or own, not {word:?}"
+                ));
+            }
+        };
+        let composite = match self.composite.as_deref() {
+            None => false,
+            Some("blur") => true,
+            Some(word) => return Err(format!("--composite must be blur, not {word:?}")),
+        };
+        Ok(Some(MatteAsk {
+            model,
+            every,
+            thread,
+            composite,
+        }))
+    }
 }
 
 /// How the feeder hands frames to the pipeline.
@@ -335,6 +441,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let [mut frame_section, mut lockstep] = [false; 2];
     let mut delay_words = DelayWords::default();
     let mut fault_words = FaultWords::default();
+    let mut matte_words = MatteWords::default();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let slot = match word.as_str() {
@@ -361,7 +468,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--face-lost" => &mut face_lost,
             "--export-dir" => &mut export_dir,
             "--export-max-frames" => &mut export_max,
-            word => match delay_words.slot(word).or(fault_words.slot(word)) {
+            word => match delay_words
+                .slot(word)
+                .or(fault_words.slot(word))
+                .or(matte_words.slot(word))
+            {
                 Some(slot) => slot,
                 None if word.starts_with("--") => return Err(unknown_option(word)),
                 None => {
@@ -375,6 +486,14 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             .next()
             .ok_or_else(|| format!("{word} needs a value"))?;
         once(slot, value, word)?;
+    }
+    let matte = matte_words.ask(lockstep)?;
+    // Checked where the export is read: nothing this tool composites may
+    // reach disk, so the pair is refused whichever export flag is given.
+    if matte.as_ref().is_some_and(|ask| ask.composite)
+        && (export_dir.is_some() || export_max.is_some())
+    {
+        return Err("--composite cannot be exported: its picture is not the product's".to_owned());
     }
     let missing = |flag: &str| format!("{flag} is required");
     Ok(Options {
@@ -396,6 +515,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         } else {
             Mode::Paced
         },
+        matte,
     })
 }
 
@@ -909,6 +1029,118 @@ mod tests {
         let text = format!("{options:?}");
         assert!(!text.contains("person-name"), "{text}");
         assert!(text.contains("max_frames: 7"), "{text}");
+    }
+
+    #[test]
+    fn the_matte_flags_parse_with_their_defaults() {
+        assert_eq!(parsed("").unwrap().matte, None);
+        let ask = parsed("--matte seg.onnx").unwrap().matte.unwrap();
+        assert_eq!(ask.model, "seg.onnx");
+        assert_eq!(
+            (ask.every.get(), ask.thread, ask.composite),
+            (1, MatteThread::Inference, false)
+        );
+        let ask = parsed("--matte-every 3 --composite blur --matte s --matte-thread own")
+            .unwrap()
+            .matte
+            .unwrap();
+        assert_eq!(
+            (ask.every.get(), ask.thread, ask.composite),
+            (3, MatteThread::Own, true)
+        );
+        let ask = parsed("--matte s --matte-thread inference").unwrap().matte;
+        assert_eq!(ask.map(|ask| ask.thread), Some(MatteThread::Inference));
+        for twice in [
+            "--matte s --matte t",
+            "--matte s --matte-every 2 --matte-every 2",
+            "--matte s --matte-thread own --matte-thread own",
+            "--matte s --composite blur --composite blur",
+        ] {
+            assert!(
+                parsed(twice).unwrap_err().ends_with("is given twice"),
+                "{twice}"
+            );
+        }
+    }
+
+    #[test]
+    fn matte_every_thread_or_composite_without_matte_is_refused() {
+        for (flags, error) in [
+            ("--matte-every 2", "--matte-every needs --matte"),
+            ("--matte-thread own", "--matte-thread needs --matte"),
+            ("--composite blur", "--composite needs --matte"),
+        ] {
+            assert_eq!(parsed(flags).err(), Some(error.to_owned()), "{flags}");
+        }
+    }
+
+    #[test]
+    fn matte_every_must_be_a_whole_number_of_at_least_one() {
+        for value in ["0", "-1", "1.5", "x", "4294967296", ""] {
+            let mut words = args(&format!("{MODELS} {BASE} --matte s a"));
+            words.extend(["--matte-every".to_owned(), value.to_owned()]);
+            assert_eq!(
+                parse_args(&words).err(),
+                Some("--matte-every must be a whole number of at least 1".to_owned()),
+                "{value:?}"
+            );
+        }
+        let ask = parsed("--matte s --matte-every 4294967295").unwrap().matte;
+        assert_eq!(ask.map(|ask| ask.every.get()), Some(u32::MAX));
+    }
+
+    #[test]
+    fn matte_thread_and_composite_refuse_other_values() {
+        assert_eq!(
+            parsed("--matte s --matte-thread output").err(),
+            Some("--matte-thread must be inference or own, not \"output\"".to_owned())
+        );
+        assert_eq!(
+            parsed("--matte s --composite image").err(),
+            Some("--composite must be blur, not \"image\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn composite_with_an_export_flag_is_refused() {
+        let refused =
+            Some("--composite cannot be exported: its picture is not the product's".to_owned());
+        for export in [
+            "--export-dir out --export-max-frames 3",
+            "--export-dir out",
+            "--export-max-frames 3",
+        ] {
+            let line = format!("--matte s --composite blur {export}");
+            assert_eq!(parsed(&line).err(), refused, "{line}");
+        }
+        // The matte alone changes no picture: it may be exported.
+        let options = parsed("--matte s --export-dir out --export-max-frames 3").unwrap();
+        assert!(options.export.is_some() && options.matte.is_some());
+    }
+
+    #[test]
+    fn own_thread_with_lockstep_is_refused() {
+        assert_eq!(
+            parsed("--lockstep --matte s --matte-thread own").err(),
+            Some(
+                "--matte-thread own cannot run in lockstep: its results depend on real time"
+                    .to_owned()
+            )
+        );
+        let inline = parsed("--lockstep --matte s --composite blur").unwrap();
+        assert_eq!(inline.mode, Mode::Lockstep);
+        assert_eq!(
+            inline.matte.map(|ask| ask.thread),
+            Some(MatteThread::Inference)
+        );
+    }
+
+    #[test]
+    fn the_matte_asks_debug_text_does_not_hold_the_model_path() {
+        let options = parsed("--matte /home/person-name/seg.onnx --matte-every 2").unwrap();
+        let text = format!("{options:?}");
+        assert!(!text.contains("person-name"), "{text}");
+        assert!(text.contains("every: 2"), "{text}");
     }
 
     #[test]

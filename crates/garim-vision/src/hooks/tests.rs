@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Tests of the plausible-face generator and the landmark fixture parser.
+//! Tests of the plausible-face generator, the landmark fixture parser and
+//! the matte's input.
 
-use garim_core::{FrameSize, MESH_POINTS, MeshPoint};
+use std::time::Duration;
 
-use super::{FRONTAL, FaceSpec, parse_landmarks, plausible_face};
+use garim_core::test_support::fixed_generation;
+use garim_core::{CaptureTime, Frame, FrameBuffer, FrameSize, MESH_POINTS, MeshPoint, PixelFormat};
+
+use super::{
+    FRONTAL, FaceSpec, MATTE_HEIGHT, MATTE_INPUT_LEN, MATTE_LEN, MATTE_WIDTH, matte_input,
+    parse_landmarks, plausible_face,
+};
 use crate::{eye_distance_px, face_pose, five_point_error, yaw_against_ray};
 
 fn size() -> FrameSize {
@@ -153,4 +160,87 @@ fn plausible_faces_box_is_clipped_and_not_square() {
     let (_, track) = plausible_face(near_edge, size()).unwrap();
     let rect = track.rect();
     assert_eq!((rect.x, rect.y + rect.height as i32), (0, 720));
+}
+
+/// A BGRA frame of `width` x `height` whose pixel (x, y) is `colour(x, y)`
+/// as [R, G, B].
+fn painted(width: u32, height: u32, colour: impl Fn(u32, u32) -> [u8; 3]) -> FrameBuffer {
+    let size = FrameSize::new(width, height).unwrap();
+    let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut view = buffer.frame_mut();
+    for y in 0..height {
+        let row = view.row_mut(y).unwrap();
+        for (x, bgra) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let [r, g, b] = colour(x as u32, y);
+            *bgra = [b, g, r, 0xFF];
+        }
+    }
+    buffer
+}
+
+fn view(buffer: &FrameBuffer) -> Frame<'_> {
+    buffer.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    )
+}
+
+/// The input's [R, G, B] at model pixel (`i`, `j`).
+fn input_at(input: &[f32], i: usize, j: usize) -> [f32; 3] {
+    let k = 3 * (j * MATTE_WIDTH + i);
+    [input[k], input[k + 1], input[k + 2]]
+}
+
+/// Asserts that every model pixel (`i`, `j`) of `input` holds
+/// `expected(i, j)` (0..255) divided by 255.
+fn assert_input(input: &[f32], expected: impl Fn(usize, usize) -> [f32; 3]) {
+    for j in 0..MATTE_HEIGHT {
+        for i in 0..MATTE_WIDTH {
+            let want = expected(i, j).map(|c| c / 255.0);
+            let got = input_at(input, i, j);
+            let close = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+            assert!(close, "({i}, {j}): {got:?} against {want:?}");
+        }
+    }
+}
+
+#[test]
+fn matte_input_is_rgb_in_unit_range_at_corner_mapped_positions() {
+    // At 1280 x 720 every position x = 5 i, y = 5 j falls on a pixel.
+    let colour = |x: u32, y: u32| [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8];
+    let buffer = painted(1280, 720, colour);
+    let mut input = vec![-1.0; MATTE_INPUT_LEN];
+    assert!(matte_input(&view(&buffer), &mut input));
+    assert_input(&input, |i, j| {
+        colour(5 * i as u32, 5 * j as u32).map(f32::from)
+    });
+}
+
+#[test]
+fn matte_input_at_half_size_samples_between_pixels() {
+    // At 640 x 360 the position is x = 2.5 i: an odd i lies halfway between
+    // a column of 0 and one of 200, so the bilinear sample reads 100 where
+    // a nearest-neighbour sample would read 0 or 200.
+    let stripes = |x: u32, y: u32| [(x % 2) as u8 * 200, (y % 2) as u8 * 200, 50];
+    let buffer = painted(640, 360, stripes);
+    let mut input = vec![-1.0; MATTE_INPUT_LEN];
+    assert!(matte_input(&view(&buffer), &mut input));
+    let along = |k: usize| {
+        if k % 2 == 1 {
+            100.0
+        } else {
+            ((5 * k / 2) % 2) as f32 * 200.0
+        }
+    };
+    assert_input(&input, |i, j| [along(i), along(j), 50.0]);
+}
+
+#[test]
+fn matte_input_refuses_a_buffer_of_another_length() {
+    let buffer = painted(64, 36, |_, _| [1, 2, 3]);
+    for len in [0, MATTE_INPUT_LEN - 1, MATTE_INPUT_LEN + 1, MATTE_LEN] {
+        let mut input = vec![0.0; len];
+        assert!(!matte_input(&view(&buffer), &mut input), "length {len}");
+    }
 }
