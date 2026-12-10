@@ -520,6 +520,7 @@ mod tests {
             state: garim_vcam::DriverSetup::NotRequested,
             listed: Some(false),
             may_open: true,
+            replacing: false,
         };
         let step = crate::view_model::setup_step(
             Access::Refused,

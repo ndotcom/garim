@@ -13040,6 +13040,11 @@ struct ScriptedRestart {
     /// The launch call answers this itself, before it returns, as the
     /// real call does without a bundle and off macOS.
     answers_inside: Rc<Cell<Option<Launch>>>,
+    /// What "Reduce motion" answers.
+    reduce_motion: Rc<Cell<bool>>,
+    /// How often "Reduce motion" was read; kept out of `calls`, whose
+    /// order the restart's tests pin.
+    motion_reads: Rc<Cell<usize>>,
 }
 
 impl ScriptedRestart {
@@ -13054,6 +13059,8 @@ impl ScriptedRestart {
             on_release: Rc::default(),
             panics: Rc::default(),
             answers_inside: Rc::default(),
+            reduce_motion: Rc::default(),
+            motion_reads: Rc::default(),
         }
     }
 
@@ -13097,6 +13104,10 @@ impl ScriptedRestart {
             }
         });
         let answer = Rc::clone(&self.answer);
+        let (reduce, reads) = (
+            Rc::clone(&self.reduce_motion),
+            Rc::clone(&self.motion_reads),
+        );
         RestartSeam {
             successor,
             frontmost,
@@ -13104,6 +13115,10 @@ impl ScriptedRestart {
             retake,
             launch,
             result: Box::new(move || answer.get()),
+            reduce_motion: Box::new(move || {
+                reads.set(reads.get() + 1);
+                reduce.get()
+            }),
         }
     }
 
@@ -14304,4 +14319,442 @@ fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
         frame(&rig.ctx, vec![button(false)], |ui| app.both(ui));
         assert!(!rig.app.quitting, "successor {successor}");
     }
+}
+
+// The waiting frames: their sentence and their ring.
+
+const CHECKING_UPDATE: &str = "setup-checking-update";
+const FINDING_FRAME: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::Finding));
+
+impl Restarting {
+    /// A drawn pass at `ms` of a shown window (as [`frame`] gives it); its
+    /// tree.
+    fn drawn_tree(&mut self, ms: u64) -> Tree {
+        let at = self.at(ms);
+        let app = &mut self.app;
+        frame(&self.ctx, Vec::new(), |ui| app.both_at(ui, at))
+    }
+}
+
+/// The restart rig with the driver answering `state` and `listed`, the
+/// camera system free to open.
+fn waiting_rig(state: DriverSetup, listed: Option<bool>) -> Restarting {
+    let rig = restarting();
+    rig.driver.set(state, listed);
+    rig
+}
+
+/// The checking frame of the launch: the state not known, no look yet.
+fn checking_rig() -> Restarting {
+    waiting_rig(DriverSetup::Unknown, None)
+}
+
+/// Whether `tree` paints the ring.
+fn ring_in(tree: &Tree) -> bool {
+    !crate::window::setup_view::painted_rings(tree).is_empty()
+}
+
+/// The sentence follows the driver's `replacing` on the checking frame,
+/// whatever led to it: the launch's checking and the restart's hold alike.
+#[test]
+fn the_waiting_sentence_follows_replacing() {
+    let mut rig = checking_rig();
+    for (ms, replacing) in [(0, false), (100, true), (200, false)] {
+        rig.driver.set_replacing(replacing);
+        let tree = rig.drawn_tree(ms);
+        assert_eq!(rig.step(), WAITING, "{ms}");
+        let (said, unsaid) = if replacing {
+            (CHECKING_UPDATE, CHECKING)
+        } else {
+            (CHECKING, CHECKING_UPDATE)
+        };
+        assert!(shows_id(&rig.app, &tree, said), "{ms}");
+        assert!(!shows_id(&rig.app, &tree, unsaid), "{ms}");
+    }
+    // The restart's hold: a loop that runs keeps the waiting frame.
+    let (mut rig, _) = restarting_alive();
+    rig.driver.set_replacing(true);
+    let tree = rig.drawn_tree(0);
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise");
+    assert_eq!(rig.step(), WAITING);
+    assert!(shows_id(&rig.app, &tree, CHECKING_UPDATE));
+    assert!(!shows_id(&rig.app, &tree, CHECKING));
+}
+
+/// The finding frame keeps its own headline and sentence while the
+/// driver replaces Garim Camera.
+#[test]
+fn the_finding_frame_keeps_its_words() {
+    let mut rig = waiting_rig(DriverSetup::Finding, None);
+    for replacing in [false, true] {
+        rig.driver.set_replacing(replacing);
+        let tree = rig.drawn_tree(0);
+        assert_eq!(rig.step(), FINDING_FRAME, "{replacing}");
+        assert!(shows_id(&rig.app, &tree, FINDING_TITLE), "{replacing}");
+        assert!(
+            shows_id(&rig.app, &tree, "setup-finding-body"),
+            "{replacing}"
+        );
+        assert!(!shows_id(&rig.app, &tree, CHECKING), "{replacing}");
+        assert!(!shows_id(&rig.app, &tree, CHECKING_UPDATE), "{replacing}");
+    }
+}
+
+/// A first approval under the shut gate: the driver's `Finding` stands as
+/// the finding frame, with its ring after the delay.
+#[test]
+fn the_finding_frame_stands_under_a_shut_gate() {
+    let mut rig = waiting_rig(DriverSetup::Finding, None);
+    rig.driver.set_may_open(false);
+    let tree = rig.drawn_tree(0);
+    assert_eq!(rig.step(), FINDING_FRAME);
+    assert!(shows_id(&rig.app, &tree, FINDING_TITLE));
+    assert!(!ring_in(&tree), "before the delay");
+    let tree = rig.drawn_tree(1_000);
+    assert_eq!(rig.step(), FINDING_FRAME);
+    assert!(ring_in(&tree), "after the delay");
+}
+
+/// An approval that completed inside the launch step (state not known,
+/// gate shut, nothing being replaced) reads the checking frame's ordinary
+/// sentence. The window reads no launch step of its own: its driver seam
+/// gives the snapshot, so a fake whose step was never ended stands for it.
+#[test]
+fn a_first_approval_inside_the_launch_step_reads_the_ordinary_sentence() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let (handle, control) = fake_driver_setup();
+    control.set(DriverSetup::Unknown, None);
+    control.set_may_open(false);
+    app.driver = DriverSetupSeam::of(handle);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.setup(), WAITING);
+    assert!(shows_id(&app, &tree, CHECKING));
+    assert!(!shows_id(&app, &tree, CHECKING_UPDATE));
+}
+
+/// No ring until a second after the waiting frame began; each pass before
+/// it asks for one pass at that moment, and none at the window's pace.
+#[test]
+fn no_ring_before_the_delay_and_one_pass_is_asked_for_at_it() {
+    let mut rig = checking_rig();
+    let seen = repaints(&rig.ctx);
+    for (ms, left) in [(0, 1_000), (400, 600), (999, 1)] {
+        seen.lock().expect("the list").clear();
+        let tree = rig.drawn_tree(ms);
+        assert!(!ring_in(&tree), "{ms}");
+        assert!(asked(&seen, Duration::from_millis(left)), "{ms}: {seen:?}");
+        assert!(!asked(&seen, REPAINT), "{ms}: {seen:?}");
+    }
+    let tree = rig.drawn_tree(1_000);
+    assert!(ring_in(&tree), "at the delay");
+}
+
+/// The clock starts on the first pass of the waiting frames, drawn or not,
+/// and runs on through passes that draw nothing and through a flip
+/// between checking and the finding frame; another frame clears it.
+#[test]
+fn the_delay_survives_hidden_passes_and_a_flip_between_checking_and_finding() {
+    let mut rig = checking_rig();
+    rig.logic(0, Some(false));
+    assert_eq!(rig.app.waiting_since, Some(rig.at(0)));
+    rig.logic(300, Some(false));
+    rig.driver.set(DriverSetup::Finding, None);
+    let tree = rig.drawn_tree(500);
+    assert_eq!(rig.step(), FINDING_FRAME);
+    assert!(!ring_in(&tree), "500");
+    rig.driver.set(DriverSetup::Unknown, None);
+    rig.logic(700, Some(false));
+    let tree = rig.drawn_tree(1_000);
+    assert_eq!(rig.step(), WAITING);
+    assert!(ring_in(&tree), "one second after the first pass");
+    assert_eq!(rig.app.waiting_since, Some(rig.at(0)));
+    // Another frame clears it; the waiting frame then starts afresh.
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    rig.drawn_tree(1_100);
+    assert_eq!(rig.app.waiting_since, None);
+    rig.driver.set(DriverSetup::Unknown, None);
+    let tree = rig.drawn_tree(1_200);
+    assert!(!ring_in(&tree), "afresh");
+    assert_eq!(rig.app.waiting_since, Some(rig.at(1_200)));
+}
+
+#[test]
+fn a_change_of_sentence_does_not_restart_the_rings_delay() {
+    let mut rig = checking_rig();
+    rig.drawn_tree(0);
+    rig.driver.set_replacing(true);
+    let tree = rig.drawn_tree(500);
+    assert!(shows_id(&rig.app, &tree, CHECKING_UPDATE));
+    let tree = rig.drawn_tree(1_000);
+    assert!(shows_id(&rig.app, &tree, CHECKING_UPDATE));
+    assert!(ring_in(&tree));
+    assert_eq!(rig.app.waiting_since, Some(rig.at(0)));
+}
+
+/// While the ring turns every drawn pass asks for the window's pace, with
+/// "Reduce motion" too (the ring turns slower there; it does not stand).
+#[test]
+fn the_ring_asks_for_the_windows_pace() {
+    for reduce_motion in [false, true] {
+        let mut rig = checking_rig();
+        rig.script.reduce_motion.set(reduce_motion);
+        let seen = repaints(&rig.ctx);
+        rig.drawn_tree(0);
+        for ms in [1_000, 1_033, 2_000, 5_000] {
+            seen.lock().expect("the list").clear();
+            let tree = rig.drawn_tree(ms);
+            assert!(ring_in(&tree), "{reduce_motion} {ms}");
+            assert!(asked(&seen, REPAINT), "{reduce_motion} {ms}: {seen:?}");
+        }
+    }
+}
+
+/// The ring is drawn by the painter alone: the accessibility tree of a
+/// waiting frame is the same, node for node, before and after the delay.
+#[test]
+fn the_waiting_frames_tree_is_the_same_before_and_after_the_delay() {
+    for (state, step) in [
+        (DriverSetup::Unknown, WAITING),
+        (DriverSetup::Finding, FINDING_FRAME),
+    ] {
+        let mut rig = waiting_rig(state, None);
+        rig.drawn_tree(0);
+        let before = rig.drawn_tree(900);
+        let after = rig.drawn_tree(1_100);
+        assert_eq!(rig.step(), step);
+        assert!(!ring_in(&before) && ring_in(&after), "{step:?}");
+        assert_eq!(before.ids, after.ids, "{step:?}");
+        assert_eq!(before.nodes, after.nodes, "{step:?}");
+    }
+}
+
+/// A rig on each frame that is neither checking nor the finding frame:
+/// every other setup frame and the main view (`None`), with the step it
+/// shows.
+fn other_frames() -> Vec<(Restarting, Option<SetupStep>)> {
+    use DriverStep as S;
+    use SetupFailure as F;
+    let failed = |failure| DriverSetup::Failed(failure);
+    let cases = [
+        (
+            DriverSetup::NotRequested,
+            UNLISTED,
+            Some(SetupStep::Driver(S::Install)),
+        ),
+        (
+            DriverSetup::AwaitingApproval,
+            UNLISTED,
+            Some(SetupStep::Driver(S::SwitchOn)),
+        ),
+        (
+            DriverSetup::AfterRestart,
+            UNLISTED,
+            Some(SetupStep::Driver(S::RestartMac)),
+        ),
+        (
+            failed(F::NotInstalledBundle),
+            UNLISTED,
+            Some(SetupStep::Driver(S::MoveToApplications)),
+        ),
+        (
+            failed(F::BlockedByPolicy),
+            UNLISTED,
+            Some(SetupStep::Driver(S::Blocked)),
+        ),
+        (
+            failed(F::Other),
+            UNLISTED,
+            Some(SetupStep::Driver(S::Failed)),
+        ),
+        (
+            failed(F::StateUnreadable),
+            UNLISTED,
+            Some(SetupStep::Driver(S::Unreadable)),
+        ),
+        (DriverSetup::Approved, LISTED, None),
+    ];
+    let mut rigs: Vec<_> = cases
+        .into_iter()
+        .map(|(state, listed, expected)| (waiting_rig(state, listed), expected))
+        .collect();
+    // The restart's three screens.
+    let rig = waiting_rig(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.script.front.set(Frontmost::Busy);
+    rigs.push((rig, SCREEN_3));
+    let mut rig = waiting_rig(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.app.attempt = Attempt::Failed;
+    rigs.push((rig, SCREEN_5));
+    let rig = restarting_on(
+        themed(),
+        app(System::Macos),
+        DriverSetup::ApprovedNotVisible,
+        true,
+    );
+    rigs.push((rig, Some(SetupStep::Driver(S::StillMissing))));
+    // The camera access step.
+    let mut rig = waiting_rig(DriverSetup::Approved, LISTED);
+    rig.app.access = CameraAccess {
+        status: Box::new(|| Access::Pending),
+        request: Box::new(|| {}),
+        set_wake: Box::new(drop),
+    };
+    rigs.push((rig, Some(SetupStep::CameraAccess)));
+    rigs
+}
+
+/// Every other setup frame, and the main view, has no ring, however long
+/// it stands.
+#[test]
+fn only_the_waiting_and_finding_frames_have_a_ring() {
+    for (mut rig, expected) in other_frames() {
+        for ms in [0, 1_000, 5_000] {
+            let tree = rig.drawn_tree(ms);
+            assert_eq!(rig.step(), expected, "{ms}");
+            assert!(!ring_in(&tree), "{expected:?} {ms}");
+        }
+    }
+}
+
+/// No setup frame but the waiting ones asks for the ring's passes: no pass
+/// at the window's pace and none at the ring's delay, however long it
+/// stands (the main view, which asks for the window's pace for its
+/// picture, is left out). A ring that turned on checking asks for nothing
+/// once the step has left the waiting frames.
+#[test]
+fn no_frame_but_the_waiting_ones_asks_for_the_rings_passes() {
+    for (mut rig, expected) in other_frames() {
+        if expected.is_none() {
+            continue;
+        }
+        let seen = repaints(&rig.ctx);
+        for ms in [0, 1_000, 5_000] {
+            seen.lock().expect("the list").clear();
+            rig.drawn_tree(ms);
+            assert_eq!(rig.step(), expected, "{ms}");
+            assert!(!asked(&seen, REPAINT), "{expected:?} {ms}: {seen:?}");
+            assert!(!asked(&seen, RING_AFTER), "{expected:?} {ms}: {seen:?}");
+        }
+    }
+    let mut rig = checking_rig();
+    let seen = repaints(&rig.ctx);
+    rig.drawn_tree(0);
+    assert!(asked(&seen, RING_AFTER), "the premise: the delay's pass");
+    assert!(ring_in(&rig.drawn_tree(1_500)), "the premise: the ring");
+    assert!(asked(&seen, REPAINT), "the premise: the ring's pace");
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    seen.lock().expect("the list").clear();
+    rig.drawn_tree(1_600);
+    assert_eq!(rig.step(), Some(SetupStep::Driver(DriverStep::Install)));
+    assert!(!asked(&seen, REPAINT), "{seen:?}");
+}
+
+/// A window hidden to the tray, or out of sight while a launch is under
+/// way, draws no waiting frame: its passes (logic and ui both) read no
+/// "Reduce motion", paint no ring and ask for no pass for one. While
+/// launching, the launch's own wait asks for the window's pace once per
+/// pass; the ring would ask a second time.
+#[test]
+fn a_hidden_or_launching_window_reads_no_motion_and_asks_for_no_ring_pass() {
+    for launching in [false, true] {
+        let mut rig = checking_rig();
+        if launching {
+            rig.app.attempt = Attempt::Launching;
+            rig.app.launch_deadline = Some(rig.at(60_000));
+        } else {
+            rig.app.hidden = true;
+        }
+        let seen = repaints(&rig.ctx);
+        for ms in [0, 1_500] {
+            seen.lock().expect("the list").clear();
+            let tree = rig.drawn_tree(ms);
+            assert_eq!(rig.step(), WAITING, "{launching} {ms}");
+            assert!(!ring_in(&tree), "{launching} {ms}");
+            let paced = seen
+                .lock()
+                .expect("the list")
+                .iter()
+                .filter(|delay| **delay == REPAINT)
+                .count();
+            assert_eq!(paced, usize::from(launching), "{launching} {ms}: {seen:?}");
+            assert!(!asked(&seen, RING_AFTER), "{launching} {ms}: {seen:?}");
+        }
+        assert_eq!(rig.script.motion_reads.get(), 0, "{launching}");
+    }
+}
+
+/// "Reduce motion" is read once on each drawn pass of a waiting frame,
+/// and on no other pass.
+#[test]
+fn reduce_motion_is_read_only_on_a_drawn_waiting_frame() {
+    let mut rig = checking_rig();
+    let reads = Rc::clone(&rig.script.motion_reads);
+    rig.logic(0, Some(true));
+    rig.logic(1_500, Some(false));
+    assert_eq!(reads.get(), 0, "logic-only passes");
+    rig.drawn_tree(1_600);
+    assert_eq!(reads.get(), 1, "a drawn pass after the delay");
+    rig.drawn_tree(1_700);
+    assert_eq!(reads.get(), 2, "the next");
+    rig.driver.set(DriverSetup::Finding, None);
+    rig.drawn_tree(1_800);
+    assert_eq!(reads.get(), 3, "the finding frame");
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    rig.drawn_tree(3_000);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn_tree(4_000);
+    assert_eq!(reads.get(), 3, "another screen and the main view");
+}
+
+/// The lines about the window's frame logged while `run` runs.
+fn frame_lines(run: impl FnOnce()) -> Vec<String> {
+    crate::test_log::captured(run)
+        .lines()
+        .filter(|line| line.contains("setup: the window's frame changed"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One INFO line per change of the frame the window shows or would show,
+/// with the frame's name, the first frame of a run included; none while
+/// it stays. The restart's waiting frame is the checking frame, so its
+/// name is `checking`: a run of checking, screen 3, the restart's waiting
+/// frame, then the main view logs four lines.
+#[test]
+fn the_frame_change_is_logged_once_per_change_with_its_name() {
+    let mut rig = checking_rig();
+    rig.script.front.set(Frontmost::Busy);
+    let lines = frame_lines(|| {
+        rig.drawn_tree(0);
+        rig.drawn_tree(100);
+        rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+        rig.drawn_tree(200);
+        rig.drawn_tree(300);
+        assert_eq!(rig.step(), SCREEN_3, "the premise");
+        rig.script.front.set(Frontmost::Clear);
+        rig.drawn_tree(400);
+        assert_eq!(rig.step(), WAITING, "the premise: fired");
+        rig.logic(500, Some(true));
+        rig.driver.set(DriverSetup::Approved, LISTED);
+        rig.logic(600, Some(true));
+        rig.logic(700, Some(true));
+        assert_eq!(rig.step(), None, "the premise");
+    });
+    let names = ["checking", "restart", "checking", "none"];
+    assert_eq!(lines.len(), names.len(), "{lines:?}");
+    for (line, name) in lines.iter().zip(names) {
+        assert!(line.contains(" INFO "), "{lines:?}");
+        assert!(
+            line.contains(&format!("frame=\"{name}\"")),
+            "{name}: {lines:?}"
+        );
+    }
+    let mut rig = checking_rig();
+    let lines = frame_lines(|| {
+        for ms in 0..100 {
+            rig.drawn_tree(ms * 10);
+        }
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("frame=\"checking\""), "{lines:?}");
 }

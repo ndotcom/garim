@@ -120,6 +120,12 @@ fn open_window(
     // Read here, after the lock step: nothing before it may touch AppKit
     // or Launch Services (see `take_instance_lock`).
     let marker = garim_app::platform::restart_marker();
+    if marker.successor {
+        tracing::info!(
+            front = marker.activate,
+            "started by a Garim that restarted itself"
+        );
+    }
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -381,6 +387,32 @@ mod tests {
             assert!(read < given, "{ending:?}");
             assert_eq!(file.matches("restart_marker()").count(), 1, "{ending:?}");
             assert_eq!(file.matches("event_loop_hook(").count(), 1, "{ending:?}");
+        }
+    }
+
+    /// A Garim started by one that restarted itself says so in one INFO
+    /// line, with whether it was asked to take the front, right after
+    /// `open_window` reads the marker (after the lock step), and nowhere
+    /// else.
+    #[test]
+    fn a_restarted_garim_says_so_once_after_reading_the_marker() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let line = concat!(
+                "ifmarker.successor{tracing::info!(front=marker.activate,",
+                "\"startedbyaGarimthatrestarteditself\");}"
+            );
+            assert_eq!(file.matches(line).count(), 1, "{ending:?}");
+            assert_eq!(file.matches("restarteditself\"").count(), 1, "{ending:?}");
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            let read = body.find("letmarker=garim_app::platform::restart_marker();");
+            let said = body.find(line);
+            assert!(
+                read.is_some() && said.is_some() && read < said,
+                "{ending:?}"
+            );
         }
     }
 

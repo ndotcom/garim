@@ -138,7 +138,7 @@ use crate::window::pass::{PassOutput, Preview};
 use crate::window::settings_view::{
     self, CameraSection, SettingsOutput, StartLanguage, settings_view,
 };
-use crate::window::setup_view::{SetupOutput, setup_view};
+use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -146,6 +146,12 @@ use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 /// LinuxBroadcast polls its loop the same way
 /// (`crates/app/src/ui/mod.rs`, `request_repaint_after`).
 const REPAINT: Duration = Duration::from_millis(33);
+
+/// How long a waiting frame (checking, finding) stands before its ring
+/// shows. An ordinary start is under a second and shows no ring; one
+/// second is Nielsen's limit for the user's flow of thought to stay
+/// uninterrupted, and Primer's spinner `delay` takes the same second.
+const RING_AFTER: Duration = Duration::from_secs(1);
 
 /// How long the quit waits for the keeper to stop the loop
 /// ([`Keeper::quit_and_wait`]) before the process exits. Measured on macOS
@@ -381,6 +387,7 @@ impl DriverSetupSeam {
                     state: snapshot.state,
                     listed: snapshot.listed,
                     may_open: snapshot.may_open,
+                    replacing: snapshot.replacing,
                 }
             }),
             request: Box::new(move || asker.request()),
@@ -420,6 +427,9 @@ pub struct RestartSeam {
     pub(crate) launch: Box<dyn FnMut(bool, Wake)>,
     /// The system's first answer to the launch, once it came.
     pub(crate) result: Box<dyn Fn() -> Option<Launch>>,
+    /// Whether the user asked the system to reduce motion; read on each
+    /// drawn pass of a waiting frame, whose ring then turns at half speed.
+    pub(crate) reduce_motion: Box<dyn Fn() -> bool>,
 }
 
 impl RestartSeam {
@@ -435,6 +445,7 @@ impl RestartSeam {
             retake: Box::new(|| Retake::Taken),
             launch: Box::new(|_, _| {}),
             result: Box::new(|| None),
+            reduce_motion: Box::new(|| false),
         }
     }
 
@@ -477,6 +488,7 @@ impl RestartSeam {
                 platform::launch_new_instance(activate, Box::new(done));
             }),
             result: Box::new(move || read.lock().ok().and_then(|kept| *kept)),
+            reduce_motion: Box::new(platform::reduce_motion),
         }
     }
 }
@@ -1220,6 +1232,14 @@ struct App {
     /// only the window's tests set it, to put those changes in order with
     /// the restart's calls; `None` otherwise.
     told_reader_starts: Option<Box<dyn Fn(bool)>>,
+    /// Since when the setup step has been a waiting frame (checking or
+    /// finding), set on the first such pass, drawn or not; kept through a
+    /// flip between the two and a change of sentence; `None` on a pass
+    /// with any other step ([`App::track_waiting`]).
+    waiting_since: Option<Instant>,
+    /// The name of the setup frame last logged ([`frame_name`]); `None`
+    /// before the first.
+    frame_logged: Option<&'static str>,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -1343,6 +1363,8 @@ impl App {
             demand_just_ended: false,
             blocks_reader_starts: false,
             told_reader_starts: None,
+            waiting_since: None,
+            frame_logged: None,
         }
     }
 
@@ -1498,6 +1520,7 @@ impl App {
         self.focus_lost |= focused != Some(true);
         self.read_setup(now);
         self.pass_restart(ctx, now, reported);
+        self.track_waiting(now);
         self.reread_under_a_held_gate(now);
         if !self.ui_ran {
             self.tell_tray_unseen(now, reported);
@@ -1592,6 +1615,47 @@ impl App {
     /// A launch for a restart is under way.
     fn launching(&self) -> bool {
         self.attempt == Attempt::Launching
+    }
+
+    /// Moves the waiting frames' clock at `now`, after this pass's step is
+    /// decided: it starts on the first pass whose step is checking or the
+    /// finding frame, runs on while it is either, and is cleared by any
+    /// other step.
+    fn track_waiting(&mut self, now: Instant) {
+        if self.setup().is_some_and(waiting_frame) {
+            self.waiting_since.get_or_insert(now);
+        } else {
+            self.waiting_since = None;
+        }
+    }
+
+    /// What the waiting frame `step` shows at `now` beyond its step, and
+    /// the pass it asks for. Before the ring is due, one pass at the moment
+    /// it is, so the ring comes on time though nothing else wakes the
+    /// window; while it turns, the window's pace (never egui's every-frame
+    /// request). "Reduce motion" is read here, on drawn passes of a waiting
+    /// frame only. Any other step: the driver's `replacing`, no ring.
+    fn waiting(&self, ctx: &egui::Context, step: SetupStep, now: Instant) -> Waiting {
+        let replacing = self.driver_now.replacing;
+        let Some(since) = self.waiting_since.filter(|_| waiting_frame(step)) else {
+            return Waiting {
+                replacing,
+                ring: None,
+            };
+        };
+        let reduce_motion = (self.restart_seam.reduce_motion)();
+        let elapsed = now.saturating_duration_since(since);
+        let ring = if elapsed >= RING_AFTER {
+            ctx.request_repaint_after(REPAINT);
+            Some(Ring {
+                elapsed,
+                reduce_motion,
+            })
+        } else {
+            ctx.request_repaint_after(RING_AFTER - elapsed);
+            None
+        };
+        Waiting { replacing, ring }
     }
 
     /// The restart's part of `logic` at `now`, right after the driver's
@@ -2000,9 +2064,9 @@ impl App {
     /// [`App::take_step_button`] says, and a remembered "open System
     /// Settings" is acted on ([`App::open_when_approval_is_awaited`]),
     /// neither under a dialog (by the app's own state, as in
-    /// [`App::draw`]). No pass is asked for: nothing moves here, and
-    /// `on_logic`'s poll and the wakes of the access and the driver bring
-    /// the next.
+    /// [`App::draw`]). Only a waiting frame asks for a pass, for its ring
+    /// ([`App::waiting`]); otherwise nothing moves here, and `on_logic`'s
+    /// poll and the wakes of the access and the driver bring the next.
     fn draw_setup(&mut self, ui: &mut Ui, step: SetupStep, now: Instant) {
         if !std::mem::replace(&mut self.setup_shown, true) {
             self.preview.idle(&self.keeper, Some(false));
@@ -2011,7 +2075,8 @@ impl App {
         let facts = self.unseen(now);
         let progress = view_model::setup_progress(step, self.driver_now);
         let shown = (step, progress, self.layout);
-        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, shown);
+        let waiting = self.waiting(ui.ctx(), step, now);
+        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, shown, waiting);
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
@@ -2470,7 +2535,9 @@ impl App {
     /// loop: only while a tray is present, the surface that then says what
     /// the loop sends. The presence is read after the refresh, so a tray
     /// that stopped being present in this pass allows no start after it.
+    /// A change of `setup`'s frame is logged ([`App::log_frame`]).
     fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant, setup: Option<SetupStep>) {
+        self.log_frame(setup);
         self.guide.seen(facts.readers, self.saved.path.as_deref());
         if facts.readers != Readers::Reading {
             self.refusal = None;
@@ -2495,6 +2562,18 @@ impl App {
             tray.refresh(now);
         }
         self.sync_reader_starts();
+    }
+
+    /// One INFO line when the setup frame the window shows or would show,
+    /// `setup`, differs from the last logged (the first of a run
+    /// included), with its fixed name; nothing while it stays. For the
+    /// release rehearsal's rows: which frames a run went through, and when.
+    fn log_frame(&mut self, setup: Option<SetupStep>) {
+        let frame = frame_name(setup);
+        if self.frame_logged != Some(frame) {
+            tracing::info!(frame, "setup: the window's frame changed");
+            self.frame_logged = Some(frame);
+        }
     }
 
     /// Tells the keeper whether a reader may start a loop
@@ -2845,16 +2924,43 @@ fn paint_sub(
     (bar, list, asked)
 }
 
+/// The fixed word the log gives the setup frame `setup`: one per step,
+/// `none` for the main view. The restart's waiting frame is the checking
+/// frame and has its name.
+fn frame_name(setup: Option<SetupStep>) -> &'static str {
+    use DriverStep as S;
+    let Some(step) = setup else { return "none" };
+    match step {
+        SetupStep::CameraAccess => "camera-access",
+        SetupStep::Checking => "checking",
+        SetupStep::Driver(driver) => match driver {
+            S::Install => "install",
+            S::SwitchOn => "switch-on",
+            S::RestartGarim => "restart",
+            S::StillMissing => "still-missing",
+            S::RestartFailed => "restart-failed",
+            S::RestartMac => "restart-mac",
+            S::MoveToApplications => "move",
+            S::Blocked => "blocked",
+            S::Failed => "failed",
+            S::Finding => "finding",
+            S::Unreadable => "unreadable",
+        },
+    }
+}
+
 /// Paints the main screen showing `step` for one pass, with its `progress`
 /// and in System Settings' `layout`: the frame, the main screen's top bar,
 /// the resize zones, and the block on the layer's background, 16 points in
 /// at the sides, with the step's view filling it down to the window's
-/// bottom. Returns what the user did in the bar and in the step.
+/// bottom, `waiting` its sentence and ring on a waiting frame. Returns what
+/// the user did in the bar and in the step.
 pub(super) fn paint_setup(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
+    waiting: Waiting,
 ) -> (BarOutput, SetupOutput) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
@@ -2867,7 +2973,7 @@ pub(super) fn paint_setup(
         .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            setup_view(ui, step, progress, layout, strings)
+            setup_view(ui, step, progress, layout, strings, waiting)
         })
         .inner;
     (bar, output)
