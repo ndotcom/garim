@@ -49,6 +49,9 @@ const SWITCH_ON_BODY_15_ID: &str = "setup-switch-on-body-15";
 const SWITCH_ON_BODY_14_ID: &str = "setup-switch-on-body-14";
 const RESTART_GARIM_TITLE_ID: &str = "setup-restart-garim-title";
 const RESTART_GARIM_BODY_ID: &str = "setup-restart-garim-body";
+const RESTART_ID: &str = "setup-restart";
+const STILL_MISSING_BODY_ID: &str = "setup-still-missing-body";
+const RESTART_FAILED_BODY_ID: &str = "setup-restart-failed-body";
 const QUIT_ID: &str = "setup-quit";
 const RESTART_MAC_TITLE_ID: &str = "setup-restart-mac-title";
 const RESTART_MAC_BODY_ID: &str = "setup-restart-mac-body";
@@ -85,6 +88,9 @@ pub(crate) const SETUP_IDS: &[&str] = &[
     SWITCH_ON_BODY_14_ID,
     RESTART_GARIM_TITLE_ID,
     RESTART_GARIM_BODY_ID,
+    RESTART_ID,
+    STILL_MISSING_BODY_ID,
+    RESTART_FAILED_BODY_ID,
     QUIT_ID,
     RESTART_MAC_TITLE_ID,
     RESTART_MAC_BODY_ID,
@@ -164,7 +170,17 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
                 by_layout(SWITCH_ON_BODY_15_ID, SWITCH_ON_BODY_14_ID),
                 Some(OPEN_SETTINGS_ID),
             ),
-            S::RestartGarim => screen(RESTART_GARIM_TITLE_ID, RESTART_GARIM_BODY_ID, Some(QUIT_ID)),
+            S::RestartGarim => screen(
+                RESTART_GARIM_TITLE_ID,
+                RESTART_GARIM_BODY_ID,
+                Some(RESTART_ID),
+            ),
+            S::StillMissing => screen(RESTART_GARIM_TITLE_ID, STILL_MISSING_BODY_ID, Some(QUIT_ID)),
+            S::RestartFailed => screen(
+                RESTART_GARIM_TITLE_ID,
+                RESTART_FAILED_BODY_ID,
+                Some(QUIT_ID),
+            ),
             S::RestartMac => screen(RESTART_MAC_TITLE_ID, RESTART_MAC_BODY_ID, None),
             S::MoveToApplications => screen(MOVE_TITLE_ID, MOVE_BODY_ID, Some(QUIT_ID)),
             S::Blocked => screen(BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None),
@@ -570,6 +586,26 @@ mod tests {
             DriverStep::RestartGarim,
             RESTART_GARIM_TITLE_ID,
             RESTART_GARIM_BODY_ID,
+            Some(RESTART_ID),
+        );
+    }
+
+    #[test]
+    fn still_missing_shows_the_restart_headline_its_sentence_and_quit() {
+        assert_screen(
+            DriverStep::StillMissing,
+            RESTART_GARIM_TITLE_ID,
+            STILL_MISSING_BODY_ID,
+            Some(QUIT_ID),
+        );
+    }
+
+    #[test]
+    fn restart_failed_shows_the_restart_headline_its_sentence_and_quit() {
+        assert_screen(
+            DriverStep::RestartFailed,
+            RESTART_GARIM_TITLE_ID,
+            RESTART_FAILED_BODY_ID,
             Some(QUIT_ID),
         );
     }
@@ -890,6 +926,18 @@ mod tests {
                     DriverStep::RestartGarim,
                     RESTART_GARIM_TITLE_ID,
                     RESTART_GARIM_BODY_ID,
+                    Some(RESTART_ID),
+                ),
+                (
+                    DriverStep::StillMissing,
+                    RESTART_GARIM_TITLE_ID,
+                    STILL_MISSING_BODY_ID,
+                    Some(QUIT_ID),
+                ),
+                (
+                    DriverStep::RestartFailed,
+                    RESTART_GARIM_TITLE_ID,
+                    RESTART_FAILED_BODY_ID,
                     Some(QUIT_ID),
                 ),
                 (

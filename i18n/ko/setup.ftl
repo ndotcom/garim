@@ -36,8 +36,10 @@ setup-switch-on-body-15 = 시스템 설정의 일반 > 로그인 항목 및 확�
 setup-switch-on-body-14 = 시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-restart-garim-title = 가림을 다시 시작해 주세요
-# draft (FR-3): not yet confirmed by the maintainer
-setup-restart-garim-body = Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요.
+setup-restart-garim-body = Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요.
+setup-restart = 다시 시작
+setup-still-missing-body = 다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.
+setup-restart-failed-body = 가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-quit = 가림 종료
 # draft (FR-3): not yet confirmed by the maintainer

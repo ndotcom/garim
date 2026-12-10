@@ -117,9 +117,9 @@ fn open_window(
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
-    // Held to the end of this function; the window's restart will release
-    // and retake the lock through it.
-    let _lock = lock;
+    // Read here, after the lock step: nothing before it may touch AppKit
+    // or Launch Services (see `take_instance_lock`).
+    let marker = garim_app::platform::restart_marker();
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -147,6 +147,10 @@ fn open_window(
         // Decodes the compiled-in keys and nothing else: no client, no
         // connection; About draws the row when the keys decode (ADR-0026).
         updates: garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),
+        // The window releases and retakes the lock through it when Garim
+        // restarts itself.
+        restart: garim_app::window::RestartSeam::of(lock, marker),
+        event_loop_hook: garim_app::platform::event_loop_hook(marker),
         source: Box::new(source),
         user,
         camera,
@@ -347,6 +351,36 @@ mod tests {
             let count = run.lines().count();
             assert!(count < 100, "{ending:?}: {count} lines, not run's alone");
             assert!(!run.contains("load_camera"), "run reads the file: {run}");
+        }
+    }
+
+    /// The window is given the lock it releases and retakes when Garim
+    /// restarts itself, in its parts, through the restart seam; the marker
+    /// and the event-loop hook are read inside `open_window`, after the
+    /// lock step. Nothing else in the build would notice a lock bound and
+    /// dropped instead.
+    #[test]
+    fn the_window_is_given_the_lock_through_the_restart_seam() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for expected in [
+                "lock:garim_app::instance::SharedLock,",
+                "letmarker=garim_app::platform::restart_marker();",
+                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
+            ] {
+                assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
+            }
+            let read = body.find("letmarker=").unwrap();
+            let given = body
+                .find("restart:garim_app::window::RestartSeam::of(")
+                .unwrap();
+            assert!(read < given, "{ending:?}");
+            assert_eq!(file.matches("restart_marker()").count(), 1, "{ending:?}");
+            assert_eq!(file.matches("event_loop_hook(").count(), 1, "{ending:?}");
         }
     }
 

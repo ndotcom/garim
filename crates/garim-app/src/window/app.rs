@@ -103,7 +103,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
@@ -111,11 +111,13 @@ use garim_capture::Access;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
 use crate::i18n::Strings;
+use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
     CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
 };
 use crate::platform::{
-    self, Address, LockWatch, NoTray, ReopenHook, SettingsLayout, Settled, System, TrayLabels,
+    self, Address, Frontmost, Launch, LockWatch, NoTray, ReopenHook, RestartMarker, SettingsLayout,
+    Settled, System, TrayLabels,
 };
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::source::AccessHandle;
@@ -124,7 +126,8 @@ use crate::theme::{self, tokens};
 use crate::updater::{Trigger, UpdateHandle, UpdateState};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
-    self, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, SetupStep, window_view,
+    self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, Restart,
+    RestartFacts, SetupStep, window_view,
 };
 use crate::window::about_view::{self, AboutAction, UpdateLook, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
@@ -239,6 +242,21 @@ const REREAD_EVERY: Duration = Duration::from_secs(5);
 /// remembered open is forgotten.
 const OPEN_AFTER_REQUEST_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a Garim that restarted itself waits for the system's answer
+/// to its launch before it tries the lock anyway. Measured on macOS 26
+/// through Launch Services: a living successor's answer came within
+/// 0.19 s, a missing bundle's within 0.01 s; 5 s is about 25 times the
+/// slowest living answer, and a missed deadline costs only one try of the
+/// lock, never a second launch.
+const LAUNCH_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The longest the restart waits for this process's loop to stop before
+/// it gives up and shows its failure: the keeper's pass lease (1 s, after
+/// which the window's demand has lapsed), plus the quit's own bound for a
+/// stop ([`EXIT_WAIT`]), plus 1 s. Measured stops on macOS took 0.1 to
+/// 0.3 s. Nothing is launched while the camera may still be held.
+const HOLD_LIMIT: Duration = Duration::from_secs(5);
+
 /// What the window needs to start.
 pub struct Parts {
     /// The window's strings, in the locale chosen at start-up.
@@ -281,6 +299,12 @@ pub struct Parts {
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
+    /// How Garim restarts itself when it cannot see Garim Camera: over the
+    /// one-instance lock ([`RestartSeam::of`]), or [`RestartSeam::never`].
+    pub restart: RestartSeam,
+    /// What eframe runs while it builds the event loop
+    /// (`platform::event_loop_hook`); `None` leaves eframe's default.
+    pub event_loop_hook: Option<eframe::EventLoopBuilderHook>,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -362,6 +386,97 @@ impl DriverSetupSeam {
             request: Box::new(move || asker.request()),
             refresh: Box::new(move || refresher.refresh()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+        }
+    }
+}
+
+/// What one try of the one-instance lock found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retake {
+    /// This process holds the lock again.
+    Taken,
+    /// Another process holds it: a Garim runs.
+    Held,
+    /// The lock could not be tried.
+    Unavailable,
+}
+
+/// The restart of a Garim that cannot see Garim Camera as the window
+/// reads and asks it. A seam, as [`CameraAccess`] is, so the window's
+/// tests script every call and start nothing. Every call returns at once;
+/// the launch's answer arrives later through the wake it is given.
+pub struct RestartSeam {
+    /// This process was started by a Garim that restarted itself.
+    pub(crate) successor: bool,
+    /// What is in front now.
+    pub(crate) frontmost: Box<dyn Fn() -> Frontmost>,
+    /// Lets the one-instance lock go; whether that succeeded. After a
+    /// failure the lock's state is not known.
+    pub(crate) release: Box<dyn FnMut() -> bool>,
+    /// One try of the lock.
+    pub(crate) retake: Box<dyn FnMut() -> Retake>,
+    /// Starts a new instance, taking the front when the flag says so; the
+    /// wake is called when the system answers.
+    pub(crate) launch: Box<dyn FnMut(bool, Wake)>,
+    /// The system's first answer to the launch, once it came.
+    pub(crate) result: Box<dyn Fn() -> Option<Launch>>,
+}
+
+impl RestartSeam {
+    /// No restart, for examples and tests: nothing in front is ever read
+    /// as clear, so the rule never fires by itself; a press finds the lock
+    /// not released, keeps it and fails the attempt. Starts nothing.
+    /// Never fails.
+    pub fn never() -> RestartSeam {
+        RestartSeam {
+            successor: false,
+            frontmost: Box::new(|| Frontmost::Unknown),
+            release: Box::new(|| false),
+            retake: Box::new(|| Retake::Taken),
+            launch: Box::new(|_, _| {}),
+            result: Box::new(|| None),
+        }
+    }
+
+    /// Over `platform`'s calls and `lock`, on every system (`platform`'s
+    /// calls do nothing where Garim does not restart itself); `marker` is
+    /// what this process was started with. The launch's answer is kept
+    /// (the first, if the system gives more) for `result`, and the wake is
+    /// called; the handler runs on a system thread and does nothing else.
+    /// Never fails.
+    pub fn of(lock: SharedLock, marker: RestartMarker) -> RestartSeam {
+        let answer: Arc<Mutex<Option<Launch>>> = Arc::default();
+        let (given, read) = (Arc::clone(&answer), answer);
+        let retaken = Rc::clone(&lock);
+        RestartSeam {
+            successor: marker.successor,
+            frontmost: Box::new(platform::frontmost),
+            release: Box::new(move || {
+                // The app logs the failure; the error's kind decides nothing.
+                lock.try_borrow_mut()
+                    .is_ok_and(|mut held| held.release().is_ok())
+            }),
+            retake: Box::new(move || match retaken.try_borrow_mut() {
+                Ok(mut held) => match held.retake() {
+                    Ok(()) => Retake::Taken,
+                    Err(LockRefusal::Held) => Retake::Held,
+                    Err(LockRefusal::Unavailable(_) | LockRefusal::BelowMedium) => {
+                        Retake::Unavailable
+                    }
+                },
+                Err(_) => Retake::Unavailable,
+            }),
+            launch: Box::new(move |activate, wake| {
+                let slot = Arc::clone(&given);
+                let done = move |launch| {
+                    if let Ok(mut kept) = slot.lock() {
+                        kept.get_or_insert(launch);
+                    }
+                    wake();
+                };
+                platform::launch_new_instance(activate, Box::new(done));
+            }),
+            result: Box::new(move || read.lock().ok().and_then(|kept| *kept)),
         }
     }
 }
@@ -476,10 +591,12 @@ pub(crate) struct Desktop {
 /// (`false`) from a failure after it was open (`true`: a lost context, a
 /// failed swap, the creator's own error). A tray that cannot be built is
 /// not an error: closing the window then quits.
-pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
+pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
     // Taking it is the proof of order; what it holds is not used yet.
     let _ = settled;
-    let options = native_options(platform::SYSTEM, &parts.strings);
+    let mut options = native_options(platform::SYSTEM, &parts.strings);
+    // eframe runs it while it builds the event loop, before the creator.
+    options.event_loop_builder = parts.event_loop_hook.take();
     let opened = Cell::new(false);
     let seen = &opened;
     eframe::run_native(
@@ -546,6 +663,7 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             (app.updates.set_wake)(Arc::from(waker(&cc.egui_ctx)));
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
+            app.restart_seam = parts.restart;
             Ok(Box::new(app))
         }),
     )
@@ -736,6 +854,9 @@ struct Saved {
     failing: bool,
     /// The missing path was reported once.
     no_path_told: bool,
+    /// The lock is released for a restart: another Garim may own the file,
+    /// so nothing is written, and what is owed stays owed.
+    sealed: bool,
 }
 
 impl Saved {
@@ -748,6 +869,7 @@ impl Saved {
             due: None,
             failing: false,
             no_path_told: false,
+            sealed: false,
         }
     }
 
@@ -798,8 +920,12 @@ impl Saved {
     }
 
     /// One write attempt. A failure keeps the choice unsaved and owes no
-    /// further write: the next choice, hide or exit tries again.
+    /// further write: the next choice, hide or exit tries again. Sealed, it
+    /// touches nothing, so what is owed, and when, is kept.
     fn write(&mut self) {
+        if self.sealed {
+            return;
+        }
         self.due = None;
         let Some(path) = self.path.as_deref() else {
             return;
@@ -835,6 +961,8 @@ struct GuideState {
     owed: bool,
     /// The last write failed: the next failure logs nothing.
     failing: bool,
+    /// As [`Saved`]'s: nothing is written while the lock is released.
+    sealed: bool,
 }
 
 impl From<settings::Guide> for GuideState {
@@ -883,8 +1011,11 @@ impl GuideState {
     /// One write attempt, by [`Saved::write`]'s rule: with no path nothing
     /// can be written in this run and nothing stays owed; a failure stays
     /// owed and logs one warning (the error's kind, never the path) per run
-    /// of failures.
+    /// of failures. Sealed, it touches nothing and stays owed.
     fn write(&mut self, path: Option<&Path>) {
+        if self.sealed {
+            return;
+        }
         let Some(path) = path else {
             self.owed = false;
             return;
@@ -1054,6 +1185,41 @@ struct App {
     /// line's node carries it, so the same result after another press is a
     /// new node, which screen readers announce again.
     update_presses: u64,
+    /// [`Parts::restart`]; [`RestartSeam::never`] until [`run`] gives the
+    /// parts'.
+    restart_seam: RestartSeam,
+    /// This process's one attempt to restart itself.
+    attempt: Attempt,
+    /// When the launch's answer stops being waited for; `Some` while
+    /// launching.
+    launch_deadline: Option<Instant>,
+    /// Since when, in the restart state with no attempt made, the keeper
+    /// has not been idle; cleared by an idle keeper, by leaving the state
+    /// and by a change of the attempt.
+    hold_since: Option<Instant>,
+    /// The window had the focus when the restart fired: the successor
+    /// takes the front, and a failure focuses this window again.
+    was_active: bool,
+    /// This pass's restart rule ([`view_model::restart`]), read by
+    /// [`App::setup`].
+    restart: Restart,
+    /// What is in front, read once per pass, and only in the restart state
+    /// with no attempt made.
+    frontmost_now: Frontmost,
+    /// The previous pass was in the restart state.
+    in_restart_state: bool,
+    /// A main-view pass renewed the window's demand for a loop since the
+    /// restart last ended it.
+    window_asked: bool,
+    /// This pass ended that demand: the restart holds for it.
+    demand_just_ended: bool,
+    /// No reader may start a loop: from the first pass of the restart
+    /// state and while launching ([`App::block_reader_starts`]).
+    blocks_reader_starts: bool,
+    /// Told every change of [`Keeper::allow_reader_starts`] the app makes:
+    /// only the window's tests set it, to put those changes in order with
+    /// the restart's calls; `None` otherwise.
+    told_reader_starts: Option<Box<dyn Fn(bool)>>,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -1165,6 +1331,18 @@ impl App {
             updates: UpdateSeam::unavailable(),
             update_shown_this_visit: false,
             update_presses: 0,
+            restart_seam: RestartSeam::never(),
+            attempt: Attempt::None,
+            launch_deadline: None,
+            hold_since: None,
+            was_active: false,
+            restart: Restart::No,
+            frontmost_now: Frontmost::Unknown,
+            in_restart_state: false,
+            window_asked: false,
+            demand_just_ended: false,
+            blocks_reader_starts: false,
+            told_reader_starts: None,
         }
     }
 
@@ -1308,8 +1486,6 @@ impl App {
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
-        self.read_setup(now);
-        self.reread_under_a_held_gate(now);
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -1320,6 +1496,9 @@ impl App {
         });
         self.focused_now = focused;
         self.focus_lost |= focused != Some(true);
+        self.read_setup(now);
+        self.pass_restart(ctx, now, reported);
+        self.reread_under_a_held_gate(now);
         if !self.ui_ran {
             self.tell_tray_unseen(now, reported);
         }
@@ -1340,8 +1519,9 @@ impl App {
         self.drain_opened_again(ctx, close_requested);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
-        // full pass that follows, or to the lease.
-        if self.visible(reported) == Some(false) {
+        // full pass that follows, or to the lease. A launch under way asks
+        // for no loop: the lock is released.
+        if self.launching() || self.visible(reported) == Some(false) {
             self.preview.idle(&self.keeper, Some(false));
         }
         ctx.request_repaint_after(TRAY_POLL);
@@ -1404,8 +1584,257 @@ impl App {
     /// read at this pass's start.
     fn setup(&self) -> Option<SetupStep> {
         let (driver, after, long) = (self.driver_now, self.after_step, self.unsettled_long);
+        let restart = self.restart;
         self.access_now
-            .and_then(|access| view_model::setup_step(access, driver, after, long))
+            .and_then(|access| view_model::setup_step(access, driver, after, long, restart))
+    }
+
+    /// A launch for a restart is under way.
+    fn launching(&self) -> bool {
+        self.attempt == Attempt::Launching
+    }
+
+    /// The restart's part of `logic` at `now`, right after the driver's
+    /// facts are read, on every pass, drawn or not: on entering the
+    /// restart state both writers are flushed; the hold clock moves; the
+    /// keeper is told whether a reader may start a loop before anything
+    /// else happens (a release included); what is in front is read once;
+    /// a launch under way is awaited ([`App::await_launch`]), so a failure
+    /// shows its screen on the pass that finds it; the rule runs
+    /// ([`App::decide_restart`]).
+    fn pass_restart(&mut self, ctx: &egui::Context, now: Instant, reported: Option<bool>) {
+        let state = view_model::restart_state(self.driver_now);
+        let entered = state && !self.in_restart_state;
+        self.in_restart_state = state;
+        // A main-view pass asked the keeper for a loop: that demand is
+        // ended here, before the keeper's phase is read. The keeper copies
+        // what it looks at under its lock and marks a start under the lock
+        // again only later, so an idle phase read now does not prove that
+        // no start follows: the rule holds for this pass.
+        let asked = state && self.attempt == Attempt::None && self.window_asked;
+        if asked {
+            self.preview.idle(&self.keeper, Some(false));
+            self.window_asked = false;
+        }
+        self.demand_just_ended = asked;
+        let alive = view_model::loop_alive(self.keeper.view().phase);
+        let counts = state && alive && self.attempt == Attempt::None;
+        if !counts {
+            self.hold_since = None;
+        } else if self.hold_since.is_none() {
+            self.hold_since = Some(now);
+        }
+        self.block_reader_starts();
+        if entered {
+            self.flush_writers();
+        }
+        let asks = state && self.attempt == Attempt::None && !self.restart_seam.successor;
+        self.frontmost_now = if asks {
+            (self.restart_seam.frontmost)()
+        } else {
+            Frontmost::Unknown
+        };
+        self.await_launch(ctx, now);
+        self.decide_restart(ctx, now, reported, false);
+    }
+
+    /// Runs the rule at `now`; `pressed`: screen 3's button was pressed in
+    /// this pass. Fires, or fails the attempt when the loop did not stop in
+    /// time.
+    fn decide_restart(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        reported: Option<bool>,
+        pressed: bool,
+    ) {
+        self.restart = if view_model::restart_state(self.driver_now) {
+            let facts = self.restart_facts(now, reported);
+            view_model::restart(self.driver_now, facts, pressed)
+        } else {
+            Restart::No
+        };
+        match self.restart {
+            Restart::Fire => self.fire(ctx, now),
+            Restart::GiveUp => {
+                tracing::warn!("restart: the loop did not stop in time; nothing is launched");
+                self.set_attempt(Attempt::Failed);
+            }
+            Restart::No
+            | Restart::Hold
+            | Restart::Ask
+            | Restart::StillMissing
+            | Restart::Failed => {}
+        }
+    }
+
+    /// The rule's facts at `now`, read fresh: the keeper's phase, the
+    /// tray's Quit, and whether anything is unsaved.
+    fn restart_facts(&mut self, now: Instant, reported: Option<bool>) -> RestartFacts {
+        let facts = self.unseen(now);
+        RestartFacts {
+            successor: self.restart_seam.successor,
+            attempt: self.attempt,
+            shown: self.visible(reported) != Some(false) && self.screen == Screen::Main,
+            frontmost: self.frontmost_now,
+            quit_allowed: quit_allowed(facts.readers, facts.loop_exists_or_starting),
+            loop_alive: view_model::loop_alive(self.keeper.view().phase) || self.demand_just_ended,
+            held_long: self
+                .hold_since
+                .is_some_and(|since| now.saturating_duration_since(since) > HOLD_LIMIT),
+            // With no settings path nothing can be written, now or later.
+            saved: (!self.saved.unsaved || self.saved.path.is_none()) && !self.guide.owed,
+        }
+    }
+
+    /// The restart, in this order: the attempt is recorded with its
+    /// deadline at `now`; the writers are sealed; the lock is released (on
+    /// a failure it is tried once: kept, the attempt fails and nothing is
+    /// launched; not kept, Garim quits); the window is hidden; the launch.
+    fn fire(&mut self, ctx: &egui::Context, now: Instant) {
+        self.set_attempt(Attempt::Launching);
+        self.launch_deadline = Some(now + LAUNCH_DEADLINE);
+        self.seal_writers(true);
+        if !(self.restart_seam.release)() {
+            match (self.restart_seam.retake)() {
+                Retake::Taken => {
+                    tracing::warn!("restart: the lock was not released; nothing is launched");
+                    self.fail_attempt();
+                }
+                Retake::Held | Retake::Unavailable => {
+                    tracing::warn!("restart: the lock was not released and is not held; quitting");
+                    self.quit_for_successor(ctx);
+                }
+            }
+            return;
+        }
+        self.was_active = self.focused_now == Some(true);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        tracing::info!(
+            front = self.was_active,
+            "restart: the lock is released; a new Garim is asked for"
+        );
+        (self.restart_seam.launch)(self.was_active, Arc::from(waker(ctx)));
+    }
+
+    /// While launching at `now`: on the system's answer, or at the
+    /// deadline, the lock is tried once. Held: a new Garim runs, and this
+    /// one quits. Taken: the attempt fails and the window comes back.
+    /// Unavailable: this one quits, as a start does on the same error.
+    /// Before either, a pass is asked for.
+    fn await_launch(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.launching() || self.quitting {
+            return;
+        }
+        let answer = (self.restart_seam.result)();
+        let late = self.launch_deadline.is_none_or(|deadline| now >= deadline);
+        if answer.is_none() && !late {
+            ctx.request_repaint_after(REPAINT);
+            return;
+        }
+        let answer = match answer {
+            Some(Launch::Launched) => "launched",
+            Some(Launch::Refused) => "refused",
+            None => "none by the deadline",
+        };
+        match (self.restart_seam.retake)() {
+            Retake::Held => {
+                tracing::info!(answer, "restart: a new Garim holds the lock; quitting");
+                self.quit_for_successor(ctx);
+            }
+            Retake::Taken => {
+                tracing::warn!(answer, "restart: no new Garim took the lock");
+                self.fail_attempt();
+                // A close during the launch hid it to the tray: it comes
+                // back drawing. Not `show_window`, which always focuses.
+                self.hidden = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                if self.was_active {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                ctx.request_repaint();
+            }
+            Retake::Unavailable => {
+                tracing::warn!(answer, "restart: the lock could not be tried; quitting");
+                self.quit_for_successor(ctx);
+            }
+        }
+    }
+
+    /// Screen 3's button, pressed at `now`: the writers are flushed and
+    /// the rule runs again in this pass, without the guards of the window
+    /// and of what is in front.
+    fn press_restart(&mut self, ctx: &egui::Context, now: Instant) {
+        self.flush_writers();
+        let reported = ctx.input(|input| input.viewport().visible());
+        self.decide_restart(ctx, now, reported, true);
+        // An answer given inside the launch call is acted on now, and the
+        // screen follows the attempt in this same pass.
+        let before = self.attempt;
+        self.await_launch(ctx, now);
+        if self.attempt != before {
+            self.decide_restart(ctx, now, reported, false);
+        }
+    }
+
+    /// The attempt becomes `next`: the hold clock starts again, and the
+    /// keeper is told at once what a reader may start.
+    fn set_attempt(&mut self, next: Attempt) {
+        self.attempt = next;
+        self.hold_since = None;
+        self.block_reader_starts();
+    }
+
+    /// The attempt failed and this process holds the lock: the writers may
+    /// write again.
+    fn fail_attempt(&mut self) {
+        self.set_attempt(Attempt::Failed);
+        self.launch_deadline = None;
+        self.seal_writers(false);
+    }
+
+    /// Quits for good: another Garim holds, or may hold, the lock.
+    fn quit_for_successor(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// Writes a pending choice and the guide's owed "done", once.
+    fn flush_writers(&mut self) {
+        self.saved.flush();
+        self.guide.flush(self.saved.path.as_deref());
+    }
+
+    fn seal_writers(&mut self, sealed: bool) {
+        self.saved.sealed = sealed;
+        self.guide.sealed = sealed;
+    }
+
+    /// No reader may start a loop in the restart state with no attempt
+    /// made, nor while launching; after a failure (the lock held again)
+    /// and outside the state, the ordinary rule. On a change the keeper is
+    /// told at once ([`App::sync_reader_starts`]), before anything else the
+    /// pass does; otherwise only `after_facts` tells it, after the tray's
+    /// refresh, so a tray that leaves in a pass never gives a "yes" first.
+    fn block_reader_starts(&mut self) {
+        let block = match self.attempt {
+            Attempt::None => view_model::restart_state(self.driver_now),
+            Attempt::Launching => true,
+            Attempt::Failed => false,
+        };
+        if block != self.blocks_reader_starts {
+            self.blocks_reader_starts = block;
+            self.sync_reader_starts();
+        }
+    }
+
+    /// Tells the keeper the one rule for reader starts: only while a tray
+    /// is present, the surface that then says what the loop sends, and
+    /// nothing blocks them for a restart.
+    fn sync_reader_starts(&mut self) {
+        let allowed = self.presence() == TrayPresence::Present && !self.blocks_reader_starts;
+        self.allow_reader_starts(allowed);
     }
 
     /// Reads the driver's facts at `now`, once per pass, at the start of
@@ -1506,7 +1935,9 @@ impl App {
     /// (an unchanged view is not passed on) and no poll is skipped.
     fn on_ui(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) {
         let reported = ui.ctx().input(|input| input.viewport().visible());
-        if self.hidden {
+        // While launching the window is out of sight and the lock is
+        // released: no preview's pass may ask for the camera.
+        if self.hidden || self.launching() {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
@@ -1552,6 +1983,7 @@ impl App {
         // Taken before `draw`, whose Settings button may change the screen:
         // this pass did run the preview's pass, so its tray says so.
         let wanted = self.wanted(reported);
+        self.window_asked = true;
         let shown = self.draw(ui, now);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.refusal_dialog(ui.ctx());
@@ -1640,7 +2072,21 @@ impl App {
                 (self.open)(Address::CameraExtensionSettings);
             }
             SetupStep::Driver(DriverStep::Unreadable) => (self.driver.refresh)(),
-            SetupStep::Driver(DriverStep::RestartGarim | DriverStep::MoveToApplications) => {
+            // A restart quits this Garim: where the tray's Quit would be
+            // refused, the press shows that refusal instead.
+            SetupStep::Driver(DriverStep::RestartGarim) => {
+                let facts = self.unseen(now);
+                if quit_allowed(facts.readers, facts.loop_exists_or_starting) {
+                    self.press_restart(ctx, now);
+                } else {
+                    self.quit_from_tray(ctx, now);
+                }
+            }
+            SetupStep::Driver(
+                DriverStep::MoveToApplications
+                | DriverStep::StillMissing
+                | DriverStep::RestartFailed,
+            ) => {
                 self.quit_from_tray(ctx, now);
             }
             SetupStep::Checking
@@ -1831,10 +2277,11 @@ impl App {
 
     /// Whether the window asks for a loop: exactly when it shows the main
     /// screen with no setup step and is shown, which is when its passes
-    /// renew the keeper's lease. Settings, About, Help and a setup step ask
-    /// for none.
+    /// renew the keeper's lease. Settings, About, Help, a setup step and a
+    /// launch under way ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
         self.screen == Screen::Main
+            && !self.launching()
             && self.setup().is_none()
             && self.visible(reported) != Some(false)
     }
@@ -1918,6 +2365,9 @@ impl App {
                 break;
             }
             match event {
+                // While launching nothing shows the window or Settings
+                // again: no settings may be written after the release.
+                TrayEvent::Open | TrayEvent::Settings | TrayEvent::Help if self.launching() => {}
                 TrayEvent::Open => self.show_on(ctx, Screen::Main),
                 TrayEvent::Settings => self.show_on(ctx, Screen::Settings),
                 TrayEvent::Help => self.show_on(ctx, Screen::Help),
@@ -1956,7 +2406,7 @@ impl App {
         if !asked {
             return;
         }
-        let answer = if self.quitting || closing {
+        let answer = if self.quitting || closing || self.launching() {
             "ignored"
         } else if self.hidden {
             self.show_on(ctx, Screen::Main);
@@ -2035,19 +2485,16 @@ impl App {
             self.keeper.list_cameras();
         }
         self.start_failed_seen = facts.start_failed;
-        let Some(tray) = self.tray.as_mut() else {
-            self.allow_reader_starts(false);
-            return;
-        };
-        let view = tray_view(facts, wanted, setup);
-        let shown = Shown {
-            glyph: view.glyph,
-            sentence: self.strings.text(&view.sentence),
-        };
-        tray.show(shown, now);
-        tray.refresh(now);
-        let allowed = self.presence() == TrayPresence::Present;
-        self.allow_reader_starts(allowed);
+        if let Some(tray) = self.tray.as_mut() {
+            let view = tray_view(facts, wanted, setup);
+            let shown = Shown {
+                glyph: view.glyph,
+                sentence: self.strings.text(&view.sentence),
+            };
+            tray.show(shown, now);
+            tray.refresh(now);
+        }
+        self.sync_reader_starts();
     }
 
     /// Tells the keeper whether a reader may start a loop
@@ -2057,6 +2504,9 @@ impl App {
         if self.reader_starts_sent != Some(allowed) {
             self.keeper.allow_reader_starts(allowed);
             self.reader_starts_sent = Some(allowed);
+            if let Some(told) = &self.told_reader_starts {
+                told(allowed);
+            }
         }
     }
 

@@ -43,7 +43,13 @@ setup-switch-on-body-14 = Allow it in System Settings > Privacy & Security > Sec
 # draft (FR-3): not yet confirmed by the maintainer
 setup-restart-garim-title = Restart Garim
 # draft (FR-3): not yet confirmed by the maintainer
-setup-restart-garim-body = Garim Camera is on. Quit Garim and open it again.
+setup-restart-garim-body = Garim Camera is on. Restart Garim to finish.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart = Restart
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-body = Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-failed-body = Garim could not restart itself. Quit Garim and open it again.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-quit = Quit Garim
 # draft (FR-3): not yet confirmed by the maintainer
