@@ -2,7 +2,9 @@
 //! The per-system code of the tray app and window. Here: settling, at
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
 //! the system's colour scheme, the tray ([`build_tray`]), handing an
-//! address to the system's own handler for it ([`open`]), telling the
+//! address to the system's own handler for it ([`open`]), switching the
+//! system's animation of the window on or off ([`window_animation`];
+//! macOS; nothing elsewhere), telling the
 //! user that the window could not be opened ([`tell_window_failed`]),
 //! raising the loop's threads above the default class
 //! ([`raise_loop_thread`]), watching whether the session is locked
@@ -531,6 +533,19 @@ pub(crate) fn open(address: Address) {
     windows::open(address);
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = address;
+}
+
+/// Switches the system's automatic animation of Garim's window on or off,
+/// for the window's next show or hide. On macOS it sets
+/// `NSWindow.animationBehavior` on the application's titled windows
+/// (`macos::window_animation` says which, and why); elsewhere it does
+/// nothing. Call it on the main thread; off it, or with no titled window,
+/// it sets nothing and logs one warning line.
+pub(crate) fn window_animation(on: bool) {
+    #[cfg(target_os = "macos")]
+    macos::window_animation(on);
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
 }
 
 /// Tells the user, where the system has a way and somebody can see it,
