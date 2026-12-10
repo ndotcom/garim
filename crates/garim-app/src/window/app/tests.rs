@@ -13194,8 +13194,15 @@ fn restarting() -> Restarting {
 /// The restart rig over a shown app whose loop runs and is kept while
 /// its reader count is unknown (a tray, quit allowed), in the restart
 /// state; the count's cell.
+///
+/// The rig's wait on the reader count proves a loop start only for a known
+/// count; an unknown count is also what the view reads before any start.
+/// The restart state ends the window's demand, and the keeper drops a
+/// start whose demand ended before it began, so this waits for the loop to
+/// run before the state is entered.
 fn restarting_alive() -> (Restarting, Arc<Mutex<ReaderCount>>) {
     let run = reading_source(settings(), ReaderCount::Unknown, true);
+    wait_for_phase(&run.app, crate::keeper::Phase::Running);
     let count = Arc::clone(&run.count);
     let rig = restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, false);
     (rig, count)
