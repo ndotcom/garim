@@ -13795,29 +13795,47 @@ fn the_lock_is_released_before_the_launch() {
 }
 
 #[test]
-fn a_failed_release_retakes_once_and_fails_the_attempt_or_quits() {
-    for (lock, quits) in [
-        (Retake::Taken, false),
-        (Retake::Held, true),
-        (Retake::Unavailable, true),
-    ] {
+fn a_failed_release_retakes_once_and_fails_the_attempt() {
+    let mut rig = restarting();
+    rig.script.released.set(false);
+    rig.script.lock.set(Retake::Taken);
+    let told = animations_on(&mut rig.app);
+    let sent = rig.drawn(0);
+    assert_eq!(rig.script.releases(), 1);
+    assert_eq!(rig.script.retakes(), 1);
+    assert_eq!(rig.script.launches(), 0);
+    assert!(!rig.app.quitting);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(told.borrow().is_empty(), "{:?}", told.borrow());
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert!(!rig.app.saved.sealed, "the seal is lifted");
+    rig.drawn(500);
+    assert_eq!(rig.step(), SCREEN_5);
+    assert_eq!(rig.script.retakes(), 1);
+}
+
+/// The release failed and the lock is another's or could not be tried:
+/// Garim quits, and the window is hidden in the firing pass, with the
+/// animation off, before the close.
+#[test]
+fn a_restart_that_quits_after_a_failed_release_hides_in_the_same_pass() {
+    for lock in [Retake::Held, Retake::Unavailable] {
         let mut rig = restarting();
         rig.script.released.set(false);
         rig.script.lock.set(lock);
+        let told = animations_on(&mut rig.app);
         let sent = rig.drawn(0);
         assert_eq!(rig.script.releases(), 1, "{lock:?}");
         assert_eq!(rig.script.retakes(), 1, "{lock:?}");
         assert_eq!(rig.script.launches(), 0, "{lock:?}");
-        assert_eq!(rig.app.quitting, quits, "{lock:?}");
-        assert_eq!(sent.contains(&ViewportCommand::Close), quits, "{lock:?}");
-        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{lock:?}");
-        if !quits {
-            assert_eq!(rig.app.attempt, Attempt::Failed);
-            assert!(!rig.app.saved.sealed, "the seal is lifted");
-            rig.drawn(500);
-            assert_eq!(rig.step(), SCREEN_5);
-            assert_eq!(rig.script.retakes(), 1);
-        }
+        assert!(rig.app.quitting, "{lock:?}");
+        let hidden = sent
+            .iter()
+            .position(|c| *c == ViewportCommand::Visible(false));
+        let closed = sent.iter().position(|c| *c == ViewportCommand::Close);
+        assert!(hidden.is_some() && hidden < closed, "{lock:?}: {sent:?}");
+        told_as_sent(&told, &sent, &[false]);
     }
 }
 
@@ -13827,10 +13845,13 @@ fn a_reported_launch_with_the_lock_held_by_another_quits() {
     rig.fire(0);
     rig.script.lock.set(Retake::Held);
     rig.script.answer(Launch::Launched);
+    let told = animations_on(&mut rig.app);
     let sent = rig.logic(200, Some(false));
     assert_eq!(rig.script.retakes(), 1);
     assert!(rig.app.quitting);
     assert!(sent.contains(&ViewportCommand::Close));
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert_eq!(*told.borrow(), [false]);
 }
 
 #[test]
@@ -14318,6 +14339,199 @@ fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
         });
         frame(&rig.ctx, vec![button(false)], |ui| app.both(ui));
         assert!(!rig.app.quitting, "successor {successor}");
+    }
+}
+
+// The system's animation of the window: off for a hide, on for a show.
+
+/// What an app's animation switch was told, in order (`true`: on).
+type Animations = Rc<RefCell<Vec<bool>>>;
+
+/// Gives `app` a recording animation switch; what it records.
+fn animations_on(app: &mut App) -> Animations {
+    let told = Animations::default();
+    let sink = Rc::clone(&told);
+    app.animate_window = Box::new(move |on| sink.borrow_mut().push(on));
+    told
+}
+
+/// The value of the last `Visible` command in `sent`.
+fn last_visible(sent: &[ViewportCommand]) -> Option<bool> {
+    sent.iter().rev().find_map(|command| match command {
+        ViewportCommand::Visible(visible) => Some(*visible),
+        _ => None,
+    })
+}
+
+/// The switch was told exactly `expected` in the pass that sent `sent`,
+/// and its last word agrees with the pass's last `Visible`.
+fn told_as_sent(told: &Animations, sent: &[ViewportCommand], expected: &[bool]) {
+    let told = told.borrow();
+    assert_eq!(*told, expected, "{sent:?}");
+    assert_eq!(told.last().copied(), last_visible(sent), "{sent:?}");
+}
+
+#[test]
+fn a_close_to_the_tray_hides_with_the_animation_off() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let told = animations_on(&mut app);
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden && !app.quitting);
+    told_as_sent(&told, &sent, &[false]);
+}
+
+#[test]
+fn a_restart_fired_by_the_rule_hides_with_the_animation_off() {
+    let mut rig = restarting();
+    let told = animations_on(&mut rig.app);
+    let sent = rig.fire(0);
+    told_as_sent(&told, &sent, &[false]);
+}
+
+#[test]
+fn a_restart_fired_by_the_button_hides_with_the_animation_off() {
+    let mut rig = restarting();
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    assert_eq!(
+        rig.script.launches(),
+        0,
+        "the premise: not fired by the rule"
+    );
+    let told = animations_on(&mut rig.app);
+    let sent = rig.press_sent(RESTART_BUTTON, 100);
+    assert_eq!(rig.script.launches(), 1);
+    told_as_sent(&told, &sent, &[false]);
+}
+
+#[test]
+fn a_close_that_quits_hides_with_the_animation_off() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let told = animations_on(&mut app);
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(app.quitting);
+    told_as_sent(&told, &sent, &[false]);
+}
+
+#[test]
+fn the_trays_open_shows_with_the_animation_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let record = tray_on(&mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden, "the premise: hidden to the tray");
+    let told = animations_on(&mut app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(!app.hidden);
+    told_as_sent(&told, &sent, &[true]);
+}
+
+#[test]
+fn the_opened_again_notice_shows_with_the_animation_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden, "the premise: hidden to the tray");
+    let told = animations_on(&mut app);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(!app.hidden);
+    told_as_sent(&told, &sent, &[true]);
+}
+
+#[test]
+fn a_failed_restart_returns_with_the_animation_on() {
+    let mut rig = restarting();
+    rig.fire(0);
+    let told = animations_on(&mut rig.app);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    told_as_sent(&told, &sent, &[true]);
+}
+
+#[test]
+fn a_close_and_a_tray_open_in_one_pass_end_shown_with_the_animation_on() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let record = tray_on(&mut app);
+    let told = animations_on(&mut app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(!app.hidden && !app.quitting);
+    told_as_sent(&told, &sent, &[false, true]);
+}
+
+#[test]
+fn hide_show_hide_is_off_on_off() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let record = tray_on(&mut app);
+    let told = animations_on(&mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&ctx, &mut app, Some(false), false);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    assert_eq!(*told.borrow(), [false, true, false]);
+}
+
+#[test]
+fn a_pass_that_neither_hides_nor_shows_sets_no_animation() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let told = animations_on(&mut app);
+    let mut sent = logic(&ctx, &mut app, Some(true), false);
+    sent.extend(full(&ctx, &mut app, Some(true), false));
+    sent.extend(full(&ctx, &mut app, Some(false), false));
+    told_as_sent(&told, &sent, &[]);
+}
+
+/// The window is shown and hidden only through `App::set_window_visible`,
+/// so no path can show or hide it without the animation's switch. Read by
+/// lines, so it holds for a checkout with either line ending; both are
+/// checked.
+#[test]
+fn every_visible_command_goes_through_the_one_helper() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("ViewportCommand::Visible", "(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let helper = concat!(
+            "fnset_window_visible(&self,ctx:&egui::Context,visible:bool){",
+            "(self.animate_window)(visible);",
+            "ctx.send_viewport_cmd(ViewportCommand::Visible",
+            "(visible));}"
+        );
+        assert!(file.contains(helper), "the helper's body");
+    }
+}
+
+/// [`run`] gives the app the platform's switch, once. This source-text
+/// test is the only guard of that wiring: every other test gives the app a
+/// recording switch, and the platform's needs a window on the main thread.
+#[test]
+fn the_app_switches_the_animation_through_the_platform() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let seam = concat!(
+            "app.animate_window=Box::new(platform::window",
+            "_animation);"
+        );
+        assert_eq!(body.matches(seam).count(), 1, "{body}");
     }
 }
 
