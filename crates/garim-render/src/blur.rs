@@ -154,6 +154,13 @@ impl StrongBlur {
         out: &mut FrameMut<'_>,
     ) -> Result<(), StageError> {
         self.downscale(frame)?;
+        self.box_passes();
+        self.upscale(out)
+    }
+
+    /// The box passes over the small image, then the one division by
+    /// `SCALE` that brings their sums back to 0..=255.
+    pub(crate) fn box_passes(&mut self) {
         let row = 3 * self.small_width;
         for _ in 0..PASSES {
             box_horizontal(&self.plane, &mut self.spare, row);
@@ -162,12 +169,11 @@ impl StrongBlur {
         for value in &mut self.plane {
             *value = (*value + SCALE / 2) / SCALE;
         }
-        self.upscale(out)
     }
 
     /// Each small pixel is the mean of its tile, rounded to nearest; the
     /// last column and row of tiles may be partial.
-    fn downscale(&mut self, frame: &Frame<'_>) -> Result<(), StageError> {
+    pub(crate) fn downscale(&mut self, frame: &Frame<'_>) -> Result<(), StageError> {
         let (factor, width, height) = (self.factor, self.width, self.height);
         for (j, sums) in self
             .plane
@@ -200,7 +206,7 @@ impl StrongBlur {
     }
 
     /// Bilinear from the small image to every pixel of `out`.
-    fn upscale(&mut self, out: &mut FrameMut<'_>) -> Result<(), StageError> {
+    pub(crate) fn upscale(&mut self, out: &mut FrameMut<'_>) -> Result<(), StageError> {
         let row_len = 3 * self.small_width;
         let small_height = self.plane.len() / row_len.max(1);
         let span = 2 * u32::try_from(self.factor).map_err(|_| RETRY)?;

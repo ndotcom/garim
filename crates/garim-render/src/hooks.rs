@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The mask's draw on a synthetic mask and on the dental mask
 //! (`MaskShape::dental()`), for this crate's benchmarks, allocation test
-//! and golden images. Built only with the test-only `test-hooks` feature.
+//! and golden images, and the strong blur's three parts one at a time,
+//! for its benchmarks. Built only with the test-only `test-hooks` feature.
 //!
 //! The synthetic mask is no drawing of a face: a strip of 12 x 6 cm bent
 //! about both axes, whose right end folds back behind itself (so back
@@ -10,8 +11,14 @@
 //! integer over 2^16 cm, so `f32` holds it exactly and
 //! `tools/mask_emulation.py` builds the same mesh bit for bit.
 
-use garim_core::{FacePose, FrameMut, FrameSize, StageError};
+use std::time::Duration;
 
+use garim_core::{
+    CaptureGeneration, CaptureTime, FacePose, FrameBuffer, FrameMut, FrameSize, PixelFormat,
+    StageError,
+};
+
+use crate::blur::StrongBlur;
 use crate::mask_draw::{
     CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, mask_colour,
     prepare_mask,
@@ -310,5 +317,65 @@ impl MaskBench {
             opaque += draw_prepared(mask, colour, &mut self.strip, out)?;
         }
         Ok(opaque)
+    }
+}
+
+/// The strong blur's three parts timed apart, for benchmarks only: the
+/// downscale, the box passes (with their division back to 0..=255) and the
+/// upscale. `new` runs each part once over a high-frequency pattern, so
+/// the small image holds real values rather than the zeros of a fresh blur
+/// (an integer division's time can depend on its operands). Each part's
+/// bench takes an instance of its own: the passes change the small image
+/// on every run, and an upscale after many of them would read an ever
+/// smoother one.
+pub struct StrongBlurBench {
+    blur: StrongBlur,
+    camera: FrameBuffer,
+    /// Taken once, so the timed downscale does not include the counter.
+    generation: CaptureGeneration,
+    out: FrameBuffer,
+}
+
+impl StrongBlurBench {
+    /// The blur and its frames for `size`, each part run once; `None` when
+    /// the blur or a buffer cannot be made for that size.
+    pub fn new(size: FrameSize) -> Option<StrongBlurBench> {
+        let blur = StrongBlur::new(size.width() as usize, size.height() as usize)?;
+        let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size).ok()?;
+        for (i, byte) in camera.frame_mut().plane_mut().0.iter_mut().enumerate() {
+            let h = (i as u32).wrapping_mul(0x9E37_79B1);
+            *byte = (i as u8) ^ (h >> 24) as u8;
+        }
+        let out = FrameBuffer::new(PixelFormat::Bgra8, size).ok()?;
+        let generation = CaptureGeneration::next();
+        let mut bench = StrongBlurBench {
+            blur,
+            camera,
+            generation,
+            out,
+        };
+        bench.downscale().ok()?;
+        bench.box_passes();
+        bench.upscale().ok()?;
+        Some(bench)
+    }
+
+    /// The downscale of the pattern into the small image. `Err` as the
+    /// blur's draw returns it.
+    pub fn downscale(&mut self) -> Result<(), StageError> {
+        let time = CaptureTime::from_duration(Duration::ZERO);
+        let frame = self.camera.frame(self.generation, 0, time);
+        self.blur.downscale(&frame)
+    }
+
+    /// The box passes over the small image as it stands.
+    pub fn box_passes(&mut self) {
+        self.blur.box_passes();
+    }
+
+    /// The upscale of the small image into the output frame. `Err` as the
+    /// blur's draw returns it.
+    pub fn upscale(&mut self) -> Result<(), StageError> {
+        self.blur.upscale(&mut self.out.frame_mut())
     }
 }

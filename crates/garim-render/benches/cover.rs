@@ -4,7 +4,8 @@
 //! (`tests/fixtures/SOURCES.md`); the cover is called through
 //! `test_support::run_cover`, without `compose`'s neutral pre-fill. The
 //! group `mask_draw` times the 3D mask's draw (synthetic and dental), and
-//! `gate` the mask's trust test.
+//! `gate` the mask's trust test, and `blur` the strong blur's three parts
+//! apart.
 
 #![expect(
     clippy::unwrap_used,
@@ -325,6 +326,8 @@ fn covers(c: &mut Criterion) {
         &overlapping,
     );
     bench_one(c, "720p_strong_blur", WholeFace, blur, &[]);
+    let setup_1080p = (FrameSize::new(1920, 1080).unwrap(), MosaicSize::Medium);
+    bench_in(c, "1080p_strong_blur", setup_1080p, WholeFace, blur, &[]);
     bench_one(c, "720p_pass_through", WholeFace, NoPerson, &[]);
     let solid = FaceNotFound(WholeFrameCover(WholeFrameFill::Solid));
     let image = FaceNotFound(WholeFrameCover(WholeFrameFill::Image));
@@ -415,6 +418,26 @@ fn mask_draw(c: &mut Criterion) {
             b.iter(|| black_box(bench.draw(&poses, &mut out.frame_mut()).unwrap()));
         });
     }
+    group.finish();
+}
+
+/// The strong blur's three parts at 720p (`blur/`) through
+/// `hooks::StrongBlurBench`, each on an instance of its own over the
+/// pattern; their sum stands beside `cover/720p_strong_blur`.
+fn blur(c: &mut Criterion) {
+    let mut group = c.benchmark_group("blur");
+    let mut bench = garim_render::hooks::StrongBlurBench::new(size()).unwrap();
+    group.bench_function("720p_downscale", |b| {
+        b.iter(|| bench.downscale().unwrap());
+    });
+    let mut bench = garim_render::hooks::StrongBlurBench::new(size()).unwrap();
+    group.bench_function("720p_box_passes", |b| {
+        b.iter(|| bench.box_passes());
+    });
+    let mut bench = garim_render::hooks::StrongBlurBench::new(size()).unwrap();
+    group.bench_function("720p_upscale", |b| {
+        b.iter(|| bench.upscale().unwrap());
+    });
     group.finish();
 }
 
@@ -562,5 +585,7 @@ fn mask_cover(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, covers, mask_hold, mask_draw, mask_cover, gate);
+criterion_group!(
+    benches, covers, mask_hold, mask_draw, blur, mask_cover, gate
+);
 criterion_main!(benches);
