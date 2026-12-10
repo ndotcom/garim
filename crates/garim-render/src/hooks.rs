@@ -331,6 +331,8 @@ impl MaskBench {
 pub struct StrongBlurBench {
     blur: StrongBlur,
     camera: FrameBuffer,
+    /// Taken once, so the timed downscale does not include the counter.
+    generation: CaptureGeneration,
     out: FrameBuffer,
 }
 
@@ -345,7 +347,13 @@ impl StrongBlurBench {
             *byte = (i as u8) ^ (h >> 24) as u8;
         }
         let out = FrameBuffer::new(PixelFormat::Bgra8, size).ok()?;
-        let mut bench = StrongBlurBench { blur, camera, out };
+        let generation = CaptureGeneration::next();
+        let mut bench = StrongBlurBench {
+            blur,
+            camera,
+            generation,
+            out,
+        };
         bench.downscale().ok()?;
         bench.box_passes();
         bench.upscale().ok()?;
@@ -356,7 +364,7 @@ impl StrongBlurBench {
     /// blur's draw returns it.
     pub fn downscale(&mut self) -> Result<(), StageError> {
         let time = CaptureTime::from_duration(Duration::ZERO);
-        let frame = self.camera.frame(CaptureGeneration::next(), 0, time);
+        let frame = self.camera.frame(self.generation, 0, time);
         self.blur.downscale(&frame)
     }
 

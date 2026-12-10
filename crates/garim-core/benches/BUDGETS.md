@@ -126,7 +126,7 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `cover/720p_mosaic_1_face` | Same, one 300x360 mosaic at 보통 | not set | 0.379 ms | same run | not measured |
 | `cover/720p_mosaic_8_faces` | Same, eight 150x180 mosaics | not set | 0.510 ms | same run | not measured |
 | `cover/720p_mosaic_64_overlapping` | Same, 64 overlapping 600x600 mosaics | not set | 12.5 ms | same run | not measured |
-| `cover/720p_strong_blur` | `FaceNotFound(StrongBlur)` | not set | 3.34 ms (medians 3.343 and 3.345 ms, two runs, 2026-12-10, Apple M1, base `e60b18f` with the `blur/` benches uncommitted). Its parts (`cargo bench -p garim-render --features test-hooks --bench cover -- blur/`, `hooks::StrongBlurBench`, one instance per part over the pattern), same runs: `blur/720p_downscale` 0.528 ms, `blur/720p_box_passes` 0.071 ms (the four passes and their division by `SCALE`), `blur/720p_upscale` 2.75 ms; sum 3.35 ms. The upscale's per-pixel division replaced by an exact multiply and shift was measured between the two runs and gave no gain (3.368 ms; 1080p 7.403 ms) and was not taken. Earlier: 3.55 ms | 4.21 3.65 2.88 / 3.28 3.47 2.86 and 4.12 3.70 2.99 / 2.96 3.45 2.94 | not measured |
+| `cover/720p_strong_blur` | `FaceNotFound(StrongBlur)` | not set | 3.34 ms (medians 3.343 and 3.345 ms, two runs, 2026-12-10, Apple M1, base `e60b18f` with the `blur/` benches uncommitted). Its parts (`cargo bench -p garim-render --features test-hooks --bench cover -- blur/`, `hooks::StrongBlurBench`, one instance per part over the pattern), same runs: `blur/720p_downscale` 0.528 ms, `blur/720p_box_passes` 0.071 ms (the four passes and their division by `SCALE`), `blur/720p_upscale` 2.74 ms (medians 2.750 and 2.743 ms); sum 3.34 ms. The upscale's per-pixel division replaced by an exact multiply and shift was measured between the two runs (base, change, base); both rows' results were inside run-to-run noise (720p: 3.368 against 3.343 and 3.345 ms; 1080p: 7.403 against 7.440 and 7.438 ms), so it was not taken. Earlier: 3.55 ms | One-minute load at start and end: base 4.21 → 3.28, change 3.80 → 3.87, base 4.12 → 2.96 | not measured |
 | `cover/1080p_strong_blur` | Same at 1920x1080 | not set | 7.44 ms (medians 7.440 and 7.438 ms, the same two runs) | same runs | not measured |
 | `cover/720p_pass_through` | `NoPerson`, the camera picture copied | not set | 0.270 ms | same run | not measured |
 | `cover/720p_mosaic_64_full_frame` | Worst case: `Holding`, 잘게, 64 regions of the whole frame less a 1 px border (none touches a corner) | not set | 29.0 ms | 2.93 3.87 4.38 / 3.84 4.01 4.42 | not measured |
@@ -240,7 +240,8 @@ section 9, read from criterion's `time:` line): NV12 0.25 ms and UYVY/YUY2
 | `gate/*` | `cargo bench -p garim-vision --bench gate` (no ONNX Runtime needed) |
 | `gate/mask_inside_two_faces` | `cargo bench -p garim-render --bench cover -- gate/` (garim-render's `gate` group) |
 | `policy_update/*`, `compose/*` | `cargo bench -p garim-core --bench policy` |
-| `cover/*` | `cargo bench -p garim-render --bench cover` |
+| `cover/*` (`cover/720p_strong_blur` and `cover/1080p_strong_blur` included) | `cargo bench -p garim-render --bench cover` |
+| `blur/*` | `cargo bench -p garim-render --features test-hooks --bench cover -- blur/` |
 | `mask_draw/*` | `cargo bench -p garim-render --features test-hooks --bench cover -- mask_draw` |
 | `output/*` | `cargo bench -p garim-vcam --bench yuyv` |
 
