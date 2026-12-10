@@ -676,7 +676,9 @@ struct Seen {
 /// for the frame fires after "entered", in place of the delay and the real
 /// call. With `--matte` it segments the frame on schedule between the real
 /// call and the record of its outcome, so a segmenter that panics leaves
-/// the call entered and never returned, as the pipeline counts it.
+/// the call entered and never returned, as the pipeline counts it; a frame
+/// whose detect failed is not segmented, though its call still counts on
+/// the schedule.
 struct SeeingDetector<D> {
     inner: D,
     seen: Seen,
@@ -722,8 +724,14 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         // at the stop reads as begun and not returned.
         self.delayer.pause(read, 0);
         let result = self.inner.detect(frame);
+        // A frame whose detect failed goes neutral in the product: a matte
+        // of it would be counted against nothing. Its call still counts on
+        // the schedule.
         if let Some(segmenting) = &mut self.matte {
-            segmenting.segment(frame);
+            match &result {
+                Ok(_) => segmenting.segment(frame),
+                Err(_) => segmenting.pass(),
+            }
         }
         let outcome = match &result {
             Ok(found) => Detected::count(found.len()),
@@ -2138,7 +2146,7 @@ where
     // stopped and joined next, and only then is anything read for the
     // report.
     let matte = matte_run
-        .map(matte::MatteRun::finish)
+        .map(|run| run.finish(matte::MATTE_STOP_BOUND))
         .transpose()
         .map_err(Failure::Setup);
     let mut measured = collect(
@@ -4931,7 +4939,10 @@ mod tests {
         );
         let mut text = String::new();
         matte::text::warnings(&mut text, &report, &[]);
-        assert_eq!(text, "# WARNING: every matte run failed\n");
+        assert_eq!(
+            text,
+            "# WARNING: every matte run failed\n# matte: discard this run\n"
+        );
     }
 
     #[test]
@@ -4963,7 +4974,11 @@ mod tests {
         assert_eq!((report.rebuild_failed, report.runs), (1, 0));
         let mut text = String::new();
         matte::text::warnings(&mut text, &report, &[]);
-        assert_eq!(text, "# WARNING: matte runner rebuild failed 1\n");
+        assert_eq!(
+            text,
+            "# WARNING: matte runner rebuild failed 1\n# WARNING: no matte run was made\n\
+             # matte: discard this run\n"
+        );
     }
 
     #[test]
@@ -5122,7 +5137,7 @@ mod tests {
     /// overwritten are written back; `a_composited_frame_still_reads_its_corner_index_and_mark`
     /// proves the write-back on the path a panic also takes.
     #[test]
-    fn a_composite_panic_writes_the_corners_back_and_reads_panicked() {
+    fn a_composite_panic_is_caught_and_reads_panicked() {
         let recorders = test_recorders(0, 8);
         let table = Arc::new(matte::MatteTable::new());
         put_matte(&table, 3, 0.0);
@@ -5135,8 +5150,15 @@ mod tests {
         let used = composes.calls()[0].matte.unwrap();
         assert_eq!(used.composite, Some(matte::Composited::Panicked));
         let mut text = String::new();
-        matte::text::warnings(&mut text, &matte::MatteReport::default(), composes.calls());
-        assert_eq!(text, "# WARNING: the composite panicked 1\n");
+        let one_run = matte::MatteReport {
+            runs: 1,
+            ..matte::MatteReport::default()
+        };
+        matte::text::warnings(&mut text, &one_run, composes.calls());
+        assert_eq!(
+            text,
+            "# WARNING: the composite panicked 1\n# matte: discard this run\n"
+        );
     }
 
     #[test]
@@ -5321,6 +5343,7 @@ mod tests {
             || line.starts_with("# WARNING: matte")
             || line.starts_with("# WARNING: the composite")
             || line.starts_with("# WARNING: every matte")
+            || line.starts_with("# WARNING: no matte")
     }
 
     #[test]
@@ -5443,7 +5466,7 @@ mod tests {
         let input = tagged(40, 30, 0);
         segmenting.segment(&input.frame(fixed_generation(1), 0, at_ms(0)));
         let mut measured = measured();
-        measured.matte = Some(run.finish().unwrap());
+        measured.matte = Some(run.finish(matte::tests::JOIN_BOUND).unwrap());
         let options = Options {
             matte: Some(ask),
             ..options(false)
@@ -5486,5 +5509,129 @@ mod tests {
         put_matte(&table, 0, 0.123_456);
         assert!(!format!("{table:?}").contains("0.123"));
         assert!(!text.contains("0.123"));
+    }
+
+    /// The last `# matte: ` line of the report of [`measured_with_matte`]
+    /// (with `--matte --composite blur`), changed by `change`.
+    fn matte_verdict(change: impl FnOnce(&mut Measured)) -> String {
+        let mut measured = measured_with_matte();
+        change(&mut measured);
+        let text = report(&matte_options(true), 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("# matte: "))
+            .collect();
+        lines.last().unwrap().to_string()
+    }
+
+    fn report_of(measured: &mut Measured) -> &mut matte::MatteReport {
+        measured.matte.as_mut().unwrap()
+    }
+
+    const DISCARD: &str = "# matte: discard this run";
+
+    #[test]
+    fn a_clean_matte_run_reads_ok() {
+        assert_eq!(matte_verdict(|_| ()), "# matte: ok");
+        // The tool's own verdict is unchanged by the matte line.
+        let text = report(&matte_options(true), 3, &measured_with_matte());
+        assert_eq!(text.replace("\r\n", "\n").lines().last(), Some("# valid"));
+    }
+
+    #[test]
+    fn a_run_whose_every_matte_run_failed_reads_discard() {
+        let failed = |m: &mut Measured| report_of(m).errors = report_of(m).runs;
+        assert_eq!(matte_verdict(failed), DISCARD);
+    }
+
+    #[test]
+    fn a_run_with_no_matte_run_reads_discard() {
+        assert_eq!(matte_verdict(|m| report_of(m).runs = 0), DISCARD);
+    }
+
+    #[test]
+    fn a_run_with_a_failed_runner_rebuild_reads_discard() {
+        assert_eq!(matte_verdict(|m| report_of(m).rebuild_failed = 1), DISCARD);
+    }
+
+    #[test]
+    fn a_run_whose_matte_thread_panicked_reads_discard() {
+        assert_eq!(
+            matte_verdict(|m| report_of(m).thread_panicked = true),
+            DISCARD
+        );
+    }
+
+    #[test]
+    fn a_run_whose_composite_panicked_reads_discard() {
+        let panicked = |m: &mut Measured| {
+            let mut call = m.composes.calls()[0];
+            if let Some(used) = &mut call.matte {
+                used.composite = Some(matte::Composited::Panicked);
+            }
+            let mut composes = Composes::with_capacity(4);
+            composes.record(call);
+            m.composes = composes;
+        };
+        assert_eq!(matte_verdict(panicked), DISCARD);
+    }
+
+    #[test]
+    fn a_run_whose_matte_thread_did_not_stop_reads_discard() {
+        assert_eq!(matte_verdict(|m| report_of(m).thread_left = true), DISCARD);
+    }
+
+    #[test]
+    fn a_matte_run_with_no_run_warns_that_none_was_made() {
+        let mut measured = measured_with_matte();
+        report_of(&mut measured).runs = 0;
+        let text = report(&matte_options(false), 3, &measured).replace("\r\n", "\n");
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("# WARNING: ") && matte_line(line))
+            .collect();
+        assert_eq!(warnings, ["# WARNING: no matte run was made"]);
+    }
+
+    #[test]
+    fn a_failed_detect_is_not_segmented() {
+        let recorders = test_recorders(8, 0);
+        let runs = Arc::new(AtomicU64::new(0));
+        let parts = segmenting_parts(2, filling(0.5, &runs));
+        let failing = Arc::new(AtomicBool::new(true));
+        let fails = Arc::clone(&failing);
+        let make = move || {
+            Ok(FixedDetector {
+                found: Vec::new(),
+                fail: fails.load(Ordering::Relaxed).then_some(StageError {
+                    stage: Stage::Detect,
+                    recovery: Recovery::Retry,
+                }),
+            })
+        };
+        let mut detectors = seeing(
+            make,
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+            Some(parts.clone()),
+        );
+        // Call 0 fails: its error comes back and no matte is made.
+        assert!(detect_frame(&mut detectors().unwrap(), 0).is_err());
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        let none = parts
+            .sink
+            .table
+            .newest_for(matte::tests::stamp(1, 0, 0), None);
+        assert_eq!(none, matte::Lookup::None);
+        // The schedule's count still advanced: call 1 is passed over, call
+        // 2 segments.
+        failing.store(false, Ordering::Relaxed);
+        let mut detector = detectors().unwrap();
+        assert_eq!(detect_frame(&mut detector, 1), Ok(0));
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        assert_eq!(detect_frame(&mut detector, 2), Ok(0));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        let report = parts.sink.totals.report(0);
+        assert_eq!((report.runs, report.errors, report.skipped), (1, 0, 1));
     }
 }

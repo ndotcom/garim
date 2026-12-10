@@ -166,9 +166,8 @@ impl MatteRunner {
         Ok(())
     }
 
-    /// Makes the next run fail as a terminated run does; called from another
-    /// thread, it ends a run in progress. The flag is cleared by that failed
-    /// run.
+    /// Makes the next run fail as a terminated run does, for the run-error
+    /// tests. The flag is cleared by that failed run.
     ///
     /// # Errors
     ///

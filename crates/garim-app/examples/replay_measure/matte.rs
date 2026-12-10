@@ -88,9 +88,9 @@ struct Slots {
     slots: Vec<Slot>,
     /// The generation of the newest put and the earliest capture time put
     /// in it, so a lookup can tell a matte pushed out from none at all.
-    /// ponytail: one generation only; a lookup in an older one reads
-    /// `None` where it could read `Evicted` (the tool's runs restart the
-    /// capture rarely).
+    /// Limit: one generation only; a lookup in an older one reads `None`
+    /// where it could read `Evicted` (the tool's runs restart the capture
+    /// rarely).
     first: Option<(CaptureGeneration, CaptureTime)>,
 }
 
@@ -552,6 +552,12 @@ impl SegmentingParts {
 }
 
 impl Segmenting {
+    /// Counts a detect call on the schedule without segmenting: the detect
+    /// failed, so the product sends that frame neutral.
+    pub(crate) fn pass(&mut self) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Segments `frame` when this detect call is on the schedule: inline,
     /// the run and the table's put; own thread, the downscale and the post.
     /// Never fails: an error is counted and stores no matte.
@@ -629,8 +635,10 @@ pub(crate) enum Composited {
     /// From before the matte's lookup to after the corners were written
     /// back.
     Drawn(Duration),
-    /// The blur or the blend could not be drawn; the frame is as the
-    /// product drew it.
+    /// The blur or the blend could not be drawn: a blur that failed left
+    /// the frame as the product drew it; a blend that stopped at a row it
+    /// could not read left it as far as it got. Its corners are written
+    /// back.
     BlurError,
     /// Caught; the frame may be partly composited, its corners written
     /// back.
@@ -950,12 +958,13 @@ impl MatteRun {
         })
     }
 
-    /// Stops the worker within [`MATTE_STOP_BOUND`] (called after the
-    /// pipeline has stopped), then copies the counts once; a worker left
-    /// running is reported, and what it may still write is never read.
-    pub(crate) fn finish(mut self) -> Result<MatteReport, String> {
+    /// Stops the worker within `bound` (the run passes
+    /// [`MATTE_STOP_BOUND`]; called after the pipeline has stopped), then
+    /// copies the counts once; a worker left running is reported, and what
+    /// it may still write is never read.
+    pub(crate) fn finish(mut self, bound: Duration) -> Result<MatteReport, String> {
         let stopped = match self.worker.take() {
-            Some(worker) => worker.stop_within(MATTE_STOP_BOUND)?,
+            Some(worker) => worker.stop_within(bound)?,
             None => Stopped::Joined,
         };
         let replaced = self

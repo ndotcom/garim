@@ -8,6 +8,10 @@ use garim_core::FrameBuffer;
 
 use super::*;
 
+/// The bound the tests that expect a join pass: a correct thread joins at
+/// once; a stalled CI runner must not turn `Joined` into `Left`.
+pub(crate) const JOIN_BOUND: Duration = Duration::from_secs(60);
+
 /// A frame stamp of generation `generation`, sequence `sequence`, captured
 /// at `ms`.
 pub(crate) fn stamp(generation: u64, sequence: u64, ms: u64) -> FrameStamp {
@@ -197,7 +201,7 @@ fn the_own_thread_never_blocks_detect_and_every_matte_is_none_until_released() {
         assert_eq!(lookup, Lookup::None, "frame {sequence}");
     }
     release.send(()).unwrap();
-    assert_eq!(worker.stop_within(MATTE_STOP_BOUND), Ok(Stopped::Joined));
+    assert_eq!(worker.stop_within(JOIN_BOUND), Ok(Stopped::Joined));
     // The input waiting at the stop was run before the thread ended.
     let newest = sink.table.newest_for(stamp(1, 4, 132), None);
     assert_eq!(found_stamp(newest).map(FrameStamp::sequence), Some(4));
@@ -233,19 +237,19 @@ fn a_matte_thread_that_does_not_stop_is_left_after_the_bound_and_reported() {
     // The run is held until `release`, which is sent only after the stop:
     // with a bound of zero the stop cannot wait it out, and leaves it.
     assert_eq!(worker.stop_within(Duration::ZERO), Ok(Stopped::Left));
-    let report = sink.totals.report(0);
+    // Whether the held run was counted yet depends on the thread's timing;
+    // one run is set here so the only warning is the one under test.
+    let left = MatteReport {
+        thread_left: true,
+        runs: 1,
+        ..MatteReport::default()
+    };
     let mut text = String::new();
-    text::warnings(
-        &mut text,
-        &MatteReport {
-            thread_left: true,
-            ..report
-        },
-        &[],
-    );
+    text::warnings(&mut text, &left, &[]);
     assert_eq!(
         text,
-        "# WARNING: the matte thread did not stop; its last run was left\n"
+        "# WARNING: the matte thread did not stop; its last run was left\n\
+         # matte: discard this run\n"
     );
     // The thread left behind ends once released; nothing waits for it.
     release.send(()).unwrap();
@@ -256,7 +260,7 @@ fn a_matte_thread_that_stops_in_time_is_joined() {
     let (release, held) = mpsc::channel::<()>();
     drop(release);
     let worker = MatteWorker::start(held_factory(held), Arc::new(Mailbox::new()), sink()).unwrap();
-    assert_eq!(worker.stop_within(MATTE_STOP_BOUND), Ok(Stopped::Joined));
+    assert_eq!(worker.stop_within(JOIN_BOUND), Ok(Stopped::Joined));
 }
 
 #[test]
@@ -273,7 +277,7 @@ fn a_panic_on_the_matte_thread_is_caught_and_counted() {
     let worker = MatteWorker::start(panicking, Arc::clone(&mailbox), sink.clone()).unwrap();
     let mut input = vec![0.0; MATTE_INPUT_LEN].into_boxed_slice();
     mailbox.post(stamp(1, 0, 0), &mut input, Instant::now());
-    assert_eq!(worker.stop_within(MATTE_STOP_BOUND), Ok(Stopped::Joined));
+    assert_eq!(worker.stop_within(JOIN_BOUND), Ok(Stopped::Joined));
     let report = sink.totals.report(0);
     assert!(report.thread_panicked);
     assert_eq!(sink.table.newest_for(stamp(1, 0, 0), None), Lookup::None);
@@ -317,6 +321,47 @@ fn the_blend_keeps_the_cover_where_the_matte_is_1_and_the_blur_where_it_is_0() {
         assert_eq!(pixel(640), [50, 50, 50, 200], "row {y}");
         assert_eq!(pixel(637), [140, 140, 140, 200], "row {y}");
     }
+}
+
+/// A matte of 1 in rows `0..rows` and 0 below.
+fn top_rows(rows: usize) -> Vec<f32> {
+    let mut matte = vec![0.0; MATTE_LEN];
+    matte[..rows * MATTE_WIDTH].fill(1.0);
+    matte
+}
+
+/// Pixel (`x`, `y`) of `buffer`.
+fn pixel_at(buffer: &FrameBuffer, x: usize, y: u32) -> [u8; 4] {
+    let frame = at(buffer);
+    let row = frame.row(y).unwrap();
+    [row[4 * x], row[4 * x + 1], row[4 * x + 2], row[4 * x + 3]]
+}
+
+#[test]
+fn the_blend_reads_matte_rows_by_the_inverse_vertical_mapping() {
+    // 1280 x 720: v = 144 y / 720 = y / 5. Cover 200, blur 50: at w = 0.6
+    // the mix is 140, far from a .5 rounding edge.
+    let (mut out, blurred) = (grey(1280, 720, 200), grey(1280, 720, 50));
+    assert!(blend(&mut out.frame_mut(), &at(&blurred), &top_rows(72)));
+    assert_eq!(pixel_at(&out, 640, 355), [200, 200, 200, 200]);
+    assert_eq!(pixel_at(&out, 640, 360), [50, 50, 50, 200]);
+    assert_eq!(pixel_at(&out, 640, 357), [140, 140, 140, 200]);
+    // The last row and column read past the matte's last index (v = 143.8,
+    // u = 255.8): the clamp keeps them on row 143 and column 255.
+    let mut corner = vec![0.0; MATTE_LEN];
+    corner[MATTE_LEN - 1] = 1.0;
+    let mut out = grey(1280, 720, 200);
+    assert!(blend(&mut out.frame_mut(), &at(&blurred), &corner));
+    assert_eq!(pixel_at(&out, 1279, 719), [200, 200, 200, 200]);
+    // 100 x 50, smaller than the matte, with unequal scales: v = 2.88 y,
+    // u = 2.56 x. Row 24 reads matte row 69.12 (1), row 25 row 72 (0); the
+    // last row and the last column are read without leaving the matte.
+    let (mut small, under) = (grey(100, 50, 200), grey(100, 50, 50));
+    assert!(blend(&mut small.frame_mut(), &at(&under), &top_rows(72)));
+    assert_eq!(pixel_at(&small, 0, 24), [200, 200, 200, 200]);
+    assert_eq!(pixel_at(&small, 99, 24), [200, 200, 200, 200]);
+    assert_eq!(pixel_at(&small, 0, 25), [50, 50, 50, 200]);
+    assert_eq!(pixel_at(&small, 99, 49), [50, 50, 50, 200]);
 }
 
 #[test]

@@ -1,8 +1,7 @@
 # Test inputs of `garim-vision`: sources
 
 The detector's tests make their frames in code (`tests/common/`). The
-files below are the only test inputs read from disk, apart from the
-synthetic matte model below, which is a constant in a test and has no file. No photograph, and
+files below are the only test inputs read from disk. No photograph, and
 no picture of a person, is used or stored: the pose fixtures hold numbers
 only, and the landmark fixtures hold drawings of MediaPipe's canonical
 face mesh made in code (see "Landmark fixtures" below).

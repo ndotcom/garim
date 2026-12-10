@@ -41,7 +41,7 @@ pub(crate) fn header_lines(out: &mut String, ask: &MatteAsk) {
 }
 
 const MATTE_LEGEND: &str = "\
-# matte caveat: a measurement through garim-vision's test hook, not the feature: the matte reaches neither the product's policy nor its cover; a run with a WARNING line about the matte or the composite is thrown out by the measuring procedure
+# matte caveat: a measurement through garim-vision's test hook, not the feature: the matte reaches neither the product's policy nor its cover; a run with a WARNING line about the matte or the composite is thrown out by the measuring procedure; the verdict line does not cover the matte: the line # matte: discard this run or # matte: ok after the warnings does
 # matte columns: matte is used (a matte captured at or before the frame, in its capture generation, was found), none (none was ever put), evicted (one was, and had left the table of 32), stood (the output carries an earlier frame: a stand or a freeze), unknown (corners unreadable, or no planned index), whole (a whole-frame policy); - on a row sent again, refilled neutral, lost or joined to no cover call
 # matte columns: matte_age_frames and matte_age_ms are the frame's capture sequence and time minus the matte's, only where matte is used; segment_ms is that matte's run (inline: with the downscale), hand-over_ms the downscale and the post on the detector thread (own thread only); a matte used by several frames repeats both, so take their medians from the totals; segment_ms and hand-over_ms print - in lockstep (real time)
 # matte totals: counted per cover call that returned, not per row
@@ -49,7 +49,7 @@ const MATTE_LEGEND: &str = "\
 
 const COMPOSITE_LEGEND: &str = "\
 # composite caveat: drawn after the product's cover, the reverse of the feature's order: a whole-frame strong blur of the camera frame by a second cover of the product's, blended under the drawn frame by the matte, the corner tags written back; its time is an upper estimate of the feature's; no picture is judged for looks, and none is exported
-# composite columns: composite is drawn, blur-error (the blur or the blend could not be drawn: the frame is as the product drew it) or panicked (caught: the frame may be partly composited); - where matte is not used; composite_ms runs from before the matte's lookup to after the corners were written back; - unless drawn, and - in lockstep (real time)
+# composite columns: composite is drawn, blur-error (the blur or the blend could not be drawn: the frame is left as far as it got, its corners written back) or panicked (caught: the frame may be partly composited); - where matte is not used; composite_ms runs from before the matte's lookup to after the corners were written back; - unless drawn, and - in lockstep (real time)
 ";
 
 /// The columns a row appends: five with `--matte`, seven with
@@ -194,9 +194,12 @@ fn composite_line(out: &mut String, uses: &[MatteUse], lockstep: bool) {
     );
 }
 
-/// The matte's warnings: each makes the measuring procedure throw the run
-/// out.
+/// The matte's warnings, each a reason the measuring procedure throws the
+/// run out, then the one line a script reads for the matte: `# matte:
+/// discard this run` when any warning was printed, `# matte: ok` otherwise.
+/// The tool's verdict line does not cover the matte.
 pub(crate) fn warnings(out: &mut String, report: &MatteReport, composes: &[Compose]) {
+    let before = out.len();
     if report.rebuild_failed > 0 {
         let _ = writeln!(
             out,
@@ -218,7 +221,14 @@ pub(crate) fn warnings(out: &mut String, report: &MatteReport, composes: &[Compo
     if panicked > 0 {
         let _ = writeln!(out, "# WARNING: the composite panicked {panicked}");
     }
-    if report.runs > 0 && report.errors >= report.runs {
+    if report.runs == 0 {
+        out.push_str("# WARNING: no matte run was made\n");
+    } else if report.errors >= report.runs {
         out.push_str("# WARNING: every matte run failed\n");
     }
+    out.push_str(if out.len() > before {
+        "# matte: discard this run\n"
+    } else {
+        "# matte: ok\n"
+    });
 }
