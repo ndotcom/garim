@@ -2016,7 +2016,9 @@ impl App {
         } else {
             // ⌘W does what the window's close button does, on every screen.
             // Under a dialog it does nothing, as a window showing a sheet
-            // cannot be closed; the key is then left in the input.
+            // cannot be closed (the system's rule for a sheet; the red
+            // button is the system's and a dialog does not hold it back);
+            // the key is then left in the input.
             if self.system == System::Macos && !self.dialog_open() && take_command_w(ui) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
@@ -2885,12 +2887,13 @@ fn take_command_comma(ui: &Ui) -> bool {
 ///
 /// Only ⌘ with no other modifier counts, as for ⌘-,. Unlike ⌘-, a press
 /// that egui marks as a repeat counts too: egui marks a press as a repeat
-/// while it still holds the key as down, and the release of a key pressed
-/// with ⌘ can be lost when its press hid the window (the system gives the
-/// release to the key window, and a hidden window is not one), so the
-/// first ⌘W after the window returns can carry that mark. A held key does
-/// no harm: the window is hidden on the next pass, and a hidden window
-/// gets no key.
+/// while it still holds the key as down, and forgets its held keys when the
+/// window reports a focus loss; the release of a key pressed with ⌘ can be
+/// lost when its press hid the window (the system gives the release to the
+/// key window, and a hidden window is not one); so if no focus loss is
+/// reported in between, the first ⌘W after the window returns carries that
+/// mark. A held key does no harm: the window is hidden on the next pass,
+/// and a hidden window gets no key.
 fn take_command_w(ui: &Ui) -> bool {
     ui.input_mut(|input| {
         let before = input.events.len();

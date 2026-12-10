@@ -3893,7 +3893,17 @@ fn command_w() -> Vec<Event> {
 
 /// How many presses of ⌘W `events` hold.
 fn command_w_presses(events: &[Event]) -> usize {
-    let is_one = |event: &&Event| matches!(event, Event::Key { key: Key::W, pressed: true, modifiers, .. } if *modifiers == CMD);
+    let is_one = |event: &&Event| {
+        matches!(
+            event,
+            Event::Key {
+                key: Key::W,
+                pressed: true,
+                modifiers,
+                ..
+            } if *modifiers == CMD
+        )
+    };
     events.iter().filter(is_one).count()
 }
 
