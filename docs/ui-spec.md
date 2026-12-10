@@ -578,16 +578,21 @@ under the maintainer's delegation; wording to be reviewed by them):
   2026-12-10; the maintainer, that day: "자동으로 꺼졌다 켜지게", and
   "가가 나을 것 같네" to the restart without a wait before it). When the
   driver reports "switched on, but this Garim cannot see the camera",
-  Garim restarts itself with no press while its window is shown, the
-  frontmost application is neither System Settings nor the system's
-  password dialog, no loop of this Garim is running or stopping, nothing
-  in Settings is unsaved, and this Garim is not itself a restarted one
-  and has not tried before. The checking frame stands meanwhile and the
+  Garim restarts itself with no press while its window shows its main
+  screen (not Settings, About or Help), is not hidden to the tray and
+  not minimised, the frontmost application is neither System Settings
+  nor the system's password dialog (if the frontmost application cannot
+  be read, not on that pass), no loop of this Garim is running or
+  stopping, nothing in Settings is unsaved, and this Garim is not itself
+  a restarted one and has not tried before. A loop of this Garim that
+  has not stopped within five seconds fails the restart without a
+  launch: the row "the restart could not be made". The checking frame stands meanwhile and the
   tray reads 준비 중; the window is hidden at the restart and a new one
   opens at the default place (Garim stores no window position), in
   front only if Garim's window had the focus. Otherwise the row "may not
-  restart itself just now" stands with its button, which does the same,
-  and the rule fires by itself when the condition clears (after a first
+  restart itself just now" stands with its button, which does the same
+  without waiting for those two conditions and also with a Settings
+  choice unsaved, and the rule fires by itself when the condition clears (after a first
   approval: when System Settings is no longer in front). A restarted
   Garim never restarts itself again. While a restart is under way the
   tray's Open, Settings and Help do nothing, and two tray icons can show
