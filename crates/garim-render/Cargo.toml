@@ -11,7 +11,8 @@ workspace = true
 
 [features]
 # The mask's draw on a synthetic mask and on the dental mask for this
-# crate's tests, benchmarks and allocation test (`garim_render::hooks`).
+# crate's tests, benchmarks and allocation test, and the strong blur's
+# three parts one at a time for its benchmarks (`garim_render::hooks`).
 # Only `[dev-dependencies]` may enable it; CI and a convention test in
 # garim-core check.
 test-hooks = []
