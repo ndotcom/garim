@@ -426,7 +426,7 @@ pub(super) enum Timer {
     ReplacedWindow(u64),
     /// One look period after the check was armed; the count in
     /// `lost_check`. If it cannot be scheduled it fires at once, and the
-    /// verdict then rests on two looks that said "not listed".
+    /// verdict then rests on the next look that says "not listed".
     LostCheck(u64),
     /// One look period after the camera became listed during a replacement;
     /// the count in `stay_check`. If it cannot be scheduled it fires at
@@ -1201,12 +1201,24 @@ impl Machine {
         }
         self.pair = pair;
         // Once per episode: a waiver repeated on every step would ask for a
-        // read after every read's answer.
-        if self.waive_due && pair && self.settle != Settle::Passed(self.episode) {
+        // read after every read's answer. Not while the replacing request is
+        // alive: the replacement has not happened, and its completion counts
+        // the check again (an end without it forgets the check).
+        if self.waive_due
+            && pair
+            && self.settle != Settle::Passed(self.episode)
+            && !self.replacing_request_alive()
+        {
             self.settle = Settle::Passed(self.episode);
             self.reread = true;
             tracing::info!("this process does not list Garim Camera");
         }
+    }
+
+    /// The request whose replacement callback answered "replace" has not
+    /// ended (neither completed nor capped).
+    fn replacing_request_alive(&self) -> bool {
+        matches!(self.replaced, Replaced::Open(id) if self.request_alive == Some(id))
     }
 
     /// One look of the reader watch.
@@ -1235,9 +1247,11 @@ impl Machine {
         self.waive_due = false;
         // Until the replacing request ends, a listed camera is the old
         // device: its listing says nothing of the new one.
-        let old_device = matches!(self.replaced,
-            Replaced::Open(id) if self.request_alive == Some(id));
-        if newly && !old_device && !matches!(self.replaced, Replaced::None) && !self.stayed {
+        if newly
+            && !self.replacing_request_alive()
+            && !matches!(self.replaced, Replaced::None)
+            && !self.stayed
+        {
             self.start_stay(out);
         }
     }

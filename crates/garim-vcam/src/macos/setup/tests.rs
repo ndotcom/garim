@@ -4100,3 +4100,79 @@ fn a_second_replacement_that_fails_clears_a_due_waiver_for_the_next_episode() {
     let episode = one(settles_in(&machine.step(found(read, &[ON]))));
     assert_eq!(machine.settle, Settle::Running(episode));
 }
+
+const VERDICT_LINE: &str = "this process does not list Garim Camera";
+
+#[test]
+fn the_verdict_line_is_logged_once_when_a_check_came_due_before_completed() {
+    let mut state = None;
+    let lines = log_record::logged(|| {
+        let (mut machine, activation, _) = check_due_before_completed();
+        let fresh = one(lost_checks_in(&step_on(
+            &mut machine,
+            completed(activation),
+        )));
+        step_on(&mut machine, Event::Timer(Timer::LostCheck(fresh)));
+        step_on(&mut machine, Event::Listed(false));
+        state = Some(machine.face().0);
+    });
+    assert_eq!(state, Some(DriverSetup::ApprovedNotVisible));
+    assert_eq!(count_of(&lines, VERDICT_LINE), 1, "{lines:?}");
+}
+
+#[test]
+fn a_check_due_before_a_replacement_that_ends_without_completing_keeps_the_settle() {
+    let (mut machine, activation, _) = check_due_before_completed();
+    let episode = machine.episode;
+    assert_eq!(machine.settle, Settle::Running(episode), "no waiver yet");
+    step_on(&mut machine, cancelled(activation, 11, true));
+    assert_eq!(machine.answer, Some(Answer::SaysNothing));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    step_on(&mut machine, Event::Listed(false));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    fire(&mut machine, Timer::Settle(episode));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_cap_with_the_old_device_listed_counts_the_stay_from_the_cap() {
+    let (mut machine, activation) = replacing_launch();
+    assert_eq!(stays_in(&machine.step(Event::Listed(true))), [] as [u64; 0]);
+    let stay = one(stays_in(&step_on(
+        &mut machine,
+        Event::Timer(Timer::Cap(activation)),
+    )));
+    assert!(machine.snapshot().replacing);
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+}
+
+#[test]
+fn a_cap_or_a_failure_of_the_replacing_request_does_not_restart_the_settle() {
+    let (mut machine, activation) = settle_passed_awaiting_approval(true);
+    let episode = machine.episode;
+    let effects = machine.step(failed(activation, 9));
+    assert_eq!(settles_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.episode, episode);
+    // The cap fires only before any answer, so its episode is begun by a
+    // look while the request is still unanswered (the machine allows it,
+    // though the product's watch looks only after the launch step).
+    let (mut machine, activation) = replacing_launch();
+    let episode = one(settles_in(&step_on(&mut machine, Event::Listed(false))));
+    let effects = machine.step(Event::Timer(Timer::Cap(activation)));
+    assert_eq!(settles_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.episode, episode);
+}
+
+#[test]
+fn the_loss_check_is_stale_after_completed() {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let mut effects = machine.step(Event::Listed(false));
+    let lost = one(lost_checks_in(&effects));
+    effects.extend(machine.step(completed(activation)));
+    reads_answer(&mut machine, effects, &[ON]);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(lost)));
+    step_on(&mut machine, Event::Listed(false));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
