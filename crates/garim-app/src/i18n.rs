@@ -1989,11 +1989,14 @@ mod tests {
     }
 
     /// The setup ids whose Korean the maintainer approved: the first five on
-    /// 2026-12-09, the restart's four on 2026-12-10.
-    const SETUP_KOREAN_APPROVED: [&str; 9] = [
+    /// 2026-12-09, the restart's four and the waiting frame's two on
+    /// 2026-12-10.
+    const SETUP_KOREAN_APPROVED: [&str; 11] = [
         "setup-access-title",
         "setup-access-body",
         "setup-access-button",
+        "setup-checking",
+        "setup-checking-update",
         "setup-install-title",
         "setup-install-body-15",
         "setup-restart-garim-body",
@@ -2019,15 +2022,20 @@ mod tests {
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 31] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 32] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
         ("setup-progress-2", "Step 2 of 2", "2단계 중 2단계"),
         (
             "setup-checking",
-            "Checking Garim Camera",
-            "Garim Camera를 확인하고 있어요",
+            "Getting Garim Camera ready. One moment.",
+            "Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요.",
+        ),
+        (
+            "setup-checking-update",
+            "Finishing the update. One moment.",
+            "업데이트를 마무리하고 있어요. 잠시만 기다려 주세요.",
         ),
         (
             "setup-install-title",

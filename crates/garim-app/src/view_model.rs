@@ -90,6 +90,10 @@ pub(crate) struct DriverFacts {
     /// `listed` stays unknown and the state alone decides the screen. Once
     /// `true` it stays `true` in the system's driver.
     pub(crate) may_open: bool,
+    /// An update's replacement of Garim Camera is not finished. It picks
+    /// the checking frame's sentence and nothing else: no rule, step or
+    /// timer reads it.
+    pub(crate) replacing: bool,
 }
 
 impl DriverFacts {
@@ -98,6 +102,7 @@ impl DriverFacts {
         state: DriverSetup::NotApplicable,
         listed: None,
         may_open: true,
+        replacing: false,
     };
 }
 
@@ -6007,6 +6012,7 @@ mod tests {
             state,
             listed,
             may_open,
+            replacing: false,
         }
     }
 

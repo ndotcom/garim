@@ -467,8 +467,20 @@ under the maintainer's delegation; wording to be reviewed by them):
   view; they differ on colour (GNOME's error icon is neutral, Mullvad
   uses a status badge), and Garim keeps the accent colour. Before the
   extension's first answer the window shows a checking frame: the setup
-  frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
-  Garim Camera"), no button, and no camera. If nothing settles within
+  frame with one sentence, no button, and no camera. The sentence is
+  "Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요." ("Getting Garim
+  Camera ready. One moment."); while this run has replaced the installed
+  Garim Camera (an update) and the camera has not yet stayed listed, it is
+  "업데이트를 마무리하고 있어요. 잠시만 기다려 주세요." ("Finishing the
+  update. One moment."); for about the first third of a second of such a
+  start the first sentence shows before the second. On the checking
+  frame and on the "finding" frame a ring turns once the wait has lasted
+  a second (24 px, a three-quarter ring, one turn a second; under the
+  system's "Reduce motion" one turn in two seconds, not still: a
+  stationary indicator reads as a stalled app); it is not exposed to
+  assistive technology, the sentence being the frame's status. (The
+  maintainer, 2026-12-10: "스피너 하나 돌아가면 어때", and "좋아" to the
+  sentences.) If nothing settles within
   30 seconds after the camera system may start (the host's launch step
   has ended and Garim Camera is in place, or the driver cannot say;
   ADR-0012; before that the checking frame stands with no limit of the
@@ -493,7 +505,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   | --- | --- | --- |
   | Not installed yet | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14 (a draft): "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
   | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
-  | Switched on, but this Garim cannot see the camera | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요." | 가림 종료 |
+  | Switched on, but this Garim cannot see the camera, and Garim may not restart itself just now | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요." | 다시 시작 |
+  | A Garim that restarted itself and still cannot see the camera | "가림을 다시 시작해 주세요" · "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
+  | The restart could not be made | "가림을 다시 시작해 주세요" · "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
   | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
   | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
   | Blocked by an administrator's policy | "이 Mac에서는 설치할 수 없어요" · "관리자가 Garim Camera 설치를 막아 두었어요." | none |
@@ -560,6 +574,38 @@ under the maintainer's delegation; wording to be reviewed by them):
   yet: a later "reopen Garim" screen would read 1 of 2, and the bar
   must not run backwards).
   (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
+- Garim restarts itself, once (macOS; ADR-0012's amendment of
+  2026-12-10; the maintainer, that day: "자동으로 꺼졌다 켜지게", and
+  "가가 나을 것 같네" to the restart without a wait before it). When the
+  driver reports "switched on, but this Garim cannot see the camera",
+  Garim restarts itself with no press while its window shows its main
+  screen (not Settings, About or Help), is not hidden to the tray and
+  not minimised, the frontmost application is neither System Settings
+  nor the system's password dialog (if the frontmost application cannot
+  be read, not on that pass), no loop of this Garim is running or
+  stopping, nothing in Settings is unsaved, and this Garim is not itself
+  a restarted one and has not tried before. A loop of this Garim that
+  has not stopped within five seconds fails the restart without a
+  launch: the row "the restart could not be made". The checking frame stands meanwhile and the
+  tray reads 준비 중; the window is hidden at the restart and a new one
+  opens at the default place (Garim stores no window position), in
+  front only if Garim's window had the focus. Otherwise the row "may not
+  restart itself just now" stands with its button, which does the same
+  without waiting for those two conditions and also with a Settings
+  choice unsaved, and the rule fires by itself when the condition clears (after a first
+  approval: when System Settings is no longer in front). A restarted
+  Garim never restarts itself again. While a restart is under way the
+  tray's Open, Settings and Help do nothing, and two tray icons can show
+  for a moment.
+  What a user sees after an update that replaced Garim Camera, started
+  as an app: the checking frame with the update sentence and the ring
+  for about five seconds, the window goes, a new window with the
+  ordinary sentence for under a second, the main view: about six to
+  seven seconds from the start (expected from the design; measured at
+  the third rehearsal). A meeting app reading Garim Camera in those
+  seconds shows the camera extension's own picture, as on any start.
+  (Entered by the coordinator on 2026-12-10; wording to be reviewed by
+  the maintainer.)
 - Known debts of this wording (accepted for 0.1.0): the first screen is
   also the repair screen, so someone whose Garim Camera was removed
   later reads the opening line and "먼저" again; a screen reader
