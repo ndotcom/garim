@@ -13,6 +13,7 @@ use crate::frame::{
     plane_geometry,
 };
 use crate::geometry::PixelRect;
+use crate::matte::Matte;
 use crate::output::{Cover, CoverInput};
 use crate::pose::FacePose;
 use crate::signal::{PolicyConfig, PolicyOutput};
@@ -134,6 +135,19 @@ pub fn run_cover(
     out: FrameMut<'_>,
 ) -> Result<(), StageError> {
     cover.cover(&CoverInput::new(input, plan), out)
+}
+
+/// As [`run_cover`], offering the cover `matte` as
+/// [`crate::compose_with_matte`] does: [`CoverInput::matte`] gives it only
+/// when it is usable for `input`.
+pub fn run_cover_with_matte(
+    cover: &mut dyn Cover,
+    input: Frame<'_>,
+    plan: &CoverPlan,
+    matte: Option<&Matte>,
+    out: FrameMut<'_>,
+) -> Result<(), StageError> {
+    cover.cover(&CoverInput::with_matte(input, plan, matte), out)
 }
 
 /// As [`run_cover`], and also whether the cover called

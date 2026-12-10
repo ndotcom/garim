@@ -4,7 +4,8 @@
 //! [`YunetDetector`] finds faces in a frame and [`FaceTracker`] links them
 //! across frames into the tracks the cover policy takes. [`Landmarker`]
 //! gives one face's 478 surface points and the model's presence logit from
-//! a crop of the frame.
+//! a crop of the frame. [`Segmenter`] gives the background effect's person
+//! probabilities for a frame scaled to its input (ADR-0028).
 //!
 //! Invariants:
 //! - Detects where a face is, never who it is: a detection is a box, a score
@@ -22,6 +23,7 @@ pub mod hooks;
 mod landmarks;
 mod pose;
 pub mod runtime;
+mod segment;
 mod track;
 mod yunet;
 
@@ -30,5 +32,9 @@ pub use gate::{Readiness, five_point_error, mask_ready, yaw_against_ray};
 pub use landmarks::follow::{CropSource, Followed, LandmarkFollower, MAX_FOLLOWED};
 pub use landmarks::{LandmarkCrop, Landmarker, LandmarkerLoadError};
 pub use pose::{PoseError, eye_distance_px, face_pose};
+pub use segment::{
+    SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_WIDTH, Segmenter, SegmenterLoadError,
+    segmenter_input,
+};
 pub use track::{FaceTracker, LOST_TRACK_BUFFER};
 pub use yunet::{DetectorLoadError, YunetDetector};
