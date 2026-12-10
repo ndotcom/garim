@@ -344,6 +344,9 @@ fn main() -> ExitCode {
         access,
         driver,
         updates,
+        // A development window never restarts itself.
+        restart: garim_app::window::RestartSeam::never(),
+        event_loop_hook: None,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,

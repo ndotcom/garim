@@ -856,6 +856,8 @@ fn the_window_installs_the_theme_its_parts_carry() {
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
             updates: UpdateSeam::unavailable(),
+            restart: RestartSeam::never(),
+            event_loop_hook: None,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -9673,6 +9675,7 @@ const RESTART_GARIM_TITLE: &str = "setup-restart-garim-title";
 const OPEN_SETTINGS: &str = "setup-open-settings";
 const TRY_AGAIN: &str = "setup-try-again";
 const QUIT_GARIM: &str = "setup-quit";
+const RESTART_BUTTON: &str = "setup-restart";
 const UNLISTED: Option<bool> = Some(false);
 const LISTED: Option<bool> = Some(true);
 
@@ -9906,15 +9909,14 @@ fn the_failed_button_requests_again_and_opens_settings_when_approval_is_awaited(
     assert_eq!(*asked.borrow(), [Address::CameraExtensionSettings]);
 }
 
+/// Screen 3's button restarts Garim (the restart's tests); the move
+/// screen's quits.
 #[test]
 fn the_quit_button_in_the_garim_camera_step_quits_with_no_reader_known() {
-    let screens = [
-        (DriverSetup::ApprovedNotVisible, RESTART_GARIM_TITLE),
-        (
-            DriverSetup::Failed(SetupFailure::NotInstalledBundle),
-            "setup-move-title",
-        ),
-    ];
+    let screens = [(
+        DriverSetup::Failed(SetupFailure::NotInstalledBundle),
+        "setup-move-title",
+    )];
     for (state, title) in screens {
         let ctx = themed();
         let (mut app, control, _) = driven(&ctx, state, UNLISTED);
@@ -10065,7 +10067,7 @@ fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
         (DriverSetup::NotRequested, OPEN_SETTINGS),
         (DriverSetup::AwaitingApproval, OPEN_SETTINGS),
         (DriverSetup::Failed(SetupFailure::Other), TRY_AGAIN),
-        (DriverSetup::ApprovedNotVisible, QUIT_GARIM),
+        (DriverSetup::ApprovedNotVisible, RESTART_BUTTON),
     ];
     for (state, id) in screens {
         let ctx = themed();
@@ -10088,6 +10090,7 @@ fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
         assert_eq!(control.requests(), 0, "{state:?}");
         assert!(asked.borrow().is_empty(), "{state:?}");
         assert!(!app.quitting, "{state:?}");
+        assert_eq!(app.attempt, Attempt::None, "{state:?}");
     }
 }
 
@@ -12997,4 +13000,1308 @@ fn a_new_loop_does_not_inherit_a_run() {
     let not_connected = label(&run, BADGE_NOT_CONNECTED);
     assert!(seen[..7].iter().all(|b| *b != not_connected), "{seen:?}");
     assert_eq!(seen[9], not_connected, "{seen:?}");
+}
+
+// A Garim that cannot see Garim Camera restarts itself.
+
+/// One call the restart's fake seam, or the keeper's reader-start switch,
+/// received; in one list, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Frontmost,
+    Release,
+    Retake,
+    Launch {
+        front: bool,
+    },
+    ReaderStarts(bool),
+    /// Put in by a test between two passes.
+    Pass,
+}
+
+/// What a test runs inside the fake release.
+type Probe = Box<dyn Fn()>;
+
+/// The restart's seam as a test scripts it: what is in front, whether a
+/// release succeeds, what a try of the lock finds, and the launch's
+/// answer, which comes only when the test gives it. Starts nothing.
+#[derive(Clone)]
+struct ScriptedRestart {
+    calls: Rc<RefCell<Vec<Call>>>,
+    front: Rc<Cell<Frontmost>>,
+    released: Rc<Cell<bool>>,
+    lock: Rc<Cell<Retake>>,
+    answer: Rc<Cell<Option<Launch>>>,
+    wake: Rc<RefCell<Option<Wake>>>,
+    /// Run inside the release, before it returns.
+    on_release: Rc<RefCell<Option<Probe>>>,
+    /// The launch call panics.
+    panics: Rc<Cell<bool>>,
+    /// The launch call answers this itself, before it returns, as the
+    /// real call does without a bundle and off macOS.
+    answers_inside: Rc<Cell<Option<Launch>>>,
+}
+
+impl ScriptedRestart {
+    fn new() -> ScriptedRestart {
+        ScriptedRestart {
+            calls: Rc::default(),
+            front: Rc::new(Cell::new(Frontmost::Clear)),
+            released: Rc::new(Cell::new(true)),
+            lock: Rc::new(Cell::new(Retake::Held)),
+            answer: Rc::default(),
+            wake: Rc::default(),
+            on_release: Rc::default(),
+            panics: Rc::default(),
+            answers_inside: Rc::default(),
+        }
+    }
+
+    fn seam(&self, successor: bool) -> RestartSeam {
+        let record = |calls: &Rc<RefCell<Vec<Call>>>| {
+            let calls = Rc::clone(calls);
+            move |call| calls.borrow_mut().push(call)
+        };
+        let (push, front) = (record(&self.calls), Rc::clone(&self.front));
+        let frontmost = Box::new(move || {
+            push(Call::Frontmost);
+            front.get()
+        });
+        let (push, released) = (record(&self.calls), Rc::clone(&self.released));
+        let probe = Rc::clone(&self.on_release);
+        let release = Box::new(move || {
+            push(Call::Release);
+            if let Some(probe) = probe.borrow().as_ref() {
+                probe();
+            }
+            released.get()
+        });
+        let (push, lock) = (record(&self.calls), Rc::clone(&self.lock));
+        let retake = Box::new(move || {
+            push(Call::Retake);
+            lock.get()
+        });
+        let (push, kept, panics) = (
+            record(&self.calls),
+            Rc::clone(&self.wake),
+            Rc::clone(&self.panics),
+        );
+        let (inside, given) = (Rc::clone(&self.answers_inside), Rc::clone(&self.answer));
+        let launch = Box::new(move |front, wake: Wake| {
+            push(Call::Launch { front });
+            *kept.borrow_mut() = Some(Arc::clone(&wake));
+            assert!(!panics.get(), "the launch call");
+            if let Some(answer) = inside.get() {
+                given.set(Some(answer));
+                wake();
+            }
+        });
+        let answer = Rc::clone(&self.answer);
+        RestartSeam {
+            successor,
+            frontmost,
+            release,
+            retake,
+            launch,
+            result: Box::new(move || answer.get()),
+        }
+    }
+
+    /// The system answers the launch: the answer is kept, then the wake
+    /// the window gave runs.
+    fn answer(&self, launch: Launch) {
+        self.answer.set(Some(launch));
+        let wake = self.wake.borrow().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls.borrow().clone()
+    }
+
+    fn count(&self, wanted: fn(&Call) -> bool) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| wanted(call))
+            .count()
+    }
+
+    fn launches(&self) -> usize {
+        self.count(|call| matches!(call, Call::Launch { .. }))
+    }
+
+    fn releases(&self) -> usize {
+        self.count(|call| *call == Call::Release)
+    }
+
+    fn retakes(&self) -> usize {
+        self.count(|call| *call == Call::Retake)
+    }
+
+    fn reads(&self) -> usize {
+        self.count(|call| *call == Call::Frontmost)
+    }
+}
+
+/// An app in the restart rig: its context, the scripted seam, the fake
+/// driver setup, and the time its stepped passes count from.
+struct Restarting {
+    ctx: egui::Context,
+    app: App,
+    script: ScriptedRestart,
+    driver: FakeDriverSetup,
+    start: Instant,
+}
+
+/// `app` given the fake driver in `state`, unlisted, and the scripted
+/// seam (a successor's when `successor`), with the keeper's reader-start
+/// switch recorded in the seam's list.
+fn restarting_on(
+    ctx: egui::Context,
+    mut app: App,
+    state: DriverSetup,
+    successor: bool,
+) -> Restarting {
+    let driver = driver_on(&ctx, &mut app, state, UNLISTED);
+    let script = ScriptedRestart::new();
+    app.restart_seam = script.seam(successor);
+    let calls = Rc::clone(&script.calls);
+    app.told_reader_starts = Some(Box::new(move |allowed| {
+        calls.borrow_mut().push(Call::ReaderStarts(allowed));
+    }));
+    Restarting {
+        ctx,
+        app,
+        script,
+        driver,
+        start: Instant::now(),
+    }
+}
+
+/// An app with no camera in the restart state, no tray.
+fn restarting() -> Restarting {
+    restarting_on(
+        themed(),
+        app(System::Macos),
+        DriverSetup::ApprovedNotVisible,
+        false,
+    )
+}
+
+/// The restart rig over a shown app whose loop runs and is kept while
+/// its reader count is unknown (a tray, quit allowed), in the restart
+/// state; the count's cell.
+///
+/// The rig's wait on the reader count proves a loop start only for a known
+/// count; an unknown count is also what the view reads before any start.
+/// The restart state ends the window's demand, and the keeper drops a
+/// start whose demand ended before it began, so this waits for the loop to
+/// run before the state is entered.
+fn restarting_alive() -> (Restarting, Arc<Mutex<ReaderCount>>) {
+    let run = reading_source(settings(), ReaderCount::Unknown, true);
+    wait_for_phase(&run.app, crate::keeper::Phase::Running);
+    let count = Arc::clone(&run.count);
+    let rig = restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, false);
+    (rig, count)
+}
+
+impl Restarting {
+    fn at(&self, ms: u64) -> Instant {
+        self.start + Duration::from_millis(ms)
+    }
+
+    /// A drawn pass at `ms`, shown and focused; the commands it sent.
+    fn drawn(&mut self, ms: u64) -> Vec<ViewportCommand> {
+        self.drawn_as(ms, Some(true), Some(true))
+    }
+
+    /// A drawn pass at `ms` with the window's visibility and focus as the
+    /// system reports them; the commands it sent.
+    fn drawn_as(
+        &mut self,
+        ms: u64,
+        visible: Option<bool>,
+        focused: Option<bool>,
+    ) -> Vec<ViewportCommand> {
+        let at = self.at(ms);
+        let app = &mut self.app;
+        let input = input_focused(visible, false, focused, Vec::new());
+        let mut output = self.ctx.run_ui(input, |ui| app.both_at(ui, at));
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .remove(&ViewportId::ROOT)
+            .map(|viewport| viewport.commands)
+            .unwrap_or_default()
+    }
+
+    /// A logic-only pass at `ms` with the window's visibility; the
+    /// commands it sent.
+    fn logic(&mut self, ms: u64, visible: Option<bool>) -> Vec<ViewportCommand> {
+        let at = self.at(ms);
+        let app = &mut self.app;
+        let output = self
+            .ctx
+            .run_logic(&input(visible, false, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            });
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Clicks the setup view's button named by `id`, the click's passes
+    /// at `ms`.
+    fn press(&mut self, id: &str, ms: u64) {
+        let at = self.at(ms);
+        let name = self.app.strings.label(id);
+        let app = &mut self.app;
+        let tree = frame(&self.ctx, Vec::new(), |ui| app.both_at(ui, at));
+        let node = tree.named(&name).unwrap_or_else(|| panic!("no {id}"));
+        let centre = bounds(node).center();
+        click(&self.ctx, centre, |ui| app.both_at(ui, at));
+    }
+
+    /// The step the main screen shows now.
+    fn step(&self) -> Option<SetupStep> {
+        self.app.setup()
+    }
+
+    /// Fires on a shown, focused drawn pass at `ms` (the premise of the
+    /// launch tests).
+    fn fire(&mut self, ms: u64) -> Vec<ViewportCommand> {
+        let sent = self.drawn(ms);
+        assert_eq!(self.script.launches(), 1, "the premise: fired");
+        assert_eq!(self.app.attempt, Attempt::Launching);
+        sent
+    }
+}
+
+const SCREEN_3: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::RestartGarim));
+const SCREEN_5: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::RestartFailed));
+const WAITING: Option<SetupStep> = Some(SetupStep::Checking);
+
+/// Waits until the keeper reports `phase`.
+fn wait_for_phase(app: &App, phase: crate::keeper::Phase) {
+    let seen = app.keeper.wait_for_view(|view| view.phase == phase, 100);
+    assert!(seen.is_some(), "the keeper never reached {phase:?}");
+}
+
+#[test]
+fn the_restart_is_requested_exactly_once() {
+    let mut rig = restarting();
+    for ms in (0..12_000).step_by(500) {
+        rig.drawn(ms);
+    }
+    assert_eq!(rig.script.launches(), 1);
+    assert_eq!(rig.script.releases(), 1);
+}
+
+#[test]
+fn restart_asks_while_hidden() {
+    let mut rig = restarting();
+    tray_on(&mut rig.app);
+    rig.script.front.set(Frontmost::Busy);
+    rig.logic(0, Some(true));
+    let close = rig
+        .ctx
+        .run_logic(&input(Some(true), true, Vec::new()), |ctx| {
+            rig.app.on_logic(ctx, rig.start);
+        });
+    drop(close);
+    assert!(rig.app.hidden);
+    rig.script.front.set(Frontmost::Clear);
+    for ms in [100, 1_000, 2_000] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.restart, Restart::Ask);
+    }
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn restart_asks_while_minimised() {
+    let mut rig = restarting();
+    for ms in [0, 1_000, 2_000] {
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.app.restart, Restart::Ask);
+        assert_eq!(rig.step(), SCREEN_3);
+    }
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn restart_asks_while_on_settings() {
+    let mut rig = restarting();
+    rig.app.set_screen(&rig.ctx, Screen::Settings);
+    for ms in [0, 1_000, 2_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask);
+    }
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn it_fires_on_a_later_pass_when_the_window_is_shown_again() {
+    let mut rig = restarting();
+    rig.logic(0, Some(false));
+    rig.logic(1_000, Some(false));
+    assert_eq!(rig.script.releases(), 0);
+    rig.drawn(2_000);
+    assert_eq!(rig.script.launches(), 1);
+}
+
+#[test]
+fn a_wait_for_the_loop_does_not_fire_after_the_window_is_hidden() {
+    let (mut rig, count) = restarting_alive();
+    rig.drawn(0);
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise: a loop runs");
+    // Hidden to the tray while the loop stops.
+    let close = rig
+        .ctx
+        .run_logic(&input(Some(true), true, Vec::new()), |ctx| {
+            rig.app
+                .on_logic(ctx, rig.start + Duration::from_millis(100));
+        });
+    drop(close);
+    assert!(rig.app.hidden);
+    *count.lock().expect("the count") = ReaderCount::Known(0);
+    wait_for_phase(&rig.app, crate::keeper::Phase::Idle);
+    for ms in [1_000, 2_000, 8_000] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.restart, Restart::Ask);
+    }
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn a_wait_for_the_loop_does_not_fire_with_system_settings_in_front() {
+    let (mut rig, count) = restarting_alive();
+    rig.drawn(0);
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise: a loop runs");
+    rig.script.front.set(Frontmost::Busy);
+    *count.lock().expect("the count") = ReaderCount::Known(0);
+    wait_for_phase(&rig.app, crate::keeper::Phase::Idle);
+    for ms in [1_000, 2_000, 8_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask);
+    }
+    assert_eq!(rig.script.releases(), 0);
+    // System Settings goes: it fires.
+    rig.script.front.set(Frontmost::Clear);
+    rig.drawn(9_000);
+    assert_eq!(rig.script.launches(), 1);
+}
+
+#[test]
+fn a_wait_is_dropped_when_the_camera_is_listed_and_a_later_loss_starts_afresh() {
+    let (mut rig, _count) = restarting_alive();
+    rig.drawn(0);
+    assert_eq!(rig.app.hold_since, Some(rig.at(0)));
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(1_000);
+    assert_eq!(rig.app.hold_since, None, "the state was left");
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(10_000);
+    assert_ne!(
+        rig.app.keeper.view().phase,
+        crate::keeper::Phase::Idle,
+        "the premise: the loop lives"
+    );
+    assert_eq!(rig.app.hold_since, Some(rig.at(10_000)));
+    assert_eq!(rig.app.restart, Restart::Hold, "not given up");
+    assert_eq!(rig.app.attempt, Attempt::None);
+}
+
+#[test]
+fn a_press_lasts_one_pass() {
+    let (mut rig, count) = restarting_alive();
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    assert_eq!(rig.step(), SCREEN_3);
+    // The press passes the guard of what is in front, and holds for the
+    // loop.
+    rig.press(RESTART_BUTTON, 100);
+    assert_eq!(rig.app.restart, Restart::Hold);
+    assert_eq!(rig.script.releases(), 0);
+    *count.lock().expect("the count") = ReaderCount::Known(0);
+    wait_for_phase(&rig.app, crate::keeper::Phase::Idle);
+    // The next passes are not pressed: System Settings in front asks.
+    for ms in [200, 1_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask);
+    }
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn the_frontmost_application_is_read_once_a_pass() {
+    let mut rig = restarting();
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, 500, 1_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.script.reads(), 1, "a drawn pass");
+        rig.logic(ms + 100, Some(true));
+        assert_eq!(rig.script.reads(), 2, "a logic-only pass");
+        rig.script.calls.borrow_mut().clear();
+    }
+    // A pass with a press reads once too.
+    rig.press(RESTART_BUTTON, 2_000);
+    let passes = 4; // the pass that finds the button, and the click's three
+    assert_eq!(rig.script.reads(), passes);
+    assert_eq!(rig.script.launches(), 1);
+}
+
+#[test]
+fn the_attempt_is_recorded_before_the_launch_call() {
+    let mut rig = restarting();
+    rig.script.panics.set(true);
+    let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rig.drawn(0)));
+    assert!(pass.is_err(), "the premise: the launch was called");
+    assert_eq!(rig.app.attempt, Attempt::Launching);
+    assert_eq!(rig.app.launch_deadline, Some(rig.at(0) + LAUNCH_DEADLINE));
+}
+
+#[test]
+fn the_first_pass_of_the_restart_state_tells_the_keeper_before_the_release() {
+    let mut rig = restarting_on(themed(), app(System::Macos), DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    tray_on(&mut rig.app);
+    rig.drawn(0);
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "the premise");
+    // The main view's start (no camera) is over: the keeper is idle.
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    rig.script.calls.borrow_mut().clear();
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    // The first pass ends the main view's demand and holds; the next fires.
+    rig.drawn(1_000);
+    rig.drawn(1_100);
+    let calls = rig.script.calls();
+    let told = calls.iter().position(|c| *c == Call::ReaderStarts(false));
+    let released = calls.iter().position(|c| *c == Call::Release);
+    assert!(told.is_some() && released.is_some(), "{calls:?}");
+    assert!(told < released, "{calls:?}");
+}
+
+#[test]
+fn the_keeper_never_sees_reader_starts_flip_within_a_pass() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    tray_on(&mut app);
+    let mut rig = restarting_on(ctx, app, DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.script.front.set(Frontmost::Busy);
+    let states = [
+        (DriverSetup::Approved, LISTED),
+        (DriverSetup::ApprovedNotVisible, UNLISTED),
+        (DriverSetup::ApprovedNotVisible, UNLISTED),
+        (DriverSetup::Approved, LISTED),
+        (DriverSetup::ApprovedNotVisible, UNLISTED),
+    ];
+    for (index, (state, listed)) in states.into_iter().enumerate() {
+        rig.driver.set(state, listed);
+        rig.script.calls.borrow_mut().push(Call::Pass);
+        rig.logic(index as u64 * 1_000, Some(false));
+        assert!(rig.app.keeper.wait_for_turn(GUARD));
+    }
+    let calls = rig.script.calls();
+    for pass in calls.split(|call| *call == Call::Pass) {
+        let told = pass
+            .iter()
+            .filter(|call| matches!(call, Call::ReaderStarts(_)))
+            .count();
+        assert!(told <= 1, "a flip within a pass: {calls:?}");
+    }
+    // A known reader in the state starts no loop.
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    for ms in [6_000, 7_000, 8_000] {
+        rig.logic(ms, Some(false));
+        assert!(rig.app.keeper.wait_for_turn(GUARD));
+    }
+    let view = rig.app.keeper.view();
+    assert_eq!(
+        view.readers,
+        ReaderCount::Known(1),
+        "the count was not seen"
+    );
+    assert_eq!(view.phase, crate::keeper::Phase::Idle);
+    assert_eq!(view.generation, 0);
+}
+
+#[test]
+fn in_the_restart_state_and_while_launching_the_keeper_allows_no_reader_start() {
+    let mut rig = restarting_on(themed(), app(System::Macos), DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    tray_on(&mut rig.app);
+    rig.drawn(0);
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "the ordinary rule");
+    rig.script.front.set(Frontmost::Busy);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(1_000);
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "the state");
+    // Left with no attempt: the ordinary rule again.
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(2_000);
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "left");
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.script.front.set(Frontmost::Clear);
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    // The first pass after the main view ends its demand and holds.
+    rig.drawn(2_500);
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "the state");
+    rig.fire(3_000);
+    for ms in [3_500, 4_000] {
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "launching");
+    }
+    // A failure with the lock retaken: the ordinary rule again.
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    rig.logic(4_500, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "failed");
+}
+
+#[test]
+fn the_hold_clock_starts_at_the_first_pass_of_the_restart_state() {
+    let (mut rig, _count) = restarting_alive();
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    // Ten seconds of a running loop before the state.
+    for ms in (0..=10_000).step_by(1_000) {
+        rig.drawn(ms);
+    }
+    assert_eq!(rig.app.hold_since, None);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(10_500);
+    assert_eq!(rig.app.hold_since, Some(rig.at(10_500)));
+    assert_eq!(rig.app.restart, Restart::Hold);
+    assert_eq!(rig.app.attempt, Attempt::None);
+}
+
+#[test]
+fn the_hold_clock_is_not_reset_by_passes_with_frontmost_unknown_or_busy() {
+    let (mut rig, _count) = restarting_alive();
+    rig.drawn(0);
+    assert_eq!(rig.app.restart, Restart::Hold);
+    for (ms, front) in [(2_000, Frontmost::Busy), (3_000, Frontmost::Unknown)] {
+        rig.script.front.set(front);
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "{front:?}");
+        assert_eq!(rig.app.hold_since, Some(rig.at(0)), "{front:?}");
+    }
+    rig.script.front.set(Frontmost::Clear);
+    assert_ne!(
+        rig.app.keeper.view().phase,
+        crate::keeper::Phase::Idle,
+        "the premise: the loop lives"
+    );
+    rig.drawn(5_001);
+    assert_eq!(rig.app.restart, Restart::GiveUp);
+}
+
+#[test]
+fn a_loop_that_does_not_stop_in_time_fails_the_attempt_without_a_launch() {
+    let (mut rig, _count) = restarting_alive();
+    rig.drawn(0);
+    rig.drawn(4_000);
+    assert_eq!(rig.app.restart, Restart::Hold);
+    assert_ne!(
+        rig.app.keeper.view().phase,
+        crate::keeper::Phase::Idle,
+        "the premise: the loop lives"
+    );
+    rig.drawn(5_001);
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.step(), SCREEN_5);
+    rig.drawn(6_000);
+    assert_eq!(rig.step(), SCREEN_5);
+    assert_eq!(rig.script.releases(), 0);
+    assert_eq!(rig.script.launches(), 0);
+}
+
+/// The restart rig on an app whose settings are saved to `path`.
+fn restarting_saved(path: &Path, state: DriverSetup) -> Restarting {
+    let app = saving(UserSettings::default(), Some(path.to_path_buf()));
+    let rig = restarting_on(themed(), app, state, false);
+    let listed = if state == DriverSetup::Approved {
+        LISTED
+    } else {
+        UNLISTED
+    };
+    rig.driver.set(state, listed);
+    rig
+}
+
+/// Records, inside the release, what the settings file holds then.
+fn file_at_release(rig: &Restarting, path: &Path) -> Rc<RefCell<Option<Option<UserSettings>>>> {
+    let seen: Rc<RefCell<Option<Option<UserSettings>>>> = Rc::default();
+    let (sink, path) = (Rc::clone(&seen), path.to_path_buf());
+    *rig.script.on_release.borrow_mut() = Some(Box::new(move || {
+        *sink.borrow_mut() = Some(written(&path));
+    }));
+    seen
+}
+
+#[test]
+fn settings_are_flushed_before_the_release_and_nothing_writes_after() {
+    let scratch = Scratch::new("restart-flush");
+    let path = scratch.file();
+    let mut rig = restarting_saved(&path, DriverSetup::Approved);
+    let record = tray_on(&mut rig.app);
+    rig.drawn(0);
+    // The main view's start (no camera) is over: the keeper is idle.
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    let first = styled(CoverStyle::Emoji);
+    rig.app.choose(first, rig.at(0));
+    let seen = file_at_release(&rig, &path);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    // The first pass after the main view flushes, ends its demand and
+    // holds; the next fires.
+    rig.drawn(50);
+    assert_eq!(rig.script.releases(), 0);
+    rig.fire(100);
+    assert_eq!(
+        *seen.borrow(),
+        Some(Some(first)),
+        "flushed before the release"
+    );
+    // After the release: a choice, its due time, the tray's items, a hide
+    // and the exit write nothing.
+    let second = styled(CoverStyle::Mosaic);
+    rig.app.choose(second, rig.at(200));
+    for event in [TrayEvent::Settings, TrayEvent::Open] {
+        record.borrow_mut().queued.push(event);
+    }
+    rig.logic(2_000, Some(false));
+    let close = rig
+        .ctx
+        .run_logic(&input(Some(false), true, Vec::new()), |ctx| {
+            rig.app
+                .on_logic(ctx, rig.start + Duration::from_millis(2_100));
+        });
+    drop(close);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert_eq!(written(&path), Some(first));
+}
+
+#[test]
+fn a_choice_made_after_the_first_flush_is_written_before_the_fire() {
+    let scratch = Scratch::new("restart-later-choice");
+    let path = scratch.file();
+    let mut rig = restarting_saved(&path, DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    let later = styled(CoverStyle::Emoji);
+    rig.app.choose(later, rig.at(100));
+    let seen = file_at_release(&rig, &path);
+    rig.script.front.set(Frontmost::Clear);
+    // Unsaved: the rule asks until the write has been made.
+    rig.drawn(200);
+    assert_eq!(rig.app.restart, Restart::Ask);
+    assert_eq!(rig.script.releases(), 0);
+    rig.drawn(700);
+    rig.drawn(800);
+    assert_eq!(rig.script.launches(), 1);
+    assert_eq!(*seen.borrow(), Some(Some(later)));
+}
+
+#[test]
+fn a_press_fires_with_an_unsaved_choice_and_writes_nothing_after_the_release() {
+    let scratch = Scratch::new("restart-press-unsaved");
+    let path = scratch.file();
+    block(&path);
+    let mut rig = restarting_saved(&path, DriverSetup::ApprovedNotVisible);
+    rig.app.choose(styled(CoverStyle::Emoji), rig.at(0));
+    rig.drawn(0);
+    rig.drawn(1_000);
+    assert_eq!(rig.app.restart, Restart::Ask, "the premise: unsaved");
+    rig.press(RESTART_BUTTON, 1_100);
+    assert_eq!(rig.script.launches(), 1);
+    unblock(&path);
+    rig.logic(3_000, Some(false));
+    eframe::App::on_exit(&mut rig.app, None);
+    assert_eq!(written(&path), None);
+}
+
+#[test]
+fn a_sealed_writer_keeps_what_it_owes_and_writes_it_when_the_seal_is_lifted() {
+    let scratch = Scratch::new("restart-sealed");
+    let path = scratch.file();
+    let mut rig = restarting_saved(&path, DriverSetup::ApprovedNotVisible);
+    rig.app.guide = GuideState::from(crate::settings::Guide::Pending);
+    rig.fire(0);
+    let chosen = styled(CoverStyle::Emoji);
+    rig.app.choose(chosen, rig.at(100));
+    // A reader seen while sealed: the guide's own write.
+    rig.app.guide.seen(Readers::Reading, Some(&path));
+    rig.logic(1_000, Some(false));
+    assert_eq!(written(&path), None, "written while sealed");
+    assert!(rig.app.saved.unsaved && rig.app.guide.owed);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    rig.logic(1_100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    rig.logic(1_200, Some(false));
+    assert_eq!(written(&path), Some(chosen), "the owed choice");
+    eframe::App::on_exit(&mut rig.app, None);
+    assert_eq!(
+        crate::settings::load_guide(&path),
+        crate::settings::Guide::Done
+    );
+}
+
+#[test]
+fn nothing_is_written_after_the_release_even_when_on_exit_flushes() {
+    let scratch = Scratch::new("restart-exit");
+    let path = scratch.file();
+    let mut rig = restarting_saved(&path, DriverSetup::ApprovedNotVisible);
+    rig.app.guide = GuideState::from(crate::settings::Guide::Pending);
+    rig.fire(0);
+    rig.app.choose(styled(CoverStyle::Emoji), rig.at(100));
+    rig.app.guide.seen(Readers::Reading, Some(&path));
+    eframe::App::on_exit(&mut rig.app, None);
+    assert_eq!(written(&path), None);
+    assert!(!path.exists());
+}
+
+#[test]
+fn the_lock_is_released_before_the_launch() {
+    let mut rig = restarting();
+    rig.fire(0);
+    let calls = rig.script.calls();
+    let released = calls.iter().position(|c| *c == Call::Release);
+    let launched = calls.iter().position(|c| matches!(c, Call::Launch { .. }));
+    assert!(released.is_some() && released < launched, "{calls:?}");
+    assert_eq!(rig.script.retakes(), 0, "{calls:?}");
+}
+
+#[test]
+fn a_failed_release_retakes_once_and_fails_the_attempt_or_quits() {
+    for (lock, quits) in [
+        (Retake::Taken, false),
+        (Retake::Held, true),
+        (Retake::Unavailable, true),
+    ] {
+        let mut rig = restarting();
+        rig.script.released.set(false);
+        rig.script.lock.set(lock);
+        let sent = rig.drawn(0);
+        assert_eq!(rig.script.releases(), 1, "{lock:?}");
+        assert_eq!(rig.script.retakes(), 1, "{lock:?}");
+        assert_eq!(rig.script.launches(), 0, "{lock:?}");
+        assert_eq!(rig.app.quitting, quits, "{lock:?}");
+        assert_eq!(sent.contains(&ViewportCommand::Close), quits, "{lock:?}");
+        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{lock:?}");
+        if !quits {
+            assert_eq!(rig.app.attempt, Attempt::Failed);
+            assert!(!rig.app.saved.sealed, "the seal is lifted");
+            rig.drawn(500);
+            assert_eq!(rig.step(), SCREEN_5);
+            assert_eq!(rig.script.retakes(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_reported_launch_with_the_lock_held_by_another_quits() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Held);
+    rig.script.answer(Launch::Launched);
+    let sent = rig.logic(200, Some(false));
+    assert_eq!(rig.script.retakes(), 1);
+    assert!(rig.app.quitting);
+    assert!(sent.contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn a_reported_launch_with_the_lock_free_keeps_the_lock_and_shows_the_failed_screen() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Launched);
+    rig.logic(200, Some(false));
+    assert_eq!(rig.script.retakes(), 1);
+    assert!(!rig.app.quitting);
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.step(), SCREEN_5);
+}
+
+#[test]
+fn the_lock_is_tried_once_per_attempt() {
+    for lock in [Retake::Taken, Retake::Held] {
+        let mut rig = restarting();
+        rig.fire(0);
+        rig.script.lock.set(lock);
+        rig.script.answer(Launch::Launched);
+        for ms in (100..12_000).step_by(700) {
+            rig.logic(ms, Some(false));
+        }
+        assert_eq!(rig.script.retakes(), 1, "{lock:?}");
+        assert_eq!(rig.script.launches(), 1, "{lock:?}");
+    }
+}
+
+#[test]
+fn a_refused_launch_with_the_lock_free_shows_the_failed_screen() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    rig.logic(50, Some(false));
+    assert_eq!(rig.script.retakes(), 1, "a refusal is not believed either");
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.step(), SCREEN_5);
+    assert!(!rig.app.quitting);
+}
+
+#[test]
+fn a_late_launch_tries_the_lock_at_the_deadline() {
+    let mut rig = restarting();
+    rig.fire(0);
+    let repaints = repaints(&rig.ctx);
+    for ms in [100, 1_000, 4_999] {
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.script.retakes(), 0, "before the deadline");
+        assert_eq!(rig.step(), WAITING);
+    }
+    assert!(asked(&repaints, REPAINT), "a pass is asked for");
+    rig.logic(5_000, Some(false));
+    assert_eq!(rig.script.retakes(), 1);
+    assert!(rig.app.quitting, "held: another Garim runs");
+}
+
+#[test]
+fn a_success_after_the_deadline_changes_nothing_and_launches_nothing() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Taken);
+    rig.logic(5_000, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    rig.script.answer(Launch::Launched);
+    for ms in [5_100, 6_000, 20_000] {
+        rig.drawn(ms);
+    }
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.script.retakes(), 1);
+    assert_eq!(rig.script.launches(), 1);
+    assert!(!rig.app.quitting);
+    assert_eq!(rig.step(), SCREEN_5);
+}
+
+#[test]
+fn a_failed_launch_does_not_retry_by_itself_nor_on_a_press() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    for ms in [100, 1_000, 10_000, 60_000] {
+        rig.drawn(ms);
+    }
+    assert_eq!(rig.script.launches(), 1);
+    // The rule run as a press would run it.
+    let ctx = rig.ctx.clone();
+    rig.app.press_restart(&ctx, rig.at(61_000));
+    assert_eq!(rig.script.launches(), 1);
+    // Screen 5's button quits.
+    rig.press(QUIT_GARIM, 62_000);
+    assert!(rig.app.quitting);
+    assert_eq!(rig.script.launches(), 1);
+    assert_eq!(rig.script.releases(), 1);
+}
+
+#[test]
+fn a_lock_unavailable_at_the_try_quits() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Unavailable);
+    rig.script.answer(Launch::Launched);
+    let sent = rig.logic(100, Some(false));
+    assert!(rig.app.quitting);
+    assert!(sent.contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn the_old_window_is_hidden_at_the_launch_and_shown_again_on_a_failure() {
+    for focused in [Some(true), Some(false)] {
+        let mut rig = restarting();
+        let sent = rig.drawn_as(0, Some(true), focused);
+        assert_eq!(rig.script.launches(), 1, "{focused:?}");
+        assert!(
+            sent.contains(&ViewportCommand::Visible(false)),
+            "{focused:?}"
+        );
+        assert!(!sent.contains(&ViewportCommand::Close), "{focused:?}");
+        let front = focused == Some(true);
+        assert!(rig.script.calls().contains(&Call::Launch { front }));
+        assert!(!rig.app.hidden, "not the tray's hiding");
+        rig.script.lock.set(Retake::Taken);
+        rig.script.answer(Launch::Refused);
+        let sent = rig.logic(100, Some(false));
+        assert!(
+            sent.contains(&ViewportCommand::Visible(true)),
+            "{focused:?}"
+        );
+        assert_eq!(sent.contains(&ViewportCommand::Focus), front, "{focused:?}");
+    }
+}
+
+#[test]
+fn while_launching_tray_open_settings_help_and_reopen_do_nothing_and_quit_quits() {
+    let mut rig = restarting();
+    let record = tray_on(&mut rig.app);
+    let reopen = opened_again_on(&mut rig.app);
+    rig.fire(0);
+    for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+        record.borrow_mut().queued.push(event);
+        let sent = rig.logic(100, Some(false));
+        assert!(!brought_forward(&sent), "{event:?}");
+        assert!(!sent.contains(&ViewportCommand::Visible(true)), "{event:?}");
+        assert_eq!(rig.app.screen, Screen::Main, "{event:?}");
+    }
+    reopen.send(()).expect("the notice");
+    let sent = rig.logic(200, Some(false));
+    assert!(!sent.contains(&ViewportCommand::Visible(true)));
+    assert_eq!(rig.app.attempt, Attempt::Launching);
+    record.borrow_mut().queued.push(TrayEvent::Quit);
+    let sent = rig.logic(300, Some(false));
+    assert!(rig.app.quitting);
+    assert!(sent.contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn while_launching_no_loop_is_asked_for_even_if_the_camera_is_listed() {
+    let ctx = themed();
+    let (app, starts) = counted(System::Macos);
+    let mut rig = restarting_on(ctx, app, DriverSetup::ApprovedNotVisible, false);
+    rig.fire(0);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    for ms in [100, 200, 1_000, 2_000] {
+        rig.drawn(ms);
+        assert!(!rig.app.wanted(Some(true)));
+        assert!(rig.app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_result_is_acted_on_after_the_state_left_and_a_failure_then_shows_the_main_view() {
+    let ctx = themed();
+    let (app, starts) = counted(System::Macos);
+    let mut rig = restarting_on(ctx, app, DriverSetup::ApprovedNotVisible, false);
+    rig.fire(0);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(100);
+    assert_eq!(rig.step(), None, "the state was left");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    rig.drawn(200);
+    assert_eq!(rig.script.retakes(), 1);
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.step(), None, "the main view, not screen 5");
+    rig.drawn(300);
+    assert!(rig.app.wanted(Some(true)));
+    assert_eq!(settle(&rig.app, &starts, 1), 1, "the main view's start");
+}
+
+/// A successor sees screen 4 and never restarts, whatever the facts.
+#[test]
+fn a_successor_shows_still_missing_and_launches_nothing() {
+    let mut rig = restarting_on(
+        themed(),
+        app(System::Macos),
+        DriverSetup::ApprovedNotVisible,
+        true,
+    );
+    for ms in [0, 1_000, 2_000] {
+        rig.drawn(ms);
+        assert_eq!(
+            rig.step(),
+            Some(SetupStep::Driver(DriverStep::StillMissing))
+        );
+    }
+    assert_eq!(rig.script.reads(), 0, "nothing in front is asked");
+    assert_eq!(rig.script.releases(), 0);
+    rig.press(QUIT_GARIM, 3_000);
+    assert!(rig.app.quitting);
+}
+
+impl Restarting {
+    /// Clicks the setup view's button named by `id`, every pass at `ms`;
+    /// the viewport commands of the click's last pass, the one that takes
+    /// the press.
+    fn press_sent(&mut self, id: &str, ms: u64) -> Vec<ViewportCommand> {
+        let at = self.at(ms);
+        let name = self.app.strings.label(id);
+        let app = &mut self.app;
+        let tree = frame(&self.ctx, Vec::new(), |ui| app.both_at(ui, at));
+        let node = tree.named(&name).unwrap_or_else(|| panic!("no {id}"));
+        let centre = bounds(node).center();
+        let button = |pressed| Event::PointerButton {
+            pos: centre,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut sent = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(centre)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            let input = input_focused(Some(true), false, Some(true), events);
+            let mut output = self.ctx.run_ui(input, |ui| app.both_at(ui, at));
+            output.textures_delta.clear();
+            sent = output
+                .viewport_output
+                .remove(&ViewportId::ROOT)
+                .map(|viewport| viewport.commands)
+                .unwrap_or_default();
+        }
+        sent
+    }
+}
+
+/// The restart rig over a shown app whose loop runs for one known reader
+/// (a tray; the tray's Quit is refused), in `state`; a successor's seam
+/// when `successor`.
+fn restarting_read(successor: bool) -> Restarting {
+    let run = reading();
+    restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, successor)
+}
+
+#[test]
+fn a_press_while_quit_is_refused_shows_the_refusal_dialog() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    assert_eq!(rig.step(), SCREEN_3, "the premise: a reader, quit refused");
+    rig.press(RESTART_BUTTON, 100);
+    assert!(rig.app.refusal.is_some(), "the refusal dialog");
+    assert_eq!(rig.app.attempt, Attempt::None);
+    assert_eq!(rig.script.releases(), 0);
+    assert_eq!(rig.script.launches(), 0);
+}
+
+/// A demand the window made on the pass before (its lease stands until
+/// the keeper's next look) could still start a loop after the release:
+/// the first restart pass after a pass that asked for a loop holds.
+#[test]
+fn a_window_that_asked_for_a_loop_on_the_previous_pass_does_not_fire_on_the_first_restart_pass() {
+    let mut rig = restarting_on(themed(), app(System::Macos), DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(0);
+    // The main view's start (no camera) has failed: the keeper reads idle
+    // while the window's demand still stands.
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(rig.app.keeper.view().phase, crate::keeper::Phase::Idle);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(100);
+    assert_eq!(rig.app.restart, Restart::Hold);
+    assert_eq!(rig.script.releases(), 0);
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    rig.drawn(200);
+    assert_eq!(rig.script.launches(), 1, "the next pass fires");
+}
+
+#[test]
+fn a_refused_launch_with_the_lock_held_quits() {
+    let mut rig = restarting();
+    rig.fire(0);
+    rig.script.lock.set(Retake::Held);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(50, Some(false));
+    assert_eq!(rig.script.retakes(), 1);
+    assert!(rig.app.quitting);
+    assert!(sent.contains(&ViewportCommand::Close));
+    assert_ne!(rig.step(), SCREEN_5);
+    assert!(
+        rig.app.saved.sealed,
+        "the seal stays: another Garim owns the file"
+    );
+}
+
+#[test]
+fn an_answer_given_inside_the_launch_call_is_acted_on() {
+    // The automatic path: acted on by the next pass.
+    let mut rig = restarting();
+    rig.script.answers_inside.set(Some(Launch::Refused));
+    rig.script.lock.set(Retake::Taken);
+    rig.fire(0);
+    let sent = rig.logic(50, Some(false));
+    assert_eq!(rig.script.retakes(), 1);
+    assert_eq!(rig.step(), SCREEN_5);
+    assert!(sent.contains(&ViewportCommand::Visible(true)));
+    // The press path: acted on within the same pass.
+    let mut rig = restarting();
+    rig.script.front.set(Frontmost::Busy);
+    rig.script.answers_inside.set(Some(Launch::Refused));
+    rig.script.lock.set(Retake::Taken);
+    rig.drawn(0);
+    let sent = rig.press_sent(RESTART_BUTTON, 100);
+    let hidden = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(false));
+    let shown = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    assert!(hidden.is_some() && hidden < shown, "{sent:?}");
+    assert_eq!(rig.script.retakes(), 1);
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.step(), SCREEN_5);
+    assert!(!rig.app.hidden);
+    assert!(!rig.app.saved.sealed && !rig.app.guide.sealed);
+}
+
+/// A tray whose icon is present until its next refresh, when it leaves;
+/// `present` is read live.
+struct LeavingTray {
+    present: Rc<Cell<bool>>,
+    leaves: Rc<Cell<bool>>,
+}
+
+impl TrayHandle for LeavingTray {
+    fn show(&mut self, _: &Shown) -> bool {
+        true
+    }
+
+    fn events(&mut self) -> Vec<TrayEvent> {
+        Vec::new()
+    }
+
+    fn presence(&self) -> TrayPresence {
+        if self.present.get() {
+            TrayPresence::Present
+        } else {
+            TrayPresence::Absent
+        }
+    }
+
+    fn refresh(&mut self) {
+        if self.leaves.get() {
+            self.present.set(false);
+        }
+    }
+}
+
+/// Outside the restart state the keeper is told about reader starts by
+/// the pass's facts only, after the tray's refresh: a tray that leaves in
+/// a pass gives one call, never a "yes" before it.
+#[test]
+fn a_tray_that_leaves_in_a_pass_outside_the_restart_state_flips_nothing() {
+    let mut rig = restarting_on(themed(), app(System::Macos), DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    let (present, leaves) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
+    let tray = LeavingTray {
+        present: Rc::clone(&present),
+        leaves: Rc::clone(&leaves),
+    };
+    rig.app.tray = Some(TrayState::new(Box::new(tray)));
+    rig.logic(0, Some(false));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    present.set(false);
+    rig.logic(1_000, Some(false));
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    // Present again until this pass's refresh, which finds it gone.
+    present.set(true);
+    leaves.set(true);
+    rig.script.calls.borrow_mut().clear();
+    rig.logic(2_000, Some(false));
+    let calls = rig.script.calls();
+    assert!(
+        !calls.contains(&Call::ReaderStarts(true)),
+        "a yes before the refresh: {calls:?}"
+    );
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+}
+
+#[test]
+fn with_no_settings_path_an_unsaved_choice_does_not_hold_the_restart() {
+    let mut rig = restarting();
+    assert!(rig.app.saved.path.is_none(), "the premise");
+    rig.app.choose(styled(CoverStyle::Emoji), rig.at(0));
+    rig.drawn(1_000);
+    assert_eq!(rig.script.launches(), 1);
+}
+
+#[test]
+fn a_failure_after_a_close_request_shows_a_window_that_draws() {
+    let mut rig = restarting();
+    tray_on(&mut rig.app);
+    rig.fire(0);
+    let close = rig
+        .ctx
+        .run_logic(&input(Some(false), true, Vec::new()), |ctx| {
+            rig.app
+                .on_logic(ctx, rig.start + Duration::from_millis(100));
+        });
+    drop(close);
+    assert!(rig.app.hidden, "the premise: the close hid the window");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(200, Some(false));
+    assert!(sent.contains(&ViewportCommand::Visible(true)));
+    assert!(!rig.app.hidden);
+    let at = rig.at(300);
+    let app = &mut rig.app;
+    let tree = frame(&rig.ctx, Vec::new(), |ui| app.both_at(ui, at));
+    let title = app.strings.label(RESTART_GARIM_TITLE);
+    assert!(tree.texts().contains(&title), "screen 5 is drawn");
+}
+
+/// "가림 종료" on screens 4 and 5 is the tray's Quit: refused while an
+/// application reads Garim Camera, with the refusal dialog.
+#[test]
+fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
+    for successor in [true, false] {
+        let mut rig = restarting_read(successor);
+        if !successor {
+            rig.app.attempt = Attempt::Failed;
+        }
+        rig.drawn(0);
+        let expected = if successor {
+            DriverStep::StillMissing
+        } else {
+            DriverStep::RestartFailed
+        };
+        assert_eq!(rig.step(), Some(SetupStep::Driver(expected)));
+        rig.press(QUIT_GARIM, 100);
+        assert!(!rig.app.quitting, "{expected:?}");
+        assert!(rig.app.refusal.is_some(), "{expected:?}");
+    }
+}
+
+/// Nothing is pressed under the refused Quit's dialog on screens 4 and 5.
+#[test]
+fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
+    for successor in [true, false] {
+        let mut rig = restarting_on(
+            themed(),
+            app(System::Macos),
+            DriverSetup::ApprovedNotVisible,
+            successor,
+        );
+        if !successor {
+            rig.app.attempt = Attempt::Failed;
+        }
+        let at = centre_of(&rig.ctx, &mut rig.app, QUIT_GARIM);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let app = &mut rig.app;
+        frame(&rig.ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+        frame(&rig.ctx, vec![button(true)], |ui| app.both(ui));
+        app.refusal = Some(Refusal {
+            text: String::new(),
+            focus_pending: true,
+        });
+        frame(&rig.ctx, vec![button(false)], |ui| app.both(ui));
+        assert!(!rig.app.quitting, "successor {successor}");
+    }
 }

@@ -54,6 +54,8 @@ fn main() -> ExitCode {
     // the program starts again from the top with a corrected environment,
     // so nothing that must happen once per start may come before it.
     let environment = garim_app::platform::settle_start_environment();
+    // The lock step is inside `run`; nothing before it may touch AppKit or
+    // Launch Services (see `take_instance_lock`).
     garim_app::start::run(
         std::env::args_os().skip(1),
         cfg!(debug_assertions),
@@ -77,6 +79,12 @@ fn main() -> ExitCode {
 /// (`instance`); when the running Garim keeps it, the start ends
 /// there. Called only by a window start or a start by a camera reader,
 /// after the Linux restart, so the first process image never holds it.
+///
+/// Nothing before this step may touch AppKit or Launch Services: macOS
+/// counts a started Garim as launched only at a step after this one, so a
+/// Garim that restarts itself hears that its successor started only once
+/// the successor has tried the lock, and then reads whether a successor
+/// lives from the lock being held (a source-order test in this file).
 fn take_instance_lock(
     start: Start,
 ) -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
@@ -104,10 +112,14 @@ fn take_instance_lock(
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
+    lock: garim_app::instance::SharedLock,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
+    // Read here, after the lock step: nothing before it may touch AppKit
+    // or Launch Services (see `take_instance_lock`).
+    let marker = garim_app::platform::restart_marker();
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -135,6 +147,10 @@ fn open_window(
         // Decodes the compiled-in keys and nothing else: no client, no
         // connection; About draws the row when the keys decode (ADR-0026).
         updates: garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),
+        // The window releases and retakes the lock through it when Garim
+        // restarts itself.
+        restart: garim_app::window::RestartSeam::of(lock, marker),
+        event_loop_hook: garim_app::platform::event_loop_hook(marker),
         source: Box::new(source),
         user,
         camera,
@@ -338,6 +354,36 @@ mod tests {
         }
     }
 
+    /// The window is given the lock it releases and retakes when Garim
+    /// restarts itself, in its parts, through the restart seam; the marker
+    /// and the event-loop hook are read inside `open_window`, after the
+    /// lock step. Nothing else in the build would notice a lock bound and
+    /// dropped instead.
+    #[test]
+    fn the_window_is_given_the_lock_through_the_restart_seam() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for expected in [
+                "lock:garim_app::instance::SharedLock,",
+                "letmarker=garim_app::platform::restart_marker();",
+                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
+            ] {
+                assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
+            }
+            let read = body.find("letmarker=").unwrap();
+            let given = body
+                .find("restart:garim_app::window::RestartSeam::of(")
+                .unwrap();
+            assert!(read < given, "{ending:?}");
+            assert_eq!(file.matches("restart_marker()").count(), 1, "{ending:?}");
+            assert_eq!(file.matches("event_loop_hook(").count(), 1, "{ending:?}");
+        }
+    }
+
     /// `text` with every line ending made `ending`, whatever the checkout
     /// gave it (LF, or CRLF on a Windows checkout).
     fn with_ending(text: &str, ending: &str) -> String {
@@ -430,6 +476,107 @@ mod tests {
                 .count();
             assert_eq!(asks, 1, "the ask outside `take_instance_lock`");
         }
+    }
+
+    /// Why nothing new may come before the lock step.
+    const BEFORE_THE_LOCK: &str = "nothing before the one-instance lock step may touch AppKit or \
+        Launch Services: macOS counts a started Garim as launched only at a step after the lock \
+        step, and a Garim that restarts itself tells a living successor by the lock being held";
+
+    /// The non-comment lines of main.rs outside tests, trimmed, from the
+    /// line that starts with `first` up to (not including) the first line
+    /// after it that contains `end`; LF-normalised, read by lines.
+    fn lines_before(first: &str, end: &str) -> Vec<String> {
+        let text = include_str!("main.rs").replace("\r\n", "\n");
+        let product: Vec<&str> = text
+            .lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect();
+        let Some(start) = product.iter().position(|l| l.starts_with(first)) else {
+            panic!("main.rs has no line starting with `{first}`");
+        };
+        let Some(length) = product[start + 1..].iter().position(|l| l.contains(end)) else {
+            panic!("no `{end}` after `{first}`");
+        };
+        product[start..=start + length]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every line in `lines` is one of `allowed`.
+    fn assert_only(lines: &[String], allowed: &[&str], place: &str) {
+        for line in lines {
+            assert!(
+                allowed.contains(&line.as_str()),
+                "`{line}` in {place}: {BEFORE_THE_LOCK}"
+            );
+        }
+    }
+
+    /// `main` up to its call of `start::run` (inside which the lock step
+    /// is taken) holds only the statements it holds today.
+    #[test]
+    fn main_does_only_its_known_steps_before_the_lock_step() {
+        let lines = lines_before("fn main()", "garim_app::start::run(");
+        let allowed = [
+            "fn main() -> ExitCode {",
+            "unsafe {",
+            "std::env::set_var(\"ORT_DISABLE_TELEMETRY\", \"1\");",
+            "std::env::set_var(\"ORT_RUNNING_UNIT_TESTS\", \"1\");",
+            "}",
+            "let hardened = garim_app::harden::harden();",
+            "if garim_app::start::parse(std::env::args_os().skip(1), false)",
+            "!= Ok(garim_app::start::Mode::ByCamera)",
+            "{",
+            "garim_app::platform::attach_parent_console();",
+            "garim_app::start::logging();",
+            "garim_app::start::report(&hardened);",
+            "let environment = garim_app::platform::settle_start_environment();",
+        ];
+        assert_only(&lines, &allowed, "`main` before the lock step");
+    }
+
+    /// `take_instance_lock` up to `instance::acquire(` holds only the
+    /// feed check, the ask of a window start, and the settings path.
+    #[test]
+    fn the_lock_step_does_only_its_known_steps_before_the_lock() {
+        let lines = lines_before("fn take_instance_lock(", "instance::acquire(");
+        let allowed = [
+            "fn take_instance_lock(",
+            "start: Start,",
+            ") -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {",
+            "if !garim_vcam::may_feed() {",
+            "return Err(garim_app::instance::Refusal::BelowMedium);",
+            "}",
+            "if start == Start::Window {",
+            "garim_app::platform::ask_running_instance_to_show();",
+            "use garim_app::instance;",
+            "let settings = garim_app::settings::default_path();",
+            "let dir = settings.as_deref().and_then(std::path::Path::parent);",
+        ];
+        assert_only(&lines, &allowed, "`take_instance_lock` before the lock");
+    }
+
+    /// eframe's winit and the direct line `garim-app` names for its macOS
+    /// event-loop option must stay one crate: two would give the option to
+    /// an event loop eframe never builds.
+    #[test]
+    fn the_lock_holds_one_winit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let entries = text
+            .lines()
+            .filter(|line| *line == "name = \"winit\"")
+            .count();
+        assert_eq!(
+            entries, 1,
+            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct line must stay one crate"
+        );
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
