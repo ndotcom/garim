@@ -34,7 +34,7 @@ use garim_core::{Stage, StageError};
 use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
-use crate::instance::{InstanceLock, Refusal};
+use crate::instance::{InstanceLock, Refusal, SharedLock};
 use crate::pipeline::{landmark_factory, yunet_factory};
 use crate::platform::{Settled, StartEnvironment};
 
@@ -293,7 +293,7 @@ pub fn run(
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
-    open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
+    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -366,11 +366,14 @@ fn by_camera(lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>) -> ExitC
 }
 
 /// Takes the one-instance lock and opens the window while holding it; the
-/// window does not open without the lock.
+/// window does not open without the lock. The window is given a second
+/// handle to the same lock (to release it for a successor and retake it);
+/// this function keeps its own until `open_window` has returned, so the
+/// lock outlives the window on every path, a failed window's included.
 fn open_locked(
     settled: &Settled,
     paths: Option<Paths>,
-    open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
+    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -394,7 +397,8 @@ fn open_locked(
             return ExitCode::FAILURE;
         }
     };
-    let code = open_window(settled, paths);
+    let instance = SharedLock::new(std::cell::RefCell::new(instance));
+    let code = open_window(settled, paths, SharedLock::clone(&instance));
     drop(instance);
     code
 }
@@ -694,7 +698,7 @@ mod tests {
     ) -> Ran {
         let mut opened = None;
         let mut messages = Vec::new();
-        let opener = |settled: &Settled, paths: Option<Paths>| {
+        let opener = |settled: &Settled, paths: Option<Paths>, _: SharedLock| {
             assert!(opened.is_none(), "the opener runs at most once");
             opened = Some((settled.clone(), paths));
             ExitCode::from(OPENED)
@@ -744,7 +748,7 @@ mod tests {
         );
         let scratch = Scratch::new("idle");
         let idle = |code: u8| {
-            let opener = |_: &Settled, _| ExitCode::from(code);
+            let opener = |_: &Settled, _, _| ExitCode::from(code);
             let lock = a_lock(&scratch);
             run(
                 args(&[]),
@@ -884,7 +888,7 @@ mod tests {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
         let failed = StartEnvironment::Failed(Failure::Exec);
         for environment in [&NO_DISPLAY, &failed] {
-            let opener = |_: &Settled, _| ExitCode::SUCCESS;
+            let opener = |_: &Settled, _, _| ExitCode::SUCCESS;
             let lock = |_| Err(Refusal::Held);
             let code = run(
                 args(&[]),
@@ -1295,6 +1299,50 @@ mod tests {
         }
     }
 
+    /// Nothing before the one-instance lock step may touch AppKit or
+    /// Launch Services: macOS counts a started Garim as launched only at
+    /// a step after the lock step, and a Garim that restarts itself tells
+    /// a living successor by the lock being held. So `run`, up to its call
+    /// of `open_locked(`, names nothing of `platform` but the two types
+    /// this file imports from it, and the import names only those.
+    #[test]
+    fn run_reaches_the_lock_step_without_a_system_call() {
+        let text = include_str!("start.rs").replace("\r\n", "\n");
+        let product: Vec<&str> = text
+            .lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect();
+        let imports: Vec<&&str> = product
+            .iter()
+            .filter(|line| line.starts_with("use crate::platform"))
+            .collect();
+        assert_eq!(
+            imports,
+            [&"use crate::platform::{Settled, StartEnvironment};"],
+            "a new name from `platform` in start.rs"
+        );
+        let Some(start) = product.iter().position(|l| l.starts_with("pub fn run(")) else {
+            panic!("start.rs has no line starting with `pub fn run(`");
+        };
+        let Some(length) = product[start..]
+            .iter()
+            .position(|l| l.contains("open_locked("))
+        else {
+            panic!("`run` has no call of `open_locked(`");
+        };
+        for line in &product[start..start + length] {
+            let code = line.trim();
+            if code.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !code.contains("platform::"),
+                "`{code}` in `run` before the lock step: nothing before the one-instance lock \
+                 step may touch AppKit or Launch Services"
+            );
+        }
+    }
+
     /// ADR-0021, "Who may feed": a start whose lock answers
     /// [`Refusal::BelowMedium`] ends with exit 1 and no window. This test
     /// proves what a start does with the refusal; its other half,
@@ -1343,7 +1391,7 @@ mod tests {
         let dir = scratch.dir();
         let (_, settled) = settled();
         let mut second = None;
-        let opener = |_: &Settled, _| {
+        let opener = |_: &Settled, _, _| {
             second = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
             ExitCode::from(OPENED)
         };
@@ -1359,6 +1407,67 @@ mod tests {
         assert_eq!(code, ExitCode::from(OPENED));
         assert_eq!(second, Some(Some(Refusal::Held)));
         assert!(instance::acquire(Some(&dir), 1, &mut || {}).is_ok());
+    }
+
+    /// The window releases and retakes the lock through the handle it is
+    /// given, so that handle must be the one `run` took, held while the
+    /// opener runs.
+    #[test]
+    fn the_window_opener_is_given_the_lock() {
+        let scratch = Scratch::new("given");
+        let dir = scratch.dir();
+        let (_, settled) = settled();
+        let mut seen = None;
+        let opener = |_: &Settled, _, lock: SharedLock| {
+            let held_by_other = instance::acquire(Some(&dir), 1, &mut || {}).err();
+            // Released through the handle given, another handle takes it:
+            // the handle is the one that holds the lock.
+            let released = lock.borrow_mut().release().is_ok();
+            let free = instance::acquire(Some(&dir), 1, &mut || {}).is_ok();
+            seen = Some((held_by_other, released, free));
+            ExitCode::from(OPENED)
+        };
+        let code = run(
+            args(&[]),
+            true,
+            &done(),
+            &settled,
+            opener,
+            a_lock(&scratch),
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(OPENED));
+        assert_eq!(seen, Some((Some(Refusal::Held), true, true)));
+    }
+
+    /// Whatever the opener returns, the lock outlives it: the opener's
+    /// clone is dropped when it returns, `run`'s own handle only after.
+    #[test]
+    fn the_lock_is_held_until_the_window_opener_has_returned() {
+        for returned in [ExitCode::from(OPENED), ExitCode::FAILURE] {
+            let scratch = Scratch::new("held-until-returned");
+            let dir = scratch.dir();
+            let (_, settled) = settled();
+            let mut during = None;
+            let opener = |_: &Settled, _, lock: SharedLock| {
+                drop(lock);
+                during = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
+                returned
+            };
+            let code = run(
+                args(&[]),
+                true,
+                &done(),
+                &settled,
+                opener,
+                a_lock(&scratch),
+                &mut Vec::new(),
+            );
+            assert_eq!(code, returned);
+            assert_eq!(during, Some(Some(Refusal::Held)), "{returned:?}");
+            let after = instance::acquire(Some(&dir), 1, &mut || {});
+            assert!(after.is_ok(), "{returned:?}: {after:?}");
+        }
     }
 
     // The library names below are built from `updater::QUIET_LOG_TARGETS`
