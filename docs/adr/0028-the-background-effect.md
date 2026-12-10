@@ -262,12 +262,11 @@ a matte of its own.
   (item 4) and the window says why. The face models' faults keep the
   neutral frame, and so does an error of the compositor (it is a cover
   `Err`).
-- A fault is a run that returns an error or a run that has not answered
-  within one second (the two cases the maintainer was asked about). A
-  PANIC on the matte thread is not among them: it is caught at the
-  thread's boundary and, as `engineering.md` says of a panic in
-  inference, sends the neutral frame, until the maintainer decides
-  otherwise; it counts as a failure of the stage. The loop reads no clock, so the second is one second of
+- A fault is a run that returns an error, a run that has not answered
+  within one second, or a panic on the matte thread, caught at the
+  thread's boundary (the first two by the maintainer's "전부 응"; the
+  panic by their answer of the same day, asked separately: "그림만",
+  below). Each counts as a failure of the stage. The loop reads no clock, so the second is one second of
   capture time: the run is declared hung when the inference thread posts
   a frame captured at least `HOLD_BOUND` (one second,
   `crates/garim-app/src/pipeline/mod.rs`) after the frame under the run.
@@ -275,8 +274,7 @@ a matte of its own.
   bound of item 3 a hung run already leaves every frame after the next
   without a matte; the declaration changes the status line.
 - The stage's fault rule is the landmark stage's: three counted failures
-  close it (`GIVE_UP_AFTER`); every run error and every panic counts
-  (a panic also sends the neutral frame, above);
+  close it (`GIVE_UP_AFTER`); every run error and every panic counts;
   the count is forgiven after 30 seconds of capture time and 10 good
   runs, applied at the next failure; an error that cannot be retried (a
   model that cannot be loaded) closes it at once. A run declared hung
@@ -480,10 +478,11 @@ never the raw frame."
   decision, to be reviewed by the maintainer with ADR-0028)."
 - `Neutral`, after "a failed model run is, and sends the neutral frame
   (maintainer, 2026-12-05).": "A fault of the background model alone (an
-  error, or no answer within one second of capture time) is not
+  error, no answer within one second of capture time, or a panic of its
+  own thread) is not
   an `Err` on the hot path in this sense: the frame is drawn as having no
-  matte and the window says why (maintainer, 2026-12-11: "전부 응";
-  ADR-0028)."
+  matte and the window says why (maintainer, 2026-12-11: "전부 응"; for the panic,
+  the same day: "그림만"; ADR-0028)."
 - The late-frame paragraph, after "a late frame composed under the plan
   made for that same frame.": "A matte is not part of the plan: a late
   frame uses the newest matte within the bound counted from its own
@@ -496,6 +495,12 @@ never the raw frame."
   buffers (camera pictures downscaled to 256x144): bounded, zeroed when
   the effect is switched off and on a new capture generation, freed with
   the loop, never logged, written or compared."
+
+**`engineering.md`, "Design", with the pipeline's slice.** After "a panic
+in inference is caught at the thread boundary and becomes a transition to
+`Neutral`": "; a panic of the background model's own thread is caught
+there too and is a fault of that model: the frame is drawn as having no
+matte (ADR-0028; maintainer, 2026-12-11)".
 
 **`rust.md`, concurrency, with the pipeline's slice.** After "one output
 thread,": "and one matte thread, started with the loop and fed by the
@@ -591,6 +596,11 @@ unavailable.
   treated as "아직 못 땄을 때" with the reason shown in the window, instead
   of the neutral frame: "전부 응". Items 3,
   6 and 5.
+- 2026-12-11, asked, for a panic of the background thread, "다른 고장처럼
+  '전체 흐림 / 그림만'으로 맞출까요? 답이 없으시면 지금대로 중립 화면으로
+  갑니다.": "2. 그림만". Read as the phrase asked: a panic is treated as
+  the other faults (흐림: the whole frame blurred; 이미지: the picture
+  alone). Item 5.
 - 2026-12-11, asked whether 0.1.0 ships with the background feature or
   as it is with the feature beside it: "배경기능, KF94 마스크 모델링도
   포함". For this ADR: 0.1.0 includes the background effect. The rest of
@@ -694,7 +704,7 @@ laptop, Windows or Linux.
   `a_frame_drawn_without_a_matte_is_never_kept`;
   `a_no_matte_live_frame_stops_a_stand_on_an_older_kept_frame`;
   `a_kept_frame_from_another_background_setting_is_dropped`;
-  `a_matte_thread_panic_sends_the_neutral_frame_and_counts_as_a_failure`;
+  `a_matte_thread_panic_is_a_segmenter_fault`;
   `a_hung_matte_run_is_declared_at_the_bound_and_a_stop_returns`;
   `a_hung_run_that_returns_reopens_the_stage`;
   `the_strip_says_show_as_is_from_the_first_bare_frame`;
