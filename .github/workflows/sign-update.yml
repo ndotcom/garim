@@ -1,0 +1,253 @@
+# Signs Garim's update manifest for a tag whose draft release already holds
+# the signed, notarised update file (ADR-0029, section 4). Started by hand,
+# on the tag's ref, only on the maintainer's word for that release:
+#   gh workflow run sign-update.yml --ref v<x.y.z> -f zip_sha256=<hex>
+# Three jobs, so the update key and a token that may write are never in
+# one job:
+#   check   no key; refuses unless the run is on a tag that is
+#           v<workspace version>, exactly one release carries the tag, it
+#           is a draft without garim-update.txt and with
+#           Garim-<version>-macos-arm64.zip, and the input, the zip's
+#           SHA-256 computed here and GitHub's digest are equal
+#   sign    the environment `release` and its key; may not write; signs as
+#           ADR-0026 describes, with the update file's name, size and
+#           SHA-256
+#   upload  may write; no environment; counts the tag's releases and checks
+#           the draft again, attaches garim-update.txt, then checks it is on
+#           that draft
+# The listing reads the newest 100 releases: with more than 100, a tag's
+# release beyond them is not seen. A run on a tag executes the tag's own
+# copy of this file: a fix needs a new tag (docs/release.md). Every action
+# is pinned by commit.
+name: Sign update manifest
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_sha256:
+        description: "The hex of the sha256 line under the zip's name that release.sh printed"
+        required: true
+        type: string
+
+run-name: sign the update manifest of ${{ github.ref_name }}
+
+# Two dispatches for one tag run one after the other, so the second sees
+# the first's garim-update.txt and refuses.
+concurrency:
+  group: sign-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: the draft and the update file
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Write, though it writes nothing: "Only users with push access will
+    # receive listings for draft releases" (GitHub's REST description).
+    permissions:
+      contents: write
+    outputs:
+      name: ${{ steps.draft.outputs.name }}
+      size: ${{ steps.draft.outputs.size }}
+      sha256: ${{ steps.draft.outputs.sha256 }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: dispatched on a tag
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            echo "::error::dispatched on $GITHUB_REF; dispatch this workflow on the release's tag"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the tag is the workspace's version
+        id: version
+        run: |
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v$version (the workspace's version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: the draft and its update file
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! $ZIP_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the input zip_sha256 is not 64 lower-case hex digits"
+            exit 1
+          fi
+          name="Garim-$VERSION-macos-arm64.zip"
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")
+          count=$(jq length <<< "$tagged")
+          if [[ $count != 1 ]]; then
+            echo "::error::$count releases carry the tag $GITHUB_REF_NAME, not one (docs/release.md: two drafts for one tag)"
+            exit 1
+          fi
+          release=$(jq -c '.[0]' <<< "$tagged")
+          if [[ $(jq -r .draft <<< "$release") != true ]]; then
+            echo "::error::the release of $GITHUB_REF_NAME is not a draft"
+            exit 1
+          fi
+          if [[ $(jq '[.assets[] | select(.name == "garim-update.txt")] | length' <<< "$release") != 0 ]]; then
+            echo "::error::the draft of $GITHUB_REF_NAME already has garim-update.txt"
+            exit 1
+          fi
+          asset=$(jq -c --arg name "$name" '[.assets[] | select(.name == $name and .state == "uploaded")]' <<< "$release")
+          if [[ $(jq length <<< "$asset") != 1 ]]; then
+            echo "::error::the draft of $GITHUB_REF_NAME has no uploaded $name"
+            exit 1
+          fi
+          release_id=$(jq -r .id <<< "$release")
+          asset_id=$(jq -r '.[0].id' <<< "$asset")
+          listed_size=$(jq -r '.[0].size' <<< "$asset")
+          listed_digest=$(jq -r '.[0].digest // ""' <<< "$asset")
+          if [[ ! $release_id =~ ^[0-9]+$ || ! $asset_id =~ ^[0-9]+$ ]]; then
+            echo "::error::the release's or the asset's id is not a number"
+            exit 1
+          fi
+          zip="$RUNNER_TEMP/$name"
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$zip"
+          sha256=$(sha256sum "$zip" | cut -d ' ' -f 1)
+          size=$(stat -c %s "$zip")
+          echo "$name: size $size bytes, sha256 $sha256; GitHub lists size $listed_size, digest $listed_digest"
+          if [[ $sha256 != "$ZIP_SHA256" ]]; then
+            echo "::error::the zip on the draft has the SHA-256 $sha256, not the input's $ZIP_SHA256"
+            exit 1
+          fi
+          if [[ $listed_digest != "sha256:$sha256" ]]; then
+            echo "::error::GitHub's digest of $name is '$listed_digest', not sha256:$sha256"
+            exit 1
+          fi
+          if [[ $size != "$listed_size" ]]; then
+            echo "::error::$name has $size bytes; GitHub lists $listed_size"
+            exit 1
+          fi
+          {
+            echo "name=$name"
+            echo "size=$size"
+            echo "sha256=$sha256"
+            echo "release_id=$release_id"
+          } >> "$GITHUB_OUTPUT"
+
+  # Signs the update manifest (ADR-0026). The only job that names the
+  # environment `release` and its update key; it may not write. No key: it
+  # fails, and nothing is attached.
+  sign:
+    name: update manifest
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The file the app compiles in (garim-app's updater): the job verifies
+      # with the same bytes.
+      - name: the update key is in the repository
+        run: |
+          set -euo pipefail
+          test -s crates/garim-app/src/updater/keys/garim-update-1.pub || { echo "::error::no update key in the repository: nothing is signed, nothing is published"; exit 1; }
+      # The archive and its SHA-256 that ADR-0026 pins.
+      - name: minisign 2.0.0
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" \
+            https://github.com/jedisct1/minisign/releases/download/2.0.0/minisign-2.0.0-linux.tar.gz
+          echo "4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/minisign"
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign"
+      # released: the UTC day this job signs (as Tauri's and electron-builder's
+      # update files take the run's clock). min_reader: the first version a
+      # reader with keys can be; raised by hand with a format change. The key
+      # file lives only inside this step; the verify reads the file back the
+      # way the app splits it. The file's name, size and SHA-256 are check's,
+      # read from the draft.
+      - name: write, sign and check garim-update.txt
+        env:
+          GARIM_UPDATE_KEY: ${{ secrets.GARIM_UPDATE_KEY }}
+          FILE_NAME: ${{ needs.check.outputs.name }}
+          FILE_SIZE: ${{ needs.check.outputs.size }}
+          FILE_SHA256: ${{ needs.check.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign"
+          test -n "$GARIM_UPDATE_KEY" || { echo "::error::the update key's secret is empty"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/garim-update.key"
+          trap 'rm -f "$key"' EXIT
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 "$FILE_NAME" "$FILE_SIZE" "$FILE_SHA256" > garim-update.toml
+          printf 'untrusted comment: garim\n%s\n' "$GARIM_UPDATE_KEY" > "$key"
+          "$MINISIGN" -S -s "$key" -m garim-update.toml -t "garim-update $version"
+          rm -f "$key"
+          cat garim-update.toml.minisig garim-update.toml > garim-update.txt
+          test "$(wc -c < garim-update.txt)" -le 4096
+          head -n 4 garim-update.txt > check.minisig
+          tail -n +5 garim-update.txt > check.toml
+          cmp check.toml garim-update.toml
+          "$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-manifest
+          path: garim-update.txt
+          if-no-files-found: error
+
+  upload:
+    name: attach garim-update.txt
+    needs: [check, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-manifest
+          path: artifacts
+      - name: attach garim-update.txt to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.check.outputs.release_id }}
+          FILE_NAME: ${{ needs.check.outputs.name }}
+          FILE_SIZE: ${{ needs.check.outputs.size }}
+          FILE_SHA256: ${{ needs.check.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")
+          count=$(jq length <<< "$tagged")
+          if [[ $count != 1 ]]; then
+            echo "::error::$count releases carry the tag $GITHUB_REF_NAME, not one (docs/release.md: two drafts for one tag)"
+            exit 1
+          fi
+          release=$(jq -c '.[0]' <<< "$tagged")
+          if [[ $(jq -r .id <<< "$release") != "$RELEASE_ID" || $(jq -r .draft <<< "$release") != true ]]; then
+            echo "::error::the release $RELEASE_ID is no longer the draft of $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if [[ $(jq '[.assets[] | select(.name == "garim-update.txt")] | length' <<< "$release") != 0 ]]; then
+            echo "::error::the draft of $GITHUB_REF_NAME already has garim-update.txt"
+            exit 1
+          fi
+          if [[ $(jq -r --arg name "$FILE_NAME" '[.assets[] | select(.name == $name) | "\(.size) \(.digest)"] | join(",")' <<< "$release") != "$FILE_SIZE sha256:$FILE_SHA256" ]]; then
+            echo "::error::$FILE_NAME on the draft is no longer the file the manifest names"
+            exit 1
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" artifacts/garim-update.txt
+          after=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          if [[ $(jq '.draft == true and ([.assets[] | select(.name == "garim-update.txt" and .state == "uploaded")] | length) == 1' <<< "$after") != true ]]; then
+            echo "::error::after the upload the release $RELEASE_ID is not a draft holding one garim-update.txt (another release carries the tag $GITHUB_REF_NAME, or it was published meanwhile); look at the tag's releases before anything is published"
+            exit 1
+          fi
+          echo "garim-update.txt attached to the draft of $GITHUB_REF_NAME: sha256 $(sha256sum artifacts/garim-update.txt | cut -d ' ' -f 1)"
