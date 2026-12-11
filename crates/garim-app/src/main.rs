@@ -141,12 +141,14 @@ fn open_window(
     // Asked of the paths before the source takes them: whether the window
     // may offer the background effects.
     let has_segmenter = garim_app::install::has_segmenter(paths.as_ref());
+    // Decoded once, here, with the stored background picture; the source
+    // shares it with every cover it builds.
+    let artwork = garim_app::artwork::load_with(user.background_picture);
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths, user.background_picture)
-        .with_reader_demand(garim_app::platform::reader_demand(
-            garim_app::platform::SYSTEM,
-        ));
+    let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
+        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
+    );
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -1406,21 +1408,10 @@ mod tests {
     fn the_source_is_given_the_systems_reader_demand() {
         let call = concat!(".with_reader", "_demand(");
         let path_call = concat!("::with_reader", "_demand(");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut pending: Vec<_> = ["src", "examples", "benches"]
-            .iter()
-            .map(|dir| root.join(dir))
-            .collect();
         let (mut count, mut path_count) = (0, 0);
-        while let Some(path) = pending.pop() {
-            if path.is_dir() {
-                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
-            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
-            {
-                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
-                count += text.matches(call).count();
-                path_count += text.matches(path_call).count();
-            }
+        for (_, text) in compact_sources_outside_tests(&["src", "examples", "benches"]) {
+            count += text.matches(call).count();
+            path_count += text.matches(path_call).count();
         }
         assert_eq!(count, 1, "{call} outside tests");
         assert_eq!(path_count, 0, "{path_call} outside tests");
@@ -1428,7 +1419,7 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
         let expected = concat!(
-            "letsource=garim_app::source::RealSource::new(paths,user.background_picture)",
+            "letsource=garim_app::source::RealSource::new(paths,artwork)",
             ".with_reader",
             "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
         );
@@ -1444,17 +1435,113 @@ mod tests {
             let body = &file[start..end];
             let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
             let asked = body.find(asked);
-            let built = body.find(
-                "letsource=garim_app::source::RealSource::new(paths,user.background_picture)",
-            );
+            let built = body.find("letsource=garim_app::source::RealSource::new(paths,artwork)");
             assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
-            // The stored picture is read with the settings before the
-            // source, which decodes it, is made.
+            // The settings are read before the artwork is decoded with the
+            // stored picture, and the artwork before the source that is
+            // handed it.
             let read = body.find("letuser=");
-            assert!(read.is_some() && read < built, "{ending:?}: {body}");
+            let decoded =
+                body.find("letartwork=garim_app::artwork::load_with(user.background_picture);");
+            assert!(read.is_some() && read < decoded, "{ending:?}: {body}");
+            assert!(decoded.is_some() && decoded < built, "{ending:?}: {body}");
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
         }
+    }
+
+    /// Every `.rs` file under the crate's directories `dirs` other than a
+    /// `tests.rs`, as its path and its text through
+    /// [`compact_outside_tests`] (cut at its first `#[cfg(test)]`).
+    fn compact_sources_outside_tests(dirs: &[&str]) -> Vec<(std::path::PathBuf, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending: Vec<_> = dirs.iter().map(|dir| root.join(dir)).collect();
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
+            {
+                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
+                files.push((path, text));
+            }
+        }
+        files
+    }
+
+    /// The bundled cover pictures are decoded in one place, `open_window`
+    /// (that it is before the source is made is pinned by
+    /// `the_source_is_given_the_systems_reader_demand`). Counted are calls,
+    /// in the text [`compact_sources_outside_tests`] gives, of every file
+    /// but `src/artwork.rs` (which holds the definitions and `load`'s call
+    /// of `load_with`): `load_with(` occurs once in `src`, `examples` and
+    /// `benches`, inside `open_window`, and the name `load_with` never
+    /// occurs there without a `(` right after it, so an import under another
+    /// name or a reference to the function fails; and no file under `src`
+    /// calls the artwork module's `load()`, by its path (`artwork::load(`)
+    /// or, where the file imports it, by its bare name. The examples may
+    /// call `artwork::load()`. What remains: `load` imported under another
+    /// name and called by it, or passed as a reference, is not seen. The
+    /// names are assembled with `concat!` so this test's own text does not
+    /// count.
+    #[test]
+    fn the_artwork_is_decoded_in_one_place() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let definitions = root.join("src").join("artwork.rs");
+        let decode = concat!("load", "_with(");
+        let path_load = concat!("artwork::", "load(");
+        let mut decodes = 0;
+        for (path, text) in compact_sources_outside_tests(&["src", "examples", "benches"]) {
+            if path == definitions {
+                continue;
+            }
+            decodes += text.matches(decode).count();
+            let name = concat!("load", "_with");
+            let not_called = text
+                .match_indices(name)
+                .filter(|&(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at + name.len()..].chars().next();
+                    !before.is_some_and(is_identifier)
+                        && !after.is_some_and(is_identifier)
+                        && after != Some('(')
+                })
+                .count();
+            assert_eq!(not_called, 0, "{name} not called: {}", path.display());
+            if path.starts_with(root.join("src")) {
+                assert_eq!(text.matches(path_load).count(), 0, "{}", path.display());
+                if imports_artworks_load(&text) {
+                    let bare = text
+                        .match_indices(concat!("load", "()"))
+                        .filter(|&(at, _)| {
+                            !text[..at].chars().next_back().is_some_and(is_identifier)
+                        })
+                        .count();
+                    assert_eq!(bare, 0, "{}", path.display());
+                }
+            }
+        }
+        assert_eq!(decodes, 1, "{decode} outside tests");
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fnopen_window(").unwrap();
+        let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+        assert_eq!(file[start..end].matches(decode).count(), 1);
+    }
+
+    /// Whether a compact source (no whitespace) imports `load` from the
+    /// artwork module: `…artwork::load;`, or `load` (or `load as …`) in an
+    /// `…artwork::{…}` group.
+    fn imports_artworks_load(text: &str) -> bool {
+        if text.contains(concat!("artwork::", "load;")) {
+            return true;
+        }
+        text.match_indices("artwork::{").any(|(at, open)| {
+            let group = &text[at + open.len()..];
+            let group = &group[..group.find('}').unwrap_or(group.len())];
+            group
+                .split(',')
+                .any(|item| item == "load" || item.starts_with("loadas"))
+        })
     }
 
     /// [`occurrences_in`] for the crate's `src` directory.
