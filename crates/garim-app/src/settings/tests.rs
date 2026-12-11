@@ -163,6 +163,40 @@ fn invalid_value_falls_back_per_key() {
 }
 
 #[test]
+fn a_stored_whole_face_reads_as_mosaic_with_one_warning() {
+    let scratch = Scratch::new("whole-face");
+    fs::write(
+        scratch.file(),
+        "style = \"whole-face\"\ncolour = \"blue\"\nmosaic = \"coarse\"\n\
+         emoji = \"panda\"\nface-lost = \"cover\"\nface-lost-fill = \"image\"\n\
+         margin = \"very-generous\"\nlanguage = \"ko\"\n",
+    )
+    .unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    let expected = UserSettings {
+        style: CoverStyle::Mosaic,
+        ..all_changed()
+    };
+    assert_eq!(settings, expected);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("style"), "{warnings:?}");
+    assert!(!warnings[0].contains("whole-face"), "{warnings:?}");
+}
+
+/// The named case for `whole-face` does not widen the general rule: any
+/// other unknown style still reads as the default.
+#[test]
+fn an_unknown_style_still_reads_as_the_default_with_one_warning() {
+    let scratch = Scratch::new("unknown-style");
+    fs::write(scratch.file(), "style = \"full\"\nmargin = \"snug\"\n").unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.style, CoverStyle::Mask);
+    assert_eq!(settings.margin, CoverMargin::Snug);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("style"), "{warnings:?}");
+}
+
+#[test]
 fn wrong_type_value_falls_back_per_key() {
     let scratch = Scratch::new("wrong-type");
     fs::write(
@@ -318,10 +352,10 @@ fn every_type_lists_all_its_variants() {
     assert!(distinct(&ALL_GUIDES));
 }
 
-/// Every combination of every key's values.
+/// Every combination of every key's values (the styles a file may name).
 fn every_combination() -> Vec<UserSettings> {
     let mut all = Vec::new();
-    for style in ALL_STYLES {
+    for style in OFFERED_STYLES {
         for colour in ALL_SWATCHES {
             for mosaic in ALL_MOSAICS {
                 for emoji in ALL_EMOJI {
@@ -353,9 +387,9 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 10368 takes minutes on macOS.
+    // syncs to disk, which for all 23328 takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 4 * 2 * 3 * 3);
+    assert_eq!(all.len(), 3 * 6 * 3 * 6 * 4 * 2 * 3 * 3);
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
@@ -363,7 +397,7 @@ fn every_value_round_trips() {
     let scratch = Scratch::new("round-trip");
     for step in 0..6 {
         let settings = UserSettings {
-            style: ALL_STYLES[step % ALL_STYLES.len()],
+            style: OFFERED_STYLES[step % OFFERED_STYLES.len()],
             colour: ALL_SWATCHES[step],
             mosaic: ALL_MOSAICS[step % ALL_MOSAICS.len()],
             emoji: ALL_EMOJI[step],
@@ -507,7 +541,6 @@ fn file_names_match_the_module_doc() {
         ("style", "emoji"),
         ("style", "mask"),
         ("style", "mosaic"),
-        ("style", "whole-face"),
     ]
     .iter()
     .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))

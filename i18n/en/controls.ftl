@@ -8,15 +8,11 @@ controls-style = Cover style
 # draft (A4-5): not yet confirmed by the maintainer
 controls-style-mask = Mask
 # draft (A4-5): not yet confirmed by the maintainer
-controls-style-whole-face = Face
-# draft (A4-5): not yet confirmed by the maintainer
 controls-style-mosaic = Mosaic
 # draft (A4-5): not yet confirmed by the maintainer
 controls-style-emoji = Emoji
 # draft (A4-5): not yet confirmed by the maintainer
 controls-mask-colour = Mask colour
-# draft (A4-5): not yet confirmed by the maintainer
-controls-cover-colour = Cover colour
 # draft (A4-5): not yet confirmed by the maintainer
 controls-mosaic-size = Mosaic size
 # draft (A4-5): not yet confirmed by the maintainer

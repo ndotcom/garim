@@ -33,7 +33,7 @@
 //!
 //! | Key | Values (default first) |
 //! | --- | --- |
-//! | `style` | `mask`, `whole-face`, `mosaic`, `emoji` |
+//! | `style` | `mask`, `mosaic`, `emoji` |
 //! | `colour` | `white`, `beige`, `pink`, `blue`, `sky`, `black` |
 //! | `mosaic` | `medium`, `fine`, `coarse` |
 //! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
@@ -56,9 +56,12 @@
 //! file lacks newer keys, as LinuxBroadcast's `#[serde(default)]` allows);
 //! a value of the wrong type or an unknown name gives the default and one
 //! warning naming the key, never the value (Ruffle: "Default values are used
-//! wherever an unknown or invalid value is found"). A file that is not TOML,
-//! not UTF-8, or longer than 64 KiB gives every default and one warning. A
-//! named pipe at the settings path would block `load`; that is not handled.
+//! wherever an unknown or invalid value is found"). One name is an
+//! exception: `style = "whole-face"`, a cover style Garim does not have,
+//! reads as `mosaic`, with one warning naming the key (`read_style`). A
+//! file that is not TOML, not UTF-8, or longer than 64 KiB gives every
+//! default and one warning. A named pipe at the settings path would block
+//! `load`; that is not handled.
 //!
 //! Writing is atomic (cargo's `write_atomic`, Zed's `atomic_write`): the
 //! table goes to `settings.toml.<pid>.tmp` beside the target, opened with
@@ -116,7 +119,8 @@ pub const MAX_CAMERA_BYTES: usize = 512;
 pub struct UserSettings {
     /// 가리는 방식; default 마스크.
     pub style: CoverStyle,
-    /// 마스크 색 and 가림 색 (one choice for both, ui-spec section 4).
+    /// 마스크 색; the same colour fills the whole-frame solid cover and the
+    /// fallbacks.
     pub colour: Swatch,
     /// 모자이크 크기.
     pub mosaic: MosaicSize,
@@ -431,7 +435,7 @@ fn read_table(path: &Path) -> Result<Option<Table>, ()> {
 fn settings_from(table: &Table) -> UserSettings {
     let defaults = UserSettings::default();
     UserSettings {
-        style: read_key(table, "style", &ALL_STYLES, style_name, defaults.style),
+        style: read_style(table, defaults.style),
         colour: read_key(table, "colour", &ALL_SWATCHES, swatch_name, defaults.colour),
         mosaic: read_key(table, "mosaic", &ALL_MOSAICS, mosaic_name, defaults.mosaic),
         emoji: read_key(table, "emoji", &ALL_EMOJI, emoji_name, defaults.emoji),
@@ -458,6 +462,22 @@ fn settings_from(table: &Table) -> UserSettings {
             defaults.language,
         ),
     }
+}
+
+/// The cover style of `table`. A file that names [`WHOLE_FACE`] reads as the
+/// mosaic, with one warning naming the key: its user chose a cover of the
+/// whole region, and the mosaic is the offered style that covers the whole
+/// region (the default, the mask, leaves the eyes and forehead visible).
+/// Every other value goes by `read_key`'s rule.
+fn read_style(table: &Table, default: CoverStyle) -> CoverStyle {
+    if table.get("style").and_then(Value::as_str) == Some(WHOLE_FACE) {
+        tracing::warn!(
+            key = "style",
+            "a settings value names a cover style Garim does not have; using the mosaic"
+        );
+        return CoverStyle::Mosaic;
+    }
+    read_key(table, "style", &OFFERED_STYLES, style_name, default)
 }
 
 /// The value of `key`: the one of `all` whose `name` it is; `default` when
@@ -542,11 +562,23 @@ fn remove_stale_temp_files(path: &Path) {
 }
 
 // Each stored type's values and names. A name is read back by searching
-// `ALL_*` through the exhaustive `*_name` function, so a new variant does
-// not compile until it has a name. The test `every_type_lists_all_its_variants`
-// pins each array's length with an exhaustive match, so a variant missing
-// from its array fails that test instead of loading as the default.
+// `ALL_*` (for the style, `OFFERED_STYLES`) through the exhaustive `*_name`
+// function, so a new variant does not compile until it has a name. The test
+// `every_type_lists_all_its_variants` pins each `ALL_*` array's length with
+// an exhaustive match, so a variant missing from its array fails that test
+// instead of loading as the default.
 
+/// The cover styles the window offers, in its order, and the ones a
+/// settings file may name.
+pub(crate) const OFFERED_STYLES: [CoverStyle; 3] =
+    [CoverStyle::Mask, CoverStyle::Mosaic, CoverStyle::Emoji];
+
+/// The stored word of a cover style Garim does not have: a cover of the
+/// whole face region in one colour. `read_style` reads it as the mosaic.
+const WHOLE_FACE: &str = "whole-face";
+
+/// Every variant of the style, for the tests' exhaustive count.
+#[cfg(test)]
 const ALL_STYLES: [CoverStyle; 4] = [
     CoverStyle::Mask,
     CoverStyle::WholeFace,
