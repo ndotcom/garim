@@ -3328,10 +3328,16 @@ fn paint_sub(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             match screen {
-                Screen::Settings => (
-                    settings_view(ui, strings, (user, camera), language, warning.as_deref()),
-                    None,
-                ),
+                Screen::Settings => {
+                    let fill = settings_view::FillSection {
+                        thumb: None,
+                        link: false,
+                        reveal: false,
+                    };
+                    let shown = (user, camera, fill);
+                    let list = settings_view(ui, strings, shown, language, warning.as_deref());
+                    (list, None)
+                }
                 Screen::About => (
                     SettingsOutput::default(),
                     about_view(ui, strings, system, warning.as_deref(), update),

@@ -25,6 +25,9 @@ struct Window {
     enabled: Option<[bool; 4]>,
     /// Every index a group returned, by group, in order.
     returned: Vec<(usize, usize)>,
+    /// `Some`: the groups run through [`group_asking_holed`] with this hole
+    /// under their items, their area grown to include it.
+    hole: Option<f32>,
 }
 
 fn window(groups: usize) -> Window {
@@ -35,7 +38,27 @@ fn window(groups: usize) -> Window {
         asks: None,
         enabled: None,
         returned: Vec::new(),
+        hole: None,
     }
+}
+
+/// A window whose groups run through [`group_asking_holed`] with a hole
+/// `height` high directly under their items' track.
+fn holed(groups: usize, height: f32) -> Window {
+    Window {
+        hole: Some(height),
+        ..window(groups)
+    }
+}
+
+/// The hole of group `group` in a [`holed`] window: full width, directly
+/// under the track.
+fn hole_of(group: usize, height: f32) -> Rect {
+    let track = area(group);
+    Rect::from_min_max(
+        track.left_bottom(),
+        track.right_bottom() + vec2(0.0, height),
+    )
 }
 
 /// A window whose groups run through [`group_enabled`] with `enabled`.
@@ -91,14 +114,20 @@ impl Window {
                 looks.push((group_index, index, look));
             };
             let asks = self.asks;
-            let chosen = match (asks, self.enabled) {
-                (_, Some(enabled)) => {
+            let chosen = match (self.hole, asks, self.enabled) {
+                (Some(height), _, _) => {
+                    let hole = hole_of(group_index, height);
+                    let area = area.union(hole);
+                    let none = |_: usize| false;
+                    group_asking_holed(ui, id, area, &[hole], label, &items, now, none, paint)
+                }
+                (None, _, Some(enabled)) => {
                     let asks_first = |at: usize| asks.is_some_and(|asks| asks[at]);
                     let on = |at: usize| enabled[at];
                     group_enabled(ui, id, area, label, &items, now, asks_first, on, paint)
                 }
-                (None, None) => group(ui, id, area, label, &items, now, paint),
-                (Some(asks), None) => {
+                (None, None, None) => group(ui, id, area, label, &items, now, paint),
+                (None, Some(asks), None) => {
                     group_asking(ui, id, area, label, &items, now, |at| asks[at], paint)
                 }
             };
@@ -743,6 +772,40 @@ fn a_disabled_item_is_announced_as_disabled() {
     let chosen_disabled = by_name(NAMES[1]);
     assert_eq!(chosen_disabled.toggled(), Some(Toggled::True));
     assert_eq!(chosen_disabled.description(), Some("Why"));
+}
+
+/// A focused group 0 of a [`holed`] window, its hole `height` high.
+fn focused_holed(height: f32) -> Window {
+    let mut window = holed(1, height);
+    window.pass(Vec::new());
+    window.pass(key(Key::Tab));
+    assert_eq!(window.focused_group(), Some(0));
+    window
+}
+
+/// The press in one pass and the release in the next, as a real click:
+/// egui gives up a widget's focus only while a button is down.
+#[test]
+fn a_press_in_a_hole_of_the_area_does_not_keep_the_focus() {
+    let mut window = focused_holed(30.0);
+    window.click(hole_of(0, 30.0).center());
+    window.pass(Vec::new());
+    assert_eq!(window.focused_group(), None);
+    assert!(window.returned.is_empty(), "{:?}", window.returned);
+}
+
+#[test]
+fn a_press_outside_the_holes_keeps_it_as_before() {
+    let mut window = focused_holed(30.0);
+    // The track's padding, inside the area and outside the hole.
+    window.click(pos2(area(0).left() + 1.0, area(0).center().y));
+    window.pass(Vec::new());
+    assert_eq!(window.focused_group(), Some(0));
+    assert!(window.rings().is_empty(), "{:?}", window.rings());
+    // An item is chosen by a click as without the hole.
+    window.click(item_rect(0, 3).center());
+    assert_eq!(window.chosen[0], 3);
+    assert_eq!(window.focused_group(), Some(0));
 }
 
 #[test]

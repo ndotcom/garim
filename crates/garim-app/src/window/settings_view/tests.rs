@@ -8,7 +8,12 @@ use crate::platform::System;
 use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use egui::Key;
 use egui::accesskit::{Role, Toggled};
-use garim_core::CoverStyle;
+use garim_core::{CoverStyle, WholeFrameFill};
+
+use std::collections::BTreeSet;
+
+use crate::artwork::BackgroundPicture;
+use crate::window::picker_view;
 
 /// The face-lost options with a fourth, test-only one after the option
 /// that asks: it asks nothing and has no line under it.
@@ -150,8 +155,17 @@ fn english_start() -> StartLanguage {
 fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tree {
     let strings = Strings::for_system(locale, System::Macos);
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
-        settings_view(ui, &strings, (user, None), start, None);
+        settings_view(ui, &strings, (user, None, no_fill()), start, None);
     })
+}
+
+/// A fill section with no thumbnail, no link and no reveal.
+fn no_fill() -> FillSection<'static> {
+    FillSection {
+        thumb: None,
+        link: false,
+        reveal: false,
+    }
 }
 
 // The 카메라 group.
@@ -186,7 +200,8 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
         let section = CameraSection { items, note };
         let user = UserSettings::default();
-        settings_view(ui, &strings, (&user, Some(section)), &english_start(), None);
+        let parts = (&user, Some(section), no_fill());
+        settings_view(ui, &strings, parts, &english_start(), None);
     })
 }
 
@@ -463,5 +478,506 @@ fn the_language_note_follows_the_system_list_against_the_running_locale() {
         let tree = settings_in(running, &user, &start);
         let context = format!("{running:?} {system} {stored:?}");
         assert_eq!(tree.texts().contains(&note), shown, "{context}");
+    }
+}
+
+// 가릴 화면: the fill block under 화면 전체를 가리기, and its picture line.
+
+/// A Settings screen whose choices are stored at once, as the App's
+/// `take_settings` stores them (그대로 보여주기's question aside), tall
+/// enough that nothing scrolls; the last pass's output.
+struct Screen {
+    ctx: egui::Context,
+    strings: Strings,
+    user: UserSettings,
+    thumb: Option<egui::TextureHandle>,
+    link: bool,
+    out: SettingsOutput,
+}
+
+impl Screen {
+    fn new(locale: Locale, user: UserSettings) -> Screen {
+        Screen {
+            ctx: themed(),
+            strings: Strings::for_system(locale, System::Macos),
+            user,
+            thumb: None,
+            link: true,
+            out: SettingsOutput::default(),
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        let fill = FillSection {
+            thumb: self.thumb.as_ref(),
+            link: self.link,
+            reveal: false,
+        };
+        let parts = (&self.user, None, fill);
+        self.out = settings_view(ui, &self.strings, parts, &english_start(), None);
+        if let Some(next) = self.out.chosen {
+            self.user = next;
+        }
+    }
+
+    fn pass(&mut self, events: Vec<egui::Event>) -> Tree {
+        let ctx = self.ctx.clone();
+        frame_high(&ctx, (2000.0, true), events, |ui| self.draw(ui))
+    }
+
+    /// A click at `at`: the move, the press and the release in three
+    /// passes; the outputs of the press and the release, and the last tree.
+    fn click(&mut self, at: egui::Pos2) -> (Vec<SettingsOutput>, Tree) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.pass(vec![egui::Event::PointerMoved(at)]);
+        self.pass(vec![button(true)]);
+        let pressed = self.out;
+        let tree = self.pass(vec![button(false)]);
+        (vec![pressed, self.out], tree)
+    }
+
+    fn label(&self, id: &str) -> String {
+        self.strings.label(id)
+    }
+
+    /// The label of the node with the keyboard focus after a Tab and a
+    /// pass with nothing.
+    fn tab(&mut self) -> Option<String> {
+        self.pass(key(Key::Tab));
+        let tree = self.pass(Vec::new());
+        tree.focus.and_then(|node| node.label().map(str::to_owned))
+    }
+}
+
+/// 화면 전체를 가리기 chosen, with `fill`.
+fn covering(fill: WholeFrameFill) -> UserSettings {
+    UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: fill,
+        ..UserSettings::default()
+    }
+}
+
+fn fill_group_shown(tree: &Tree, strings: &Strings) -> bool {
+    let label = strings.label(FILL_ID);
+    tree.nodes
+        .iter()
+        .any(|node| node.role() == Role::RadioGroup && node.label() == Some(label.as_str()))
+}
+
+#[test]
+fn the_fill_rows_show_only_under_the_whole_frame_cover() {
+    for choice in FACE_LOST {
+        let user = UserSettings {
+            face_lost: choice.value,
+            ..UserSettings::default()
+        };
+        let mut screen = Screen::new(Locale::Ko, user);
+        let tree = screen.pass(Vec::new());
+        let expected = choice.value == FaceLost::Cover;
+        assert_eq!(
+            fill_group_shown(&tree, &screen.strings),
+            expected,
+            "{:?}",
+            choice.value
+        );
+    }
+}
+
+/// The bounds of the node named `name`.
+fn rect_of(tree: &Tree, name: &str) -> Rect {
+    bounds(tree.named(name).unwrap_or_else(|| panic!("no {name}")))
+}
+
+#[test]
+fn the_fill_rows_sit_between_the_cover_and_freeze_rows_and_are_indented() {
+    for fill in [WholeFrameFill::Solid, WholeFrameFill::Image] {
+        let mut screen = Screen::new(Locale::En, covering(fill));
+        let tree = screen.pass(Vec::new());
+        let cover = rect_of(&tree, &screen.label("settings-face-lost-cover"));
+        let freeze = rect_of(&tree, &screen.label("settings-face-lost-freeze"));
+        let solid = rect_of(&tree, &screen.label(FILL[0].label_id));
+        let image = rect_of(&tree, &screen.label(FILL[1].label_id));
+        assert!(solid.top() >= cover.bottom(), "{fill:?}");
+        assert!(image.top() >= solid.bottom(), "{fill:?}");
+        assert!(image.bottom() <= freeze.top(), "{fill:?}");
+        for row in [solid, image] {
+            assert_eq!(row.left(), cover.left() + space::X4, "{fill:?}");
+            assert_eq!(row.right(), cover.right(), "{fill:?}");
+        }
+    }
+}
+
+#[test]
+fn the_fill_defaults_to_solid() {
+    let mut screen = Screen::new(Locale::Ko, covering(WholeFrameFill::default()));
+    let tree = screen.pass(Vec::new());
+    let items = items_of(&tree, &screen.label(FILL_ID));
+    assert_eq!(
+        items,
+        [("단색".to_owned(), true), ("이미지".to_owned(), false)]
+    );
+}
+
+#[test]
+fn choosing_image_reports_the_fill() {
+    let mut screen = Screen::new(Locale::En, covering(WholeFrameFill::Solid));
+    let tree = screen.pass(Vec::new());
+    let image = rect_of(&tree, &screen.label(FILL[1].label_id));
+    let before = screen.user;
+    let (outs, _) = screen.click(image.center());
+    let chosen = outs.iter().find_map(|out| out.chosen).expect("no choice");
+    assert_eq!(
+        chosen,
+        UserSettings {
+            face_lost_fill: WholeFrameFill::Image,
+            ..before
+        }
+    );
+}
+
+/// The node that shows `text`: a label node carries it as its value, the
+/// others as their name.
+fn showing<'t>(tree: &'t Tree, text: &str) -> Option<&'t egui::accesskit::Node> {
+    tree.nodes
+        .iter()
+        .find(|node| node.label() == Some(text) || node.value() == Some(text))
+}
+
+/// The name of `picture` in `strings`, as the picker names its tile.
+fn picture_name(strings: &Strings, picture: BackgroundPicture) -> String {
+    let index = BackgroundPicture::ALL
+        .iter()
+        .position(|p| *p == picture)
+        .expect("one of ALL");
+    strings.label(picker_view::PICTURE_IDS[index])
+}
+
+#[test]
+fn the_picture_line_shows_only_while_the_fill_is_image() {
+    for (fill, shown) in [
+        (WholeFrameFill::Solid, false),
+        (WholeFrameFill::Image, true),
+    ] {
+        let mut screen = Screen::new(Locale::En, covering(fill));
+        let tree = screen.pass(Vec::new());
+        let name = picture_name(&screen.strings, screen.user.background_picture);
+        let link = screen.label(CHANGE_PICTURE_ID);
+        assert_eq!(showing(&tree, &name).is_some(), shown, "{fill:?}");
+        assert_eq!(tree.named(&link).is_some(), shown, "{fill:?}");
+        assert_eq!(screen.out.fill_link_shown, shown, "{fill:?}");
+    }
+}
+
+#[test]
+fn the_picture_line_names_the_chosen_picture() {
+    for locale in [Locale::En, Locale::Ko] {
+        for picture in BackgroundPicture::ALL {
+            let user = UserSettings {
+                background_picture: picture,
+                ..covering(WholeFrameFill::Image)
+            };
+            let mut screen = Screen::new(locale, user);
+            let tree = screen.pass(Vec::new());
+            let name = picture_name(&screen.strings, picture);
+            let node = showing(&tree, &name);
+            assert_eq!(
+                node.map(|node| node.role()),
+                Some(Role::Label),
+                "{picture:?}"
+            );
+            let others = BackgroundPicture::ALL.into_iter().filter(|p| *p != picture);
+            for other in others {
+                let other = picture_name(&screen.strings, other);
+                assert!(showing(&tree, &other).is_none(), "{picture:?}: {other}");
+            }
+        }
+    }
+}
+
+/// The painted rects of the picture's size, with their texture.
+fn pictures_painted(tree: &Tree) -> Vec<egui::epaint::RectShape> {
+    let size = picture_size();
+    let mut found = Vec::new();
+    crate::window::test_support::each_shape(tree, &mut |shape| {
+        if let egui::Shape::Rect(rect) = shape
+            && (rect.rect.size() - size).length() < 0.01
+        {
+            found.push(rect.clone());
+        }
+    });
+    found
+}
+
+#[test]
+fn the_picture_line_draws_the_thumbnail_it_is_given_and_a_placeholder_without_one() {
+    let mut screen = Screen::new(Locale::En, covering(WholeFrameFill::Image));
+    let tree = screen.pass(Vec::new());
+    let palette = tokens::palette(screen.ctx.theme());
+    let [placeholder] = &pictures_painted(&tree)[..] else {
+        panic!("not one placeholder: {:?}", pictures_painted(&tree));
+    };
+    assert_eq!(placeholder.fill, palette.bg_neutral_weak_alpha.color32());
+    assert_eq!(placeholder.fill_texture_id(), egui::TextureId::default());
+    assert_eq!(picture_size(), vec2(135.0, 76.0));
+    let image = egui::ColorImage::filled([4, 4], Color32::RED);
+    let texture = screen
+        .ctx
+        .load_texture("test-thumb", image, egui::TextureOptions::LINEAR);
+    let id = texture.id();
+    screen.thumb = Some(texture);
+    let tree = screen.pass(Vec::new());
+    let [picture] = &pictures_painted(&tree)[..] else {
+        panic!("not one picture: {:?}", pictures_painted(&tree));
+    };
+    assert_eq!(picture.fill_texture_id(), id);
+    assert_eq!(picture.corner_radius, CornerRadius::same(radius::R2 as u8));
+}
+
+#[test]
+fn the_link_is_offered_only_when_told() {
+    for link in [false, true] {
+        let mut screen = Screen::new(Locale::En, covering(WholeFrameFill::Image));
+        screen.link = link;
+        let tree = screen.pass(Vec::new());
+        let name = screen.label(CHANGE_PICTURE_ID);
+        let node = tree.named(&name);
+        assert_eq!(node.is_some(), link, "{link}");
+        assert_eq!(screen.out.fill_link_shown, link, "{link}");
+        // The picture's name is shown either way.
+        let picture = picture_name(&screen.strings, screen.user.background_picture);
+        assert!(showing(&tree, &picture).is_some(), "{link}");
+    }
+}
+
+#[test]
+fn the_link_is_a_link_with_the_chevron() {
+    let mut screen = Screen::new(Locale::En, covering(WholeFrameFill::Image));
+    let tree = screen.pass(Vec::new());
+    let node = tree
+        .named(&screen.label(CHANGE_PICTURE_ID))
+        .expect("a link");
+    assert_eq!(node.role(), Role::Link);
+    let link = bounds(node);
+    let mut chevrons = 0;
+    crate::window::test_support::each_shape(&tree, &mut |shape| {
+        if let egui::Shape::Path(path) = shape
+            && path.points.len() == 3
+            && path.points.iter().all(|point| link.contains(*point))
+        {
+            chevrons += 1;
+        }
+    });
+    assert_eq!(chevrons, 1);
+}
+
+#[test]
+fn the_thumbnail_is_no_control() {
+    let mut screen = Screen::new(Locale::En, covering(WholeFrameFill::Image));
+    let tree = screen.pass(Vec::new());
+    let [picture] = &pictures_painted(&tree)[..] else {
+        panic!("not one picture");
+    };
+    let before = screen.user;
+    let (outs, tree) = screen.click(picture.rect.center());
+    assert!(
+        outs.iter().all(|out| *out
+            == SettingsOutput {
+                fill_link_shown: true,
+                ..SettingsOutput::default()
+            }),
+        "{outs:?}"
+    );
+    assert_eq!(screen.user, before);
+    // The rows' one link and 가림 정보: nothing else is a link.
+    let links: BTreeSet<_> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Link)
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        links,
+        BTreeSet::from([screen.label(CHANGE_PICTURE_ID), screen.label(ABOUT_ID)])
+    );
+    // Nothing focusable or clickable lies over the picture.
+    let over: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|node| bounds(node).contains(picture.rect.center()))
+        .filter(|node| node.role() != Role::RadioGroup)
+        .filter(|node| node.supports_action(egui::accesskit::Action::Click))
+        .collect();
+    assert!(over.is_empty(), "{over:?}");
+}
+
+/// The longest picture name of each language beside the link: neither is
+/// cut. Measured in the window's first width.
+#[test]
+fn the_picture_line_fits_in_both_languages() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let ctx = themed();
+        let mut widest = (BackgroundPicture::default(), 0.0_f32);
+        frame(&ctx, Vec::new(), |ui| {
+            for picture in BackgroundPicture::ALL {
+                let name = picture_name(&strings, picture);
+                let width = text(ui, &name, &tokens::T4_REGULAR, f32::INFINITY, CUT, false)
+                    .size()
+                    .x;
+                if width > widest.1 {
+                    widest = (picture, width);
+                }
+            }
+        });
+        let user = UserSettings {
+            background_picture: widest.0,
+            ..covering(WholeFrameFill::Image)
+        };
+        let mut screen = Screen::new(locale, user);
+        let tree = screen.pass(Vec::new());
+        let name = picture_name(&strings, widest.0);
+        let name = bounds(showing(&tree, &name).expect("the name"));
+        let link = rect_of(&tree, &strings.label(CHANGE_PICTURE_ID));
+        let context = format!(
+            "{locale:?}: name {} drawn {}, link {}, room {}",
+            widest.1,
+            name.width(),
+            link.width(),
+            link.left() - name.left()
+        );
+        assert!(name.width() >= widest.1 - 0.5, "the name is cut: {context}");
+        assert!(name.right() <= link.left(), "{context}");
+    }
+}
+
+/// The labels of the nodes the keyboard focus lands on over `tabs` Tabs.
+fn tab_order(user: UserSettings, tabs: usize) -> (Screen, Vec<Option<String>>) {
+    let mut screen = Screen::new(Locale::En, user);
+    screen.pass(Vec::new());
+    let order = (0..tabs).map(|_| screen.tab()).collect();
+    (screen, order)
+}
+
+#[test]
+fn the_face_lost_group_stays_one_tab_stop() {
+    let (screen, order) = tab_order(covering(WholeFrameFill::Solid), 2);
+    assert_eq!(order[0], Some(screen.label(FACE_LOST_ID)));
+    assert_ne!(order[1], Some(screen.label(FACE_LOST_ID)));
+}
+
+#[test]
+fn the_fill_group_follows_the_face_lost_group_in_tab_order() {
+    let (screen, order) = tab_order(covering(WholeFrameFill::Solid), 3);
+    let expected = [FACE_LOST_ID, FILL_ID, MARGIN_ID].map(|id| Some(screen.label(id)));
+    assert_eq!(order, expected);
+}
+
+#[test]
+fn the_fill_link_follows_the_fill_group_in_tab_order() {
+    let (screen, order) = tab_order(covering(WholeFrameFill::Image), 4);
+    let expected = [
+        screen.label(FACE_LOST_ID),
+        screen.label(FILL_ID),
+        screen.label(CHANGE_PICTURE_ID),
+        screen.label(MARGIN_ID),
+    ]
+    .map(Some);
+    assert_eq!(order, expected);
+}
+
+#[test]
+fn arrows_cross_the_fill_rows_from_the_cover_to_freeze() {
+    let (mut screen, _) = tab_order(covering(WholeFrameFill::Image), 1);
+    screen.pass(key(Key::ArrowDown));
+    assert_eq!(screen.user.face_lost, FaceLost::Freeze);
+    assert_eq!(screen.user.face_lost_fill, WholeFrameFill::Image);
+}
+
+#[test]
+fn arrows_in_the_fill_group_change_only_the_fill() {
+    let (mut screen, order) = tab_order(covering(WholeFrameFill::Solid), 2);
+    assert_eq!(order[1], Some(screen.label(FILL_ID)));
+    screen.pass(key(Key::ArrowDown));
+    assert_eq!(screen.user.face_lost, FaceLost::Cover);
+    assert_eq!(screen.user.face_lost_fill, WholeFrameFill::Image);
+}
+
+#[test]
+fn the_fill_group_has_its_own_label() {
+    for locale in [Locale::En, Locale::Ko] {
+        let mut screen = Screen::new(locale, covering(WholeFrameFill::Solid));
+        let tree = screen.pass(Vec::new());
+        let names = names_of(&tree, &screen.label(FILL_ID));
+        let expected: Vec<String> = FILL
+            .iter()
+            .map(|choice| screen.label(choice.label_id))
+            .collect();
+        assert_eq!(names, expected, "{locale:?}");
+    }
+}
+
+#[test]
+fn a_click_on_a_fill_row_moves_the_focus_off_the_face_lost_group() {
+    let (mut screen, order) = tab_order(covering(WholeFrameFill::Solid), 1);
+    assert_eq!(order[0], Some(screen.label(FACE_LOST_ID)));
+    let tree = screen.pass(Vec::new());
+    let image = rect_of(&tree, &screen.label(FILL[1].label_id));
+    screen.click(image.center());
+    screen.pass(Vec::new());
+    let focused = screen.ctx.memory(|memory| memory.focused());
+    assert_ne!(focused, Some(face_lost_group()));
+    assert_eq!(screen.user.face_lost_fill, WholeFrameFill::Image);
+    // The next Down changes nothing of the face-lost choice.
+    screen.pass(key(Key::ArrowDown));
+    assert_eq!(screen.user.face_lost, FaceLost::Cover);
+}
+
+/// The face-lost group's bounds and its items' rects, by name.
+fn face_lost_rects(tree: &Tree, strings: &Strings) -> Vec<(String, Rect)> {
+    let label = strings.label(FACE_LOST_ID);
+    let group = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioGroup && node.label() == Some(label.as_str()))
+        .expect("the face-lost group");
+    let mut rects = vec![(label.clone(), bounds(group))];
+    for name in names_of(tree, &label) {
+        rects.push((name.clone(), rect_of(tree, &name)));
+    }
+    rects
+}
+
+#[test]
+fn without_the_cover_the_block_is_exactly_as_before() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    for choice in FACE_LOST.iter().filter(|c| c.value != FaceLost::Cover) {
+        let user = UserSettings {
+            face_lost: choice.value,
+            face_lost_fill: WholeFrameFill::Image,
+            ..UserSettings::default()
+        };
+        let tree = settings_in(Locale::En, &user, &english_start());
+        let plain = frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("garim-settings-list")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let id = face_lost_group();
+                    choice_rows(ui, &strings, id, FACE_LOST_ID, FACE_LOST, choice.value);
+                });
+        });
+        assert_eq!(
+            face_lost_rects(&tree, &strings),
+            face_lost_rects(&plain, &strings),
+            "{:?}",
+            choice.value
+        );
     }
 }

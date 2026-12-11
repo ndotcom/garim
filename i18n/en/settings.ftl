@@ -20,6 +20,12 @@ settings-face-lost = When no face is found
 settings-face-lost-blur = Blur the whole picture strongly
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-cover = Cover the whole picture
+# draft (fill row): not yet confirmed by the maintainer
+settings-face-lost-fill = Cover with
+# draft (fill row): not yet confirmed by the maintainer
+settings-face-lost-fill-solid = Solid colour
+# draft (fill row): not yet confirmed by the maintainer
+settings-face-lost-fill-image = Image
 # draft (F3): not yet confirmed by the maintainer
 settings-face-lost-freeze = Freeze on the last picture
 # draft (A4-6): not yet confirmed by the maintainer

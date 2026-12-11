@@ -167,19 +167,33 @@ impl BackgroundThumbs {
         }
     }
 
-    /// Makes the first thumbnail not yet tried, if any, and uploads it to
-    /// `ctx`: decoded, averaged down and uploaded on this thread. One that
-    /// does not decode is marked failed (the decoder has warned once).
+    /// Makes the first thumbnail not yet tried, if any, as [`Self::make`].
     pub(crate) fn make_one(&mut self, ctx: &egui::Context) {
-        let Some(index) = self
+        let first = self
             .thumbs
             .iter()
-            .position(|thumb| matches!(thumb, Thumb::NotTried))
+            .position(|thumb| matches!(thumb, Thumb::NotTried));
+        if let Some(index) = first {
+            self.make(index, ctx);
+        }
+    }
+
+    /// Makes the thumbnail at `index` (in [`BackgroundPicture::ALL`]'s
+    /// order) if it was not tried yet, and uploads it to `ctx`: decoded,
+    /// averaged down and uploaded on this thread. One that does not decode
+    /// is marked failed (the decoder has warned once) and not tried again.
+    /// An index past the pictures does nothing.
+    pub(crate) fn make(&mut self, index: usize, ctx: &egui::Context) {
+        if !matches!(self.thumbs.get(index), Some(Thumb::NotTried)) {
+            return;
+        }
+        let (Some(picture), Some(source)) =
+            (BackgroundPicture::ALL.get(index), self.sources.get(index))
         else {
             return;
         };
-        let name = BackgroundPicture::ALL[index].name();
-        self.thumbs[index] = match bgra_pixels(name, self.sources[index]) {
+        let name = picture.name();
+        self.thumbs[index] = match bgra_pixels(name, *source) {
             Some((width, height, bgra)) => {
                 let size = [width as usize, height as usize];
                 let rgba = down_scaled_rgba(&bgra, size, [THUMB_WIDTH, THUMB_HEIGHT]);
