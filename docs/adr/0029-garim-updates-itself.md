@@ -1,0 +1,744 @@
+---
+status: "accepted"
+date: 2026-12-11
+decision-makers: [maintainer, coordinator]
+consulted: [research_notes/automatic-update-precedents.md, ADR-0012, ADR-0026]
+informed: [contributors]
+---
+
+# Garim updates itself: on macOS it checks, downloads and installs by itself, on by default
+
+> **Accepted by the coordinator under the delegation of 2026-12-02
+> (self-approved), on the maintainer's answers of 2026-12-11**, quoted
+> with their questions under "The maintainer's word". The maintainer has
+> not read this text as a whole. Decisions marked **the coordinator's
+> own** were not put to the maintainer as questions; they are to be
+> reviewed by the maintainer with this ADR.
+
+This ADR supersedes ADR-0026 in scope and relates to ADR-0003, ADR-0010
+and ADR-0012. It decides WHAT must hold; the exact PROTOCOL of the swap
+and of the restarts (R1 to R7 below) is the design's, written against the
+code of ADR-0012's restart and checked with it: a protocol written here
+without that code would break against it. The precedents, each pinned to
+a commit, a tag or a dated URL with file and line, are in
+`research_notes/automatic-update-precedents.md`; the sections of that
+note are cited below as "note, B1" and so on.
+
+## Context and Problem Statement
+
+Until now Garim connects only when the user presses "Check now": one GET
+of a signed manifest, which can only say "a newer version exists"; the
+user downloads and replaces the app by hand (ADR-0026). Installed by
+hand, the download is quarantined and macOS assesses it (Developer ID,
+notarisation). The maintainer decided on 2026-12-11 that the first public
+release, 0.1.0, updates itself. This ADR decides what Garim trusts before
+it installs, where the update file comes from, when Garim checks and
+installs, what must hold through the swap and the restarts, and the
+sentences of the rules that change with it.
+
+## Decision Drivers
+
+- The maintainer's words of 2026-12-11 (below): 0.1.0, check, download
+  and install by itself, on by default; and "릴리즈는 나만 할 수 있게".
+- Invariant 3 as it stands ("off until the user enables it"), and the
+  sentence of `privacy-invariants.md` that required dropping the CI-held
+  key first; both change here.
+- Invariant 1 and the purpose paragraph of `privacy-invariants.md`: an
+  update that interrupts a call's picture is a visible failure; a swap
+  that fails must leave a working Garim or none, never a broken one.
+- ADR-0012: the camera extension is replaced only by the new host's
+  activation request, and a host that replaced it is blind once and
+  restarts itself.
+
+## Considered Options
+
+1. Check and tell only (A).
+2. Check, download and install by itself (B), asked at first run.
+3. B, on by default (chosen).
+4. B with the public build trusting key 2 only.
+5. B with no signature check of the new app.
+6. B, installing on quit.
+7. B with a helper process for the swap.
+8. B with the disk image as the update file.
+9. B with a Rust archive library.
+10. Sparkle itself.
+
+## Decision Outcome
+
+Chosen option: "B, on by default" (3), on macOS, because the maintainer
+chose it (items 2 and 7), with two checks before anything is installed
+(section 3) so that the manifest's key alone installs nothing.
+
+### The maintainer's word
+
+2026-12-11, verbatim, each with what was asked.
+
+1. Unprompted: "다음버전부터 자동업데이트도 넣어줘".
+2. Asked which version (가: 0.1.0; 나: the one after, recommended), how
+   far (A: Garim checks by itself and tells, the user presses to install,
+   recommended; B: it also downloads and installs by itself, only while
+   the camera is not in use) and the default (on from the start, which
+   changes invariant 3's "off until the user enables it"; or asked once
+   at first run, recommended): "1. 가 / 2. B 자동업데이트 기본 활성화 /
+   그리고 릴리즈는 나만 할 수 있게 권한을 제한해야 할 것 같아. 아무나 하면
+   자동업데이트에 악성코드 유입 문제있음".
+3. Told that one account can write to the repository and that tag and
+   branch rules exist, and (wrongly; corrected in item 4) that only a
+   manifest signed with the key they alone hold is accepted; offered a
+   list of things to tighten further for automatic install (the public
+   build trusting key 2 only; the signature covering the download;
+   drafts never acceptable; when to install; optional settings on
+   GitHub): "그럼 더 조이지마 그대로 가자".
+4. Told the correction: the shipped build trusts BOTH update keys; key
+   1's secret is the CI `release` environment's and signs on a pushed
+   version tag; an agent with their log-in can push such a tag; the
+   app's own signing and notarising are run by agents on the development
+   Mac; so an agent, or whoever takes that log-in or that Mac, can
+   produce an update Garim accepts, and with automatic install that
+   reaches every user. Asked 가 (the public build trusts key 2 only; they
+   sign each release's manifest by hand; recommended) or 나 (as it is;
+   "only I can release" then does not hold technically): "나. 지금
+   그대로".
+5. Told that `privacy-invariants.md` already says an updater that checks
+   or installs by itself must first stop trusting the CI-held key, and
+   asked whether that sentence is removed: "응".
+6. Told that a file Garim downloads itself is not quarantined, so macOS
+   does not assess it, and that with the arrangement of item 4 the
+   GitHub log-in alone, without the Mac's certificate, could then put
+   any app on every user's Mac. Asked 가 (before installing, Garim checks
+   that the new app is signed by the same developer team as the running
+   Garim, as Sparkle does; no extra step for the maintainer;
+   recommended) or 나 (no check): "응 확인" (가).
+7. Told that installing by itself needs things Garim does not have (a
+   start with no window, a roll-back that also puts the camera extension
+   back, a wake signal and a daily clock, a call app opening the camera
+   during the swap), that it is the largest and most dangerous part of
+   0.1.0, and that A would need a fraction of it; and once more that
+   with "on by default" every user's Garim connects, checks and installs
+   by itself with no notice and no question. Asked B as decided, or A:
+   "자동업데이트의 범위: B".
+8. Asked whether an update must also be notarised (the stapled ticket,
+   checked without network; every release already is): "N: 확인" (yes).
+9. Asked for two direct dependency lines, `security-framework` and
+   `core-foundation`, both already in the shipped macOS app's dependency
+   graph: "D: 추가".
+10. Asked how the update is rehearsed, three ways with their costs
+    (below, "How the rehearsal is done"): "자동업데이트 리허설: 1".
+
+Everything below that is not one of these ten is **the coordinator's
+own** decision, to be reviewed by the maintainer with this ADR; each
+such section says so.
+
+### 1. Scope (the coordinator's own)
+
+macOS, in 0.1.0. Windows and Linux keep the manual check; every rule
+sentence below says "on macOS".
+
+### 2. Trust (the maintainer's, items 3 to 5)
+
+The two compiled-in minisign keys, either accepted; CI signs with key 1.
+The rule sentence that required dropping the CI-held key first is
+removed. Said plainly, once: whoever can make CI sign can produce a
+manifest every Garim accepts. That alone no longer installs anything,
+because of section 3's second check.
+
+### 3. Two checks before anything is installed
+
+**(a) The signed hash (the coordinator's own).** "The signature
+covering the download" was on the list the maintainer answered with
+"그럼 더 조이지마" (item 3), and the hash in the manifest was also part
+of option 가 of item 4, which they declined. It is taken all the same,
+and said here as such: without a hash in the signed manifest there is
+nothing that tells Garim WHICH bytes to install, so automatic install
+(items 2 and 7) cannot be built without it; it adds no step for the
+maintainer. The manifest gains, for macOS, the update file's name, its
+size in bytes and its SHA-256. Garim downloads
+`https://github.com/ndotcom/garim/releases/download/v<the signed version>/<the signed name>`
+(the name must match `[A-Za-z0-9._-]+`; redirects under the existing
+host rule), refuses more bytes than the signed size, and goes on only if
+the hash is the signed one. The file is unpacked only after that.
+(Mullvad, TUF and Omaha sign metadata that carries hashes; Signal, Tauri
+and Firefox sign the payload and bind the version to it: note, B1.)
+`format` stays 1; a manifest without the macOS keys means "tell only",
+as today.
+
+**(b) The same developer** (that there is such a check: the
+maintainer's, item 6; its exact form: the coordinator's own). The
+unpacked app's code signature must be valid, with its nested code and
+every architecture, strictly, and without the check going online
+(`NO_NETWORK_ACCESS`: a validation must not open a connection from
+outside the updater module), and must satisfy a requirement that names
+Garim's bundle identifier, Apple's Developer ID anchor, the developer
+team and, by item 8, notarisation. Squirrel.Mac checks an update against
+the installed app's designated requirement with exactly those flags
+([`Squirrel/SQRLCodeSignature.m`](https://github.com/Squirrel/Squirrel.Mac/blob/4ad097499fab/Squirrel/SQRLCodeSignature.m)
+:50, 80, 127); Sparkle checks the designated requirement too
+([`Autoupdate/SUCodeSigningVerifier.m`](https://github.com/sparkle-project/Sparkle/blob/ab7d71291238/Autoupdate/SUCodeSigningVerifier.m)
+:48, 77) but avoids deep verification and accepts its archive signature
+as an alternative
+([`Sparkle/SUUpdateValidator.m`](https://github.com/sparkle-project/Sparkle/blob/ab7d71291238/Sparkle/SUUpdateValidator.m)
+:371): Garim follows Squirrel in strictness and requires BOTH (a) and
+(b). Tauri checks only the archive's signature and Stats only validity
+(note, D2).
+
+What (b) proves: the Developer ID certificate and, with `notarized`,
+Apple's notarisation (the stapled ticket, read without network). So an
+update needs what a hand install needs today. Measured on the
+development Mac (Apple M1), 2026-12-11: `codesign
+--test-requirement='=notarized'` passes on the installed, notarised
+Garim and its extension and fails on an Apple-signed program that is not
+notarised. NOT yet measured, and rehearsal rows before 0.1.0: that it
+holds offline from the stapled ticket under `NO_NETWORK_ACCESS`, and
+that a signed but not yet notarised Garim fails it. If it cannot be
+satisfied offline, this comes back to the maintainer: the check does not
+go online from outside the updater module.
+
+The requirement, written out (the design may not shorten it: `anchor
+apple generic` alone would also accept development signatures):
+
+```text
+identifier "<Garim's bundle identifier>" and anchor apple generic
+and certificate 1[field.1.2.840.113635.100.6.2.6]
+and certificate leaf[field.1.2.840.113635.100.6.1.13]
+and certificate leaf[subject.OU] = "<team>" and notarized
+```
+
+Where the team identifier comes from: NOT from the source and not from
+the build's environment (a value given at build time has no cited
+precedent, and a build made without it would fail silently for every
+user). The RELEASE script (`platform/macos/scripts/release.sh`, which
+builds, signs and notarises a release; not `sign.sh --host`, which also
+signs measuring bundles) writes the team into the host's `Info.plist`
+before the signing (the signing script already writes the team into the
+extension's property list; the value is then sealed by the signature and
+is in every signed bundle anyway), and the running Garim reads it from
+its own bundle. Sparkle and Squirrel.Mac take the requirement from the
+installed app at run time (`SecCodeCopyDesignatedRequirement`; note,
+D2); Garim reads the same fact from the same sealed bundle because the
+safe binding has no call for the designated requirement. A bundle
+without the entry (every unsigned or development build): no automatic
+check, no download, no install; nothing connects by itself (the
+measuring and development builds stay at no network). The bundle check
+for a release refuses a release bundle without the entry, and the
+release script runs `codesign --verify --deep --strict
+--test-requirement` with the requirement above (the team taken from the
+same keychain identity it signs with) on the app inside the mounted
+image, and fails the release if it does not pass: a release whose entry
+is missing or wrong, which would switch automatic update off silently
+for every user, cannot be made. (Release builds accept no `--self-check`
+argument today, `crates/garim-app/src/start.rs:10-11`; none is added.)
+
+At start the running Garim checks itself against the requirement once
+(`SecCode::for_self`); if that fails, automatic update is off for that
+run: no check by itself, no download, no install. (A measuring bundle
+signed without the entry, or signed and not notarised, is therefore
+silent.)
+
+How it is called: `security-framework` 3.7 is in the shipped macOS app's
+dependency graph today (through the TLS verifier) and has
+`SecStaticCode::from_path`, `check_validity(flags, &SecRequirement)`,
+`SecRequirement::from_str`, `SecCode::for_self` and the four flags, all
+safe; `from_path` takes a `core_foundation` URL. Two direct dependency
+lines are added, `security-framework` and `core-foundation`, both
+already compiled into the app (allowed by the maintainer, item 9). No
+`unsafe`, no spawned `codesign`.
+
+ORDER, and one honest limit: the zip is unpacked AFTER check (a) and
+BEFORE check (b) (a bundle must exist to be checked). So `ditto` reads
+bytes that only key 1 vouches for; what an attacker who can make CI sign
+could do with a crafted zip at that step (an entry escaping the unpack
+directory) is tested
+(`a_zip_with_an_escaping_symlink_writes_nothing_outside`), and section
+2's sentence is: a manifest alone installs nothing; it can make Garim
+unpack a file. Sparkle checks its archive with the developer's key
+before unpacking; Squirrel does not (note, D2).
+
+### 4. Who signs the manifest, and when (the coordinator's own; a changed route, with its limits said)
+
+The update file exists only after the app is signed and notarised on the
+development Mac, after the tag's CI run. So the tag's run no longer
+signs a manifest. This departs from "as it is" (items 3 and 4, where CI
+signs at the tag) in WHEN and by WHICH workflow key 1 signs, not in who
+can make it sign; it is the coordinator's own, forced by the hash, and
+was told to the maintainer on 2026-12-11 with the summary of this
+decision. A second workflow, started by hand on the TAG's ref
+(`workflow_dispatch`, environment `release`), signs it when: the version
+is the tag's (never an input); the release for that tag is a draft; it
+has no `garim-update.txt`; the named asset is on it; the asset's SHA-256
+equals the one given as input (printed by the Mac's release script).
+
+What these conditions are and are not: they stop mistakes (the wrong
+file, a second manifest by accident). They do not stop whoever holds the
+log-in: that party can delete the manifest from the draft release, swap
+the zip and dispatch again, or turn a published release back into a
+draft; key 1 signs as often as it is asked while a release is a draft.
+What limits that party is section 3 (b), nothing in this section. The
+release checklist has three values compared before publishing: the hash
+the Mac's script printed, the hash in the signed manifest, and the hash
+of the zip on the draft release. Since agents prepare releases, that
+comparison too reaches the maintainer through the party it would guard
+against: it catches mistakes, not that party. Dispatching the signing
+workflow for a real release, like pushing its tag and publishing it, is
+done only on the maintainer's word for that release (conduct, not
+mechanism).
+
+### 5. The update file (the coordinator's own)
+
+A zip of the stapled `Garim.app`, made with `ditto -c -k --keepParent`
+(the form Apple's notarisation page uses for an app; the stapled ticket
+is inside the bundle and survives) and unpacked with `/usr/bin/ditto -x
+-k`, as Sparkle and Squirrel.Mac unpack zips (note, D1). Tauri unpacks a
+tar in-process with Rust crates: not followed, it would add archive
+dependencies. The disk image stays for first installs.
+
+### 6. When Garim checks, and what it sends (the coordinator's own)
+
+The first check is 30 seconds after start (Firefox's delay; one
+precedent: Sparkle checks at once when overdue, Chromium within a
+second); the later ones once a day (Sparkle's default), each at a random
+moment within its day (not the first), in wall-clock time with a rule
+for a clock set back (the design's) (Signal polls at a random time
+within its interval; Chromium stretches one period in ten). After sleep
+the timer fires once, not once per missed period (Sparkle). (Note, D9.)
+The request is today's: one GET, `User-Agent: Garim`, no version, no
+identifier. The download reveals to GitHub that this address runs a
+version below the newest. "Check now" stays.
+
+Metered and Low Data Mode networks: not detected. Apple's guidance is to
+put off discretionary transfers on a constrained or expensive path
+(`NWPath.isConstrained`, `isExpensive`); no updater surveyed does so on
+macOS (Chromium's source says macOS has no mechanism it uses), and
+`ureq` cannot see those flags (note, D7). Garim follows the updaters,
+against Apple's guidance: a stated limit; the file is about 30 MB and is
+fetched once per attempt: a file that was fetched and refused by a check
+is not fetched again in the same run, and an update whose new Garim did
+not come up is fetched again when it is tried again (R4: a small number
+of times per run); the file is deleted after each attempt, and nothing
+about it is kept across starts.
+
+### 7. When Garim installs (the coordinator's own)
+
+Only when all hold: Garim runs from `/Applications/Garim.app`;
+`/Applications` and the bundle are writable by the user; the count of
+apps reading Garim Camera is KNOWN and zero, no capture loop exists and
+the window is not shown, for five minutes without a break, counted after
+the last wake (`Instant` does not advance in sleep on macOS, so the
+design needs a wake signal or wall-clock time, as Sparkle stores a
+date); automatic install is not off for this run (section 3 b).
+
+The five minutes have one precedent for an idle time before an
+unattended install: Firefox on macOS restarts itself for an update after
+300 s with no window (note, D6). Sparkle has a five-minute idle rule
+too, but it decides when a scheduled update's ALERT may show at once,
+not when to install, and it is not applied to background apps; Sparkle's
+automatic installs wait for the app to quit (note, D6). Among the
+menu-bar apps of note D6 only Stats installs by itself, at once, with no
+idle condition; Rectangle, MonitorControl and Maccy install nothing by
+themselves, and none of the four has an idle threshold before installing
+or relaunching (searched, with the terms in note D6: none found).
+
+`quit_allowed` alone is not enough: it lets an unknown reader count
+through; with the camera extension switched off the count stays unknown
+and Garim never installs (About says a newer version exists). If
+`/Applications` is not writable Garim asks for no password and About
+says the same (Sparkle too declines to prompt during automatic installs;
+Squirrel, Tauri and Stats prompt: note, D5).
+
+An update whose camera extension would need the user's approval is not
+installed unattended: Garim installs by itself only when a switched-on
+extension of its own exists (then macOS replaces it without a prompt,
+ADR-0012); otherwise About says a newer version exists and waits for a
+press.
+
+A pressed install (section 10) has its own conditions: the window is
+shown by definition, so not "window hidden for five minutes"; still the
+reader count known and zero and no loop.
+
+Before the swap, on the unpacked bundle: section 3 (b); its version
+EQUALS the manifest's; its minimum system version is at or below the
+running system's; it holds the running architecture.
+
+**The swap and the restarts: what must hold** (the protocol is the
+design's; note, D3):
+
+- **R1.** The bundle is replaced by the running Garim itself, with no
+  helper process and no password prompt (Tauri renames its own running
+  bundle; Sparkle and Squirrel use helpers because they do not relaunch
+  themselves).
+- **R2.** Before the bundle changes, the old process is sealed as
+  ADR-0012's restart seals it (no loop may start, nothing more is loaded
+  from the bundle), and the reader count is read AGAIN from its source
+  after the seal; if it is not a known zero, the install is abandoned
+  (the host is a background app and may be napped: a count from minutes
+  ago is not enough).
+- **R3.** The replacement: the new bundle is unpacked on the same volume
+  in the system's item-replacement directory for
+  `/Applications/Garim.app` (as Sparkle:
+  [`Sparkle/SUFileManager.m`](https://github.com/sparkle-project/Sparkle/blob/ab7d71291238/Sparkle/SUFileManager.m)
+  :668; the one directory outside the config directory this adds, named
+  in the rule's review item 2); the installed bundle is renamed aside
+  into that directory and the new one renamed into place; if the second
+  rename fails the first is undone; if the undo fails too, no
+  `/Applications/Garim.app` exists (R4's end (ii), and worse: nothing to
+  start): a stated limit, with the power cut. Sparkle's fallback,
+  Firefox, Squirrel and Tauri all do this and restore on failure. The
+  atomic exchange (`renamex_np`, which Sparkle and Tauri try first) is
+  NOT taken: its safe binding (`rustix`) is not in the shipped macOS
+  app's dependency graph, so it would be a new dependency; the cost is a
+  stated limit: a power cut between the two renames leaves no
+  `/Applications/Garim.app`, and the user installs again from the disk
+  image.
+- **R4. The end of a failed update.** Whatever fails, at the end exactly
+  one of these holds: (i) exactly one Garim of the OLD version runs from
+  the OLD bundle, started fresh (never the old process unsealed in place
+  when the successor had replaced the extension: a process that saw the
+  old camera device never sees the replaced one; measured on the
+  development Mac, four of four), and it has put the extension back (the
+  replacement rule is "versions differ"; that macOS replaces the
+  extension with a LOWER version without asking the user is NOT
+  measured: a rehearsal row); or (ii) no Garim runs and no tray glyph is
+  left. NEVER: the new program running over the old bundle's files, or
+  two Garims. The roll-back is itself a launch chain with its own
+  failure; the design writes it out against ADR-0012's code (one retake
+  of the lock; taken: put the bundles back, then the fresh old start;
+  held: quit) and proves the end state by a test per failure it can
+  name. A version that failed is not banned for good (a first launch of
+  a new notarised bundle may be slower than ADR-0012's measured ones):
+  it is tried again at the next period, a small number of times per run;
+  no time and no version is written to the settings file, and no state
+  file is added (how many times per run: the design's). Known members of
+  (ii) or worse, stated as limits: a successor that took the lock,
+  replaced the extension and then died; the user's own Quit of the old
+  Garim, or its crash, in the seconds the successor is still trying the
+  lock.
+- **R5. The chain ends, and nothing sits unseen.** An update start is
+  blind to Garim Camera once (measured on the development Mac: six of
+  six) and restarts itself once with NO WINDOW. A start with no window
+  does not exist in Garim today (every start opens its window, and a
+  shown main view asks for the camera): it is new start-up and window
+  code, in scope, carried by the marker. The marker is ONE environment
+  variable with more values, the existing restart marker; never a second
+  variable (a launched Garim inherits the launcher's environment with
+  only that one replaced). This AMENDS ADR-0012, whose rule restarts a
+  blind Garim only when its window shows (Firefox's restart with no
+  window is the precedent for restarting unseen). The process after the
+  update start's restart is a plain restarted one: it never restarts
+  again. If that one is blind too, it shows its window with the existing
+  "reopen" frame. A ROLL-BACK START (the fresh old Garim of R4) replaces
+  the extension too and so is blind once too: it carries its own value
+  of the same marker and follows the same rule: one restart with no
+  window, then a plain restarted one, the same end. NOT measured yet,
+  and the first rehearsal rows: a start with no window that replaces the
+  extension (every measured start had a window). An update start holds
+  the starts of readers until its first verdict, so a call app that
+  opens Garim Camera in those seconds waits instead of reading a dead
+  camera; stated as a limit. Tests:
+  `an_update_start_that_is_blind_restarts_once_with_no_window`,
+  `an_update_start_restarted_once_never_restarts_again`,
+  `a_blind_restarted_one_after_an_update_shows_its_window`,
+  `a_rollback_start_that_is_blind_restarts_once_with_no_window`.
+- **R6.** The old process hands over and waits by ADR-0012's own lock
+  protocol and bounds; the design sets the wait for an update start so
+  that a healthy but slow successor is never rolled back (ADR-0012
+  measured the new Garim holding the lock 0.16 to 0.27 s after it was
+  asked for; the rows measured on the development Mac on 2026-12-11
+  gave 0.16 to 0.53 s; when the system's answer
+  to the launch arrives relative to that was not measured, and the
+  restart tries the lock once at that answer: that single try is not
+  enough for an update, whose first launch of a new bundle may be
+  slower), retakes the lock BEFORE touching
+  the bundle again, and an update start refuses to run when the bundle
+  it runs from is not of its own version.
+- **R7.** The old bundle is deleted by the Garim that took over; if a
+  user's own start took the lock instead, it may stay in the replacement
+  directory, which the system clears.
+
+App Management (macOS 13 and later): "Apps validly signed by the same
+developer account or team will continue to be able to update each other"
+([WWDC22 session 10096](https://developer.apple.com/videos/play/wwdc2022/10096/),
+read 2026-12-11); check (b) has proved the team; Garim adds no
+`NSUpdateSecurityPolicy` (Sparkle advises against it: note, D4). The
+rehearsal confirms no prompt on a real machine.
+
+**A revisit trigger.** ADR-0012's rule 2 (Garim started by a camera's
+use and quitting 30 s after the last reader) is decided but not built on
+macOS. When it is, five idle minutes never happen in a Garim that lives
+only during calls, and a check 30 s after such a start would tell GitHub
+when calls begin: this section and section 6 are decided again then
+(install at quit becomes the natural moment, as Sparkle does).
+
+### 8. Failures (the coordinator's own)
+
+Logged by kind, without paths that hold a user's name; tried again at
+the next period; no dialog, nothing in the tray (Sparkle's automatic
+mode and Squirrel stay silent; Firefox tells after 10 failed checks;
+Signal after one day: note, D8). About shows this run's last check, its
+result and the version found, so a user who looks can see a Garim that
+cannot update itself (this reverses `docs/ui-spec.md` 7.1, where a
+result is shown only within a visit: intended). A file that fails its
+hash or check (b) is deleted and not fetched again in that run.
+
+### 9. Downgrade and freshness (the coordinator's own)
+
+Only a version above the running one; no stored counter, no expiry
+(Sparkle, Signal, Tauri: newer only; TUF and Mullvad add expiry and
+counters, which need re-signing on a schedule: note, B1). A replay needs
+GitHub itself to serve the old file.
+
+### 10. The user's switch (the default: the maintainer's, item 2; the rest the coordinator's own)
+
+One setting in Settings, 자동 업데이트, ON by default. Off: nothing
+connects without a press. A press of "Check now" checks and, when a
+newer version is found, offers to install it under the same conditions
+and checks (Sparkle's manual check installs); it never installs without
+that second press when the switch is off. After a pressed install the
+successor shows its window (the user asked for it and expects one): a
+pressed install's start carries its own value of the marker, and R5's
+"no window" is for unattended starts only. No question at first run; no
+rule of the repository requires a notice before the first connection
+once invariant 3 is changed (ADR-0026's consent section was about the
+press).
+
+### 11. Where the code lives, the files it writes, and the rules that change
+
+The check and the download stay in `garim-app`'s updater module (the one
+place `clippy.toml` allows network calls; the download is a second GET
+with a larger bound and its own deadline). The macOS-only parts (the
+signature check, the replacement, the bundle's facts) live in
+`garim-app`'s `platform` module, where the rules already allow
+`cfg(target_os)`.
+
+Files outside the configuration directory, all of them, for the rule's
+review item 2: (1) the downloaded zip, in the user's cache directory for
+Garim's bundle identifier (`~/Library/Caches/<bundle
+identifier>/update/`), deleted after the install, after a refusal, and
+at each start; (2) the unpacked new bundle and, after the replacement,
+the old bundle, in the system's item-replacement directory for
+`/Applications/Garim.app` (R3), deleted by the Garim that took over
+(R7); (3) `/Applications/Garim.app` itself, replaced. Nothing else, and
+no state file.
+
+Sentences that change in the pull request that makes them true
+(proposed wording; the exact words are the design's): `CLAUDE.md`
+invariant 3 ("No network except the update check and, on macOS, the
+download of an update: on macOS Garim checks by itself about once a day
+unless the user turns that off, on Windows and Linux only on a press; an
+update is installed only when its hash is the signed one and its code
+signature is Garim's developer's and notarised."); `privacy-invariants.md`
+(the opt-in sentence; the CI-key sentence removed, item 5; review item 2
+as listed above); ADR-0003, ADR-0010 (its table of what may leave the
+config directory), ADR-0012 (R5's amendment), ADR-0026;
+`docs/ui-spec.md` 7.1; `docs/release.md`; README; the About and Settings
+strings; the manifest's fuzz target and seeds.
+
+### How the rehearsal is done (the maintainer's, item 10)
+
+Garim reads only `releases/latest`, which serves published releases
+that are not pre-releases. An update of one build to the next can
+therefore be watched end to end only against published releases. Three
+ways, each with its cost:
+
+- **R-1.** Two published 0.0.x releases before 0.1.0 (say 0.0.4 with the
+  updater, then 0.0.5). Cost: both are public downloads of rehearsal
+  builds, each published on the maintainer's word; from then on every
+  installed 0.0.x updates itself up the chain, which is also what proves
+  the path that 0.1.0's users will take. Recommended.
+- **R-2.** A rehearsal build that reads another address. Cost: a build
+  switch in the updater, which ADR-0026 forbade ("in every build"); it
+  would need an amendment, and what is rehearsed is then not the shipped
+  code path.
+- **R-3.** No rehearsal of the whole path: tests with a fake release
+  host and a stand-in directory only. Cost: the first real automatic
+  update is 0.1.0 to 0.1.1, in the field.
+
+Asked with these three and their costs, the maintainer answered on
+2026-12-11: "자동업데이트 리허설: 1": R-1. Each of the two publications
+still needs their word for that release.
+
+### Numbers, and their conditions
+
+Measured on the development Mac (Apple M1), 2026-12-11; none on another
+machine.
+
+- A start by Launch Services that replaces the extension is blind six of
+  six; it says so 5.2 to 5.5 s after "completed"; the successor lists
+  the camera at its first look; the lock is taken 0.16 to 0.53 s after
+  it is asked for; the chain old, update start (blind), restarted
+  successor takes about 8 s (ADR-0012: 7.4 to 8.5 s from the old
+  Garim's start to the new one holding the lock).
+- A reader across the replacement: grey within 0.19 s; disconnected
+  14 ms after "completed"; no frame for 72 s in that session; a new
+  session got the picture at once.
+- The installed extension survives the bundle being moved out and
+  another copied in (dozens of times).
+- A process that saw the old camera device never lists the replaced one:
+  four of four.
+- Each replacement leaves one extension copy "terminated, waiting to
+  uninstall on reboot" until the Mac restarts: about 170 on the
+  development Mac.
+- `codesign --verify --deep --strict --test-requirement='=notarized'`
+  passes on the installed 0.0.3 and its extension and fails on an
+  Apple-signed program that is not notarised.
+
+### Stated limits
+
+- A call app that starts reading Garim Camera in the seconds of the swap
+  and the two restarts finds the camera grey, then gone until it is
+  chosen again (ADR-0012's limit; the restart alone was measured at 7.4
+  to 8.5 s).
+- Another user's session on the same Mac is not seen (Sparkle documents
+  the same limit: note, D10).
+- If the developer team ever changes, no installed Garim can update
+  itself across that change (both checks are required; Sparkle's
+  rotate-one-of-two route is not available): the user installs by hand
+  once.
+- Metered and Low Data Mode networks are not detected (section 6).
+- A failed undo of the first rename, or a power cut between the two
+  renames, leaves no `/Applications/Garim.app` (R3).
+- The members of R4's end (ii) or worse named in R4.
+- A call app that opens Garim Camera while an update start holds the
+  starts of readers waits (R5).
+- `ditto` unpacks bytes that only key 1 vouches for (section 3, ORDER).
+
+### Consequences
+
+- Every installed Garim on macOS connects to GitHub about daily; its
+  presence on a network is observable by timing.
+- A release needs: the tag's run, the Mac's signing and notarising, the
+  upload of the image and the zip, the hand-started signing workflow
+  with the zip's hash, then the publish.
+- Each update that replaces the camera extension leaves one old
+  extension copy "terminated, waiting to uninstall on reboot" until the
+  Mac restarts (measured on the development Mac: about 170, no harm
+  seen).
+- To put code on users' Macs through the update, one needs the ability
+  to make CI sign (the GitHub log-in), the Developer ID certificate (the
+  development Mac's keychain) AND Apple's notarisation of that build.
+  Agents on that Mac can use both today (item 4); the maintainer
+  accepted the arrangement.
+- An update waits for five idle minutes; it can still collide with a
+  call that starts in the seconds of the swap (section 7).
+- The swap is the largest new failure surface in 0.1.0.
+- License consequence: no code is copied from the precedents; two direct
+  dependency lines (`security-framework`, `core-foundation`) of crates
+  already in the shipped macOS app's dependency graph.
+
+### Open for the design
+
+The manifest's keys; the scheduler in wall-clock time against a clock
+set back, and "since the last wake" (the window already measures the gap
+between wall and monotonic time); the protocol of R1 to R7 against
+ADR-0012's code, written and checked against that code; the start with
+no window; the marker's values; what About shows in each state, and the
+strings; a pressed install's flow; the tests below.
+
+### Confirmation
+
+Tests:
+
+- a fake release host; a replacement in a stand-in directory;
+- a wrongly signed, an un-notarised, an other-version and a
+  newer-minimum-system bundle, each refused;
+- a zip with an escaping entry:
+  `a_zip_with_an_escaping_symlink_writes_nothing_outside`;
+- each failure of R4 ending in its stated state;
+- `an_update_start_that_is_blind_restarts_once_with_no_window`,
+  `an_update_start_restarted_once_never_restarts_again`,
+  `a_blind_restarted_one_after_an_update_shows_its_window`,
+  `a_rollback_start_that_is_blind_restarts_once_with_no_window`;
+- the release script's `codesign --verify --deep --strict
+  --test-requirement` on the app inside the mounted image, failing the
+  release when it does not pass, and the bundle check refusing a release
+  bundle without the team entry.
+
+Rehearsal rows owed (not measured on 2026-12-11), run by R-1:
+
+- a start with no window replacing the extension;
+- App Management when Garim replaces its own bundle;
+- the extension put back to a lower version without a prompt;
+- `notarized` satisfied offline from the stapled ticket;
+- a signed, not notarised Garim refused;
+- the first launch time of a new notarised bundle.
+
+## Pros and Cons of the Options
+
+### 1. Check and tell only (A)
+
+- Good, because it needs a fraction of B (item 7).
+- Bad, because the maintainer chose B (items 2 and 7).
+
+### 2. Ask at first run
+
+- Good, because Sparkle (second launch) and KeePassXC ask first (note,
+  B2).
+- Bad, because the maintainer chose default on, as OBS, Signal and
+  Firefox do.
+
+### 3. B, on by default (chosen)
+
+- Good, because the maintainer chose it (items 2 and 7).
+- Bad, because every Garim connects about daily, and the swap is the
+  largest new failure surface in 0.1.0 (Consequences).
+
+### 4. Key 2 only
+
+- Good, because CI could then not produce a manifest Garim accepts.
+- Bad, because the maintainer declined it (item 4).
+
+### 5. No signature check of the new app (Tauri)
+
+- Bad, because the GitHub log-in alone could then put any app on every
+  user's Mac; the maintainer chose the check (item 6).
+
+### 6. Install on quit (Sparkle)
+
+- Bad, because a tray app is rarely quit (revisited with ADR-0012's rule
+  2, section 7).
+
+### 7. A helper process for the swap (Sparkle, Squirrel)
+
+- Bad, because it is not needed, and it would need its own signing.
+
+### 8. The disk image as the update file
+
+- Bad, because it needs `hdiutil`.
+
+### 9. A Rust archive library (Tauri)
+
+- Bad, because new dependencies.
+
+### 10. Sparkle itself
+
+- Bad, because it is a framework with its own key scheme and windows.
+
+## More Information
+
+Relates to ADR-0003 (distribution), ADR-0010 (what may leave the
+configuration directory), ADR-0012 (the extension's replacement and the
+restart, amended by R5) and ADR-0026 (the manual check, superseded in
+scope). Garim's release arrangements and the two public update keys:
+`docs/release.md`; the release workflow: `.github/workflows/release.yml`;
+the updater: `crates/garim-app/src/updater/`.
+
+The precedents, with the file and line of each claim, the quotes, where
+the projects disagree and what was not verified:
+`research_notes/automatic-update-precedents.md`. The sources this ADR's
+decisions lean on, at these commits:
+
+| Project | Commit or date | Licence | Leaned on by |
+| --- | --- | --- | --- |
+| [sparkle-project/Sparkle](https://github.com/sparkle-project/Sparkle/tree/ab7d71291238) (tag 2.10.1) | ab7d71291238 | MIT-style (its LICENSE) | 3 (b), 3 ORDER, 5, 6, 7, R3, 8, 9, 10 |
+| [sparkle-project/Sparkle](https://github.com/sparkle-project/Sparkle/tree/57b57fe39c54) | 57b57fe39c54 | as above | 9 (newer only) |
+| [Sparkle's documentation](https://github.com/sparkle-project/sparkle-project.github.io/tree/961b2683a383) | 961b2683a383 | (not recorded) | 5, 6, 7 |
+| [Squirrel/Squirrel.Mac](https://github.com/Squirrel/Squirrel.Mac/tree/4ad097499fab) | 4ad097499fab | MIT | 3 (b), 5, R1, R3, 8 |
+| [tauri-apps/plugins-workspace](https://github.com/tauri-apps/plugins-workspace/tree/dbddc283052e) | dbddc283052e | MIT/Apache-2.0 | 3 (a), 5, R1, R3, 9 |
+| [mozilla-firefox/firefox](https://github.com/mozilla-firefox/firefox/tree/c2d0c09e1578) | c2d0c09e1578 | MPL-2.0 (ideas only) | 3 (a), 6, 7, R3, R5, 8 |
+| [signalapp/Signal-Desktop](https://github.com/signalapp/Signal-Desktop/tree/9ba3cfacff19) | 9ba3cfacff19 | AGPL-3.0 (ideas only) | 3 (a), 6, 8, 9 |
+| [chromium/chromium](https://github.com/chromium/chromium/tree/7de1c8e612b0) | 7de1c8e612b0 | BSD-3-Clause | 6 |
+| [google/omaha](https://github.com/google/omaha/tree/c3e428cce2af) | c3e428cce2af | Apache-2.0 | 3 (a) |
+| [theupdateframework/specification](https://github.com/theupdateframework/specification/tree/e2bc7d83d074) | e2bc7d83d074 | (not recorded) | 3 (a), 9 |
+| [mullvad/mullvadvpn-app](https://github.com/mullvad/mullvadvpn-app/tree/07e0df24d894) | 07e0df24d894 | GPL-3.0 | 3 (a), 9 |
+| [exelban/stats](https://github.com/exelban/stats/tree/8f748c2f34be) | 8f748c2f34be | MIT | 3 (b), 7 |
+| [rxhanson/Rectangle](https://github.com/rxhanson/Rectangle/tree/99bfa5487867), [MonitorControl](https://github.com/MonitorControl/MonitorControl/tree/7cfe64500d19), [p0deje/Maccy](https://github.com/p0deje/Maccy/tree/4f63376667ef) | as linked | (see the note) | 7 |
+| [obsproject/obs-studio](https://github.com/obsproject/obs-studio/tree/069b13f5a7b5), [keepassxreboot/keepassxc](https://github.com/keepassxreboot/keepassxc/tree/2bc4c186808a) | as linked | (see the note) | 10, option 2 |
+| Apple, [WWDC22 session 10096](https://developer.apple.com/videos/play/wwdc2022/10096/); "Customizing the notarization workflow"; `NWPath` | read 2026-12-11 | | 3 (b), 5, 6, 7 |

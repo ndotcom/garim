@@ -34,3 +34,4 @@ the `/adr` skill.
 | [0026](0026-opt-in-update-check.md) | A manual update check that only tells: one signed file from GitHub Releases, and the releases page opened by the user | accepted |
 | [0027](0027-the-windows-installer-is-inno-setup-per-machine-and-ships-no-microsoft-runtime.md) | The Windows installer is Inno Setup, per machine, registers the camera, and ships no Microsoft runtime | accepted |
 | [0028](0028-the-background-effect.md) | The background effect: blur or a picture behind the person, from MediaPipe's landscape Selfie Segmenter converted by Garim, on a thread of its own | accepted |
+| [0029](0029-garim-updates-itself.md) | Garim updates itself: on macOS it checks, downloads and installs by itself, on by default | accepted |
