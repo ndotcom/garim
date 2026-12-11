@@ -198,6 +198,14 @@ every start of the product: Garim starts without the model and draws
 installation: a named model that is missing, changed or cannot be built
 exits 1, exactly as the landmark model does; only a development start
 that names no background model prints "not checked".
+Since #676 (be26829, 2026-12-12) the product also reads and hashes the
+background model's file once at each start, off the frame path, only to
+tell the window whether 흐림 and 이미지 can be offered; a missing or
+changed file is not an error of the start (measured 5.0 and 4.5 ms in two
+debug test runs on the M1; not measured in a release build). Both
+statements hold: the mode's check builds the model and decides an exit
+code; the start's read decides only what the window offers. (Entered by
+the coordinator; wording to be reviewed by the maintainer.)
 Accepted with ADR-0028 (maintainer, 2026-12-11); the sentences on which
 system carries the file from which change, on the two pull requests, on
 no tag between them and on the self-check are the coordinator's own,
