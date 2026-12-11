@@ -2,10 +2,9 @@
 //! Garim's real window on synthetic video, for looking at the window and
 //! for smoke runs: `cargo run -p garim-app --example fake_video`, or with
 //! the cover style it starts with, `cargo run -p garim-app --example
-//! fake_video -- emoji` (`mask`, the default, `whole-face`, `mosaic` or
-//! `emoji`). So that the tick and the badge show on something other than
-//! the first item, `whole-face` starts with the colour 블루 and `emoji`
-//! with the cat.
+//! fake_video -- emoji` (`mask`, the default, `mosaic` or `emoji`). So
+//! that the badge shows on something other than the first item, `emoji`
+//! starts with the cat.
 //!
 //! Two options may stand beside the style word, in any order, each at
 //! most once. `--language en` or `--language ko` sets the language the
@@ -70,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::platform::{self, StartEnvironment};
-use garim_app::settings::{Swatch, UserSettings};
+use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_app::updater::{FailureKind, UpdateState};
 use garim_app::window::{CameraAccess, DriverSetupSeam, UpdateSeam};
@@ -84,7 +83,7 @@ use support::{Feed, FeedSource, Setup, moving_face, one, script};
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
 
-const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji] \
+const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed]";
 
@@ -107,13 +106,6 @@ fn starting_settings(argument: Option<&str>) -> Option<UserSettings> {
     let defaults = UserSettings::default();
     let (style, settings) = match argument.unwrap_or("mask") {
         "mask" => (CoverStyle::Mask, defaults),
-        "whole-face" => (
-            CoverStyle::WholeFace,
-            UserSettings {
-                colour: Swatch::Blue,
-                ..defaults
-            },
-        ),
         "mosaic" => (CoverStyle::Mosaic, defaults),
         "emoji" => (
             CoverStyle::Emoji,
@@ -464,7 +456,8 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 13] = [
+        let refused: [&[&str]; 14] = [
+            &["whole-face"],
             &["--setup", "nope"],
             &["--colour", "red"],
             &["--setup", "install", "--setup", "failed"],

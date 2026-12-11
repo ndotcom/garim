@@ -2931,8 +2931,8 @@ fn a_success_after_failures_then_a_new_failure_warns_again() {
         choose_and_flush(&mut app, CoverStyle::Mosaic);
         choose_and_flush(&mut app, CoverStyle::Emoji);
         unblock(&path);
-        choose_and_flush(&mut app, CoverStyle::WholeFace);
-        assert_eq!(written(&path), Some(styled(CoverStyle::WholeFace)));
+        choose_and_flush(&mut app, CoverStyle::Mosaic);
+        assert_eq!(written(&path), Some(styled(CoverStyle::Mosaic)));
         fs::remove_file(&path).expect("the file");
         block(&path);
         choose_and_flush(&mut app, CoverStyle::Mask);

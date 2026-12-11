@@ -6,11 +6,9 @@
 
 controls-style = 가리는 방식
 controls-style-mask = 마스크
-controls-style-whole-face = 얼굴 전체
 controls-style-mosaic = 모자이크
 controls-style-emoji = 이모지
 controls-mask-colour = 마스크 색
-controls-cover-colour = 가림 색
 controls-mosaic-size = 모자이크 크기
 controls-emoji = 이모지
 controls-mosaic-fine = 잘게

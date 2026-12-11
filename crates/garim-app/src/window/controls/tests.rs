@@ -120,20 +120,24 @@ fn circles(tree: &Tree) -> Vec<&CircleShape> {
     found
 }
 
-const STYLES: [CoverStyle; 4] = [
-    CoverStyle::Mask,
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Emoji,
-];
+/// Each offered style's segment is named by its own message.
+#[test]
+fn the_style_names_follow_the_offered_styles_in_order() {
+    let expected = [
+        (CoverStyle::Mask, "controls-style-mask"),
+        (CoverStyle::Mosaic, "controls-style-mosaic"),
+        (CoverStyle::Emoji, "controls-style-emoji"),
+    ];
+    let found: Vec<_> = OFFERED_STYLES.into_iter().zip(STYLE_IDS).collect();
+    assert_eq!(found, expected);
+}
 
 #[test]
 fn the_middle_control_follows_the_mode() {
     let strings = english();
     let colours = ["White", "Beige", "Pink", "Blue", "Sky", "Black"];
-    let expected: [(&str, &[&str]); 4] = [
+    let expected: [(&str, &[&str]); 3] = [
         ("Mask colour", &colours),
-        ("Cover colour", &colours),
         ("Mosaic size", &["Fine", "Medium", "Coarse"]),
         (
             "Emoji",
@@ -147,7 +151,7 @@ fn the_middle_control_follows_the_mode() {
             ],
         ),
     ];
-    for (style, (label, names)) in STYLES.into_iter().zip(expected) {
+    for (style, (label, names)) in OFFERED_STYLES.into_iter().zip(expected) {
         let (tree, _) = shown(&strings, &user(style));
         let groups = groups(&tree);
         assert_eq!(groups.len(), 2, "{style:?}");
@@ -162,33 +166,50 @@ fn the_middle_control_follows_the_mode() {
             .into_iter()
             .map(|node| node.label().unwrap_or_default())
             .collect();
-        assert_eq!(segments, ["Mask", "Face", "Mosaic", "Emoji"]);
+        assert_eq!(segments, ["Mask", "Mosaic", "Emoji"]);
     }
 }
 
 #[test]
-fn mask_and_whole_face_share_one_colour() {
-    let strings = english();
-    for style in [CoverStyle::Mask, CoverStyle::WholeFace] {
-        let pink = UserSettings {
-            colour: Swatch::Pink,
-            ..user(style)
-        };
-        let (tree, _) = shown(&strings, &pink);
-        assert_eq!(toggled(&tree, groups(&tree)[1]), ["Pink"], "{style:?}");
+fn the_style_group_has_three_segments() {
+    for (locale, names) in [
+        (Locale::Ko, ["마스크", "모자이크", "이모지"]),
+        (Locale::En, ["Mask", "Mosaic", "Emoji"]),
+    ] {
+        let (tree, _) = shown(&Strings::new(locale), &user(CoverStyle::Mask));
+        let segments: Vec<_> = children(&tree, groups(&tree)[0])
+            .into_iter()
+            .map(|node| node.label().unwrap_or_default())
+            .collect();
+        assert_eq!(segments, names, "{locale:?}");
     }
-    let chosen = click_item(&strings, &user(CoverStyle::WholeFace), "Blue");
-    let expected = UserSettings {
-        colour: Swatch::Blue,
-        ..user(CoverStyle::WholeFace)
+}
+
+/// The swatch row, labelled 마스크 색, shows under 마스크 and under no other
+/// style; a `WholeFace` held in memory (a style the control does not offer)
+/// shows 마스크 chosen and the same row.
+#[test]
+fn the_colour_row_shows_under_the_mask_only() {
+    let strings = Strings::new(Locale::Ko);
+    let pink = |style| UserSettings {
+        colour: Swatch::Pink,
+        ..user(style)
     };
-    assert_eq!(chosen, Some(expected));
-    let back = UserSettings {
-        style: CoverStyle::Mask,
-        ..expected
-    };
-    let (tree, _) = shown(&strings, &back);
-    assert_eq!(toggled(&tree, groups(&tree)[1]), ["Blue"]);
+    for style in [CoverStyle::Mask, CoverStyle::WholeFace] {
+        let (tree, _) = shown(&strings, &pink(style));
+        let groups = groups(&tree);
+        assert_eq!(toggled(&tree, groups[0]), ["마스크"], "{style:?}");
+        assert_eq!(groups[1].label(), Some("마스크 색"), "{style:?}");
+        assert_eq!(toggled(&tree, groups[1]), ["핑크"], "{style:?}");
+    }
+    for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
+        let (tree, _) = shown(&strings, &pink(style));
+        assert_ne!(groups(&tree)[1].label(), Some("마스크 색"), "{style:?}");
+        assert!(
+            tree.nodes.iter().all(|node| node.label() != Some("핑크")),
+            "{style:?}: a swatch is shown"
+        );
+    }
 }
 
 /// A click on `name`; the tree of the pass that made the choice.
@@ -302,7 +323,7 @@ fn rects_outside_the_slot(tree: &Tree, whole: Rect) -> Vec<Rect> {
 fn nothing_outside_the_slot_moves_between_modes() {
     let strings = english();
     let mut seen = Vec::new();
-    for style in STYLES {
+    for style in OFFERED_STYLES {
         let (tree, whole) = shown(&strings, &user(style));
         let slot = bounds(groups(&tree)[1]);
         assert!(whole.contains_rect(slot), "{style:?}");
@@ -509,7 +530,7 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
         let segments = segment_texts(&tree);
-        assert_eq!(segments.len(), 7, "{locale:?}");
+        assert_eq!(segments.len(), 6, "{locale:?}");
         for (name, room) in segments {
             let painted = painted_texts(&tree, &name);
             let [text] = painted[..] else {
@@ -547,7 +568,7 @@ fn a_label_too_long_is_cut_with_an_ellipsis_inside_its_segment_and_keeps_its_ful
 
 #[test]
 fn the_pseudo_locale_moves_nothing() {
-    for style in STYLES {
+    for style in OFFERED_STYLES {
         let rects = |locale| {
             let (tree, whole) = shown(&Strings::new(locale), &user(style));
             let mut rects = vec![whole];
