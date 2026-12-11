@@ -683,20 +683,17 @@ pub(crate) const fn no_matte_output(
 }
 
 /// The background note the loop's `status` calls for (pure), for an effect
-/// that sends `sent` with no matte (`None`: the effect is off). None while
-/// the picture `stood`: a kept frame is sent, not what this note describes.
-/// A closed effect says so when the last frame had no matte or the wait is
-/// past its bound; an open one only once the wait is past its bound
-/// ([`Status::background_waiting`]).
+/// that sends `sent` with no matte (`None`: the effect is off). A closed
+/// effect says so when the last frame had no matte or the wait is past its
+/// bound; an open one only once the wait is past its bound
+/// ([`Status::background_waiting`]). A stand is the caller's to handle
+/// (`Preview::background_note`): while a kept frame is sent, this note does
+/// not describe what goes out.
 pub(crate) fn background_condition(
     status: &Status,
     sent: Option<NoMatteOutput>,
-    stood: bool,
 ) -> Option<BackgroundNote> {
     let sent = sent?;
-    if stood {
-        return None;
-    }
     let fault = match status.background {
         BackgroundState::Off => None,
         BackgroundState::CannotRun | BackgroundState::NotAnswering => (!status.matte_available
@@ -6260,7 +6257,7 @@ mod tests {
 
     /// The fault the rule gives each state, written out by hand:
     /// (state, matte available, waiting) to the fault, for a stored effect
-    /// that is on and a picture that does not stand.
+    /// that is on.
     const FAULTS: [(BackgroundState, bool, bool, Option<BackgroundFault>); 24] = {
         use BackgroundFault::{CannotRun as C, Waiting as W};
         use BackgroundState as S;
@@ -6307,25 +6304,20 @@ mod tests {
         for (state, matte, waiting, fault) in FAULTS {
             let status = background_status(state, matte, waiting);
             for sent in [None, Some(SENT[0]), Some(SENT[1]), Some(SENT[2])] {
-                for stood in [false, true] {
-                    let expected = match (sent, stood, fault) {
-                        (Some(sent), false, Some(fault)) => Some(BackgroundNote { fault, sent }),
-                        _ => None,
-                    };
-                    let got = background_condition(&status, sent, stood);
-                    assert_eq!(
-                        got, expected,
-                        "{state:?} {matte} {waiting} {sent:?} {stood}"
-                    );
-                    checked += 1;
-                }
+                let expected = match (sent, fault) {
+                    (Some(sent), Some(fault)) => Some(BackgroundNote { fault, sent }),
+                    _ => None,
+                };
+                let got = background_condition(&status, sent);
+                assert_eq!(got, expected, "{state:?} {matte} {waiting} {sent:?}");
+                checked += 1;
             }
         }
         // Every state, each with every pair of flags, is in the table.
         for state in BACKGROUND_STATES {
             assert_eq!(FAULTS.iter().filter(|row| row.0 == state).count(), 4);
         }
-        assert_eq!(checked, 6 * 4 * 4 * 2);
+        assert_eq!(checked, 6 * 4 * 4);
     }
 
     const WAITING_BLUR: Option<BackgroundNote> = Some(waiting(NoMatteOutput::Blurred));
@@ -6523,27 +6515,28 @@ mod tests {
     #[test]
     fn a_background_note_changes_no_other_row() {
         let three = [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred];
-        let note = cannot_run(NoMatteOutput::Blurred);
         let mut on_three = 0_u64;
         for input in every_facts() {
             let without = view(&input);
-            let with = view(&Facts {
-                background_note: Some(note),
-                ..input.clone()
-            });
-            if three.contains(&without.row) {
-                assert_eq!(
-                    StateView {
-                        picture: without.picture.clone(),
-                        ..with.clone()
-                    },
-                    without,
-                    "{input:?}"
-                );
-                assert_eq!(with.strip(), Some(&Message::plain(note.strip_id())));
-                on_three += 1;
-            } else {
-                assert_eq!(with, without, "{input:?}");
+            for (note, id) in BACKGROUND_NOTES {
+                let with = view(&Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                });
+                if three.contains(&without.row) {
+                    assert_eq!(
+                        StateView {
+                            picture: without.picture.clone(),
+                            ..with.clone()
+                        },
+                        without,
+                        "{input:?} {note:?}"
+                    );
+                    assert_eq!(with.strip(), Some(&Message::plain(id)), "{note:?}");
+                    on_three += 1;
+                } else {
+                    assert_eq!(with, without, "{input:?} {note:?}");
+                }
             }
         }
         assert!(on_three > 0);

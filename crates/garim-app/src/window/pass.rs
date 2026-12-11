@@ -431,7 +431,15 @@ impl Preview {
     /// What the stored settings send while the background effect is on and
     /// no matte applies ([`view_model::no_matte_output`]), for the background
     /// note of the passes from now on; `None` (the effect is off) until set.
+    /// A new value drops the note at once (the loop's clock is cleared, not
+    /// replaced): a note kept for its hide delay would say what is no longer
+    /// sent. The same value again changes nothing.
     pub fn set_background_sent(&mut self, sent: Option<NoMatteOutput>) {
+        if sent != self.background_sent
+            && let Some((_, clock)) = self.background.as_mut()
+        {
+            clock.clear();
+        }
         self.background_sent = sent;
     }
 
@@ -608,7 +616,7 @@ impl Preview {
             clock.clear();
             return None;
         }
-        let condition = view_model::background_condition(status, self.background_sent, false);
+        let condition = view_model::background_condition(status, self.background_sent);
         clock.seen(condition, now)
     }
 
@@ -1433,6 +1441,39 @@ mod tests {
         assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
         let strip = shown.view.strip().map(view_model::Message::id);
         assert_eq!(strip, UNAVAILABLE_BLUR_ID);
+    }
+
+    #[test]
+    fn switching_the_effect_off_drops_the_note_at_once() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(10);
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        preview.set_background_sent(None);
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), later);
+        assert_eq!(facts.background_note, None);
+        let tray = view_model::tray::tray_view(&facts, false, None);
+        assert_ne!(tray.glyph, view_model::tray::Glyph::MaskWithDot);
+        assert_ne!(
+            tray.sentence.id(),
+            "state-strip-background-unavailable-blur"
+        );
+        // From 흐림 to 이미지 with the condition gone: the note kept for the
+        // hide delay would name what is no longer sent.
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        preview.set_background_sent(Some(NoMatteOutput::Picture));
+        let answers = background_loop(1, BackgroundState::CannotRun, (true, false), false);
+        let facts = preview.unseen_facts_of(&answers, later);
+        assert_eq!(facts.background_note, None);
+        // The same value again keeps the clock.
+        let mut preview = blurring();
+        preview.unseen_facts_of(&cannot_run(1, false), start);
+        preview.set_background_sent(Some(NoMatteOutput::Blurred));
+        let facts = preview.unseen_facts_of(&answers, later);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
     }
 
     #[test]
