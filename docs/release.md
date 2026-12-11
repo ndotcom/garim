@@ -107,8 +107,9 @@ made. The draft has generated notes and no file. The run signs nothing.
     `com.apple.metadata:kMDItemWhereFroms` (the bundle check, in every
     form: `check-bundle: attributes: <path> carries <name>`; a value is
     never read or printed). `sign.sh` embeds the two provisioning
-    profiles without their extended attributes, so files downloaded with
-    a browser do not bring these in;
+    profiles by content alone, with no extended attribute (a copy made
+    with `cp -X` still carries quarantine), so files downloaded with a
+    browser do not bring these in;
   - the app carries a quarantine attribute (no update file is made from
     it), or the unpacked update file holds anything but `Garim.app`;
   - the developer team entry in the app is not the signing identity's
