@@ -19,9 +19,9 @@ mod support;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use garim_app::pipeline::Preview;
+use garim_app::pipeline::{BackgroundState, Preview};
 use garim_core::{CaptureErrorKind, CoverStyle, RegionDraw, Slot, StageError};
-use garim_render::{FrameCover, RenderSettings};
+use garim_render::{BackgroundEffect, FrameCover, RenderSettings};
 use support::*;
 
 thread_local! {
@@ -450,5 +450,83 @@ fn the_loop_allocates_nothing_per_frame_with_the_preview_wanted() {
         // Taking returns a picture to the loop, so its buffers rotate.
         assert!(harness.take_preview().is_some(), "frame {n} not copied");
     }
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// [`Setup::default`] with the background effect `background`.
+fn with_background(background: BackgroundEffect) -> Setup {
+    let mut setup = Setup {
+        counter: Some(thread_allocations),
+        ..Setup::default()
+    };
+    setup.settings.render.background = background;
+    setup
+}
+
+/// With the effect on and the segmenter answering, nothing is allocated
+/// per frame on the inference, output or matte thread. Each frame waits
+/// until the matte thread entered its run (the first input is only built),
+/// so every counted frame was run.
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_background_on() {
+    let mut harness = with_background(BackgroundEffect::Blur).start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+    }
+    assert_no_allocation_between_readings(&harness);
+    let matte = harness.segmenter.reading(LAST) - harness.segmenter.reading(WARM);
+    assert_eq!(matte, 0, "allocations on the matte thread");
+}
+
+/// The picture background with a segmenter that stops answering at frame
+/// 2: frames 100 ms apart, so the counted window crosses the bound from
+/// starting into not answering. The matte thread is blocked; the inference
+/// and output threads allocate nothing.
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_background_on_and_no_matte() {
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n >= 2 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..with_background(BackgroundEffect::Picture)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+        if n == 2 {
+            harness.segmenter.wait_held(1);
+        }
+    }
+    assert_eq!(
+        harness.status_now().background,
+        BackgroundState::NotAnswering
+    );
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// A segmenter that cannot be built: the stage is closed, and the
+/// inference and output threads allocate nothing per frame.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..with_background(BackgroundEffect::Blur)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+    }
+    assert_eq!(harness.status_now().background, BackgroundState::CannotRun);
     assert_no_allocation_between_readings(&harness);
 }

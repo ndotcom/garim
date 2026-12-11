@@ -374,6 +374,7 @@ impl ReadingSource {
                 }
                 Err(FATAL)
             },
+            || -> Result<garim_vision::Segmenter, StageError> { Err(FATAL) },
             pipeline::MaskReady::dental(),
             |_| Ok(Grey),
             settings,
