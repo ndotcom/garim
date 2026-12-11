@@ -900,6 +900,39 @@ designed. The sentences they correct are left above as accepted.
     compiled in; `bookshelf.jpg` and `lounge.jpg` stay in the repository
     and are held out until the maintainer has decided on the legible
     text each shows.
+13. **A pick of another picture (#686, 2026-12-12; the coordinator's
+    decisions; wording to be reviewed by the maintainer).** `RenderSettings`
+    gains `picture: Option<NonZeroU8>`: which bundled picture is asked
+    for, as a number the application assigns; `None` is the picture the
+    cover was built with. The cover does not read it (a test pins that
+    settings differing only there draw byte for byte the same): it is in
+    the settings so that asking for another picture is a change of
+    settings, which the loop answers by building a new cover. Not taken:
+    restarting the loop at a pick (a neutral frame at every pick, in a
+    meeting), and a second way to swap a cover's picture in place.
+    Precedents the UI lane read: OBS's image source and
+    obs-backgroundremoval decode on the graphics thread and send a late
+    frame; LiveKit decodes elsewhere and keeps the old picture until the
+    new one is ready; Jitsi shows an empty background meanwhile. Garim
+    follows LiveKit's form: the decode (21 to 26 ms) and the fit (4 to
+    6 ms) run on one worker thread, the old picture stands, and the loop
+    pays a rebuild measured at 0.5 to 0.7 ms.
+    KEPT FRAMES, a new decided effect (section 8's sentence on a change
+    of 배경 does not cover it): choosing another background picture while
+    a picture is in use (배경 is 이미지, or the face-lost cover's fill is
+    이미지) rebuilds the cover like any change of settings, and so drops
+    every kept frame: under "the last covered frame held still" the
+    output falls from the frozen frame to the solid cover until a face is
+    found again, and under the health-mask style a face whose picture
+    stood is blurred instead. Choosing a picture while none is in use
+    changes nothing that is sent. It falls only toward the stricter
+    output; keeping the frame would show the old picture behind a frozen
+    person after the user chose a new one.
+    Stated limits: a loop that is starting while a pick is being
+    installed can draw the solid colour, with the status saying "image",
+    for at most about one frame after it starts; a running loop never
+    does. A pick that fails in any way puts the choice back to the
+    picture in use with one warning.
 
 ## Pros and Cons of the Options
 

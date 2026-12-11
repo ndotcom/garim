@@ -862,10 +862,13 @@ this is what the product does until the later slices:
 
 Stated limits: with the model unusable and 이미지 stored the picture
 cannot be changed here; with the pictures not loaded the link is not
-offered; a loop that is starting while two picks are made can draw the
-solid colour, with the status saying "image", for at most about one
-frame after it starts (a running loop never does); what a screen reader
-says as the cursor moves has not been verified by an agent.
+offered; a loop that is starting while a pick is being installed can
+draw the solid colour, with the status saying "image", for at most about
+one frame after it starts (a running loop never does); a pick that fails
+in any way (the decode, the fit, a worker that cannot start or panics)
+puts the choice back to the picture in use with one warning and is not
+tried again by itself; what a screen reader says as the cursor moves has
+not been verified by an agent.
 
 ## 5. Tray menu (native, all platforms)
 
