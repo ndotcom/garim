@@ -865,15 +865,117 @@ fn the_window_installs_the_theme_its_parts_carry() {
     }
 }
 
+/// The fill of the first filled rectangle `tree` paints: the window's own,
+/// which `chrome::frame` paints before anything else.
+fn first_filled_rect(tree: &Tree) -> Option<Color32> {
+    let mut found = None;
+    each_shape(tree, &mut |shape| {
+        if let egui::Shape::Rect(rect) = shape
+            && rect.fill != Color32::TRANSPARENT
+            && found.is_none()
+        {
+            found = Some(rect.fill);
+        }
+    });
+    found
+}
+
+/// On macOS the window is opaque: a pass that paints nothing shows the
+/// clear colour, which is the window's own fill in either theme.
 #[test]
-fn the_window_clears_to_transparent() {
-    for system in SYSTEMS {
+fn on_macos_the_window_clears_to_its_own_fill() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let ctx = themed();
+        ctx.set_theme(theme);
+        let mut app = app(System::Macos);
+        let tree = pass_of(&ctx, &mut app);
+        let colour = eframe::App::clear_color(&app, &ctx.global_style().visuals);
+        let basement = tokens::palette(theme).bg_layer_basement.color32();
+        assert_eq!(colour, basement.to_normalized_gamma_f32(), "{theme:?}");
+        assert_eq!(colour[3], 1.0, "{theme:?}");
+        let fill = first_filled_rect(&tree).expect("the window's fill");
+        assert_eq!(colour, fill.to_normalized_gamma_f32(), "{theme:?}");
+    }
+    // The theme left to follow the system, which reports dark.
+    let ctx = themed();
+    let input = RawInput {
+        system_theme: Some(egui::Theme::Dark),
+        ..RawInput::default()
+    };
+    let mut output = ctx.run_ui(input, |_| {});
+    output.textures_delta.clear();
+    let app = app(System::Macos);
+    let colour = eframe::App::clear_color(&app, &ctx.global_style().visuals);
+    let dark = tokens::DARK.bg_layer_basement.color32();
+    assert_eq!(colour, dark.to_normalized_gamma_f32());
+}
+
+/// On Windows and Linux the window is transparent outside its rounded
+/// fill, and a pass that paints nothing shows nothing.
+#[test]
+fn on_windows_and_linux_the_window_clears_to_transparent() {
+    for system in [System::Windows, System::Linux] {
         let app = app(system);
         for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
             let colour = eframe::App::clear_color(&app, &visuals);
             assert_eq!(colour, [0.0; 4], "{system:?}");
         }
     }
+}
+
+/// A full pass with the window shown and focused, and a close request
+/// when `close`; the shapes it painted.
+fn full_shapes(ctx: &egui::Context, app: &mut App, close: bool) -> Vec<egui::epaint::ClippedShape> {
+    let input = input_focused(Some(true), close, Some(true), Vec::new());
+    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, Instant::now()));
+    output.textures_delta.clear();
+    output.shapes
+}
+
+/// A hidden window's pass and a launching window's pass paint nothing, so
+/// what they show is the clear colour alone. This pins what the clear
+/// colour relies on.
+#[test]
+fn a_hidden_or_launching_window_paints_nothing() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut hidden = app(system);
+        hidden.hidden = true;
+        let tree = pass_of(&ctx, &mut hidden);
+        assert_eq!(tree.shapes.len(), 0, "hidden {system:?}");
+        let mut rig = restarting_on(
+            themed(),
+            app(system),
+            DriverSetup::ApprovedNotVisible,
+            false,
+        );
+        rig.app.attempt = Attempt::Launching;
+        rig.app.launch_deadline = Some(rig.at(60_000));
+        let tree = rig.drawn_tree(0);
+        assert_eq!(tree.shapes.len(), 0, "launching {system:?}");
+    }
+}
+
+/// The pass that hides the window, by a close to the tray or by the
+/// restart rule, paints nothing: on macOS it shows the window's fill, not
+/// black. This pins what the clear colour relies on.
+#[test]
+fn the_pass_that_hides_paints_nothing_over_the_clear_colour() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    // Without a tray a close quits, and that pass is drawn.
+    tray_on(&mut app);
+    assert!(
+        !full_shapes(&ctx, &mut app, false).is_empty(),
+        "the main view"
+    );
+    let shapes = full_shapes(&ctx, &mut app, true);
+    assert!(app.hidden, "the close hid the window");
+    assert_eq!(shapes.len(), 0, "the close's pass");
+    let mut rig = restarting();
+    let tree = rig.drawn_tree(0);
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert_eq!(tree.shapes.len(), 0, "the restart's pass");
 }
 
 #[test]
@@ -3870,6 +3972,289 @@ fn a_plain_comma_does_nothing() {
         assert_eq!(app.screen, Screen::Main, "{system:?}");
         assert!(!app.left_main);
     }
+}
+
+// Cmd-W on macOS.
+
+/// One key event of W with `modifiers`, pressed or released, never marked
+/// as a repeat (egui marks it itself while it holds the key as down).
+fn w(modifiers: egui::Modifiers, pressed: bool) -> Event {
+    Event::Key {
+        key: Key::W,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+/// One press of ⌘W and no release.
+fn command_w() -> Vec<Event> {
+    vec![w(CMD, true)]
+}
+
+/// How many presses of ⌘W `events` hold.
+fn command_w_presses(events: &[Event]) -> usize {
+    let is_one = |event: &&Event| {
+        matches!(
+            event,
+            Event::Key {
+                key: Key::W,
+                pressed: true,
+                modifiers,
+                ..
+            } if *modifiers == CMD
+        )
+    };
+    events.iter().filter(is_one).count()
+}
+
+/// One full pass of `app` (`logic` then `ui`, through `on_ui`) with
+/// `events`: the root viewport's commands, and the events left in the
+/// first run's input once the app's pass is done (egui gives a pass it
+/// runs again no events).
+fn keyed_pass(
+    ctx: &egui::Context,
+    app: &mut App,
+    events: Vec<Event>,
+) -> (Vec<ViewportCommand>, Vec<Event>) {
+    let mut left = None;
+    let mut output = ctx.run_ui(input(None, false, events), |ui| {
+        app.both(ui);
+        let now_left = ui.input(|input| input.events.clone());
+        left.get_or_insert(now_left);
+    });
+    output.textures_delta.clear();
+    let sent = output
+        .viewport_output
+        .remove(&ViewportId::ROOT)
+        .map(|viewport| viewport.commands)
+        .unwrap_or_default();
+    (sent, left.unwrap_or_default())
+}
+
+/// How many `Close` commands `sent` holds.
+fn closes(sent: &[ViewportCommand]) -> usize {
+    sent.iter()
+        .filter(|command| **command == ViewportCommand::Close)
+        .count()
+}
+
+#[test]
+fn command_w_sends_the_close_command_on_macos_only() {
+    for modifiers in [CMD, CTRL] {
+        for system in SYSTEMS {
+            let ctx = themed();
+            let mut app = app(system);
+            pass_of(&ctx, &mut app);
+            let (sent, _) = keyed_pass(&ctx, &mut app, vec![w(modifiers, true)]);
+            let closes_now = system == System::Macos && modifiers == CMD;
+            assert_eq!(
+                closes(&sent),
+                usize::from(closes_now),
+                "{system:?} {modifiers:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn command_w_closes_from_every_screen() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut stepping, _) = stepped(&ctx, &script);
+    let tree = pass_of(&ctx, &mut stepping);
+    assert!(shows_step(&stepping, &tree), "the premise: a setup frame");
+    let (sent, _) = keyed_pass(&ctx, &mut stepping, command_w());
+    assert_eq!(closes(&sent), 1, "a setup frame: {sent:?}");
+    for screen in [Screen::Main, Screen::Settings, Screen::About, Screen::Help] {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        app.set_screen(&ctx, screen);
+        pass_of(&ctx, &mut app);
+        let (sent, _) = keyed_pass(&ctx, &mut app, command_w());
+        assert_eq!(closes(&sent), 1, "{screen:?}: {sent:?}");
+    }
+}
+
+/// A dialog is the window's sheet: while it shows, the window is not
+/// closed by the key, which stays in the input.
+#[test]
+fn command_w_does_nothing_under_a_dialog() {
+    let mut run = reading();
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the premise: the refused Quit");
+    let (sent, left) = keyed_pass(&run.ctx, &mut run.app, command_w());
+    assert_eq!(closes(&sent), 0, "the refused Quit: {sent:?}");
+    assert!(run.app.refusal.is_some());
+    assert_eq!(command_w_presses(&left), 1);
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    let (sent, left) = keyed_pass(&ctx, &mut app, command_w());
+    assert_eq!(closes(&sent), 0, "the confirmation: {sent:?}");
+    assert!(app.confirm.is_some());
+    assert_eq!(command_w_presses(&left), 1);
+}
+
+#[test]
+fn command_w_in_the_pass_the_tray_quit_is_refused_does_nothing() {
+    let mut run = reading();
+    pass_of(&run.ctx, &mut run.app);
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(closes(&sent), 0, "{sent:?}");
+}
+
+#[test]
+fn command_w_with_the_escape_that_closes_a_dialog_does_nothing() {
+    let mut events = key(Key::Escape);
+    events.extend(command_w());
+    let mut run = reading();
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let (sent, _) = keyed_pass(&run.ctx, &mut run.app, events.clone());
+    assert!(run.app.refusal.is_none(), "the premise: Escape closed it");
+    assert_eq!(closes(&sent), 0, "the refused Quit: {sent:?}");
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    let (sent, _) = keyed_pass(&ctx, &mut app, events);
+    assert!(app.confirm.is_none(), "the premise: Escape closed it");
+    assert_eq!(closes(&sent), 0, "the confirmation: {sent:?}");
+}
+
+/// ⌘W in the pass whose click opens the "show as is" confirmation closes
+/// the window, and the close that follows keeps the cover. A headless pass
+/// cannot turn the command into the close request, so the test sets it.
+#[test]
+fn command_w_in_the_pass_that_asks_show_as_is_keeps_the_cover() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let name = app.strings.label(AS_IS_ID);
+    let at = item_at(&ctx, &mut app, &name);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+    frame(&ctx, vec![button(true)], |ui| app.both(ui));
+    let (sent, _) = keyed_pass(&ctx, &mut app, vec![button(false), w(CMD, true)]);
+    assert!(app.confirm.is_some(), "the premise: the click asked");
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    full(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+#[test]
+fn command_w_with_another_modifier_or_a_plain_w_does_nothing() {
+    let cases = [
+        CMD.plus(egui::Modifiers::SHIFT),
+        CMD.plus(egui::Modifiers::ALT),
+        CMD.plus(egui::Modifiers::CTRL),
+        egui::Modifiers::NONE,
+    ];
+    for modifiers in cases {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        pass_of(&ctx, &mut app);
+        let (sent, _) = keyed_pass(&ctx, &mut app, vec![w(modifiers, true)]);
+        assert_eq!(closes(&sent), 0, "{modifiers:?}: {sent:?}");
+    }
+}
+
+/// The release of a ⌘W that hid the window can be lost, so egui still
+/// holds W as down and marks the next press as a repeat: that press still
+/// closes. The close request is not set here, so nothing hides between.
+#[test]
+fn a_second_command_w_without_a_release_still_closes() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    pass_of(&ctx, &mut app);
+    let (sent, _) = keyed_pass(&ctx, &mut app, command_w());
+    assert_eq!(closes(&sent), 1, "the first: {sent:?}");
+    assert!(!app.hidden);
+    let (sent, _) = keyed_pass(&ctx, &mut app, command_w());
+    assert_eq!(closes(&sent), 1, "the second: {sent:?}");
+}
+
+#[test]
+fn two_command_w_presses_in_one_pass_send_one_close() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    pass_of(&ctx, &mut app);
+    let (sent, left) = keyed_pass(&ctx, &mut app, vec![w(CMD, true), w(CMD, true)]);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    assert_eq!(command_w_presses(&left), 0, "{left:?}");
+}
+
+#[test]
+fn command_w_is_taken_from_the_input() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    pass_of(&ctx, &mut app);
+    let (_, left) = keyed_pass(&ctx, &mut app, command_w());
+    assert_eq!(command_w_presses(&left), 0, "{left:?}");
+}
+
+/// With no tray a close quits, from ⌘W as from the red button. A headless
+/// pass cannot turn the command into the close request, so the test sets
+/// it.
+#[test]
+fn with_no_tray_command_w_quits_as_the_red_button_does() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.tray = None;
+    pass_of(&ctx, &mut app);
+    let (sent, _) = keyed_pass(&ctx, &mut app, command_w());
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    let sent = full(&ctx, &mut app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(app.quitting && !app.hidden);
+    // With a reader known, as `a_close_that_quits_begins_the_stop_and_hides_the_window`.
+    let (mut run, _steps) = scripted_running(None);
+    run.app.tray = None;
+    let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(run.app.quitting && !run.app.hidden);
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+    assert!(camera_closed(&run), "the camera is open");
+}
+
+#[test]
+fn a_hidden_or_launching_window_reads_no_command_w() {
+    for launching in [false, true] {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        tray_on(&mut app);
+        pass_of(&ctx, &mut app);
+        if launching {
+            app.attempt = Attempt::Launching;
+            app.launch_deadline = Some(Instant::now() + Duration::from_secs(60));
+        } else {
+            app.hidden = true;
+        }
+        let (sent, left) = keyed_pass(&ctx, &mut app, command_w());
+        assert_eq!(closes(&sent), 0, "launching {launching}: {sent:?}");
+        assert_eq!(command_w_presses(&left), 1, "launching {launching}");
+    }
+}
+
+#[test]
+fn a_release_of_w_alone_does_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    pass_of(&ctx, &mut app);
+    let (sent, _) = keyed_pass(&ctx, &mut app, vec![w(CMD, false)]);
+    assert_eq!(closes(&sent), 0, "{sent:?}");
 }
 
 // The Settings list.

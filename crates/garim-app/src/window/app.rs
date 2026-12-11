@@ -2014,6 +2014,14 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
+            // ⌘W does what the window's close button does, on every screen.
+            // Under a dialog it does nothing, as a window showing a sheet
+            // cannot be closed (the system's rule for a sheet; the red
+            // button is the system's and a dialog does not hold it back);
+            // the key is then left in the input.
+            if self.system == System::Macos && !self.dialog_open() && take_command_w(ui) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it.
             if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
@@ -2367,7 +2375,7 @@ impl App {
             .map_or(TrayPresence::Absent, TrayState::presence)
     }
 
-    /// The red button, Cmd-W, the Dock or the Window menu asked to close.
+    /// The red button or ⌘W ([`take_command_w`]) asked to close.
     /// Goes ahead when a quit is under way or nothing could show the window
     /// again; otherwise the window is hidden. eframe honours `CancelClose`
     /// from a logic-only pass too (`epi_integration.rs`,
@@ -2423,8 +2431,9 @@ impl App {
 
     /// Shows or hides the window. A hide is sent with the system's
     /// animation switched off and a show with it switched back on: the pass
-    /// that hides draws nothing, and the system would otherwise fade that
-    /// empty window for about a fifth of a second. The property is set now;
+    /// that hides paints nothing (on macOS that shows the window's fill, the
+    /// clear colour), and the system would otherwise fade that empty window
+    /// for about a fifth of a second. The property is set now;
     /// eframe applies the command after this pass's paint.
     fn set_window_visible(&self, ctx: &egui::Context, visible: bool) {
         (self.animate_window)(visible);
@@ -2873,6 +2882,37 @@ fn take_command_comma(ui: &Ui) -> bool {
     })
 }
 
+/// Takes every press of ⌘W ("Close the front window", Apple's "Mac
+/// keyboard shortcuts", <https://support.apple.com/en-us/102650>) from this
+/// pass's input, so no widget sees the key. Returns whether there was one.
+///
+/// Only ⌘ with no other modifier counts, as for ⌘-,. Unlike ⌘-, a press
+/// that egui marks as a repeat counts too: egui marks a press as a repeat
+/// while it still holds the key as down, and forgets its held keys when the
+/// window reports a focus loss; the release of a key pressed with ⌘ can be
+/// lost when its press hid the window (the system gives the release to the
+/// key window, and a hidden window is not one); so if no focus loss is
+/// reported in between, the first ⌘W after the window returns carries that
+/// mark. A held key does no harm: the window is hidden on the next pass,
+/// and a hidden window gets no key.
+fn take_command_w(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                Event::Key {
+                    key: Key::W,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(egui::Modifiers::MAC_CMD)
+            )
+        });
+        input.events.len() != before
+    })
+}
+
 /// Paints Settings or About for one pass from `facts` alone: the frame,
 /// the sub-screen's top bar with `screen`'s title, the resize zones, and
 /// the body on the layer's background, with the bare-face warning when
@@ -3004,11 +3044,20 @@ impl eframe::App for App {
         self.on_ui(ui, (Instant::now(), SystemTime::now()));
     }
 
-    /// Transparent, so the corners outside Garim's rounded fill show what
-    /// is behind the window (egui's `custom_window_frame` example does the
-    /// same). On macOS the fill covers the whole window.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+    /// What a pass leaves wherever it paints nothing. On macOS the window
+    /// is opaque, so this is the window's own fill (`bg-layer-basement`,
+    /// which the theme sets as `panel_fill`): a pass that paints nothing,
+    /// as a hidden window's does, then shows the window's colour and not
+    /// black. On Windows and Linux it is transparent, so the corners
+    /// outside Garim's rounded fill show what is behind the window (egui's
+    /// `custom_window_frame` example does the same) and a hidden window's
+    /// pass shows nothing.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.system == System::Macos {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        } else {
+            [0.0; 4]
+        }
     }
 
     /// Every orderly end comes here: the close that quits, the tray's

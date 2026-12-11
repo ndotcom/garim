@@ -33,9 +33,10 @@
 //! floor, and cuts hard at the region's rectangle: a feather inside it
 //! would leave camera detail in the region.
 //!
-//! Invariants: every pixel of the region is written from blurred camera
-//! data, alpha 0xFF; nothing outside the region is written; the camera
-//! frame is the only thing read, never `out`, so overlapping regions do
+//! Invariants: every pixel of the region is written from blurred data of
+//! the picture it is given (the camera frame, or its composite under the
+//! background effect, ADR-0028), alpha 0xFF; nothing outside the region is
+//! written; that picture is the only thing read, never `out`, so overlapping regions do
 //! not compound and a mask drawn after never is read back. Limits, stated:
 //! the edge limit stated with `L` above; a region whose source is nearly
 //! the whole frame costs about one read of the frame. The blur reduces

@@ -37,6 +37,33 @@ pub struct RenderSettings {
     /// [`crate::FrameCover::set_settings`] keeps nothing for standing until
     /// a new cover is built.
     pub mask_hold: bool,
+    /// 배경 (ADR-0028): what is drawn behind the person before any cover.
+    /// The buffers an effect needs are made only by
+    /// [`crate::FrameCover::new`]; a cover built with
+    /// [`BackgroundEffect::None`] and given another effect with
+    /// [`crate::FrameCover::set_settings`] refuses every frame (stage
+    /// `Render`, `Retry`: the neutral frame) until a new cover is built,
+    /// so it never draws the camera picture the user chose to hide.
+    pub background: BackgroundEffect,
+}
+
+/// 배경: 그대로, 흐림 or 이미지 (ADR-0028). With an effect, the camera
+/// picture is composited under the frame's person matte
+/// ([`garim_core::CoverInput::matte`]) over the background before the face
+/// covers are drawn, and a face's blur samples that composite. With no
+/// usable matte, 흐림 draws the whole frame strongly blurred with the covers
+/// over it, and 이미지 draws the picture alone, with no camera pixel and no
+/// cover (ADR-0028, item 4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BackgroundEffect {
+    /// 그대로: no effect; the default.
+    #[default]
+    None,
+    /// 흐림: the camera picture strongly blurred behind the person.
+    Blur,
+    /// 이미지: the whole-frame picture ([`crate::CoverArtwork::whole_frame`])
+    /// behind the person; the solid cover colour when there is none.
+    Picture,
 }
 
 /// The six emoji of 이모지, in the order of [`crate::CoverArtwork::emoji`]:
