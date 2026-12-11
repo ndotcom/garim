@@ -15,10 +15,6 @@ use crate::common::*;
 /// A camera picture of one value that no cover writes.
 const MARKER: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 
-/// The styles that fill the region; 이모지 draws its emoji alone (ADR-0015,
-/// amended 2026-12-11).
-const FILL_STYLES: [CoverStyle; 2] = [CoverStyle::WholeFace, CoverStyle::Mask];
-
 /// Region sets on a 96x64 frame: inside, at each edge, 64 regions, and two
 /// that overlap.
 fn region_sets() -> Vec<Vec<PixelRect>> {
@@ -36,8 +32,11 @@ fn region_sets() -> Vec<Vec<PixelRect>> {
     ]
 }
 
-/// `draw_with`, with transparent artwork so 마스크 shows its fill alone;
-/// the artwork over it is tested in `artwork.rs`.
+/// `draw_with` under 마스크 with transparent artwork and the hold off: the
+/// renderer's plain `fill` alone. No product setting produces this input;
+/// the product reaches `fill` through 마스크's fill, the mosaic's corner
+/// fallback and the solid covers. The artwork over the fill is tested in
+/// `artwork.rs`.
 fn draw_fill(
     style: CoverStyle,
     input: &garim_core::FrameBuffer,
@@ -51,13 +50,11 @@ fn draw_fill(
 #[test]
 fn fills_hold_no_camera_pixel() {
     let camera = uniform(size(96, 64), MARKER);
-    for style in FILL_STYLES {
-        for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
-            for rects in region_sets() {
-                let out = draw_fill(style, &camera, policy, &rects);
-                for area in rects {
-                    assert_all(&out, area, COLOUR_PIXEL);
-                }
+    for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+        for rects in region_sets() {
+            let out = draw_fill(CoverStyle::Mask, &camera, policy, &rects);
+            for area in rects {
+                assert_all(&out, area, COLOUR_PIXEL);
             }
         }
     }
@@ -73,7 +70,7 @@ proptest! {
         let Some(inside) = wanted.clamped_to(camera.size()) else {
             return Ok(());
         };
-        let out = draw_with(settings(CoverStyle::WholeFace), &camera, PolicyOutput::Covered, &[wanted]);
+        let out = draw_fill(CoverStyle::Mask, &camera, PolicyOutput::Covered, &[wanted]);
         for (px, py) in positions(inside) {
             prop_assert_eq!(pixel(&out, px, py), COLOUR_PIXEL, "pixel ({}, {})", px, py);
         }
@@ -151,7 +148,7 @@ fn show_as_is_and_no_person_copy_the_camera_picture() {
 #[test]
 fn a_neutral_plan_is_refused() {
     let camera = pattern(size(32, 18));
-    let mut cover = cover(camera.size(), settings(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), settings(CoverStyle::Mosaic));
     let result = try_draw_into(
         &mut cover,
         &camera,
@@ -194,7 +191,7 @@ fn a_frame_of_another_size_is_refused_by_the_cover() {
     let large = pattern(size(64, 36));
     let regions = [rect(1, 1, 4, 4)];
     // The input is the cover's size, the output is not.
-    let mut cover = cover(small.size(), settings(CoverStyle::WholeFace));
+    let mut cover = cover(small.size(), settings(CoverStyle::Mosaic));
     let result = try_draw_into(
         &mut cover,
         &small,
@@ -245,11 +242,13 @@ fn alpha_is_opaque_in_every_state() {
     }
 }
 
+/// The colour change is seen in the renderer's plain `fill` (마스크 with
+/// transparent artwork, a renderer-level input no product setting produces).
 #[test]
 fn settings_changed_between_frames_take_effect_on_the_next_frame() {
     let camera = pattern(size(96, 64));
     let area = rect(20, 10, 40, 40);
-    let mut cover = cover(camera.size(), settings(CoverStyle::WholeFace));
+    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), clear_artwork());
     let first = draw(&mut cover, &camera, PolicyOutput::Covered, &[area]);
     assert_all(&first, area, COLOUR_PIXEL);
 
@@ -260,7 +259,7 @@ fn settings_changed_between_frames_take_effect_on_the_next_frame() {
     };
     cover.set_settings(garim_render::RenderSettings {
         colour: other,
-        ..settings(CoverStyle::WholeFace)
+        ..settings(CoverStyle::Mask)
     });
     let second = draw(&mut cover, &camera, PolicyOutput::Covered, &[area]);
     assert_all(&second, area, [1, 2, 3, 0xFF]);
@@ -297,11 +296,15 @@ fn assert_plane_written(bytes: &[u8], stride: usize, (row, rows): (usize, usize)
     }
 }
 
+/// Drawn with the renderer's plain `fill` (마스크 with transparent artwork,
+/// a renderer-level input no product setting produces): on the uniform
+/// camera a mosaic block equals the camera, so only a fill shows that the
+/// region at the plane's end was drawn.
 #[test]
 fn a_plane_without_last_row_padding_is_drawn() {
     let (row, rows, stride) = (160, 24, 172);
     let len = stride * (rows - 1) + row;
-    let mut cover = cover(size(40, 24), settings(CoverStyle::WholeFace));
+    let mut cover = cover_with(size(40, 24), settings(CoverStyle::Mask), clear_artwork());
     for policy in every_policy() {
         let bytes = draw_into_plane(&mut cover, policy, (len, stride));
         assert_plane_written(&bytes, stride, (row, rows));

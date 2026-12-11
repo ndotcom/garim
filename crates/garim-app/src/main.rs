@@ -1103,12 +1103,16 @@ mod tests {
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
+        // `Raised` again, on the matte thread.
+        ("pipeline/matte.rs", "?raised", 1),
         // `garim_core::StageError`: `Stage` (fieldless, or a fieldless
         // `CaptureErrorKind`) and `Recovery` (fieldless).
         ("keeper.rs", "?error", 1),
         ("pipeline/output.rs", "?error", 1),
         // `InferenceState`: fieldless, or a `StageError`.
         ("pipeline/status.rs", "inference=?after.inference", 1),
+        // `BackgroundState`: fieldless.
+        ("pipeline/status.rs", "background=?after.background", 1),
         // `Option<CaptureErrorKind>`: fieldless.
         ("pipeline/status.rs", "standing=?after.capture_standing", 1),
         // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` and

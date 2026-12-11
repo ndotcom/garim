@@ -6,7 +6,8 @@
 //! Frames are synthetic: a one-pixel checkerboard of two marker colours,
 //! with the frame number in the top-left pixel. A face box is "bare" where
 //! an output pixel equals the camera pixel at that position: a fill, a
-//! blur of the checkerboard and the neutral frame never do. The scripts
+//! mosaic or a blur of the checkerboard (every block holds both colours)
+//! and the neutral frame never do. The scripts
 //! read the frame number from the frame itself, so a frame skipped by the
 //! newest-wins hand-offs cannot shift the script.
 //!
@@ -22,7 +23,7 @@ use std::time::Duration;
 use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
     Clock, Detect, Landmarks, Limits, MaskGate, MaskReady, Pipeline, Preview, PreviewImage,
-    PreviewReader, Readiness, Settings, Status,
+    PreviewReader, Readiness, Segment, Settings, Status,
 };
 use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
@@ -34,8 +35,8 @@ use garim_core::{
     PixelRect, PolicyConfig, Recovery, RegionDraw, Slot, Stage, StageError,
 };
 use garim_render::{
-    Artwork, BackgroundEffect, Bgr, CoverArtwork, EmojiChoice, FrameCover, MaskShape, MosaicSize,
-    RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
+    FrameCover, MaskShape, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
@@ -64,6 +65,13 @@ pub const OTHER_COLOUR: Bgr = Bgr {
     blue: 0x20,
     green: 0xD0,
     red: 0x40,
+};
+/// 크게's (and 잘게's) mosaic of [`face_a`]'s region (52, 26, 20, 20): every block
+/// is half of each checkerboard colour, so their rounded mean.
+pub const CHECKER_MEAN: Bgr = Bgr {
+    blue: 60,
+    green: 51,
+    red: 43,
 };
 
 /// Non-watchdog tests: no watchdog frame can come within the guard.
@@ -128,7 +136,7 @@ pub fn face_b() -> PixelRect {
 
 pub fn render(colour: Bgr) -> RenderSettings {
     RenderSettings {
-        style: CoverStyle::WholeFace,
+        style: CoverStyle::Mosaic,
         colour,
         mosaic: MosaicSize::Medium,
         emoji: EmojiChoice::default(),
@@ -138,8 +146,9 @@ pub fn render(colour: Bgr) -> RenderSettings {
     }
 }
 
-/// A 1x1 opaque picture as mask and every emoji: these tests draw 얼굴
-/// 전체, so the artwork is never drawn.
+/// A 1x1 opaque grey as mask and every emoji: the harness's default,
+/// 모자이크, draws no artwork; a test that sets 마스크 or 이모지 draws this
+/// grey.
 pub fn artwork() -> CoverArtwork {
     let picture = Arc::new(Artwork::new(1, vec![0x80, 0x80, 0x80, 0xFF]).unwrap());
     CoverArtwork {
@@ -148,6 +157,41 @@ pub fn artwork() -> CoverArtwork {
         whole_frame: None,
     }
 }
+
+/// [`artwork`] with, given a colour, a whole-frame picture of that one
+/// BGRA colour fitted to `size`: the picture background's backdrop.
+pub fn artwork_for(size: FrameSize, whole_frame: Option<[u8; 4]>) -> CoverArtwork {
+    let mut artwork = artwork();
+    artwork.whole_frame = whole_frame.map(|colour| {
+        let picture = CoverPicture::new(1, 1, Arc::from(colour.as_slice())).unwrap();
+        FittedPicture::fit(&picture, size).unwrap()
+    });
+    artwork
+}
+
+/// Whether every pixel of `sent` is `colour`: the picture alone.
+pub fn picture_alone(sent: &Sent, colour: [u8; 4]) -> bool {
+    sent.bytes.as_chunks::<4>().0.iter().all(|p| *p == colour)
+}
+
+/// Whether no pixel of `sent` is frame `n`'s camera pixel: the whole frame
+/// blurred (a blur of the checkerboard never equals it), and not neutral.
+pub fn whole_blur(sent: &Sent, n: u32) -> bool {
+    let frame = PixelRect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    !is_neutral(sent) && bare_pixels(sent, n, frame) == 0
+}
+
+/// The limits of the hung-matte test: a short frame wait, so a stop that
+/// leaves a hung matte thread waits twice it, not a minute.
+pub const SHORT_WAIT: Limits = Limits {
+    capture_timeout: Duration::from_millis(200),
+    output_limit: Duration::from_secs(60),
+};
 
 pub fn settings(face_lost: FaceLostSetting) -> Settings {
     Settings {
@@ -652,6 +696,11 @@ impl Probe {
     /// Waits until `holds` holds were entered.
     pub fn wait_held(&self, holds: u64) {
         self.wait(|state| state.holds >= holds);
+    }
+
+    /// Waits until exactly `alive` of the stage's models are alive.
+    pub fn wait_alive(&self, alive: u64) {
+        self.wait(|state| state.alive == alive);
     }
 }
 
@@ -1354,6 +1403,13 @@ pub struct Setup {
     pub generated: PointSets,
     /// The scripted gate's verdicts for face A and face B per frame number.
     pub verdicts: Script<[GateStep; 2]>,
+    /// The scripted segmenter's step per input's frame number.
+    pub segment: Script<SegmentStep>,
+    /// Build `k` (from 0) of the segmenter.
+    pub segmenter_builds: Script<SegmentBuild>,
+    /// A whole-frame picture of this colour in the artwork: the picture
+    /// background's backdrop, told apart from the cover's colour.
+    pub whole_frame: Option<[u8; 4]>,
 }
 
 impl Default for Setup {
@@ -1367,6 +1423,9 @@ impl Default for Setup {
             face_landmarks: None,
             generated: Arc::default(),
             verdicts: script(|_| [GateStep::NotReady; 2]),
+            segment: script(|_| SegmentStep::Probabilities(1.0)),
+            segmenter_builds: script(|_| SegmentBuild::Ok),
+            whole_frame: None,
             detector_builds: script(|_| None),
             cover_builds: script(|_| None),
             camera_fails: None,
@@ -1395,6 +1454,8 @@ pub struct Harness {
     pub cover: Arc<Probe>,
     /// The scripted landmarker's own probe.
     pub landmarker: Arc<Probe>,
+    /// The scripted segmenter's own probe; its runs are its calls.
+    pub segmenter: Arc<Probe>,
     /// What the scripted gate was asked.
     pub gate: Arc<GateRecord>,
     /// The preview's reader for `Preview::On`, wanting pictures from before
@@ -1419,7 +1480,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            self.size,
+            (self.size, self.whole_frame),
         );
         let landmarker = self.scripted_landmarker();
         self.launch(detector, make_detector, landmarker, cover, make_cover)
@@ -1442,7 +1503,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            self.size,
+            (self.size, self.whole_frame),
         );
         let landmarker = (Probe::new(self.counter), make_landmarker);
         self.launch(detector, make_detector, landmarker, cover, make_cover)
@@ -1500,7 +1561,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            self.size,
+            (self.size, self.whole_frame),
         );
         let landmarker = self.scripted_landmarker();
         self.launch(detector, make_detector, landmarker, cover, make_cover)
@@ -1565,6 +1626,8 @@ impl Setup {
             make_camera()
         };
         let (gate, gate_record) = scripted_gate(self.verdicts, &landmarker);
+        let segmenter = Probe::new(self.counter);
+        let make_segmenter = segmenter_factory(&segmenter, self.segment, self.segmenter_builds);
         let receiver = receivers.remove(0);
         // `Real` goes through `Pipeline::start` itself, not the other entry
         // with the same value, so a test under it starts the product's loop.
@@ -1575,6 +1638,7 @@ impl Setup {
                 make_camera,
                 make_detector,
                 make_landmarker,
+                make_segmenter,
                 gate,
                 make_cover,
                 self.settings,
@@ -1589,6 +1653,7 @@ impl Setup {
                 make_camera,
                 make_detector,
                 make_landmarker,
+                make_segmenter,
                 gate,
                 make_cover,
                 self.settings,
@@ -1613,6 +1678,7 @@ impl Setup {
             detector,
             cover,
             landmarker,
+            segmenter,
             gate: gate_record,
             preview,
             size: self.size,
@@ -1841,7 +1907,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            self.size,
+            (self.size, self.whole_frame),
         );
         // The keeper's loops run with the hold off, so this is not built
         // and the gate is not asked.
@@ -1863,12 +1929,18 @@ impl Setup {
             Ok(virtual_camera)
         };
         let (clock, read_clock) = scripted_clock(self.clock_panics_at, self.inference_clock_panics);
+        let make_segmenter = segmenter_factory(
+            &Probe::new(None),
+            Arc::clone(&self.segment),
+            Arc::clone(&self.segmenter_builds),
+        );
         let pipeline = Pipeline::start(
             receivers.remove(0),
             self.size,
             make_camera,
             make_detector,
             make_landmarker,
+            make_segmenter,
             gate,
             make_cover,
             self.settings,
@@ -2017,11 +2089,124 @@ fn landmarker_factory(
     }
 }
 
+/// A segmenter step for one input.
+#[derive(Clone, Copy, Debug)]
+pub enum SegmentStep {
+    /// Answer with every probability this value.
+    Probabilities(f32),
+    Fail(StageError),
+    Panic,
+    /// Wait until released (one of the probe's holds), then answer 1.0.
+    Hold,
+}
+
+/// A segmenter build.
+#[derive(Clone, Copy, Debug)]
+pub enum SegmentBuild {
+    Ok,
+    Fail(StageError),
+    Panic,
+    /// Wait until released (one of the probe's holds), then build.
+    Hold,
+    /// Wait until released (one of the probe's holds), then panic.
+    HoldThenPanic,
+}
+
+pub const SEGMENT_RETRY: StageError = StageError {
+    stage: Stage::Segment,
+    recovery: Recovery::Retry,
+};
+
+pub const SEGMENT_RESTART: StageError = StageError {
+    stage: Stage::Segment,
+    recovery: Recovery::Restart,
+};
+
+pub const SEGMENT_FATAL: StageError = StageError {
+    stage: Stage::Segment,
+    recovery: Recovery::Fatal,
+};
+
+/// A segmenter that answers its script by the frame number of its input.
+pub struct ScriptedSegmenter {
+    script: Script<SegmentStep>,
+    probe: Arc<Probe>,
+}
+
+/// The frame number the harness's tag pixel carries into the segmenter's
+/// input: `segmenter_input` samples frame pixel (0, 0) at model pixel
+/// (0, 0), red, green, blue, each over 255; the tag `[low, 0xA7, high]` in
+/// BGRA reads as red `high`, green `0xA7`, blue `low`. 0 when untagged
+/// (a zero input among them).
+pub fn input_frame_number(input: &[f32]) -> u32 {
+    let byte = |i: usize| input.get(i).map_or(0, |v| (v * 255.0).round() as u32);
+    if byte(1) == u32::from(TAG) {
+        byte(0) << 8 | byte(2)
+    } else {
+        0
+    }
+}
+
+impl Segment for ScriptedSegmenter {
+    fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
+        let n = input_frame_number(input);
+        self.probe.enter(n);
+        match (self.script)(n) {
+            SegmentStep::Probabilities(p) => probabilities.fill(p),
+            SegmentStep::Fail(error) => return Err(error),
+            SegmentStep::Panic => panic!("scripted segmenter panic on frame {n}"),
+            SegmentStep::Hold => {
+                self.probe.hold();
+                probabilities.fill(1.0);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScriptedSegmenter {
+    fn drop(&mut self) {
+        self.probe.change(|state| state.alive -= 1);
+    }
+}
+
+/// The scripted segmenter's factory: counts `builds` and `alive` on
+/// `probe`; build `k` (from 0) does as `builds(k)` says.
+pub fn segmenter_factory(
+    probe: &Arc<Probe>,
+    script: Script<SegmentStep>,
+    builds: Script<SegmentBuild>,
+) -> impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + 'static {
+    let probe = Arc::clone(probe);
+    move || {
+        let mut build = 0;
+        probe.change(|state| {
+            build = state.builds;
+            state.builds += 1;
+        });
+        match builds(u32::try_from(build).unwrap()) {
+            SegmentBuild::Ok => {}
+            SegmentBuild::Fail(error) => return Err(error),
+            SegmentBuild::Panic => panic!("scripted segmenter build panic"),
+            SegmentBuild::Hold => probe.hold(),
+            SegmentBuild::HoldThenPanic => {
+                probe.hold();
+                panic!("scripted segmenter build panic after its hold");
+            }
+        }
+        probe.change(|state| state.alive += 1);
+        Ok(ScriptedSegmenter {
+            script: Arc::clone(&script),
+            probe: Arc::clone(&probe),
+        })
+    }
+}
+
 fn cover_factory(
     probe: &Arc<Probe>,
     script: Script<CoverStep>,
     builds: Script<Option<StageError>>,
-    size: FrameSize,
+    (size, whole_frame): (FrameSize, Option<[u8; 4]>),
 ) -> impl FnMut(RenderSettings) -> Result<ScriptedCover, StageError> + Send + 'static {
     let probe = Arc::clone(probe);
     move |render| {
@@ -2034,8 +2219,10 @@ fn cover_factory(
             return Err(error);
         }
         probe.change(|state| state.alive += 1);
+        let inner = FrameCover::new(size, render, artwork_for(size, whole_frame))?
+            .with_mask(mask_shape_for(render))?;
         Ok(ScriptedCover {
-            inner: real_cover_of(size, render)?,
+            inner,
             script: Arc::clone(&script),
             probe: Arc::clone(&probe),
         })
@@ -2233,6 +2420,7 @@ impl Harness {
         self.detector.release_all();
         self.cover.release_all();
         self.landmarker.release_all();
+        self.segmenter.release_all();
         drop(self.capture.take());
         if let Some(pipeline) = self.pipeline.take() {
             pipeline.stop();

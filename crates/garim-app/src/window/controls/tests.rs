@@ -186,8 +186,7 @@ fn the_style_group_has_three_segments() {
 }
 
 /// The swatch row, labelled 마스크 색, shows under 마스크 and under no other
-/// style; a `WholeFace` held in memory (a style the control does not offer)
-/// shows 마스크 chosen and the same row.
+/// style.
 #[test]
 fn the_colour_row_shows_under_the_mask_only() {
     let strings = Strings::new(Locale::Ko);
@@ -195,13 +194,11 @@ fn the_colour_row_shows_under_the_mask_only() {
         colour: Swatch::Pink,
         ..user(style)
     };
-    for style in [CoverStyle::Mask, CoverStyle::WholeFace] {
-        let (tree, _) = shown(&strings, &pink(style));
-        let groups = groups(&tree);
-        assert_eq!(toggled(&tree, groups[0]), ["마스크"], "{style:?}");
-        assert_eq!(groups[1].label(), Some("마스크 색"), "{style:?}");
-        assert_eq!(toggled(&tree, groups[1]), ["핑크"], "{style:?}");
-    }
+    let (tree, _) = shown(&strings, &pink(CoverStyle::Mask));
+    let groups_of_mask = groups(&tree);
+    assert_eq!(toggled(&tree, groups_of_mask[0]), ["마스크"]);
+    assert_eq!(groups_of_mask[1].label(), Some("마스크 색"));
+    assert_eq!(toggled(&tree, groups_of_mask[1]), ["핑크"]);
     for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
         let (tree, _) = shown(&strings, &pink(style));
         assert_ne!(groups(&tree)[1].label(), Some("마스크 색"), "{style:?}");

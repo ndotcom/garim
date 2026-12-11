@@ -91,14 +91,15 @@ impl Span {
 /// on every new capture generation.
 ///
 /// [`CoverStyle::Mask`]'s 2D artwork first fills the region in the cover
-/// colour, exactly as 얼굴 전체, then draws its artwork over it (ADR-0015:
-/// the cover is the shape, not the picture), so lagging or transparent
+/// colour, then draws its artwork over it (ADR-0015: the cover is the
+/// shape, not the picture), so lagging or transparent
 /// artwork shows the fill. [`CoverStyle::Emoji`] draws its emoji alone over
 /// the camera picture, or under the background effect its composite
 /// (ADR-0015, amended 2026-12-11): where the emoji does not reach, lags or
 /// is transparent, that picture shows; a region whose emoji cannot be
-/// drawn at all is blurred. The artwork is placed by the region and the
-/// eye line and steadied per track; the fill never is. Filter state lives
+/// drawn at all is blurred. The artwork is placed by the region and, when
+/// its eye points are usable (`placement.rs`), the eye line, and steadied
+/// per track; the fill never is. Filter state lives
 /// in the cover: a rebuilt cover, or a new capture generation, starts
 /// every track afresh, whose first frame is placed unfiltered.
 ///
@@ -627,7 +628,7 @@ impl FrameCover {
     ) -> Result<(), StageError> {
         let colour = self.settings.colour.pixel();
         match self.settings.style {
-            CoverStyle::WholeFace | CoverStyle::Mask => fill(out, span, colour),
+            CoverStyle::Mask => fill(out, span, colour),
             // The emoji alone covers (ADR-0015, amended 2026-12-11): `out`
             // keeps the picture `draw_regions` copied.
             CoverStyle::Emoji => Ok(()),
@@ -663,7 +664,7 @@ impl FrameCover {
         let picture = match self.settings.style {
             CoverStyle::Mask => Picture::new(self.artwork.mask.side() as usize, &self.tinted_mask),
             CoverStyle::Emoji => self.artwork.emoji[self.settings.emoji.index()].picture(),
-            CoverStyle::WholeFace | CoverStyle::Mosaic => return Ok(()),
+            CoverStyle::Mosaic => return Ok(()),
         };
         let at = self.slots.place(region, frame.time());
         let drew = artwork::draw(out, picture, at);
@@ -848,7 +849,7 @@ mod tests {
 
     fn settings_with(keep_covered: bool, mask_hold: bool) -> RenderSettings {
         RenderSettings {
-            style: CoverStyle::WholeFace,
+            style: CoverStyle::Mosaic,
             colour: Bgr {
                 blue: 1,
                 green: 2,

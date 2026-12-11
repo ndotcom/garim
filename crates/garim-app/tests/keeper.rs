@@ -1197,7 +1197,7 @@ fn a_setting_changed_during_a_start_reaches_the_loop_in_that_turn() {
     rig.show();
     rig.gate.wait_entered();
     let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
     rig.answers(move |keeper| keeper.set_settings(changed));
     rig.gate.open();
     rig.running(1);
@@ -1210,7 +1210,7 @@ fn a_setting_changed_during_a_start_reaches_the_loop_in_that_turn() {
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
     assert!(
-        filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR),
+        filled(&observer.record(1).unwrap(), face_a(), CHECKER_MEAN),
         "the change waited for a later turn"
     );
 }
@@ -1221,7 +1221,7 @@ fn a_setting_changed_while_a_start_runs_wins() {
     rig.show();
     rig.gate.wait_entered();
     let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
     rig.answers(move |keeper| keeper.set_settings(changed));
     rig.gate.open();
     rig.running(1);
@@ -1232,7 +1232,7 @@ fn a_setting_changed_while_a_start_runs_wins() {
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
     assert!(
-        filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR),
+        filled(&observer.record(1).unwrap(), face_a(), CHECKER_MEAN),
         "the loop runs with the older setting"
     );
 }
@@ -1763,14 +1763,24 @@ fn settings_reach_a_running_loop_and_a_loop_started_later() {
     rig.running(1);
     rig.feed();
     rig.wait_sent(1);
-    let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
-    rig.keeper().set_settings(changed);
-    rig.wait_turn();
+    // Before the change, under 보통, face A's 3x3 blocks do not hold the
+    // 크게 mean.
     let observer = rig.last_feed().observer();
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
-    assert!(filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR));
+    let before = observer.record(1).unwrap();
+    assert_eq!(
+        (before.policy, before.fallback),
+        (PolicyOutput::Covered, None)
+    );
+    assert!(!filled(&before, face_a(), CHECKER_MEAN));
+    let mut changed = settings(FaceLostSetting::StrongBlur);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
+    rig.keeper().set_settings(changed);
+    rig.wait_turn();
+    rig.last_feed().deliver(2, 100);
+    observer.wait_for(3, GUARD).unwrap();
+    assert!(filled(&observer.record(2).unwrap(), face_a(), CHECKER_MEAN));
     rig.keeper().not_shown();
     rig.stopped();
     rig.show();
@@ -1781,7 +1791,7 @@ fn settings_reach_a_running_loop_and_a_loop_started_later() {
     let observer = rig.last_feed().observer();
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
-    assert!(filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR));
+    assert!(filled(&observer.record(1).unwrap(), face_a(), CHECKER_MEAN));
 }
 
 #[test]

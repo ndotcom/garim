@@ -1639,6 +1639,12 @@ where
             make_camera,
             detector,
             landmarker,
+            || {
+                Err::<garim_vision::Segmenter, _>(garim_core::StageError {
+                    stage: garim_core::Stage::Segment,
+                    recovery: garim_core::Recovery::Fatal,
+                })
+            },
             gate,
             cover,
             settings,
@@ -1653,6 +1659,12 @@ where
             make_camera,
             detector,
             landmarker,
+            || {
+                Err::<garim_vision::Segmenter, _>(garim_core::StageError {
+                    stage: garim_core::Stage::Segment,
+                    recovery: garim_core::Recovery::Fatal,
+                })
+            },
             gate,
             cover,
             settings,
@@ -3995,6 +4007,9 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            background: garim_app::pipeline::BackgroundState::Off,
+            matte_available: false,
+            background_waiting: false,
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,

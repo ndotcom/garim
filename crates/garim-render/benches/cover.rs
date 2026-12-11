@@ -113,9 +113,12 @@ fn picture() -> CoverPicture {
     CoverPicture::new(1920, 1080, bgra.into()).unwrap()
 }
 
-/// `regions` again, each with a track and eyes tilted by about 20 degrees
-/// (the eye vector (100, 36)), so the artwork is drawn rotated and the
-/// filter slots are looked up.
+/// `regions` again, each with a track and eyes tilted by about 20 degrees,
+/// so the artwork is drawn rotated and the filter slots are looked up. The
+/// eye vector is (100, 36) up to a region 300 wide and grows with wider
+/// ones (a third of the width, same slope): eye points closer than an
+/// eighth of the region's width are not used for the roll, and the
+/// full-frame rows would then draw upright.
 fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
     regions
         .iter()
@@ -126,10 +129,13 @@ fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
                 rect.x + rect.width as i32 / 2,
                 rect.y + rect.height as i32 / 2,
             );
+            let dx = (rect.width as i32 / 3).max(100);
+            let dy = dx * 36 / 100;
+            let (right_x, right_y) = (cx - dx / 2, cy - dy / 2);
             let point = |x, y| LandmarkPoint { x, y };
             let landmarks = FaceLandmarks {
-                right_eye: point(cx - 50, cy - 18),
-                left_eye: point(cx + 50, cy + 18),
+                right_eye: point(right_x, right_y),
+                left_eye: point(right_x + dx, right_y + dy),
                 nose_tip: point(cx, cy),
                 mouth_right: point(cx - 30, cy + 40),
                 mouth_left: point(cx + 30, cy + 40),
@@ -155,7 +161,7 @@ fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
     }
 }
 
-/// 마지막 화면에서 멈추기 at 720p with 얼굴 전체: a covered frame of one
+/// 마지막 화면에서 멈추기 at 720p with 모자이크: a covered frame of one
 /// detected face with the frame kept (the copy into the kept frame on
 /// every call), and the freeze sending that kept frame.
 fn freeze(c: &mut Criterion) {
@@ -169,10 +175,10 @@ fn freeze(c: &mut Criterion) {
     let covered = fake_plan(frame.stamp(), PolicyOutput::Covered, &tilted(&one_face()));
     let frozen = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     let freeze = fake_plan(frame.stamp(), frozen, &[]);
-    let keeping = settings(CoverStyle::WholeFace, true);
+    let keeping = settings(CoverStyle::Mosaic, true);
     let mut cover = FrameCover::new(size(), keeping, artwork()).unwrap();
     let mut group = c.benchmark_group("cover");
-    group.bench_function("720p_whole_face_1_face_kept", |b| {
+    group.bench_function("720p_mosaic_1_face_kept", |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &covered, out.frame_mut()).unwrap());
     });
     // Kept here too, so a filtered run that skips the bench above still
@@ -303,19 +309,11 @@ fn bench_in(
 }
 
 fn covers(c: &mut Criterion) {
-    use CoverStyle::{Mosaic, WholeFace};
+    use CoverStyle::Mosaic;
     use FaceLostSetting::WholeFrameCover;
     use PolicyOutput::{Covered, FaceNotFound, NoPerson};
     let blur = FaceNotFound(FaceLostSetting::StrongBlur);
-    bench_one(c, "720p_whole_face_1_face", WholeFace, Covered, &one_face());
     freeze(c);
-    bench_one(
-        c,
-        "720p_whole_face_8_faces",
-        WholeFace,
-        Covered,
-        &eight_faces(),
-    );
     bench_one(c, "720p_mosaic_1_face", Mosaic, Covered, &one_face());
     bench_one(c, "720p_mosaic_8_faces", Mosaic, Covered, &eight_faces());
     let overlapping = sixty_four_overlapping();
@@ -326,12 +324,12 @@ fn covers(c: &mut Criterion) {
         Covered,
         &overlapping,
     );
-    bench_one(c, "720p_strong_blur", WholeFace, blur, &[]);
-    bench_one(c, "720p_pass_through", WholeFace, NoPerson, &[]);
+    bench_one(c, "720p_strong_blur", Mosaic, blur, &[]);
+    bench_one(c, "720p_pass_through", Mosaic, NoPerson, &[]);
     let solid = FaceNotFound(WholeFrameCover(WholeFrameFill::Solid));
     let image = FaceNotFound(WholeFrameCover(WholeFrameFill::Image));
-    bench_one(c, "720p_whole_frame_solid", WholeFace, solid, &[]);
-    bench_one(c, "720p_whole_frame_image", WholeFace, image, &[]);
+    bench_one(c, "720p_whole_frame_solid", Mosaic, solid, &[]);
+    bench_one(c, "720p_whole_frame_image", Mosaic, image, &[]);
     // Off the frame path: once per cover factory, not per frame.
     let picture = picture();
     c.benchmark_group("cover")
@@ -598,7 +596,7 @@ fn composite(c: &mut Criterion) {
             matte.commit(frame.stamp());
             let settings = RenderSettings {
                 background: effect,
-                ..settings(CoverStyle::WholeFace, false)
+                ..settings(CoverStyle::Mosaic, false)
             };
             let mut cover = FrameCover::new(size(), settings, artwork_with_background()).unwrap();
             group.bench_function(format!("720p_{label}_{shape}"), |b| {

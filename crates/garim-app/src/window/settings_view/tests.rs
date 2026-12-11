@@ -246,12 +246,7 @@ fn the_camera_note_is_drawn_only_when_asked() {
 /// style is chosen, directly after the brief-loss note.
 #[test]
 fn the_mask_note_is_shown_under_every_style() {
-    let styles = [
-        CoverStyle::Mask,
-        CoverStyle::WholeFace,
-        CoverStyle::Mosaic,
-        CoverStyle::Emoji,
-    ];
+    let styles = [CoverStyle::Mask, CoverStyle::Mosaic, CoverStyle::Emoji];
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::for_system(locale, System::Macos);
         let (lost, mask) = (

@@ -978,6 +978,15 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
+            // Nothing loads the background model yet (ADR-0028; ADR-0019's
+            // amendment of 2026-12-11): the effect cannot run, and a frame
+            // with the effect on is drawn as having no matte.
+            || {
+                Err::<garim_vision::Segmenter, _>(StageError {
+                    stage: Stage::Segment,
+                    recovery: Recovery::Fatal,
+                })
+            },
             pipeline::MaskReady::dental(),
             cover_factory(self.artwork.clone(), size),
             settings,

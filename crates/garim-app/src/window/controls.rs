@@ -260,10 +260,7 @@ fn middle_control(
     pictures: &mut EmojiPictures,
 ) {
     match next.style {
-        // `WholeFace` is a style the window does not offer and the settings
-        // file does not yield; held in memory, it is drawn as the mask's row
-        // (the style group shows 마스크 chosen).
-        CoverStyle::Mask | CoverStyle::WholeFace => {
+        CoverStyle::Mask => {
             if let Some(index) = swatches(ui, strings, slot, next.colour) {
                 next.colour = SWATCHES[index];
             }

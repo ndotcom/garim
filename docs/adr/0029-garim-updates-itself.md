@@ -664,6 +664,79 @@ Rehearsal rows owed (not measured on 2026-12-11), run by R-1:
 - a signed, not notarised Garim refused;
 - the first launch time of a new notarised bundle.
 
+### Corrections, 2026-12-11
+
+What the lanes' designs and measurements changed or made exact after
+this record was accepted. (Entered by the coordinator; wording to be
+reviewed by the maintainer.)
+
+1. **Section 3 (b), where the release check takes the team from.** It
+   said the release script runs the requirement check with "the team
+   taken from the same keychain identity it signs with". The check is
+   stricter: the script reads the team back from the host's `Info.plist`
+   in the bundle it has signed, builds the requirement from THAT value,
+   and fails the release unless the value also equals the signing
+   identity's team. So the check proves the entry the running Garim will
+   read, not only the signature.
+2. **Section 3 (b), the entry's name.** The entry is the top-level
+   string `GarimDeveloperTeam` in the host's `Info.plist`: ten characters
+   of A to Z and 0 to 9. Electron stores its team the same way, as a
+   top-level key written by its signing tool and read by the app
+   (`ElectronTeamID`: electron/electron 23bdf02a8c8c,
+   `shell/app/electron_main_delegate_mac.mm`; electron/osx-sign
+   575d27645fa1, `src/util-entitlements.ts`); Sparkle's keys are
+   top-level with the prefix `SU`.
+3. **Section 3 (b), what the requirement is tested on.** Measured on the
+   installed, notarised 0.0.3 (`codesign --verify --deep --strict
+   --test-requirement`, the full requirement): it passes with and without
+   `--deep`, fails with another identifier and fails with another team;
+   and with `--deep` the requirement is tested on the app itself only,
+   the nested code's signatures being verified: the camera extension
+   alone does not satisfy the app's requirement (it has its own
+   identifier, as it must), and the app passes all the same. Whether the
+   Security framework's call behaves the same under the flags of 3 (b)
+   is still to be confirmed with a probe at the release script's hand
+   run.
+4. **Section 5, quarantine.** `ditto -c -k` stores extended attributes,
+   quarantine among them, and `ditto -x -k` restores them; `--noqtn` does
+   not keep the attribute off, at packing or at unpacking (measured on
+   macOS 26: the attribute travels in the archive's AppleDouble entry).
+   So the release script refuses to make the update file when any file
+   of the stapled app carries `com.apple.quarantine`; what the running
+   Garim does with an unpacked bundle that carries it (remove it or
+   refuse the update) is left to the protocol's design.
+5. **Section 3 (b), the Security framework's call: confirmed** (the
+   macOS lane's hand run of the release script's new pieces, on a bundle
+   signed and notarised for the purpose; nothing installed).
+   `SecStaticCodeCheckValidity` with all architectures, nested code and
+   strict validation, and the FULL requirement of 3 (b), returns success
+   with `kSecCSNoNetworkAccess` and without it, and "requirement not
+   satisfied" (-67050) with another team under the flag. The limit
+   stays: that Mac was online and had seen the ticket; "offline, on a Mac
+   that has never seen the bundle" is still a rehearsal row.
+6. **Section 5, what the update file holds, measured.** The zip of that
+   bundle (26,188,951 bytes) holds nothing outside `Garim.app/`; unpacked
+   with `ditto -x -k` it gives `Garim.app` alone, with no quarantine. The
+   embedded provisioning profiles are written into the bundle as new
+   files with the profile's bytes only: files downloaded with a browser
+   carry `com.apple.quarantine` and the where-froms attribute, a plain
+   `cp` keeps both, `cp -X` still keeps quarantine, and writing over an
+   existing file keeps its attributes (all measured). The bundle check
+   refuses any file of a bundle that carries either attribute. Every
+   signed bundle made before this carried them on the two profiles; none
+   was published (the draft release of the third rehearsal was removed on
+   the maintainer's word, "초안 릴리즈 지워도 됨", 2026-12-11; its tag
+   stays).
+7. **Rows still owed, added.** Gatekeeper's assessment of a quarantined
+   copy of the notarised bundle (`spctl --assess --type execute`, no
+   launch) is "accepted, Notarized Developer ID", as for the unquarantined
+   one. Whether a dialog shows at the FIRST START of a quarantined,
+   notarised Garim was not measured (a system dialog nobody in that
+   session may answer) and is a rehearsal row. The host must not rely on
+   a bundle it downloaded being free of quarantine; remove or refuse is
+   the protocol's design. The release script's own signed path, end to
+   end, is first proved at a rehearsal tag.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)

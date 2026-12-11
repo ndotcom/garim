@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The frame loop: an inference thread and an output thread between one
-//! camera receiver and one virtual camera.
+//! The frame loop: an inference thread, an output thread and a matte thread
+//! between one camera receiver and one virtual camera.
 //!
 //! The inference thread takes each frame, detects, tracks and decides its
 //! [`CoverPlan`](garim_core::CoverPlan), and hands the frame **together
@@ -14,8 +14,15 @@
 //! frame); `docs/roadmap.md`, section 9, P2.1. The output rate is the
 //! inference rate.
 //!
+//! While the background effect is on (ADR-0028), the inference thread also
+//! posts a downscaled copy of each frame to the matte thread, which runs the
+//! segmentation model and keeps the last mattes in a store; the output
+//! thread composes each frame with the matte of that frame or the one
+//! before it, if one is there.
+//!
 //! Invariants:
-//! - every error and panic on either thread ends in the neutral frame,
+//! - every error and panic on the inference or output thread ends in the
+//!   neutral frame,
 //!   never the camera picture (ADR-0004): a capture error travels with its
 //!   pair and is sent neutral at once, before any age is judged; a pair
 //!   older than its limit in capture time ([`Limits::hold_bound`], or
@@ -33,16 +40,28 @@
 //!   send ended `Sent`;
 //! - no `Instant` is read: ages are measured with the injected [`Clock`],
 //!   the sleep-counting capture clock in production (ADR-0017);
+//! - a fault of the background model is not such an error: a segmenter
+//!   error, a build or run unanswered for [`HOLD_BOUND`] of capture time,
+//!   or a panic on the matte thread draws the frame as having no matte
+//!   (ADR-0028, item 5), never the neutral frame and never the raw one;
 //! - after start the loop allocates nothing per frame in Garim's code: the
-//!   three plans are made once and only move between the threads;
-//! - no lock is held across `detect`, a cover or a send; no frame, rect or
-//!   landmark is logged.
+//!   three plans, the mailbox's three input boxes, the store's four
+//!   mattes, the matte thread's buffers and the output's matte copy are
+//!   made once and only move between the threads or are written over;
+//! - no lock is held across `detect`, a segmenter build or run, a cover or
+//!   a send; no frame, rect, landmark or matte is logged;
+//! - the matte thread reaches only the mailbox, the store and the halt
+//!   flags ([`matte::MatteLink`]);
+//! - with the effect off, nothing of the background stage takes a lock or
+//!   does work after the switch-off edge.
 
 mod handoff;
 mod inference;
 mod landmarks;
+mod matte;
 mod output;
 mod preview;
+mod segment;
 mod status;
 mod yunet;
 
@@ -55,19 +74,19 @@ use std::time::Duration;
 use garim_capture::FrameReceiver;
 use garim_core::{
     CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting,
-    FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, Observation, PolicyConfig,
-    Recovery, Stage, StageError,
+    FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint, Observation,
+    PolicyConfig, Recovery, Stage, StageError,
 };
 use garim_render::{MaskShape, MaskTestPoints, RenderSettings};
 use garim_vcam::VirtualCamera;
-use garim_vision::{Detection, LandmarkCrop};
+use garim_vision::{Detection, LandmarkCrop, SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_WIDTH};
 
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
-pub use status::{InferenceState, NeutralCause, NeutralCounts, Status, Timing};
+pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 
 /// What the inference thread runs on each frame. Implemented by
@@ -104,6 +123,28 @@ pub trait Landmarks {
     /// Called once per frame in which landmarks were followed, after its
     /// runs. Never fails.
     fn frame_done(&mut self);
+}
+
+/// The background model behind the loop (ADR-0028), as [`Detect`] is the
+/// detector's seam. Implemented by `garim_vision::Segmenter` (`segment.rs`).
+/// Owned by the matte thread, which builds it lazily from the factory given
+/// to [`Pipeline::start`] at an input it is handed while it holds none, and
+/// never on another thread.
+pub trait Segment {
+    /// One run on `input` (`garim_vision::SEGMENT_INPUT_LEN` values, as
+    /// `garim_vision::segmenter_input` writes them): writes the
+    /// `garim_vision::SEGMENT_LEN` probabilities that each model pixel is
+    /// the person into `probabilities`.
+    ///
+    /// # Errors
+    ///
+    /// `stage: Segment`. Never the neutral frame: the frame is drawn as
+    /// having no matte (ADR-0028, item 5). `Retry`, `WaitForUser` and
+    /// `WaitForDevice` keep the segmenter; `Restart` drops it, and it is
+    /// built again after one capture timeout of capture time; `Fatal`
+    /// closes the stage until the effect is switched off and on.
+    /// `probabilities` is not read after an `Err`.
+    fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError>;
 }
 
 pub use garim_vision::Readiness;
@@ -292,8 +333,11 @@ pub struct Pipeline {
     shared: Arc<Shared>,
     output: Option<JoinHandle<()>>,
     inference: Option<JoinHandle<()>>,
+    matte: Option<JoinHandle<()>>,
     /// The inference thread's real wait for a frame; `stop` waits twice
-    /// this for that thread, since nothing but the feed's close wakes it.
+    /// this for that thread and the matte thread, since nothing but the
+    /// feed's close wakes the first and nothing but a run's return the
+    /// second.
     frame_wait: Duration,
     preview: Option<PreviewReader>,
 }
@@ -324,14 +368,22 @@ impl Pipeline {
     /// for the reader [`Pipeline::take_preview`] hands out, while that
     /// reader wants them; a frame sent again offers nothing.
     ///
+    /// The matte thread calls `make_segmenter` only when it is handed an
+    /// input while it holds no segmenter. Inputs are posted only while
+    /// `RenderSettings::background` is not `None`, the background stage is
+    /// open and no back-off runs: the first input after a switch-on, after
+    /// a `Restart`'s back-off, after a panic and after a reopen. A build
+    /// that fails, or panics, closes the stage until the effect is switched
+    /// off and on.
+    ///
     /// Fails with stage `Output`, `Fatal`, unless `limits.capture_timeout <
     /// limits.output_limit` (so a silent camera becomes a capture error,
     /// which ends a hold, within the output limit of the inference thread's
     /// next read of the capture; while that thread is busy in a long run
     /// nothing reads the capture, and a hold lasts until the run returns or
     /// [`Limits::hold_bound`] passes), when [`Limits::refresh`] is zero,
-    /// when the preview's pictures cannot be allocated, and when a thread
-    /// cannot be spawned.
+    /// when the preview's pictures or the background's buffers cannot be
+    /// allocated, and when a thread cannot be spawned.
     ///
     /// The inference thread waits `limits.capture_timeout` of real time for
     /// each camera frame.
@@ -339,12 +391,13 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
     )]
-    pub fn start<D, L, M, C, V>(
+    pub fn start<D, L, S, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
+        make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -356,6 +409,7 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
+        S: Segment + 'static,
         M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
@@ -366,6 +420,7 @@ impl Pipeline {
             make_camera,
             make_detector,
             make_landmarker,
+            make_segmenter,
             gate,
             make_cover,
             settings,
@@ -391,12 +446,13 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "`start`'s arguments and the wait; a struct would only rename them"
     )]
-    pub fn start_with_frame_wait<D, L, M, C, V>(
+    pub fn start_with_frame_wait<D, L, S, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
+        make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -409,6 +465,7 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
+        S: Segment + 'static,
         M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
@@ -419,14 +476,22 @@ impl Pipeline {
         let (tap, reader) = preview_ends(preview, size)?;
         let [first, second, third] =
             [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
-        let shared = Arc::new(Shared::new(settings, Slot::new([second, third])));
+        // Every buffer of the background effect, made before any thread
+        // starts (also while the effect is off), so none is made per frame.
+        let segment_box = vec![0.0f32; SEGMENT_INPUT_LEN].into_boxed_slice();
+        let matte_buffers = matte::MatteBuffers::new().ok_or(START_FAILED)?;
+        let output_matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).ok_or(START_FAILED)?;
+        let shared =
+            Arc::new(Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?);
         let mut pipeline = Pipeline {
             shared: Arc::clone(&shared),
             output: None,
             inference: None,
+            matte: None,
             frame_wait,
             preview: reader,
         };
+        let link = Arc::clone(&shared.background);
         let context = Context {
             shared,
             size,
@@ -440,7 +505,7 @@ impl Pipeline {
             let _done = OutputDone(&for_output.shared);
             let raised = platform::raise_loop_thread(LoopThread::Output);
             tracing::debug!(?raised, "output thread raised");
-            output::run(&for_output, make_camera, make_cover, tap);
+            output::run(&for_output, make_camera, make_cover, tap, output_matte);
         })?);
         pipeline.inference = Some(spawn("garim-inference", move || {
             let _done = InferenceDone(&context.shared);
@@ -453,8 +518,10 @@ impl Pipeline {
                 make_landmarker,
                 gate,
                 first,
+                segment_box,
             );
         })?);
+        pipeline.matte = Some(matte::spawn_matte(link, make_segmenter, matte_buffers)?);
         Ok(pipeline)
     }
 
@@ -536,9 +603,11 @@ impl Pipeline {
     /// Stops the loop. Joins the output thread, which owns the camera, so
     /// nothing is sent after this returns. Then waits up to twice the
     /// loop's wait for a frame (the capture timeout for a loop started
-    /// through [`Pipeline::start`]) for the inference thread; one still inside a hung
-    /// `detect` is left detached (logged) and exits when the run returns,
-    /// without handing anything over.
+    /// through [`Pipeline::start`]) for the inference and matte threads,
+    /// one wait to one deadline; one still inside a hung `detect`, or a hung
+    /// segmenter build or run, is left detached (logged) and exits when the
+    /// run returns, without handing anything over. The matte store is
+    /// cleared last, so a matte thread left behind stores nothing.
     pub fn stop(mut self) {
         self.shut_down();
     }
@@ -551,24 +620,39 @@ impl Pipeline {
         {
             tracing::error!("output thread ended by a panic");
         }
-        let Some(inference) = self.inference.take() else {
-            return;
-        };
-        let halt = lock(&shared.halt);
-        let (halt, _) = shared
-            .halt_changed
-            .wait_timeout_while(halt, self.frame_wait.saturating_mul(2), |halt| {
-                !halt.inference_done
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        if halt.inference_done {
+        let (inference, matte) = (self.inference.take(), self.matte.take());
+        if inference.is_some() || matte.is_some() {
+            // One wait for both threads, to one deadline.
+            let halt = lock(&shared.halt);
+            let (halt, _) = shared
+                .halt_changed
+                .wait_timeout_while(halt, self.frame_wait.saturating_mul(2), |halt| {
+                    !((inference.is_none() || halt.inference_done)
+                        && (matte.is_none() || halt.matte_done))
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            let (inference_done, matte_done) = (halt.inference_done, halt.matte_done);
             drop(halt);
-            if inference.join().is_err() {
-                tracing::error!("inference thread ended by a panic");
+            if let Some(inference) = inference {
+                if !inference_done {
+                    tracing::warn!("inference thread left running inside a hung detection");
+                } else if inference.join().is_err() {
+                    tracing::error!("inference thread ended by a panic");
+                }
             }
-        } else {
-            tracing::warn!("inference thread left running inside a hung detection");
+            if let Some(matte) = matte {
+                if !matte_done {
+                    tracing::warn!(
+                        "matte thread left running inside a hung segmenter build or run"
+                    );
+                } else if matte.join().is_err() {
+                    tracing::error!("matte thread ended by a panic");
+                }
+            }
         }
+        // Always, and after the wait: a `put` from a matte thread left
+        // behind is refused by the moved count.
+        shared.background.store.clear();
     }
 }
 
@@ -650,8 +734,13 @@ struct Context {
 /// recovered as it is.
 struct Shared {
     stop: AtomicBool,
-    halt: Mutex<Halt>,
-    halt_changed: Condvar,
+    /// Shared with the matte thread's [`matte::MatteLink`], so the stop has
+    /// one wait for both threads.
+    halt: Arc<Mutex<Halt>>,
+    halt_changed: Arc<Condvar>,
+    /// The background effect's mailbox and store, all the matte thread
+    /// reaches (ADR-0028).
+    background: Arc<matte::MatteLink>,
     settings: Mutex<Settings>,
     /// The status and a count of its changes, which lets a waiter that
     /// looked at a copy know whether it missed one.
@@ -667,16 +756,23 @@ struct Shared {
 
 struct Halt {
     inference_done: bool,
+    matte_done: bool,
 }
 
 impl Shared {
-    fn new(settings: Settings, slot: Slot) -> Shared {
+    /// `None` only when a matte of the model's size cannot be made.
+    fn new(settings: Settings, slot: Slot) -> Option<Shared> {
+        let halt = Arc::new(Mutex::new(Halt {
+            inference_done: false,
+            matte_done: false,
+        }));
+        let halt_changed = Arc::new(Condvar::new());
+        let background = matte::MatteLink::new(Arc::clone(&halt), Arc::clone(&halt_changed))?;
         let shared = Shared {
             stop: AtomicBool::new(false),
-            halt: Mutex::new(Halt {
-                inference_done: false,
-            }),
-            halt_changed: Condvar::new(),
+            halt,
+            halt_changed,
+            background: Arc::new(background),
             settings: Mutex::new(settings),
             status: Mutex::new((Status::STARTING, 0)),
             status_changed: Condvar::new(),
@@ -691,7 +787,7 @@ impl Shared {
         shared.halt_changed.notify_all();
         drop(lock(&shared.status));
         shared.status_changed.notify_all();
-        shared
+        Some(shared)
     }
 
     fn stopping(&self) -> bool {
@@ -704,6 +800,7 @@ impl Shared {
         drop(lock(&self.halt));
         self.halt_changed.notify_all();
         self.slot.wake();
+        self.background.mailbox.stop();
     }
 
     /// Waits up to `timeout` or until stop is requested.
@@ -1051,7 +1148,8 @@ mod tests {
     #[test]
     fn a_status_write_logs_the_capture_timeouts_counted_so_far() {
         let settings = crate::settings::UserSettings::default().pipeline(false);
-        let shared = Shared::new(settings, Slot::new([CoverPlan::new(), CoverPlan::new()]));
+        let shared =
+            Shared::new(settings, Slot::new([CoverPlan::new(), CoverPlan::new()])).unwrap();
         shared.update_status(|status| status.capture_timeouts = 3);
         let text = crate::test_log::captured(|| {
             shared.update_status(|status| status.inference = InferenceState::Running);
@@ -1080,6 +1178,7 @@ mod tests {
             move || Err::<garim_vcam::fake::FakeCamera, _>(failed),
             move || Err::<garim_vision::YunetDetector, _>(failed),
             move || Err::<garim_vision::Landmarker, _>(failed),
+            move || Err::<garim_vision::Segmenter, _>(failed),
             MaskReady::dental(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             crate::settings::UserSettings::default().pipeline(false),
@@ -1093,5 +1192,109 @@ mod tests {
         // The feed's close wakes the loop's wait, so the stop joins at once.
         drop(camera);
         pipeline.stop();
+    }
+
+    /// Finds no face.
+    struct NoFaces;
+
+    impl super::Detect for NoFaces {
+        fn detect(
+            &mut self,
+            _: &garim_core::Frame<'_>,
+        ) -> Result<&[garim_vision::Detection], garim_core::StageError> {
+            Ok(&[])
+        }
+    }
+
+    /// A matte thread left inside a hung segmenter build keeps nothing of
+    /// the loop alive: after the stop, the test holds the only reference to
+    /// the loop's shared state, while the build still blocks.
+    #[test]
+    fn a_left_matte_thread_keeps_nothing_of_the_loop_alive() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (mut camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let limits = Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        };
+        let failed = super::START_FAILED;
+        let (entered, building) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let make_segmenter = move || {
+            let _ = entered.send(());
+            let _ = super::lock(&released).recv_timeout(Duration::from_secs(10));
+            Err::<garim_vision::Segmenter, _>(failed)
+        };
+        let mut settings = crate::settings::UserSettings::default().pipeline(false);
+        settings.render.background = garim_render::BackgroundEffect::Blur;
+        let pipeline = super::Pipeline::start(
+            receivers.remove(0),
+            size,
+            move || garim_vcam::fake::FakeCamera::new(size).map_err(|_| failed),
+            || Ok(NoFaces),
+            move || Err::<garim_vision::Landmarker, _>(failed),
+            make_segmenter,
+            MaskReady::dental(),
+            move |_| Err::<garim_render::FrameCover, _>(failed),
+            settings,
+            limits,
+            garim_core::PolicyConfig::default(),
+            std::sync::Arc::new(|| garim_core::CaptureTime::from_duration(Duration::ZERO)),
+            super::Preview::Off,
+        )
+        .unwrap();
+        let shared = std::sync::Arc::clone(&pipeline.shared);
+        let picture =
+            garim_capture::fake::FakePicture::marker(garim_capture::fake::Layout::Bgra, size);
+        camera.deliver(
+            &picture.picture(),
+            garim_core::CaptureTime::from_duration(Duration::ZERO),
+        );
+        building.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(camera);
+        pipeline.stop();
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+        release.send(()).unwrap();
+    }
+
+    /// A stop zeroes the waiting input at once and leaves the store empty.
+    #[test]
+    fn a_stop_zeroes_the_waiting_box_and_clears_the_store() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let shared = std::sync::Arc::new(Shared::new(settings, slot).unwrap());
+        let link = &shared.background;
+        let size = FrameSize::new(4, 4).unwrap();
+        let buffer = garim_core::FrameBuffer::new(garim_core::PixelFormat::Bgra8, size).unwrap();
+        let stamp = buffer
+            .frame(
+                garim_core::test_support::fixed_generation(1),
+                1,
+                garim_core::CaptureTime::from_duration(Duration::ZERO),
+            )
+            .stamp();
+        let mut input = vec![0.5; garim_vision::SEGMENT_INPUT_LEN].into_boxed_slice();
+        assert!(link.mailbox.section(|desk| desk.post(&mut input, stamp)));
+        let mut matte =
+            garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
+                .unwrap();
+        matte.alpha_mut().fill(9);
+        matte.commit(stamp);
+        assert!(link.store.put(&matte, link.store.count()));
+        shared.request_stop();
+        assert!(link.mailbox.waiting_is_empty_and_zero());
+        let pipeline = super::Pipeline {
+            shared: std::sync::Arc::clone(&shared),
+            output: None,
+            inference: None,
+            matte: None,
+            frame_wait: Duration::ZERO,
+            preview: None,
+        };
+        pipeline.stop();
+        assert!(!link.store.copy_for(stamp, &mut matte));
     }
 }

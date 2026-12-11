@@ -580,17 +580,11 @@ const WHOLE_FACE: &str = "whole-face";
 
 /// Every variant of the style, for the tests' exhaustive count.
 #[cfg(test)]
-const ALL_STYLES: [CoverStyle; 4] = [
-    CoverStyle::Mask,
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Emoji,
-];
+const ALL_STYLES: [CoverStyle; 3] = [CoverStyle::Mask, CoverStyle::Mosaic, CoverStyle::Emoji];
 
 const fn style_name(style: CoverStyle) -> &'static str {
     match style {
         CoverStyle::Mask => "mask",
-        CoverStyle::WholeFace => "whole-face",
         CoverStyle::Mosaic => "mosaic",
         CoverStyle::Emoji => "emoji",
     }
