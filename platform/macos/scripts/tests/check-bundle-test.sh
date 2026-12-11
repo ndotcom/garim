@@ -261,7 +261,7 @@ verdict() {
 
 fresh the_good_bundle_passes
 run_check
-verdict the_good_bundle_passes 0 '!check-bundle: layout:' '!check-bundle: model-once:'
+verdict the_good_bundle_passes 0 '!check-bundle: layout:' '!check-bundle: model-once:' '!check-bundle: attributes:'
 
 fresh the_manifest_is_required
 status=0
@@ -1018,6 +1018,90 @@ verdict "a_release_needs_cfbundleversion_to_be_the_version (1 fails)" 1 \
 set_build_number 0.0.1
 run_check --workspace-manifest "$workspace" --release
 verdict "a_release_needs_cfbundleversion_to_be_the_version (0.0.1 passes)" 0 '!check-bundle: version:'
+
+# ---- cases: check-bundle.sh, the developer team (ADR-0029) ----------------
+
+# A made-up team; no output may hold it.
+fixture_team=ABCDE12345
+team_missing='check-bundle: developer-team: Contents/Info.plist has no GarimDeveloperTeam'
+team_malformed="check-bundle: developer-team: Contents/Info.plist's GarimDeveloperTeam is not one string of ten characters A-Z and 0-9"
+
+fresh the_developer_team_is_demanded_and_missing_fails
+run_check --developer-team required
+verdict the_developer_team_is_demanded_and_missing_fails 1 "$team_missing"
+
+fresh the_developer_team_is_demanded_and_well_formed_passes
+plutil -insert GarimDeveloperTeam -string "$fixture_team" "$app/Contents/Info.plist"
+run_check --developer-team required
+verdict the_developer_team_is_demanded_and_well_formed_passes 0 '!check-bundle: developer-team:' "!$fixture_team"
+
+# team_form <case> <plutil type and value...>: a fresh copy whose host plist
+# holds the key in that form.
+team_form() {
+    fresh "$1"
+    plutil -insert GarimDeveloperTeam "${@:2}" "$app/Contents/Info.plist"
+}
+for form in 'an_integer -integer 5' 'an_empty_string -string ""' 'lower_case -string abcde12345' \
+    'eleven_characters -string ABCDE123456' "a_string_with_a_trailing_newline -string \$'ABCDE12345\\n'" \
+    'a_string_with_a_leading_space -string " ABCDE1234"' 'an_array -array' 'a_dict -dictionary' \
+    'data -data QUJDREUxMjM0NQ=='; do
+    eval "team_form a_developer_team_that_is_$form"
+    run_check --developer-team required
+    verdict "a_developer_team_that_is_${form%% *}_fails" 1 "$team_malformed" "!$team_missing" "!$fixture_team"
+done
+# The trailing newline is in the fixture: plutil prints the string over two lines.
+[[ $(plutil -extract GarimDeveloperTeam raw -o - \
+    "$tmp/cases/a_developer_team_that_is_a_string_with_a_trailing_newline/Garim.app/Contents/Info.plist") == ABCDE12345 &&
+    $(plutil -extract GarimDeveloperTeam xml1 -o - \
+        "$tmp/cases/a_developer_team_that_is_a_string_with_a_trailing_newline/Garim.app/Contents/Info.plist" | wc -l | tr -d ' ') == 6 ]] ||
+    { echo "FAIL the trailing-newline fixture does not hold a value over two lines"; failures=$((failures + 1)); }
+
+fresh no_developer_team_passes_when_not_demanded
+run_check
+verdict no_developer_team_passes_when_not_demanded 0 '!check-bundle: developer-team:'
+
+team_form a_malformed_developer_team_fails_even_when_not_demanded -string abcde12345
+run_check
+verdict a_malformed_developer_team_fails_even_when_not_demanded 1 "$team_malformed"
+
+fresh the_developer_team_option_takes_only_required
+run_check --developer-team optional
+verdict "the_developer_team_option_takes_only_required (another value)" 64 '!check-bundle: '
+run_check --developer-team
+verdict "the_developer_team_option_takes_only_required (no value)" 64 '!check-bundle: '
+
+# ---- cases: check-bundle.sh, extended attributes --------------------------
+
+# A file written on this Mac carries com.apple.provenance, which passes
+# (the_good_bundle_passes); a downloaded file's two marks fail, named.
+fresh a_file_with_a_quarantine_attribute_fails
+xattr -w com.apple.quarantine '0081;00000000;Safari;' "$app/Contents/Resources/Garim.icns"
+run_check
+verdict a_file_with_a_quarantine_attribute_fails 1 \
+    'check-bundle: attributes: Contents/Resources/Garim.icns carries com.apple.quarantine' '!0081;'
+
+fresh a_file_with_a_where_froms_attribute_fails
+xattr -w com.apple.metadata:kMDItemWhereFroms fixture "$app/Contents/Info.plist"
+run_check
+verdict a_file_with_a_where_froms_attribute_fails 1 \
+    'check-bundle: attributes: Contents/Info.plist carries com.apple.metadata:kMDItemWhereFroms' '!fixture'
+
+fresh another_attribute_passes
+xattr -w com.example.x fixture "$app/Contents/Resources/Garim.icns"
+run_check
+verdict another_attribute_passes 0 '!check-bundle: attributes:'
+
+fresh a_quarantined_bundle_directory_fails
+xattr -w com.apple.quarantine '0081;00000000;Safari;' "$app"
+run_check
+verdict a_quarantined_bundle_directory_fails 1 'check-bundle: attributes: . carries com.apple.quarantine'
+
+fresh an_unreadable_file_makes_the_attributes_unreadable
+chmod 000 "$app/Contents/Resources/Garim.icns"
+run_check
+chmod 644 "$app/Contents/Resources/Garim.icns"
+verdict an_unreadable_file_makes_the_attributes_unreadable 1 \
+    "check-bundle: attributes: the bundle's extended attributes could not be read"
 
 # ---- cases: check-bundle.sh, the licence page and the source line ---------
 
@@ -1827,6 +1911,27 @@ after_run "$app"
 matches_golden "$scripts/tests/sign-tool-commands.golden"
 verdict the_tool_path_runs_the_same_commands 0 "signed: $app" '!com.apple.security.device.camera'
 
+# Writing into an existing file keeps that file's attributes, so an embedded
+# profile already in place, quarantined, must be replaced, not written over.
+# The tool path, because with --host the check before signing refuses such
+# a bundle first.
+copy_bundle sign_sh_embeds_the_profiles_also_over_an_existing_embedded_profile "$tool"
+existing=("$app/Contents/embedded.provisionprofile"
+    "$app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/embedded.provisionprofile")
+for embedded in "${existing[@]}"; do
+    echo 'an earlier profile' >"$embedded"
+    xattr -w com.apple.quarantine '0081;00000000;Safari;' "$embedded"
+done
+run_sign over-existing "$app" "$tmp/app.provisionprofile" "$tmp/extension.provisionprofile"
+for embedded in "${existing[@]}"; do
+    names=$(xattr "$embedded" 2>&1) || status=999
+    if grep -qxF com.apple.quarantine <<<"$names"; then
+        status=999
+        out+=$'\n'"$embedded carries: $names"
+    fi
+done
+verdict sign_sh_embeds_the_profiles_also_over_an_existing_embedded_profile 0 "signed: $app"
+
 copy_bundle the_three_argument_form_reaches_the_profiles "$tool"
 run_sign none "$app" "$tmp/no-app-profile" "$tmp/no-extension-profile"
 verdict the_three_argument_form_reaches_the_profiles 1 'no such profile' '!host bundle'
@@ -1912,7 +2017,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences)
+rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 
@@ -1983,6 +2088,38 @@ host_copy a_signed_bundle_that_fails_its_check_is_reported
 SIGN_STUB_BREAK=1 run_sign broken --host "$app" "${profiles[@]}"
 verdict a_signed_bundle_that_fails_its_check_is_reported 1 'check-bundle: layout:' \
     'sign.sh: the signed bundle fails its check; assemble the bundle again before signing' '!signed: '
+
+# A profile downloaded with a browser carries a quarantine attribute and the
+# address it came from; neither may reach the bundle. Copies of the fixture
+# profiles carry them, so that no other case sees the attributes.
+host_copy sign_sh_embeds_the_profiles_without_their_extended_attributes
+mkdir -p "$tmp/attributed"
+attributed=("$tmp/attributed/app.provisionprofile" "$tmp/attributed/extension.provisionprofile")
+cp "${profiles[0]}" "${attributed[0]}"
+cp "${profiles[1]}" "${attributed[1]}"
+given_attributes=(com.apple.quarantine com.apple.metadata:kMDItemWhereFroms com.example.x)
+for profile in "${attributed[@]}"; do
+    xattr -w com.apple.quarantine '0081;00000000;Safari;' "$profile"
+    xattr -w com.apple.metadata:kMDItemWhereFroms fixture "$profile"
+    xattr -w com.example.x fixture "$profile"
+done
+run_sign attributed --host "$app" "${attributed[@]}"
+for embedded in "$app/Contents/embedded.provisionprofile" \
+    "$app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/embedded.provisionprofile"; do
+    names=$(xattr "$embedded" 2>&1) || status=999
+    if grep -qxF -e "${given_attributes[0]}" -e "${given_attributes[1]}" -e "${given_attributes[2]}" <<<"$names"; then
+        status=999
+        out+=$'\n'"$embedded carries: $names"
+    fi
+done
+# The profiles sign.sh was given are read, never changed.
+for profile in "${attributed[@]}"; do
+    names=$(xattr "$profile" 2>&1) || status=999
+    for attribute in "${given_attributes[@]}"; do
+        grep -qxF "$attribute" <<<"$names" || { status=999; out+=$'\n'"$profile lost $attribute"; }
+    done
+done
+verdict sign_sh_embeds_the_profiles_without_their_extended_attributes 0 "signed: $app"
 
 # ---- cases: the host's entitlements ---------------------------------------
 

@@ -58,17 +58,27 @@
 #                 THIRD_PARTY_LICENSES.html (see rule_page) and SOURCE.txt (see
 #                 rule_source), each checked when present and required with
 #                 --release
+#   developer-team the host's plist's GarimDeveloperTeam, when present, is one
+#                 string of ten characters A-Z and 0-9 (its XML form exactly
+#                 the five lines plutil prints for it); with
+#                 --developer-team required it must be present. An installed
+#                 Garim builds the requirement an update must satisfy from it
+#                 (ADR-0029). The value is never printed.
+#   attributes    no file, directory or link of the bundle (the bundle
+#                 included) carries com.apple.quarantine or
+#                 com.apple.metadata:kMDItemWhereFroms (a downloaded file's
+#                 marks); only names are read, never a value
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
 #            [--workspace-manifest <Cargo.toml>] [--i18n <the repository's i18n>]
-#            [--release] [--minimum report]
+#            [--release] [--minimum report] [--developer-team required]
 #
 # Every rule runs, also when a file cannot be read; each violation is one
 # line "check-bundle: <rule>: <detail>" on stdout, paths relative to the
 # bundle. Lines "check-bundle: note: ..." inform and never fail.
 # Exit 0 when every rule holds, 1 when one does not, 64 for bad usage.
 # The script only reads: it runs nothing of the bundle and changes nothing.
-# Tools: plutil, lipo, otool, shasum, find, awk, grep (macOS and its
+# Tools: plutil, lipo, otool, shasum, find, awk, grep, xattr (macOS and its
 # command-line tools); with --workspace-manifest also workspace-version.sh,
 # and with --i18n usage-string.sh (iconv, tr, head, wc), both beside this
 # script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
@@ -120,11 +130,11 @@ BUILD_NUMBER='^[0-9]+(\.[0-9]+){0,2}$'
 scripts=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--i18n <dir>] [--release] [--minimum report]" >&2
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required]" >&2
     exit 64
 }
 
-app="" manifest="" workspace_manifest="" i18n="" release=0 minimum_mode=enforce
+app="" manifest="" workspace_manifest="" i18n="" release=0 minimum_mode=enforce developer_team_required=0
 while [[ $# -gt 0 ]]; do
     case $1 in
     --manifest)
@@ -156,6 +166,13 @@ while [[ $# -gt 0 ]]; do
     --minimum)
         [[ $# -ge 2 && $2 == report ]] || usage
         minimum_mode=report
+        shift 2
+        ;;
+    # A bundle that must name its developer team: the release script's,
+    # which writes the entry before it checks the bundle (ADR-0029).
+    --developer-team)
+        [[ $# -ge 2 && $2 == required ]] || usage
+        developer_team_required=1
         shift 2
         ;;
     -*) usage ;;
@@ -730,6 +747,47 @@ source_reference_holds() {
     ((release == 0)) && [[ $1 =~ ^[0-9a-f]{40}$ ]]
 }
 
+# The entry's XML form is compared line by line, so that a value plutil
+# prints over two lines (one with a newline in it), or another type, fails.
+# The same test as lib-update-entry.sh's read_developer_team, written here
+# so that the checker does not source the library whose output it checks.
+rule_developer_team() {
+    local LC_ALL=C xml line form='^<string>[A-Z0-9]{10}</string>$'
+    local -a lines=()
+    if ! xml=$(plutil -extract GarimDeveloperTeam xml1 -o - "$host_plist" 2>/dev/null); then
+        ((developer_team_required == 0)) || fail developer-team "Contents/Info.plist has no GarimDeveloperTeam"
+        return 0
+    fi
+    # $( ) drops the final newline; the here-string gives it back.
+    while IFS= read -r line; do lines+=("$line"); done <<<"$xml"
+    if [[ ${#lines[@]} -ne 5 ||
+        ${lines[0]} != '<?xml version="1.0" encoding="UTF-8"?>' ||
+        ${lines[1]} != '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' ||
+        ${lines[2]} != '<plist version="1.0">' ||
+        ${lines[4]} != '</plist>' ||
+        ! ${lines[3]} =~ $form ]]; then
+        fail developer-team "Contents/Info.plist's GarimDeveloperTeam is not one string of ten characters A-Z and 0-9"
+    fi
+}
+
+# Names only: xattr without -l or -p prints "<path>: <name>" and never a value.
+# Other attributes (com.apple.provenance, a signature's) are left alone.
+rule_attributes() {
+    local listing line path name
+    if ! listing=$(xattr -rs "$app" 2>/dev/null); then
+        fail attributes "the bundle's extended attributes could not be read"
+        return 0
+    fi
+    while IFS= read -r line; do
+        for name in com.apple.quarantine com.apple.metadata:kMDItemWhereFroms; do
+            [[ $line == *": $name" ]] || continue
+            path=${line%": $name"}
+            if [[ $path == "$app" ]]; then path=.; else path=$(rel "$path"); fi
+            fail attributes "$path carries $name"
+        done
+    done <<<"$listing"
+}
+
 rule_layout
 rule_runtime_once
 rule_model_once
@@ -742,4 +800,6 @@ rule_dependencies
 rule_libraries_in_frameworks
 rule_not_the_tool
 rule_licences
+rule_developer_team
+rule_attributes
 exit "$failed"
