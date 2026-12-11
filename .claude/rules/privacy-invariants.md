@@ -30,8 +30,9 @@ that weakens one needs an ADR and explicit user approval.
   the only setting under which a bare face is sent on purpose.
   Under the 이모지 style (ADR-0015's amendment of 2026-12-11, approved
   that day) a found face is covered by its emoji with nothing under it,
-  and a part of the face the emoji does not reach stays visible; a face
-  whose emoji cannot be drawn is blurred over its region. A frame so
+  and a part of the face the emoji does not reach, lags behind or leaves
+  transparent stays visible; a face whose emoji cannot be drawn is
+  blurred over its region. A frame so
   drawn is a covered frame, not the raw frame.
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow

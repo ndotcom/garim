@@ -240,21 +240,16 @@ fn every_kind_of_region_gets_the_emoji_and_no_fill_under_emoji() {
 #[test]
 fn a_transparent_edge_has_no_dark_fringe() {
     let camera = uniform(size(96, 80), [0xFF; 4]);
-    let white = Bgr {
-        blue: 0xFF,
-        green: 0xFF,
-        red: 0xFF,
-    };
     let bordered = picture(8, |x, y| {
         let inside = (1..7).contains(&x) && (1..7).contains(&y);
         if inside { [0xFF; 4] } else { [0, 0, 0, 0] }
     });
-    let settings = RenderSettings {
-        colour: white,
-        ..settings(CoverStyle::Emoji)
-    };
     let area = rect(16, 8, 64, 64);
-    let mut cover = cover_with(camera.size(), settings, artwork_of(bordered));
+    let mut cover = cover_with(
+        camera.size(),
+        settings(CoverStyle::Emoji),
+        artwork_of(bordered),
+    );
     let out = drawn(&mut cover, &camera, (1, 0), &[face(area, None, None)]);
     assert_all(&out, area, [0xFF; 4]);
 }
@@ -559,9 +554,8 @@ proptest! {
     /// region pixel is the fill colour exactly; with opaque artwork none is
     /// the camera picture. Under 이모지, which draws no fill (ADR-0015,
     /// amended 2026-12-11), the draw succeeds and every pixel is opaque for
-    /// any five points; regions clipped to 1 pixel a side reach its fault
-    /// path, the blur of a region whose emoji cannot be drawn, at random. A
-    /// frame 1 ms before, at another place, runs the filter too.
+    /// any five points. A frame 1 ms before, at another place, runs the
+    /// filter too.
     #[test]
     fn the_fill_contains_the_region_for_any_five_points(
         landmarks in five_points(),

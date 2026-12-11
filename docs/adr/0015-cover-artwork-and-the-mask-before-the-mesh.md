@@ -133,7 +133,8 @@ every fallback keep their fill as decided above.
 해결해야 할 것 같아. 그냥 얼굴가리기 기능은 제거하자." (Under 얼굴 전체
 and 이모지 a coloured square covers the face region; under 이모지 it is
 the fill this ADR drew behind the emoji. They want it gone, and the
-style 얼굴 전체 removed.) Asked the same day, as recorded: "(1) under
+style 얼굴 전체 removed.) Asked the same day, as recorded (the question
+was put in Korean; the record is the English one): "(1) under
 이모지, in place of the coloured square: 가 = a blur of the region under
 and around the emoji (recommended), 나 = nothing (told: where the emoji
 does not cover, on a fast move or at its edge, part of the face can show
@@ -148,8 +149,9 @@ the rule's sentence must change)". Answered: "1. 이모지 뒤 아무것도
   picture. A part of a found face the emoji does not reach, lags behind
   or leaves transparent stays visible, by the maintainer's choice.
 - The defence blur: a region for which no emoji can be drawn at all (a
-  square under two pixels a side, which the detector cannot produce:
-  only a hand-made region of one pixel reaches it) is blurred over its
+  square under two pixels a side, a placement that is not finite, or one
+  that misses the frame; none comes from the detector's regions today)
+  is blurred over its
   region by the same blur the health-mask style uses for a face that gets
   no mask, so a found face is never left with no cover at all. It is
   never triggered by how much of the face the emoji covers. This is the
@@ -221,7 +223,8 @@ obs-detect draws an unmatched track at its predicted place for 10 frames
 and Streamlabs keeps the last pose for 30
 ([DetectionResults.cpp#L204-L232](https://github.com/stream-labs/facemask-plugin/blob/ac4808aae14ccaa05c6b2c3971db898a06444ddc/smll/DetectionResults.cpp#L204-L232));
 none enlarges the cover during a loss, as Garim's hold does. Signal,
-obs-detect and Streamlabs were read, not copied (AGPL-3.0 and GPL-2.0).
+obs-detect and Streamlabs were read, not copied (Signal is AGPL-3.0,
+obs-detect GPL-2.0, Streamlabs' facemask-plugin GPL-2.0).
 
 **Left to the maintainer.**
 - The animals' size and centring. Measured on the six bundled pictures,
@@ -247,6 +250,7 @@ obs-detect and Streamlabs were read, not copied (AGPL-3.0 and GPL-2.0).
 - On a fast move the emoji lags behind the face for some frames, and the
   face shows for those frames.
 
-**Status.** Approved by the maintainer on 2026-12-11 (both answers above).
+**Status.** Approved by the maintainer on 2026-12-11 (the message and the
+answer above).
 The defence blur and the reading of a stored `whole-face` as 모자이크 are
 the coordinator's own choices.

@@ -507,11 +507,12 @@ impl FrameCover {
     /// Draws the artwork of 마스크 over `region`'s fill, or the emoji of
     /// 이모지 alone over the picture `draw_regions` copied from `frame`;
     /// nothing for the other styles. An emoji that cannot be drawn at all
-    /// (a square under two pixels, reachable only by a hand-made region)
-    /// leaves the region blurred instead, so a region is never left with no
-    /// cover; that blur reads `frame` and, drawn in region order, can paint
-    /// over an earlier region's emoji where the two overlap. `Err` only from
-    /// that blur.
+    /// (a square under two pixels a side, a placement that is not finite,
+    /// or one that misses the frame; none comes from the detector's regions
+    /// today) leaves the region blurred instead, so a region is never left
+    /// with no cover; that blur reads `frame` and, drawn in region order,
+    /// can paint over an earlier region's emoji where the two overlap. `Err`
+    /// only from that blur.
     fn draw_artwork(
         &mut self,
         frame: &Frame<'_>,
