@@ -860,6 +860,22 @@ designed. The sentences they correct are left above as accepted.
     reachable only by a hand-edited settings file, and neither the window
     nor the tray says that a frame went out without a matte; no release
     tag is cut in that state (`docs/release.md`, "Before a tag").
+11. **Item 4 under "show as is": the window over-warns** (found by the
+    red team of the window's status slice; the coordinator's decision).
+    Under "show as is" with the effect on and no matte, no bare face is
+    sent: the composite draws only the backdrop (the whole-frame blur
+    under 흐림, the picture or the solid colour under 이미지). Item 4 says
+    the window then prefers the background's lines over the "shown as is"
+    line. That is NOT built: `Status` does not carry the effect a frame
+    was drawn under, and inferring it has exceptions (an earlier loop's
+    last published frame shown for a new loop; a switch while the driver
+    refuses frames). So every bare-face row, its warning and the camera
+    glyph stay exactly as they are, and in that state the window and the
+    tray say that a bare face goes out when a blur or the picture does.
+    Over-warning is the safe side of the rule that a bare face is never
+    sent without the status saying so. The exact row needs a status field
+    saying the frame was drawn under the effect with no matte: a change
+    to the pipeline, its own slice, not planned for 0.1.0.
 
 ## Pros and Cons of the Options
 
