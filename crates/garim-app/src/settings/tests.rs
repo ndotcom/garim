@@ -998,6 +998,37 @@ fn a_save_into_an_empty_file_writes_the_background() {
     assert_eq!(load(&scratch.file()).background, BackgroundEffect::Blur);
 }
 
+/// Each word the file holds for `background` stands for its own effect, read and written.
+#[test]
+fn each_background_word_reads_as_its_effect() {
+    for (word, effect) in [
+        ("none", BackgroundEffect::None),
+        ("blur", BackgroundEffect::Blur),
+        ("image", BackgroundEffect::Picture),
+    ] {
+        let read = Scratch::new("background-word-read");
+        fs::write(read.file(), format!("background = \"{word}\"\n")).unwrap();
+        let (settings, warnings) = warnings_during(|| load(&read.file()));
+        assert_eq!(settings.background, effect, "{word}");
+        assert!(warnings.is_empty(), "{word}: {warnings:?}");
+
+        let written = Scratch::new("background-word-written");
+        let settings = UserSettings {
+            background: effect,
+            ..UserSettings::default()
+        };
+        save(&written.file(), &settings).unwrap();
+        let text = fs::read_to_string(written.file()).unwrap();
+        let expected = format!("background = \"{word}\"");
+        assert!(
+            text.replace("\r\n", "\n")
+                .lines()
+                .any(|line| line == expected),
+            "{word}: {text}"
+        );
+    }
+}
+
 // The guide's key (`guide`).
 
 #[test]
