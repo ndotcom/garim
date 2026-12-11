@@ -187,7 +187,7 @@ resizable in height only. From top to bottom:
   2026-12-02).
 - **Three controls** directly under the preview, on the same surface with no
   divider between them:
-  - 가리는 방식: 마스크 / 얼굴 전체 / 모자이크 / 이모지
+  - 가리는 방식: 마스크 / 모자이크 / 이모지
   - 마스크 색: six round swatches, with the selected colour's name
     at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
@@ -203,9 +203,18 @@ so changing the mode never moves the other controls or resizes the window.
 | 가리는 방식 | Middle control |
 | --- | --- |
 | 마스크 | 마스크 색: six swatches, colour name on the right |
-| 얼굴 전체 | 가림 색: the same six swatches |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six choices, name on the right |
+
+The style 얼굴 전체 was removed (maintainer, 2026-12-11; ADR-0015's
+amendment of that day). A settings file that still says `whole-face`
+reads as 모자이크, the remaining style that covers the whole region, with
+one warning in the log naming the key; the window says nothing about it.
+The colour row is shown under 마스크 only. The colour chosen there is
+also the colour of the whole-frame solid cover and of the solid frame
+that stands in for "the last covered frame held still", under every
+style, and of the corner fallback of 모자이크; there is no second place to
+choose it.
 
 The chosen item is marked with a tick and never with a ring, the same way
 everywhere:
@@ -227,7 +236,7 @@ tried again at the next choice, the next hide or the quit; the window
 shows no message for it (Firefox waits 500 ms before it writes its
 preferences, `Preferences.cpp`).
 
-The four segments of 가리는 방식 have equal widths on one line. A label
+The three segments of 가리는 방식 have equal widths on one line. A label
 that does not fit its segment is cut with an ellipsis; its full text
 remains its name for screen readers (libadwaita, GTK). The shipped
 languages' labels fit uncut. An emoji choice is the emoji's picture drawn
@@ -676,6 +685,9 @@ main screen and brings a visible or minimised one forward.
 
 - macOS: the system draws its three buttons inside the top bar (transparent
   title bar, full-size content); Garim does not draw its own.
+  Command-W (⌘ and no other modifier) closes the window as the red button
+  does, on every screen: it hides to the tray, and quits where no tray
+  exists. While a dialog is open it does nothing.
 - Windows and Linux: the window is undecorated and Garim draws only the
   close button. There is no minimise or maximise button; the window is not
   resizable in width.
