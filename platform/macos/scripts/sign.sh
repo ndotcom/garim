@@ -180,8 +180,15 @@ check_profile "$app_profile" "$app_id" com.apple.developer.system-extension.inst
 if ((host)); then
     changed="; assemble the bundle again before signing"
 fi
-cp "$extension_profile" "$extension/Contents/embedded.provisionprofile"
-cp "$app_profile" "$app/Contents/embedded.provisionprofile"
+# A profile downloaded with a browser carries a quarantine attribute and the
+# address it came from; cp, also with -X, carries the quarantine attribute
+# along, and so does a file written over, so a NEW file is written with the
+# profile's bytes only (a link in its place is removed, not written through).
+for dst in "$extension/Contents/embedded.provisionprofile" "$app/Contents/embedded.provisionprofile"; do
+    [[ ! -e $dst && ! -L $dst ]] || rm -- "$dst" || fail "cannot remove the embedded profile $dst"
+done
+cat "$extension_profile" >"$extension/Contents/embedded.provisionprofile"
+cat "$app_profile" >"$app/Contents/embedded.provisionprofile"
 
 # --- Entitlements and the Mach service name -----------------------------------
 

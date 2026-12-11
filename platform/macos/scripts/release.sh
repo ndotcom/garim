@@ -5,11 +5,24 @@
 # ADR-0019 in release form, checked by check-bundle.sh, then (signed) signed,
 # notarised and stapled; the image made by make-dmg.sh, then (signed)
 # signed, notarised and stapled; then the image mounted read-only and the
-# app inside checked again. The image is moved to --out last; the signed
-# form leaves beside it <image>.sha256 (its SHA-256 in the line
-# `shasum -a 256` writes), the unsigned forms only the image. Nothing is
-# published: uploading and publishing are the maintainer's steps
-# (README.md, "Release").
+# app inside checked again. The outputs are moved to --out last; the
+# unsigned forms leave only the image.
+#
+# The signed form also makes the update file of ADR-0029: it writes the
+# signing identity's team into the host's Info.plist as GarimDeveloperTeam
+# before the bundle is checked (check-bundle.sh --developer-team required)
+# and signed, since an installed Garim builds from that entry the
+# requirement an update must satisfy (lib-update-entry.sh). After the app
+# is stapled it is zipped (refused if it carries a quarantine attribute),
+# the zip is unpacked again, and the unpacked app, and later the image's
+# app, must name the signing team and satisfy that requirement. It leaves
+# Garim-<version>-macos-arm64.dmg, Garim-<version>-macos-arm64.zip and
+# beside each <file>.sha256 (its SHA-256 in the line `shasum -a 256`
+# writes). A run of any form that fails during the hand-over takes back
+# what it put into --out (in the unsigned forms, the image). Nothing is
+# published: uploading and publishing are the maintainer's steps, and the
+# signed update manifest is made by a separate workflow started by hand, as
+# ADR-0029 section 4 decides.
 #
 # usage: scripts/release.sh --unsigned --third-party-licences <file> --out <dir>
 #        scripts/release.sh --app-profile <file> --extension-profile <file>
@@ -21,13 +34,16 @@
 #                        0.0.0). The licence page is the one the release
 #                        workflow rendered for the tag's push
 #                        (fetch-licence-page.sh); SOURCE.txt names the tag;
-#                        check-bundle.sh --release on the bundle and on the
-#                        mounted app. Image Garim-<version>-macos-arm64.dmg
-#                        and Garim-<version>-macos-arm64.dmg.sha256.
+#                        check-bundle.sh --release --developer-team required
+#                        on the bundle and on the mounted app (the developer
+#                        team is this form's alone). Image
+#                        Garim-<version>-macos-arm64.dmg,
+#                        update file Garim-<version>-macos-arm64.zip and
+#                        their two .sha256 files.
 #   unsigned, at the tag the release workflow's run of the tag's push (or a
 #                        manual run of it started on the tag's ref): the
-#                        same SOURCE.txt and checks; signing, notarising and
-#                        stapling left out.
+#                        same SOURCE.txt and checks except the developer
+#                        team; signing, notarising and stapling left out.
 #                        Image Garim-<version>-macos-arm64-unsigned.dmg.
 #   unsigned, off the tag a manual run of the release workflow started on
 #                        another ref, or a local try: SOURCE.txt
@@ -77,11 +93,14 @@ repository=$(cd "$scripts/../../.." && pwd -P)
 identity=""
 # shellcheck source=lib-identity.sh disable=SC1091
 source "$scripts/lib-identity.sh"
+# The developer team in the host's Info.plist and the update requirement.
+# shellcheck source=lib-update-entry.sh disable=SC1091
+source "$scripts/lib-update-entry.sh"
 
 usage() {
     echo "usage: $0 --unsigned --third-party-licences <file> --out <dir>" >&2
     echo "       $0 --app-profile <file> --extension-profile <file> --notary-profile <name> --out <dir>" >&2
-    echo "  leaves the image in <dir>; the signed form also its <image>.sha256" >&2
+    echo "  leaves the image in <dir>; the signed form also the update file (.zip) and a .sha256 beside each" >&2
     exit 64
 }
 refuse() {
@@ -256,6 +275,11 @@ fi
 # The signed image's checksum file (step 12).
 sum=$image_name.sha256
 ((unsigned)) || [[ ! -e $out/$sum && ! -L $out/$sum ]] || refuse "$out/$sum exists; it is not overwritten"
+# The signed form's update file (ADR-0029) and its checksum file (steps 7, 12).
+zip_name=Garim-$version-macos-arm64.zip
+zip_sum=$zip_name.sha256
+((unsigned)) || [[ ! -e $out/$zip_name && ! -L $out/$zip_name ]] || refuse "$out/$zip_name exists; it is not overwritten"
+((unsigned)) || [[ ! -e $out/$zip_sum && ! -L $out/$zip_sum ]] || refuse "$out/$zip_sum exists; it is not overwritten"
 
 if ((!unsigned)); then
     [[ $version != 0.0.0 ]] || fail "version 0.0.0 is not released"
@@ -274,6 +298,10 @@ else
     source_line="$url $head"
     release_check=()
 fi
+# The signed bundle must name its developer team (step 4); check-bundle.sh
+# demands it.
+team_check=()
+((unsigned)) || team_check=(--developer-team required)
 if ((!unsigned)); then
     echo "release.sh: signed release of v$version (HEAD is at its tag)"
 elif ((at_tag)); then
@@ -299,16 +327,48 @@ end_descendants() {
         kill -TERM "$pid" 2>/dev/null || true
     done
 }
+# take_back_outputs: a run that did not finish leaves nothing of its own in
+# --out. Each name step 12 listed is removed when it still is the file this
+# run built (a regular file with the listed SHA-256); anything else under
+# that name (another's file, or this run's cut short or altered) is left and
+# named. No size or hash is printed. (The loop's variable is not `name`,
+# which redact reads.)
+take_back_outputs() {
+    local i=0 entry digest path
+    for entry in ${moved[@]+"${moved[@]}"}; do
+        path=$out/$entry
+        digest=""
+        if [[ ! -e $path && ! -L $path ]]; then
+            :
+        elif [[ -L $path || ! -f $path ]]; then
+            echo "release.sh: $entry in --out is not the file this run built; it is left as it is and is not to be uploaded; delete it before running again" >&2
+        elif ! digest=$(shasum -a 256 <"$path" | cut -c1-64) || [[ -z $digest ]]; then
+            echo "release.sh: $entry in --out could not be read; it is left as it is and is not to be uploaded; delete it before running again" >&2
+        elif [[ $digest != "${moved_digest[i]-}" ]]; then
+            echo "release.sh: $entry in --out is not the file this run built; it is left as it is and is not to be uploaded; delete it before running again" >&2
+        elif rm -- "$path"; then
+            echo "release.sh: removed $entry from --out: the run did not finish" >&2
+        else
+            echo "release.sh: $entry could not be removed from --out; delete it, it is not to be uploaded" >&2
+        fi
+        i=$((i + 1))
+    done
+}
 # Ends the commands still running (a TERM or HUP runs this at once, while
-# one may still write into $work or be attaching the volume), detaches the
-# volume this run may have attached, removes the work directory; keeps the
+# one may still write into $work or be attaching the volume), takes back
+# what an unfinished step 12 put into --out, detaches the volume this run
+# may have attached, removes the work directory; keeps the
 # exit status, also when a removal fails.
 cleanup() {
-    local status=$? tries=0
+    local status=$?
+    # One failing command here must not end the rest of the clean-up.
+    set +e
+    local tries=0
     trap - ERR
     end_descendants $$
     while [[ -n $(pgrep -P $$) ]] && ((tries++ < 50)); do /bin/sleep 0.1; done
     [[ -z $(pgrep -P $$) ]] || echo "release.sh: a command did not end on TERM" >&2
+    ((handed_over)) || take_back_outputs
     if ((mounted)) && ! hdiutil detach "$work/mnt" >/dev/null 2>&1 &&
         ! hdiutil detach -force "$work/mnt" >/dev/null 2>&1 &&
         [[ $(stat -f %d "$work/mnt" 2>/dev/null) != "$(stat -f %d "$work")" ]]; then
@@ -318,6 +378,9 @@ cleanup() {
     rm -rf "$work" || echo "release.sh: $work could not be removed" >&2
     exit "$status"
 }
+# What step 12 has put into --out (names, and each one's SHA-256), and
+# whether it finished: set before the trap, which reads them on every exit.
+moved=() moved_digest=() handed_over=0
 # bash runs it also when a TERM or HUP ends the script.
 trap cleanup EXIT
 if ((!unsigned)); then
@@ -330,14 +393,15 @@ if ((!unsigned)); then
 fi
 
 # check_the_bundle <Garim.app>: check-bundle.sh, with the repository's i18n
-# directory (the extension's usage text is the fluent text) and with
-# --release at the tag.
+# directory (the extension's usage text is the fluent text), with
+# --developer-team required when signed and with --release at the tag.
 # Off the tag the plain check only notes a missing page or SOURCE.txt and
 # does not compare CFBundleVersion with the version, so this does.
 check_the_bundle() {
     local licenses=$1/Contents/Resources/licenses plist
     "$scripts/check-bundle.sh" "$1" --manifest "$repository/models/MANIFEST.toml" \
-        --workspace-manifest "$repository/Cargo.toml" --i18n "$repository/i18n" ${release_check[@]+"${release_check[@]}"}
+        --workspace-manifest "$repository/Cargo.toml" --i18n "$repository/i18n" \
+        ${team_check[@]+"${team_check[@]}"} ${release_check[@]+"${release_check[@]}"}
     ((!at_tag)) || return 0
     [[ -f $licenses/THIRD_PARTY_LICENSES.html && -s $licenses/THIRD_PARTY_LICENSES.html ]] ||
         fail "the bundle carries no licence page (Contents/Resources/licenses/THIRD_PARTY_LICENSES.html)"
@@ -348,6 +412,70 @@ check_the_bundle() {
         [[ $(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) == "$version" ]] ||
             fail "${plist#"$1/"}'s CFBundleVersion is not $version"
     done
+}
+
+# make_update_file: the update file of ADR-0029, $work/$zip_name, a zip of
+# the signed, notarised and stapled Garim.app in ADR-0029's form
+# (ditto -c -k --keepParent), made from an app that carries no quarantine
+# attribute (ditto keeps it in the zip and restores it on unpacking); then
+# unpacked as an installed Garim unpacks it and the app in it checked as
+# that Garim would check it.
+make_update_file() {
+    local listing zip_entry found unpacked=$work/unpacked
+    carries_no_quarantine "$app" || fail "the app carries a quarantine attribute; the update file is not made from it"
+    zip=$work/$zip_name
+    /usr/bin/ditto -c -k --keepParent "$app" "$zip"
+    listing=$(zipinfo -1 "$zip")
+    while IFS= read -r zip_entry; do
+        [[ $zip_entry == Garim.app/* && $zip_entry != */../* && $zip_entry != */.. ]] ||
+            fail "the update file holds an entry outside Garim.app"
+    done <<<"$listing"
+    mkdir "$unpacked"
+    /usr/bin/ditto -x -k "$zip" "$unpacked"
+    [[ $(ls -A "$unpacked") == Garim.app ]] || fail "the unpacked update file holds something other than Garim.app alone"
+    # Its own assignment, so that a failing find fails the step.
+    found=$(find "$unpacked/Garim.app" -name '._*' -o -name __MACOSX)
+    [[ -z $found ]] || fail "the unpacked update file holds AppleDouble (._) or __MACOSX entries"
+    carries_no_quarantine "$unpacked" || fail "the unpacked update file carries a quarantine attribute"
+    update_app_satisfies "$unpacked/Garim.app" "the update file's app" ||
+        fail "the update file's app is not one an installed Garim would accept"
+    xcrun stapler validate "$unpacked/Garim.app"
+}
+
+# hand_over <built file> <size> <digest> <checksum file's digest> <what:
+# image | update file>: step 12 for one output, and in the signed form its
+# checksum file (already written as $work/<file name>.sha256). Each name is
+# listed, digest first, before it is moved, so that the clean-up can take
+# back what an unfinished run put into --out. The commands that can meet
+# another's file fail with their own message: the ERR trap would name only
+# the step.
+hand_over() {
+    local file_name sum_name mismatch
+    file_name=$(basename "$1")
+    sum_name=$file_name.sha256
+    step="12 (move the $5 to --out)"
+    [[ ! -e $out/$file_name && ! -L $out/$file_name ]] ||
+        fail "$file_name appeared in --out during the run; it was not overwritten"
+    moved_digest+=("$3") moved+=("$file_name")
+    mv -n "$1" "$out/"
+    # mv -n leaves an output that appeared after the line above as it is.
+    [[ ! -e $1 && -f $out/$file_name && ! -L $out/$file_name && $(stat -f %z "$out/$file_name") == "$2" ]] ||
+        fail "$file_name appeared in --out during the run; it was not overwritten"
+    ((!unsigned)) || return 0
+    step="12 (write the $5's checksum)"
+    moved_digest+=("$4") moved+=("$sum_name")
+    mv -n "$work/$sum_name" "$out/" ||
+        fail "$file_name's checksum could not be put beside it in --out: $sum_name could not be moved"
+    # mv -n leaves a checksum file that appeared after the first check as it is.
+    [[ ! -e $work/$sum_name && -f $out/$sum_name && ! -L $out/$sum_name && $(<"$out/$sum_name") == "$3  $file_name" ]] ||
+        fail "$file_name's checksum could not be put beside it in --out: $sum_name appeared in --out during the run and was not overwritten"
+    # The file in --out against the digest of the file that was built: a
+    # file swapped in between the checks and the move fails here.
+    mismatch="$file_name in --out does not match the $5 that was built; it is not to be uploaded"
+    (cd "$out" && shasum -a 256 --strict -c -- "$sum_name" >/dev/null) || {
+        rm -- "$out/$sum_name" || fail "$mismatch, and $sum_name could not be removed"
+        fail "$mismatch"
+    }
 }
 
 # ---- steps 2-5: build, assemble and check the unsigned bundle ----------------
@@ -368,13 +496,20 @@ step="4 (assemble)"
 xcodebuild -project "$work/build/GarimCamera.xcodeproj" -target GarimHostBundle -configuration Release \
     CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
 app=$work/build/HostBundle/Garim.app
+if ((!unsigned)); then
+    # An installed Garim builds the requirement an update must satisfy from
+    # this entry (ADR-0029); written before the bundle is checked and signed.
+    step="4 (name the developer team)"
+    write_developer_team "$app/Contents/Info.plist" || fail "the developer team could not be written into the host's Info.plist"
+fi
 step="5 (check the bundle)"
 check_the_bundle "$app"
 
-# ---- steps 6-10: sign and notarise the app, make the image, sign and notarise it
+# ---- steps 6-10: sign the app, make the update file, sign the image ----------
 #
-# The app is notarised and stapled before it goes into the image, and the
-# image is signed after that: nothing is signed after it is stapled.
+# The app is notarised and stapled before it goes into the update file and
+# the image, and the image is signed after that: nothing is signed after it
+# is stapled.
 
 image=$work/$image_name
 if ((!unsigned)); then
@@ -382,6 +517,8 @@ if ((!unsigned)); then
     "$scripts/sign.sh" --host "$app" "$work/profiles/app.provisionprofile" "$work/profiles/extension.provisionprofile"
     step="7 (notarise the app)"
     "$scripts/notarize.sh" "$app" "$notary_profile"
+    step="7 (make the update file)"
+    make_update_file
 fi
 step="8 (make the image)"
 "$scripts/make-dmg.sh" "$app" "$image" "$volume"
@@ -408,6 +545,8 @@ check_the_bundle "$work/mnt/Garim.app"
 if ((!unsigned)); then
     codesign --verify --deep --strict --verbose=2 "$work/mnt/Garim.app" 2>&1 | redact
     xcrun stapler validate "$work/mnt/Garim.app"
+    update_app_satisfies "$work/mnt/Garim.app" "the image's app" ||
+        fail "the image's app is not one an installed Garim would accept"
 fi
 hdiutil detach "$work/mnt"
 mounted=0
@@ -417,44 +556,40 @@ mounted=0
 step="12 (move the image to --out)"
 size=$(stat -f %z "$image")
 sha256=$(shasum -a 256 <"$image" | cut -c1-64)
-# The signed form leaves the image's checksum beside it, in the text-mode
+# The signed form leaves each output's checksum beside it, in the text-mode
 # line of `shasum -a 256` (the name without a directory), so that
-# `shasum -a 256 -c` in the download's directory checks the image. It is
-# written in the work directory, and nothing is moved while either output
-# exists in --out. The commands of this part fail with their own message:
-# the ERR trap would name only the step.
+# `shasum -a 256 -c` in the download's directory checks it. They are
+# written in the work directory, and nothing is moved while a checksum
+# file's name is in --out. Every digest is taken before the first move.
+sum_digest="" zip_sum_digest=""
 if ((!unsigned)); then
     step="12 (write the image's checksum)"
-    line="$sha256  $image_name"
     printf '%s  %s\n' "$sha256" "$image_name" >"$work/$sum" || fail "$sum could not be written"
     [[ ! -e $out/$sum && ! -L $out/$sum ]] || fail "$sum appeared in --out during the run; it was not overwritten"
+    sum_digest=$(shasum -a 256 <"$work/$sum" | cut -c1-64)
+    step="12 (write the update file's checksum)"
+    zip_size=$(stat -f %z "$zip")
+    zip_sha256=$(shasum -a 256 <"$zip" | cut -c1-64)
+    printf '%s  %s\n' "$zip_sha256" "$zip_name" >"$work/$zip_sum" || fail "$zip_sum could not be written"
+    [[ ! -e $out/$zip_sum && ! -L $out/$zip_sum ]] || fail "$zip_sum appeared in --out during the run; it was not overwritten"
+    zip_sum_digest=$(shasum -a 256 <"$work/$zip_sum" | cut -c1-64)
 fi
-[[ ! -e $out/$image_name && ! -L $out/$image_name ]] ||
-    fail "$image_name appeared in --out during the run; it was not overwritten"
-step="12 (move the image to --out)"
-mv -n "$image" "$out/"
-# mv -n leaves an output that appeared after the line above as it is.
-[[ ! -e $image && -f $out/$image_name && ! -L $out/$image_name && $(stat -f %z "$out/$image_name") == "$size" ]] ||
-    fail "$image_name appeared in --out during the run; it was not overwritten"
+hand_over "$image" "$size" "$sha256" "$sum_digest" image
 if ((!unsigned)); then
-    step="12 (write the image's checksum)"
-    mv -n "$work/$sum" "$out/" || fail "$image_name is in --out without its checksum: $sum could not be moved"
-    # mv -n leaves a checksum file that appeared after the check above as it is.
-    [[ ! -e $work/$sum && -f $out/$sum && ! -L $out/$sum && $(<"$out/$sum") == "$line" ]] ||
-        fail "$image_name is in --out without its checksum: $sum appeared in --out during the run; it was not overwritten"
-    # The image in --out against the digest of the image that was built: a
-    # file swapped in between the checks and the move fails here.
-    mismatch="$image_name in --out does not match the image that was built; it is not to be uploaded"
-    (cd "$out" && shasum -a 256 --strict -c -- "$sum" >/dev/null) || {
-        rm -- "$out/$sum" || fail "$mismatch, and $out/$sum could not be removed; delete it before uploading"
-        fail "$mismatch: remove it and run again"
-    }
+    hand_over "$zip" "$zip_size" "$zip_sha256" "$zip_sum_digest" "update file"
 fi
+# The outputs are complete and verified: a failure of the printing below
+# leaves them in --out.
+handed_over=1
 echo "$image_name"
 echo "size $size bytes"
 echo "sha256 $sha256"
 if ((!unsigned)); then
+    echo "$zip_name"
+    echo "size $zip_size bytes"
+    echo "sha256 $zip_sha256"
     echo "$sum"
+    echo "$zip_sum"
     echo "signed, notarised and stapled"
 elif ((at_tag)); then
     echo "UNSIGNED: not for distribution"

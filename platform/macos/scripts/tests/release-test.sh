@@ -154,12 +154,22 @@ stub codesign 'case $1 in
     echo "TeamIdentifier=$STUB_TEAM" >&2
     ;;
 --sign) echo "${!#}: signed by Developer ID Application: Example Name ($STUB_TEAM) $STUB_IDENTITY" >&2 ;;
---verify) echo "${!#}: valid on disk, Developer ID Application: Example Name ($STUB_TEAM)" >&2 ;;
+--verify)
+    echo "${!#}: valid on disk, Developer ID Application: Example Name ($STUB_TEAM)" >&2
+    # A requirement test fails for a path through the directory named.
+    if [[ -n $STUB_REQUIREMENT_FAILS_ON && $* == *--test-requirement=* && ${!#} == */"$STUB_REQUIREMENT_FAILS_ON"/* ]]; then
+        echo "${!#}: test-requirement: code failed to satisfy specified code requirement(s)" >&2
+        exit 3
+    fi
+    ;;
 esac'
 stub xcrun 'case "$1 $2" in
 "notarytool submit") printf "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>id</key><string>fixture-id</string><key>status</key><string>%s</string></dict></plist>\n" "${STUB_NOTARY_STATUS:-Accepted}" ;;
 "notarytool log") echo "fixture notarisation log" ;;
-"stapler staple" | "stapler validate") ;;
+"stapler staple")
+    # A mark in a stapled app, so that a test can see what was zipped after it.
+    [[ $3 != *.app ]] || touch "$3/Contents/fixture-stapled" ;;
+"stapler validate") ;;
 *) exit 1 ;;
 esac'
 stub spctl ':'
@@ -233,6 +243,14 @@ recording_script() {
     chmod +x "$3"
 }
 
+# The stand-ins for sign.sh and check-bundle.sh record the XML form of the
+# GarimDeveloperTeam entry of the bundle they are given ($bundle), its lines
+# joined by |, as "entry <stand-in> <call number>: <form or none>".
+entry_record='label=${0##*/}
+n=$(($(grep -c "^entry $label " "$STUB_SIDE") + 1))
+form=$(plutil -extract GarimDeveloperTeam xml1 -o - "$bundle/Contents/Info.plist" 2>/dev/null | tr "\n" "|")
+echo "entry $label $n: ${form:-none}" >>"$STUB_SIDE"'
+
 # make_repo <dir> <version> <tag: at | annotated | before | other | none> <check: stub | real>
 make_repo() {
     local repo=$1 macos=$1/platform/macos/scripts
@@ -245,9 +263,15 @@ make_repo() {
     echo 'extension-usage-description = Fixture extension text.' >"$repo/i18n/en/macos-extension.ftl"
     echo '# fixture' >"$repo/scripts/fetch_onnxruntime.py"
     cp "$scripts/release.sh" "$scripts/notarize.sh" "$scripts/make-dmg.sh" "$scripts/lib-identity.sh" \
-        "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" "$macos/"
+        "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" "$macos/"
+    # sign.sh records the bundle's GarimDeveloperTeam entry; it can replace
+    # the entry with another team, or give a file of the app an attribute.
     recording_script sign.sh 'printf "profiles: %s %s, regular files: %s\n" "$([[ -L $3 ]] && echo link)" \
-        "$([[ -L $4 ]] && echo link)" "$(find "$(dirname "$3")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"' \
+        "$([[ -L $4 ]] && echo link)" "$(find "$(dirname "$3")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"
+bundle=$2
+'"$entry_record"'
+[[ -z $STUB_REWRITE_TEAM ]] || plutil -replace GarimDeveloperTeam -string "$STUB_REWRITE_TEAM" "$2/Contents/Info.plist"
+[[ -z $STUB_XATTR ]] || xattr -w "$STUB_XATTR" "0081;00000000;Safari;" "$2/Contents/Resources/Garim.icns"' \
         "$macos/sign.sh"
     if [[ $4 == real ]]; then
         cp "$scripts/check-bundle.sh" "$scripts/usage-string.sh" "$macos/"
@@ -255,6 +279,8 @@ make_repo() {
         # Fails, or terminates release.sh (its parent), on a bundle path
         # holding the given text.
         recording_script check-bundle.sh "$url_line
+bundle=\$1
+$entry_record
 echo \"page: \$(grep -o 'the tag run page' \"\$1/Contents/Resources/licenses/THIRD_PARTY_LICENSES.html\" 2>/dev/null)\" >>\"\$STUB_SIDE\"
 [[ -z \${STUB_SIGNAL_ON:-} || \$1 != *\"\$STUB_SIGNAL_ON\"* ]] || kill \"-\$STUB_SIGNAL\" \$PPID
 [[ -z \${STUB_CHECK_FAILS_ON:-} || \$1 != *\"\$STUB_CHECK_FAILS_ON\"* ]]" "$macos/check-bundle.sh"
@@ -329,12 +355,15 @@ run_release() {
         STUB_IGNORE_TERM="${STUB_IGNORE_TERM:-}" \
         STUB_NOTARY_STATUS="${STUB_NOTARY_STATUS:-}" STUB_FAILS="${STUB_FAILS:-}" \
         STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
-        ${extra_env[@]+"${extra_env[@]}"} "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
+        STUB_REWRITE_TEAM="${STUB_REWRITE_TEAM:-}" STUB_XATTR="${STUB_XATTR:-}" STUB_MV_AT="${STUB_MV_AT:-}" \
+        STUB_REQUIREMENT_FAILS_ON="${STUB_REQUIREMENT_FAILS_ON:-}" STUB_MV_ACTION="${STUB_MV_ACTION:-}" \
+        ${extra_env[@]+"${extra_env[@]}"} ${runner[@]+"${runner[@]}"} \
+        "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
     transcript=$(sed -e "s#$tmp/rtmp/garim-release\.[A-Za-z0-9]*#<WORK>#g" \
         -e "s#$tmp/rtmp/garim-dmg\.[A-Za-z0-9]*#<STAGE>#g" \
         -e "s#$tmp/rtmp/garim-notarize\.[A-Za-z0-9]*#<NTMP>#g" \
         -e "s#$tmp/rtmp/garim-page\.[A-Za-z0-9]*#<PAGEDL>#g" \
-        -e "s#$head#<SHA>#g" -e "s#$fixture_identity#<IDENTITY>#g" -e "s#$tmp#<TMP>#g" "$log")
+        -e "s#$head#<SHA>#g" -e "s#$fixture_identity#<IDENTITY>#g" -e "s#$fixture_team#<TEAM>#g" -e "s#$tmp#<TMP>#g" "$log")
     side=$(cat "$log.side")
 }
 # The page the gh stand-in hands over as the tag's run's artifact.
@@ -367,9 +396,12 @@ source_line_is() {
     [[ $(lines cmake) == *" $want" ]]
 }
 image_in_out() { [[ $(ls -A "$out_dir") == "$1" && -f $out_dir/$1 ]]; }
-# release_in_out <image>: --out holds exactly the signed image and its checksum file.
+# release_in_out <image>: --out holds exactly the signed image, the update
+# file of the same version, and a checksum file beside each.
 release_in_out() {
-    [[ $(ls -A "$out_dir") == "$1"$'\n'"$1.sha256" && -f $out_dir/$1 && -f $out_dir/$1.sha256 ]]
+    local zip=${1%.dmg}.zip f
+    [[ $(ls -A "$out_dir") == "$1"$'\n'"$1.sha256"$'\n'"$zip"$'\n'"$zip.sha256" ]] || return 1
+    for f in "$1" "$1.sha256" "$zip" "$zip.sha256"; do [[ -f $out_dir/$f ]] || return 1; done
 }
 
 # ---- the signed path -------------------------------------------------------------
@@ -439,11 +471,11 @@ report the_image_reaches_out_only_after_every_check $ok
 # spaces, the image's name; one line with its newline (wc -l counts it).
 release_image=Garim-0.1.0-macos-arm64.dmg
 sum_file=$tmp/out/signed/$release_image.sha256
-hex=$(sed -n 's/^sha256 //p' <<<"$signed_output")
+# printed_sha256 <file name>: the sha256 line printed two lines after the name.
+printed_sha256() { grep -A2 -xF "$1" <<<"$signed_output" | sed -n '3s/^sha256 //p'; }
+hex=$(printed_sha256 "$release_image")
 ok=0
-[[ $(ls -A "$tmp/out/signed") == "$release_image"$'\n'"$release_image.sha256" && $hex =~ ^[0-9a-f]{64}$ &&
-    $(<"$sum_file") == "$hex  $release_image" && $(wc -l <"$sum_file" | tr -d ' ') == 1 &&
-    $signed_output == *$'\n'"sha256 $hex"$'\n'"$release_image.sha256"$'\n'* ]] &&
+[[ $hex =~ ^[0-9a-f]{64}$ && $(<"$sum_file") == "$hex  $release_image" && $(wc -l <"$sum_file" | tr -d ' ') == 1 ]] &&
     (cd "$tmp/out/signed" && shasum -a 256 --strict -c "$release_image.sha256" >/dev/null) && ok=1
 report the_signed_form_writes_the_images_checksum_beside_it $ok "$(cat "$sum_file" 2>&1)"
 ok=0
@@ -461,6 +493,54 @@ ok=0
 [[ $signed_output == *$'\n'"release.sh: Rust toolchain: stable-aarch64-apple-darwin (overridden by ~/elsewhere)"$'\n'* ]] &&
     ok=1
 report the_active_toolchain_is_printed_with_home_as_a_tilde $ok
+
+# The entry's XML form as plutil prints it, joined as the stand-ins record it.
+entry_form="<?xml version=\"1.0\" encoding=\"UTF-8\"?>|<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">|<plist version=\"1.0\">|<string>$fixture_team</string>|</plist>|"
+ok=0
+grep -qxF "entry check-bundle.sh 1: $entry_form" <<<"$signed_side" &&
+    grep -qxF "entry sign.sh 1: $entry_form" <<<"$signed_side" && ok=1
+report the_signed_bundle_names_the_developer_team_before_it_is_checked_and_signed $ok \
+    "$(grep '^entry ' <<<"$signed_side" | sed "s#$fixture_team#<TEAM>#g" || true)"
+
+# The update file and its checksum file beside the image's pair.
+release_zip=Garim-0.1.0-macos-arm64.zip
+zip_file=$tmp/out/signed/$release_zip
+zip_hex=$(printed_sha256 "$release_zip")
+zip_listing=$(zipinfo -1 "$zip_file" 2>&1 || true)
+ok=0
+[[ $(ls -A "$tmp/out/signed") == "$release_image"$'\n'"$release_image.sha256"$'\n'"$release_zip"$'\n'"$release_zip.sha256" &&
+    $zip_hex =~ ^[0-9a-f]{64}$ && $(shasum -a 256 <"$zip_file" | cut -c1-64) == "$zip_hex" &&
+    $(<"$zip_file.sha256") == "$zip_hex  $release_zip" && $(wc -l <"$zip_file.sha256" | tr -d ' ') == 1 ]] &&
+    (cd "$tmp/out/signed" && shasum -a 256 --strict -c "$release_zip.sha256" >/dev/null) &&
+    ! grep -qv '^Garim\.app/' <<<"$zip_listing" && ! grep -q '__MACOSX/' <<<"$zip_listing" && ok=1
+report the_signed_path_leaves_the_update_file_and_its_checksum $ok "$(ls -A "$tmp/out/signed")"
+
+ok=0
+nine='^Garim-0\.1\.0-macos-arm64\.dmg
+size [0-9]+ bytes
+sha256 [0-9a-f]{64}
+Garim-0\.1\.0-macos-arm64\.zip
+size [0-9]+ bytes
+sha256 [0-9a-f]{64}
+Garim-0\.1\.0-macos-arm64\.dmg\.sha256
+Garim-0\.1\.0-macos-arm64\.zip\.sha256
+signed, notarised and stapled$'
+[[ $(tail -n 9 <<<"$signed_output") =~ $nine ]] && ok=1
+report the_signed_output_is_the_image_block_then_the_update_file_block $ok
+
+ok=0
+[[ $signed_output == *$'\n'"the update file's app names the signing team and satisfies the update requirement"$'\n'* &&
+    $signed_output == *$'\n'"the image's app names the signing team and satisfies the update requirement"$'\n'* ]] && ok=1
+report both_apps_are_checked_against_the_update_requirement $ok
+
+# The xcrun stand-in marks an app it staples: the zip was made after that.
+ok=0
+grep -qxF Garim.app/Contents/fixture-stapled <<<"$zip_listing" && ok=1
+report the_update_file_holds_the_stapled_app $ok
+
+ok=0
+[[ $(grep -c '^check-bundle\.sh .* --developer-team required --release$' <<<"$signed_transcript") == 2 ]] && ok=1
+report the_bundle_check_demands_the_developer_team_at_both_steps_when_signed $ok
 run_release annotated "$tmp/repo-annotated" "${signed[@]}"
 ok=0
 [[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
@@ -542,47 +622,64 @@ ok=0
     left_clean && ok=1
 report a_checksum_file_that_appears_during_the_run_is_not_overwritten_and_nothing_is_moved $ok "status $status"
 
-# An mv that, on the second of its calls into --out (the checksum's; the
-# image's is the first, make-dmg.sh's goes elsewhere), lets a file appear
-# at the target before it moves.
+# An mv that, on call $STUB_MV_AT of its calls into --out (1 the image,
+# 2 its checksum, 3 the update file, 4 its checksum; make-dmg.sh's goes
+# elsewhere), lets a file appear at the target before it moves.
 mkdir "$tmp/appearing-mv"
 printf '%s\n' '#!/bin/bash' \
     '[[ ${!#%/} == "$STUB_OUT" ]] || exec /bin/mv "$@"' \
     'n=$(($(cat "$STUB_STATE/mv-count" 2>/dev/null || echo 0) + 1))' \
     'echo "$n" >"$STUB_STATE/mv-count"' \
     'from=$(($# - 1))' \
-    '((n != 2)) || echo appeared >"$STUB_OUT/$(basename "${!from}")"' \
+    '((n != STUB_MV_AT)) || echo appeared >"$STUB_OUT/$(basename "${!from}")"' \
     'exec /bin/mv "$@"' >"$tmp/appearing-mv/mv"
 chmod +x "$tmp/appearing-mv/mv"
 rm -f "$tmp/state/mv-count"
 extra_path=$tmp/appearing-mv
-run_release appearing-between "$tmp/repo" "${signed[@]}"
+STUB_MV_AT=2 run_release appearing-between "$tmp/repo" "${signed[@]}"
 extra_path=""
 ok=0
-[[ $status == 1 && $(cat "$out_dir/Garim-0.1.0-macos-arm64.dmg.sha256") == appeared &&
-    -f $out_dir/Garim-0.1.0-macos-arm64.dmg &&
-    $output == *"Garim-0.1.0-macos-arm64.dmg is in --out without its checksum"*"Garim-0.1.0-macos-arm64.dmg.sha256 appeared in --out during the run; it was not overwritten"* ]] &&
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg.sha256 &&
+    $(cat "$out_dir/Garim-0.1.0-macos-arm64.dmg.sha256") == appeared &&
+    $output == *"release.sh: Garim-0.1.0-macos-arm64.dmg's checksum could not be put beside it in --out: Garim-0.1.0-macos-arm64.dmg.sha256 appeared in --out during the run and was not overwritten"* &&
+    $output == *"release.sh: removed Garim-0.1.0-macos-arm64.dmg from --out: the run did not finish"* ]] &&
     left_clean && ok=1
-report a_checksum_file_that_appears_between_the_two_moves_leaves_the_image_and_says_so $ok "status $status: $output"
+report a_checksum_file_that_appears_between_the_two_moves_leaves_nothing_of_the_run_and_says_so $ok "status $status: $output"
 
 # A shasum whose check fails: the checksum just moved is taken back out.
 mkdir "$tmp/nonverifying-shasum"
-printf '%s\n' '#!/bin/bash' 'for a; do [[ $a != -c ]] || exit 1; done' 'exec /usr/bin/shasum "$@"' \
+printf '%s\n' '#!/bin/bash' 'for a; do [[ $a != -c ]] || { echo "shasum -c" >>"$STUB_SIDE"; exit 1; }; done' \
+    'exec /usr/bin/shasum "$@"' \
     >"$tmp/nonverifying-shasum/shasum"
 chmod +x "$tmp/nonverifying-shasum/shasum"
 extra_path=$tmp/nonverifying-shasum
 run_release nonverifying "$tmp/repo" "${signed[@]}"
 extra_path=""
 ok=0
-[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg &&
-    $output == *"Garim-0.1.0-macos-arm64.dmg in --out does not match the image that was built; it is not to be uploaded: remove it and run again"* ]] &&
+[[ $status == 1 && -z $(ls -A "$out_dir") &&
+    $output == *"release.sh: Garim-0.1.0-macos-arm64.dmg in --out does not match the image that was built; it is not to be uploaded"$'\n'* &&
+    $output == *"release.sh: removed Garim-0.1.0-macos-arm64.dmg from --out: the run did not finish"* ]] &&
     left_clean && ok=1
-report a_checksum_that_does_not_verify_is_removed_and_the_image_is_not_to_be_uploaded $ok "status $status: $output"
+report a_checksum_that_does_not_verify_is_removed_and_nothing_of_the_run_stays $ok "status $status: $output"
 
-# An mv that, after its first move into --out (the image's), changes one
-# byte of the image there, keeping its size (the size check after the move
-# would catch a longer file first); real shasum. The check must read the
-# image in --out, not the one in the work directory.
+# The same failure with release.sh's stderr closed: every message of the
+# clean-up fails to write, and the clean-up still takes back the image and
+# removes the work directory.
+extra_path=$tmp/nonverifying-shasum
+# shellcheck disable=SC2016 # expanded by the inner bash
+runner=(/bin/bash -c 'exec "$0" "$@" 2>&-')
+run_release closed-stderr "$tmp/repo" "${signed[@]}"
+runner=()
+extra_path=""
+ok=0
+# The stand-in's -c call runs only after the image's move: the hand-over was reached.
+[[ $status == 1 && -z $(ls -A "$out_dir") && $side == *"shasum -c"* ]] && left_clean && ok=1
+report a_closed_stderr_does_not_stop_the_clean_up $ok "status $status: $output"
+
+# An mv that, after its move into --out number $STUB_MV_AT (default 1, the
+# image's), changes one byte of the file there, keeping its size (the size
+# check after the move would catch a longer file first); real shasum. The
+# check must read the image in --out, not the one in the work directory.
 mkdir "$tmp/changing-mv"
 printf '%s\n' '#!/bin/bash' \
     '[[ ${!#%/} == "$STUB_OUT" ]] || exec /bin/mv "$@"' \
@@ -590,7 +687,7 @@ printf '%s\n' '#!/bin/bash' \
     'echo "$n" >"$STUB_STATE/mv-count"' \
     'from=$(($# - 1))' \
     '/bin/mv "$@" || exit' \
-    '((n != 1)) || printf x | dd of="$STUB_OUT/$(basename "${!from}")" bs=1 seek=0 conv=notrunc 2>/dev/null' \
+    '((n != ${STUB_MV_AT:-1})) || printf x | dd of="$STUB_OUT/$(basename "${!from}")" bs=1 seek=0 conv=notrunc 2>/dev/null' \
     >"$tmp/changing-mv/mv"
 chmod +x "$tmp/changing-mv/mv"
 rm -f "$tmp/state/mv-count"
@@ -603,10 +700,132 @@ ok=0
     left_clean && ok=1
 report an_image_changed_in_out_after_the_move_does_not_verify_and_its_checksum_is_removed $ok "status $status: $output"
 
+# failed_empty: the last run failed, left nothing in --out and nothing behind.
+failed_empty() { [[ $status == 1 && -z $(ls -A "$out_dir") ]] && left_clean; }
+
+# sign.sh's stand-in puts another well-formed team into the signed bundle.
+STUB_REWRITE_TEAM=ZYXWV98765 run_release other-team "$tmp/repo" "${signed[@]}"
+ok=0
+failed_empty && [[ $output == *$'\n'"update entry: GarimDeveloperTeam in "*"/unpacked/Garim.app/Contents/Info.plist is not the team of the signing identity"$'\n'* &&
+    $output == *$'\n'"release.sh: the update file's app is not one an installed Garim would accept"* &&
+    $output != *ZYXWV98765* && $output != *"$fixture_team"* ]] && ok=1
+report an_entry_that_is_not_the_signing_team_fails_the_release $ok "status $status"
+
+STUB_REQUIREMENT_FAILS_ON=unpacked run_release requirement-unpacked "$tmp/repo" "${signed[@]}"
+ok=0
+failed_empty && [[ $output == *$'\n'"update entry: the update file's app does not satisfy the update requirement"$'\n'* &&
+    $output == *$'\n'"release.sh: the update file's app is not one an installed Garim would accept"* ]] && ok=1
+report a_requirement_the_update_files_app_fails_fails_the_release $ok "status $status"
+STUB_REQUIREMENT_FAILS_ON=mnt run_release requirement-mnt "$tmp/repo" "${signed[@]}"
+ok=0
+failed_empty && [[ $output == *$'\n'"update entry: the image's app does not satisfy the update requirement"$'\n'* &&
+    $output == *$'\n'"release.sh: the image's app is not one an installed Garim would accept"* ]] && ok=1
+report a_requirement_the_images_app_fails_fails_the_release $ok "status $status"
+
+# These reach only the check on the app before it is zipped; the checks on
+# the unpacked tree cannot be reached with the real ditto.
+# The real sign.sh's own check refuses a quarantined input earlier; this
+# refusal guards against the attribute arriving later (notarising, stapling).
+STUB_XATTR=com.apple.quarantine run_release quarantined "$tmp/repo" "${signed[@]}"
+ok=0
+failed_empty && [[ $output == *$'\n'"update entry: "*"/build/HostBundle/Garim.app carries com.apple.quarantine"$'\n'* &&
+    $output == *$'\n'"release.sh: the app carries a quarantine attribute; the update file is not made from it"* ]] && ok=1
+report a_quarantined_app_makes_no_update_file $ok "status $status"
+STUB_XATTR=com.example.x run_release other-attribute "$tmp/repo" "${signed[@]}"
+ok=0
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+report another_attribute_does_not_stop_the_update_file $ok "status $status: $output"
+
+# Another file appears under each of the four names in turn just before
+# its move: it is left as it is, named, and nothing of the run stays.
+n=0
+for f in Garim-0.1.0-macos-arm64.dmg Garim-0.1.0-macos-arm64.dmg.sha256 Garim-0.1.0-macos-arm64.zip \
+    Garim-0.1.0-macos-arm64.zip.sha256; do
+    n=$((n + 1))
+    rm -f "$tmp/state/mv-count"
+    extra_path=$tmp/appearing-mv
+    STUB_MV_AT=$n run_release "appearing-at-$n" "$tmp/repo" "${signed[@]}"
+    extra_path=""
+    ok=0
+    [[ $status == 1 && $(ls -A "$out_dir") == "$f" && $(cat "$out_dir/$f") == appeared &&
+        $output == *"$f appeared in --out during the run"* ]] && left_clean && ok=1
+    report "a_file_appearing_in_out_is_not_overwritten_and_nothing_of_the_run_stays ($f)" $ok "status $status: $output"
+done
+
+# An mv that, at its move into --out number $STUB_MV_AT, does
+# $STUB_MV_ACTION: term-before (TERM to release.sh, its parent, and no
+# move), term-after (the move, then TERM) or lock (the move, then the file
+# made unreadable).
+mkdir "$tmp/acting-mv"
+printf '%s\n' '#!/bin/bash' \
+    '[[ ${!#%/} == "$STUB_OUT" ]] || exec /bin/mv "$@"' \
+    'n=$(($(cat "$STUB_STATE/mv-count" 2>/dev/null || echo 0) + 1))' \
+    'echo "$n" >"$STUB_STATE/mv-count"' \
+    'from=$(($# - 1))' \
+    'target=$STUB_OUT/$(basename "${!from}")' \
+    '((n != STUB_MV_AT)) || [[ $STUB_MV_ACTION != term-before ]] || { kill -TERM $PPID; exit 0; }' \
+    '/bin/mv "$@" || exit' \
+    '((n != STUB_MV_AT)) || [[ $STUB_MV_ACTION != term-after ]] || kill -TERM $PPID' \
+    '((n != STUB_MV_AT)) || [[ $STUB_MV_ACTION != lock ]] || chmod 000 "$target"' \
+    >"$tmp/acting-mv/mv"
+chmod +x "$tmp/acting-mv/mv"
+# acting_run <case> <move number> <action>
+acting_run() {
+    rm -f "$tmp/state/mv-count"
+    extra_path=$tmp/acting-mv
+    STUB_MV_AT=$2 STUB_MV_ACTION=$3 run_release "$1" "$tmp/repo" "${signed[@]}"
+    extra_path=""
+}
+removed_line() { echo "release.sh: removed $1 from --out: the run did not finish"; }
+
+acting_run term-in-hand-over 4 term-after
+ok=0
+[[ $status == 143 && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+for f in Garim-0.1.0-macos-arm64.dmg Garim-0.1.0-macos-arm64.dmg.sha256 Garim-0.1.0-macos-arm64.zip \
+    Garim-0.1.0-macos-arm64.zip.sha256; do
+    grep -qxF "$(removed_line "$f")" <<<"$output" || ok=0
+done
+report a_term_during_the_hand_over_leaves_nothing_of_the_run $ok "status $status: $output"
+
+acting_run term-before-move 3 term-before
+ok=0
+[[ $status == 143 && -z $(ls -A "$out_dir") ]] && left_clean &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64.dmg.sha256)" <<<"$output" &&
+    [[ $output != *"Garim-0.1.0-macos-arm64.zip "* ]] && ok=1
+report a_term_between_listing_and_moving_leaves_nothing_of_the_run $ok "status $status: $output"
+
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/changing-mv
+STUB_MV_AT=3 run_release changed-zip "$tmp/repo" "${signed[@]}"
+extra_path=""
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.zip &&
+    $output == *$'\n'"release.sh: Garim-0.1.0-macos-arm64.zip in --out does not match the update file that was built; it is not to be uploaded"$'\n'* &&
+    $output == *"release.sh: Garim-0.1.0-macos-arm64.zip in --out is not the file this run built; it is left as it is and is not to be uploaded; delete it before running again"* ]] &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64.dmg)" <<<"$output" &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64.dmg.sha256)" <<<"$output" && left_clean && ok=1
+report an_update_file_that_differs_in_out_leaves_nothing_of_the_run $ok "status $status: $output"
+
+acting_run unreadable 4 lock
+locked=$tmp/out/unreadable/Garim-0.1.0-macos-arm64.zip.sha256
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.zip.sha256 &&
+    $output == *"release.sh: Garim-0.1.0-macos-arm64.zip.sha256 in --out could not be read; it is left as it is and is not to be uploaded; delete it before running again"* ]] &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64.zip)" <<<"$output" && left_clean && ok=1
+[[ ! -e $locked ]] || chmod 644 "$locked"
+report a_file_the_clean_up_cannot_read_does_not_stop_it $ok "status $status: $output"
+
+mkdir -p "$tmp/out/with space"
+run_release space-in-out "$tmp/repo" "${signed[@]}" --out "$tmp/out/with space"
+out_dir="$tmp/out/with space"
+ok=0
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+report an_out_directory_with_a_space_in_its_name $ok "status $status: $output"
+
 # ---- the unsigned paths -------------------------------------------------------
 
 run_release unsigned-at-tag "$tmp/repo" "${unsigned[@]}"
-unsigned_at_tag_output=$output
+unsigned_at_tag_output=$output unsigned_at_tag_transcript=$transcript unsigned_at_tag_side=$side
 ok=0
 [[ $status == 0 && -z $(lines '(security|codesign|xcrun|spctl|sign\.sh|gh) ') &&
     $(lines check-bundle.sh) == *"check-bundle.sh <WORK>/mnt/Garim.app "* &&
@@ -637,6 +856,27 @@ ok=0
     $(ls -A "$tmp/out/unsigned-off-tag") == "Garim-0.1.0-macos-arm64-unsigned-${head:0:12}.dmg" &&
     $unsigned_at_tag_output != *.sha256* && $output != *.sha256* ]] && ok=1
 report an_unsigned_run_writes_no_checksum_file $ok "$(ls -A "$tmp/out/unsigned-at-tag" "$tmp/out/unsigned-off-tag")"
+ok=0
+[[ $(grep -c '^check-bundle\.sh ' <<<"$unsigned_at_tag_transcript") == 2 && $(lines check-bundle.sh | grep -c .) == 2 &&
+    $unsigned_at_tag_transcript != *--developer-team* && $(lines check-bundle.sh) != *--developer-team* ]] && ok=1
+report the_bundle_check_demands_the_developer_team_never_when_unsigned $ok
+# The check-bundle.sh stand-in saw no entry in either unsigned bundle.
+ok=0
+for s in "$unsigned_at_tag_side" "$side"; do
+    [[ $(grep -c '^entry check-bundle\.sh [12]: none$' <<<"$s") == 2 && $(grep -c '^entry ' <<<"$s") == 2 ]] || continue
+    ok=$((ok + 1))
+done
+[[ $ok == 2 && $(ls -A "$tmp/out/unsigned-at-tag" "$tmp/out/unsigned-off-tag") != *.zip* ]] && ok=1 || ok=0
+report the_unsigned_forms_make_no_update_file_and_name_no_team $ok
+
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/acting-mv
+STUB_MV_AT=1 STUB_MV_ACTION=term-after run_release unsigned-term-after-move "$tmp/repo" "${unsigned[@]}"
+extra_path=""
+ok=0
+[[ $status == 143 && -z $(ls -A "$out_dir") ]] && left_clean &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64-unsigned.dmg)" <<<"$output" && ok=1
+report a_term_after_the_unsigned_images_move_leaves_nothing_of_the_run $ok "status $status: $output"
 
 # The refusal of an existing checksum file is the signed form's only.
 mkdir -p "$tmp/out/unsigned-stray-sum"
@@ -696,6 +936,13 @@ ok=0
 [[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64-unsigned.dmg && ok=1
 report the_real_check_takes_the_tag_form_with_release $ok "status $status"
 
+# The real check-bundle.sh with --developer-team required accepts the entry
+# release.sh writes, on the built bundle and on the mounted one.
+run_release real-check-signed "$tmp/repo-real-at" "${signed[@]}"
+ok=0
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+report the_entry_release_writes_passes_the_real_bundle_check $ok "status $status: $output"
+
 # ---- refusals: nothing is built ---------------------------------------------------
 
 # refused <case> <status> <text> <repo> [arguments...]
@@ -749,6 +996,19 @@ ok=0
     $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg.sha256 && $output == *".sha256 exists; it is not overwritten"* ]] &&
     left_clean && ok=1
 report an_existing_checksum_file_is_refused_before_anything_is_built $ok "status $status: $output"
+# refused_existing <case> <file>: <file> already in --out refuses a signed
+# run before anything is recorded, and is left as it was.
+refused_existing() {
+    mkdir -p "$tmp/out/$1"
+    printf 'old\n' >"$tmp/out/$1/$2"
+    run_release "$1" "$tmp/repo" "${signed[@]}"
+    local ok=0
+    [[ $status == 64 && -z $transcript && $(ls -A "$out_dir") == "$2" && $(cat "$out_dir/$2") == old &&
+        $output == *"$out_dir/$2 exists; it is not overwritten"* ]] && left_clean && ok=1
+    report "$1" $ok "status $status: $output"
+}
+refused_existing an_update_file_already_in_out_is_refused Garim-0.1.0-macos-arm64.zip
+refused_existing its_checksum_already_in_out_is_refused Garim-0.1.0-macos-arm64.zip.sha256
 refused a_missing_profile_is_refused 64 "not a regular non-empty file" "$tmp/repo" \
     "${signed[@]}" --app-profile "$tmp/home/profiles/missing.provisionprofile"
 refused a_missing_notary_profile_is_refused 64 "usage:" "$tmp/repo" \
@@ -866,6 +1126,22 @@ run_release sibling "$tmp/repo" "${unsigned[@]}" --third-party-licences "$tmp/re
 ok=0
 [[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64-unsigned.dmg && ok=1
 report a_sibling_directory_sharing_the_checkouts_prefix_is_not_inside $ok "status $status"
+
+# The update file's name is set in exactly one line of release.sh, on its
+# own (release.sh read by lines, a trailing CR dropped, leading blanks
+# ignored).
+count=0 value=""
+while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    [[ $line == zip_name=* ]] || continue
+    count=$((count + 1))
+    value=$line
+done <"$scripts/release.sh"
+want='^zip_name="?Garim-\$version-macos-arm64\.zip"?$'
+ok=0
+[[ $count == 1 && $value =~ $want ]] && ok=1
+report release_sh_names_the_update_file_once $ok "$count line(s): $value"
 
 if ((failures)); then
     echo "$failures case(s) failed"
