@@ -75,7 +75,8 @@ fixture_app=$tmp/fixture/Garim.app
 contents=$fixture_app/Contents
 ext=$contents/Library/SystemExtensions/$extension_name.systemextension
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$ext/Contents/MacOS" \
-    "$contents/Resources/models/yunet" "$contents/Resources/models/face_landmarks_detector"
+    "$contents/Resources/models/yunet" "$contents/Resources/models/face_landmarks_detector" \
+    "$contents/Resources/models/selfie_segmenter_landscape"
 # write_plist <file> <identifier> <executable>
 write_plist() {
     plutil -create xml1 "$1"
@@ -105,8 +106,10 @@ echo '"NSCameraUsageDescription" = "Fixture camera text.";' >"$contents/Resource
 echo '"NSCameraUsageDescription" = "Fixture camera text, Korean.";' >"$contents/Resources/ko.lproj/InfoPlist.strings"
 printf 'not a model\n' >"$contents/Resources/models/yunet/fixture.onnx"
 printf 'not a landmark model\n' >"$contents/Resources/models/face_landmarks_detector/landmarks.onnx"
+printf 'not a segmentation model\n' >"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx"
 for f in LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE \
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md \
+    models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md \
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE assets/covers/emoji/LICENSE-2.0.txt \
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt \
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt; do
@@ -121,7 +124,12 @@ sha256  = \"$(shasum -a 256 <"$contents/Resources/models/yunet/fixture.onnx" | c
 [[model]]
 name    = \"face_landmarks_detector\"
 file    = \"landmarks.onnx\"
-sha256  = \"$(shasum -a 256 <"$contents/Resources/models/face_landmarks_detector/landmarks.onnx" | cut -c1-64)\""
+sha256  = \"$(shasum -a 256 <"$contents/Resources/models/face_landmarks_detector/landmarks.onnx" | cut -c1-64)\"
+
+[[model]]
+name    = \"selfie_segmenter_landscape\"
+file    = \"segmenter.onnx\"
+sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx" | cut -c1-64)\""
 
 # ---- stand-ins -----------------------------------------------------------------
 
