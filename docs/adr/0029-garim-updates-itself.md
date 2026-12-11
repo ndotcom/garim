@@ -925,11 +925,19 @@ lane's fact check of its plan against this ADR; the coordinator's own):
 - The check at start (section 3 (b) says "checks itself against the
   requirement once (`SecCode::for_self`)"): that call alone cannot
   carry the strictness of the release script's check. Read by the UI
-  lane on 2026-12-12 in Apple's open-source Security (`SecCode.cpp`):
-  `SecCodeCopySelf` takes no flags, and the validity check of running
-  code accepts the strict and no-network flags but not "all
-  architectures" or "nested code", which belong to the static check of a
-  path. So the start makes BOTH checks, each against the requirement:
+  lane on 2026-12-12 in Apple's open-source Security
+  (`apple-oss-distributions/Security`, tag `Security-61901.120.67`,
+  commit 97c3a4296c1ea06b0fe1877a7e616aa84450b5b2, under
+  `OSX/libsecurity_codesigning/lib/`): `SecCodeCopySelf` accepts no flag
+  (`SecCode.cpp:71-75`); the validity check of running code accepts the
+  strict and no-network flags but neither "all architectures" nor
+  "nested code" (`SecCode.cpp:254-268`), and a flag outside the accepted
+  set is an error, not ignored (`cs.h:160-166`); those two are flags of
+  the static check of a path (`SecStaticCode.h:143-153`:
+  `kSecCSCheckAllArchitectures`, "By default, only the native
+  architecture is validated."; `kSecCSCheckNestedCode`). The no-network
+  flag on running code needs macOS 11.3 (`CSCommon.h:229-234`), below
+  Garim's minimum system. So the start makes BOTH checks, each against the requirement:
   the dynamic one of the running code (strict, no network), which shows
   that this process is the signed one; and the static one of its own
   bundle (`SecCode::for_self` → its path → `SecStaticCode::from_path` →
