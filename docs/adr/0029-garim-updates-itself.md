@@ -749,7 +749,7 @@ be reviewed by them.** It changes decisions of section 7 that were the
 coordinator's own, not the maintainer's ten items.
 
 Why. The macOS lane planned the path from a checked update file to a
-running new version (three drafts, three red-team readings; the notes
+running new version (four drafts, three red-team readings; the notes
 `macos-update-install-path-draft.md` and `-research.md` of 2026-12-12).
 The roll-back that R4 to R7 described was the source of the plan's
 worst failures: an old process that retakes the lock in the gap of the
@@ -778,13 +778,17 @@ that is about to be signed is started once and seen to process a frame.
 
 - **R2, added.** Before the first rename a reader's demand or the
   user's opening of the window ends the install and is served; the
-  count of readers is read again, from its source, immediately before
-  the first rename; after the first rename nothing ends it. A person
+  count of readers is read again immediately before the first rename,
+  from its source or from a copy that carries its time (which of the
+  two is the design's), and anything that is not a known zero, an
+  unknown count too, ends the install; after the first rename nothing
+  ends it. A person
   outranks an unattended install. Precedent: Firefox cancels its
   unattended restart when a window opens
   (`toolkit/mozapps/update/UpdateService.sys.mjs:7640-7643`: "Window
   opened. Cancelling"); Sparkle's silent updates are "installed after
-  the app terminates" (`documentation/gentle-reminders/index.md:22`);
+  the app terminates" (`documentation/gentle-reminders/index.md:22`, in
+  Sparkle's documentation repository, not its source tree);
   Squirrel aborts when the app runs again
   (`Squirrel/SQRLInstaller.m:369`). Sparkle and Squirrel wait for a
   quit, which a tray app that lives for weeks cannot follow; Garim
@@ -802,12 +806,19 @@ that is about to be signed is started once and seen to process a frame.
   bundle is renamed aside into `old/` and the new one renamed into
   place; the new bundle is then CHECKED AGAIN IN PLACE (section 3 (b)'s
   checks, and no regular file with more than one link); if the second
-  rename or that check fails, the new bundle is moved out and the old
-  one renamed back, and the same process runs on unsealed, not trying
-  again in that run; if that undo fails, no `/Applications/Garim.app`
+  rename fails the old bundle is renamed back, and if that check fails
+  the new bundle is first moved out; either way the same process runs on
+  unsealed, not trying again in that run; if that undo fails, no `/Applications/Garim.app`
   exists (a stated limit, with the power cut). Every failure before the
-  first rename unseals at once and Garim runs on. The atomic exchange
-  is still not taken.
+  first rename unseals at once and Garim runs on. After the check in
+  place the new bundle's modification time is set to now, as Sparkle,
+  Tauri and Firefox do (`Sparkle/SUFileManager.m:591-633`;
+  `plugins/updater/src/updater.rs:1626-1628`; `updater.cpp:3531-3537`);
+  a failure of that does not stop the hand-over. The running bundle's
+  team entry, which the check in place compares with, is read once at
+  start-up and held in memory: after the first rename its file lies in
+  a directory the user can write. The atomic exchange is still not
+  taken.
   Why a fixed directory and not the item-replacement directory: the
   next Garim must find the parked bundle again to delete it, and Apple
   says of that directory "you should not rely on the existence of that
@@ -842,10 +853,12 @@ that is about to be signed is started once and seen to process a frame.
   answer within the bound it logs that and exits. It launches once and
   never tries the lock again. The bound is set from the rehearsal's
   measured first launch of a new notarised bundle.
-- **R7, replaced.** The old bundle and the zip are deleted by the next
-  Garim that holds the lock and runs from `/Applications/Garim.app`, at
-  its start, from the fixed update directory by exact names; never by
-  the process that parked them. Nothing is left to the system.
+- **R7, replaced.** The old bundle is deleted by the next Garim that
+  holds the lock and runs from `/Applications/Garim.app`, at its start,
+  from the fixed update directory by exact names; never by the process
+  that parked it. The zip is deleted there too, and also by the process
+  that refused it, as a refused bundle is after its undo. Nothing is
+  left to the system.
 - **Section 11, the files and tools.** Files outside the configuration
   directory, all of them: the update directory above (the downloaded
   zip, `new/`, `old/`, `refused/`), and `/Applications/Garim.app`
@@ -860,7 +873,8 @@ that is about to be signed is started once and seen to process a frame.
 - **Quarantine (correction 4 of 2026-12-11 left it to the design):
   removed, then proved absent, and the update refused only if it is
   still carried.** Sparkle, Squirrel.Mac and Firefox remove it; none
-  refuses a quarantined download (the research note, part C).
+  refuses a quarantined download (the research note, parts A, C and D,
+  summed up in E).
 
 **Citations of this ADR that said more than their sources** (found by
 the macOS lane; each with the line that corrects it):
