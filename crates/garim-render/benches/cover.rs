@@ -113,9 +113,12 @@ fn picture() -> CoverPicture {
     CoverPicture::new(1920, 1080, bgra.into()).unwrap()
 }
 
-/// `regions` again, each with a track and eyes tilted by about 20 degrees
-/// (the eye vector (100, 36)), so the artwork is drawn rotated and the
-/// filter slots are looked up.
+/// `regions` again, each with a track and eyes tilted by about 20 degrees,
+/// so the artwork is drawn rotated and the filter slots are looked up. The
+/// eye vector is (100, 36) up to a region 300 wide and grows with wider
+/// ones (a third of the width, same slope): eye points closer than an
+/// eighth of the region's width are not used for the roll, and the
+/// full-frame rows would then draw upright.
 fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
     regions
         .iter()
@@ -126,10 +129,13 @@ fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
                 rect.x + rect.width as i32 / 2,
                 rect.y + rect.height as i32 / 2,
             );
+            let dx = (rect.width as i32 / 3).max(100);
+            let dy = dx * 36 / 100;
+            let (right_x, right_y) = (cx - dx / 2, cy - dy / 2);
             let point = |x, y| LandmarkPoint { x, y };
             let landmarks = FaceLandmarks {
-                right_eye: point(cx - 50, cy - 18),
-                left_eye: point(cx + 50, cy + 18),
+                right_eye: point(right_x, right_y),
+                left_eye: point(right_x + dx, right_y + dy),
                 nose_tip: point(cx, cy),
                 mouth_right: point(cx - 30, cy + 40),
                 mouth_left: point(cx + 30, cy + 40),

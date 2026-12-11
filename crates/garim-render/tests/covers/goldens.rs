@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Golden images: one per style under `Covered`, 마스크 and 이모지 also
-//! turned by the eye line, `Holding` for the mosaic and the emoji, the
+//! turned by a usable eye line, `Holding` for the mosaic and the emoji, the
 //! strong blur, the whole-frame cover (solid, and with a picture) and the
 //! freeze, at 160x90 on the generated
 //! pattern with the synthetic artwork of `common.rs`
