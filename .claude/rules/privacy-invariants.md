@@ -98,15 +98,17 @@ that weakens one needs an ADR and explicit user approval.
 - Background effect (ADR-0028): With 배경 흐림 or 이미지 the camera
   picture is composited, before any cover is drawn, under a person matte
   run on that frame or on one at most `MATTE_AGE_BOUND` frames earlier of
-  the same capture generation; the matte is smoothed over time, so an
-  outline up to about a quarter of a second old still weighs in it,
-  falling with its age. The face covers are drawn over the composite and
-  a face's blur samples it (the coordinator's decision, to be reviewed by
+  the same capture generation; the matte is smoothed over time: an
+  earlier matte weighs in it by 0.75 to the power of the capture time
+  elapsed since it over one thirtieth of a second, which falls with its
+  age and never reaches zero. The face covers are drawn over the
+  composite and a face's blur samples it (the coordinator's decision, to be reviewed by
   the maintainer with ADR-0028). Under `FaceNotFound` with the strong
   blur the camera picture is strongly blurred first and then composited
   under the matte over the chosen background (maintainer, 2026-12-11:
-  "전부 응"). With no such matte (after a start, a frame whose only matte
-  is older, or a fault of the background model) 흐림 blurs the whole
+  "전부 응"). With no such matte (after a start, a switch-on of the
+  effect or a new capture generation, a frame whose only matte is older,
+  or a fault of the background model) 흐림 blurs the whole
   frame, with the covers over it, and 이미지 sends the picture alone, with
   no camera pixel and no cover; the whole-frame covers, the freeze and
   the neutral frame are unchanged (maintainer, 2026-12-10: "배경분리를
@@ -123,9 +125,12 @@ that weakens one needs an ADR and explicit user approval.
   is blurred, or the picture stands) is not an `Err` on the hot path in
   this sense; a failed model run is, and sends the neutral frame
   (maintainer, 2026-12-05). A fault of the background model alone (an
-  error, no answer within one second of capture time, or a panic of its
+  error, no answer within one second of capture time, counted while
+  frames keep arriving from the later of the step's start and the first
+  frame after a switch-on, a gap in capture or a new capture generation,
+  or a panic of its
   own thread) is not an `Err` on the hot path in this sense: the frame
-  is drawn as having no matte and the window says why (maintainer,
+  is drawn as having no matte and the status says why (maintainer,
   2026-12-11: "전부 응"; for the panic, the same day: "그림만";
   ADR-0028).
   A loop that is late (no processed frame in time, and no error) may
@@ -230,14 +235,22 @@ that weakens one needs an ADR and explicit user approval.
   generation ends, overwritten when the plan is next built, and never
   read for another frame, logged, written or compared (ADR-0025).
 - The background effect (ADR-0028) keeps the matte thread's smoothing
-  state, the matte store's four mattes, the output thread's one copy and
-  the mailbox's three input buffers (camera pictures downscaled to
-  256x144): bounded, zeroed when the effect is switched off and on a new
-  capture generation, freed with the loop, never logged, written or
-  compared. Under 그대로 no background model is loaded and none of these
-  buffers holds a camera picture, the one input of a step still in
-  flight at the switch-off excepted until that step returns; a new
-  capture generation also zeroes the matte thread's working matte.
+  state, probabilities and working matte (an outline, not a camera
+  picture), the matte store's four mattes, the output thread's one copy
+  and the mailbox's three input buffers (camera pictures downscaled to
+  256x144): bounded, zeroed when the effect is switched off, freed with
+  the loop (a matte thread left behind keeps its own until the process
+  ends), never logged, written or compared. On the first frame of a new
+  capture generation the store, the waiting input and the inference
+  thread's input are zeroed at once; the output's copy at that thread's
+  next attempt to send; the matte thread's input, smoothing state,
+  probabilities and working matte when that thread next waits, after a
+  step in flight returns. Under 그대로, once the matte thread has taken
+  the switch-off (at once when it is idle; when its step returns when
+  one is in flight), no background model is loaded and none of these
+  buffers holds a camera picture. A step that never returns keeps the
+  model and its one input for the rest of the loop, and a matte thread
+  left behind when a loop stops keeps them until the process ends.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
@@ -320,7 +333,8 @@ that weakens one needs an ADR and explicit user approval.
    maintainer's word to proceed; to be reviewed by them).
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
-   (A fault of the background model alone is the one stated exception: it
+   (A fault of the background model alone is a stated exception, as the
+   per-face check of ADR-0024 is: it
    gives the no-matte output of ADR-0028, which is never the raw frame.)
 5. Is ONNX Runtime still initialised in one place, behind the two
    environment switches and with `with_telemetry(false)`, and do the CI

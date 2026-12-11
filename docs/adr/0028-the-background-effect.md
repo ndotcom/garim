@@ -769,7 +769,9 @@ designed. The sentences they correct are left above as accepted.
    sent in between. A matte is available for a frame when a matte usable
    for that frame was offered to the compose and the frame is not
    neutral. A held frame or a whole-frame cover sent over a working
-   segmenter does not make it true.
+   segmenter does not make it true. The second is counted again from a
+   loop's first frame, from the switch-on of the effect and from the
+   first frame of a new capture generation.
 3. **Item 2, where the frame is handed over.** The inference thread
    hands the frame to the matte thread after the frame's size check and
    before detection; the measurements under "Numbers" were made so. No
@@ -777,6 +779,32 @@ designed. The sentences they correct are left above as accepted.
 4. **Item 5, a build.** Item 5 counts a run that has not answered within
    one second as a failure of the stage. A build of the segmenter that
    does not answer within the same bound counts as one too.
+5. **Section 8, the zeroing of the stage's buffers.** Its words for
+   `privacy-invariants.md` were "bounded, zeroed when the effect is
+   switched off and on a new capture generation, freed with the loop".
+   The rule says less, and only what the pipeline does: "bounded, zeroed
+   when the effect is switched off, freed with the loop (a matte thread
+   left behind keeps its own until the process ends), never logged,
+   written or compared. On the first frame of a new capture generation
+   the store, the waiting input and the inference thread's input are
+   zeroed at once; the output's copy at that thread's next attempt to
+   send; the matte thread's input, smoothing state, probabilities and
+   working matte when that thread next waits, after a step in flight
+   returns. Under 그대로, once the matte thread has taken the switch-off
+   (at once when it is idle; when its step returns when one is in
+   flight), no background model is loaded and none of these buffers
+   holds a camera picture. A step that never returns keeps the model and
+   its one input for the rest of the loop, and a matte thread left
+   behind when a loop stops keeps them until the process ends."
+6. **Item 5, when a run has not answered.** It said: "The loop reads no
+   clock, so the second is one second of capture time: the run is
+   declared hung when the inference thread posts a frame captured at
+   least `HOLD_BOUND` (one second, `crates/garim-app/src/pipeline/mod.rs`)
+   after the frame under the run." What is built is narrower, as the rule
+   says: the second is counted while frames keep arriving, from the later
+   of the step's start and the first frame after a switch-on of the
+   effect, a gap in capture or a new capture generation. A pause in
+   capture or a switch does not by itself make a run unanswered.
 
 ## Pros and Cons of the Options
 
