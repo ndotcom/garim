@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The macOS tray, the address opener ([`open`]), the loop threads'
+//! The macOS tray, the address opener ([`open`]), the window's animation
+//! ([`window_animation`]), the loop threads'
 //! class ([`raise_loop_thread`]), and the calls of a Garim that restarts
 //! itself ([`launch_new_instance`] and its neighbours; all safe).
 //!
@@ -34,7 +35,10 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{
+    NSApplication, NSRunningApplication, NSWindowAnimationBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
+};
 use objc2_foundation::{NSDictionary, NSError, NSProcessInfo, NSString, NSThread, NSURL};
 
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
@@ -193,6 +197,44 @@ pub(super) fn open(address: Address) {
     let opened = url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
     if !opened {
         log_failure(address, None);
+    }
+}
+
+/// Sets `animationBehavior`, which governs the automatic animation of a
+/// window's order-in and order-out, to default (`on`) or none on Garim's
+/// window, so that a hide is not faded and a show grows in as usual.
+///
+/// The window is found among the application's windows as the titled ones:
+/// Garim's one window is titled (with a transparent title bar), and the
+/// tray's status window and the toolkit's helper windows are not. Only a
+/// window whose behaviour is now default or none is touched: winit never
+/// sets the property, so such a window holds AppKit's default or this
+/// function's own value; a window whose behaviour is anything other than
+/// default or none keeps it. The list is walked instead of reaching
+/// eframe's window by its handle because the list is safe, and a raw
+/// handle would need `unsafe`.
+pub(super) fn window_animation(on: bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        tracing::warn!("the window's animation was not set: not on the main thread");
+        return;
+    };
+    let behaviour = if on {
+        NSWindowAnimationBehavior::Default
+    } else {
+        NSWindowAnimationBehavior::None
+    };
+    let mut set = 0;
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        let current = window.animationBehavior();
+        let ours = current == NSWindowAnimationBehavior::Default
+            || current == NSWindowAnimationBehavior::None;
+        if ours && window.styleMask().contains(NSWindowStyleMask::Titled) {
+            window.setAnimationBehavior(behaviour);
+            set += 1;
+        }
+    }
+    if set == 0 {
+        tracing::warn!("the window's animation was not set: no titled window");
     }
 }
 

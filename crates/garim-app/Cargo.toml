@@ -53,7 +53,8 @@ tray-icon = { workspace = true, features = ["ksni"] }
 # On Windows also the one registry read for the tray glyph's colour
 # (`SystemUsesLightTheme`, rust.md's `unsafe` exceptions).
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit.workspace = true
+# Also the window's animation switch (`platform::macos::window_animation`).
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSWindow", "NSResponder"] }
 objc2-foundation.workspace = true
 # The autorelease pool around a loop thread's class read
 # (`platform::macos::current_thread_class`).

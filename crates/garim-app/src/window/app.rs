@@ -676,6 +676,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
+            app.animate_window = Box::new(platform::window_animation);
             Ok(Box::new(app))
         }),
     )
@@ -1066,6 +1067,9 @@ struct App {
     system: System,
     /// [`Desktop::open`].
     open: Box<dyn Fn(Address)>,
+    /// Switches the system's animation of the window on or off
+    /// ([`platform::window_animation`] in [`run`]; nothing in [`App::new`]).
+    animate_window: Box<dyn Fn(bool)>,
     saved: Saved,
     /// The guide's sentence in the preview's strip; done until [`run`]
     /// gives it what the settings file says.
@@ -1311,6 +1315,7 @@ impl App {
             language,
             system,
             open,
+            animate_window: Box::new(|_| {}),
             saved,
             guide: GuideState::from(settings::Guide::Done),
             pictures: EmojiPictures::new(),
@@ -1753,8 +1758,10 @@ impl App {
 
     /// The restart, in this order: the attempt is recorded with its
     /// deadline at `now`; the writers are sealed; the lock is released (on
-    /// a failure it is tried once: kept, the attempt fails and nothing is
-    /// launched; not kept, Garim quits); the window is hidden; the launch.
+    /// a failure it is tried once: kept, the attempt fails, nothing is
+    /// launched and the window stays; not kept, the window is hidden and
+    /// Garim quits); after a release that succeeded, the window is hidden;
+    /// the launch.
     fn fire(&mut self, ctx: &egui::Context, now: Instant) {
         self.set_attempt(Attempt::Launching);
         self.launch_deadline = Some(now + LAUNCH_DEADLINE);
@@ -1773,7 +1780,7 @@ impl App {
             return;
         }
         self.was_active = self.focused_now == Some(true);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.set_window_visible(ctx, false);
         tracing::info!(
             front = self.was_active,
             "restart: the lock is released; a new Garim is asked for"
@@ -1812,7 +1819,7 @@ impl App {
                 // A close during the launch hid it to the tray: it comes
                 // back drawing. Not `show_window`, which always focuses.
                 self.hidden = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                self.set_window_visible(ctx, true);
                 if self.was_active {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -1857,9 +1864,11 @@ impl App {
         self.seal_writers(false);
     }
 
-    /// Quits for good: another Garim holds, or may hold, the lock.
+    /// Quits for good: another Garim holds, or may hold, the lock. The
+    /// window is hidden in this pass, which draws nothing while launching.
     fn quit_for_successor(&mut self, ctx: &egui::Context) {
         self.quitting = true;
+        self.set_window_visible(ctx, false);
         ctx.send_viewport_cmd(ViewportCommand::Close);
         ctx.request_repaint();
     }
@@ -2005,6 +2014,14 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
+            // ⌘W does what the window's close button does, on every screen.
+            // Under a dialog it does nothing, as a window showing a sheet
+            // cannot be closed (the system's rule for a sheet; the red
+            // button is the system's and a dialog does not hold it back);
+            // the key is then left in the input.
+            if self.system == System::Macos && !self.dialog_open() && take_command_w(ui) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it.
             if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
@@ -2358,7 +2375,7 @@ impl App {
             .map_or(TrayPresence::Absent, TrayState::presence)
     }
 
-    /// The red button, Cmd-W, the Dock or the Window menu asked to close.
+    /// The red button or ⌘W ([`take_command_w`]) asked to close.
     /// Goes ahead when a quit is under way or nothing could show the window
     /// again; otherwise the window is hidden. eframe honours `CancelClose`
     /// from a logic-only pass too (`epi_integration.rs`,
@@ -2375,7 +2392,7 @@ impl App {
         if self.quitting || close_action(self.presence()) == CloseAction::Quit {
             self.quitting = true;
             self.keeper.begin_quit();
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.set_window_visible(ctx, false);
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -2393,7 +2410,7 @@ impl App {
         self.focus_camera_group = false;
         self.open_after_request = None;
         self.update_shown_this_visit = false;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
         self.guide.flush(self.saved.path.as_deref());
@@ -2406,15 +2423,20 @@ impl App {
     /// egui-winit applies commands in order.
     fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden = false;
-        let commands = [
-            ViewportCommand::Minimized(false),
-            ViewportCommand::Visible(true),
-            ViewportCommand::Focus,
-        ];
-        for command in commands {
-            ctx.send_viewport_cmd(command);
-        }
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.set_window_visible(ctx, true);
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
         ctx.request_repaint();
+    }
+
+    /// Shows or hides the window. A hide is sent with the system's
+    /// animation switched off and a show with it switched back on: the pass
+    /// that hides draws nothing, and the system would otherwise fade that
+    /// empty window for about a fifth of a second. The property is set now;
+    /// eframe applies the command after this pass's paint.
+    fn set_window_visible(&self, ctx: &egui::Context, visible: bool) {
+        (self.animate_window)(visible);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
     }
 
     /// Handles the tray's events in order. A quit that goes ahead ends the
@@ -2856,6 +2878,37 @@ fn take_command_comma(ui: &Ui) -> bool {
             )
         });
         first.map(|at| input.events.remove(at)).is_some()
+    })
+}
+
+/// Takes every press of ⌘W ("Close the front window", Apple's "Mac
+/// keyboard shortcuts", <https://support.apple.com/en-us/102650>) from this
+/// pass's input, so no widget sees the key. Returns whether there was one.
+///
+/// Only ⌘ with no other modifier counts, as for ⌘-,. Unlike ⌘-, a press
+/// that egui marks as a repeat counts too: egui marks a press as a repeat
+/// while it still holds the key as down, and forgets its held keys when the
+/// window reports a focus loss; the release of a key pressed with ⌘ can be
+/// lost when its press hid the window (the system gives the release to the
+/// key window, and a hidden window is not one); so if no focus loss is
+/// reported in between, the first ⌘W after the window returns carries that
+/// mark. A held key does no harm: the window is hidden on the next pass,
+/// and a hidden window gets no key.
+fn take_command_w(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                Event::Key {
+                    key: Key::W,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(egui::Modifiers::MAC_CMD)
+            )
+        });
+        input.events.len() != before
     })
 }
 
