@@ -804,6 +804,69 @@ A screen in the same window, like Settings: back arrow and the title
   the 588 px window; with own images the grid scrolls and the preview
   stays in place.
 
+The picker as first built (ADR-0028; entered by the coordinator on
+2026-12-12 from the UI lane's closed design; every string a draft for
+the maintainer's wording pass). Where it differs from the list above,
+this is what the product does until the later slices:
+
+- The way in: when 배경 is 이미지, the background model is usable and
+  the pictures are loaded, the right end of the 배경 label line shows
+  "이미지 바꾸기" / "Change image": text in the strong text colour
+  followed by the window's navigation chevron (always shown, never on
+  hover only), with a faint hover fill, the focus ring, the pointing-hand
+  cursor and the link role. The plain names and the refusal's sentence
+  that stand in the same place on other rows never carry a chevron. Its
+  hit area is the right half of the label line (about 190 × 19 px; under
+  WCAG 2.5.8's 24 px, passing by its spacing exception); in keyboard
+  order it comes before the row's segments. With the model unusable the
+  refusal's sentence stands there instead, never both. Precedent:
+  libadwaita's preferences group has a header suffix for a control that
+  concerns the whole group, drawn flat in the normal text colour;
+  Material's text button and WinUI's hyperlink button use accent-coloured
+  text instead, not followed here because the palette has no accent that
+  is readable as 14 px text and none is added for this; the chevron is
+  how this window, Apple's and GNOME's settings mark a move to another
+  level.
+- The screen: the back arrow returns to the main window; the preview is
+  the main view's own, with its badge, strip and bare-face warning, and
+  the strip's buttons work; the screen counts as the main view for the
+  camera's demand (Settings, About and Help end it as before); any setup
+  step sends the window to the main screen; the Settings shortcut is not
+  offered on it.
+- The grid: NINE default pictures for now, in four columns: the
+  photographs 거실, 바다 and 호수, then the six drawn scenes (two
+  photographs, 서재 and 라운지, are held out until the maintainer has
+  decided on the legible text each shows; ADR-0028, correction 12). No
+  own images and no "내 사진" tile yet.
+- Keys: the grid is one tab stop. The arrow keys move a cursor by one
+  tile or one row, Home and End go to the row's ends, nothing wraps;
+  Enter, Space or a click applies the tile under the cursor at once.
+  Arrows alone choose nothing: a choice changes what others see, and the
+  WAI-ARIA practice is that selection does not follow focus when a
+  selection has a cost (GNOME's wallpaper chooser applies on activation
+  too). For assistive technology it is a list box: the cursor is its
+  active descendant and the applied tile is the selected one.
+- Accessible names: 거실 사진 / Living room photo, 바다 / Sea, 호수 /
+  Lake, 거실 그림 / Living room drawing, 서재 / Study, 카페 / Café, 언덕
+  / Hills, 하늘 / Sky, 스튜디오 / Studio (the two 거실 need names that
+  differ).
+- A chosen picture shows in the preview within about one frame's time;
+  the old one stands meanwhile (the decode and the fit run off the
+  loop). Thumbnails appear over about a third of a second at the first
+  opening.
+- Choosing another picture while one is in use rebuilds the cover like
+  any change of settings and so drops every kept frame: under "the last
+  covered frame held still" the output falls to the solid cover until a
+  face is found again, and under the health-mask style a face whose
+  picture stood is blurred instead.
+
+Stated limits: with the model unusable and 이미지 stored the picture
+cannot be changed here; with the pictures not loaded the link is not
+offered; a loop that is starting while two picks are made can draw the
+solid colour, with the status saying "image", for at most about one
+frame after it starts (a running loop never does); what a screen reader
+says as the cursor moves has not been verified by an agent.
+
 ## 5. Tray menu (native, all platforms)
 
 State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설정 · 도움말 ·
