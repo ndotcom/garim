@@ -2431,8 +2431,9 @@ impl App {
 
     /// Shows or hides the window. A hide is sent with the system's
     /// animation switched off and a show with it switched back on: the pass
-    /// that hides draws nothing, and the system would otherwise fade that
-    /// empty window for about a fifth of a second. The property is set now;
+    /// that hides paints nothing (on macOS that shows the window's fill, the
+    /// clear colour), and the system would otherwise fade that empty window
+    /// for about a fifth of a second. The property is set now;
     /// eframe applies the command after this pass's paint.
     fn set_window_visible(&self, ctx: &egui::Context, visible: bool) {
         (self.animate_window)(visible);
@@ -3043,11 +3044,20 @@ impl eframe::App for App {
         self.on_ui(ui, (Instant::now(), SystemTime::now()));
     }
 
-    /// Transparent, so the corners outside Garim's rounded fill show what
-    /// is behind the window (egui's `custom_window_frame` example does the
-    /// same). On macOS the fill covers the whole window.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+    /// What a pass leaves wherever it paints nothing. On macOS the window
+    /// is opaque, so this is the window's own fill (`bg-layer-basement`,
+    /// which the theme sets as `panel_fill`): a pass that paints nothing,
+    /// as a hidden window's does, then shows the window's colour and not
+    /// black. On Windows and Linux it is transparent, so the corners
+    /// outside Garim's rounded fill show what is behind the window (egui's
+    /// `custom_window_frame` example does the same) and a hidden window's
+    /// pass shows nothing.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.system == System::Macos {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        } else {
+            [0.0; 4]
+        }
     }
 
     /// Every orderly end comes here: the close that quits, the tray's
