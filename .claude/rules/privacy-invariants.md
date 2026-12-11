@@ -28,11 +28,20 @@ that weakens one needs an ADR and explicit user approval.
   recordings, not shown in general; ten other recordings with larger
   faces do not show it absent. It is not on purpose: "show as is" stays
   the only setting under which a bare face is sent on purpose.
+  Under the 이모지 style (ADR-0015's amendment of 2026-12-11, approved
+  that day) a found face is covered by its emoji with nothing under it,
+  and a part of the face the emoji does not reach, lags behind or leaves
+  transparent stays visible; a face whose emoji cannot be drawn is
+  blurred over its region. A frame so
+  drawn is a covered frame, not the raw frame.
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
   Under the health-mask style the enlarged region of a briefly lost
   face is blurred, not filled; or the picture stands.
+  Under the 이모지 style the enlarged region of a held or remembered
+  face carries the emoji, which follows its enlargement, with nothing
+  under it.
 - `FaceNotFound`: a person is still segmented after the grace period. The
   output follows the user's setting: strong blur of the whole frame
   (default); a whole-frame cover (a solid frame, or a picture: a bundled

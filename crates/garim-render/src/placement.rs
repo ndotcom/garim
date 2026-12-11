@@ -6,8 +6,8 @@
 //! longer side (MediaPipe's `square_long`), turned so that its x axis runs
 //! along the eye line, from the subject's right eye to the left. Without
 //! landmarks (`Holding`) it turns back to upright. Only the artwork follows
-//! this placement; the opaque fill under it is taken from the region on
-//! every frame and never from here.
+//! this placement; the 2D mask's opaque fill under it is taken from the
+//! region on every frame and never from here (the emoji has no fill).
 //!
 //! The filtered quantities are the centre, the side and the eye vector,
 //! all in pixels, each with its speed divided by the object's size (the
@@ -77,7 +77,8 @@ impl Placement {
     /// coincident eyes give upright in MediaPipe
     /// (`detections_to_rects_calculator.cc`). A fast turn through
     /// upside-down can pass the filtered vector near zero and snap the
-    /// artwork upright for a frame; the fill under it does not move.
+    /// artwork upright for a frame; the 2D mask's fill under it does not
+    /// move.
     pub(crate) fn direction(self) -> (f32, f32) {
         let length = self.length();
         if length >= 1.0 && length.is_finite() {

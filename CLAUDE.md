@@ -22,8 +22,10 @@ open (the preview), and sleeps afterwards.
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
    seconds under "the last covered frame held still"; this is not on
-   purpose (a limit the maintainer accepted on 2026-12-07; ADR-0025). A
-   brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
+   purpose (a limit the maintainer accepted on 2026-12-07; ADR-0025).
+   Under the emoji style a found face is covered by its emoji (or blurred
+   when the emoji cannot be drawn), and what the emoji does not reach,
+   lags behind or leaves transparent stays visible. A brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid frame or a picture), the last
    covered frame held still (for at most 60 seconds, then the solid

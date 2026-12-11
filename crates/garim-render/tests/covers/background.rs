@@ -365,6 +365,60 @@ fn covers_are_drawn_over_the_composite() {
     }
 }
 
+/// Under 이모지 the emoji alone covers (ADR-0015, amended 2026-12-11), over
+/// the composite: under the transparent corner of `two_colour()` the
+/// composite shows, not the camera and not the cover colour; and a 1x1
+/// region, whose emoji cannot be drawn, is the region blur of the
+/// composite, not of the camera (ADR-0028, item 6). Both regions lie in
+/// the matte's background (the soft-edge ellipse, in frame pixels, is
+/// about (80, 52.5) with radii 35 and 45), where composite and camera
+/// differ.
+#[test]
+fn emoji_is_drawn_over_the_composite_with_nothing_under_it() {
+    let camera = camera();
+    let square = rect(8, 8, 32, 32);
+    let regions = [region(square), region(rect(150, 10, 1, 1))];
+    for effect in EFFECTS {
+        let mut through = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+        let composite = draw_m(&mut through, &camera, SHOW, &[], Some(soft_edge_matte()));
+        let mut cover = bg_cover(with_effect(settings(CoverStyle::Emoji), effect));
+        let out = draw_m(
+            &mut cover,
+            &camera,
+            PolicyOutput::Covered,
+            &regions,
+            Some(soft_edge_matte()),
+        );
+        // Pixels 0..6 from the square's corner sample only the
+        // transparent 4x4 texels (2 frame pixels a texel).
+        let corner = rect(8, 8, 6, 6);
+        assert_camera(&out, &composite, corner);
+        for (x, y) in positions(corner) {
+            assert_ne!(pixel(&out, x, y), COLOUR_PIXEL, "({x}, {y})");
+            assert_ne!(
+                pixel(&out, x, y),
+                opaque(pixel(&camera, x, y)),
+                "({x}, {y})"
+            );
+        }
+        let mut plain = cover_with(camera.size(), settings(CoverStyle::Emoji), artwork());
+        let expected = draw_m(
+            &mut plain,
+            &composite,
+            PolicyOutput::Covered,
+            &regions,
+            None,
+        );
+        assert!(pixels(&out) == pixels(&expected), "{effect:?}");
+        let over_camera = draw_m(&mut plain, &camera, PolicyOutput::Covered, &regions, None);
+        assert_ne!(
+            pixel(&out, 150, 10),
+            pixel(&over_camera, 150, 10),
+            "{effect:?}: the 1x1 blur sampled the camera"
+        );
+    }
+}
+
 /// A `Covered` frame of one detected face, drawn with no matte, is not
 /// kept: the freeze after it draws the solid cover. The same frame with a
 /// matte is kept and frozen.

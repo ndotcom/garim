@@ -5,14 +5,14 @@
 //! byte of the plane that is not a pixel is zeroed afterwards, so the
 //! cover writes every byte in every state (`Cover`'s contract). A region's
 //! fill or mosaic reads only its source (the camera frame, or under the
-//! background effect its composite), never `out`, so overlapping
-//! regions never cover each other's output; the artwork of 마스크 and 이모지
-//! is then blended onto the fill already in `out`.
+//! background effect its composite), never `out`, so overlapping regions
+//! never cover each other's output; the artwork of 마스크 is then blended
+//! onto the fill already in `out`, and the emoji of 이모지 onto the picture
+//! there (ADR-0015, amended 2026-12-11).
 
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut,
-    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError,
-    WholeFrameFill,
+    Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut, FrameSize,
+    PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
 };
 
 mod masks;
@@ -90,14 +90,17 @@ impl Span {
 /// output stays neutral until the caller builds a new cover, which it does
 /// on every new capture generation.
 ///
-/// [`CoverStyle::Mask`] and [`CoverStyle::Emoji`] first fill the region in
-/// the cover colour, exactly as 얼굴 전체, then draw their artwork over it
-/// (ADR-0015: the cover is the shape, not the picture). The artwork is
-/// placed by the region and the eye line and steadied per track; the fill
-/// never is, so lagging or transparent artwork shows the fill, never the
-/// face. Filter state lives in the cover: a rebuilt cover, or a new
-/// capture generation, starts every track afresh, whose first frame is
-/// placed unfiltered.
+/// [`CoverStyle::Mask`]'s 2D artwork first fills the region in the cover
+/// colour, exactly as 얼굴 전체, then draws its artwork over it (ADR-0015:
+/// the cover is the shape, not the picture), so lagging or transparent
+/// artwork shows the fill. [`CoverStyle::Emoji`] draws its emoji alone over
+/// the camera picture, or under the background effect its composite
+/// (ADR-0015, amended 2026-12-11): where the emoji does not reach, lags or
+/// is transparent, that picture shows; a region whose emoji cannot be
+/// drawn at all is blurred. The artwork is placed by the region and the
+/// eye line and steadied per track; the fill never is. Filter state lives
+/// in the cover: a rebuilt cover, or a new capture generation, starts
+/// every track afresh, whose first frame is placed unfiltered.
 ///
 /// [`WholeFrameFill::Image`] (<https://github.com/ndotcom/garim/issues/50>)
 /// draws the artwork's [`crate::FittedPicture`], copied row by row with
@@ -518,7 +521,7 @@ impl FrameCover {
                 // this cover around a settings change; the style's own cover.
                 _ => {
                     self.draw_region(source, out, span)?;
-                    self.draw_artwork(region, source.time(), out);
+                    self.draw_artwork(source, region, span, out)?;
                 }
             }
         }
@@ -624,7 +627,10 @@ impl FrameCover {
     ) -> Result<(), StageError> {
         let colour = self.settings.colour.pixel();
         match self.settings.style {
-            CoverStyle::WholeFace | CoverStyle::Mask | CoverStyle::Emoji => fill(out, span, colour),
+            CoverStyle::WholeFace | CoverStyle::Mask => fill(out, span, colour),
+            // The emoji alone covers (ADR-0015, amended 2026-12-11): `out`
+            // keeps the picture `draw_regions` copied.
+            CoverStyle::Emoji => Ok(()),
             CoverStyle::Mosaic => {
                 let blocks = self.settings.mosaic.blocks_across();
                 match mosaic::block_side(span, blocks) {
@@ -637,16 +643,36 @@ impl FrameCover {
         }
     }
 
-    /// Draws the artwork of 마스크 or 이모지 over `region`'s fill; nothing for
-    /// the other styles. Cannot fail: the fill is already drawn.
-    fn draw_artwork(&mut self, region: &CoverRegion, time: CaptureTime, out: &mut FrameMut<'_>) {
+    /// Draws the artwork of 마스크 over `region`'s fill, or the emoji of
+    /// 이모지 alone over the picture `draw_regions` copied from `frame`, its
+    /// source (the camera picture, or its composite); nothing for the other
+    /// styles. An emoji that cannot be drawn at all (a square under two
+    /// pixels a side, a placement that is not finite, or one that misses
+    /// the frame; none comes from the detector's regions today) leaves the
+    /// region blurred instead, so a region is never left with no cover; that
+    /// blur reads `frame` and, drawn in region order, can paint over an
+    /// earlier region's emoji where the two overlap. `Err` only from that
+    /// blur.
+    fn draw_artwork(
+        &mut self,
+        frame: &Frame<'_>,
+        region: &CoverRegion,
+        span: Span,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
         let picture = match self.settings.style {
             CoverStyle::Mask => Picture::new(self.artwork.mask.side() as usize, &self.tinted_mask),
             CoverStyle::Emoji => self.artwork.emoji[self.settings.emoji.index()].picture(),
-            CoverStyle::WholeFace | CoverStyle::Mosaic => return,
+            CoverStyle::WholeFace | CoverStyle::Mosaic => return Ok(()),
         };
-        let at = self.slots.place(region, time);
-        artwork::draw(out, picture, at);
+        let at = self.slots.place(region, frame.time());
+        let drew = artwork::draw(out, picture, at);
+        if !drew && self.settings.style == CoverStyle::Emoji {
+            let rect = region.rect();
+            let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
+            self.region_blur.draw(frame, out, span, longer)?;
+        }
+        Ok(())
     }
 
     /// Zeroes every byte of the plane that is not a pixel: row padding where
@@ -813,6 +839,7 @@ mod tests {
     use crate::artwork::Artwork;
     use crate::mask_draw::MaskSlot;
     use crate::settings::{Bgr, EmojiChoice, MosaicSize};
+    use garim_core::CaptureTime;
     use std::sync::Arc;
 
     fn settings(keep_covered: bool) -> RenderSettings {

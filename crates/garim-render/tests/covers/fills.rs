@@ -15,7 +15,9 @@ use crate::common::*;
 /// A camera picture of one value that no cover writes.
 const MARKER: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 
-const FILL_STYLES: [CoverStyle; 3] = [CoverStyle::WholeFace, CoverStyle::Mask, CoverStyle::Emoji];
+/// The styles that fill the region; 이모지 draws its emoji alone (ADR-0015,
+/// amended 2026-12-11).
+const FILL_STYLES: [CoverStyle; 2] = [CoverStyle::WholeFace, CoverStyle::Mask];
 
 /// Region sets on a 96x64 frame: inside, at each edge, 64 regions, and two
 /// that overlap.
@@ -34,8 +36,8 @@ fn region_sets() -> Vec<Vec<PixelRect>> {
     ]
 }
 
-/// `draw_with`, with transparent artwork so 마스크 and 이모지 show their
-/// fill alone; the artwork over it is tested in `artwork.rs`.
+/// `draw_with`, with transparent artwork so 마스크 shows its fill alone;
+/// the artwork over it is tested in `artwork.rs`.
 fn draw_fill(
     style: CoverStyle,
     input: &garim_core::FrameBuffer,

@@ -295,6 +295,42 @@ fn frame_cover_holds_the_cover_when_model_returns_nothing_after_a_face() {
     }
 }
 
+/// As above under 이모지, whose emoji alone covers (ADR-0015, amended
+/// 2026-12-11): the policy holds, and over the held region no pixel is the
+/// cover colour (no fill), some are the camera's (no blur under the emoji)
+/// and the emoji is drawn.
+///
+/// Frame 0's region is the 10x12 box at (16, 10) grown by 0.3 on each side:
+/// (13, 6, 16, 20). Frame 1, 33 ms later (the policy is `Holding` then and
+/// not later), holds it doubled about its centre and clipped: (5, 0, 32,
+/// 36). The track's filter puts the square at about (21.0, 17.67), side
+/// 35.6, upright (the coincident eyes give no roll), so the transparent
+/// 4x4 corner of `two_colour()` lies at about x 3.2..12.1, y 0..8.8 (pixel
+/// (6, 1), say) and the pixel (24, 13) samples blue, above the diagonal.
+/// Row 35 lies 0.02 px outside the square and is not relied on.
+#[test]
+fn emoji_holds_the_cover_when_model_returns_nothing_after_a_face() {
+    let camera = pattern(size(64, 36));
+    let face = [detected_face()];
+    let mut pipeline = Pipeline::with_style(&camera, CoverStyle::Emoji);
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let setting = FaceLostSetting::ShowAsIs;
+    let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+    assert_eq!(covered.policy(), PolicyOutput::Covered);
+    let output = pipeline.run(&camera, (1, 33), Ok(&[]), setting, &mut slot);
+    assert_eq!(output.policy(), PolicyOutput::Holding);
+    let held = pipeline.plan.regions()[0].rect();
+    assert_eq!(held, rect(5, 0, 32, 36));
+    let mut camera_pixels = 0;
+    for (x, y) in positions(held) {
+        let got = output_pixel(&output, x as usize, y as usize);
+        assert_ne!(got, COLOUR_PIXEL, "({x}, {y})");
+        camera_pixels += usize::from(got == opaque(pixel(&camera, x, y)));
+    }
+    assert!(camera_pixels > 0);
+    assert_eq!(output_pixel(&output, 24, 13), [0xD0, 0x40, 0x20, 0xFF]);
+}
+
 /// As above, but frame 1 comes after the grace period and segmentation
 /// reports nobody: the scene passes through.
 #[test]

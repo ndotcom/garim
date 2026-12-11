@@ -120,7 +120,8 @@ pub fn artwork() -> CoverArtwork {
     }
 }
 
-/// Fully transparent artwork, so 마스크 and 이모지 show their fill alone.
+/// Fully transparent artwork, so 마스크 shows its fill alone and 이모지 the
+/// picture under it.
 pub fn clear_artwork() -> CoverArtwork {
     artwork_of(solid([0; 4]))
 }
