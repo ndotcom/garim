@@ -315,8 +315,6 @@ pub(crate) struct SettingsOutput {
     pub(crate) about_clicked: bool,
     /// The picture line's link was activated in this pass.
     pub(crate) change_picture: bool,
-    /// The picture line's link was drawn in this pass.
-    pub(crate) fill_link_shown: bool,
 }
 
 /// The parts of the settings the list shows: the stored settings, the
@@ -554,7 +552,6 @@ fn face_lost_rows(
             next.face_lost_fill = chosen;
         }
         out.change_picture = block.change_picture;
-        out.fill_link_shown = block.link_shown;
     }
 }
 
@@ -572,8 +569,6 @@ struct FillOutput {
     fill: Option<WholeFrameFill>,
     /// The picture line's link was activated.
     change_picture: bool,
-    /// The picture line's link was drawn.
-    link_shown: bool,
 }
 
 /// The 가릴 화면 block in `gap`, indented by `space-x4` under its parent
@@ -599,7 +594,6 @@ fn fill_block(
     if stored == WholeFrameFill::Image {
         let size = vec2(child.available_width(), PICTURE_LINE);
         let (line, _) = child.allocate_exact_size(size, Sense::hover());
-        out.link_shown = fill.link;
         out.change_picture = picture_line(&mut child, strings, line, user.background_picture, fill);
     }
     out

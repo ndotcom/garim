@@ -16911,6 +16911,87 @@ fn returning_from_the_picker_focuses_the_settings_link() {
     }
 }
 
+/// Tab in the short window until the node named `name` has the focus;
+/// panics after twelve.
+fn short_tab_to(ctx: &egui::Context, app: &mut App, name: &str) {
+    for _ in 0..12 {
+        let tree = short_pass(ctx, app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(name) {
+            return;
+        }
+    }
+    panic!("Tab never reached {name}");
+}
+
+/// A click at `at` in the short window: the move, the press and the
+/// release in three passes.
+fn short_click(ctx: &egui::Context, app: &mut App, at: Pos2) {
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    short_pass(ctx, app, vec![Event::PointerMoved(at)]);
+    short_pass(ctx, app, vec![button(true)]);
+    short_pass(ctx, app, vec![button(false)]);
+}
+
+/// In the short window, where the picture line lies below the fold while
+/// Settings is at the top, the link reached by Tab, the list then wheeled
+/// back to the top, opens the picker by Enter; back from it (Escape, or
+/// the bar's Back), the link has the focus and lies in the list's view in
+/// the pass after.
+#[test]
+fn returning_from_the_picker_brings_the_link_into_view() {
+    for by_escape in [false, true] {
+        let ctx = themed();
+        let mut app = with_pictures(System::Macos);
+        let user = covering_with(WholeFrameFill::Image);
+        app.saved = Saved::new(user, CameraChoice::Automatic, None);
+        app.set_screen(&ctx, Screen::Settings);
+        let link = app.strings.label(LINK_ID);
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        let at_top = bounds_of(&tree, Role::Link, &link);
+        assert!(!in_short_view(at_top), "already in view: {at_top:?}");
+        short_tab_to(&ctx, &mut app, &link);
+        // The wheel moves the list back up; the link keeps the focus, as the
+        // pointer presses nothing.
+        for _ in 0..20 {
+            let tree = short_pass(&ctx, &mut app, Vec::new());
+            if !in_short_view(bounds_of(&tree, Role::Link, &link)) {
+                break;
+            }
+            let mut events = wheel(40.0);
+            events[0] = Event::PointerMoved(pos2(tokens::size::WINDOW_WIDTH / 2.0, SHORT / 2.0));
+            short_pass(&ctx, &mut app, events);
+        }
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
+        let wheeled = bounds_of(&tree, Role::Link, &link);
+        assert!(!in_short_view(wheeled), "not wheeled away: {wheeled:?}");
+        short_pass(&ctx, &mut app, key(Key::Enter));
+        assert_eq!(app.screen, Screen::Picker, "{by_escape}");
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        if by_escape {
+            short_pass(&ctx, &mut app, key(Key::Escape));
+        } else {
+            let back = app.strings.label("window-back");
+            let at = bounds(tree.named(&back).expect("no Back")).center();
+            short_click(&ctx, &mut app, at);
+        }
+        assert_eq!(app.screen, Screen::Settings, "{by_escape}");
+        // The pass in which the link gains the focus and asks the list to
+        // scroll, then the one laid out at the list's new offset.
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
+        let rect = bounds_of(&tree, Role::Link, &link);
+        assert!(in_short_view(rect), "{by_escape}: {rect:?}");
+    }
+}
+
 /// A setup step pending as Escape lands on Settings: the link is not
 /// offered, nothing is focused, and the wish to focus it is dropped.
 #[test]
@@ -16972,6 +17053,9 @@ fn the_first_pass_with_the_picture_line_draws_its_thumbnail() {
 fn a_thumbnail_that_failed_asks_for_no_pass() {
     // Settings asks for passes of its own (the poll, the logic); the
     // failed thumbnail adds none to those of a list without the line.
+    // Every pass of both runs is at one time, so a delay computed from the
+    // pass's time is the same in both.
+    let at = Instant::now();
     let asked_by = |fill: WholeFrameFill| {
         let ctx = themed();
         let mut app = with_pictures(System::Macos);
@@ -16980,12 +17064,13 @@ fn a_thumbnail_that_failed_asks_for_no_pass() {
         app.thumbs = BackgroundThumbs::from_sources(sources);
         app.saved = Saved::new(covering_with(fill), CameraChoice::Automatic, None);
         app.set_screen(&ctx, Screen::Settings);
-        pass_of(&ctx, &mut app);
-        pass_of(&ctx, &mut app);
+        let pass = |app: &mut App| frame(&ctx, Vec::new(), |ui| app.both_at(ui, at));
+        pass(&mut app);
+        pass(&mut app);
         assert!(app.thumbs.texture(start_index()).is_none());
         let seen = repaints(&ctx);
-        pass_of(&ctx, &mut app);
-        pass_of(&ctx, &mut app);
+        pass(&mut app);
+        pass(&mut app);
         seen.lock().expect("the list").clone()
     };
     assert_eq!(
@@ -17010,29 +17095,48 @@ fn a_picker_opened_from_settings_starts_the_demand_and_returning_ends_it() {
 }
 
 /// With 배경 그대로 and the cover 이미지, a picture picked on the picker
-/// opened from Settings becomes the picture the covers draw.
+/// opened from Settings becomes the picture the covers draw: the running
+/// loop's cover is built naming it.
 #[test]
 fn a_pick_made_from_settings_changes_the_face_lost_cover() {
-    let ctx = themed();
-    let mut app = with_pictures(System::Macos);
+    let built = Built::default();
     let user = UserSettings {
         background: BackgroundEffect::None,
         ..covering_with(WholeFrameFill::Image)
     };
-    app.saved = Saved::new(user, CameraChoice::Automatic, None);
-    let backgrounds = app.backgrounds.clone().expect("pictures");
-    let rig = picks_on(&mut app, &backgrounds, |_| None);
-    app.set_screen(&ctx, Screen::Settings);
-    pass_of(&ctx, &mut app);
-    picker_from_settings(&ctx, &mut app);
-    let lake = app.strings.label("picker-picture-lake");
-    let tree = pass_of(&ctx, &mut app);
+    let mut run = reading_stored_into(user, true, Arc::clone(&built));
+    let backgrounds = Backgrounds::of(START.id(), Some(picture_of_width(100)));
+    let rig = picks_on(&mut run.app, &backgrounds, |_| None);
+    let ctx = run.ctx.clone();
+    run.app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut run.app);
+    picker_from_settings(&ctx, &mut run.app);
+    let lake = run.app.strings.label("picker-picture-lake");
+    let tree = pass_of(&ctx, &mut run.app);
     let at = bounds(tree.named(&lake).expect("no tile")).center();
-    click(&ctx, at, |ui| app.both(ui));
-    assert_eq!(app.saved.user.background_picture, BackgroundPicture::Lake);
+    click(&ctx, at, |ui| run.app.both(ui));
+    assert_eq!(
+        run.app.saved.user.background_picture,
+        BackgroundPicture::Lake
+    );
     rig.release(BackgroundPicture::Lake);
-    pass_of(&ctx, &mut app);
-    assert_eq!(app.ready, Some(BackgroundPicture::Lake.id()));
+    pass_of(&ctx, &mut run.app);
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
+    // A keeper turn after the last settings: they are the loop's.
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let before = run
+        .app
+        .keeper
+        .view()
+        .status
+        .map_or(0, |status| status.composed_frames);
+    run.deliver(100);
+    await_view(&run, |view| {
+        view.status
+            .is_some_and(|status| status.composed_frames > before)
+    });
+    let lake = Some(BackgroundPicture::Lake.id());
+    assert_eq!(*built.lock().expect("the built settings"), lake);
 }
 
 #[test]

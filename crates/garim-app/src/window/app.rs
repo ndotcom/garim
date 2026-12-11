@@ -2643,7 +2643,7 @@ impl App {
             shown,
             update.as_ref().map(|look| (look, self.update_presses)),
         );
-        self.take_focus_wishes(ui.ctx(), items.is_some(), list.fill_link_shown);
+        self.take_focus_wishes(ui.ctx(), items.is_some());
         let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -2669,12 +2669,20 @@ impl App {
     /// (화면 전체를 가리기 with 이미지), makes the chosen picture's thumbnail
     /// if it was not tried (at most one decode per picture per run, made
     /// before the paint so the first pass that draws the line has it, and
-    /// no pass asked for it); takes the reveal wish. Returns the
-    /// thumbnail's index when the line shows, whether the way to the
-    /// picker may be offered (pictures loaded, no setup step), and the
-    /// reveal.
+    /// no pass asked for it); takes the reveal wish and the wish to focus
+    /// the line's link. Returns the thumbnail's index when the line shows,
+    /// whether the way to the picker may be offered (pictures loaded, no
+    /// setup step), and the reveal.
+    ///
+    /// The link's focus is asked for here, before the paint and only when
+    /// the line and its link are drawn in this pass, so that the link
+    /// gains the focus in this very pass and its own arrival brings it into
+    /// view; asked after the paint, egui would count it focused from the
+    /// pass before and it would never arrive. The wish is dropped either
+    /// way, so it cannot outlive the pass.
     fn fill_inputs(&mut self, ctx: &egui::Context) -> (Option<usize>, bool, bool) {
         let reveal = std::mem::take(&mut self.reveal_face_lost);
+        let focus_link = std::mem::take(&mut self.focus_fill_link);
         let user = self.saved.user;
         let line = self.screen == Screen::Settings
             && user.face_lost == FaceLost::Cover
@@ -2687,22 +2695,19 @@ impl App {
             self.thumbs.make(index, ctx);
         }
         let link = self.backgrounds.is_some() && self.setup().is_none();
+        if focus_link && line && link {
+            let id = settings_view::fill_link();
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
         (index, link, reveal)
     }
 
     /// After a sub-screen's paint: the camera group takes the focus asked
-    /// for by 카메라 선택 once it is drawn (`camera_shown`); the picture
-    /// line's link takes the focus asked for on the way back from the
-    /// picker if it was drawn (`link_shown`), and that wish is dropped
-    /// either way, so no focus is asked for a link that is not there.
-    fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool, link_shown: bool) {
+    /// for by 카메라 선택 once it is drawn (`camera_shown`).
+    fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool) {
         if camera_shown && std::mem::take(&mut self.focus_camera_group) {
             let group = settings_view::camera_group();
             ctx.memory_mut(|memory| memory.request_focus(group));
-        }
-        if std::mem::take(&mut self.focus_fill_link) && link_shown {
-            let link = settings_view::fill_link();
-            ctx.memory_mut(|memory| memory.request_focus(link));
         }
     }
 

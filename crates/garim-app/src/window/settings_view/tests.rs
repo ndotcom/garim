@@ -541,6 +541,15 @@ impl Screen {
         (vec![pressed, self.out], tree)
     }
 
+    /// A pass with nothing, the list drawn at most `width` wide.
+    fn pass_within(&mut self, width: f32) -> Tree {
+        let ctx = self.ctx.clone();
+        frame_high(&ctx, (2000.0, true), Vec::new(), |ui| {
+            ui.set_max_width(width);
+            self.draw(ui);
+        })
+    }
+
     fn label(&self, id: &str) -> String {
         self.strings.label(id)
     }
@@ -670,7 +679,6 @@ fn the_picture_line_shows_only_while_the_fill_is_image() {
         let link = screen.label(CHANGE_PICTURE_ID);
         assert_eq!(showing(&tree, &name).is_some(), shown, "{fill:?}");
         assert_eq!(tree.named(&link).is_some(), shown, "{fill:?}");
-        assert_eq!(screen.out.fill_link_shown, shown, "{fill:?}");
     }
 }
 
@@ -748,7 +756,6 @@ fn the_link_is_offered_only_when_told() {
         let name = screen.label(CHANGE_PICTURE_ID);
         let node = tree.named(&name);
         assert_eq!(node.is_some(), link, "{link}");
-        assert_eq!(screen.out.fill_link_shown, link, "{link}");
         // The picture's name is shown either way.
         let picture = picture_name(&screen.strings, screen.user.background_picture);
         assert!(showing(&tree, &picture).is_some(), "{link}");
@@ -786,11 +793,7 @@ fn the_thumbnail_is_no_control() {
     let before = screen.user;
     let (outs, tree) = screen.click(picture.rect.center());
     assert!(
-        outs.iter().all(|out| *out
-            == SettingsOutput {
-                fill_link_shown: true,
-                ..SettingsOutput::default()
-            }),
+        outs.iter().all(|out| *out == SettingsOutput::default()),
         "{outs:?}"
     );
     assert_eq!(screen.user, before);
@@ -1000,6 +1003,44 @@ fn face_lost_rects(tree: &Tree, strings: &Strings) -> Vec<(String, Rect)> {
         rects.push((name.clone(), rect_of(tree, &name)));
     }
     rects
+}
+
+/// A list width at which the 가릴 화면 header wraps in both languages.
+const NARROW: f32 = 80.0;
+
+/// The gap under 화면 전체를 가리기 is as tall as the block drawn in it:
+/// 마지막 화면에서 멈추기 starts where the 이미지 row ends, or the picture
+/// line under it; in both languages, at the window's width and at one where
+/// the block's header wraps.
+#[test]
+fn the_fill_block_fills_its_gap_exactly() {
+    for locale in [Locale::En, Locale::Ko] {
+        for width in [size::WINDOW_WIDTH, NARROW] {
+            for fill in [WholeFrameFill::Solid, WholeFrameFill::Image] {
+                let mut screen = Screen::new(locale, covering(fill));
+                let tree = screen.pass_within(width);
+                let image = rect_of(&tree, &screen.label(FILL[1].label_id));
+                let freeze = rect_of(&tree, &screen.label("settings-face-lost-freeze"));
+                let line = if fill == WholeFrameFill::Image {
+                    2.0 * size::ROW_MIN
+                } else {
+                    0.0
+                };
+                let context = format!("{locale:?} {width} {fill:?}: {image:?} {freeze:?}");
+                assert!(
+                    (freeze.top() - (image.bottom() + line)).abs() < 0.01,
+                    "{context}"
+                );
+                let header = screen.label(FILL_ID);
+                let painted = crate::window::test_support::painted_texts(&tree, &header);
+                let [galley] = &painted[..] else {
+                    panic!("{header} not painted once: {context}");
+                };
+                let wraps = galley.galley.rows.len() > 1;
+                assert_eq!(wraps, width == NARROW, "{context}");
+            }
+        }
+    }
 }
 
 #[test]
