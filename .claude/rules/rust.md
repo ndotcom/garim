@@ -19,6 +19,8 @@ paths:
   allocation-free.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
+  and one matte thread, started with the loop and fed by the inference
+  thread through such a mailbox only while 배경 is not 그대로 (ADR-0028),
   connected by bounded channels; drop frames rather than queue them. A
   one-slot mailbox in which the newest frame replaces a waiting one is
   such a bounded hand-off.
