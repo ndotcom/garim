@@ -28,7 +28,7 @@ struct Pipeline {
 
 impl Pipeline {
     fn new(camera: &FrameBuffer) -> Pipeline {
-        Pipeline::with_style(camera, CoverStyle::WholeFace)
+        Pipeline::with_style(camera, CoverStyle::Mosaic)
     }
 
     fn with_style(camera: &FrameBuffer, style: CoverStyle) -> Pipeline {
@@ -85,8 +85,8 @@ fn output_positions(output: &OutputFrame<'_>) -> impl Iterator<Item = (usize, us
 }
 
 #[test]
-fn frame_cover_follows_cover_policy_when_model_returns_nothing() {
-    follows_cover_policy_when_model_returns_nothing(CoverStyle::WholeFace);
+fn mosaic_follows_cover_policy_when_model_returns_nothing() {
+    follows_cover_policy_when_model_returns_nothing(CoverStyle::Mosaic);
 }
 
 /// ADR-0015's "model returns nothing" for 마스크: no artwork is drawn and
@@ -119,7 +119,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
         assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
         assert_eq!(output.fallback(), None);
         let expected = draw(
-            &mut cover(camera.size(), settings(CoverStyle::WholeFace)),
+            &mut cover(camera.size(), settings(style)),
             &camera,
             PolicyOutput::FaceNotFound(setting),
             &[],
@@ -161,7 +161,7 @@ fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
     });
     let mut pipeline = Pipeline::new(camera);
     let artwork = artwork_with_picture(&picture, camera.size());
-    pipeline.cover = cover_with(camera.size(), settings(CoverStyle::WholeFace), artwork);
+    pipeline.cover = cover_with(camera.size(), settings(CoverStyle::Mosaic), artwork);
     pipeline
 }
 
@@ -225,8 +225,8 @@ fn detected_face() -> FaceTrack {
 }
 
 #[test]
-fn frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
-    sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::WholeFace);
+fn mosaic_sends_neutral_frame_when_model_errors_or_times_out() {
+    sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::Mosaic);
 }
 
 /// ADR-0015's "model errors or times out" for 마스크, after a frame that
@@ -274,11 +274,23 @@ fn sends_neutral_frame_when_model_errors_or_times_out(style: CoverStyle) {
     }
 }
 
+/// The region held for [`detected_face`]'s box (16, 10, 10, 12) under
+/// `Generous`: the box's margin region (13, 6, 16, 20) doubled about its
+/// centre, (5, -4, 32, 40), clipped to the 64x36 frame.
+const HELD_REGION: garim_core::PixelRect = garim_core::PixelRect {
+    x: 5,
+    y: 0,
+    width: 32,
+    height: 36,
+};
+
 /// Frame 0 has a detected face; frame 1, 33 ms later, the model finds
-/// nothing. The policy holds the cover, and no camera pixel of the face's
-/// box reaches the output.
+/// nothing. The policy holds the cover: no camera pixel of the face's box
+/// reaches the output, and the whole held region is, byte for byte, what a
+/// plain 모자이크 cover draws over that enlarged region of the same camera
+/// picture (not the region of the box, not a blur, not a grey).
 #[test]
-fn frame_cover_holds_the_cover_when_model_returns_nothing_after_a_face() {
+fn mosaic_holds_the_cover_when_model_returns_nothing_after_a_face() {
     let camera = pattern(size(64, 36));
     let face = [detected_face()];
     let mut pipeline = Pipeline::new(&camera);
@@ -290,8 +302,13 @@ fn frame_cover_holds_the_cover_when_model_returns_nothing_after_a_face() {
     assert_eq!(output.policy(), PolicyOutput::Holding);
     for (x, y) in positions(face[0].rect()) {
         let got = output_pixel(&output, x as usize, y as usize);
-        assert_eq!(got, COLOUR_PIXEL, "({x}, {y})");
         assert_ne!(got, opaque(pixel(&camera, x, y)), "({x}, {y})");
+    }
+    let mut mosaic = cover(camera.size(), settings(CoverStyle::Mosaic));
+    let expected = draw(&mut mosaic, &camera, PolicyOutput::Covered, &[HELD_REGION]);
+    for (x, y) in positions(HELD_REGION) {
+        let got = output_pixel(&output, x as usize, y as usize);
+        assert_eq!(got, pixel(&expected, x, y), "({x}, {y})");
     }
 }
 
@@ -380,7 +397,7 @@ fn compose_sends_neutral_when_the_cover_fails_midway() {
     let camera = pattern(size(32, 18));
     let plan = plan(&camera, PolicyOutput::Covered, &[rect(2, 2, 8, 8)]);
     let compose_with = |fails: bool, slot: &mut FrameBuffer| {
-        let inner = cover(camera.size(), settings(CoverStyle::WholeFace));
+        let inner = cover(camera.size(), settings(CoverStyle::Mosaic));
         let mut failing = FailsAfterDrawing { inner, fails };
         let output = compose(
             frame(&camera),
@@ -415,7 +432,7 @@ fn compose_sends_neutral_for_a_frame_of_another_size() {
     let camera = pattern(size(32, 18));
     let mut slot = uniform(camera.size(), [0; 4]);
     let plan = plan(&camera, PolicyOutput::Covered, &[rect(2, 2, 8, 8)]);
-    let mut other = cover(size(64, 36), settings(CoverStyle::WholeFace));
+    let mut other = cover(size(64, 36), settings(CoverStyle::Mosaic));
     let output = compose(
         frame(&camera),
         &plan,
@@ -439,10 +456,10 @@ const SOLID: PolicyOutput =
     PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
 
 impl Pipeline {
-    /// 얼굴 전체 with the frame kept for 마지막 화면에서 멈추기.
+    /// 모자이크 with the frame kept for 마지막 화면에서 멈추기.
     fn freezing(camera: &FrameBuffer) -> Pipeline {
         let mut pipeline = Pipeline::new(camera);
-        pipeline.cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+        pipeline.cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
         pipeline
     }
 }

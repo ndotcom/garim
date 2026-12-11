@@ -268,9 +268,9 @@ fn a_changed_landmark_model_ends_in_the_decided_output_under_the_style_only() {
     assert_eq!(status.inference, InferenceState::Running);
     // Under the other styles the loop covers as without landmarks, after
     // the failed build was observed above.
-    let mut whole_face = mask_hold_settings();
-    whole_face.render.style = garim_core::CoverStyle::WholeFace;
-    for (n, settings) in [(6, whole_face), (7, settings(FaceLostSetting::StrongBlur))] {
+    let mut mosaic = mask_hold_settings();
+    mosaic.render.style = garim_core::CoverStyle::Mosaic;
+    for (n, settings) in [(6, mosaic), (7, settings(FaceLostSetting::StrongBlur))] {
         harness.pipeline().set_settings(settings);
         let sent = harness.send(n, 100 * u64::from(n));
         assert!(covered(&sent, n), "frame {n}: {sent:?}");

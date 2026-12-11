@@ -331,9 +331,4 @@ pub fn every_policy() -> [PolicyOutput; 8] {
     ]
 }
 
-pub const EVERY_STYLE: [CoverStyle; 4] = [
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Mask,
-    CoverStyle::Emoji,
-];
+pub const EVERY_STYLE: [CoverStyle; 3] = [CoverStyle::Mosaic, CoverStyle::Mask, CoverStyle::Emoji];
