@@ -696,7 +696,9 @@ where
         let Some(held) = self.held else {
             return false;
         };
-        // A frame sent again is composed with no matte: none is kept for it.
+        // A frame sent again is not composed: the copy is not needed for
+        // this attempt to send or after it, and is cleared so that no matte
+        // outlives the frame it was for.
         self.drop_matte();
         // May open a new feed, which owes the neutral frame and leaves the
         // transport nothing to send again.
@@ -2888,5 +2890,23 @@ mod tests {
         output.send_pair(&rig.context, &next);
         assert_eq!(rig.last_offered(), Some((stamp_of(&n).sequence(), 77)));
         assert!(rig.status().matte_available);
+    }
+
+    /// With the effect off a matte stored for the pair's own frame is not
+    /// offered, and the output does not even ask for the store's lock.
+    #[test]
+    fn the_output_takes_no_matte_and_no_store_lock_with_the_effect_off() {
+        let mut rig = MatteRig::new(BackgroundEffect::None);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let pair = rig.pair(0, PolicyOutput::Covered);
+        rig.put(stamp_of(&pair), 200);
+        let store = &context.shared.background.store;
+        let locks = store.locks();
+        output.send_pair(&context, &pair);
+        assert!(!lock(&rig.offered).is_empty(), "premise: composed");
+        assert_eq!(rig.last_offered(), None);
+        assert_eq!(store.locks(), locks, "the store's lock");
+        assert!(!rig.status().matte_available);
     }
 }

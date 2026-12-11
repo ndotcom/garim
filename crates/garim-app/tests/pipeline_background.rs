@@ -52,13 +52,35 @@ fn step(harness: &mut Harness, n: u32) -> Sent {
     harness.next_composed()
 }
 
-/// The frame drawn as having no matte: under the picture the picture
-/// alone; under the blur the whole frame blurred with face A covered.
+/// The frame drawn as having no matte, under the cover policy's own
+/// decision (`Covered` or `Holding`: a fault of the background model never
+/// changes it): under the picture the picture alone; under the blur the
+/// whole frame blurred with face A covered. The policy is what tells the
+/// picture alone from a whole-frame cover of the same picture, and the
+/// blur from a solid frame.
 fn no_matte_output(sent: &Sent, n: u32, background: BackgroundEffect) -> bool {
-    match background {
-        BackgroundEffect::Picture => picture_alone(sent, PICTURE_PIXEL),
-        _ => whole_blur(sent, n) && face_covered(sent),
-    }
+    let covering = matches!(sent.policy, PolicyOutput::Covered | PolicyOutput::Holding);
+    covering
+        && match background {
+            BackgroundEffect::Picture => picture_alone(sent, PICTURE_PIXEL),
+            _ => whole_blur(sent, n) && face_covered(sent) && !one_colour_beside_the_cover(sent),
+        }
+}
+
+/// Whether every pixel of `sent` that is not the cover's colour is one and
+/// the same colour: a solid frame with the cover over it. A blur of the
+/// camera's checkerboard, whose first pixel carries the frame number, is
+/// not one colour.
+fn one_colour_beside_the_cover(sent: &Sent) -> bool {
+    let cover = [COLOUR.blue, COLOUR.green, COLOUR.red, 0xFF];
+    let mut rest = sent
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p != cover);
+    let first = rest.next();
+    rest.all(|p| Some(p) == first)
 }
 
 /// Whether face A is covered as the harness's cover style draws it (the
@@ -164,16 +186,18 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
     assert_eq!(harness.segmenter.builds(), 1);
 }
 
-/// A segmenter that errors (`Retry`, each counted) and one that does not
-/// answer: every frame after start-up is drawn as having no matte, under
-/// both effects; never neutral. Three errors close the stage; a held run
-/// reads not answering once the bound has passed.
+/// A segmenter that answers and then errors (`Retry`, each counted), and
+/// one that does not answer: never a neutral frame, under both effects.
+/// The errors keep the segmenter and the stage running until the third
+/// closes it; from then on every frame is drawn as having no matte. A held
+/// run reads not answering once the bound has passed, every frame after
+/// start-up drawn as having no matte.
 #[test]
 fn background_draws_no_matte_output_when_model_errors_or_times_out() {
     for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
         let mut harness = Setup {
             segment: script(|n| {
-                if n >= 2 {
+                if n >= 5 {
                     SegmentStep::Fail(SEGMENT_RETRY)
                 } else {
                     SegmentStep::Probabilities(1.0)
@@ -183,9 +207,11 @@ fn background_draws_no_matte_output_when_model_errors_or_times_out() {
         }
         .start();
         assert!(is_neutral(&harness.next()));
-        let next = no_matte_until(&mut harness, 1, background, BackgroundState::CannotRun);
-        let sent = step(&mut harness, next);
-        assert!(no_matte_output(&sent, next, background));
+        let next = closed_after_three_retries(&mut harness, background);
+        for n in next..next + 3 {
+            let sent = step(&mut harness, n);
+            assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
+        }
         assert!(!harness.status_now().matte_available);
 
         let mut harness = Setup {
@@ -207,6 +233,46 @@ fn background_draws_no_matte_output_when_model_errors_or_times_out() {
         assert!(status.background_waiting);
         harness.finish();
     }
+}
+
+/// Under a segmenter built at frame 1 that answers frames 2 to 4 and fails
+/// `Retry` from frame 5 on: steps frames, none neutral, until the status
+/// reads "cannot run"; returns the next frame number. It reads "running"
+/// once the answers were read, stays so after the first failure was read
+/// (the segmenter is kept), and reads "cannot run" only at the third.
+///
+/// A failure unread holds the next input back, so the segmenter's call
+/// count tells which failures were read: runs 2 to 4 are calls 1 to 3, the
+/// failing runs calls 4, 5 and 6, and a fifth call means the first failure
+/// was read.
+fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffect) -> u32 {
+    assert!(!is_neutral(&step(harness, 1)));
+    harness.segmenter.wait_alive(1);
+    for n in 2..=4 {
+        assert!(!is_neutral(&step(harness, n)), "{n}");
+        harness.segmenter.wait_frame(n);
+    }
+    // Run 4 began only after runs 2 and 3 had answered, and before frame 5.
+    assert!(!is_neutral(&step(harness, 5)));
+    assert_eq!(harness.status_now().background, BackgroundState::Running);
+    harness.segmenter.wait_frame(5);
+    let mut running_after_a_failure = false;
+    for n in 6..46 {
+        let sent = step(harness, n);
+        assert!(!is_neutral(&sent), "{background:?} {n}");
+        let (state, calls) = (harness.status_now().background, harness.segmenter.calls());
+        if state == BackgroundState::CannotRun {
+            assert_eq!(calls, 6, "closed at the third failure");
+            assert!(
+                running_after_a_failure,
+                "never seen running after a failure"
+            );
+            return n + 1;
+        }
+        assert_eq!(state, BackgroundState::Running, "{background:?} {n}");
+        running_after_a_failure |= calls >= 5;
+    }
+    panic!("the background never read cannot run");
 }
 
 /// Under the plain effect the segmenter is never built nor run, and after
@@ -478,9 +544,12 @@ fn a_hung_run_that_returns_reopens_the_stage() {
 
 /// The switch-off edge drops the segmenter: after runs, right after a run
 /// that failed and whose failure nobody read, and, for a run held across
-/// the edge, as soon as that run returns.
+/// the edge, as soon as that run returns. That the edge leaves no picture
+/// in the inference thread's box or the waiting box is pinned by the unit
+/// tests `the_edge_zeroes_an_own_box_that_holds_an_untaken_older_picture`
+/// and `a_discarded_input_is_zeroed_in_the_section_that_discards_it`.
 #[test]
-fn a_switch_off_drops_the_segmenter_and_leaves_no_picture() {
+fn a_switch_off_drops_the_segmenter() {
     let mut harness = Setup {
         segment: script(|n| match n {
             7 => SegmentStep::Fail(SEGMENT_RETRY),

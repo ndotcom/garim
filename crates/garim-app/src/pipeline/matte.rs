@@ -30,7 +30,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
@@ -440,6 +440,11 @@ pub(super) struct MatteStore {
     /// Moved by every [`MatteStore::clear`], under the slots' lock: a matte
     /// run on an input taken before a clear is refused.
     count: AtomicU64,
+    /// How many times the slots' lock was asked for, for the tests that the
+    /// effect off takes no lock. Kept in every build (one relaxed add a
+    /// lock): the crate's log-line scan measures only whole items marked
+    /// for tests.
+    locks: AtomicU64,
 }
 
 impl MatteStore {
@@ -450,9 +455,22 @@ impl MatteStore {
         let store = MatteStore {
             slots: Mutex::new([matte()?, matte()?, matte()?, matte()?]),
             count: AtomicU64::new(0),
+            locks: AtomicU64::new(0),
         };
         drop(super::lock(&store.slots));
         Some(store)
+    }
+
+    /// Asks for the slots' lock, counting the request.
+    fn slots(&self) -> LockResult<MutexGuard<'_, [Matte; 4]>> {
+        self.locks.fetch_add(1, Ordering::Relaxed);
+        self.slots.lock()
+    }
+
+    /// How many times the slots' lock was asked for since construction.
+    #[cfg(test)]
+    pub(super) fn locks(&self) -> u64 {
+        self.locks.load(Ordering::Relaxed)
     }
 
     /// The count, to be handed back to [`MatteStore::put`].
@@ -470,7 +488,7 @@ impl MatteStore {
         let Some(stamp) = matte.stamp() else {
             return false;
         };
-        let Ok(mut slots) = self.slots.lock() else {
+        let Ok(mut slots) = self.slots() else {
             return false;
         };
         if self.count.load(Ordering::Acquire) != count {
@@ -497,7 +515,7 @@ impl MatteStore {
     /// unstamped copy is all zero by construction, so clearing it is a
     /// check, not a write).
     pub(super) fn copy_for(&self, frame: FrameStamp, out: &mut Matte) -> bool {
-        let found = self.slots.lock().is_ok_and(|slots| {
+        let found = self.slots().is_ok_and(|slots| {
             slots
                 .iter()
                 .filter(|slot| slot.usable_for(frame))
@@ -513,7 +531,7 @@ impl MatteStore {
     /// Clears every slot and moves the count; a poisoned lock is cleared
     /// through its inner value. Never fails.
     pub(super) fn clear(&self) {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self.slots().unwrap_or_else(PoisonError::into_inner);
         self.count.fetch_add(1, Ordering::AcqRel);
         slots.iter_mut().for_each(Matte::clear);
     }
@@ -701,8 +719,8 @@ pub(super) fn spawn_matte<S: Segment + 'static>(
 ) -> Result<JoinHandle<()>, StageError> {
     super::spawn("garim-matte", move || {
         let _done = MatteDone(&link);
-        // The inference thread's class: the matte is part of each frame's
-        // plan, made beside detection.
+        // The inference thread's class: the matte is made beside detection,
+        // for the output thread to compose the same frame with.
         let raised = platform::raise_loop_thread(LoopThread::Inference);
         tracing::debug!(?raised, "matte thread raised");
         drop(run(&link, make, buffers));

@@ -217,10 +217,9 @@ struct SegmentStage {
     closed: Closed,
     /// A `Restart`'s wait: the failed input's capture time.
     wait_from: Option<CaptureTime>,
-    /// "A segmenter is held", from the reports read.
-    held: bool,
     /// A success was read since the stretch began (the later of: the
-    /// switch-on, `held` becoming false, a reopen, a new generation).
+    /// switch-on, a failure that lost the segmenter, a reopen, a new
+    /// generation).
     ran: bool,
     /// The effect was on at the last frame that ran this stage; false at
     /// every loop start.
@@ -264,7 +263,6 @@ impl SegmentStage {
             failures: Failures::default(),
             closed: Closed::Open,
             wait_from: None,
-            held: false,
             ran: false,
             was_on: false,
             switched_on: None,
@@ -367,7 +365,7 @@ impl SegmentStage {
             desk.discard();
             if self.closed == Closed::ByRule {
                 desk.drop_all();
-                (self.held, self.ran) = (false, false);
+                self.ran = false;
             }
         }
         let posted = filled
@@ -403,7 +401,6 @@ impl SegmentStage {
     fn apply(&mut self, report: Report) {
         if let Some(built) = report.built {
             self.failures.built(built.time());
-            self.held = true;
         }
         for _ in 0..report.successes.min(u32::from(STABLE_FRAMES)) {
             self.failures.good_frame();
@@ -421,7 +418,7 @@ impl SegmentStage {
     /// `GIVE_UP_AFTER` too; a `Restart` starts the wait.
     fn apply_failure(&mut self, failure: Failure, count: bool) {
         if failure.kind != FailureKind::Retry {
-            (self.held, self.ran) = (false, false);
+            self.ran = false;
         }
         let at = failure.stamp.time();
         match failure.kind {
@@ -497,7 +494,7 @@ impl SegmentStage {
         link.mailbox.section(|desk| desk.switch_off());
         link.store.clear();
         (self.closed, self.wait_from, self.failures.count) = (Closed::Open, None, 0);
-        (self.held, self.ran, self.was_on) = (false, false, false);
+        (self.ran, self.was_on) = (false, false);
         self.reported = BackgroundState::Off;
     }
 }
@@ -508,7 +505,6 @@ impl std::fmt::Debug for SegmentStage {
         f.debug_struct("SegmentStage")
             .field("reported", &self.reported)
             .field("was_on", &self.was_on)
-            .field("held", &self.held)
             .finish_non_exhaustive()
     }
 }
@@ -3170,7 +3166,8 @@ mod tests {
             p.off();
             assert_eq!(p.on(2, 100), Background::Starting, "{outcome:?}");
             assert_eq!(p.stage.closed, Closed::Open, "{outcome:?}");
-            assert!(!p.stage.held && !p.stage.ran, "{outcome:?}");
+            assert!(!p.stage.ran, "{outcome:?}");
+            assert_eq!(p.stage.failures, Failures::default(), "{outcome:?}");
         }
     }
 
@@ -3190,7 +3187,6 @@ mod tests {
         assert_eq!(p.count(), 1, "counted once");
         p.finish(Outcome::Built);
         assert_eq!(p.on(5, 1600), Background::Starting, "reopened");
-        assert!(!p.stage.held, "a late build is not applied");
         // The reopening frame was not filled (the stage was not open when
         // the frame began); the next one posts.
         p.on(6, 1700);
@@ -3375,7 +3371,7 @@ mod tests {
             p.finish(outcome);
             assert_eq!(p.on(next, next), Background::CannotRun, "{outcome:?}");
             assert_eq!(p.stage.failures, before, "{outcome:?}");
-            assert!(!p.stage.ran && !p.stage.held, "{outcome:?}");
+            assert!(!p.stage.ran, "{outcome:?}");
         }
     }
 
@@ -3394,8 +3390,13 @@ mod tests {
         p.finish(Outcome::Failed(failure_of(Recovery::WaitForDevice)));
         assert_ne!(p.on(3, 200), Background::WaitingToRetry);
         assert_eq!(p.count(), 1);
-        assert!(p.stage.held, "the segmenter kept");
-        assert_eq!(p.take(), p.stamp(1, 3, 200));
+        // The segmenter is kept: no drop comes before the next input.
+        let next = p.next();
+        let expected = p.stamp(1, 3, 200);
+        assert!(
+            matches!(next, Some(Next::Input { stamp, .. }) if stamp == expected),
+            "{next:?}"
+        );
     }
 
     /// Closed by the rule, or waiting after a `Restart`, the stage fills no
@@ -3416,7 +3417,8 @@ mod tests {
     }
 
     /// With the effect on, a frame's one section; at the edge one more;
-    /// with the effect off after it, none at all.
+    /// with the effect off after it, none at all, and the store's lock is
+    /// not asked for either.
     #[test]
     fn the_effect_off_takes_no_lock_after_the_edge() {
         let mut bench = Bench::new();
@@ -3429,13 +3431,35 @@ mod tests {
         assert_eq!(on - before, 2, "one section a frame");
         bench.settings.render.background = BackgroundEffect::None;
         bench.deliver(66);
-        let edge = bench.context.shared.background.mailbox.sections();
+        let link = &bench.context.shared.background;
+        let (edge, store_locks) = (link.mailbox.sections(), link.store.locks());
         assert_eq!(edge - on, 1, "the edge");
         for k in 0..10 {
             bench.deliver(100 + 33 * k);
         }
         bench.error(StageError::capture(CaptureErrorKind::Timeout));
-        assert_eq!(bench.context.shared.background.mailbox.sections(), edge);
+        let link = &bench.context.shared.background;
+        assert_eq!(link.mailbox.sections(), edge);
+        assert_eq!(link.store.locks(), store_locks, "the store's lock");
+    }
+
+    /// The switch-off edge waits for no frame: a pass with a capture error
+    /// takes it, in one section, leaving no picture in either box.
+    #[test]
+    fn the_switch_off_is_taken_on_a_capture_error_pass() {
+        let mut bench = Bench::new();
+        bench.settings.render.background = BackgroundEffect::Blur;
+        bench.deliver(0);
+        let link = &bench.context.shared.background;
+        assert!(!link.mailbox.waiting_is_empty_and_zero(), "premise: posted");
+        let before = link.mailbox.sections();
+        bench.settings.render.background = BackgroundEffect::None;
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        let link = &bench.context.shared.background;
+        assert_eq!(link.mailbox.sections() - before, 1, "the edge's section");
+        assert!(zero(&bench.stages.segment.own));
+        assert!(link.mailbox.waiting_is_empty_and_zero());
+        assert_eq!(bench.stages.segment.reported, Background::Off);
     }
 
     /// A new capture generation with the effect off since the loop's start
@@ -3557,6 +3581,31 @@ mod tests {
         assert!(!p.link.store.copy_for(n, &mut out));
         assert_eq!(out.stamp(), None);
         assert!(out.alpha().iter().all(|&a| a == 0));
+    }
+
+    /// A frame that is both a new capture generation and the switch-off
+    /// edge, taken as `Stages::plan` takes it (the generation first, then
+    /// the edge): the matte thread is told to drop everything once, and the
+    /// generation's `forget` goes with that drop; the store keeps nothing
+    /// and no box holds a picture.
+    #[test]
+    fn a_new_generation_on_the_switch_off_frame_drops_all_and_forgets_nothing_more() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.on(2, 33);
+        assert!(!zero(&p.stage.own), "premise: the older picture came back");
+        assert!(!p.link.mailbox.waiting_is_empty_and_zero(), "premise");
+        let old = p.stamp(1, 2, 33);
+        assert!(p.link.store.put(&matte_for(old), p.link.store.count()));
+        p.stage.generation_seen(&p.link, p.stamp(2, 1, 66), WAIT);
+        p.off();
+        assert_eq!(p.next(), Some(Next::DropAll));
+        assert_eq!(p.next(), None, "no forget after the drop");
+        let mut out = empty_matte();
+        assert!(!p.link.store.copy_for(old, &mut out));
+        assert!(zero(&p.stage.own) && zero(&p.matte_own));
+        assert!(p.link.mailbox.waiting_is_empty_and_zero());
+        assert_eq!(p.stage.reported, Background::Off);
     }
 
     /// The box a newer post handed back holds a picture the matte thread

@@ -483,6 +483,71 @@ fn the_loop_allocates_nothing_per_frame_with_the_background_on() {
     assert_eq!(matte, 0, "allocations on the matte thread");
 }
 
+/// The segmenter fails `Retry` on frames 8 and 12, inside the counted
+/// window, and answers every other frame: the stage stays open and reads
+/// "running" on every counted frame (no status change, so no log line),
+/// and nothing is allocated per frame on the inference, output or matte
+/// thread.
+///
+/// A failure unread holds the next input back, and the input waiting when
+/// it was written is discarded, so after a failing frame the test does not
+/// wait for the next frames' runs: it waits again only once the
+/// segmenter's call count shows a run after the failure (the failure was
+/// read). The window ends at the first frame from `LAST` on whose run it
+/// waited after the second failure was read.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_segmenter_fails_and_recovers() {
+    let failing = |n: u32| n == 8 || n == 12;
+    let mut harness = Setup {
+        segment: script(move |n| {
+            if failing(n) {
+                SegmentStep::Fail(SEGMENT_RETRY)
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..with_background(BackgroundEffect::Blur)
+    }
+    .start();
+    harness.next();
+    // The calls when a failing run was entered, until a later run is.
+    let mut unread: Option<u64> = None;
+    let mut last = None;
+    for n in 1..48 {
+        harness.deliver(n, 100 * u64::from(n));
+        let waits = n >= 2 && unread.is_none();
+        assert!(
+            !failing(n) || waits,
+            "frame {n}: the failure before is unread"
+        );
+        if waits {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        let calls = harness.segmenter.calls();
+        if failing(n) {
+            unread = Some(calls);
+        } else if unread.is_some_and(|at| calls > at) {
+            unread = None;
+        }
+        if n >= WARM {
+            let status = harness.status_now();
+            assert_eq!(status.background, BackgroundState::Running, "{n}");
+            assert!(!status.background_waiting, "{n}");
+        }
+        // From `LAST` on, past frame 12: a wait means its failure was read.
+        if n >= LAST && waits {
+            last = Some(n);
+            break;
+        }
+    }
+    let last = last.expect("the second failure was never read");
+    assert_eq!(harness.segmenter.builds(), 1);
+    assert_no_allocation_up_to(&harness, last);
+    let matte = harness.segmenter.reading(last) - harness.segmenter.reading(WARM);
+    assert_eq!(matte, 0, "allocations on the matte thread");
+}
+
 /// The picture background with a segmenter that stops answering at frame
 /// 2: frames 100 ms apart, so the counted window crosses the bound from
 /// starting into not answering. The matte thread is blocked; the inference
