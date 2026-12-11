@@ -74,8 +74,10 @@ password; it has signed nothing yet, so it is unproven until used.
 made. The draft has generated notes and no file. The run signs nothing.
 
 - The signed, notarised and stapled disk image and the update file are
-  made on the maintainer's Mac by `platform/macos/scripts/release.sh`, from
-  the run's unsigned image and licence page (`platform/macos/README.md`,
+  made on the maintainer's Mac by `platform/macos/scripts/release.sh`. It
+  builds the host and assembles the bundle itself from the checkout at
+  the tag, and takes one thing from the tag's run, the licence page; it
+  never reads the run's unsigned image (`platform/macos/README.md`,
   "Release (maintainer's Mac)").
 - A signed run leaves four files in `--out`:
   - `Garim-<x.y.z>-macos-arm64.dmg`
@@ -94,12 +96,21 @@ made. The draft has generated notes and no file. The run signs nothing.
   checksum file: a platform's file is attached where it is made, with a
   checksum written by the tool that made it (ADR-0003, amendment of
   2026-12-09).
-- A failed signed run leaves nothing of that run in `--out`. The
-  exception: a file there that is not the one the run built, or that the
-  run could not read or remove. The run names each such file, and the
-  next run is refused until it is deleted. Besides the existing ones, the
-  signed run refuses when:
-  - the app carries a quarantine attribute;
+- A run that fails while it hands its files over to `--out`, or is ended
+  by a signal then, leaves nothing of that run there; this holds for the
+  unsigned forms too. (A run that fails earlier has put nothing there.)
+  The exception: a file there that is not the one the run built, or that
+  the run could not read or remove. The run names each such file, and the
+  next run is refused until it is deleted. Besides the existing ones, a
+  run refuses when:
+  - any file of the bundle carries `com.apple.quarantine` or
+    `com.apple.metadata:kMDItemWhereFroms` (the bundle check, in every
+    form: `check-bundle: attributes: <path> carries <name>`; a value is
+    never read or printed). `sign.sh` embeds the two provisioning
+    profiles without their extended attributes, so files downloaded with
+    a browser do not bring these in;
+  - the app carries a quarantine attribute (no update file is made from
+    it), or the unpacked update file holds anything but `Garim.app`;
   - the developer team entry in the app is not the signing identity's
     team;
   - the update file's app or the image's app does not satisfy the update
