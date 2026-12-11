@@ -255,6 +255,43 @@ When 배경 is 이미지, the right end of its label row shows "이미지 바꾸
 which opens the background picker (4.4). The first time, the first default
 image is used at once; after that the last choice is reused.
 
+The 배경 row as first built (ADR-0028; entered by the coordinator on
+2026-12-12 from the UI lane's closed design; wording to be reviewed by
+the maintainer). A choice is stored and reaches the running loop at once.
+이미지 draws the installation's whole-frame picture, or the solid cover
+colour when there is none; "이미지 바꾸기" comes with the picker's slice.
+
+Once at each start, before the window shows, Garim reads the background
+model's file and compares its hash (ADR-0019); a missing or changed file
+is not an error of the start. When the file is missing or changed, and in
+a start without an installation:
+
+- 흐림 and 이미지 cannot be chosen: a click does nothing, the arrow keys
+  step over them (so a stored 이미지 can still reach 그대로 by keys), and
+  assistive technology hears them as disabled. GTK, Qt and Chromium skip
+  a disabled radio in the same way.
+- A stored 흐림 or 이미지 stays chosen and in force; the strip's "cannot
+  run" note says what is sent. The user can leave it for 그대로 and cannot
+  return until the installation is repaired.
+- A refused segment that is not chosen is dimmed (the disabled text
+  colour). One that is chosen keeps its selection fill with the muted
+  text colour, as libadwaita's flat buttons dim a checked one less: it
+  names the effect still in force. In the dark theme that muted text
+  differs little from an ordinary chosen segment's; there the refusal
+  reads from the dimmed neighbours and the sentence.
+- The reason stands at the right end of the 배경 label row, on one line,
+  never wrapped, using the row's remaining width, so no height changes:
+  "설치 파일에 문제가 있어요. 다시 설치해 주세요" / "Installation problem.
+  Install Garim again." The window has no tooltips and gains none for
+  this. Each disabled segment's accessible description is the fuller
+  sentence: "배경 효과에 필요한 파일이 없거나 손상됐어요. Garim을 다시
+  설치해 주세요" / "A file the background effect needs is missing or
+  damaged. Install Garim again."
+
+Stated limits: the check is made at start only; with the model
+unavailable and 그대로 chosen the only way back is installing again, and
+the row offers no repair action.
+
 The window in each state (the controls stay usable in all of them):
 
 | State | Badge on the preview | Preview area |
@@ -327,8 +364,12 @@ clears it at once.
 The sentences avoid "나가고 있어요" / "going out", the bare-face line's
 words. Stated limits: the "cannot run" note can trail the stage's closing
 by up to the matte's bound; each note stays one second after its
-condition ends. Until the 배경 row exists the effect is reachable only by
-a hand-edited settings file (`docs/release.md`, "Before a tag").
+condition ends; for that second, under 이미지, the strip can still say
+"only the background image" while frames with the person go out. A change
+of the stored effect clears a note at once, and a new loop starts without
+the previous loop's note. Until the 배경 row exists the effect is
+reachable only by a hand-edited settings file (`docs/release.md`, "Before
+a tag").
 
 Reopening the camera of a running loop (entered on the maintainer's word
 of 2026-12-02 to proceed; wording to be reviewed by them):
