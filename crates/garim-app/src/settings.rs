@@ -92,7 +92,7 @@ use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
 use garim_core::{CoverMargin, CoverStyle, FaceLostSetting, WholeFrameFill};
-use garim_render::{Bgr, EmojiChoice, MosaicSize, RenderSettings};
+use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
 use crate::i18n::LanguageChoice;
@@ -183,6 +183,7 @@ impl UserSettings {
                 // other, so no other style builds a landmarker or keeps the
                 // frame-sized buffer a stand needs.
                 mask_hold: self.style == CoverStyle::Mask,
+                background: BackgroundEffect::None,
             },
         }
     }

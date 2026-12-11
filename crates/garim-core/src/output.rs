@@ -243,7 +243,9 @@ impl<'a> CoverInput<'a> {
     ///
     /// A requirement on the cover, which `compose` cannot check: a cover
     /// that gets `None` for a `Mask` region must blur that region (and call
-    /// [`CoverInput::blurred_instead_of_mask`]); it never draws a mask
+    /// [`CoverInput::blurred_instead_of_mask`]), except in a frame drawn with
+    /// no camera pixel (이미지 with no matte, ADR-0028), where nothing is
+    /// drawn over the picture; it never draws a mask
     /// there from a pose it kept or made up.
     pub fn mask_pose(&self, slot: Slot) -> Option<FacePose> {
         let this_frame = self.plan.stamp() == Some(self.frame.stamp());
@@ -319,10 +321,12 @@ pub trait Cover {
     ///
     /// Privacy obligation (ADR-0004): the camera picture is copied unchanged
     /// over the whole frame only under `NoPerson` and
-    /// `FaceNotFound(ShowAsIs)`. Under `Covered` and `Holding` it is copied
-    /// unchanged only outside the regions, and every pixel of every region
-    /// is drawn over; under `FaceNotFound(StrongBlur)` only blurred pixels
-    /// are written; under `FaceNotFound(WholeFrameCover(_))` no camera pixel
+    /// `FaceNotFound(ShowAsIs)` with no background effect; with one, its
+    /// composite instead (ADR-0028). Under `Covered` and `Holding` the
+    /// picture (the camera picture, or its composite) is copied unchanged
+    /// only outside the regions, and every pixel of every region is drawn
+    /// over; under `FaceNotFound(StrongBlur)` only blurred camera pixels are
+    /// written, over the background picture under 이미지; under `FaceNotFound(WholeFrameCover(_))` no camera pixel
     /// is written; under `FaceNotFound(Freeze)` the cover writes either a
     /// frame it drew earlier under that rule (a `Covered` frame in which
     /// every region was a detected face, of the same capture generation, at
@@ -334,7 +338,7 @@ pub trait Cover {
     /// Regions are drawn in the plan's order. Under the health-mask style
     /// (ADR-0004, amendment of 2026-12-05) each region carries a draw
     /// choice ([`CoverRegion::draw`]): a `Blur` region keeps no unchanged
-    /// camera pixel inside it and samples the camera picture only; a `Mask`
+    /// camera pixel inside it and samples that picture only; a `Mask`
     /// region gets the mask given for that slot, or is blurred; a mask is an
     /// opaque overlay drawn after every blur and writes no camera pixel
     /// back. A cover of another style draws its own cover over every pixel

@@ -286,3 +286,50 @@ fn golden_blur_then_mask_overlap() {
     ];
     hold_golden("blur_then_mask_overlap", &regions);
 }
+
+/// 배경 (ADR-0028) over the soft-edged synthetic matte
+/// (`hooks::soft_edge_matte`), `FACES` filled over the composite: 흐림 the
+/// person over the camera's strong blur, 이미지 over a synthetic picture.
+fn background_golden(name: &str, effect: garim_render::BackgroundEffect) {
+    let picture = cover_picture(240, 100, |x, y| {
+        [x as u8, (2 * y) as u8, (x + y) as u8 ^ 0x5A, 0xFF]
+    });
+    let camera = pattern(size(160, 90));
+    let artwork = artwork_with_picture(&picture, camera.size());
+    let settings = garim_render::RenderSettings {
+        background: effect,
+        ..settings(CoverStyle::WholeFace)
+    };
+    let mut cover = cover_with(camera.size(), settings, artwork);
+    let input = frame(&camera);
+    let mut matte = garim_render::hooks::soft_edge_matte();
+    matte.commit(input.stamp());
+    let regions: Vec<CoverRegion> = FACES.iter().copied().map(region).collect();
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &regions);
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    garim_core::test_support::run_cover_with_matte(
+        &mut cover,
+        input,
+        &plan,
+        Some(&matte),
+        out.frame_mut(),
+    )
+    .unwrap();
+    assert_golden(name, &out);
+}
+
+#[test]
+fn golden_background_blur() {
+    background_golden(
+        "background_blur_soft_edge_160x90",
+        garim_render::BackgroundEffect::Blur,
+    );
+}
+
+#[test]
+fn golden_background_image() {
+    background_golden(
+        "background_image_soft_edge_160x90",
+        garim_render::BackgroundEffect::Picture,
+    );
+}

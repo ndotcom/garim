@@ -34,7 +34,8 @@ use garim_core::{
     PixelRect, PolicyConfig, Recovery, RegionDraw, Slot, Stage, StageError,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MaskShape, MosaicSize, RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, EmojiChoice, FrameCover, MaskShape, MosaicSize,
+    RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
@@ -133,6 +134,7 @@ pub fn render(colour: Bgr) -> RenderSettings {
         emoji: EmojiChoice::default(),
         keep_covered: false,
         mask_hold: false,
+        background: BackgroundEffect::None,
     }
 }
 

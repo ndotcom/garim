@@ -696,6 +696,7 @@ fn pipeline_settings_follow_the_user_settings() {
             emoji: EmojiChoice::Panda,
             keep_covered: false,
             mask_hold: false,
+            background: BackgroundEffect::None,
         }
     );
     for (face_lost, fill, expected) in [

@@ -254,7 +254,7 @@ mod tests {
         CaptureTime, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PixelRect,
         PolicyOutput, WholeFrameFill,
     };
-    use garim_render::{Bgr, EmojiChoice, MosaicSize};
+    use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize};
 
     use super::*;
 
@@ -493,6 +493,7 @@ mod tests {
             emoji: EmojiChoice::Dog,
             keep_covered: false,
             mask_hold: false,
+            background: BackgroundEffect::None,
         }
     }
 }
