@@ -361,6 +361,10 @@ Before the swap, on the unpacked bundle: section 3 (b); its version
 EQUALS the manifest's; its minimum system version is at or below the
 running system's; it holds the running architecture.
 
+> **Changed on 2026-12-12** ("Amendment, 2026-12-12", below): R3, R4,
+> R6 and R7 are replaced, R2 gains a sentence and R5 a clause. There is
+> no roll-back after the hand-over. Read them there.
+
 **The swap and the restarts: what must hold** (the protocol is the
 design's; note, D3):
 
@@ -736,6 +740,189 @@ reviewed by the maintainer.)
    a bundle it downloaded being free of quarantine; remove or refuse is
    the protocol's design. The release script's own signed path, end to
    end, is first proved at a rehearsal tag.
+
+### Amendment, 2026-12-12: no roll-back after the hand-over; where the update is unpacked
+
+**Self-approved by the coordinator under the delegation of 2026-12-02;
+reported to the maintainer the same day, who may reverse it. Wording to
+be reviewed by them.** It changes decisions of section 7 that were the
+coordinator's own, not the maintainer's ten items.
+
+Why. The macOS lane planned the path from a checked update file to a
+running new version (three drafts, three red-team readings; the notes
+`macos-update-install-path-draft.md` and `-research.md` of 2026-12-12).
+The roll-back that R4 to R7 described was the source of the plan's
+worst failures: an old process that retakes the lock in the gap of the
+new version's restart moves the new bundle out and finds the old one
+already deleted, so no Garim is left; and a rolled-back start tries
+again in its next run, without end. Read at source, no updater whose
+tree was searched puts the old version back once the new one is in
+place: Sparkle logs "Error: Failed to relaunch bundle at %@"
+(`Sparkle/InstallerProgress/InstallerProgressAppController.m:409`) and
+its `Documentation/Installation.md:117` says "The target application is
+not ever relaunched on failure."; Squirrel.Mac logs "Could not launch
+application at %@: %@" and exits with success
+(`Squirrel/ShipIt-main.m:303`, `:308`); Tauri logs "failed to restart
+app" (`crates/tauri/src/process.rs:152`); the one Firefox file read
+(`toolkit/mozapps/update/updater/launchchild_osx.mm:183`) logs "Failed
+to run application" and does no more. Every restore they have is for a
+failed swap, which is kept here and tightened. (Commits: the research
+note, parts G2 and J.)
+
+What is lost, stated: after a hand-over that fails, no Garim runs until
+the user starts it, and it is then the new version; a release that
+cannot start stays broken until it is installed again by hand. Against
+the second stands a new step of the release ("The start before the
+signature", `docs/release.md`): the notarised bundle from the very zip
+that is about to be signed is started once and seen to process a frame.
+
+- **R2, added.** Before the first rename a reader's demand or the
+  user's opening of the window ends the install and is served; the
+  count of readers is read again, from its source, immediately before
+  the first rename; after the first rename nothing ends it. A person
+  outranks an unattended install. Precedent: Firefox cancels its
+  unattended restart when a window opens
+  (`toolkit/mozapps/update/UpdateService.sys.mjs:7640-7643`: "Window
+  opened. Cancelling"); Sparkle's silent updates are "installed after
+  the app terminates" (`documentation/gentle-reminders/index.md:22`);
+  Squirrel aborts when the app runs again
+  (`Squirrel/SQRLInstaller.m:369`). Sparkle and Squirrel wait for a
+  quit, which a tray app that lives for weeks cannot follow; Garim
+  follows Firefox's form.
+- **R3, replaced.** The update is unpacked, and the installed bundle
+  parked, in ONE fixed directory of Garim's own,
+  `~/Library/Caches/<bundle identifier>/update/` (`new/`, `old/`,
+  `refused/`), used only when it lies on the volume of
+  `/Applications/Garim.app`; on another volume Garim does not install
+  by itself and About says a newer version exists. Before any use the
+  directory and its parent must be real directories of the user (not
+  links), the update directory private to the user. Nothing is unpacked
+  until the old process is sealed and its wait has passed; the zip's
+  hash is taken again immediately before the unpack. The installed
+  bundle is renamed aside into `old/` and the new one renamed into
+  place; the new bundle is then CHECKED AGAIN IN PLACE (section 3 (b)'s
+  checks, and no regular file with more than one link); if the second
+  rename or that check fails, the new bundle is moved out and the old
+  one renamed back, and the same process runs on unsealed, not trying
+  again in that run; if that undo fails, no `/Applications/Garim.app`
+  exists (a stated limit, with the power cut). Every failure before the
+  first rename unseals at once and Garim runs on. The atomic exchange
+  is still not taken.
+  Why a fixed directory and not the item-replacement directory: the
+  next Garim must find the parked bundle again to delete it, and Apple
+  says of that directory "you should not rely on the existence of that
+  temporary directory after the app is exited" (`NSFileManager.h:210`,
+  SDK 27.0).
+- **R4, replaced. The end of a failed update.** Before the old process
+  hands over, a failure ends with the OLD bundle in place and the same
+  old process running on (it never touched the extension, and no other
+  Garim ran: it holds the lock throughout); or, if the undo itself
+  fails, with no `/Applications/Garim.app`: that process then releases
+  the lock, removes its tray glyph, shows one window saying Garim must
+  be installed again, and exits when it is closed. AFTER the hand-over
+  there is NO ROLL-BACK: the checked new bundle stays in place whatever
+  happens; if the new version does not come up, no Garim runs until the
+  user starts it (the product has no login item, and a start caused by
+  a camera's use ends at once), and it is then the new version. NEVER:
+  the new program running over the old bundle's files, or two Garims.
+  No time and no version is written to the settings file, and no state
+  file is added.
+- **R5, one clause changed.** An update start holds the starts of
+  readers "until this process lists the camera again or decides its one
+  restart", not "until its first verdict": the source's gate also
+  opens, with the old device still listed, when the request is
+  unanswered for 5 s, when the first answer is "needs approval", and at
+  the setup's 11 s clock exit. The roll-back start, its marker value,
+  and the test `a_rollback_start_that_is_blind_restarts_once_with_no_window`
+  go with the roll-back.
+- **R6, replaced. The hand-over.** When the check in place has passed,
+  the old process releases the instance lock, launches
+  `/Applications/Garim.app` by that path with the marker, and waits for
+  the system's answer: on "launched" it exits; on a refusal or no
+  answer within the bound it logs that and exits. It launches once and
+  never tries the lock again. The bound is set from the rehearsal's
+  measured first launch of a new notarised bundle.
+- **R7, replaced.** The old bundle and the zip are deleted by the next
+  Garim that holds the lock and runs from `/Applications/Garim.app`, at
+  its start, from the fixed update directory by exact names; never by
+  the process that parked them. Nothing is left to the system.
+- **Section 11, the files and tools.** Files outside the configuration
+  directory, all of them: the update directory above (the downloaded
+  zip, `new/`, `old/`, `refused/`), and `/Applications/Garim.app`
+  itself, replaced. Nothing else, and no state file; the
+  item-replacement directory leaves the list. Programs started, each by
+  absolute path with a cleared environment: `/usr/bin/ditto` (the
+  unpack) and `/usr/bin/xattr` (the quarantine attribute removed, then
+  proved absent by its output and an empty error output); a `plutil`
+  spawn only if the design finds no safe reader in a crate this ADR
+  already names. No tool's output, no path under the home folder and no
+  team identifier is logged.
+- **Quarantine (correction 4 of 2026-12-11 left it to the design):
+  removed, then proved absent, and the update refused only if it is
+  still carried.** Sparkle, Squirrel.Mac and Firefox remove it; none
+  refuses a quarantined download (the research note, part C).
+
+**Citations of this ADR that said more than their sources** (found by
+the macOS lane; each with the line that corrects it):
+
+1. R3's "as Sparkle `SUFileManager.m:668`" for the place of the unpack:
+   Sparkle unpacks in its cache directory (`Autoupdate/AppInstaller.m:617`:
+   "NSString *extractionDirectory = [SPULocalCacheDirectory
+   createUniqueDirectoryInDirectory:cacheInstallationPath];") and uses
+   the item-replacement directory only across volumes
+   (`Autoupdate/SUPlainInstaller.m:181-182`).
+2. R3's "Firefox … do this" for the two renames with a restore: Firefox
+   renames `Contents` inside the bundle
+   (`toolkit/mozapps/update/updater/updater.cpp:3207`, `:3223`); the two
+   renames with a restore are Sparkle's fallback
+   (`Autoupdate/SUPlainInstaller.m:254`, `:309`) and Tauri's.
+3. R7's and section 11's "which the system clears": Apple's header says
+   the opposite (quoted under R3 above), and Sparkle removes its own
+   (`Autoupdate/SUPlainInstaller.m:405`).
+4. Section 3's "Sparkle checks its archive with the developer's key
+   before unpacking; Squirrel does not": Sparkle unpacks a normal app
+   update before it validates it (`Autoupdate/AppInstaller.m:277-278`;
+   `Documentation/Installation.md:52`: "We can't require validation
+   before extracting for normal application updates because they allow
+   changes to EdDSA keys."). Garim's order, the signed hash before the
+   unpack, is stricter than both, not the same as Sparkle's.
+
+The other seven sentences the lane lists (the research note, part G)
+touch no decision and are corrected when the design cites them.
+
+**Stated limits, added.**
+
+- After a hand-over that fails, no Garim runs until the user starts it.
+- A crash or a power cut between the two renames, or inside an undo,
+  leaves no `/Applications/Garim.app`; the old bundle is then in
+  Garim's cache directory, and the user installs again.
+- During an install Garim starts no loop for about 20 s plus three
+  terms not yet measured (the unpack and first check; the swap and the
+  check in place; the system's answer to launching a new bundle); from
+  the first rename on, an app that opens Garim Camera gets the driver's
+  own frame, and before it such an app ends the install instead.
+- A program already running as the user can, by changing the unpacked
+  update at the right moment and killing Garim during its last check,
+  leave its own bundle at `/Applications/Garim.app`, which App
+  Management would otherwise have refused it; what macOS then grants
+  such a bundle was not measured (Apple's TN3127 speaks of the
+  microphone and does not name the camera). A write through a file
+  opened before the second rename, after the check in place, cannot be
+  closed by an unprivileged Garim; Squirrel's second check has the same
+  residue.
+
+**Rehearsal rows.** Removed: the extension put back to a lower version.
+Added: the two `xattr` commands on a quarantined unpack; App Management
+on a rename of Garim's own bundle, and what shows when it is blocked;
+after the swap every way of starting Garim starts the new version; the
+swap under a running, sealed Garim, then the launch, then the old
+bundle deleted while the old process exits; the first launch time of a
+new notarised bundle renamed into place; App Nap under the install
+conditions; the camera permission across the swap; a real call app
+against the readers' hold; the sealed time's unknown terms. Described
+and NOT planned for 0.1.0: what macOS grants a bundle of another
+signer left at Garim's path (it needs such a bundle planted on the
+development Mac).
 
 ## Pros and Cons of the Options
 
