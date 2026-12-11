@@ -1469,16 +1469,21 @@ mod tests {
         files
     }
 
-    /// The bundled cover pictures are decoded in one place, `open_window`,
-    /// before any loop starts. Counted are calls, in the text
-    /// [`compact_sources_outside_tests`] gives, of every file but
-    /// `src/artwork.rs` (which holds the definitions and `load`'s call of
-    /// `load_with`): `load_with(` occurs once in `src`, `examples` and
-    /// `benches`, inside `open_window`; and no file under `src` calls the
-    /// artwork module's `load()`, by its path (`artwork::load(`) or, where
-    /// the file imports it, by its bare name. The examples may call
-    /// `artwork::load()`. The names are assembled with `concat!` so this
-    /// test's own text does not count.
+    /// The bundled cover pictures are decoded in one place, `open_window`
+    /// (that it is before the source is made is pinned by
+    /// `the_source_is_given_the_systems_reader_demand`). Counted are calls,
+    /// in the text [`compact_sources_outside_tests`] gives, of every file
+    /// but `src/artwork.rs` (which holds the definitions and `load`'s call
+    /// of `load_with`): `load_with(` occurs once in `src`, `examples` and
+    /// `benches`, inside `open_window`, and the name `load_with` never
+    /// occurs there without a `(` right after it, so an import under another
+    /// name or a reference to the function fails; and no file under `src`
+    /// calls the artwork module's `load()`, by its path (`artwork::load(`)
+    /// or, where the file imports it, by its bare name. The examples may
+    /// call `artwork::load()`. What remains: `load` imported under another
+    /// name and called by it, or passed as a reference, is not seen. The
+    /// names are assembled with `concat!` so this test's own text does not
+    /// count.
     #[test]
     fn the_artwork_is_decoded_in_one_place() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1491,6 +1496,18 @@ mod tests {
                 continue;
             }
             decodes += text.matches(decode).count();
+            let name = concat!("load", "_with");
+            let not_called = text
+                .match_indices(name)
+                .filter(|&(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at + name.len()..].chars().next();
+                    !before.is_some_and(is_identifier)
+                        && !after.is_some_and(is_identifier)
+                        && after != Some('(')
+                })
+                .count();
+            assert_eq!(not_called, 0, "{name} not called: {}", path.display());
             if path.starts_with(root.join("src")) {
                 assert_eq!(text.matches(path_load).count(), 0, "{}", path.display());
                 if imports_artworks_load(&text) {
