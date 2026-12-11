@@ -905,13 +905,15 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   `new/`, `old/` and `refused/`; a signed name equal to one of them, or
   `.` or `..`, would break the unpack and the sweep, and with the suffix
   none can be signed. A bare `.zip` passes both, only so that the two say
-  the same; the workflow names the file itself. The name is at most 128
-  bytes. The file system keeps a name of up to 255 bytes and the
-  download appends `.part`, so any bound up to 250 would be safe; 128 is
-  a margin, not a measured threshold: about four times a release's name
-  (27 bytes today), chosen in the reader's plan (the UI lane's), and the
-  script mirrors the reader. No precedent was looked for: nothing rests
-  on the number beyond its being the same in both places and under 250.
+  the same; the workflow names the file itself. Length: the reader refuses a name above 250 bytes,
+  a bound derived and not chosen (the file system keeps a name of up to
+  255 bytes, `NAME_MAX`, and the download writes `<name>.part`); the
+  script refuses above 128, a margin of about four times a release's
+  name (27 bytes today). The signer is the stricter of the two on
+  purpose: everything it signs lies inside what the reader accepts. The
+  character set and the suffix are the same in both and tested with the
+  same names; the length is tested at 128 and 129 in the script's tests
+  and at 250 and 251 in the reader's.
 - The manifest's format, for whoever changes it later: new keys only,
   written in TOML 1.0; a key's type and meaning never change, and a
   change of shape goes through `format` and `min_reader`. An installed
