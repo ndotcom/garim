@@ -27,6 +27,24 @@ if [ "$got" -ne 0 ]; then fail "the fixture's values: want exit 0, got $got"
 elif ! cmp -s "$T/out" "$T/want"; then fail "the fixture's values: output differs from the fixture's manifest"
 else pass "the fixture's values give the fixture's manifest"; fi
 
+hex=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+cat >"$T/want6" <<'EOF'
+format = 1
+version = "0.1.1"
+released = "2026-12-08"
+min_reader = "0.1.0"
+
+[platforms.macos-arm64]
+file = "Garim-0.1.1-macos-arm64.zip"
+size = 12345678
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+EOF
+run 0.1.1 2026-12-08 0.1.0 Garim-0.1.1-macos-arm64.zip 12345678 "$hex"
+if [ "$got" -ne 0 ]; then fail "the update file's values: want exit 0, got $got"
+elif ! cmp -s "$T/out" "$T/want6"; then fail "the update file's values: output differs from the manifest with its table"
+elif ! head -n 4 "$T/out" | cmp -s - "$T/want"; then fail "the update file's values: the first four lines are not the fixture's manifest"
+else pass "the update file's values give the manifest with its table"; fi
+
 # accepted <label> <args...>: exit 0.
 accepted() {
   local label=$1
@@ -37,6 +55,9 @@ accepted() {
 accepted "min_reader equal to version" 0.1.1 2026-12-08 0.1.1
 accepted "min_reader below in a lower field" 0.2.0 2026-12-08 0.1.9
 accepted "min_reader below with a shorter field" 0.10.0 2026-12-08 0.9.9
+accepted "a size of one byte" 0.1.1 2026-12-08 0.1.0 a.zip 1 "$hex"
+accepted "a size of 18 digits" 0.1.1 2026-12-08 0.1.0 a.zip 999999999999999999 "$hex"
+accepted "a name of dots, dashes and underscores" 0.1.1 2026-12-08 0.1.0 a_b-c.D9 1 "$hex"
 
 # refused <label> <args...>: exit 2, nothing on stdout, one line on stderr.
 refused() {
@@ -68,6 +89,28 @@ refused "a min_reader not three numbers" 0.1.1 2026-12-08 0.1
 refused "min_reader above version (patch)" 0.1.1 2026-12-08 0.1.2
 refused "min_reader above version (major)" 0.9.9 2026-12-08 1.0.0
 refused "min_reader above version (longer field)" 0.2.9 2026-12-08 0.10.0
+refused "five arguments" 0.1.1 2026-12-08 0.1.0 a.zip 1
+refused "seven arguments" 0.1.1 2026-12-08 0.1.0 a.zip 1 "$hex" x
+refused "a file name with a slash" 0.1.1 2026-12-08 0.1.0 a/b.zip 1 "$hex"
+refused "a file name with a space" 0.1.1 2026-12-08 0.1.0 'a b.zip' 1 "$hex"
+refused "a file name with a quote" 0.1.1 2026-12-08 0.1.0 'a".zip' 1 "$hex"
+refused "a file name with a newline" 0.1.1 2026-12-08 0.1.0 $'a.zip\n' 1 "$hex"
+refused "an empty file name" 0.1.1 2026-12-08 0.1.0 '' 1 "$hex"
+refused "a non-ASCII file name" 0.1.1 2026-12-08 0.1.0 é.zip 1 "$hex"
+refused "a size of zero" 0.1.1 2026-12-08 0.1.0 a.zip 0 "$hex"
+refused "a size with a leading zero" 0.1.1 2026-12-08 0.1.0 a.zip 012 "$hex"
+refused "a negative size" 0.1.1 2026-12-08 0.1.0 a.zip -1 "$hex"
+refused "a size of 19 digits" 0.1.1 2026-12-08 0.1.0 a.zip 1000000000000000000 "$hex"
+refused "a size with a unit" 0.1.1 2026-12-08 0.1.0 a.zip 12MB "$hex"
+refused "a size with a newline" 0.1.1 2026-12-08 0.1.0 a.zip $'1\n' "$hex"
+refused "an empty size" 0.1.1 2026-12-08 0.1.0 a.zip '' "$hex"
+refused "an upper-case sha256" 0.1.1 2026-12-08 0.1.0 a.zip 1 "$(tr a-f A-F <<<"$hex")"
+refused "a 63-digit sha256" 0.1.1 2026-12-08 0.1.0 a.zip 1 "${hex:1}"
+refused "a 65-digit sha256" 0.1.1 2026-12-08 0.1.0 a.zip 1 "${hex}0"
+refused "a sha256 with a sha256: prefix" 0.1.1 2026-12-08 0.1.0 a.zip 1 "sha256:$hex"
+refused "a sha256 with a newline" 0.1.1 2026-12-08 0.1.0 a.zip 1 "$hex"$'\n'
+refused "an empty sha256" 0.1.1 2026-12-08 0.1.0 a.zip 1 ''
+refused "six arguments with a pre-release version" 0.1.1-rc.1 2026-12-08 0.1.0 a.zip 1 "$hex"
 
 echo "update-manifest tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
