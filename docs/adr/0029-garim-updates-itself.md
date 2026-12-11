@@ -876,7 +876,7 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
-**Six points of the app side, settled on 2026-12-12** (found by the UI
+**Eight points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
 
 - Section 7 lists "writable by the user" as a condition, and About tells
@@ -905,7 +905,47 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   `new/`, `old/` and `refused/`; a signed name equal to one of them, or
   `.` or `..`, would break the unpack and the sweep, and with the suffix
   none can be signed. A bare `.zip` passes both, only so that the two say
-  the same; the workflow names the file itself.
+  the same; the workflow names the file itself. Length: the reader refuses a name above 250 bytes,
+  a bound derived and not chosen (the file system keeps a name of up to
+  255 bytes, `NAME_MAX`, and the download writes `<name>.part`); the
+  script refuses above 128, a margin of about four times a release's
+  name (27 bytes today). The signer is the stricter of the two on
+  purpose: everything it signs lies inside what the reader accepts. The
+  character set and the suffix are the same in both and tested with the
+  same names; the length is tested at 128 and 129 in the script's tests
+  and at 250 and 251 in the reader's.
+- The manifest's format, for whoever changes it later: new keys only,
+  written in TOML 1.0; a key's type and meaning never change, and a
+  change of shape goes through `format` and `min_reader`. An installed
+  Garim ignores keys and tables it does not know; the reader of the
+  macOS table (the UI lane's slice of the app side) must keep to that for keys inside its table and for other
+  platforms' tables. How it treats its OWN table when that is malformed
+  is decided, with its precedent, in the slice that builds it, and
+  entered here when that merges.
+- The check at start (section 3 (b) says "checks itself against the
+  requirement once (`SecCode::for_self`)"): that call alone cannot
+  carry the strictness of the release script's check. Read by the UI
+  lane on 2026-12-12 in Apple's open-source Security
+  (`apple-oss-distributions/Security`, tag `Security-61901.120.67`,
+  commit 97c3a4296c1ea06b0fe1877a7e616aa84450b5b2, under
+  `OSX/libsecurity_codesigning/lib/`): `SecCodeCopySelf` accepts no flag
+  (`SecCode.cpp:71-75`); the validity check of running code accepts the
+  strict and no-network flags but neither "all architectures" nor
+  "nested code" (`SecCode.cpp:254-268`), and a flag outside the accepted
+  set is an error, not ignored (`cs.h:160-166`); those two are flags of
+  the static check of a path (`SecStaticCode.h:143-153`:
+  `kSecCSCheckAllArchitectures`, "By default, only the native
+  architecture is validated."; `kSecCSCheckNestedCode`). The no-network
+  flag on running code needs macOS 11.3 (`CSCommon.h:229-234`), below
+  Garim's minimum system. So the start makes BOTH checks, each against the requirement:
+  the dynamic one of the running code (strict, no network), which shows
+  that this process is the signed one; and the static one of its own
+  bundle (`SecCode::for_self` → its path → `SecStaticCode::from_path` →
+  the check with all four flags), which is the check the install makes
+  of the successor in place, so the two agree. Through the two crates
+  item 9 names, by their safe API: no `unsafe`, no `codesign` spawn. The
+  check runs on its own thread, off the start path; a failure, a panic
+  inside it, or no verdict yet all read as "does not update itself".
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed

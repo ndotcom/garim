@@ -126,6 +126,12 @@ made. The draft has generated notes and no file. The run signs nothing.
   update file in the table `[platforms.macos-arm64]` (`file`, `size`,
   `sha256`), the table last. An installed Garim that does not read that
   table ignores it and only tells of the version.
+  Whoever changes the manifest later: it takes new keys only, written
+  in TOML 1.0; a key's type and meaning never change, and a change of
+  shape goes through `format` and `min_reader`. An installed Garim
+  ignores keys and tables it does not know (ADR-0029, amendment of
+  2026-12-12). The file's name is `[A-Za-z0-9._-]*` followed by `.zip`,
+  at most 128 bytes; `scripts/update-manifest.sh` refuses any other.
 - When `macos-dmg` was cancelled for want of a runner, `publish` is
   skipped and no draft is made. "Re-run failed jobs" runs both again
   without touching the tag. If a re-run of `publish` finds a draft
