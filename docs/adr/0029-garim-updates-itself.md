@@ -919,9 +919,17 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   change of shape goes through `format` and `min_reader`. An installed
   Garim ignores keys and tables it does not know; the reader of the
   macOS table (the UI lane's slice of the app side) must keep to that for keys inside its table and for other
-  platforms' tables. How it treats its OWN table when that is malformed
-  is decided, with its precedent, in the slice that builds it, and
-  entered here when that merges.
+  platforms' tables. Its OWN table: when it is ABSENT, Garim tells of
+  the version only (section 3 (a)); when it is PRESENT AND MALFORMED the
+  check fails as a whole (#693, 2026-12-12; the UI lane's decision in
+  its plan, with what it read at source: Sparkle fails the whole appcast
+  on an item that cannot be built, `SUAppcast.m:218-229`; Tauri fails
+  the response on a platform entry lacking `url` or `signature`,
+  `updater.rs:82-87, 626-638`; python-tuf rejects the whole targets
+  metadata, `_payload.py:1573-1574`; against: Velopack reads it as "no
+  update", electron-updater announces and then errors). That is why the
+  format rule above matters: a key whose type changed would make every
+  older macOS Garim show a failed check each day.
 - The check at start (section 3 (b) says "checks itself against the
   requirement once (`SecCode::for_self`)"): that call alone cannot
   carry the strictness of the release script's check. Read by the UI
