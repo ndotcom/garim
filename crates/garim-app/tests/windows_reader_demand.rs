@@ -15,9 +15,10 @@
 
 #[test]
 fn the_real_source_answers_a_reader_count_on_windows() {
-    let source = garim_app::source::RealSource::new(None).with_reader_demand(
-        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
-    );
+    let source = garim_app::source::RealSource::new(None, garim_app::artwork::load())
+        .with_reader_demand(garim_app::platform::reader_demand(
+            garim_app::platform::SYSTEM,
+        ));
     let count = garim_app::keeper::LoopSource::readers(&source);
     // `None` is a source without reader demand, or without a watch.
     assert!(count.is_some(), "{count:?}");
