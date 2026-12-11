@@ -5,6 +5,7 @@
 mod check;
 mod fixtures;
 mod handle;
+mod payload;
 mod reader;
 mod recorder;
 mod redirect;
