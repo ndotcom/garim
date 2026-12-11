@@ -97,8 +97,9 @@ impl Span {
 /// the camera picture, or under the background effect its composite
 /// (ADR-0015, amended 2026-12-11): where the emoji does not reach, lags or
 /// is transparent, that picture shows; a region whose emoji cannot be
-/// drawn at all is blurred. The artwork is placed by the region and the
-/// eye line and steadied per track; the fill never is. Filter state lives
+/// drawn at all is blurred. The artwork is placed by the region and, when
+/// its eye points are usable (`placement.rs`), the eye line, and steadied
+/// per track; the fill never is. Filter state lives
 /// in the cover: a rebuilt cover, or a new capture generation, starts
 /// every track afresh, whose first frame is placed unfiltered.
 ///
