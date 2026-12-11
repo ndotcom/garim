@@ -42,7 +42,8 @@ that weakens one needs an ADR and explicit user approval.
   Under the 이모지 style the enlarged region of a held or remembered
   face carries the emoji, which follows its enlargement, with nothing
   under it.
-- `FaceNotFound`: a person is still segmented after the grace period. The
+- `FaceNotFound`: no face is detected or held after the grace period and
+  the person signal does not say nobody is there (`Unknown` today). The
   output follows the user's setting: strong blur of the whole frame
   (default); a whole-frame cover (a solid frame, or a picture: a bundled
   default or one the user chose; with no pixel of the camera picture);
@@ -91,8 +92,29 @@ that weakens one needs an ADR and explicit user approval.
   Windows tray's presence and reader demand on Windows; wording to be
   reviewed by them). (Entered by the coordinator on 2026-12-09 on the
   maintainer's word of 2026-12-09; wording to be reviewed by them.)
-- `NoPerson`: nobody in the picture; the scene passes through with the
-  background effect.
+- `NoPerson`: nobody in the picture; the scene passes through; with 배경
+  흐림 or 이미지, composited as under "show as is" (not reached until a
+  person detector exists).
+- Background effect (ADR-0028): With 배경 흐림 or 이미지 the camera
+  picture is composited, before any cover is drawn, under a person matte
+  run on that frame or on one at most `MATTE_AGE_BOUND` frames earlier of
+  the same capture generation; the matte is smoothed over time, so an
+  outline up to about a quarter of a second old still weighs in it,
+  falling with its age. The face covers are drawn over the composite and
+  a face's blur samples it (the coordinator's decision, to be reviewed by
+  the maintainer with ADR-0028). Under `FaceNotFound` with the strong
+  blur the camera picture is strongly blurred first and then composited
+  under the matte over the chosen background (maintainer, 2026-12-11:
+  "전부 응"). With no such matte (after a start, a frame whose only matte
+  is older, or a fault of the background model) 흐림 blurs the whole
+  frame, with the covers over it, and 이미지 sends the picture alone, with
+  no camera pixel and no cover; the whole-frame covers, the freeze and
+  the neutral frame are unchanged (maintainer, 2026-12-10: "배경분리를
+  아직 못했을 때 / * 흐림: 전체를 흐리게 / * 이미지: 이미지만 보이게";
+  2026-12-11: "전부 응"). A frame drawn without a matte is never kept for
+  the freeze or the standing picture, and a stand asked after it does
+  not stand on a frame kept before it (the coordinator's decision, to be
+  reviewed by the maintainer with ADR-0028).
 - `Neutral`: start-up, device switch, resolution change, wake from sleep
   or any `Err` on the hot path send a neutral frame until the next
   processed frame. An error never falls through to the raw frame.
@@ -100,11 +122,18 @@ that weakens one needs an ADR and explicit user approval.
   means (ADR-0024: a face whose pose cannot be computed gets no mask and
   is blurred, or the picture stands) is not an `Err` on the hot path in
   this sense; a failed model run is, and sends the neutral frame
-  (maintainer, 2026-12-05).
+  (maintainer, 2026-12-05). A fault of the background model alone (an
+  error, no answer within one second of capture time, or a panic of its
+  own thread) is not an `Err` on the hot path in this sense: the frame
+  is drawn as having no matte and the window says why (maintainer,
+  2026-12-11: "전부 응"; for the panic, the same day: "그림만";
+  ADR-0028).
   A loop that is late (no processed frame in time, and no error) may
   send a frame that is at most one second old by its capture: either
   again the last frame it already sent, unchanged, or a late frame
-  composed under the plan made for that same frame. It sends nothing by
+  composed under the plan made for that same frame. A matte is not part
+  of the plan: a late frame uses the newest matte within the bound
+  counted from its own capture, or none. It sends nothing by
   this that the cover policy had not decided for that very frame. A
   frame that shows the kept frame of "the last covered frame held still",
   or the standing picture of the health-mask style,
@@ -159,7 +188,8 @@ that weakens one needs an ADR and explicit user approval.
   reports a timeout" case (expects the neutral frame at once); the
   output loop's hold of an already sent frame while the model does not
   answer, and the neutral frame after the bound, are tested once in
-  `garim-app`'s pipeline tests.
+  `garim-app`'s pipeline tests. For the background model the second
+  case expects the no-matte output and its status (ADR-0028).
 - What the cover is for (maintainer, 2026-12-03): Garim exists for how
   its user looks in front of others. A cover on something that is not a
   face, a cover that flickers, or a grey flash is a failure of that
@@ -199,6 +229,15 @@ that weakens one needs an ADR and explicit user approval.
   to draw its own frame, cleared when the plan is reused or a capture
   generation ends, overwritten when the plan is next built, and never
   read for another frame, logged, written or compared (ADR-0025).
+- The background effect (ADR-0028) keeps the matte thread's smoothing
+  state, the matte store's four mattes, the output thread's one copy and
+  the mailbox's three input buffers (camera pictures downscaled to
+  256x144): bounded, zeroed when the effect is switched off and on a new
+  capture generation, freed with the loop, never logged, written or
+  compared. Under 그대로 no background model is loaded and none of these
+  buffers holds a camera picture, the one input of a step still in
+  flight at the switch-off excepted until that step returns; a new
+  capture generation also zeroes the matte thread's working matte.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
@@ -281,6 +320,8 @@ that weakens one needs an ADR and explicit user approval.
    maintainer's word to proceed; to be reviewed by them).
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
+   (A fault of the background model alone is the one stated exception: it
+   gives the no-matte output of ADR-0028, which is never the raw frame.)
 5. Is ONNX Runtime still initialised in one place, behind the two
    environment switches and with `with_telemetry(false)`, and do the CI
    telemetry checks still run with their control?

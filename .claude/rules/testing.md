@@ -15,7 +15,10 @@ paths:
   tests.
 - Every vision/render feature has, at minimum:
   `<feature>_follows_cover_policy_when_model_returns_nothing` and
-  `<feature>_sends_neutral_frame_when_model_errors_or_times_out`.
+  `<feature>_sends_neutral_frame_when_model_errors_or_times_out` (the
+  background effect:
+  `<feature>_draws_no_matte_output_when_model_errors_or_times_out` in
+  place of the second, ADR-0028).
 - Time is injected: it comes in as a parameter, on the frame's stamp, and
   a test advances it explicitly by building later stamps. There is no
   clock type (`engineering.md`, ADR-0017). A test that sleeps is rejected.

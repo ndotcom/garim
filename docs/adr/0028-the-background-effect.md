@@ -747,6 +747,37 @@ laptop, Windows or Linux.
   and after, by the same procedure; the first frames' duration after a
   start; the looks on the clips and on the maintainer's camera.
 
+### Corrections, 2026-12-11
+
+**The coordinator's own**, decided on 2026-12-11 while the pipeline was
+designed. The sentences they correct are left above as accepted.
+
+1. **Item 4, the status strip under "show as is".** It said: "While no
+   matte applies, the window prefers those lines over "얼굴을 못 찾아서
+   화면을 흐리게 했어요" and "얼굴을 못 찾아서 화면이 그대로 나가고
+   있어요"; the UI lane words them." and "Under "show as is" the strip
+   returns to its show-as-is line from the first frame sent with a bare
+   face (the rule requires that line while a bare face is sent)." In
+   their place: the show-as-is line stays keyed on the published policy
+   and ranks above the lines for no matte. While no matte applies under
+   "show as is", it therefore overstates: it says a bare face is sent
+   when the whole frame is blurred or the picture alone is sent. That is
+   the declared safe side; the line never understates.
+2. **Item 4, the one second.** "No matte has applied for longer" than
+   one second is true when, with the effect on, no frame has had a matte
+   available for longer than one second of capture time, whatever was
+   sent in between. A matte is available for a frame when a matte usable
+   for that frame was offered to the compose and the frame is not
+   neutral. A held frame or a whole-frame cover sent over a working
+   segmenter does not make it true.
+3. **Item 2, where the frame is handed over.** The inference thread
+   hands the frame to the matte thread after the frame's size check and
+   before detection; the measurements under "Numbers" were made so. No
+   sentence above says otherwise; item 2 names no order.
+4. **Item 5, a build.** Item 5 counts a run that has not answered within
+   one second as a failure of the stage. A build of the segmenter that
+   does not answer within the same bound counts as one too.
+
 ## Pros and Cons of the Options
 
 ### 1. No background effect
