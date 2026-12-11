@@ -48,7 +48,7 @@ use super::Supervisor;
 use crate::setup::{DriverSetup, SetupFailure, SetupSnapshot, Wake};
 
 #[cfg(test)]
-mod tests;
+pub(in crate::macos) mod tests;
 
 pub(super) const EXTENSION_ID: &str = "me.netwalk.garim.camera-extension";
 /// CMake's OUTPUT_NAME is the identifier (platform/macos/CMakeLists.txt).
