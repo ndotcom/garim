@@ -209,10 +209,12 @@ pub(crate) fn segmenter_source(paths: &Paths) -> Option<SegmenterSource> {
 /// Whether the background model at `paths` (given, or else this
 /// installation's, as the real source resolves them) is the bundled one, so
 /// the window may offer 흐림 and 이미지. Reads and hashes the file once,
-/// off the frame path; loads no ONNX Runtime. `false` when there is no
-/// installation and no paths were given, when no background model is
-/// named, or when the file is missing or has another digest; none of these
-/// is an error of the start.
+/// off the frame path; loads no ONNX Runtime. `false` when no paths were
+/// given and the executable resolves to no installation (only under the
+/// macOS layout, outside a bundle: under the Windows and Linux layouts
+/// every executable resolves to paths, and the file decides), when no
+/// background model is named, or when the file is missing or has another
+/// digest; none of these is an error of the start.
 pub fn has_segmenter(paths: Option<&Paths>) -> bool {
     match paths.cloned().map_or_else(installed, Ok) {
         Ok(paths) => segmenter_source(&paths).is_some_and(|source| segmenter_file_ok(&source)),
@@ -544,12 +546,35 @@ mod tests {
         assert!(segmenter_source(&paths).is_none());
     }
 
-    /// The test executable is not inside an installation, so without given
-    /// paths there is no background model to offer.
+    /// Without given paths a test executable has no background model to
+    /// offer, on every system: under the macOS layout it is in no bundle,
+    /// so no installation resolves; under the Windows and Linux layouts the
+    /// installation's paths resolve beside or above the executable and name
+    /// a model file that is not there.
     #[test]
-    fn has_segmenter_is_false_without_an_installation() {
-        assert!(installed().is_err(), "the test runs inside an installation");
+    fn a_test_executable_has_no_background_model_to_offer() {
         assert!(!has_segmenter(None));
+    }
+
+    /// Each layout, chosen by `locate`'s argument and not by the host,
+    /// names a background model under an installation that does not exist,
+    /// and that named but missing file is not offered.
+    #[test]
+    fn a_located_installation_without_the_model_file_has_none() {
+        let root = std::env::temp_dir().join("garim-no-such-installation");
+        let cases = [
+            (
+                root.join("Garim.app/Contents/MacOS/Garim"),
+                Layout::MacBundle,
+            ),
+            (root.join("Garim/garim.exe"), Layout::Windows),
+            (root.join("bin/garim"), Layout::Linux),
+        ];
+        for (exe, layout) in cases {
+            let paths = locate(&exe, layout).unwrap();
+            assert!(paths.segmenter_model.is_some(), "{layout:?}");
+            assert!(!has_segmenter(Some(&paths)), "{layout:?}");
+        }
     }
 
     #[test]
