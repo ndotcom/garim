@@ -264,6 +264,7 @@ fn a_matte_of_the_wrong_size_is_an_err() {
         for (policy, regions) in [
             (SHOW, &[][..]),
             (PolicyOutput::NoPerson, &[][..]),
+            (BLUR, &[][..]),
             (PolicyOutput::Covered, &faces()[..]),
         ] {
             let mut small = Matte::new(128, 72).unwrap();
@@ -273,6 +274,55 @@ fn a_matte_of_the_wrong_size_is_an_err() {
             assert!(drawn.is_err(), "{effect:?} {policy:?}");
         }
     }
+}
+
+/// The refusal taken to its end: through `compose_with_matte`, a matte of
+/// the wrong size under 이미지 and `Covered` sends the neutral frame.
+#[test]
+fn a_wrong_size_matte_sends_the_neutral_frame() {
+    let camera = camera();
+    let input = frame(&camera);
+    let mut small = Matte::new(128, 72).unwrap();
+    small.alpha_mut().fill(255);
+    small.commit(input.stamp());
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
+    let image = with_effect(settings(CoverStyle::WholeFace), BackgroundEffect::Picture);
+    let mut cover = bg_cover(image);
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let output = compose_with_matte(
+        input,
+        &plan,
+        Some(&small),
+        &PolicyConfig::default(),
+        &mut cover,
+        OutputLoan::new(slot.frame_mut()),
+    );
+    assert!(output.is_neutral());
+    let (bytes, stride) = output.plane();
+    for y in 0..camera.size().height() as usize {
+        let row = &bytes[y * stride..][..4 * camera.size().width() as usize];
+        assert!(
+            row.chunks(4).all(|px| px == [0x80, 0x80, 0x80, 0xFF]),
+            "row {y}"
+        );
+    }
+}
+
+/// A matte run two frames before this one, past `MATTE_AGE_BOUND`, is no
+/// matte: under 이미지 and `Covered` the picture alone is drawn, though the
+/// matte says person everywhere.
+#[test]
+fn a_matte_older_than_the_bound_draws_the_picture_alone() {
+    let camera = camera();
+    let mut old = flat_matte(255);
+    old.commit(camera.frame(fixed_generation(1), 0, at(0)).stamp());
+    let input = camera.frame(fixed_generation(1), 2, at(67));
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
+    let image = with_effect(settings(CoverStyle::WholeFace), BackgroundEffect::Picture);
+    let mut cover = bg_cover(image);
+    let mut out = filled(camera.size(), |_, _| [0xEE; 4]);
+    run_cover_with_matte(&mut cover, input, &plan, Some(&old), out.frame_mut()).unwrap();
+    assert!(pixels(&out) == pixels(&the_picture()));
 }
 
 /// Per region: outside every region the composite, a fill's region the
@@ -493,9 +543,9 @@ fn show_as_is_under_image_is_the_person_over_the_picture() {
 /// The mandatory "model returns nothing" case (`testing.md`): with no
 /// matte, every state follows ADR-0028's item 4 under both effects; the
 /// whole-frame cover and the freeze are as without an effect. The "model
-/// errors or times out" case is the pipeline's: a fault of the background
-/// model reaches the cover as no matte, which is this test
-/// (`garim-app`'s `background_draws_no_matte_output_when_model_errors_or_times_out`).
+/// errors or times out" case is added with the pipeline's change
+/// (ADR-0028, item 8): a fault of the background model reaches the cover
+/// as no matte.
 #[test]
 fn background_follows_cover_policy_when_model_returns_nothing() {
     let camera = camera();

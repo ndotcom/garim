@@ -40,8 +40,9 @@ struct Tap {
     weight: u8,
 }
 
-/// What is drawn behind the person.
-#[derive(Clone, Copy, Debug)]
+/// What is drawn behind the person. No `Debug`: it would print the
+/// picture's bytes.
+#[derive(Clone, Copy)]
 pub(crate) enum Backdrop<'a> {
     /// The camera picture strongly blurred.
     Blur,
@@ -251,7 +252,8 @@ impl Mixer {
 /// Row `y` of a tightly packed picture whose rows are `len` bytes.
 fn picture_row(pixels: &[u8], y: u32, len: usize) -> Result<&[u8], StageError> {
     let start = (y as usize).checked_mul(len).ok_or(RETRY)?;
-    pixels.get(start..start + len).ok_or(RETRY)
+    let end = start.checked_add(len).ok_or(RETRY)?;
+    pixels.get(start..end).ok_or(RETRY)
 }
 
 /// The tap of every one of `frame` positions into `matte` positions: the
@@ -325,8 +327,8 @@ fn blend_pixel(f: &[u8; 4], b: &[u8; 4], a: u8) -> [u8; 4] {
 }
 
 /// Every pixel of `to` blended: one branch-free loop over the row, the
-/// fastest and simplest of the ways measured (ADR-0028, item 7;
-/// `BUDGETS.md`, `composite/*`).
+/// simplest of the ways measured and within the noise of the fastest
+/// (ADR-0028, item 7; `BUDGETS.md`, `composite/*`).
 fn blend_pixels(fg: &[u8], bg: &[u8], alpha: &[u8], to: &mut [u8]) {
     let pixels = to.as_chunks_mut::<4>().0.iter_mut();
     let sources = fg.as_chunks::<4>().0.iter().zip(bg.as_chunks::<4>().0);

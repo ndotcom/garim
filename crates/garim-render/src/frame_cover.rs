@@ -191,7 +191,9 @@ impl FrameCover {
     /// A cover for frames of `size`, drawing with `settings` and `artwork`.
     /// Allocates the strong blur's scratch planes and the tinted mask, and
     /// with a background effect two frame-sized pictures (the composite and
-    /// the blurred camera, about 7.4 MB at 1280x720) and a few rows. A
+    /// the blurred camera, about 7.4 MB at 1280x720, 16.6 MB at 1920x1080
+    /// and 66 MB at 3840x2160), made once per cover; a new frame size is a
+    /// new cover. A
     /// whole-frame picture fitted to another size than `size` is dropped
     /// (the solid fill is drawn instead), not refused.
     /// Fails (stage `Render`, `Fatal`) only when a scratch size for `size`
@@ -273,7 +275,10 @@ impl FrameCover {
     /// forgets the kept frame, so no stand is ever made on a frame drawn
     /// with other settings; so does a change of the background effect,
     /// whatever the hold. An effect given to a cover built without one
-    /// makes it refuse every frame (`Retry`) until a new cover is built.
+    /// makes it refuse every frame (`Retry`) until a new cover is built:
+    /// the effect's buffers are made only at construction, and the app
+    /// rebuilds the cover on a change of effect, so this never draws the
+    /// camera picture without them.
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings.colour != self.settings.colour {
             artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);
@@ -427,6 +432,11 @@ impl FrameCover {
         out: &mut FrameMut<'_>,
     ) -> Result<(), StageError> {
         let frame = input.frame();
+        if self.settings.background != BackgroundEffect::None {
+            // Refused in every state the effect draws, this one included,
+            // though 흐림 here composites nothing (ADR-0028, item 6).
+            composite::checked(input.matte())?;
+        }
         match backdrop(self.settings, &self.artwork) {
             None | Some(Backdrop::Blur) => self.blur.draw(&frame, out),
             Some(backdrop) => {
