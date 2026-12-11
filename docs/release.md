@@ -214,6 +214,12 @@ a refused upload leaves in the run's artifacts.
 
 ## Before a tag
 
+- No tag is cut while the settings key `background` exists on `main`
+  without the window's slice of the background effect (the 배경 row, the
+  refusal of 흐림 and 이미지 when the model is missing, and the status
+  sentence in the window and the tray): in that state a hand-edited
+  settings file can switch the effect on, and nothing tells the user when
+  a frame goes out without a matte (ADR-0028, corrections of 2026-12-11).
 - A manual run of `release.yml` on the commit to be tagged is green
   whole. It publishes nothing: `publish` does not run in a manual run.
   Nothing proves `sign-update.yml` before a tag: its `sign` gets the key
