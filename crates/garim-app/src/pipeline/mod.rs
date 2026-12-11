@@ -86,6 +86,7 @@ use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
+pub use segment::{SegmenterSource, segmenter_factory, segmenter_factory_or_none};
 pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 

@@ -190,6 +190,17 @@ fn the_self_check_builds_the_landmarker_when_given() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.contains(READY), "{stderr}");
     assert!(stderr.contains(LANDMARKER_READY), "{stderr}");
+    assert!(
+        has_line_with(&stderr, &["the face landmarker was built", " build_ms="]),
+        "{stderr}"
+    );
+}
+
+/// Whether one line of `stderr` holds every one of `parts`.
+fn has_line_with(stderr: &str, parts: &[&str]) -> bool {
+    stderr
+        .lines()
+        .any(|line| parts.iter().all(|part| line.contains(part)))
 }
 
 /// The detector is built first, so `READY` is logged before the landmark
@@ -234,6 +245,78 @@ fn the_self_check_without_a_landmark_model_skips_it_and_says_so() {
         "{stderr}"
     );
     assert!(!stderr.contains(LANDMARKER_READY), "{stderr}");
+}
+
+const SEGMENTER_READY: &str = "self-check: background model ready";
+const NO_SEGMENTER: &str = "self-check failed: no background model";
+
+fn segmenter_model() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/selfie_segmenter_landscape/selfie_segmenter_landscape.onnx")
+}
+
+/// The development self-check with the bundled detector and `segmenter`
+/// as `--segmenter-model`.
+fn with_segmenter(segmenter: &Path) -> Command {
+    let library = library_path();
+    let mut command = program(Some((&library, &bundled_model())));
+    command.arg("--segmenter-model").arg(segmenter);
+    command
+}
+
+#[test]
+fn the_self_check_without_a_segmenter_model_says_not_checked() {
+    let library = library_path();
+    let (code, stderr) = outcome(&mut program(Some((&library, &bundled_model()))));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("self-check: no background model was given; not checked"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(SEGMENTER_READY), "{stderr}");
+}
+
+#[test]
+fn the_self_check_builds_the_segmenter_model() {
+    let (code, stderr) = outcome(&mut with_segmenter(&segmenter_model()));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    assert!(stderr.contains(SEGMENTER_READY), "{stderr}");
+    assert!(
+        has_line_with(&stderr, &["the background model was built", " build_ms="]),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_missing_segmenter_model_fails_the_self_check() {
+    let test = "a_missing_segmenter_model_fails_the_self_check";
+    let dir = std::env::temp_dir().join(format!("garim-{}-{test}", std::process::id()));
+    let (code, stderr) = outcome(&mut with_segmenter(&dir.join("missing.onnx")));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    assert!(
+        stderr.contains("the model file could not be read"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("model=\"segmenter\""), "{stderr}");
+    assert!(stderr.contains(NO_SEGMENTER), "{stderr}");
+    assert!(!stderr.contains(SEGMENTER_READY), "{stderr}");
+    assert!(!stderr.contains(test), "a path in the log: {stderr}");
+}
+
+#[test]
+fn a_changed_segmenter_model_fails_the_self_check() {
+    let test = "a_changed_segmenter_model_fails_the_self_check";
+    let model = ChangedModel::new(test, &segmenter_model());
+    let (code, stderr) = outcome(&mut with_segmenter(&model.0));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    assert!(stderr.contains("SHA-256 differs"), "{stderr}");
+    assert!(stderr.contains("model=\"segmenter\""), "{stderr}");
+    assert!(stderr.contains(NO_SEGMENTER), "{stderr}");
+    assert!(!stderr.contains(SEGMENTER_READY), "{stderr}");
+    assert!(!stderr.contains(test), "a path in the log: {stderr}");
 }
 
 /// The line `id` of `start.ftl` in English and in Korean: the child's
