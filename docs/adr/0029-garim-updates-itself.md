@@ -876,6 +876,36 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
+**Five points of the app side, settled on 2026-12-12** (found by the UI
+lane's fact check of its plan against this ADR; the coordinator's own):
+
+- Section 7 lists "writable by the user" as a condition, and About tells
+  the user when it does not hold. So writability is READ before a
+  download and before an install, and a Mac that fails it is never
+  sealed; the first rename's failure is still handled.
+- Section 5's "deleted after each attempt" and section 11's "after the
+  install, after a refusal, and at each start": an install postponed
+  under R2 (a reader's demand, the user's Open, a condition that stopped
+  holding) is not the end of an attempt: the verified zip stays for this
+  run only. A refusal deletes it, and every start sweeps the directory.
+- The update directory also holds the download while it is partial,
+  `<name>.part`, renamed to the zip's name only after its size and hash
+  are right; the sweep removes it by that exact name.
+- With the switch off (section 10): the first press checks and offers;
+  the second downloads, verifies and installs as a pressed install, with
+  no third press when the conditions hold; nothing is fetched before the
+  user asks. Sparkle with automatic downloads off and Firefox with
+  `app.update.auto` false both fetch nothing before the user's action
+  (`SPUUIBasedUpdateDriver.m:268-277`; `UpdateService.sys.mjs:4048-4056`).
+- A compiled-in ceiling of 256 MiB on the signed size of the update
+  file; above it Garim tells only. No full precedent: TUF clients
+  compile in maxima for metadata only and bound a target by its signed
+  length (python-tuf `tuf/ngclient/config.py:54-57`), electron-updater
+  caps a download at the declared size, Velopack and WinSparkle have no
+  cap. The cap guards the disk against a manifest signed by a
+  compromised CI (section 2's actor); it is raised one release before a
+  file would outgrow it.
+
 **Citations of this ADR that said more than their sources** (found by
 the macOS lane; each with the line that corrects it):
 

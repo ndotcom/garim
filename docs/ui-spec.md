@@ -827,7 +827,10 @@ this is what the product does until the later slices:
   is readable as 14 px text and none is added for this; the chevron is
   how this window, Apple's and GNOME's settings mark a move to another
   level.
-- The screen: the back arrow returns to the main window; the preview is
+- The screen: the back arrow returns to where the screen was opened from
+  (the main window; Settings when it is opened from Settings, a later
+  slice: Apple's guidelines, libadwaita's navigation stack and
+  Microsoft's back button all return to the previous place); the preview is
   the main view's own, with its badge, strip and bare-face warning, and
   the strip's buttons work; the screen counts as the main view for the
   camera's demand (Settings, About and Help end it as before); any setup
