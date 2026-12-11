@@ -9,13 +9,14 @@
 //! takes the one-instance lock, logs one line about itself and ends, with
 //! no window. A release build accepts no other argument. A
 //! build with debug assertions also accepts `--self-check`, which loads
-//! the runtime and builds the detector and the landmarker, so the order of
-//! `main`'s first actions can be observed from outside (ADR-0007), and
-//! `--onnxruntime <absolute path>` with `--model <path>` (ADR-0019), always
-//! together, and optionally with them `--landmark-model <path>`: with
-//! `--self-check` the self-check loads all three; without it the window's
-//! camera loop loads the runtime and the detector's model, and the landmark
-//! model when the Mask style's hold asks for landmarks. Any other
+//! the runtime and builds the detector, the landmarker and the background
+//! model, so the order of `main`'s first actions can be observed from
+//! outside (ADR-0007), and `--onnxruntime <absolute path>` with
+//! `--model <path>` (ADR-0019), always together, and optionally with them
+//! `--landmark-model <path>` and `--segmenter-model <path>`: with
+//! `--self-check` the self-check loads every one given; without it the
+//! window's camera loop loads the runtime and the detector's model, and the
+//! landmark model when the Mask style's hold asks for landmarks. Any other
 //! start opens the window, through the opener
 //! `main` passes in, once the one-instance lock `main` also passes in is
 //! taken; no mode here opens a camera itself. A window start or a
@@ -35,7 +36,7 @@ use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
 use crate::instance::{InstanceLock, Refusal, SharedLock};
-use crate::pipeline::{landmark_factory, yunet_factory};
+use crate::pipeline::{landmark_factory, segmenter_factory, yunet_factory};
 use crate::platform::{Settled, StartEnvironment};
 
 /// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
@@ -58,9 +59,10 @@ pub enum Mode {
     /// when the Mask style's hold first asks for landmarks.
     Idle(Option<Paths>),
     /// Load the runtime and build the detector and, when the paths name
-    /// one, the landmarker, then exit: from the paths of `--onnxruntime`,
-    /// `--model` and `--landmark-model`, or, without them, from the
-    /// installation (`install::installed`).
+    /// them, the landmarker and the background model, then exit: from the
+    /// paths of `--onnxruntime`, `--model`, `--landmark-model` and
+    /// `--segmenter-model`, or, without them, from the installation
+    /// (`install::installed`).
     SelfCheck(Option<Paths>),
     /// Started by a camera reader (ADR-0012 item 2): the one argument
     /// `garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, alone, in every build.
@@ -150,8 +152,10 @@ pub fn report(hardened: &Report) {
 /// [`UsageError`] for any other argument when `accept_development` is
 /// false; else for an unknown, repeated or value-less argument (the camera
 /// reader's among them when it is not alone), for `--onnxruntime` or
-/// `--model` without the other one, or for `--landmark-model` without both
-/// of them (it is optional: without it the paths name no landmark model).
+/// `--model` without the other one, or for `--landmark-model` or
+/// `--segmenter-model` without both of them (each is optional: without it
+/// the paths name no such model). `--segmenter-model` also reaches
+/// [`Mode::Idle`], whose window names the model in its paths.
 pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
@@ -163,7 +167,8 @@ pub fn parse(
         return Ok(Mode::ByCamera);
     }
     let mut args = first.into_iter().chain(second).chain(args).zip(1..);
-    let (mut self_check, mut runtime, mut model, mut landmark) = (false, None, None, None);
+    let (mut self_check, mut runtime, mut model) = (false, None, None);
+    let (mut landmark, mut segmenter) = (None, None);
     // Where the first path argument stood, for the error when the other
     // path does not follow.
     let mut first_path = None;
@@ -182,6 +187,7 @@ pub fn parse(
             Some("--onnxruntime") => &mut runtime,
             Some("--model") => &mut model,
             Some("--landmark-model") => &mut landmark,
+            Some("--segmenter-model") => &mut segmenter,
             _ => return Err(error),
         };
         if slot.is_some() {
@@ -201,6 +207,7 @@ pub fn parse(
                 runtime_library,
                 model,
                 landmark_model: landmark,
+                segmenter_model: segmenter,
             });
             Ok(if self_check {
                 Mode::SelfCheck(paths)
@@ -209,7 +216,7 @@ pub fn parse(
             })
         }
         // One path without the other (ADR-0019: a development build takes
-        // both), or the landmark model's without both of them.
+        // both), or the landmark or background model's without both of them.
         (_, Some(position), ..) => Err(UsageError { position }),
     }
 }
@@ -230,8 +237,8 @@ pub enum Start {
 
 /// Runs the mode the arguments choose and returns the process's exit code:
 /// 0 when it succeeded, 1 when the start or the self-check failed (the
-/// detector or the landmarker was not built, or a step of `hardened`
-/// failed), 2 for a usage
+/// detector, the landmarker or the background model was not built, or a
+/// step of `hardened` failed), 2 for a usage
 /// error, and the window's own code when it opened.
 ///
 /// `environment` is what `platform::settle_start_environment` returned.
@@ -416,17 +423,21 @@ fn tell(messages: &mut dyn Write, locale: Locale, id: &str) {
     let _ = writeln!(messages, "{}", Strings::new(locale).label(id));
 }
 
-/// Builds the detector and, when the paths name one, the landmarker,
-/// through the pipeline's factories, from the given paths or else the
-/// installation's. An installation always names the landmark model, so
-/// only a development start without `--landmark-model` skips it, and says
-/// so. Each failure is logged where it happens.
+/// Builds the detector and, when the paths name them, the landmarker and
+/// the background model, through the pipeline's factories, from the given
+/// paths or else the installation's. An installation always names the
+/// landmark and background models, so only a development start without
+/// `--landmark-model` or `--segmenter-model` skips one, and says so; a
+/// named model whose file is missing or cannot be built fails the check.
+/// Each failure is logged where it happens; each model built is dropped at
+/// once.
 fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
     let paths = match paths {
         Some(paths) => paths,
         None => install::installed()?,
     };
     let landmarks = install::landmark_source(&paths);
+    let segmenter = install::segmenter_source(&paths);
     yunet_factory(install::detector_source(paths))()?;
     tracing::info!("self-check: runtime loaded and detector ready");
     match landmarks {
@@ -436,18 +447,26 @@ fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
         }
         None => tracing::info!("self-check: no landmark model was given; not checked"),
     }
+    match segmenter {
+        Some(source) => {
+            segmenter_factory(source)()?;
+            tracing::info!("self-check: background model ready");
+        }
+        None => tracing::info!("self-check: no background model was given; not checked"),
+    }
     Ok(())
 }
 
 /// The self-check's exit code: 0 only when the models were built and no
 /// step of `hardened` failed (plan H4). A failure of the landmarker (stage
-/// `Pose`) and one of the detector (any other stage) log their own lines.
+/// `Pose`), of the background model (stage `Segment`) and of the detector
+/// (any other stage) log their own lines.
 fn self_check_exit(models: Result<(), StageError>, hardened: &Report) -> ExitCode {
     if let Err(error) = models {
-        if error.stage == Stage::Pose {
-            tracing::error!("self-check failed: no landmarker");
-        } else {
-            tracing::error!("self-check failed: no detector");
+        match error.stage {
+            Stage::Pose => tracing::error!("self-check failed: no landmarker"),
+            Stage::Segment => tracing::error!("self-check failed: no background model"),
+            _ => tracing::error!("self-check failed: no detector"),
         }
         return ExitCode::FAILURE;
     }
@@ -498,6 +517,7 @@ mod tests {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
+            segmenter_model: None,
         })));
         assert_eq!(
             parsed(&[
@@ -567,6 +587,7 @@ mod tests {
                 runtime_library: PathBuf::from("/lib/ort"),
                 model: PathBuf::from("m.onnx"),
                 landmark_model: Some(PathBuf::from("l.onnx")),
+                segmenter_model: None,
             })))
         );
         assert_eq!(
@@ -591,6 +612,55 @@ mod tests {
             panic!("{without:?}");
         };
         assert_eq!(paths.landmark_model, None);
+    }
+
+    /// The background model's path is optional, and taken only together
+    /// with both of ADR-0019's paths, as the landmark model's is.
+    #[test]
+    fn the_segmenter_model_is_taken_only_with_both_other_paths() {
+        let all = [
+            "--self-check",
+            "--segmenter-model",
+            "s.onnx",
+            "--onnxruntime",
+            "/lib/ort",
+            "--model",
+            "m.onnx",
+        ];
+        assert_eq!(
+            parsed(&all),
+            Ok(Mode::SelfCheck(Some(Paths {
+                runtime_library: PathBuf::from("/lib/ort"),
+                model: PathBuf::from("m.onnx"),
+                landmark_model: None,
+                segmenter_model: Some(PathBuf::from("s.onnx")),
+            })))
+        );
+        assert_eq!(
+            parsed(&["--self-check", "--segmenter-model", "s.onnx"]),
+            at(2)
+        );
+        assert_eq!(parsed(&["--segmenter-model", "s.onnx"]), at(1));
+        assert_eq!(
+            parsed(&["--onnxruntime", "/lib/ort", "--segmenter-model", "s.onnx"]),
+            at(1)
+        );
+        assert_eq!(parsed(&["--segmenter-model"]), at(2));
+        assert_eq!(
+            parsed(&["--segmenter-model", "a", "--segmenter-model", "b"]),
+            at(3)
+        );
+        assert_eq!(parse(args(&["--segmenter-model", "s.onnx"]), false), at(1));
+        let window = parsed(&all[1..]);
+        let Ok(Mode::Idle(Some(paths))) = window else {
+            panic!("{window:?}");
+        };
+        assert_eq!(paths.segmenter_model, Some(PathBuf::from("s.onnx")));
+        let without = parsed(&["--onnxruntime", "/lib/ort", "--model", "m.onnx"]);
+        let Ok(Mode::Idle(Some(paths))) = without else {
+            panic!("{without:?}");
+        };
+        assert_eq!(paths.segmenter_model, None);
     }
 
     #[test]
@@ -625,6 +695,7 @@ mod tests {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
+            segmenter_model: None,
         };
         assert_eq!(parsed(&list), Ok(Mode::Idle(Some(paths.clone()))));
         assert_eq!(parsed(&["--onnxruntime", "/lib/ort"]), at(1));
@@ -814,6 +885,9 @@ mod tests {
                     "self-check: runtime loaded and detector ready",
                     "self-check: landmarker ready",
                     "self-check: no landmark model was given; not checked",
+                    "self-check failed: no background model",
+                    "self-check: background model ready",
+                    "self-check: no background model was given; not checked",
                 ] {
                     assert!(!text.contains(line), "{text}");
                 }
@@ -939,20 +1013,29 @@ mod tests {
             stage: garim_core::Stage::Pose,
             recovery: garim_core::Recovery::Fatal,
         });
+        let segment = Err(StageError {
+            stage: garim_core::Stage::Segment,
+            recovery: garim_core::Recovery::Fatal,
+        });
         assert_eq!(self_check_exit(Ok(()), &done), ExitCode::SUCCESS);
         assert_eq!(self_check_exit(Ok(()), &failed), ExitCode::from(1));
+        let no_detector = "self-check failed: no detector";
+        let no_landmarker = "self-check failed: no landmarker";
+        let no_background = "self-check failed: no background model";
+        let lines = [no_detector, no_landmarker, no_background];
         for report in [&done, &failed] {
-            let no_detector = "self-check failed: no detector";
-            let no_landmarker = "self-check failed: no landmarker";
-            for (models, line, other) in [
-                (detect, no_detector, no_landmarker),
-                (pose, no_landmarker, no_detector),
+            for (models, line) in [
+                (detect, no_detector),
+                (pose, no_landmarker),
+                (segment, no_background),
             ] {
                 let mut code = None;
                 let text = logged(|| code = Some(self_check_exit(models, report)));
                 assert_eq!(code, Some(ExitCode::from(1)), "{models:?}");
                 assert!(text.contains(line), "{text}");
-                assert!(!text.contains(other), "{text}");
+                for other in lines.iter().filter(|other| **other != line) {
+                    assert!(!text.contains(other), "{text}");
+                }
             }
         }
     }

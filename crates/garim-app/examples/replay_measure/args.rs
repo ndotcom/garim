@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use garim_app::settings::FaceLost;
 use garim_core::{FrameSize, Recovery};
+use garim_render::BackgroundEffect;
 
 use crate::Failure;
 use crate::delay::{Delay, Delays, MOST_JITTER};
@@ -58,6 +59,68 @@ pub(crate) struct Options {
     pub(crate) mode: Mode,
     /// `--matte` and its three companions; `None` unless `--matte` given.
     pub(crate) matte: Option<MatteAsk>,
+    /// `--background` and `--segmenter`; `None` unless both given.
+    pub(crate) background: Option<BackgroundAsk>,
+}
+
+/// What `--background` and `--segmenter` asked: the product's background
+/// effect with the product's segmenter factory over the model given. Its
+/// `Debug` leaves the model's path out, as [`MatteAsk`]'s does.
+#[derive(PartialEq)]
+pub(crate) struct BackgroundAsk {
+    pub(crate) effect: BackgroundEffect,
+    /// The segmenter's model file as given; read by the product's factory
+    /// at each build, checked against the bundled model's digest.
+    pub(crate) segmenter: String,
+}
+
+impl fmt::Debug for BackgroundAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackgroundAsk")
+            .field("effect", &self.effect)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Both background flags or neither, with an effect of blur or image; never
+/// with a matte flag (that measures another segmenter, beside the product's
+/// cover) nor in lockstep (the matte runs on its own thread, so which
+/// frame finds a matte depends on real time, as `--matte-thread own`'s
+/// results do). `matte_given` is whether any matte flag was given.
+fn background_ask(
+    effect: Option<String>,
+    segmenter: Option<String>,
+    matte_given: bool,
+    lockstep: bool,
+) -> Result<Option<BackgroundAsk>, String> {
+    if effect.is_none() && segmenter.is_none() {
+        return Ok(None);
+    }
+    if matte_given {
+        return Err(
+            "--background and --segmenter cannot be used with --matte, --matte-every, \
+             --matte-thread or --composite: they run another segmenter"
+                .to_owned(),
+        );
+    }
+    if lockstep {
+        return Err(
+            "--background and --segmenter cannot run with --lockstep: their results depend on \
+             real time"
+                .to_owned(),
+        );
+    }
+    let (effect, segmenter) = match (effect, segmenter) {
+        (Some(effect), Some(segmenter)) => (effect, segmenter),
+        (Some(_), None) => return Err("--background needs --segmenter".to_owned()),
+        (None, _) => return Err("--segmenter needs --background".to_owned()),
+    };
+    let effect = match effect.as_str() {
+        "blur" => BackgroundEffect::Blur,
+        "image" => BackgroundEffect::Picture,
+        word => return Err(format!("--background must be blur or image, not {word:?}")),
+    };
+    Ok(Some(BackgroundAsk { effect, segmenter }))
 }
 
 /// What `--matte`, `--matte-every`, `--matte-thread` and `--composite`
@@ -437,6 +500,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     ] = [const { None }; 7];
     let [mut start_at, mut face_lost] = [const { None }; 2];
     let [mut export_dir, mut export_max] = [const { None }; 2];
+    let [mut background, mut segmenter] = [const { None }; 2];
     let mut paths = Vec::new();
     let [mut frame_section, mut lockstep] = [false; 2];
     let mut delay_words = DelayWords::default();
@@ -468,6 +532,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--face-lost" => &mut face_lost,
             "--export-dir" => &mut export_dir,
             "--export-max-frames" => &mut export_max,
+            "--background" => &mut background,
+            "--segmenter" => &mut segmenter,
             word => match delay_words
                 .slot(word)
                 .or(fault_words.slot(word))
@@ -487,6 +553,15 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             .ok_or_else(|| format!("{word} needs a value"))?;
         once(slot, value, word)?;
     }
+    let matte_given = [
+        &matte_words.model,
+        &matte_words.every,
+        &matte_words.thread,
+        &matte_words.composite,
+    ]
+    .iter()
+    .any(|word| word.is_some());
+    let background = background_ask(background, segmenter, matte_given, lockstep)?;
     let matte = matte_words.ask(lockstep)?;
     // Checked where the export is read: nothing this tool composites may
     // reach disk, so the pair is refused whichever export flag is given.
@@ -516,6 +591,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             Mode::Paced
         },
         matte,
+        background,
     })
 }
 
@@ -1141,6 +1217,109 @@ mod tests {
         let text = format!("{options:?}");
         assert!(!text.contains("person-name"), "{text}");
         assert!(text.contains("every: 2"), "{text}");
+    }
+
+    #[test]
+    fn the_background_flags_parse_their_values() {
+        assert_eq!(parsed("").unwrap().background, None);
+        for (word, effect) in [
+            ("blur", BackgroundEffect::Blur),
+            ("image", BackgroundEffect::Picture),
+        ] {
+            let line = format!("--background {word} --segmenter seg.onnx");
+            let ask = parsed(&line).unwrap().background.unwrap();
+            assert_eq!(ask.effect, effect, "{word}");
+            assert_eq!(ask.segmenter, "seg.onnx", "{word}");
+        }
+        // Either order.
+        let ask = parsed("--segmenter s --background blur")
+            .unwrap()
+            .background;
+        assert_eq!(ask.map(|ask| ask.effect), Some(BackgroundEffect::Blur));
+        for twice in [
+            "--background blur --background blur --segmenter s",
+            "--background blur --segmenter s --segmenter s",
+        ] {
+            assert!(
+                parsed(twice).unwrap_err().ends_with("is given twice"),
+                "{twice}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_background_other_than_blur_or_image_is_refused() {
+        for word in ["plain", "none", "picture", ""] {
+            let mut words = args(&format!("{MODELS} {BASE} --segmenter s a"));
+            words.extend(["--background".to_owned(), word.to_owned()]);
+            assert_eq!(
+                parse_args(&words).err(),
+                Some(format!("--background must be blur or image, not {word:?}")),
+                "{word:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_or_segmenter_alone_is_refused() {
+        assert_eq!(
+            parsed("--background blur").err(),
+            Some("--background needs --segmenter".to_owned())
+        );
+        assert_eq!(
+            parsed("--segmenter s").err(),
+            Some("--segmenter needs --background".to_owned())
+        );
+    }
+
+    #[test]
+    fn background_or_segmenter_with_a_matte_flag_is_refused() {
+        let refused = Some(
+            "--background and --segmenter cannot be used with --matte, --matte-every, \
+             --matte-thread or --composite: they run another segmenter"
+                .to_owned(),
+        );
+        for background in [
+            "--background blur --segmenter s",
+            "--background image",
+            "--segmenter s",
+        ] {
+            for matte in [
+                "--matte m",
+                "--matte-every 2",
+                "--matte-thread own",
+                "--composite blur",
+                "--matte m --composite blur",
+            ] {
+                let line = format!("{background} {matte}");
+                assert_eq!(parsed(&line).err(), refused, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn background_or_segmenter_with_lockstep_is_refused() {
+        let refused = Some(
+            "--background and --segmenter cannot run with --lockstep: their results depend on \
+             real time"
+                .to_owned(),
+        );
+        for background in [
+            "--background blur --segmenter s",
+            "--background blur",
+            "--segmenter s",
+        ] {
+            let line = format!("--lockstep {background}");
+            assert_eq!(parsed(&line).err(), refused, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_background_asks_debug_text_does_not_hold_the_model_path() {
+        let options = parsed("--background image --segmenter /home/person-name/seg.onnx").unwrap();
+        let text = format!("{options:?}");
+        assert!(!text.contains("person-name"), "{text}");
+        assert!(text.contains("effect: Picture"), "{text}");
     }
 
     #[test]

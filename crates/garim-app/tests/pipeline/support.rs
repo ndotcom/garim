@@ -32,7 +32,7 @@ use garim_capture::fake::{
 use garim_core::{
     CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLandmarks, FaceLostSetting,
     FaceTrack, Frame, FrameMut, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, Observation,
-    PixelRect, PolicyConfig, Recovery, RegionDraw, Slot, Stage, StageError,
+    PixelRect, PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError,
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
@@ -184,6 +184,75 @@ pub fn whole_blur(sent: &Sent, n: u32) -> bool {
         height: HEIGHT,
     };
     !is_neutral(sent) && bare_pixels(sent, n, frame) == 0
+}
+
+/// The picture background's one colour as a BGRA pixel, told apart from
+/// the cover's: the whole-frame picture of the background tests.
+pub const PICTURE_PIXEL: [u8; 4] = [0x30, 0x90, 0x50, 0xFF];
+
+/// The frame drawn as having no matte, under the cover policy's own
+/// decision (`Covered` or `Holding`: a fault of the background model never
+/// changes it): under the picture the picture alone; under the blur the
+/// whole frame blurred with face A covered. The policy is what tells the
+/// picture alone from a whole-frame cover of the same picture, and the
+/// blur from a solid frame.
+pub fn no_matte_output(sent: &Sent, n: u32, background: BackgroundEffect) -> bool {
+    let covering = matches!(sent.policy, PolicyOutput::Covered | PolicyOutput::Holding);
+    covering
+        && match background {
+            BackgroundEffect::Picture => picture_alone(sent, PICTURE_PIXEL),
+            _ => whole_blur(sent, n) && face_covered(sent) && !one_colour_beside_the_cover(sent),
+        }
+}
+
+/// The harness's emoji artwork's colour ([`artwork`], an opaque 1x1 grey
+/// drawn untinted), which is also the neutral frame's colour.
+pub const ARTWORK_GREY: Bgr = Bgr {
+    blue: 0x80,
+    green: 0x80,
+    red: 0x80,
+};
+
+/// Face A's cover region under the harness's `Generous` margin: the box
+/// (56, 30, 12) grown by 0.3 of its size on each side, edges rounded
+/// outward. The emoji's square is centred on it with its longer side, so
+/// it is exactly this square.
+pub const FACE_A_REGION: PixelRect = PixelRect {
+    x: 52,
+    y: 26,
+    width: 20,
+    height: 20,
+};
+
+/// Whether every pixel of `sent` outside [`FACE_A_REGION`] is one and the
+/// same colour: a solid frame with the cover over it. A blur of the
+/// camera's checkerboard, whose first pixel carries the frame number, is
+/// not one colour.
+pub fn one_colour_beside_the_cover(sent: &Sent) -> bool {
+    let region = FACE_A_REGION;
+    let inside = |i: usize| {
+        let (x, y) = ((i as u32 % WIDTH) as i32, (i as u32 / WIDTH) as i32);
+        (region.x..region.x + region.width as i32).contains(&x)
+            && (region.y..region.y + region.height as i32).contains(&y)
+    };
+    let mut rest = sent
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !inside(*i))
+        .map(|(_, p)| p);
+    let first = rest.next();
+    rest.all(|p| Some(p) == first)
+}
+
+/// Whether face A is covered as 이모지 draws it under the harness (the one
+/// place the background tests say what a covered face looks like): its
+/// whole cover region is the artwork's grey. That grey is the neutral
+/// frame's colour, so the neutral frame is ruled out here too.
+pub fn face_covered(sent: &Sent) -> bool {
+    !is_neutral(sent) && filled(sent, FACE_A_REGION, ARTWORK_GREY)
 }
 
 /// The limits of the hung-matte test: a short frame wait, so a stop that
@@ -1483,7 +1552,15 @@ impl Setup {
             (self.size, self.whole_frame),
         );
         let landmarker = self.scripted_landmarker();
-        self.launch(detector, make_detector, landmarker, cover, make_cover)
+        let segmenter = self.scripted_segmenter();
+        self.launch(
+            detector,
+            make_detector,
+            landmarker,
+            segmenter,
+            cover,
+            make_cover,
+        )
     }
 
     /// Starts with `make_landmarker` in place of the scripted landmarker;
@@ -1506,7 +1583,15 @@ impl Setup {
             (self.size, self.whole_frame),
         );
         let landmarker = (Probe::new(self.counter), make_landmarker);
-        self.launch(detector, make_detector, landmarker, cover, make_cover)
+        let segmenter = self.scripted_segmenter();
+        self.launch(
+            detector,
+            make_detector,
+            landmarker,
+            segmenter,
+            cover,
+            make_cover,
+        )
     }
 
     /// The scripted landmarker's probe and factory.
@@ -1532,6 +1617,64 @@ impl Setup {
         (probe, make)
     }
 
+    /// The scripted segmenter's probe and factory.
+    fn scripted_segmenter(
+        &self,
+    ) -> (
+        Arc<Probe>,
+        impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<>,
+    ) {
+        let probe = Probe::new(self.counter);
+        let make = segmenter_factory(
+            &probe,
+            Arc::clone(&self.segment),
+            Arc::clone(&self.segmenter_builds),
+        );
+        (probe, make)
+    }
+
+    /// Starts with the factory `make` returns in place of the scripted
+    /// segmenter; its script and build script go unused. `make` is handed
+    /// `Harness::segmenter`'s probe, which counts every call of the factory
+    /// as a build (whatever it returns); runs reach the probe only through
+    /// a wrapper such as [`ProbedSegmenter`].
+    pub fn start_with_segmenter<S, F>(self, make: impl FnOnce(Arc<Probe>) -> F) -> Harness
+    where
+        S: Segment + 'static,
+        F: FnMut() -> Result<S, StageError> + Send + 'static,
+    {
+        let detector = Probe::new(self.counter);
+        let make_detector = detector_factory(
+            &detector,
+            Arc::clone(&self.detect),
+            Arc::clone(&self.detector_builds),
+        );
+        let cover = Probe::new(self.counter);
+        let make_cover = cover_factory(
+            &cover,
+            Arc::clone(&self.cover),
+            Arc::clone(&self.cover_builds),
+            (self.size, self.whole_frame),
+        );
+        let landmarker = self.scripted_landmarker();
+        let probe = Probe::new(self.counter);
+        let mut built = make(Arc::clone(&probe));
+        let counted = Arc::clone(&probe);
+        let make_segmenter = move || {
+            counted.change(|state| state.builds += 1);
+            built()
+        };
+        let segmenter = (probe, make_segmenter);
+        self.launch(
+            detector,
+            make_detector,
+            landmarker,
+            segmenter,
+            cover,
+            make_cover,
+        )
+    }
+
     /// Starts with `make_cover` in place of the scripted cover; the cover
     /// script, its build script and `Harness::cover` go unused.
     pub fn start_with_cover<C: Cover + 'static>(
@@ -1546,7 +1689,15 @@ impl Setup {
         );
         let cover = Probe::new(self.counter);
         let landmarker = self.scripted_landmarker();
-        self.launch(detector, make_detector, landmarker, cover, make_cover)
+        let segmenter = self.scripted_segmenter();
+        self.launch(
+            detector,
+            make_detector,
+            landmarker,
+            segmenter,
+            cover,
+            make_cover,
+        )
     }
 
     /// Starts with `make_detector` in place of the scripted detector; the
@@ -1564,7 +1715,15 @@ impl Setup {
             (self.size, self.whole_frame),
         );
         let landmarker = self.scripted_landmarker();
-        self.launch(detector, make_detector, landmarker, cover, make_cover)
+        let segmenter = self.scripted_segmenter();
+        self.launch(
+            detector,
+            make_detector,
+            landmarker,
+            segmenter,
+            cover,
+            make_cover,
+        )
     }
 
     /// Starts with both `make_detector` and `make_cover` in place of the
@@ -1577,16 +1736,33 @@ impl Setup {
         let detector = Probe::new(self.counter);
         let cover = Probe::new(self.counter);
         let landmarker = self.scripted_landmarker();
-        self.launch(detector, make_detector, landmarker, cover, make_cover)
+        let segmenter = self.scripted_segmenter();
+        self.launch(
+            detector,
+            make_detector,
+            landmarker,
+            segmenter,
+            cover,
+            make_cover,
+        )
     }
 
-    fn launch<D: Detect + 'static, L: Landmarks + 'static, C: Cover + 'static>(
+    fn launch<
+        D: Detect + 'static,
+        L: Landmarks + 'static,
+        S: Segment + 'static,
+        C: Cover + 'static,
+    >(
         self,
         detector: Arc<Probe>,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         (landmarker, make_landmarker): (
             Arc<Probe>,
             impl FnMut() -> Result<L, StageError> + Send + 'static,
+        ),
+        (segmenter, make_segmenter): (
+            Arc<Probe>,
+            impl FnMut() -> Result<S, StageError> + Send + 'static,
         ),
         cover: Arc<Probe>,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
@@ -1626,8 +1802,6 @@ impl Setup {
             make_camera()
         };
         let (gate, gate_record) = scripted_gate(self.verdicts, &landmarker);
-        let segmenter = Probe::new(self.counter);
-        let make_segmenter = segmenter_factory(&segmenter, self.segment, self.segmenter_builds);
         let receiver = receivers.remove(0);
         // `Real` goes through `Pipeline::start` itself, not the other entry
         // with the same value, so a test under it starts the product's loop.
@@ -2170,13 +2344,47 @@ impl Drop for ScriptedSegmenter {
     }
 }
 
+/// A segmenter that reports each run to `probe` as the scripted one does
+/// (by its input's frame number, on entry), then runs `inner`; after an
+/// answer it sets `out_of_range` if any value is not finite or not in
+/// `[0, 1]`.
+pub struct ProbedSegmenter<S: Segment> {
+    inner: S,
+    probe: Arc<Probe>,
+    out_of_range: Arc<AtomicBool>,
+}
+
+impl<S: Segment> ProbedSegmenter<S> {
+    pub fn new(inner: S, probe: Arc<Probe>, out_of_range: Arc<AtomicBool>) -> Self {
+        ProbedSegmenter {
+            inner,
+            probe,
+            out_of_range,
+        }
+    }
+}
+
+impl<S: Segment> Segment for ProbedSegmenter<S> {
+    fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
+        self.probe.enter(input_frame_number(input));
+        self.inner.segment(input, probabilities)?;
+        if !probabilities
+            .iter()
+            .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        {
+            self.out_of_range.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
 /// The scripted segmenter's factory: counts `builds` and `alive` on
 /// `probe`; build `k` (from 0) does as `builds(k)` says.
 pub fn segmenter_factory(
     probe: &Arc<Probe>,
     script: Script<SegmentStep>,
     builds: Script<SegmentBuild>,
-) -> impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + 'static {
+) -> impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<> {
     let probe = Arc::clone(probe);
     move || {
         let mut build = 0;

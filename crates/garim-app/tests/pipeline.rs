@@ -96,16 +96,6 @@ fn start_up_before_the_first_plan_sends_nothing_or_neutral() {
     }
 }
 
-/// Face A's cover region under the harness's `Generous` margin: the box
-/// (56, 30, 12) grown by 0.3 of its size on each side, edges rounded
-/// outward.
-const FACE_A_REGION: garim_core::PixelRect = garim_core::PixelRect {
-    x: 52,
-    y: 26,
-    width: 20,
-    height: 20,
-};
-
 /// What a `FrameCover` built as the product's factory builds it for the
 /// harness's render settings draws for frame `n` of the harness's camera
 /// under a `Covered` plan with the one region `rect`, as BGRA rows.

@@ -49,6 +49,10 @@ pub(crate) struct Read {
     /// reader took for it was exactly this row's (`mask_blurred_for` in
     /// `main.rs`); `None` otherwise: unknown, never guessed.
     pub(crate) mask_blurred: Option<bool>,
+    /// Whether a matte was available for this frame
+    /// (`Status::matte_available`), under the same rule as `mask_blurred`:
+    /// `None` when the copy was not exactly this row's.
+    pub(crate) matte_available: Option<bool>,
 }
 
 impl Read {
@@ -1689,6 +1693,7 @@ pub(crate) mod tests {
             tags: Some(tags),
             cause: None,
             mask_blurred: None,
+            matte_available: None,
         }
     }
 
@@ -2710,6 +2715,7 @@ pub(crate) mod tests {
             export: None,
             mode: crate::args::Mode::Paced,
             matte: None,
+            background: None,
         }
     }
 

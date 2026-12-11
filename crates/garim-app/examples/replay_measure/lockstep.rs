@@ -464,7 +464,7 @@ mod tests {
 mod runs {
     use std::sync::atomic::AtomicI64;
 
-    use garim_app::pipeline::Detect;
+    use garim_app::pipeline::{Detect, segmenter_factory_or_none};
     use garim_app::settings::UserSettings;
     use garim_core::{
         Cover, CoverInput, FaceLandmarks, Frame, FrameMut, LandmarkPoint, PixelRect, PolicyOutput,
@@ -669,6 +669,8 @@ mod runs {
                 // The settings below keep the hold off: the landmarker is
                 // never asked for.
                 landmarker: move || Err::<garim_vision::Landmarker, _>(never),
+                // The effect is off in these settings: never built.
+                segmenter: segmenter_factory_or_none(None),
                 cover: move |_| {
                     Ok(CopyingCover {
                         panic_at: cover_panic_at,

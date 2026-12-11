@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Where the host finds its ONNX Runtime library, the YuNet model and the
-//! face-landmark model: at one fixed place per file inside its own
-//! installation, resolved from the
-//! executable's canonical path, and nowhere else (ADR-0019). Nothing here
+//! Where the host finds its ONNX Runtime library, the YuNet model, the
+//! face-landmark model and the background model: at one fixed place per
+//! file inside its own installation, resolved from the executable's
+//! canonical path, and nowhere else (ADR-0019). Nothing here
 //! reads an environment variable or searches a list of directories, so the
 //! absolute path the loader needs (ADR-0007) has one source.
 //!
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use garim_core::{Recovery, Stage, StageError};
 use garim_vision::DetectionRule;
 
-use crate::pipeline::{DetectorSource, LandmarkSource};
+use crate::pipeline::{DetectorSource, LandmarkSource, SegmenterSource};
 
 /// The bundled YuNet model's file name (`models/MANIFEST.toml`).
 pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
@@ -46,10 +46,11 @@ pub const SEGMENTER_FILE: &str = "selfie_segmenter_landscape.onnx";
 
 /// The bundled background model's SHA-256, as `models/MANIFEST.toml`
 /// records it; a test checks this value against the manifest and the file.
-/// Unlike the face models' files, this one is not required: [`Paths`] does
-/// not name it, so nothing at start-up opens or refuses it, and a missing
-/// or refused file only keeps the background effect from running
-/// (ADR-0028, item 5).
+/// Unlike the face models' files, this one is not required: [`Paths`]
+/// names it, but nothing at a start opens or requires it; it is read when
+/// the background effect first runs, and by the self-check. A missing or
+/// refused file only keeps the background effect from running (ADR-0028,
+/// item 5).
 pub const SEGMENTER_SHA256: [u8; 32] = [
     0x9c, 0x97, 0xcb, 0xbb, 0xd7, 0x1b, 0x22, 0x25, 0x4e, 0x78, 0x19, 0xa1, 0x40, 0x79, 0x05, 0xb6,
     0x76, 0x8a, 0x3a, 0x32, 0x8a, 0xb2, 0x93, 0xd0, 0x72, 0xf0, 0x5a, 0x2f, 0x73, 0xd7, 0x6f, 0xde,
@@ -88,7 +89,7 @@ impl Layout {
     }
 }
 
-/// The three files of ADR-0019 and its amendment. Absolute when the
+/// The four files of ADR-0019 and its amendments. Absolute when the
 /// executable path they were resolved from is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -100,9 +101,15 @@ pub struct Paths {
     /// before use. Always set for an installation; absent only for a
     /// development start that did not pass `--landmark-model`.
     pub landmark_model: Option<PathBuf>,
+    /// The person-segmentation model file, checked against
+    /// [`SEGMENTER_SHA256`] before use. Named for every installation,
+    /// whether or not the file is there: a start does not open it (ADR-0028
+    /// item 5); absent only for a development start that did not pass
+    /// `--segmenter-model`.
+    pub segmenter_model: Option<PathBuf>,
 }
 
-/// The three files for an executable at `exe` under `layout`. Pure: no file
+/// The four files for an executable at `exe` under `layout`. Pure: no file
 /// is read, and the result is built from `exe`'s ancestors (never a `..`
 /// component), so it is as normal as `exe`.
 ///
@@ -138,10 +145,15 @@ pub(crate) fn locate(exe: &Path, layout: Layout) -> Option<Paths> {
         runtime_library: library,
         model: models.join("yunet").join(YUNET_FILE),
         landmark_model: Some(models.join("face_landmarks_detector").join(LANDMARKS_FILE)),
+        segmenter_model: Some(
+            models
+                .join("selfie_segmenter_landscape")
+                .join(SEGMENTER_FILE),
+        ),
     })
 }
 
-/// The three files of this installation: `std::env::current_exe()`,
+/// The four files of this installation: `std::env::current_exe()`,
 /// canonicalised (a symlinked launcher resolves to the real installation;
 /// on Windows the result is a verbatim `\\?\` path, which `std::fs` and the
 /// library loader accept), then [`locate`] under [`Layout::current`].
@@ -177,6 +189,18 @@ pub(crate) fn landmark_source(paths: &Paths) -> Option<LandmarkSource> {
         runtime_library: paths.runtime_library.clone(),
         model,
         model_sha256: LANDMARKS_SHA256,
+    })
+}
+
+/// The background model to build from `paths`, with the bundled model's
+/// digest; `None` when `paths` names no background model (a development
+/// start without `--segmenter-model`).
+pub(crate) fn segmenter_source(paths: &Paths) -> Option<SegmenterSource> {
+    let model = paths.segmenter_model.clone()?;
+    Some(SegmenterSource {
+        runtime_library: paths.runtime_library.clone(),
+        model,
+        model_sha256: SEGMENTER_SHA256,
     })
 }
 
@@ -415,9 +439,9 @@ mod tests {
 
     /// A missing background model only refuses the background effect
     /// (ADR-0028, item 5): an installation that holds the face models and
-    /// not the segmenter still resolves, and what it resolves names the
-    /// face models only, so no start-up step can open or require the
-    /// segmenter through it.
+    /// not the segmenter still resolves, and it names the segmenter's place
+    /// without that file being there, so resolving neither opens nor
+    /// requires it.
     #[test]
     fn an_installation_without_the_background_model_resolves() {
         let root = std::env::temp_dir().join(format!("garim-no-segmenter-{}", std::process::id()));
@@ -438,12 +462,70 @@ mod tests {
             runtime_library,
             model,
             landmark_model,
+            segmenter_model,
         } = paths;
         let names = [Some(runtime_library), Some(model), landmark_model];
         for path in names.iter().flatten() {
             assert!(!path.ends_with(SEGMENTER_FILE), "{}", path.display());
         }
+        let Some(segmenter) = segmenter_model else {
+            panic!("an installation names the background model");
+        };
+        assert!(
+            segmenter.ends_with(SEGMENTER_FILE),
+            "{}",
+            segmenter.display()
+        );
+        assert!(!segmenter.exists(), "{}", segmenter.display());
         drop(tree);
+    }
+
+    #[test]
+    fn locate_names_the_segmenter_under_every_layout() {
+        let cases = [
+            (
+                "/Applications/Garim.app/Contents/MacOS/Garim",
+                Layout::MacBundle,
+                "/Applications/Garim.app/Contents/Resources/models/selfie_segmenter_landscape/\
+                 selfie_segmenter_landscape.onnx",
+            ),
+            (
+                "/Program Files/Garim/garim.exe",
+                Layout::Windows,
+                "/Program Files/Garim/models/selfie_segmenter_landscape/\
+                 selfie_segmenter_landscape.onnx",
+            ),
+            (
+                "/usr/bin/garim",
+                Layout::Linux,
+                "/usr/share/garim/models/selfie_segmenter_landscape/\
+                 selfie_segmenter_landscape.onnx",
+            ),
+        ];
+        for (exe, layout, expected) in cases {
+            let located = locate(Path::new(exe), layout).and_then(|paths| paths.segmenter_model);
+            assert_eq!(located, Some(PathBuf::from(expected)), "{exe}");
+        }
+    }
+
+    #[test]
+    fn the_installed_segmenter_source_uses_the_compiled_digest() {
+        let paths = locate(Path::new("/usr/bin/garim"), Layout::Linux).unwrap();
+        let source = segmenter_source(&paths).unwrap();
+        assert_eq!(source.model_sha256, SEGMENTER_SHA256);
+        assert_eq!(Some(source.model), paths.segmenter_model);
+        assert_eq!(source.runtime_library, paths.runtime_library);
+    }
+
+    #[test]
+    fn a_development_start_without_the_flag_has_no_segmenter_source() {
+        let paths = Paths {
+            runtime_library: PathBuf::from("/lib/ort"),
+            model: PathBuf::from("m.onnx"),
+            landmark_model: Some(PathBuf::from("l.onnx")),
+            segmenter_model: None,
+        };
+        assert!(segmenter_source(&paths).is_none());
     }
 
     fn located_landmarks(exe: &str, layout: Layout) -> Option<PathBuf> {
@@ -499,6 +581,7 @@ mod tests {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
+            segmenter_model: None,
         };
         assert!(landmark_source(&paths).is_none());
     }
@@ -543,6 +626,14 @@ mod tests {
                 prop_assert!(landmarks.is_absolute(), "{}", landmarks.display());
                 prop_assert!(normal, "{}", landmarks.display());
                 prop_assert!(landmarks.ends_with(&place), "{}", landmarks.display());
+                let Some(segmenter) = paths.segmenter_model.as_deref() else {
+                    return Err(TestCaseError::fail("no background model"));
+                };
+                let normal = !segmenter.components().any(|c| c == Component::ParentDir);
+                let place = Path::new("models/selfie_segmenter_landscape").join(SEGMENTER_FILE);
+                prop_assert!(segmenter.is_absolute(), "{}", segmenter.display());
+                prop_assert!(normal, "{}", segmenter.display());
+                prop_assert!(segmenter.ends_with(&place), "{}", segmenter.display());
             }
         }
     }
