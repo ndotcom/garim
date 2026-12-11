@@ -120,3 +120,133 @@ Sources with commits and lines:
 `research_notes/가림 캠 필터 공개코드 조사/cover_artwork_and_2d_mask.md`.
 Relates to ADR-0004, ADR-0005 and ADR-0006; phase 4B replaces the
 placement, not the rule that the cover is the shape.
+
+## Amendment (approved by the maintainer on 2026-12-11): the emoji alone covers
+
+This amendment changes what "covered" means under the style 이모지, so it
+needed the maintainer's explicit approval (`privacy-invariants.md`). It
+applies to 이모지 only; the 2D mask artwork, the whole-frame covers and
+every fallback keep their fill as decided above.
+
+**Asked and answered.** The maintainer, unprompted, on 2026-12-11:
+"그냥 얼굴 가리기랑 이모지로 가리기에 색네모로 더 가려져 있던데 이부분
+해결해야 할 것 같아. 그냥 얼굴가리기 기능은 제거하자." (Under 얼굴 전체
+and 이모지 a coloured square covers the face region; under 이모지 it is
+the fill this ADR drew behind the emoji. They want it gone, and the
+style 얼굴 전체 removed.) Asked the same day, as recorded: "(1) under
+이모지, in place of the coloured square: 가 = a blur of the region under
+and around the emoji (recommended), 나 = nothing (told: where the emoji
+does not cover, on a fast move or at its edge, part of the face can show
+as it is; this loosens 'a found face is covered' for the emoji style and
+the rule's sentence must change)". Answered: "1. 이모지 뒤 아무것도
+안깜" (nothing behind the emoji).
+
+**What changes, for 이모지 only.**
+- No fill is drawn under the emoji. The emoji alone is the cover: drawn
+  exactly as before (the square on the region's longer side, its roll
+  from the eye line, the One Euro filter per track), over the camera
+  picture. A part of a found face the emoji does not reach, lags behind
+  or leaves transparent stays visible, by the maintainer's choice.
+- The defence blur: a region for which no emoji can be drawn at all (a
+  square under two pixels a side, which the detector cannot produce:
+  only a hand-made region of one pixel reaches it) is blurred over its
+  region by the same blur the health-mask style uses for a face that gets
+  no mask, so a found face is never left with no cover at all. It is
+  never triggered by how much of the face the emoji covers. This is the
+  coordinator's own choice, not the maintainer's.
+- A frame so drawn is a covered frame, not the raw frame. The rule text
+  of `CLAUDE.md` invariant 1 and of `privacy-invariants.md` (`Covered`,
+  `Holding`) says so with this amendment.
+
+**What in this ADR no longer holds for 이모지.**
+- The note under the title, "The emoji covers are unchanged.": they
+  changed, by this amendment.
+- Decision Drivers, "while a face is found it is covered, whatever the
+  artwork": under 이모지 the cover is the artwork.
+- Decision Outcome, "The cover is the shape, not the picture. Every
+  cover first fills an opaque region ... shows the fill, never the
+  face.": not for 이모지; the 2D mask and the fallbacks keep it.
+- Consequences, "coverage never depends on artwork or on five noisy
+  points": under 이모지 coverage depends on the artwork, and the roll
+  taken from the eye points changes what is covered.
+- Confirmation: the property test "the fill contains the grown box for
+  any five points" is kept for the styles that fill and, for 이모지, only
+  asserts that the draw succeeds with every pixel opaque;
+  `fill_contains_box_on_the_frame_of_a_large_jump` is kept for the 2D
+  mask and dropped for 이모지. The smoothing was chosen when the fill made
+  its lag harmless; under 이모지 the lag now shows the face for those
+  frames, by the maintainer's choice. Whether the emoji should follow the
+  raw box instead is an open question, below.
+- More Information, "phase 4B replaces the placement, not the rule that
+  the cover is the shape": the rule no longer holds for 이모지.
+- "Placement (b)" and "Steadiness" are unchanged.
+- Option (d) and the mentions of 얼굴 전체: the style 얼굴 전체 is removed
+  in the pull requests that follow this one. A stored `whole-face`
+  setting then reads as 모자이크, the remaining style that covers the
+  whole region, with one warning: the default 마스크 (the health mask)
+  leaves the eyes and forehead visible, so a user who chose a cover of
+  the whole face would be shown more without seeing why. This is the
+  coordinator's own choice, not the maintainer's.
+
+**Considered options.**
+- 가, a blur under and around the emoji: declined by the maintainer.
+- 나, nothing under the emoji: chosen.
+- Unchanged (the fill under the emoji): rejected by the maintainer's first
+  message.
+
+**Precedents** (read at pinned sources). Size: deface draws its picture
+over the detection box grown by 0.3 of the box on each side, 1.6 times
+the box, stretched to it
+([deface.py#L21-L28](https://github.com/ORB-HD/deface/blob/09b670db307b970cff6fad1848cf04d5f0810ec4/deface/deface.py#L21-L28));
+MediaPipe takes the box's longer side squared and times 1.5 as "the
+entire face"
+([face_detection_front_detection_to_roi.pbtxt#L34-L44](https://github.com/google-ai-edge/mediapipe/blob/v0.10.14/mediapipe/modules/face_landmark/face_detection_front_detection_to_roi.pbtxt#L34-L44));
+Webcamoid stretches its picture into the detection box at 1.0
+([facedetectelement.cpp#L345-L363](https://github.com/webcamoid/webcamoid/blob/9.4.0/libAvKys/Plugins/FaceDetect/src/facedetectelement.cpp#L345-L363));
+Signal blurs a square of 2.8 eye distances moved down by 0.4
+([AndroidFaceDetector.java#L63-L72](https://github.com/signalapp/Signal-Android/blob/ad9eb06ab03f3b7a6e57804a0a412dbcf43a54df/lib/image-editor/src/main/java/org/signal/imageeditor/core/AndroidFaceDetector.java#L63-L72));
+none sizes a picture by its own opaque part. Motion: deface and Webcamoid
+use each frame's raw box with no smoothing, while MediaPipe's face effect
+smooths with a filter that relaxes on fast motion
+([face_landmarks_smoothing.pbtxt#L11-L24](https://github.com/google-ai-edge/mediapipe/blob/v0.10.14/mediapipe/graphs/face_effect/subgraphs/face_landmarks_smoothing.pbtxt#L11-L24)),
+Streamlabs' face masks smooth position five times faster than rotation
+([DetectionResults.cpp#L360-L385](https://github.com/stream-labs/facemask-plugin/blob/ac4808aae14ccaa05c6b2c3971db898a06444ddc/smll/DetectionResults.cpp#L360-L385))
+and obs-detect's Kalman tracker, off by default, lags
+([Sort.cpp#L24-L69](https://github.com/royshil/obs-detect/blob/a4f4928e26b915ceaf0fc2d545d284ca1ea4bbfa/src/sort/Sort.cpp#L24-L69)).
+Loss: deface, Webcamoid and MediaPipe hold nothing (Webcamoid passes the
+raw frame,
+[facedetectelement.cpp#L312-L319](https://github.com/webcamoid/webcamoid/blob/9.4.0/libAvKys/Plugins/FaceDetect/src/facedetectelement.cpp#L312-L319)),
+obs-detect draws an unmatched track at its predicted place for 10 frames
+([Sort.cpp#L194-L208](https://github.com/royshil/obs-detect/blob/a4f4928e26b915ceaf0fc2d545d284ca1ea4bbfa/src/sort/Sort.cpp#L194-L208))
+and Streamlabs keeps the last pose for 30
+([DetectionResults.cpp#L204-L232](https://github.com/stream-labs/facemask-plugin/blob/ac4808aae14ccaa05c6b2c3971db898a06444ddc/smll/DetectionResults.cpp#L204-L232));
+none enlarges the cover during a loss, as Garim's hold does. Signal,
+obs-detect and Streamlabs were read, not copied (AGPL-3.0 and GPL-2.0).
+
+**Left to the maintainer.**
+- The animals' size and centring. Measured on the six bundled pictures,
+  the largest fully opaque disc over the picture's side is 0.87 for the
+  smileys, 0.77 for the panda, 0.72 for the dog and 0.69 for the cat
+  (0.59 if centred), so at the default size the cat's opaque face is
+  about 1.1 box sides wide and sits low, and covers less than a smiley.
+  Whether to draw the animals larger and centred on their opaque face is
+  put to the maintainer with pictures.
+- Following the raw box instead of the filter: no lag on a fast move,
+  more jitter; put to the maintainer with a measurement on the sample
+  clips.
+
+**Stated limits.**
+- On a still face the emoji's opaque part can be smaller than the face
+  box: with a smiley at the default size its opaque disc is about 1.39
+  box sides, under a square box's diagonal of 1.41, so the box's corners
+  show; with the animals more than corners (forehead, chin or the sides)
+  can show all the time.
+- A face partly out of the frame: the detector's box is clamped to the
+  frame, so the emoji sits on the visible part's box, shifted inward, and
+  the face's outer strip shows. A fix belongs to the detector's box.
+- On a fast move the emoji lags behind the face for some frames, and the
+  face shows for those frames.
+
+**Status.** Approved by the maintainer on 2026-12-11 (both answers above).
+The defence blur and the reading of a stored `whole-face` as 모자이크 are
+the coordinator's own choices.

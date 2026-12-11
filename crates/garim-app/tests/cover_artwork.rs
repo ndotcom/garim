@@ -28,8 +28,8 @@ use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
-    CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PolicyOutput, Recovery,
-    Stage, StageError, WholeFrameFill,
+    CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, LandmarkPoint, PixelFormat,
+    PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover, RenderSettings,
@@ -205,13 +205,32 @@ fn sent_with_bundled_artwork(render: RenderSettings) -> garim_vcam::fake::Sent {
     harness.send(1, 0)
 }
 
+/// The emoji alone covers (ADR-0015, amended 2026-12-11): the 12x12 box of
+/// face A lies inside the grinning emoji's opaque disc, so none of its
+/// pixels is the camera's, and none is the cover colour (no fill); the
+/// region's corner, outside the disc, is the camera's. Face A's box
+/// (56, 30, 12) grown by 0.3 of 12 on each side and rounded outward is the
+/// region (52, 26, 20, 20); frame 1 is the track's first, so the emoji is
+/// placed raw on that region.
 #[test]
-fn the_bundled_emoji_is_drawn_over_the_fill_in_the_loop() {
+fn the_bundled_emoji_is_drawn_with_no_fill_in_the_loop() {
     let sent = sent_with_bundled_artwork(emoji_settings(EmojiChoice::Grinning));
     assert_eq!(sent.policy, PolicyOutput::Covered);
     assert_eq!(sent.fallback, None);
     assert_eq!(bare_pixels(&sent, 1, face_a()), 0);
-    assert!(!filled(&sent, face_a(), COLOUR));
+    let area = face_a();
+    let colour = [COLOUR.blue, COLOUR.green, COLOUR.red, 0xFF];
+    for y in area.y..area.y + area.height as i32 {
+        for x in area.x..area.x + area.width as i32 {
+            assert_ne!(
+                pixel_at(&sent, LandmarkPoint { x, y }),
+                colour,
+                "({x}, {y})"
+            );
+        }
+    }
+    let corner = LandmarkPoint { x: 52, y: 26 };
+    assert_eq!(pixel_at(&sent, corner), camera_pixel(1, 52, 26));
 }
 
 #[test]

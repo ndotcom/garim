@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The artwork of 마스크 and 이모지 (ADR-0015): drawn over the fill, never
-//! instead of it; placed by the region and the eye line; steadied per
-//! track, afresh for a new track, a new generation and a freed slot.
+//! The artwork of 마스크 and 이모지 (ADR-0015): the 2D mask drawn over the
+//! fill, never instead of it; the emoji alone over the camera picture, or
+//! a blur where it cannot be drawn (amended 2026-12-11); placed by the
+//! region and the eye line; steadied per track, afresh for a new track, a
+//! new generation and a freed slot.
 //!
 //! "Placed raw" is tested as "drawn exactly as a new cover draws the same
 //! region on its first frame", and "filtered" as the opposite; the moves
@@ -98,25 +100,146 @@ fn artwork_is_visible_inside_the_region() {
     assert_all(&out, area, GREEN_PIXEL);
 }
 
+/// The 2D mask artwork keeps the fill under it (ADR-0015): transparent
+/// artwork shows the cover colour over the whole region.
 #[test]
-fn transparent_artwork_shows_the_fill() {
+fn the_2d_mask_keeps_its_fill() {
     let camera = uniform(size(96, 64), MARKER);
     let area = rect(30, 16, 32, 20);
     let tilted = Some(eyes((35, 30), (55, 22)));
-    for style in [CoverStyle::Mask, CoverStyle::Emoji] {
-        let clear = artwork_of(solid([0x99, 0x99, 0x99, 0]));
-        let mut cover = cover_with(camera.size(), settings(style), clear);
-        let out = drawn(&mut cover, &camera, (1, 0), &[face(area, Some(1), tilted)]);
-        assert_all(&out, area, COLOUR_PIXEL);
+    let clear = artwork_of(solid([0x99, 0x99, 0x99, 0]));
+    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), clear);
+    let out = drawn(&mut cover, &camera, (1, 0), &[face(area, Some(1), tilted)]);
+    assert_all(&out, area, COLOUR_PIXEL);
+}
+
+/// Under 이모지 the emoji alone covers (ADR-0015, amended 2026-12-11):
+/// with wholly transparent artwork every pixel of the region is the
+/// camera's, on a patterned picture, so neither a fill nor a blur was drawn.
+#[test]
+fn emoji_draws_no_fill() {
+    let camera = pattern(size(96, 64));
+    let area = rect(30, 16, 32, 20);
+    let tilted = Some(eyes((35, 30), (55, 22)));
+    let clear = artwork_of(solid([0x99, 0x99, 0x99, 0]));
+    let mut cover = cover_with(camera.size(), settings(CoverStyle::Emoji), clear);
+    let out = drawn(&mut cover, &camera, (1, 0), &[face(area, Some(1), tilted)]);
+    assert_camera(&out, &camera, area);
+}
+
+/// A 1x1 region: its square is under two pixels a side, so no emoji can be
+/// drawn, and the region is blurred instead: its pixel is neither the
+/// camera's nor the cover colour.
+#[test]
+fn a_region_whose_emoji_cannot_be_drawn_is_blurred() {
+    let camera = pattern(size(96, 64));
+    let mut cover = cover(camera.size(), settings(CoverStyle::Emoji));
+    let out = drawn(
+        &mut cover,
+        &camera,
+        (1, 0),
+        &[face(rect(40, 30, 1, 1), None, None)],
+    );
+    let got = pixel(&out, 40, 30);
+    assert_ne!(got, opaque(pixel(&camera, 40, 30)));
+    assert_ne!(got, COLOUR_PIXEL);
+    assert_eq!(got[3], 0xFF);
+}
+
+/// Opaque blue of `two_colour()` (above its diagonal), as the output's BGRA.
+const BLUE_PIXEL: [u8; 4] = [0xD0, 0x40, 0x20, 0xFF];
+
+/// For `two_colour()` drawn upright over the square region `area` (side
+/// `s`, so `16 / s` texels a pixel): the pixels whose bilinear samples lie
+/// wholly in the transparent 4x4 corner (`(k + 0.5) · 16 / s < 3.5` for the
+/// pixel `k` from the square's edge, taken as `k < 3s/16`) are the camera's
+/// exactly and never the cover colour; and the pixel over texel (12.5, 2.5),
+/// above the diagonal with every neighbour blue, is the artwork's.
+fn assert_emoji_alone(out: &FrameBuffer, camera: &FrameBuffer, area: PixelRect) {
+    assert_eq!(area.width, area.height, "a square region");
+    let s = area.width;
+    let corner = rect(area.x, area.y, 3 * s / 16, 3 * s / 16);
+    assert!(corner.width > 0);
+    assert_camera(out, camera, corner);
+    for (x, y) in positions(corner) {
+        assert_ne!(pixel(out, x, y), COLOUR_PIXEL, "({x}, {y})");
+    }
+    let (bx, by) = (area.x as u32 + 25 * s / 32, area.y as u32 + 5 * s / 32);
+    assert_eq!(pixel(out, bx, by), BLUE_PIXEL, "({bx}, {by})");
+}
+
+/// A held region (no landmarks, no track: placed raw and upright, so the
+/// square is the region) under 이모지: the emoji, and nothing under it.
+#[test]
+fn held_region_under_emoji_draws_the_emoji_and_no_fill() {
+    let camera = pattern(size(96, 64));
+    let area = rect(16, 16, 32, 32);
+    let mut cover = cover(camera.size(), settings(CoverStyle::Emoji));
+    let input = camera.frame(fixed_generation(1), 0, at(0));
+    let plan = fake_plan(
+        input.stamp(),
+        PolicyOutput::Holding,
+        &[face(area, None, None)],
+    );
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    run_cover(&mut cover, input, &plan, out.frame_mut()).unwrap();
+    assert_emoji_alone(&out, &camera, area);
+}
+
+/// A `Covered` plan with a detected face (level eyes, no track: raw and
+/// upright) and a remembered one (no landmarks): both get the emoji alone.
+#[test]
+fn covered_plan_with_a_remembered_region_draws_the_emoji_and_no_fill() {
+    let camera = pattern(size(96, 64));
+    let detected = rect(8, 8, 32, 32);
+    let remembered = rect(56, 8, 32, 32);
+    let regions = [
+        face(detected, None, Some(eyes((16, 20), (32, 20)))),
+        face(remembered, None, None),
+    ];
+    let mut cover = cover(camera.size(), settings(CoverStyle::Emoji));
+    let out = drawn(&mut cover, &camera, (1, 0), &regions);
+    assert_emoji_alone(&out, &camera, detected);
+    assert_emoji_alone(&out, &camera, remembered);
+}
+
+/// Under 이모지 the hold's switch does not exist (it is the health mask's),
+/// so every region, whatever the policy chose to draw for it, gets the
+/// emoji and no fill and no blur, with `mask_hold` off and on.
+#[test]
+fn every_kind_of_region_gets_the_emoji_and_no_fill_under_emoji() {
+    use garim_core::test_support::region_drawn;
+    use garim_core::{RegionDraw, Slot};
+    let camera = pattern(size(132, 48));
+    let areas = [rect(4, 8, 32, 32), rect(48, 8, 32, 32), rect(92, 8, 32, 32)];
+    let draws = [
+        RegionDraw::AsStyle,
+        RegionDraw::Blur,
+        RegionDraw::Mask(Slot::First),
+    ];
+    let regions: Vec<CoverRegion> = areas
+        .iter()
+        .zip(draws)
+        .map(|(area, draw)| region_drawn(*area, None, None, draw).unwrap())
+        .collect();
+    for mask_hold in [false, true] {
+        let style = RenderSettings {
+            mask_hold,
+            ..settings(CoverStyle::Emoji)
+        };
+        let out = drawn(&mut cover(camera.size(), style), &camera, (1, 0), &regions);
+        for area in areas {
+            assert_emoji_alone(&out, &camera, area);
+        }
     }
 }
 
 /// White artwork with a transparent (straight black) border, enlarged 8
-/// times over a white fill: blending premultiplied values keeps every pixel
-/// white; straight values would darken the border's ramp.
+/// times over a white camera picture: blending premultiplied values keeps
+/// every pixel white; straight values would darken the border's ramp.
 #[test]
 fn a_transparent_edge_has_no_dark_fringe() {
-    let camera = uniform(size(96, 80), MARKER);
+    let camera = uniform(size(96, 80), [0xFF; 4]);
     let white = Bgr {
         blue: 0xFF,
         green: 0xFF,
@@ -170,12 +293,14 @@ fn artwork_stays_inside_the_rotated_square() {
 }
 
 /// A region in the corner, turned 45 degrees: the square's corners lie
-/// outside the frame and are clipped; inside, the artwork is drawn.
+/// outside the frame and are clipped; inside the turned square, the artwork
+/// is drawn (outside it, under 이모지, the camera picture stays).
 #[test]
 fn a_region_at_the_frames_edge_is_drawn_clipped() {
     let camera = uniform(size(64, 48), MARKER);
     let area = rect(0, 0, 24, 24);
     let region = face(area, Some(1), Some(eyes((4, 2), (20, 18))));
+    let geometry = ((12.0, 12.0), 24.0, (16.0, 16.0));
     let mut cover = cover_with(
         camera.size(),
         settings(CoverStyle::Emoji),
@@ -186,17 +311,20 @@ fn a_region_at_the_frames_edge_is_drawn_clipped() {
     assert_eq!(pixel(&out, 0, 12), GREEN_PIXEL);
     assert_eq!(pixel(&out, 12, 0), GREEN_PIXEL);
     for (x, y) in positions(area) {
-        assert_ne!(pixel(&out, x, y), opaque(MARKER), "({x}, {y})");
+        if in_square(x, y, geometry, -1.0) {
+            assert_ne!(pixel(&out, x, y), opaque(MARKER), "({x}, {y})");
+        }
     }
 }
 
 /// Left column green, right column red, the middle transparent, enlarged
-/// 10 times: the right half never picks up green (a sample past the right
-/// edge would read the next row's first pixel), and the bottom-right pixel
-/// is the corner's own red (nothing read past the last row).
+/// 10 times, on a camera picture with no green: the right half never picks
+/// up green (a sample past the right edge would read the next row's first
+/// pixel), and the bottom-right pixel is the corner's own red (nothing read
+/// past the last row).
 #[test]
 fn bilinear_never_reads_past_the_pictures_edge() {
-    let camera = uniform(size(80, 60), MARKER);
+    let camera = uniform(size(80, 60), [0x0B, 0x00, 0x5C, 0x44]);
     let columns = picture(4, |x, _| match x {
         0 => GREEN,
         3 => RED,
@@ -210,7 +338,7 @@ fn bilinear_never_reads_past_the_pictures_edge() {
     );
     let out = drawn(&mut cover, &camera, (1, 0), &[face(area, None, None)]);
     for (x, y) in positions(rect(40, 10, 20, 40)) {
-        assert!(pixel(&out, x, y)[1] <= COLOUR_PIXEL[1], "({x}, {y})");
+        assert_eq!(pixel(&out, x, y)[1], 0, "({x}, {y})");
     }
     assert_eq!(pixel(&out, 59, 49), RED_PIXEL);
     assert_eq!(pixel(&out, 20, 49), GREEN_PIXEL);
@@ -378,8 +506,10 @@ fn a_track_that_leaves_frees_its_slot() {
     assert!(!drawn_raw(&out, &camera, newcomer(4)));
 }
 
-/// ADR-0015: the fill follows the region on every frame, unsmoothed, while
-/// the artwork lags behind a jump; no camera pixel of the new region shows.
+/// ADR-0015: under the 2D mask the fill follows the region on every frame,
+/// unsmoothed, while the artwork lags behind a jump; no camera pixel of the
+/// new region shows. (이모지 draws no fill, so its lag shows the camera
+/// picture for those frames: ADR-0015, amended 2026-12-11.)
 #[test]
 fn fill_contains_box_on_the_frame_of_a_large_jump() {
     let camera = uniform(size(120, 90), MARKER);
@@ -390,7 +520,7 @@ fn fill_contains_box_on_the_frame_of_a_large_jump() {
         (artwork_of(solid(GREEN)), true),
         (artwork_of(solid([0; 4])), false),
     ] {
-        let mut cover = cover_with(camera.size(), settings(CoverStyle::Emoji), artwork);
+        let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), artwork);
         drawn(&mut cover, &camera, (1, 0), &[before]);
         let out = drawn(&mut cover, &camera, (1, 1), &[after]);
         for (x, y) in positions(after.rect()) {
@@ -424,10 +554,14 @@ fn five_points() -> impl Strategy<Value = FaceLandmarks> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// ADR-0015's property: for any five points, the region is filled. With
-    /// transparent artwork every region pixel is the fill colour exactly;
-    /// with opaque artwork none is the camera picture. A frame 1 ms before,
-    /// at another place, runs the filter too.
+    /// ADR-0015's property, for the 2D mask, which keeps its fill: for any
+    /// five points, the region is filled. With transparent artwork every
+    /// region pixel is the fill colour exactly; with opaque artwork none is
+    /// the camera picture. Under 이모지, which draws no fill (ADR-0015,
+    /// amended 2026-12-11), the draw succeeds and every pixel is opaque for
+    /// any five points; regions clipped to 1 pixel a side reach its fault
+    /// path, the blur of a region whose emoji cannot be drawn, at random. A
+    /// frame 1 ms before, at another place, runs the filter too.
     #[test]
     fn the_fill_contains_the_region_for_any_five_points(
         landmarks in five_points(),
@@ -445,11 +579,15 @@ proptest! {
         for (artwork, opaque_art) in [(artwork(), true), (artwork_of(solid([0; 4])), false)] {
             let mut cover = cover_with(camera.size(), settings(style), artwork);
             drawn(&mut cover, &camera, (1, 0), &[first]);
+            // `drawn` unwraps the cover's result: an `Err` fails the case.
             let out = drawn(&mut cover, &camera, (1, 1), &[second]);
             for (px, py) in positions(inside) {
                 let got = pixel(&out, px, py);
-                prop_assert_ne!(got, opaque(MARKER), "pixel ({}, {})", px, py);
                 prop_assert_eq!(got[3], 0xFF);
+                if style == CoverStyle::Emoji {
+                    continue;
+                }
+                prop_assert_ne!(got, opaque(MARKER), "pixel ({}, {})", px, py);
                 if !opaque_art {
                     prop_assert_eq!(got, COLOUR_PIXEL, "pixel ({}, {})", px, py);
                 }

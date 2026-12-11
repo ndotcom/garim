@@ -90,9 +90,11 @@ pub struct StandRequest {
 ///
 /// The rectangle is the final area: already grown by [`CoverMargin`], and
 /// while `Holding` also the held, enlarged box. It is not smoothed; a cover
-/// may smooth what it draws, but its opaque fill contains this rectangle on
-/// every frame (ADR-0015). Smoothing state is keyed by [`CoverRegion::track`];
-/// a region without a track carries no smoothing state.
+/// may smooth what it draws, but what a cover draws in it is the style's: a
+/// fill or blocks that contain it, a blur over it, or, under the emoji
+/// style, the emoji alone (ADR-0015, amended 2026-12-11). Smoothing state
+/// is keyed by [`CoverRegion::track`]; a region without a track carries no
+/// smoothing state.
 #[derive(Clone, Copy)]
 pub struct CoverRegion {
     rect: PixelRect,
