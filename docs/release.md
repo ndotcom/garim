@@ -214,6 +214,19 @@ a refused upload leaves in the run's artifacts.
 
 ## Before a tag
 
+- No tag is cut until the licence of the default background photographs
+  that are compiled into the binary has been read at its source: the
+  archived Unsplash licence page of 2017-05-02
+  (`web.archive.org/web/20170502220910/https://unsplash.com/license`) is
+  read and quoted in `assets/backgrounds/photos/SOURCES.md`, and the
+  review state on Wikimedia Commons of each compiled-in Unsplash copy is
+  read again and entered there with the date. Until then the record says
+  that those copies do not meet its own rule as written (no capture shows
+  licence wording on a photo's page; the licence of that time is attested
+  only by Commons' `Unsplash` template). `living-room.jpg` went out in the
+  0.0.x rehearsal tags under the same gap. (The license-auditor's
+  condition on the picker's first slice, 2026-12-12; entered by the
+  coordinator.)
 - A manual run of `release.yml` on the commit to be tagged is green
   whole. It publishes nothing: `publish` does not run in a manual run.
   Nothing proves `sign-update.yml` before a tag: its `sign` gets the key
