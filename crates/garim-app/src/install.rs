@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use garim_core::{Recovery, Stage, StageError};
 use garim_vision::DetectionRule;
 
-use crate::pipeline::{DetectorSource, LandmarkSource, SegmenterSource};
+use crate::pipeline::{DetectorSource, LandmarkSource, SegmenterSource, segmenter_file_ok};
 
 /// The bundled YuNet model's file name (`models/MANIFEST.toml`).
 pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
@@ -47,10 +47,10 @@ pub const SEGMENTER_FILE: &str = "selfie_segmenter_landscape.onnx";
 /// The bundled background model's SHA-256, as `models/MANIFEST.toml`
 /// records it; a test checks this value against the manifest and the file.
 /// Unlike the face models' files, this one is not required: [`Paths`]
-/// names it, but nothing at a start opens or requires it; it is read when
-/// the background effect first runs, and by the self-check. A missing or
-/// refused file only keeps the background effect from running (ADR-0028,
-/// item 5).
+/// names it, and a start only checks it ([`has_segmenter`]); it is loaded
+/// when the background effect first runs, and by the self-check. A missing
+/// or refused file only keeps the background effect from running
+/// (ADR-0028, item 5).
 pub const SEGMENTER_SHA256: [u8; 32] = [
     0x9c, 0x97, 0xcb, 0xbb, 0xd7, 0x1b, 0x22, 0x25, 0x4e, 0x78, 0x19, 0xa1, 0x40, 0x79, 0x05, 0xb6,
     0x76, 0x8a, 0x3a, 0x32, 0x8a, 0xb2, 0x93, 0xd0, 0x72, 0xf0, 0x5a, 0x2f, 0x73, 0xd7, 0x6f, 0xde,
@@ -103,9 +103,11 @@ pub struct Paths {
     pub landmark_model: Option<PathBuf>,
     /// The person-segmentation model file, checked against
     /// [`SEGMENTER_SHA256`] before use. Named for every installation,
-    /// whether or not the file is there: a start does not open it (ADR-0028
-    /// item 5); absent only for a development start that did not pass
-    /// `--segmenter-model`.
+    /// whether or not the file is there. A start reads and hashes it once,
+    /// off the frame path, only to tell the window whether 흐림 and 이미지
+    /// can be offered ([`has_segmenter`]); a missing or changed file is not
+    /// an error of the start (ADR-0028 item 5). Absent only for a
+    /// development start that did not pass `--segmenter-model`.
     pub segmenter_model: Option<PathBuf>,
 }
 
@@ -202,6 +204,20 @@ pub(crate) fn segmenter_source(paths: &Paths) -> Option<SegmenterSource> {
         model,
         model_sha256: SEGMENTER_SHA256,
     })
+}
+
+/// Whether the background model at `paths` (given, or else this
+/// installation's, as the real source resolves them) is the bundled one, so
+/// the window may offer 흐림 and 이미지. Reads and hashes the file once,
+/// off the frame path; loads no ONNX Runtime. `false` when there is no
+/// installation and no paths were given, when no background model is
+/// named, or when the file is missing or has another digest; none of these
+/// is an error of the start.
+pub fn has_segmenter(paths: Option<&Paths>) -> bool {
+    match paths.cloned().map_or_else(installed, Ok) {
+        Ok(paths) => segmenter_source(&paths).is_some_and(|source| segmenter_file_ok(&source)),
+        Err(_) => false,
+    }
 }
 
 /// [`installed`] for a given executable path and layout, so the
@@ -526,6 +542,37 @@ mod tests {
             segmenter_model: None,
         };
         assert!(segmenter_source(&paths).is_none());
+    }
+
+    /// The test executable is not inside an installation, so without given
+    /// paths there is no background model to offer.
+    #[test]
+    fn has_segmenter_is_false_without_an_installation() {
+        assert!(installed().is_err(), "the test runs inside an installation");
+        assert!(!has_segmenter(None));
+    }
+
+    #[test]
+    fn has_segmenter_follows_the_named_file() {
+        let paths = |segmenter_model| Paths {
+            runtime_library: PathBuf::from("/no-such-dir/libonnxruntime.dylib"),
+            model: PathBuf::from("m.onnx"),
+            landmark_model: None,
+            segmenter_model,
+        };
+        let bundled = repository_file("models/selfie_segmenter_landscape").join(SEGMENTER_FILE);
+        assert!(
+            has_segmenter(Some(&paths(Some(bundled)))),
+            "the bundled model"
+        );
+        let missing = std::env::temp_dir()
+            .join("garim-no-such-dir")
+            .join(SEGMENTER_FILE);
+        assert!(
+            !has_segmenter(Some(&paths(Some(missing)))),
+            "a missing file"
+        );
+        assert!(!has_segmenter(Some(&paths(None))), "no model named");
     }
 
     fn located_landmarks(exe: &str, layout: Layout) -> Option<PathBuf> {

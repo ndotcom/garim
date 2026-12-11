@@ -20,6 +20,9 @@ struct Window {
     /// `Some`: the groups run through [`group_asking`] with these items
     /// asking first; `None`: through [`group`].
     asks: Option<[bool; 4]>,
+    /// `Some`: the groups run through [`group_enabled`] with these items
+    /// enabled (and `asks`, or nothing, asking first).
+    enabled: Option<[bool; 4]>,
     /// Every index a group returned, by group, in order.
     returned: Vec<(usize, usize)>,
 }
@@ -30,7 +33,16 @@ fn window(groups: usize) -> Window {
         looks: Vec::new(),
         ctx: themed(),
         asks: None,
+        enabled: None,
         returned: Vec::new(),
+    }
+}
+
+/// A window whose groups run through [`group_enabled`] with `enabled`.
+fn enabling(groups: usize, enabled: [bool; 4]) -> Window {
+    Window {
+        enabled: Some(enabled),
+        ..window(groups)
     }
 }
 
@@ -78,9 +90,17 @@ impl Window {
             let paint = |_: &Painter, index, _: &Item<'_>, look| {
                 looks.push((group_index, index, look));
             };
-            let chosen = match self.asks {
-                None => group(ui, id, area, label, &items, now, paint),
-                Some(asks) => group_asking(ui, id, area, label, &items, now, |at| asks[at], paint),
+            let asks = self.asks;
+            let chosen = match (asks, self.enabled) {
+                (_, Some(enabled)) => {
+                    let asks_first = |at: usize| asks.is_some_and(|asks| asks[at]);
+                    let on = |at: usize| enabled[at];
+                    group_enabled(ui, id, area, label, &items, now, asks_first, on, paint)
+                }
+                (None, None) => group(ui, id, area, label, &items, now, paint),
+                (Some(asks), None) => {
+                    group_asking(ui, id, area, label, &items, now, |at| asks[at], paint)
+                }
             };
             if let Some(chosen) = chosen {
                 self.returned.push((group_index, chosen));
@@ -501,4 +521,215 @@ fn an_item_that_asks_first_is_returned_but_never_shown_chosen() {
     // An item that does not ask is chosen as `group` chooses it.
     window.pass(arrow(Key::ArrowLeft));
     assert_eq!(window.chosen[0], 0);
+}
+
+/// `keys` pressed and released `times` times over, in one pass.
+fn arrows(keys: Key, times: usize) -> Vec<Event> {
+    (0..times).flat_map(|_| arrow(keys)).collect()
+}
+
+/// An AccessKit Click request on item `index` of group 0.
+fn accessibility_click(index: usize) -> Vec<Event> {
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: item_id(group_id(0), index).accesskit_id(),
+        data: None,
+    };
+    vec![Event::AccessKitActionRequest(request)]
+}
+
+/// The same input through `group` and through `group_enabled` with every
+/// item enabled gives the same choices, looks, focus and tree on every
+/// pass, several arrows in one pass included.
+#[test]
+fn group_with_every_item_enabled_is_group() {
+    let mut plain = window(2);
+    let mut enabled = enabling(2, [true; 4]);
+    let script: Vec<Step> = vec![
+        Box::new(|w| w.pass(Vec::new())),
+        Box::new(|w| w.pass(key(Key::Tab))),
+        Box::new(|w| w.pass(arrow(Key::ArrowRight))),
+        Box::new(|w| w.pass(arrows(Key::ArrowLeft, 3))),
+        Box::new(|w| w.pass(arrows(Key::ArrowDown, 2))),
+        Box::new(|w| w.pass([arrow(Key::ArrowRight), arrow(Key::ArrowUp)].concat())),
+        Box::new(|w| w.click(item_rect(0, 0).center())),
+        Box::new(|w| w.pass(accessibility_click(3))),
+        Box::new(|w| w.pass(arrow(Key::ArrowLeft))),
+        Box::new(|w| w.pass(key(Key::Tab))),
+        Box::new(|w| w.pass(arrow(Key::ArrowUp))),
+        Box::new(|w| w.click(item_rect(1, 3).center())),
+        Box::new(|w| w.pass(key(Key::Escape))),
+        Box::new(|w| w.pass(Vec::new())),
+    ];
+    for (step, run) in script.iter().enumerate() {
+        let (one, two) = (run(&mut plain), run(&mut enabled));
+        assert_eq!(plain.chosen, enabled.chosen, "step {step}");
+        assert_eq!(plain.looks, enabled.looks, "step {step}");
+        assert_eq!(plain.returned, enabled.returned, "step {step}");
+        assert_eq!(
+            plain.focused_group(),
+            enabled.focused_group(),
+            "step {step}"
+        );
+        assert_eq!(toggled_names(&one), toggled_names(&two), "step {step}");
+        assert_eq!(focused_label(&one), focused_label(&two), "step {step}");
+        let disabled = |tree: &Tree| items_of(tree).iter().filter(|n| n.is_disabled()).count();
+        assert_eq!(disabled(&two), 0, "step {step}");
+    }
+    assert!(plain.returned.len() >= 4, "{:?}", plain.returned);
+}
+
+/// A focused group 0 of a window whose items are `enabled`, with `chosen`.
+fn focused_enabling(enabled: [bool; 4], chosen: usize) -> Window {
+    let mut window = enabling(1, enabled);
+    window.chosen[0] = chosen;
+    window.pass(Vec::new());
+    window.pass(key(Key::Tab));
+    window
+}
+
+#[test]
+fn an_arrow_steps_over_a_disabled_item() {
+    let mut window = focused_enabling([true, false, true, true], 0);
+    for (pressed, expected) in [
+        (Key::ArrowRight, 2),
+        (Key::ArrowLeft, 0),
+        (Key::ArrowDown, 2),
+        (Key::ArrowUp, 0),
+    ] {
+        window.pass(arrow(pressed));
+        assert_eq!(window.chosen[0], expected, "{pressed:?}");
+        assert_eq!(window.focused_group(), Some(0), "{pressed:?}");
+    }
+}
+
+#[test]
+fn an_arrow_with_no_enabled_item_ahead_changes_nothing() {
+    let mut window = focused_enabling([true, true, false, false], 1);
+    for pressed in [Key::ArrowRight, Key::ArrowDown] {
+        window.pass(arrow(pressed));
+        assert_eq!(window.chosen[0], 1, "{pressed:?}");
+        assert_eq!(window.focused_group(), Some(0), "{pressed:?}");
+    }
+    let mut window = focused_enabling([false, false, true, true], 2);
+    for pressed in [Key::ArrowLeft, Key::ArrowUp] {
+        window.pass(arrow(pressed));
+        assert_eq!(window.chosen[0], 2, "{pressed:?}");
+        assert_eq!(window.focused_group(), Some(0), "{pressed:?}");
+    }
+    assert!(window.returned.is_empty(), "{:?}", window.returned);
+}
+
+/// A stored choice that can no longer be made is left by an arrow toward
+/// an enabled item, and stays where no enabled item lies ahead.
+#[test]
+fn a_chosen_disabled_item_is_left_by_arrow() {
+    let mut window = focused_enabling([true, false, false, false], 2);
+    window.pass(arrow(Key::ArrowRight));
+    assert_eq!(window.chosen[0], 2);
+    assert!(window.returned.is_empty(), "{:?}", window.returned);
+    window.pass(arrow(Key::ArrowLeft));
+    assert_eq!(window.chosen[0], 0);
+    assert_eq!(window.returned, [(0, 0)]);
+    // And it is not returned to.
+    window.pass(arrow(Key::ArrowRight));
+    assert_eq!(window.chosen[0], 0);
+}
+
+/// The net count of a pass's arrows is walked one enabled item at a time,
+/// and the walk ends at the last enabled item in its direction.
+#[test]
+fn several_arrows_in_one_pass_walk_enabled_items() {
+    let mut window = focused_enabling([true, false, true, true], 0);
+    window.pass(arrows(Key::ArrowRight, 2));
+    assert_eq!(window.chosen[0], 3);
+    window.pass(arrows(Key::ArrowLeft, 2));
+    assert_eq!(window.chosen[0], 0);
+    window.pass(arrows(Key::ArrowRight, 3));
+    assert_eq!(window.chosen[0], 3, "past the last enabled item");
+    window.pass([arrows(Key::ArrowLeft, 2), arrow(Key::ArrowRight)].concat());
+    assert_eq!(window.chosen[0], 2, "the net count, one step back");
+    window.pass([arrow(Key::ArrowLeft), arrow(Key::ArrowRight)].concat());
+    assert_eq!(window.chosen[0], 2, "a net count of nothing");
+    assert_eq!(window.focused_group(), Some(0));
+}
+
+#[test]
+fn a_click_on_a_disabled_item_is_ignored() {
+    let mut window = enabling(1, [true, true, false, true]);
+    window.pass(Vec::new());
+    let tree = window.click(item_rect(0, 2).center());
+    assert_eq!(window.chosen[0], 1);
+    assert_eq!(toggled_names(&tree), [NAMES[1]]);
+    window.pass(accessibility_click(2));
+    let tree = window.pass(Vec::new());
+    assert_eq!(window.chosen[0], 1);
+    assert_eq!(toggled_names(&tree), [NAMES[1]]);
+    assert!(window.returned.is_empty(), "{:?}", window.returned);
+    let node = items_of(&tree)
+        .into_iter()
+        .find(|node| node.label() == Some(NAMES[2]))
+        .expect("the disabled item");
+    assert!(!node.supports_action(egui::accesskit::Action::Click));
+    // The control: an enabled item is still chosen by a click.
+    window.click(item_rect(0, 3).center());
+    assert_eq!(window.chosen[0], 3);
+}
+
+/// The disabled item's node says so, the others' do not; a description a
+/// caller adds to that node after the group has drawn it stays.
+#[test]
+fn a_disabled_item_is_announced_as_disabled() {
+    let ctx = themed();
+    let items: Vec<Item<'_>> = NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Item {
+            name,
+            rect: item_rect(0, index),
+        })
+        .collect();
+    let enabled = [true, false, true, false];
+    let tree = frame(&ctx, Vec::new(), |ui| {
+        let id = group_id(0);
+        let on = |at: usize| enabled[at];
+        let paint = |_: &Painter, _, _: &Item<'_>, _| {};
+        group_enabled(ui, id, area(0), LABELS[0], &items, 1, |_| false, on, paint);
+        ui.ctx()
+            .accesskit_node_builder(item_id(id, 1), |node| node.set_description("Why"));
+    });
+    let nodes = items_of(&tree);
+    let by_name = |name: &str| {
+        nodes
+            .iter()
+            .find(|node| node.label() == Some(name))
+            .expect("an item")
+    };
+    for (index, name) in NAMES.iter().enumerate() {
+        assert_eq!(by_name(name).is_disabled(), !enabled[index], "{name}");
+    }
+    let chosen_disabled = by_name(NAMES[1]);
+    assert_eq!(chosen_disabled.toggled(), Some(Toggled::True));
+    assert_eq!(chosen_disabled.description(), Some("Why"));
+}
+
+#[test]
+fn a_disabled_item_looks_disabled() {
+    let mut window = enabling(1, [true, false, true, false]);
+    window.pass(Vec::new());
+    let looks: Vec<(usize, bool, bool)> = window
+        .looks
+        .iter()
+        .map(|(_, index, look)| (*index, look.enabled, look.chosen))
+        .collect();
+    assert_eq!(
+        looks,
+        [
+            (0, true, false),
+            (1, false, true),
+            (2, true, false),
+            (3, false, false)
+        ]
+    );
 }

@@ -137,7 +137,7 @@ pub struct UserSettings {
     /// 가리는 범위.
     pub margin: CoverMargin,
     /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
-    /// chosen; no control offers it, so only the settings file sets it.
+    /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,

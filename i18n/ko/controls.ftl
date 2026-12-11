@@ -1,5 +1,6 @@
-# The two controls under the preview (docs/ui-spec.md section 4): the
-# cover style, and the middle control that follows it. One message per
+# The three controls under the preview (docs/ui-spec.md section 4): the
+# cover style, the middle control that follows it, and the background
+# effect. One message per
 # identifier in `window::controls::CONTROLS_IDS`. The colour names are
 # design/tokens.json's; the emoji names are shortened from Unicode CLDR's
 # Korean names.
@@ -32,3 +33,11 @@ controls-emoji-cat = 고양이
 controls-emoji-dog = 강아지
 # draft (A4-5): not yet confirmed by the maintainer
 controls-emoji-panda = 판다
+# The 배경 row's words and its refusal's sentences are docs/ui-spec.md
+# section 4's.
+controls-background = 배경
+controls-background-none = 그대로
+controls-background-blur = 흐림
+controls-background-image = 이미지
+controls-background-unavailable = 설치 파일에 문제가 있어요. 다시 설치해 주세요
+controls-background-unavailable-detail = 배경 효과에 필요한 파일이 없거나 손상됐어요. Garim을 다시 설치해 주세요

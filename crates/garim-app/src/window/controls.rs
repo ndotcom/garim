@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The two controls under the preview (`docs/ui-spec.md` section 4): 가리는
-//! 방식, a segmented control of three (마스크, 모자이크, 이모지), and below it
-//! the middle control the mode selects, in a slot of one fixed height: the
-//! six colour swatches (마스크 색), the three mosaic sizes, or the six emoji.
-//! Below the slot the 배경 row's height is left empty until the background
-//! effect exists.
+//! The three controls under the preview (`docs/ui-spec.md` section 4):
+//! 가리는 방식, a segmented control of three (마스크, 모자이크, 이모지), below
+//! it the middle control the mode selects, in a slot of one fixed height
+//! (the six colour swatches (마스크 색), the three mosaic sizes, or the six
+//! emoji), and below the slot 배경, a segmented control of three (그대로,
+//! 흐림, 이미지).
 //!
 //! Invariants:
-//! - These controls choose how a face is covered, never whether: they
-//!   change only `style`, `colour`, `mosaic` and `emoji`, and pass every
-//!   other setting through as it came.
+//! - These controls choose how a face is covered, never whether, and what
+//!   is drawn behind the person: they change only `style`, `colour`,
+//!   `mosaic`, `emoji` and `background`, and pass every other setting
+//!   through as it came.
 //! - Nothing outside the slot moves when the mode changes, and nothing
 //!   moves with the language: every rect comes from the tokens and the
 //!   width, never from a text's length. A segment's text too long for it
@@ -20,7 +21,9 @@
 //!   item is marked by a tick or the segment's fill, never by a ring; the
 //!   ring is keyboard focus only. Nothing clips the ring or the badge.
 //! - The chosen colour's or emoji's name at the right of the label row is
-//!   painted text without a node: the chosen item already carries it.
+//!   painted text without a node: the chosen item already carries it. So
+//!   is the reason at the right of the 배경 label row while 흐림 and 이미지
+//!   are refused: the disabled items' descriptions carry the reason.
 //! - Sizes, gaps, radii and colours are `design/components.css`'s (`.seg`,
 //!   `.group .label`, `.swatches`, `.swatch`, `.picked`) through
 //!   [`tokens`]; the few lengths the CSS writes as literals with no token
@@ -33,13 +36,13 @@ use egui::{
     StrokeKind, TextureHandle, TextureOptions, Ui, WidgetText, pos2, vec2,
 };
 use garim_core::CoverStyle;
-use garim_render::{EmojiChoice, MosaicSize};
+use garim_render::{BackgroundEffect, EmojiChoice, MosaicSize};
 
 use crate::i18n::Strings;
 use crate::settings::{OFFERED_STYLES, Swatch, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, size, space};
-use crate::window::group::{Item, ItemLook, focus_ring, group};
+use crate::window::group::{Item, ItemLook, focus_ring, group, group_enabled, item_id};
 
 /// `.seg button`'s `min-height`; no token holds it.
 const SEGMENT_HEIGHT: f32 = 34.0;
@@ -48,7 +51,7 @@ const TRACK_HEIGHT: f32 = SEGMENT_HEIGHT + 2.0 * space::X1;
 /// `.swatches`: a 32 px swatch or emoji with `padding: 4px 0`.
 const ROW_HEIGHT: f32 = size::SWATCH + 2.0 * space::X1;
 /// A label row (`.group .label`, `t4-medium`), the group's `gap` and a
-/// segmented control: the 가리는 방식 group, and the 배경 row's room.
+/// segmented control: the 가리는 방식 group, and the 배경 group.
 const GROUP_HEIGHT: f32 = tokens::T4_MEDIUM.line_height + space::X2 + TRACK_HEIGHT;
 /// The middle slot: a label row, the gap and the tallest of the three
 /// middle controls, so changing the mode never moves what is below.
@@ -94,9 +97,32 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     EMOJI_IDS[3],
     EMOJI_IDS[4],
     EMOJI_IDS[5],
+    BACKGROUND_ID,
+    BACKGROUND_IDS[0],
+    BACKGROUND_IDS[1],
+    BACKGROUND_IDS[2],
+    BACKGROUND_UNAVAILABLE_ID,
+    BACKGROUND_UNAVAILABLE_DETAIL_ID,
 ];
 
 const STYLE_ID: &str = "controls-style";
+
+const BACKGROUND_ID: &str = "controls-background";
+const BACKGROUND_EFFECTS: [BackgroundEffect; 3] = [
+    BackgroundEffect::None,
+    BackgroundEffect::Blur,
+    BackgroundEffect::Picture,
+];
+const BACKGROUND_IDS: [&str; 3] = [
+    "controls-background-none",
+    "controls-background-blur",
+    "controls-background-image",
+];
+/// The reason at the right end of the 배경 label row while the effects are
+/// refused.
+const BACKGROUND_UNAVAILABLE_ID: &str = "controls-background-unavailable";
+/// The refused segments' accessible description.
+const BACKGROUND_UNAVAILABLE_DETAIL_ID: &str = "controls-background-unavailable-detail";
 
 /// The names of [`OFFERED_STYLES`], in its order.
 const STYLE_IDS: [&str; 3] = [
@@ -203,12 +229,14 @@ fn upload(ctx: &egui::Context, png: &[u8], index: usize) -> Option<TextureHandle
 /// Draws the controls for one pass under what `ui` has placed, at the
 /// window's side margins. Returns `user` with this pass's choice applied,
 /// when the user changed something; never touches the settings it does
-/// not show.
+/// not show. `has_segmenter` says whether the background model is usable:
+/// without it 흐림 and 이미지 cannot be chosen.
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
     user: &UserSettings,
     pictures: &mut EmojiPictures,
+    has_segmenter: bool,
 ) -> Option<UserSettings> {
     // The preview and the first control are `space-x4` apart; egui already
     // puts its item spacing between the two allocations.
@@ -231,7 +259,79 @@ pub(crate) fn controls(
     // From the style chosen in this very pass, so the slot never shows the
     // old mode's control for a frame.
     middle_control(ui, strings, slot, &mut next, pictures);
+    let background_row = Rect::from_min_size(
+        pos2(inner.left(), slot.bottom() + space::X4),
+        vec2(inner.width(), GROUP_HEIGHT),
+    );
+    let background = (user.background, has_segmenter);
+    if let Some(effect) = background_control(ui, strings, background_row, background) {
+        next.background = effect;
+    }
     (next != *user).then_some(next)
+}
+
+/// 배경: its label row and its segmented control. Without the model
+/// (`has_segmenter` false) only 그대로 can be chosen: the row's label row
+/// carries the reason, and each refused segment its fuller sentence as its
+/// accessible description. Returns the effect chosen in this pass, if it
+/// changed.
+fn background_control(
+    ui: &mut Ui,
+    strings: &Strings,
+    row: Rect,
+    (background, has_segmenter): (BackgroundEffect, bool),
+) -> Option<BackgroundEffect> {
+    let label = strings.label(BACKGROUND_ID);
+    let track = if has_segmenter {
+        label_row(ui, row, &label, false)
+    } else {
+        let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
+        label_row_with_reason(ui, row, &label, &reason)
+    };
+    let names = BACKGROUND_IDS.map(|id| strings.label(id));
+    let chosen = index_of(&BACKGROUND_EFFECTS, background);
+    let id = Id::unique("garim-controls-background");
+    let enabled = |index| has_segmenter || BACKGROUND_EFFECTS[index] == BackgroundEffect::None;
+    let picked = segmented(ui, id, track, &label, &names, chosen, enabled);
+    if !has_segmenter {
+        let detail = strings.label(BACKGROUND_UNAVAILABLE_DETAIL_ID);
+        for index in (0..names.len()).filter(|&index| !enabled(index)) {
+            ui.ctx().accesskit_node_builder(item_id(id, index), |node| {
+                node.set_description(detail.as_str());
+            });
+        }
+    }
+    picked.map(|index| BACKGROUND_EFFECTS[index])
+}
+
+/// [`label_row`] for a row whose choices are refused: the label keeps to
+/// the row's left half, and `reason` stands at the row's right end in the
+/// style of [`chosen_name`], in the width the label leaves (one line, cut
+/// with an ellipsis); when that width cannot hold even the ellipsis,
+/// nothing of it is painted. Painted without a node.
+fn label_row_with_reason(ui: &Ui, area: Rect, label: &str, reason: &str) -> Rect {
+    let palette = tokens::palette(ui.ctx().theme());
+    let token = &tokens::T4_MEDIUM;
+    let painter = ui.painter();
+    let muted = palette.fg_neutral_muted.color32();
+    let galley = one_row(painter, label, token, muted, name_width(area));
+    let used = galley.size().x;
+    painter.galley(area.min, galley, Color32::PLACEHOLDER);
+    let allowed = area.width() - used - space::X2;
+    let colour = palette.fg_neutral.color32();
+    // The character egui cuts a row with, measured as it would be painted.
+    let overflow = egui::text::TextWrapping::default().overflow_character;
+    let overflow = overflow.map(String::from).unwrap_or_default();
+    let ellipsis = one_row(painter, &overflow, token, colour, f32::INFINITY)
+        .size()
+        .x;
+    if allowed >= ellipsis {
+        let galley = one_row(painter, reason, token, colour, allowed);
+        let pos = pos2(area.right() - galley.size().x, area.top());
+        painter.galley(pos, galley, Color32::PLACEHOLDER);
+    }
+    let top = area.top() + token.line_height + space::X2;
+    Rect::from_min_max(pos2(area.left(), top), area.max)
 }
 
 /// 가리는 방식: its label row and its segmented control.
@@ -247,6 +347,7 @@ fn style_control(ui: &mut Ui, strings: &Strings, row: Rect, style: CoverStyle) -
         &label,
         &names,
         chosen,
+        |_| true,
     )
 }
 
@@ -271,7 +372,7 @@ fn middle_control(
             let names = MOSAIC_IDS.map(|id| strings.label(id));
             let chosen = index_of(&MOSAICS, next.mosaic);
             let id = Id::unique("garim-controls-mosaic");
-            if let Some(index) = segmented(ui, id, track, &label, &names, chosen) {
+            if let Some(index) = segmented(ui, id, track, &label, &names, chosen, |_| true) {
                 next.mosaic = MOSAICS[index];
             }
         }
@@ -346,8 +447,9 @@ fn one_row(
 }
 
 /// `.seg` at the top of `area`: the track and `names.len()` equal segments,
-/// one row each, as the group `id` named `label`. Returns the index chosen
-/// in this pass, if it changed.
+/// one row each, as the group `id` named `label`; a segment for which
+/// `enabled` is false cannot be chosen ([`group_enabled`]). Returns the
+/// index chosen in this pass, if it changed.
 fn segmented(
     ui: &mut Ui,
     id: Id,
@@ -355,6 +457,7 @@ fn segmented(
     label: &str,
     names: &[String],
     chosen: usize,
+    enabled: impl Fn(usize) -> bool,
 ) -> Option<usize> {
     let palette = tokens::palette(ui.ctx().theme());
     let track = Rect::from_min_size(area.min, vec2(area.width(), TRACK_HEIGHT));
@@ -374,13 +477,15 @@ fn segmented(
             ),
         })
         .collect();
-    group(
+    group_enabled(
         ui,
         id,
         track,
         label,
         &items,
         chosen,
+        |_| false,
+        enabled,
         |painter, _, item, look| {
             segment(painter, item, look, palette);
         },
@@ -388,20 +493,25 @@ fn segmented(
 }
 
 /// One `.seg button`: the chosen one with its fill and edge, its name one
-/// row in `t5-bold`, cut to the segment's padding.
+/// row in `t5-bold`, cut to the segment's padding. A segment that cannot be
+/// chosen is dimmed (the disabled text colour); one that is chosen anyway
+/// keeps its fill with the muted text colour, as libadwaita dims a checked
+/// flat button less, since it names the setting still in force.
 fn segment(painter: &Painter, item: &Item<'_>, look: ItemLook, palette: &Palette) {
     let radius = SEGMENT_HEIGHT / 2.0;
     if look.focus_ring {
         focus_ring(painter, item.rect, radius, palette);
     }
-    let colour = if look.chosen {
+    if look.chosen {
         let edge = Stroke::new(1.0, palette.stroke_neutral_muted.color32());
         let corners = CornerRadius::same(radius as u8);
         let fill = palette.palette_gray_00.color32();
         painter.rect(item.rect, corners, fill, edge, StrokeKind::Inside);
-        palette.fg_neutral
-    } else {
-        palette.fg_neutral_muted
+    }
+    let colour = match (look.chosen, look.enabled) {
+        (true, true) => palette.fg_neutral,
+        (true, false) | (false, true) => palette.fg_neutral_muted,
+        (false, false) => palette.fg_disabled,
     };
     let room = item.rect.width() - 2.0 * space::X2;
     let galley = one_row(

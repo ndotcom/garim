@@ -883,6 +883,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             save_path: None,
             fallback_theme: theme,
             whole_frame_picture: false,
+            has_segmenter: false,
             guide: crate::settings::Guide::Done,
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
@@ -1097,7 +1098,7 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
         let shown = output_of(covered_facts(), false);
         let (user, mut pictures) = (UserSettings::default(), EmojiPictures::new());
         let tree = frame(&themed(), Vec::new(), |ui| {
-            paint(ui, system, &strings, &shown, (&user, &mut pictures));
+            paint(ui, system, &strings, &shown, (&user, &mut pictures, false));
         });
         let expected = strings.text(&shown.view.badge);
         assert_eq!(badge_of(&tree), Some(expected), "{system:?}");
@@ -2150,7 +2151,7 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     let warning = bare.view.bare_output_warning().expect("a bare-face row");
     let warning = app.strings.text(warning);
     let tree = shown_twice(&themed(), |ui| {
-        let choices = (&app.saved.user, &mut app.pictures);
+        let choices = (&app.saved.user, &mut app.pictures, app.has_segmenter);
         paint(ui, System::Macos, &app.strings, &bare, choices);
         app.refusal_dialog(ui.ctx());
     });
@@ -2270,7 +2271,7 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
                 true,
             );
             let tree = frame(&themed(), Vec::new(), |ui| {
-                let choices = (&app.saved.user, &mut app.pictures);
+                let choices = (&app.saved.user, &mut app.pictures, app.has_segmenter);
                 paint(ui, system, &app.strings, &feeder, choices);
             });
             let strip = app.strings.label(STRIP_CLOSE_ID);
@@ -3045,7 +3046,8 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
         // bottom margin follows the controls.
         let painted_bottom = std::cell::Cell::new(f32::INFINITY);
         let mut draw = |ui: &mut Ui| {
-            let (_, _, choice) = paint(ui, System::Macos, &strings, &shown, (&user, &mut pictures));
+            let choices = (&user, &mut pictures, false);
+            let (_, _, choice) = paint(ui, System::Macos, &strings, &shown, choices);
             chosen = chosen.or(choice);
             painted_bottom.set(ui.min_rect().bottom());
         };
@@ -3057,7 +3059,7 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
             .filter(|node| node.role() == Role::RadioGroup)
             .map(bounds)
             .collect();
-        assert_eq!(groups.len(), 2, "{row:?}");
+        assert_eq!(groups.len(), 3, "{row:?}");
         // The controls end the frame's bottom margin above the window's
         // first height: the frame (controls plus margin) fits, and the
         // groups end above the margin.
@@ -7419,7 +7421,13 @@ fn the_running_camera_row_has_no_button() {
     let mut pictures = EmojiPictures::new();
     let user = UserSettings::default();
     let tree = frame(&themed(), Vec::new(), |ui| {
-        paint(ui, System::Macos, &strings, &shown, (&user, &mut pictures));
+        paint(
+            ui,
+            System::Macos,
+            &strings,
+            &shown,
+            (&user, &mut pictures, false),
+        );
     });
     let strip = strings.label("state-strip-cannot-open-camera");
     assert!(tree.texts().contains(&strip), "not the camera row");
@@ -8357,6 +8365,85 @@ fn the_app_sets_what_is_sent_without_a_matte_from_the_stored_settings() {
     // Later than every frame delivered above (at most 80 of 300 ms each).
     let drawn = covered_with_the_background_closed(&mut run, 30_000);
     assert_eq!(drawn, ["state-strip-background-unavailable-blur"]);
+}
+
+/// A click on the segment named `name` of the 배경 row through the app.
+fn click_background(run: &mut Reading, name: &str) {
+    let at = item_at(&run.ctx, &mut run.app, name);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+}
+
+/// The rig's segmenter cannot be built, so the loop that was given 흐림
+/// says the effect cannot run, and the strip says what it sends instead.
+#[test]
+fn choosing_blur_in_the_window_reaches_the_loop() {
+    use garim_render::BackgroundEffect;
+    let mut run = reading_stored(styled(CoverStyle::Mosaic), false);
+    run.app.has_segmenter = true;
+    click_background(&mut run, "Blur");
+    assert_eq!(run.app.saved.user.background, BackgroundEffect::Blur);
+    let drawn = covered_with_the_background_closed(&mut run, 0);
+    assert_eq!(drawn, ["state-strip-background-unavailable-blur"]);
+}
+
+/// Without the model a click on 흐림 changes nothing: the setting, the
+/// file and the loop's effect all stay off.
+#[test]
+fn a_refused_row_cannot_switch_the_effect_on() {
+    use garim_render::BackgroundEffect;
+    let mosaic = styled(CoverStyle::Mosaic);
+    let mut run = reading_stored(mosaic, false);
+    assert!(!run.app.has_segmenter);
+    click_background(&mut run, "Blur");
+    assert_eq!(run.app.saved.user, mosaic);
+    assert_eq!(run.app.saved.user.background, BackgroundEffect::None);
+    assert!(
+        !run.app.saved.unsaved && run.app.saved.due.is_none(),
+        "a write is owed"
+    );
+    let next = deliver_until(&run, 0, |policy| policy == Some(PolicyOutput::Covered));
+    let state = run.app.keeper.view().status.map(|status| status.background);
+    assert_eq!(state, Some(pipeline::BackgroundState::Off));
+    assert_eq!(background_strips_drawn(&mut run, next), Vec::<&str>::new());
+}
+
+/// A stored 흐림 with the model missing stays chosen and in force: the
+/// loop runs it (and cannot), the strip says so, and the row gives the
+/// reason.
+#[test]
+fn a_stored_effect_with_the_model_missing_shows_the_reason_and_the_note() {
+    use garim_render::BackgroundEffect;
+    let blur = UserSettings {
+        background: BackgroundEffect::Blur,
+        ..styled(CoverStyle::Mosaic)
+    };
+    let mut run = reading_stored(blur, false);
+    let drawn = covered_with_the_background_closed(&mut run, 0);
+    assert_eq!(drawn, ["state-strip-background-unavailable-blur"]);
+    let tree = pass_run(&mut run);
+    let reason = run.app.strings.label("controls-background-unavailable");
+    assert_eq!(painted_texts(&tree, &reason).len(), 1);
+    let segment = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioButton && node.label() == Some("Blur"))
+        .expect("the Blur segment");
+    assert!(segment.is_disabled());
+    assert_eq!(segment.toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(run.app.saved.user, blur);
+}
+
+/// 이미지 chosen in the window on an installation without a whole-frame
+/// picture: the loop has it, and the note names the solid frame.
+#[test]
+fn picture_chosen_without_a_bundled_picture_sends_the_solid_cover() {
+    use garim_render::BackgroundEffect;
+    let mut run = reading_stored(styled(CoverStyle::Mosaic), false);
+    run.app.has_segmenter = true;
+    click_background(&mut run, "Image");
+    assert_eq!(run.app.saved.user.background, BackgroundEffect::Picture);
+    let drawn = covered_with_the_background_closed(&mut run, 0);
+    assert_eq!(drawn, ["state-strip-background-unavailable-solid"]);
 }
 
 /// A reader keeps a loop running on `started_on`, the window on Settings,
@@ -9497,6 +9584,13 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
     assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
 }
 
+/// An app nobody told about the background model refuses its effects:
+/// only [`run`] sets it from the parts.
+#[test]
+fn the_app_refuses_until_told_the_model_is_there() {
+    assert!(!app(System::Macos).has_segmenter);
+}
+
 /// [`run`] hands the window the guide its parts carry, after `App::new`,
 /// and `main` fills the parts from the settings file's key, as it does the
 /// camera. Read by lines, so it holds for a checkout with either line
@@ -9514,6 +9608,11 @@ fn the_guide_reaches_the_window_from_the_settings_file() {
             .find("app.guide=GuideState::from(parts.guide);")
             .expect(body);
         assert!(made < given, "{body}");
+        // The background model's check, right after the guide.
+        let told = body
+            .find("app.has_segmenter=parts.has_segmenter;")
+            .expect(body);
+        assert!(given < told, "{body}");
         let main = compact_outside_tests(&with(include_str!("../../main.rs")));
         let start = main.find("fnopen_window(").expect("open_window");
         let body = &main[start..];
