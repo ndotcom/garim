@@ -239,8 +239,8 @@ that weakens one needs an ADR and explicit user approval.
   picture), the matte store's four mattes, the output thread's one copy
   and the mailbox's three input buffers (camera pictures downscaled to
   256x144): bounded, zeroed when the effect is switched off, freed with
-  the loop (a matte thread left behind keeps its own until the process
-  ends), never logged, written or compared. On the first frame of a new
+  the loop (a matte thread left behind keeps its own until its step
+  returns or the process ends), never logged, written or compared. On the first frame of a new
   capture generation the store, the waiting input and the inference
   thread's input are zeroed at once; the output's copy at that thread's
   next attempt to send; the matte thread's input, smoothing state,
@@ -250,7 +250,8 @@ that weakens one needs an ADR and explicit user approval.
   one is in flight), no background model is loaded and none of these
   buffers holds a camera picture. A step that never returns keeps the
   model and its one input for the rest of the loop, and a matte thread
-  left behind when a loop stops keeps them until the process ends.
+  left behind when a loop stops keeps them until its step returns or the
+  process ends.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,

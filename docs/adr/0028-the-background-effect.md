@@ -784,7 +784,8 @@ designed. The sentences they correct are left above as accepted.
    switched off and on a new capture generation, freed with the loop".
    The rule says less, and only what the pipeline does: "bounded, zeroed
    when the effect is switched off, freed with the loop (a matte thread
-   left behind keeps its own until the process ends), never logged,
+   left behind keeps its own until its step returns or
+   the process ends), never logged,
    written or compared. On the first frame of a new capture generation
    the store, the waiting input and the inference thread's input are
    zeroed at once; the output's copy at that thread's next attempt to
@@ -795,7 +796,7 @@ designed. The sentences they correct are left above as accepted.
    flight), no background model is loaded and none of these buffers
    holds a camera picture. A step that never returns keeps the model and
    its one input for the rest of the loop, and a matte thread left
-   behind when a loop stops keeps them until the process ends."
+   behind when a loop stops keeps them until its step returns or the process ends."
 6. **Item 5, when a run has not answered.** It said: "The loop reads no
    clock, so the second is one second of capture time: the run is
    declared hung when the inference thread posts a frame captured at
