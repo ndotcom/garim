@@ -212,6 +212,49 @@ refuses a published draft, a draft that gained a manifest and a swapped
 zip. It does not cover the date (the re-run's day) or the signed manifest
 a refused upload leaves in the run's artifacts.
 
+## The start before the signature
+
+(ADR-0029, amendment of 2026-12-12: with no roll-back after an update,
+one real start of the released bundle stands before every unattended
+install. Worded by the macOS lane; entered by the coordinator; wording
+to be reviewed by the maintainer. Not yet run: its first run is at the
+first rehearsal.)
+
+- Who and when: the macOS lane's session, on the maintainer's word for
+  that release and the coordinator's word that the Mac is free (the
+  step shows Garim's window and opens the real camera); after
+  `release.sh` has printed its nine lines, before the signing workflow
+  is started.
+- On what: the zip whose SHA-256 is about to be given to the signing
+  workflow: `shasum -a 256` of the file equals the `sha256` line the
+  script printed and the `.sha256` file beside it; that same file is
+  unpacked with `ditto -x -k` into a new empty scratch directory.
+- Before: no Garim runs (`pgrep -x Garim` prints nothing), checked: a
+  second Garim ends at the instance lock with "Garim is already
+  running; this start ends" and exit 0, and the tray seen would be the
+  installed one's. The installed Garim's camera extension is switched
+  on and Garim holds the camera permission; if not, the step cannot
+  pass and the release waits.
+- The start: `open -n --stderr <log> <scratch>/Garim.app`, with the
+  user's own home (the instance lock must stay the one every Garim
+  uses).
+- Passed when the log holds `inference state changed inference=Running`
+  (a captured frame went through a detector built from this bundle's
+  own runtime library and model) and no "already running" line, and the
+  process started from the scratch path is still alive 15 s after that
+  line; then it is quit and seen to end. The exit code proves nothing.
+  Not passed: the manifest is not signed, and the release stops there.
+- What the step does to the Mac: it opens the camera (whoever is in
+  view is covered as in any run; nothing is stored); for those seconds
+  the copy feeds the installed extension's Garim Camera (it lies
+  outside `/Applications`, so it asks the system nothing and neither
+  the installed Garim nor its extension is replaced); it writes nothing
+  to the settings file, only the lock file every start touches.
+  Afterwards the copy is unregistered from Launch Services
+  (`lsregister -u <scratch>/Garim.app`; that this undoes the
+  registration is to be seen at the step's first run), removed by its
+  literal path, and `open -a Garim` is seen to start the installed one.
+
 ## Before a tag
 
 - No tag is cut until the licence of the default background photographs
