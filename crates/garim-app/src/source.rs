@@ -978,9 +978,9 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
-            // No background model is loaded before its bundling (ADR-0028;
-            // ADR-0019's amendment): the effect cannot run, and a stored
-            // effect is drawn as having no matte.
+            // Nothing loads the background model yet (ADR-0028; ADR-0019's
+            // amendment of 2026-12-11): the effect cannot run, and a frame
+            // with the effect on is drawn as having no matte.
             || {
                 Err::<garim_vision::Segmenter, _>(StageError {
                     stage: Stage::Segment,
