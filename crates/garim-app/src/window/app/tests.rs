@@ -3363,7 +3363,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None),
+            (&UserSettings::default(), None, FillSection::default()),
             None,
         );
     })
@@ -4909,7 +4909,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None),
+            (&user, None, FillSection::default()),
             None,
         );
     };
@@ -6935,7 +6935,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             strings,
             Screen::About,
             &facts,
-            (&user, None),
+            (&user, None, FillSection::default()),
             None,
         );
     };
@@ -11599,7 +11599,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None),
+            (&UserSettings::default(), None, FillSection::default()),
             None,
         );
     });
@@ -16327,10 +16327,10 @@ fn leaving_the_picker_for_another_screen_ends_the_demand() {
 
 #[test]
 fn back_returns_to_the_main_screen() {
-    assert_eq!(Screen::Picker.back(), Some(Screen::Main));
     let ctx = themed();
     let mut app = with_pictures(System::Macos);
     on_the_picker(&ctx, &mut app);
+    assert_eq!(app.back_target(), Some(Screen::Main));
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Main);
     assert!(!app.left_main, "the main screen's demand was ended");
@@ -16595,5 +16595,461 @@ fn the_picker_shows_what_the_main_view_shows() {
         for text in alone.texts() {
             assert!(drawn.contains(&text), "{text:?} missing on the picker");
         }
+    }
+}
+
+// Settings' 가릴 화면 rows and the picker opened from Settings.
+
+/// The pick tests' settings under 화면 전체를 가리기 with `fill`.
+fn covering_with(fill: WholeFrameFill) -> UserSettings {
+    UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: fill,
+        ..under_the_picture()
+    }
+}
+
+/// An app with pictures storing [`covering_with`] `fill`, on Settings
+/// after one pass.
+fn on_settings_covering(fill: WholeFrameFill) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    app.saved = Saved::new(covering_with(fill), CameraChoice::Automatic, None);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    (ctx, app)
+}
+
+/// `app`, on Settings showing the picture line, on the picker opened by
+/// its link, after one pass there.
+fn picker_from_settings(ctx: &egui::Context, app: &mut App) {
+    press(ctx, app, LINK_ID);
+    assert_eq!(app.screen, Screen::Picker, "the link opened nothing");
+    pass_of(ctx, app);
+}
+
+/// The picker opened from the main window (`false`) or from Settings.
+fn on_a_picker_from(settings: bool) -> (egui::Context, App) {
+    if settings {
+        let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
+        picker_from_settings(&ctx, &mut app);
+        (ctx, app)
+    } else {
+        let ctx = themed();
+        let mut app = with_pictures(System::Macos);
+        on_the_picker(&ctx, &mut app);
+        (ctx, app)
+    }
+}
+
+fn focus_of(tree: &Tree) -> Option<String> {
+    tree.focus
+        .as_ref()
+        .and_then(|node| node.label())
+        .map(str::to_owned)
+}
+
+/// The place of [`START`], the stored picture, in the pictures' order.
+fn start_index() -> usize {
+    BackgroundPicture::ALL
+        .iter()
+        .position(|picture| *picture == START)
+        .expect("one of ALL")
+}
+
+/// A setup step (camera access not yet answered) is pending from now on.
+fn step_pending(app: &mut App) {
+    app.access_now = Some(Access::Pending);
+    assert!(app.setup().is_some(), "no step");
+}
+
+#[test]
+fn choosing_a_setting_asks_for_another_pass() {
+    for chosen in [false, true] {
+        let (ctx, mut app, _) = on_settings(UserSettings::default());
+        let list = SettingsOutput {
+            chosen: chosen.then_some(face_lost(FaceLost::Cover)),
+            ..SettingsOutput::default()
+        };
+        let seen = repaints(&ctx);
+        // No input in this pass, so egui itself asks for nothing.
+        frame(&ctx, Vec::new(), |ui| {
+            app.take_settings(ui.ctx(), list, None, Instant::now());
+        });
+        assert_eq!(asked(&seen, Duration::ZERO), chosen, "{chosen}");
+    }
+}
+
+#[test]
+fn a_screen_change_and_a_hide_clear_the_reveal_and_the_link_focus_flags() {
+    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
+    app.reveal_face_lost = true;
+    app.focus_fill_link = true;
+    app.set_screen(&ctx, Screen::About);
+    assert!(!app.reveal_face_lost && !app.focus_fill_link);
+    app.reveal_face_lost = true;
+    app.focus_fill_link = true;
+    app.hide(&ctx);
+    assert!(!app.reveal_face_lost && !app.focus_fill_link);
+}
+
+/// A window short enough that the fill block with its picture line and
+/// one row do not fit in the list together.
+const SHORT: f32 = 300.0;
+
+fn short_pass(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Tree {
+    frame_high(ctx, (SHORT, true), events, |ui| app.both(ui))
+}
+
+fn in_short_view(rect: Rect) -> bool {
+    rect.top() >= tokens::size::TOPBAR && rect.bottom() <= SHORT
+}
+
+/// An app with pictures on Settings in the short window, storing 화면
+/// 전체를 강하게 흐리기 with the fill 이미지, its face-lost group focused by
+/// Tab.
+fn short_settings_focused() -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let user = UserSettings {
+        face_lost: FaceLost::Blur,
+        ..covering_with(WholeFrameFill::Image)
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    app.set_screen(&ctx, Screen::Settings);
+    short_pass(&ctx, &mut app, Vec::new());
+    for _ in 0..8 {
+        let tree = short_pass(&ctx, &mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(FACE_LOST_GROUP) {
+            return (ctx, app);
+        }
+    }
+    panic!("Tab never reached the face-lost group");
+}
+
+#[test]
+fn after_a_face_lost_change_the_chosen_row_is_brought_into_view() {
+    let (ctx, mut app) = short_settings_focused();
+    let steps = [
+        ("settings-face-lost-cover", FaceLost::Cover),
+        (FREEZE_ID, FaceLost::Freeze),
+    ];
+    for (id, value) in steps {
+        short_pass(&ctx, &mut app, key(Key::ArrowDown));
+        assert_eq!(app.saved.user.face_lost, value);
+        // The pass that takes the reveal, then the one that shows it.
+        short_pass(&ctx, &mut app, Vec::new());
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        let row = bounds_of(&tree, Role::RadioButton, &app.strings.label(id));
+        assert!(in_short_view(row), "{id}: {row:?}");
+    }
+}
+
+#[test]
+fn a_held_arrow_scrolls_to_the_stepped_row_not_the_revealed_one() {
+    let (ctx, mut app) = short_settings_focused();
+    short_pass(&ctx, &mut app, key(Key::ArrowDown));
+    assert_eq!(app.saved.user.face_lost, FaceLost::Cover);
+    let blur = app.strings.label("settings-face-lost-blur");
+    let freeze = app.strings.label(FREEZE_ID);
+    // The next arrow comes in the pass that reveals 화면 전체를 가리기.
+    let before = short_pass(&ctx, &mut app, key(Key::ArrowDown));
+    assert_eq!(app.saved.user.face_lost, FaceLost::Freeze);
+    let freeze_before = bounds_of(&before, Role::RadioButton, &freeze);
+    assert!(!in_short_view(freeze_before), "{freeze_before:?}");
+    let after = short_pass(&ctx, &mut app, Vec::new());
+    let moved = bounds_of(&before, Role::RadioButton, &blur).top()
+        - bounds_of(&after, Role::RadioButton, &blur).top();
+    assert!(
+        moved > 1.0,
+        "the list did not scroll towards 멈추기: {moved}"
+    );
+}
+
+#[test]
+fn the_settings_link_opens_the_picker() {
+    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
+    press(&ctx, &mut app, LINK_ID);
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn the_settings_link_does_nothing_under_the_refusal() {
+    let mut run = reading();
+    give_pictures(&mut run.app);
+    let user = covering_with(WholeFrameFill::Image);
+    run.app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    click_as_quit_is_refused(&mut run, LINK_ID);
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+#[test]
+fn under_a_setup_step_settings_offers_no_link() {
+    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
+    let link = app.strings.label(LINK_ID);
+    assert!(node_of(&pass_of(&ctx, &mut app), Role::Link, &link).is_some());
+    step_pending(&mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(node_of(&tree, Role::Link, &link).is_none());
+}
+
+#[test]
+fn without_pictures_settings_offers_no_link() {
+    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
+    app.backgrounds = None;
+    let tree = pass_of(&ctx, &mut app);
+    assert!(node_of(&tree, Role::Link, &app.strings.label(LINK_ID)).is_none());
+    let name = app.strings.label(picker_view::PICTURE_IDS[start_index()]);
+    assert!(tree.texts().contains(&name), "no picture line");
+}
+
+#[test]
+fn back_on_a_picker_opened_from_settings_returns_to_settings() {
+    let (ctx, mut app) = on_a_picker_from(true);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+#[test]
+fn escape_on_a_picker_opened_from_settings_returns_to_settings() {
+    let (ctx, mut app) = on_a_picker_from(true);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+#[test]
+fn escape_and_the_bars_back_agree_on_the_pickers_origin() {
+    for settings in [false, true] {
+        for by_escape in [false, true] {
+            let (ctx, mut app) = on_a_picker_from(settings);
+            let target = app.back_target();
+            if by_escape {
+                escape(&ctx, &mut app);
+            } else {
+                press(&ctx, &mut app, "window-back");
+            }
+            assert_eq!(Some(app.screen), target, "{settings} {by_escape}");
+        }
+    }
+}
+
+#[test]
+fn the_pickers_back_target_follows_its_origin() {
+    assert_eq!(Screen::Picker.back(), None);
+    let (_, app) = on_a_picker_from(false);
+    assert_eq!(app.back_target(), Some(Screen::Main));
+    let (_, app) = on_a_picker_from(true);
+    assert_eq!(app.back_target(), Some(Screen::Settings));
+}
+
+/// After a picker opened from Settings has left for the main screen (by a
+/// setup step, or by a hide and the tray's Open), the main row's link
+/// opens a picker whose Back goes to the main screen.
+#[test]
+fn the_main_row_link_after_a_picker_from_settings_returns_to_main() {
+    for by_step in [true, false] {
+        let (ctx, mut app) = on_a_picker_from(true);
+        if by_step {
+            step_pending(&mut app);
+            pass_of(&ctx, &mut app);
+            app.access_now = Some(Access::Granted);
+        } else {
+            let record = tray_on(&mut app);
+            app.hide(&ctx);
+            record.borrow_mut().queued.push(TrayEvent::Open);
+        }
+        pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{by_step}");
+        app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
+        press(&ctx, &mut app, LINK_ID);
+        assert_eq!(app.screen, Screen::Picker, "{by_step}");
+        pass_of(&ctx, &mut app);
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Main, "{by_step}");
+    }
+}
+
+#[test]
+fn a_setup_step_sends_a_picker_opened_from_settings_to_the_main_screen() {
+    let (ctx, mut app) = on_a_picker_from(true);
+    step_pending(&mut app);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn tray_open_during_a_picker_opened_from_settings_goes_to_the_main_screen() {
+    let (ctx, mut app) = on_a_picker_from(true);
+    let record = tray_on(&mut app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn returning_from_the_picker_focuses_the_settings_link() {
+    for by_escape in [false, true] {
+        let (ctx, mut app) = on_a_picker_from(true);
+        let link = app.strings.label(LINK_ID);
+        if by_escape {
+            escape(&ctx, &mut app);
+        } else {
+            press(&ctx, &mut app, "window-back");
+        }
+        assert_eq!(app.screen, Screen::Settings, "{by_escape}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), Some(link), "{by_escape}");
+        // Escape first gives up the link's focus, then goes back.
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{by_escape}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{by_escape}");
+    }
+}
+
+/// A setup step pending as Escape lands on Settings: the link is not
+/// offered, nothing is focused, and the wish to focus it is dropped.
+#[test]
+fn returning_without_the_link_focuses_nothing() {
+    let (ctx, mut app) = on_a_picker_from(true);
+    step_pending(&mut app);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(!app.focus_fill_link, "the wish outlived the pass");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(node_of(&tree, Role::Link, &app.strings.label(LINK_ID)).is_none());
+    assert_eq!(focus_of(&tree), None);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+}
+
+#[test]
+fn refocus_after_as_is_lands_on_the_face_lost_group() {
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    let (ctx, mut app, _) = on_settings(user);
+    let fill = app.strings.label("settings-face-lost-fill");
+    assert!(node_of(&pass_of(&ctx, &mut app), Role::RadioGroup, &fill).is_some());
+    open_confirmation(&ctx, &mut app);
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    pass_of(&ctx, &mut app);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree).as_deref(), Some(FACE_LOST_GROUP));
+}
+
+/// Whether `tree` paints a rect filled with `texture`.
+fn paints_texture(tree: &Tree, texture: egui::TextureId) -> bool {
+    let mut found = false;
+    each_shape(tree, &mut |shape| {
+        if let egui::Shape::Rect(rect) = shape
+            && rect.fill_texture_id() == texture
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+#[test]
+fn the_first_pass_with_the_picture_line_draws_its_thumbnail() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let user = covering_with(WholeFrameFill::Image);
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    let texture = app.thumbs.texture(start_index()).expect("not made");
+    assert!(paints_texture(&tree, texture.id()));
+}
+
+#[test]
+fn a_thumbnail_that_failed_asks_for_no_pass() {
+    // Settings asks for passes of its own (the poll, the logic); the
+    // failed thumbnail adds none to those of a list without the line.
+    let asked_by = |fill: WholeFrameFill| {
+        let ctx = themed();
+        let mut app = with_pictures(System::Macos);
+        let mut sources = BackgroundPicture::ALL.map(crate::artwork::encoded);
+        sources[start_index()] = crate::artwork::Encoded::Png(b"not a png");
+        app.thumbs = BackgroundThumbs::from_sources(sources);
+        app.saved = Saved::new(covering_with(fill), CameraChoice::Automatic, None);
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        pass_of(&ctx, &mut app);
+        assert!(app.thumbs.texture(start_index()).is_none());
+        let seen = repaints(&ctx);
+        pass_of(&ctx, &mut app);
+        pass_of(&ctx, &mut app);
+        seen.lock().expect("the list").clone()
+    };
+    assert_eq!(
+        asked_by(WholeFrameFill::Image),
+        asked_by(WholeFrameFill::Solid)
+    );
+}
+
+#[test]
+fn a_picker_opened_from_settings_starts_the_demand_and_returning_ends_it() {
+    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
+    assert!(!app.wanted(Some(true)));
+    picker_from_settings(&ctx, &mut app);
+    assert!(app.wanted(Some(true)));
+    assert!(!app.left_main);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(app.left_main);
+    pass_of(&ctx, &mut app);
+    assert!(!app.left_main, "the demand was not ended");
+    assert!(!app.wanted(Some(true)));
+}
+
+/// With 배경 그대로 and the cover 이미지, a picture picked on the picker
+/// opened from Settings becomes the picture the covers draw.
+#[test]
+fn a_pick_made_from_settings_changes_the_face_lost_cover() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let user = UserSettings {
+        background: BackgroundEffect::None,
+        ..covering_with(WholeFrameFill::Image)
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    let backgrounds = app.backgrounds.clone().expect("pictures");
+    let rig = picks_on(&mut app, &backgrounds, |_| None);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    picker_from_settings(&ctx, &mut app);
+    let lake = app.strings.label("picker-picture-lake");
+    let tree = pass_of(&ctx, &mut app);
+    let at = bounds(tree.named(&lake).expect("no tile")).center();
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.user.background_picture, BackgroundPicture::Lake);
+    rig.release(BackgroundPicture::Lake);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.ready, Some(BackgroundPicture::Lake.id()));
+}
+
+#[test]
+fn settings_makes_only_the_chosen_thumbnail() {
+    for fill in [WholeFrameFill::Solid, WholeFrameFill::Image] {
+        let (ctx, mut app) = on_settings_covering(fill);
+        for _ in 0..3 {
+            pass_of(&ctx, &mut app);
+        }
+        let made: Vec<usize> = (0..BackgroundPicture::ALL.len())
+            .filter(|index| app.thumbs.texture(*index).is_some())
+            .collect();
+        let expected = if fill == WholeFrameFill::Image {
+            vec![start_index()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(made, expected, "{fill:?}");
     }
 }

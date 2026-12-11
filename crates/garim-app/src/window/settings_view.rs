@@ -278,7 +278,9 @@ pub(crate) fn fill_link() -> Id {
     Id::unique("garim-settings-fill-change")
 }
 
-/// What the 가릴 화면 block needs from the caller in one pass.
+/// What the 가릴 화면 block needs from the caller in one pass. The default
+/// passes no thumbnail, offers no link and reveals nothing.
+#[derive(Default)]
 pub(crate) struct FillSection<'a> {
     /// The chosen picture's thumbnail, when it is made; without it a
     /// placeholder of the same size is drawn.
@@ -689,11 +691,25 @@ fn picture_link_rect(ui: &Ui, inner: Rect, text_of_link: &str) -> Rect {
     Rect::from_min_size(min, vec2(width, height))
 }
 
-/// The picture's `name` in `t4-regular` from `left`, cut with an ellipsis
-/// at `right`, centred on `centre_y`; a label node, so a screen reader
-/// reads which picture is chosen.
+/// The picture's `name` in `t4-regular` from `left`, wrapped at `right`
+/// as the rows' texts are, in at most two lines (what a third would hold
+/// is cut with an ellipsis), the block centred on `centre_y` and
+/// left-aligned; a label node, so a screen reader reads which picture is
+/// chosen.
 fn picture_name(ui: &mut Ui, name: &str, (left, right): (f32, f32), centre_y: f32) {
-    let galley = text(ui, name, &tokens::T4_REGULAR, right - left, CUT, false);
+    let palette = tokens::palette(ui.ctx().theme());
+    let rich = fonts::rich(name, &tokens::T4_REGULAR).color(palette.fg_neutral.color32());
+    let wrapping = egui::text::TextWrapping {
+        max_rows: 2,
+        ..egui::text::TextWrapping::wrap_at_width((right - left).max(0.0))
+    };
+    let galley = WidgetText::from(rich).into_galley_impl(
+        ui.ctx(),
+        ui.style(),
+        wrapping,
+        FontSelection::Default,
+        ui.text_valign(),
+    );
     let at = pos2(left, centre_y - galley.size().y / 2.0);
     let rect = Rect::from_min_size(at, galley.size());
     ui.painter().galley(at, galley, Color32::PLACEHOLDER);

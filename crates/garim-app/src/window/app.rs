@@ -110,7 +110,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
-use garim_core::FrameSize;
+use garim_core::{FrameSize, WholeFrameFill};
 use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
@@ -142,7 +142,7 @@ use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::picker_view::{self, BackgroundThumbs};
 use crate::window::settings_view::{
-    self, CameraSection, SettingsOutput, StartLanguage, settings_view,
+    self, CameraSection, FillSection, SettingsOutput, StartLanguage, settings_view,
 };
 use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
@@ -967,16 +967,19 @@ enum Screen {
     /// Help, reached from the main screen's Help button and the tray.
     Help,
     /// The background picker: the preview and the pictures, reached from
-    /// the link 이미지 바꾸기 on the 배경 row.
+    /// the link 이미지 바꾸기 on the 배경 row and from Settings' picture
+    /// line.
     Picker,
 }
 
 impl Screen {
-    /// The screen back goes to; `None` on the main screen.
+    /// The screen back goes to; `None` on the main screen, and on the
+    /// picker, which has two origins: the app answers for it
+    /// ([`App::back_target`]).
     fn back(self) -> Option<Screen> {
         match self {
-            Screen::Main => None,
-            Screen::Settings | Screen::Help | Screen::Picker => Some(Screen::Main),
+            Screen::Main | Screen::Picker => None,
+            Screen::Settings | Screen::Help => Some(Screen::Main),
             Screen::About => Some(Screen::Settings),
         }
     }
@@ -986,6 +989,16 @@ impl Screen {
     fn main_like(self) -> bool {
         matches!(self, Screen::Main | Screen::Picker)
     }
+}
+
+/// Where the picker was opened from, so its Back returns there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum PickerFrom {
+    /// The main screen's link, or any way that is not Settings.
+    #[default]
+    Main,
+    /// Settings' picture line.
+    Settings,
 }
 
 /// The user's settings and their way to the settings file.
@@ -1264,6 +1277,19 @@ struct App {
     /// What the window shows; changed only by [`App::set_screen`]. Hiding
     /// keeps it.
     screen: Screen,
+    /// Where the picker shown, or last shown, was opened from; written
+    /// only by [`App::set_screen`] as it enters the picker.
+    picker_from: PickerFrom,
+    /// Back from a picker opened from Settings: the picture line's link
+    /// takes the keyboard focus in the next Settings pass that draws it,
+    /// and the wish is dropped by that pass whether or not it was drawn.
+    /// Cleared on any screen change and on hiding.
+    focus_fill_link: bool,
+    /// 영상에서 얼굴을 못 찾을 때 was changed: the rows under 화면 전체를
+    /// 가리기 come or go in the next pass, which brings the group's chosen
+    /// row into view if the group has the focus. Cleared on any screen
+    /// change and on hiding.
+    reveal_face_lost: bool,
     /// The screen left [`Screen::Main`] and the window's demand has not
     /// been ended since: the next drawn pass of a sub-screen ends it.
     left_main: bool,
@@ -1500,6 +1526,9 @@ impl App {
             confirm: None,
             refocus_face_lost: false,
             screen: Screen::Main,
+            picker_from: PickerFrom::Main,
+            focus_fill_link: false,
+            reveal_face_lost: false,
             left_main: false,
             focused_at_end: None,
             cameras: Cameras::default(),
@@ -1560,8 +1589,16 @@ impl App {
     /// screen marks the window's demand to be ended on the next drawn pass.
     /// Leaving Settings closes its confirmation as "keep the cover"; leaving
     /// the main screen forgets a remembered "open System Settings"; leaving
-    /// About ends its visit for the update check's result.
+    /// About ends its visit for the update check's result. Entering the
+    /// picker records where it was opened from ([`App::back_target`]).
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
+        if next == Screen::Picker && self.screen != Screen::Picker {
+            self.picker_from = if self.screen == Screen::Settings {
+                PickerFrom::Settings
+            } else {
+                PickerFrom::Main
+            };
+        }
         if self.screen.main_like() && !next.main_like() {
             self.left_main = true;
             self.open_after_request = None;
@@ -1579,6 +1616,8 @@ impl App {
         }
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.focus_fill_link = false;
+        self.reveal_face_lost = false;
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -1681,7 +1720,7 @@ impl App {
             self.choose(next, now);
         }
         if bar.back_clicked && !self.dialog_open() {
-            self.set_screen(ui.ctx(), Screen::Main);
+            self.go_back(ui.ctx());
         }
         if self.thumbs.pending() {
             ui.ctx().request_repaint();
@@ -2383,10 +2422,26 @@ impl App {
         }
     }
 
-    /// Goes back one screen; nothing on the main screen.
+    /// Goes back one screen ([`App::back_target`]); nothing on the main
+    /// screen. Back from a picker opened from Settings asks the focus for
+    /// the link that opened it, as focus returns to the control that
+    /// opened a view (WAI-ARIA's dialog pattern, `AdwNavigationView`).
     fn go_back(&mut self, ctx: &egui::Context) {
-        if let Some(back) = self.screen.back() {
+        let from_picker = self.screen == Screen::Picker;
+        if let Some(back) = self.back_target() {
             self.set_screen(ctx, back);
+            // After `set_screen`, which clears the focus wishes.
+            self.focus_fill_link = from_picker && back == Screen::Settings;
+        }
+    }
+
+    /// The screen back goes to: the picker returns to where it was opened
+    /// from; every other screen as [`Screen::back`] says.
+    fn back_target(&self) -> Option<Screen> {
+        match (self.screen, self.picker_from) {
+            (Screen::Picker, PickerFrom::Main) => Some(Screen::Main),
+            (Screen::Picker, PickerFrom::Settings) => Some(Screen::Settings),
+            (screen, _) => screen.back(),
         }
     }
 
@@ -2569,9 +2624,16 @@ impl App {
         let note = facts.loop_exists_or_starting && facts.camera_outdated;
         let camera = items.as_ref().map(|items| CameraSection { items, note });
         let update = self.update_look();
+        let (thumb_at, link, reveal) = self.fill_inputs(ui.ctx());
+        let thumb = thumb_at.and_then(|index| self.thumbs.texture(index));
+        let fill = FillSection {
+            thumb,
+            link,
+            reveal,
+        };
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
-        let (screen, shown) = (self.screen, (&user, camera));
+        let (screen, shown) = (self.screen, (&user, camera, fill));
         let (bar, list, asked) = paint_sub(
             ui,
             self.system,
@@ -2581,10 +2643,7 @@ impl App {
             shown,
             update.as_ref().map(|look| (look, self.update_presses)),
         );
-        if items.is_some() && std::mem::take(&mut self.focus_camera_group) {
-            let group = settings_view::camera_group();
-            ui.ctx().memory_mut(|memory| memory.request_focus(group));
-        }
+        self.take_focus_wishes(ui.ctx(), items.is_some(), list.fill_link_shown);
         let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -2603,6 +2662,47 @@ impl App {
         }
         if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
             ui.ctx().request_repaint_after(REPAINT);
+        }
+    }
+
+    /// Before a sub-screen's paint: on Settings with the picture line
+    /// (화면 전체를 가리기 with 이미지), makes the chosen picture's thumbnail
+    /// if it was not tried (at most one decode per picture per run, made
+    /// before the paint so the first pass that draws the line has it, and
+    /// no pass asked for it); takes the reveal wish. Returns the
+    /// thumbnail's index when the line shows, whether the way to the
+    /// picker may be offered (pictures loaded, no setup step), and the
+    /// reveal.
+    fn fill_inputs(&mut self, ctx: &egui::Context) -> (Option<usize>, bool, bool) {
+        let reveal = std::mem::take(&mut self.reveal_face_lost);
+        let user = self.saved.user;
+        let line = self.screen == Screen::Settings
+            && user.face_lost == FaceLost::Cover
+            && user.face_lost_fill == WholeFrameFill::Image;
+        let index = BackgroundPicture::ALL
+            .iter()
+            .position(|picture| *picture == user.background_picture)
+            .filter(|_| line);
+        if let Some(index) = index {
+            self.thumbs.make(index, ctx);
+        }
+        let link = self.backgrounds.is_some() && self.setup().is_none();
+        (index, link, reveal)
+    }
+
+    /// After a sub-screen's paint: the camera group takes the focus asked
+    /// for by 카메라 선택 once it is drawn (`camera_shown`); the picture
+    /// line's link takes the focus asked for on the way back from the
+    /// picker if it was drawn (`link_shown`), and that wish is dropped
+    /// either way, so no focus is asked for a link that is not there.
+    fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool, link_shown: bool) {
+        if camera_shown && std::mem::take(&mut self.focus_camera_group) {
+            let group = settings_view::camera_group();
+            ctx.memory_mut(|memory| memory.request_focus(group));
+        }
+        if std::mem::take(&mut self.focus_fill_link) && link_shown {
+            let link = settings_view::fill_link();
+            ctx.memory_mut(|memory| memory.request_focus(link));
         }
     }
 
@@ -2656,7 +2756,10 @@ impl App {
     /// the controls' choices are applied, 그대로 보여주기 as a question
     /// (shown from the next pass, which is asked for now), the 가림 정보 row
     /// as a move to About, a camera picked in the group as the choice of
-    /// `items` (the items drawn in this pass) at its index.
+    /// `items` (the items drawn in this pass) at its index. A choice asks
+    /// for another pass, and a change of 영상에서 얼굴을 못 찾을 때 for the
+    /// reveal in it; the picture line's link opens the picker only while
+    /// it may be offered and the stored settings show the line.
     fn take_settings(
         &mut self,
         ctx: &egui::Context,
@@ -2670,7 +2773,18 @@ impl App {
             self.choose_camera(choice, now);
         }
         if let Some(next) = list.chosen {
+            self.reveal_face_lost = next.face_lost != self.saved.user.face_lost;
             self.choose(next, now);
+            // The list lays its rows out from the settings as the pass
+            // began: a choice's dependent rows show in the next pass.
+            ctx.request_repaint();
+        }
+        let user = self.saved.user;
+        let picture_line =
+            user.face_lost == FaceLost::Cover && user.face_lost_fill == WholeFrameFill::Image;
+        let offered = self.backgrounds.is_some() && self.setup().is_none();
+        if list.change_picture && offered && picture_line {
+            self.set_screen(ctx, Screen::Picker);
         }
         if list.ask_as_is {
             self.confirm = Some(Confirm {
@@ -2741,6 +2855,8 @@ impl App {
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.focus_fill_link = false;
+        self.reveal_face_lost = false;
         self.open_after_request = None;
         self.update_shown_this_visit = false;
         self.set_window_visible(ctx, false);
@@ -3293,7 +3409,8 @@ fn take_command_w(ui: &Ui) -> bool {
 /// handled) is given.
 /// Returns what the user did in the bar, in the Settings list (nothing on
 /// About), and what was asked on About (nothing on Settings).
-/// Settings shows the camera group first when `camera` is given.
+/// Settings shows the camera group first when `camera` is given, and the
+/// 가릴 화면 block from `fill`.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
 fn paint_sub(
@@ -3302,7 +3419,7 @@ fn paint_sub(
     (strings, language): (&Strings, &StartLanguage),
     screen: Screen,
     facts: &Facts,
-    (user, camera): (&UserSettings, Option<CameraSection<'_>>),
+    (user, camera, fill): (&UserSettings, Option<CameraSection<'_>>, FillSection<'_>),
     update: Option<(&UpdateLook, u64)>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
@@ -3329,11 +3446,6 @@ fn paint_sub(
             ui.set_min_size(ui.available_size());
             match screen {
                 Screen::Settings => {
-                    let fill = settings_view::FillSection {
-                        thumb: None,
-                        link: false,
-                        reveal: false,
-                    };
                     let shown = (user, camera, fill);
                     let list = settings_view(ui, strings, shown, language, warning.as_deref());
                     (list, None)

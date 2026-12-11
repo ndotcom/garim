@@ -159,8 +159,8 @@ impl BackgroundThumbs {
     }
 
     /// Thumbnails of `sources`, named in the logs as the bundled pictures
-    /// at their places are.
-    fn from_sources(sources: [Encoded; 9]) -> BackgroundThumbs {
+    /// at their places are; none made yet.
+    pub(crate) fn from_sources(sources: [Encoded; 9]) -> BackgroundThumbs {
         BackgroundThumbs {
             sources,
             thumbs: std::array::from_fn(|_| Thumb::NotTried),

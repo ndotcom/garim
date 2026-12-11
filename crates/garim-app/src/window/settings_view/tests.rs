@@ -816,44 +816,93 @@ fn the_thumbnail_is_no_control() {
     assert!(over.is_empty(), "{over:?}");
 }
 
-/// The longest picture name of each language beside the link: neither is
-/// cut. Measured in the window's first width.
-#[test]
-fn the_picture_line_fits_in_both_languages() {
-    for locale in [Locale::En, Locale::Ko] {
-        let strings = Strings::for_system(locale, System::Macos);
-        let ctx = themed();
-        let mut widest = (BackgroundPicture::default(), 0.0_f32);
-        frame(&ctx, Vec::new(), |ui| {
-            for picture in BackgroundPicture::ALL {
-                let name = picture_name(&strings, picture);
-                let width = text(ui, &name, &tokens::T4_REGULAR, f32::INFINITY, CUT, false)
-                    .size()
-                    .x;
-                if width > widest.1 {
-                    widest = (picture, width);
-                }
-            }
-        });
-        let user = UserSettings {
-            background_picture: widest.0,
-            ..covering(WholeFrameFill::Image)
-        };
-        let mut screen = Screen::new(locale, user);
-        let tree = screen.pass(Vec::new());
-        let name = picture_name(&strings, widest.0);
-        let name = bounds(showing(&tree, &name).expect("the name"));
-        let link = rect_of(&tree, &strings.label(CHANGE_PICTURE_ID));
-        let context = format!(
-            "{locale:?}: name {} drawn {}, link {}, room {}",
-            widest.1,
-            name.width(),
-            link.width(),
-            link.left() - name.left()
-        );
-        assert!(name.width() >= widest.1 - 0.5, "the name is cut: {context}");
-        assert!(name.right() <= link.left(), "{context}");
+/// The picture line as drawn for `picture` in `locale`: the line's rect,
+/// the picture's, the link's, the name's node bounds and its painted
+/// galley's row count and whether it was cut.
+struct LineDrawn {
+    line: Rect,
+    picture: Rect,
+    link: Rect,
+    name: Rect,
+    rows: usize,
+    elided: bool,
+}
+
+fn line_drawn(locale: Locale, picture: BackgroundPicture) -> LineDrawn {
+    let user = UserSettings {
+        background_picture: picture,
+        ..covering(WholeFrameFill::Image)
+    };
+    let mut screen = Screen::new(locale, user);
+    let tree = screen.pass(Vec::new());
+    let name = picture_name(&screen.strings, picture);
+    let [shown] = &pictures_painted(&tree)[..] else {
+        panic!("not one picture");
+    };
+    let cover = rect_of(&tree, &screen.label("settings-face-lost-cover"));
+    let line = Rect::from_min_max(
+        pos2(cover.left() + space::X4, shown.rect.top() - space::X2),
+        pos2(cover.right(), shown.rect.bottom() + space::X2),
+    );
+    let [galley] = &crate::window::test_support::painted_texts(&tree, &name)[..] else {
+        panic!("{name} not painted once");
+    };
+    LineDrawn {
+        line,
+        picture: shown.rect,
+        link: rect_of(&tree, &screen.label(CHANGE_PICTURE_ID)),
+        name: bounds(showing(&tree, &name).expect("the name")),
+        rows: galley.galley.rows.len(),
+        elided: galley.galley.elided,
     }
+}
+
+/// Every picture's name in both languages, in the window's first width:
+/// at most two lines, never cut, inside the line and clear of the picture
+/// and of the link.
+#[test]
+fn the_picture_lines_name_fits_in_two_lines_in_both_languages() {
+    for locale in [Locale::En, Locale::Ko] {
+        for picture in BackgroundPicture::ALL {
+            let drawn = line_drawn(locale, picture);
+            let context = format!(
+                "{locale:?} {picture:?}: {} rows, name {:?}, link {:?}, line {:?}",
+                drawn.rows, drawn.name, drawn.link, drawn.line
+            );
+            assert!(drawn.rows <= 2, "{context}");
+            assert!(!drawn.elided, "the name is cut: {context}");
+            assert!(drawn.line.contains_rect(drawn.name), "{context}");
+            assert!(drawn.name.left() >= drawn.picture.right(), "{context}");
+            assert!(drawn.name.right() <= drawn.link.left(), "{context}");
+        }
+    }
+}
+
+/// A name that takes one line (Korean's longest) is centred in the line.
+#[test]
+fn a_one_line_name_is_centred() {
+    let widest = BackgroundPicture::ALL
+        .into_iter()
+        .map(|picture| line_drawn(Locale::Ko, picture))
+        .max_by(|a, b| a.name.width().total_cmp(&b.name.width()))
+        .expect("pictures");
+    assert_eq!(widest.rows, 1);
+    let off = (widest.name.center().y - widest.line.center().y).abs();
+    assert!(off < 0.5, "{off}");
+}
+
+/// A name that takes two lines is centred as a block, left-aligned beside
+/// the picture.
+#[test]
+fn a_two_line_name_is_centred_as_a_block() {
+    let two = BackgroundPicture::ALL
+        .into_iter()
+        .map(|picture| line_drawn(Locale::En, picture))
+        .find(|drawn| drawn.rows == 2)
+        .expect("one English name wraps");
+    let off = (two.name.center().y - two.line.center().y).abs();
+    assert!(off < 0.5, "{off}");
+    assert_eq!(two.name.left(), two.picture.right() + space::X3);
 }
 
 /// The labels of the nodes the keyboard focus lands on over `tabs` Tabs.
