@@ -11,6 +11,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::i18n::LanguageChoice;
+use crate::test_log::warnings_during;
 use garim_capture::DeviceId;
 
 /// [`super::save`] with the default camera, which writes no `camera` key:
@@ -72,19 +73,6 @@ fn table_of(path: &Path) -> toml::Table {
     fs::read_to_string(path).unwrap().parse().unwrap()
 }
 
-/// The text of every warning logged on this thread while `run` runs, one
-/// formatted line each.
-fn warnings_during<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let mut result = None;
-    let text = crate::test_log::captured(|| result = Some(run()));
-    let warnings = text
-        .lines()
-        .filter(|line| line.contains(" WARN "))
-        .map(str::to_owned)
-        .collect();
-    (result.expect("`captured` runs the body"), warnings)
-}
-
 /// Settings with every key away from its default.
 fn all_changed() -> UserSettings {
     UserSettings {
@@ -96,6 +84,7 @@ fn all_changed() -> UserSettings {
         face_lost_fill: WholeFrameFill::Image,
         margin: CoverMargin::VeryGenerous,
         background: BackgroundEffect::Blur,
+        background_picture: BackgroundPicture::Studio,
         language: LanguageChoice::Ko,
     }
 }
@@ -171,7 +160,8 @@ fn a_stored_whole_face_reads_as_mosaic_with_one_warning() {
         scratch.file(),
         "style = \"whole-face\"\ncolour = \"blue\"\nmosaic = \"coarse\"\n\
          emoji = \"panda\"\nface-lost = \"cover\"\nface-lost-fill = \"image\"\n\
-         margin = \"very-generous\"\nbackground = \"blur\"\nlanguage = \"ko\"\n",
+         margin = \"very-generous\"\nbackground = \"blur\"\nbackground-picture = \"studio\"\n\
+         language = \"ko\"\n",
     )
     .unwrap();
     let (settings, warnings) = warnings_during(|| load(&scratch.file()));
@@ -253,6 +243,7 @@ fn unknown_keys_survive_a_save() {
     assert_eq!(table["section"]["x"].as_integer(), Some(1));
     assert_eq!(table["style"].as_str(), Some("emoji"));
     assert_eq!(table["language"].as_str(), Some("ko"));
+    assert_eq!(table["background-picture"].as_str(), Some("studio"));
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -261,7 +252,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
     let scratch = Scratch::new("unparseable");
     fs::write(scratch.file(), "not toml [[").unwrap();
     save(&scratch.file(), &all_changed()).unwrap();
-    assert_eq!(table_of(&scratch.file()).len(), 9);
+    assert_eq!(table_of(&scratch.file()).len(), 10);
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -269,7 +260,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
 /// variant does not compile here until its count is raised, and then
 /// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
 /// in `settings.rs` lists it too, so no variant can load as the default.
-fn variant_counts() -> [(usize, usize); 11] {
+fn variant_counts() -> [(usize, usize); 12] {
     let style = |it: CoverStyle| match it {
         CoverStyle::Mask | CoverStyle::Mosaic | CoverStyle::Emoji => 3,
     };
@@ -304,6 +295,18 @@ fn variant_counts() -> [(usize, usize); 11] {
     let background = |it: BackgroundEffect| match it {
         BackgroundEffect::None | BackgroundEffect::Blur | BackgroundEffect::Picture => 3,
     };
+    let picture = |it: BackgroundPicture| match it {
+        BackgroundPicture::LivingRoom
+        | BackgroundPicture::Lounge
+        | BackgroundPicture::Sea
+        | BackgroundPicture::Lake
+        | BackgroundPicture::Living
+        | BackgroundPicture::Study
+        | BackgroundPicture::Cafe
+        | BackgroundPicture::Hills
+        | BackgroundPicture::Sky
+        | BackgroundPicture::Studio => 10,
+    };
     let language = |it: LanguageChoice| match it {
         LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko => 3,
     };
@@ -327,6 +330,10 @@ fn variant_counts() -> [(usize, usize); 11] {
         (fill(ALL_FILLS[0]), ALL_FILLS.len()),
         (margin(ALL_MARGINS[0]), ALL_MARGINS.len()),
         (background(ALL_BACKGROUNDS[0]), ALL_BACKGROUNDS.len()),
+        (
+            picture(BackgroundPicture::ALL[0]),
+            BackgroundPicture::ALL.len(),
+        ),
         (language(ALL_LANGUAGES[0]), ALL_LANGUAGES.len()),
         (guide(ALL_GUIDES[0]), ALL_GUIDES.len()),
         (
@@ -355,11 +362,15 @@ fn every_type_lists_all_its_variants() {
     assert!(distinct(&ALL_FILLS));
     assert!(distinct(&ALL_MARGINS));
     assert!(distinct(&ALL_BACKGROUNDS));
+    assert!(distinct(&BackgroundPicture::ALL));
     assert!(distinct(&ALL_LANGUAGES));
     assert!(distinct(&ALL_GUIDES));
 }
 
-/// Every combination of every key's values (the styles a file may name).
+/// Every combination of every key's values (the styles a file may name),
+/// with the background picture at its default: each key is written and read
+/// on its own, so the ten pictures are not multiplied in;
+/// `every_background_picture_round_trips` takes each of them alone.
 fn every_combination() -> Vec<UserSettings> {
     let mut all = Vec::new();
     for style in OFFERED_STYLES {
@@ -380,6 +391,7 @@ fn every_combination() -> Vec<UserSettings> {
                                             face_lost_fill,
                                             margin,
                                             background,
+                                            background_picture: BackgroundPicture::default(),
                                             language,
                                         });
                                     }
@@ -415,6 +427,7 @@ fn every_value_round_trips() {
             face_lost_fill: ALL_FILLS[step % ALL_FILLS.len()],
             margin: ALL_MARGINS[step % ALL_MARGINS.len()],
             background: ALL_BACKGROUNDS[step % ALL_BACKGROUNDS.len()],
+            background_picture: BackgroundPicture::ALL[step],
             language: ALL_LANGUAGES[step % ALL_LANGUAGES.len()],
         };
         save(&scratch.file(), &settings).unwrap();
@@ -512,7 +525,11 @@ fn a_stored_image_fill_survives_a_load_and_a_save() {
 #[test]
 fn file_names_match_the_module_doc() {
     let mut seen: Vec<(String, String)> = Vec::new();
-    for settings in every_combination() {
+    let each_picture = BackgroundPicture::ALL.map(|background_picture| UserSettings {
+        background_picture,
+        ..UserSettings::default()
+    });
+    for settings in every_combination().into_iter().chain(each_picture) {
         for (key, value) in text_form(&settings) {
             let pair = (key, value.as_str().unwrap().to_owned());
             if !seen.contains(&pair) {
@@ -525,6 +542,16 @@ fn file_names_match_the_module_doc() {
         ("background", "blur"),
         ("background", "image"),
         ("background", "none"),
+        ("background-picture", "cafe"),
+        ("background-picture", "hills"),
+        ("background-picture", "lake"),
+        ("background-picture", "living"),
+        ("background-picture", "living-room"),
+        ("background-picture", "lounge"),
+        ("background-picture", "sea"),
+        ("background-picture", "sky"),
+        ("background-picture", "studio"),
+        ("background-picture", "study"),
         ("colour", "beige"),
         ("colour", "black"),
         ("colour", "blue"),
@@ -831,6 +858,7 @@ fn the_hold_is_on_exactly_under_the_mask_style() {
                                         face_lost_fill,
                                         margin,
                                         background: BackgroundEffect::None,
+                                        background_picture: BackgroundPicture::default(),
                                         language,
                                     };
                                     for picture in [true, false] {
@@ -1026,6 +1054,65 @@ fn each_background_word_reads_as_its_effect() {
                 .any(|line| line == expected),
             "{word}: {text}"
         );
+    }
+}
+
+// The background picture's key (`background-picture`).
+
+#[test]
+fn every_background_picture_round_trips() {
+    let scratch = Scratch::new("background-picture");
+    for background_picture in BackgroundPicture::ALL {
+        let settings = UserSettings {
+            background_picture,
+            ..UserSettings::default()
+        };
+        assert_eq!(settings_from(&text_form(&settings)), settings);
+        save(&scratch.file(), &settings).unwrap();
+        assert_eq!(
+            table_of(&scratch.file())["background-picture"].as_str(),
+            Some(background_picture.name())
+        );
+        let (loaded, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(loaded, settings, "{background_picture:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+#[test]
+fn a_file_without_the_background_picture_reads_the_first_default() {
+    let scratch = Scratch::new("background-picture-missing");
+    fs::write(scratch.file(), "margin = \"snug\"\n").unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.background_picture, BackgroundPicture::LivingRoom);
+    assert_eq!(settings.margin, CoverMargin::Snug);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// `bookshelf` is a photo in `assets/backgrounds/photos/` that is not
+/// compiled in, so a file naming it reads as the first default.
+#[test]
+fn an_unknown_background_picture_reads_the_first_default_with_one_warning() {
+    let scratch = Scratch::new("background-picture-unknown");
+    for value in ["\"bookshelf\"", "\"green\"", "3"] {
+        fs::write(
+            scratch.file(),
+            format!("background-picture = {value}\nmargin = \"snug\"\n"),
+        )
+        .unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(
+            settings.background_picture,
+            BackgroundPicture::LivingRoom,
+            "{value}"
+        );
+        assert_eq!(settings.margin, CoverMargin::Snug, "{value}");
+        assert_eq!(warnings.len(), 1, "{value}: {warnings:?}");
+        assert!(
+            warnings[0].contains("background-picture"),
+            "{value}: {warnings:?}"
+        );
+        assert!(!warnings[0].contains("bookshelf"), "{warnings:?}");
     }
 }
 

@@ -95,7 +95,7 @@ use garim_vcam::{
     DriverSetupHandle, ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera,
 };
 
-use crate::artwork::{self, BundledArtwork, cover_factory};
+use crate::artwork::{self, BackgroundPicture, BundledArtwork, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
 use crate::keeper::{
     CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
@@ -858,7 +858,8 @@ impl RealSource {
     /// The source for the runtime library and model at `paths`, or, with
     /// `None`, those of the installation (ADR-0019). Cannot fail: opens no
     /// device and loads no library. Decodes the bundled cover pictures
-    /// once, here. Gets this process's driver setup
+    /// once, here, with `picture` as the whole-frame cover's background (the
+    /// stored setting `background-picture`). Gets this process's driver setup
     /// (`garim_vcam::system_driver_setup`), so it is for a start with a
     /// window only. Where that setup says at once that the camera system may
     /// be made (Windows, Linux) it makes the real source here; on macOS it
@@ -868,8 +869,8 @@ impl RealSource {
     /// [`LoopSource::start`] describes. Call it once per process: each
     /// source made keeps another reader watch. Reader demand is off
     /// ([`Gate::with_reader_demand`] turns it on).
-    pub fn new(paths: Option<Paths>) -> RealSource {
-        let artwork = artwork::load();
+    pub fn new(paths: Option<Paths>, picture: BackgroundPicture) -> RealSource {
+        let artwork = artwork::load_with(picture);
         let whole_frame_picture = artwork.as_ref().is_ok_and(BundledArtwork::has_background);
         let setup = garim_vcam::system_driver_setup();
         // The camera system's access status is read, and asked, through a
