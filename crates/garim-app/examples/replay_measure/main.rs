@@ -306,11 +306,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use garim_app::artwork::{self, BundledArtwork};
-use garim_app::install::{LANDMARKS_SHA256, YUNET_SHA256};
+use garim_app::install::{LANDMARKS_SHA256, SEGMENTER_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
-    Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate, MaskReady,
-    NeutralCause, Pipeline, Preview, Readiness, Settings, Status, StatusHandle, landmark_factory,
-    yunet_factory,
+    BackgroundState, Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits,
+    MaskGate, MaskReady, NeutralCause, Pipeline, Preview, Readiness, Segment, SegmenterSource,
+    Settings, Status, StatusHandle, landmark_factory, segmenter_factory_or_none, yunet_factory,
 };
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
@@ -346,7 +346,21 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--cover-error-at <frames>]
          [--export-dir <empty directory> --export-max-frames <n>] [--lockstep]
          [--matte <segmenter .onnx> [--matte-every <n>] [--matte-thread inference|own] [--composite blur]]
+         [--background blur|image --segmenter <selfie_segmenter_landscape .onnx>]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
+--background runs the product's background effect (blur, or image: the
+bundled picture) with the product's segmenter factory over the model
+given, checked against the bundled model's digest and built once before
+the run. It is refused with a --matte flag and with --lockstep. After the
+verdict it adds
+  # background: <state at the end>
+  # sends with a matte available: <count> of <known> read exactly
+  # first send with a matte available: <send|none>
+  # segmenter runs: <count>[, median <ms> ms, max <ms> ms]
+A send is known when the reader's status copy was exactly its own (the
+rule of <cover_blurred>); a frame sent again and a lost row are not
+known. The runs are those of the segmenter's own call, at most one per
+replayed frame.
 --matte runs a person-segmentation model (one input 256x144 RGB, one
 channel out) through garim-vision's test hook inside the real pipeline,
 to measure what it costs the face cover; nothing of it reaches the
@@ -969,9 +983,15 @@ fn counted<L: Landmarks>(
     }
 }
 
-/// The sources as the product builds them, from the arguments.
-fn sources(options: &Options) -> (DetectorSource, LandmarkSource) {
+/// The sources as the product builds them, from the arguments; the
+/// segmenter's only with `--background`.
+fn sources(options: &Options) -> (DetectorSource, LandmarkSource, Option<SegmenterSource>) {
     let runtime_library = PathBuf::from(&options.library);
+    let segmenter = options.background.as_ref().map(|ask| SegmenterSource {
+        runtime_library: runtime_library.clone(),
+        model: PathBuf::from(&ask.segmenter),
+        model_sha256: SEGMENTER_SHA256,
+    });
     let detector = DetectorSource {
         runtime_library: runtime_library.clone(),
         model: PathBuf::from(&options.model),
@@ -983,12 +1003,17 @@ fn sources(options: &Options) -> (DetectorSource, LandmarkSource) {
         model: PathBuf::from(&options.landmarks),
         model_sha256: LANDMARKS_SHA256,
     };
-    (detector, landmarks)
+    (detector, landmarks, segmenter)
 }
 
 /// Builds each model once and drops it, so a runtime or a model that does
-/// not load stops the tool here rather than making a neutral run.
-fn check_models(detector: &DetectorSource, landmarks: &LandmarkSource) -> Result<(), Failure> {
+/// not load stops the tool here rather than making a neutral run (for the
+/// segmenter, a run drawn as having no matte).
+fn check_models(
+    detector: &DetectorSource,
+    landmarks: &LandmarkSource,
+    segmenter: Option<&SegmenterSource>,
+) -> Result<(), Failure> {
     let failed = |what: &str, error: StageError| {
         Failure::Setup(format!(
             "the {what} could not be built ({}); check --onnxruntime (absolute) and the model",
@@ -1000,7 +1025,50 @@ fn check_models(detector: &DetectorSource, landmarks: &LandmarkSource) -> Result
         .map_err(|error| failed("detector", error))?;
     landmark_factory(landmarks.clone())()
         .map(drop)
-        .map_err(|error| failed("landmark model", error))
+        .map_err(|error| failed("landmark model", error))?;
+    match segmenter {
+        Some(source) => segmenter_factory_or_none(Some(source.clone()))()
+            .map(drop)
+            .map_err(|error| failed("background model", error)),
+        None => Ok(()),
+    }
+}
+
+/// The product's segmenter, timing each run into `runs` while it has room:
+/// the vector is made with the clip's frame count as its capacity, so a run
+/// never allocates (a poisoned lock is ignored).
+struct TimedSegmenter<S> {
+    inner: S,
+    runs: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl<S: Segment> Segment for TimedSegmenter<S> {
+    fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
+        let began = Instant::now();
+        let result = self.inner.segment(input, probabilities);
+        let took = began.elapsed();
+        let mut runs = locked(&self.runs);
+        if runs.len() < runs.capacity() {
+            runs.push(took);
+        }
+        result
+    }
+}
+
+/// The product's segmenter factory over `source` (every build fails without
+/// one), each segmenter timed into `runs`.
+fn timed_segmenter(
+    source: Option<SegmenterSource>,
+    runs: &Arc<Mutex<Vec<Duration>>>,
+) -> impl FnMut() -> Result<TimedSegmenter<garim_vision::Segmenter>, StageError> + Send + 'static {
+    let mut make = segmenter_factory_or_none(source);
+    let runs = Arc::clone(runs);
+    move || {
+        make().map(|inner| TimedSegmenter {
+            inner,
+            runs: Arc::clone(&runs),
+        })
+    }
 }
 
 /// The product's settings for `face_lost`, with the health-mask hold on:
@@ -1344,10 +1412,13 @@ impl Reader {
             };
             readings.cause_waits += extra;
             let cause = cause_for(n, &status);
+            // The matte fact is written as the blurred flag is, so the same
+            // rule says when the copy is the row's own.
+            let matte_available = mask_blurred_for(n, &status).map(|_| status.matte_available);
             let record = self.take(
                 n,
                 seen_at,
-                (cause, mask_blurred_for(n, &status)),
+                (cause, mask_blurred_for(n, &status), matte_available),
                 &mut readings.copies,
                 &mut readings.export,
             );
@@ -1372,7 +1443,7 @@ impl Reader {
         &self,
         n: u64,
         seen_at: Duration,
-        (cause, mask_blurred): (Option<NeutralCause>, Option<bool>),
+        (cause, mask_blurred, matte_available): (Option<NeutralCause>, Option<bool>, Option<bool>),
         copies: &mut Copies,
         export: &mut ExportSeen,
     ) -> Record {
@@ -1385,6 +1456,7 @@ impl Reader {
             tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
             cause,
             mask_blurred,
+            matte_available,
         });
         if let Some(exporter) = &self.export {
             let outcome = sent.map(|(_, sent)| exporter.offer(n, sent.bytes));
@@ -1509,10 +1581,12 @@ struct Started {
 }
 
 /// The stages' factories inside the tool's wrappers: the real models and
-/// cover in a run, scripted ones in the tool's tests.
-struct Stages<FD, FL, FC> {
+/// cover in a run, scripted ones in the tool's tests. The segmenter's has
+/// no wrapper of the tool's: a run's is timed ([`timed_segmenter`]).
+struct Stages<FD, FL, FS, FC> {
     detector: FD,
     landmarker: FL,
+    segmenter: FS,
     cover: FC,
 }
 
@@ -1544,12 +1618,13 @@ fn open_cameras(
 /// product's limits and the capture clock. Lockstep: with the clock the
 /// feeder drives, [`lockstep::lockstep_limits`], and the long wait for a
 /// frame, so that no real-time timer of the loop fires between frames.
-fn start<D, L, C>(
+fn start<D, L, S, C>(
     size: FrameSize,
     settings: Settings,
     stages: Stages<
         impl FnMut() -> Result<D, StageError> + Send + 'static,
         impl FnMut() -> Result<L, StageError> + Send + 'static,
+        impl FnMut() -> Result<S, StageError> + Send + 'static,
         impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     >,
     recorders: &Recorders,
@@ -1558,6 +1633,7 @@ fn start<D, L, C>(
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
+    S: Segment + 'static,
     C: Cover + 'static,
 {
     let (camera, receiver, virtual_camera) = open_cameras(size)?;
@@ -1581,6 +1657,7 @@ where
             recorders.seen(),
             recorders.landmark_delay.clone(),
         ),
+        segmenter: stages.segmenter,
         cover: marking(
             stages.cover,
             Arc::clone(&recorders.log),
@@ -1606,7 +1683,7 @@ where
 
 /// The pipeline's start: paced through `Pipeline::start`, lockstep (with
 /// its clock) through the entry that takes the long wait for a frame.
-fn start_pipeline<D, L, C>(
+fn start_pipeline<D, L, S, C>(
     size: FrameSize,
     (receiver, make_camera): (
         garim_capture::FrameReceiver,
@@ -1615,6 +1692,7 @@ fn start_pipeline<D, L, C>(
     stages: Stages<
         impl FnMut() -> Result<D, StageError> + Send + 'static,
         impl FnMut() -> Result<L, StageError> + Send + 'static,
+        impl FnMut() -> Result<S, StageError> + Send + 'static,
         impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     >,
     gate: ReplayGate,
@@ -1624,11 +1702,13 @@ fn start_pipeline<D, L, C>(
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
+    S: Segment + 'static,
     C: Cover + 'static,
 {
     let Stages {
         detector,
         landmarker,
+        segmenter,
         cover,
     } = stages;
     let policy = PolicyConfig::default();
@@ -1639,12 +1719,7 @@ where
             make_camera,
             detector,
             landmarker,
-            || {
-                Err::<garim_vision::Segmenter, _>(garim_core::StageError {
-                    stage: garim_core::Stage::Segment,
-                    recovery: garim_core::Recovery::Fatal,
-                })
-            },
+            segmenter,
             gate,
             cover,
             settings,
@@ -1659,12 +1734,7 @@ where
             make_camera,
             detector,
             landmarker,
-            || {
-                Err::<garim_vision::Segmenter, _>(garim_core::StageError {
-                    stage: garim_core::Stage::Segment,
-                    recovery: garim_core::Recovery::Fatal,
-                })
-            },
+            segmenter,
             gate,
             cover,
             settings,
@@ -1723,6 +1793,9 @@ struct Measured {
     /// The matte's counts, copied once after its thread stopped; `None`
     /// without `--matte`.
     matte: Option<matte::MatteReport>,
+    /// The product's segmenter's runs, timed, at most one per replayed
+    /// frame; empty without `--background`.
+    segmenter_runs: Vec<Duration>,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -1840,7 +1913,73 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
                 .map(|ask| (measured.matte.unwrap_or_default(), ask.composite)),
         },
     );
+    if options.background.is_some() {
+        let state = measured.status.background;
+        background_lines(&mut text, state, records, &measured.segmenter_runs);
+    }
     text
+}
+
+/// The `--background` lines: the effect's state at the end, the sends
+/// with a matte available among those whose status copy was exactly their
+/// own (`mask_blurred_for`'s rule; a paced reader can take its copy after
+/// a later send, and then the row is not counted either way), the first
+/// such send, and the segmenter's runs. A frame sent again and a lost row
+/// are not counted.
+fn background_lines(
+    text: &mut String,
+    state: BackgroundState,
+    records: &[Record],
+    runs: &[Duration],
+) {
+    let known: Vec<(usize, bool)> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(send, record)| {
+            let read = record.as_ref().filter(|read| !read.resent)?;
+            read.matte_available.map(|available| (send, available))
+        })
+        .collect();
+    let with_matte = known.iter().filter(|(_, available)| *available).count();
+    let first = known.iter().find(|(_, available)| *available);
+    text.push_str(&format!("# background: {}\n", state_word(state)));
+    text.push_str(&format!(
+        "# sends with a matte available: {with_matte} of {} read exactly\n",
+        known.len()
+    ));
+    text.push_str(&match first {
+        Some((send, _)) => format!("# first send with a matte available: {send}\n"),
+        None => "# first send with a matte available: none\n".to_owned(),
+    });
+    let mut sorted = runs.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    let median = match sorted.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(sorted[middle]),
+        _ => Some((sorted[middle - 1] + sorted[middle]) / 2),
+    };
+    text.push_str(&match (median, sorted.last()) {
+        (Some(median), Some(max)) => format!(
+            "# segmenter runs: {}, median {} ms, max {} ms\n",
+            sorted.len(),
+            rows::ms(median),
+            rows::ms(*max)
+        ),
+        _ => "# segmenter runs: 0\n".to_owned(),
+    });
+}
+
+/// The background state as one word of the report.
+fn state_word(state: BackgroundState) -> &'static str {
+    match state {
+        BackgroundState::Off => "off",
+        BackgroundState::Starting => "starting",
+        BackgroundState::Running => "running",
+        BackgroundState::WaitingToRetry => "waiting-to-retry",
+        BackgroundState::CannotRun => "cannot-run",
+        BackgroundState::NotAnswering => "not-answering",
+    }
 }
 
 fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
@@ -1851,8 +1990,8 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
         .map(|ask| export_dir(&ask.dir))
         .transpose()?;
     let (paths, times) = args::paths_and_times(&options)?;
-    let (detector, landmarks) = sources(&options);
-    check_models(&detector, &landmarks)?;
+    let (detector, landmarks, background_model) = sources(&options);
+    check_models(&detector, &landmarks, background_model.as_ref())?;
     let segmenter = options
         .matte
         .as_ref()
@@ -2038,8 +2177,14 @@ fn replay(
             error_words(error)
         ))
     })?;
-    let (detector, landmarks) = sources(options);
-    let settings = settings(options.face_lost, &artwork);
+    let (detector, landmarks, background_model) = sources(options);
+    let mut settings = settings(options.face_lost, &artwork);
+    if let Some(ask) = &options.background {
+        settings.render.background = ask.effect;
+    }
+    // Made before the start with room for one run per replayed frame, so a
+    // run on the matte thread never grows it (`TimedSegmenter`).
+    let runs = Arc::new(Mutex::new(Vec::with_capacity(offsets.len())));
     let composite = options.matte.as_ref().filter(|ask| ask.composite);
     let matte = segmenter.map(|make| matte::MatteSetup {
         make,
@@ -2054,27 +2199,31 @@ fn replay(
         settings,
         clip: Clip::of_paths(paths),
         offsets,
-        // The real detector, landmarker and cover, as the product builds
-        // them.
+        // The real detector, landmarker, segmenter and cover, as the
+        // product builds them; the segmenter's every build fails without
+        // `--background`, which the effect left off never asks for.
         stages: Stages {
             detector: yunet_factory(detector),
             landmarker: landmark_factory(landmarks),
+            segmenter: timed_segmenter(background_model, &runs),
             cover: artwork::cover_factory(Ok(artwork), options.size),
         },
         signals: Arc::default(),
         guard: lockstep::GUARD,
         matte,
     };
-    replay_with(options, replay, export)
+    let mut measured = replay_with(options, replay, export)?;
+    measured.segmenter_runs = std::mem::take(&mut *locked(&runs));
+    Ok(measured)
 }
 
 /// What one replay runs: the clip and each replayed frame's time after the
 /// start frame's, the stages, the settings, and what a lockstep feeder
 /// waits on and for how long per frame.
-struct Replay<FD, FL, FC> {
+struct Replay<FD, FL, FS, FC> {
     clip: Clip,
     offsets: Vec<Duration>,
-    stages: Stages<FD, FL, FC>,
+    stages: Stages<FD, FL, FS, FC>,
     settings: Settings,
     signals: Arc<Signals>,
     guard: Duration,
@@ -2089,11 +2238,12 @@ struct Replay<FD, FL, FC> {
 /// stop asked (what the loop reads afterwards is handed to nobody), the
 /// capture camera's drop (which wakes the loop's wait), the stop, the
 /// reader's drain.
-fn replay_with<D, L, C>(
+fn replay_with<D, L, S, C>(
     options: &Options,
     replay: Replay<
         impl FnMut() -> Result<D, StageError> + Send + 'static,
         impl FnMut() -> Result<L, StageError> + Send + 'static,
+        impl FnMut() -> Result<S, StageError> + Send + 'static,
         impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     >,
     export: Option<Exporter>,
@@ -2101,6 +2251,7 @@ fn replay_with<D, L, C>(
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
+    S: Segment + 'static,
     C: Cover + 'static,
 {
     // Sends outnumber frames only by the neutral and repeated ones; each
@@ -2237,7 +2388,7 @@ struct LockstepRun {
 impl LockstepRun {
     /// The clock is set to the base before the pipeline starts: the
     /// output thread reads it for its start-up frame.
-    fn new<FD, FL, FC>(replay: &Replay<FD, FL, FC>) -> LockstepRun {
+    fn new<FD, FL, FS, FC>(replay: &Replay<FD, FL, FS, FC>) -> LockstepRun {
         let base = lockstep::nanos_of(lockstep::LOCKSTEP_BASE);
         LockstepRun {
             nanos: Arc::new(AtomicU64::new(base)),
@@ -2337,6 +2488,7 @@ fn collect(
         t0,
         export: None,
         matte: None,
+        segmenter_runs: Vec::new(),
     }
 }
 
@@ -3989,6 +4141,7 @@ mod tests {
             export: None,
             mode: args::Mode::Paced,
             matte: None,
+            background: None,
         }
     }
 
@@ -4047,6 +4200,7 @@ mod tests {
             tags: Some(sent_tags(0, 0)),
             cause: None,
             mask_blurred: None,
+            matte_available: None,
         };
         let mut composes = Composes::with_capacity(4);
         composes.record(plan::Compose {
@@ -4099,6 +4253,7 @@ mod tests {
             t0: CaptureTime::from_duration(Duration::ZERO),
             export: None,
             matte: None,
+            segmenter_runs: Vec::new(),
         }
     }
 
@@ -4245,6 +4400,7 @@ mod tests {
             tags: Some(sent_tags(0, 0)),
             cause,
             mask_blurred: None,
+            matte_available: None,
         })
     }
 
@@ -5766,5 +5922,109 @@ mod tests {
             text,
             "# WARNING: compositor build failed 1\n# matte verdict: discard this run\n"
         );
+    }
+
+    /// A covered row whose status copy said `matte_available` (`None`: the
+    /// copy was not the row's own).
+    fn matte_row(matte_available: Option<bool>, resent: bool) -> Record {
+        Some(rows::Read {
+            seen_at: Duration::ZERO,
+            resent,
+            policy: PolicyOutput::Covered,
+            fallback: None,
+            tags: None,
+            cause: None,
+            mask_blurred: None,
+            matte_available,
+        })
+    }
+
+    #[test]
+    fn the_background_lines_count_known_rows_and_the_runs_median_of_an_odd_count() {
+        let ms = Duration::from_millis;
+        let records = [
+            None,
+            matte_row(Some(false), false),
+            matte_row(None, false),
+            matte_row(Some(true), false),
+            matte_row(Some(true), true),
+            matte_row(Some(true), false),
+        ];
+        let mut text = String::new();
+        background_lines(
+            &mut text,
+            BackgroundState::Running,
+            &records,
+            &[ms(9), ms(4), ms(5)],
+        );
+        assert_eq!(
+            text,
+            "# background: running\n\
+             # sends with a matte available: 2 of 3 read exactly\n\
+             # first send with a matte available: 3\n\
+             # segmenter runs: 3, median 5.0 ms, max 9.0 ms\n"
+        );
+    }
+
+    #[test]
+    fn the_background_lines_take_the_mean_of_the_middle_two_runs_of_an_even_count() {
+        let ms = Duration::from_millis;
+        let mut text = String::new();
+        let runs = [ms(8), ms(4), ms(6), ms(20)];
+        background_lines(&mut text, BackgroundState::Running, &[], &runs);
+        assert!(
+            text.ends_with("# segmenter runs: 4, median 7.0 ms, max 20.0 ms\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_background_lines_with_no_matte_and_no_run() {
+        let records = [matte_row(Some(false), false), matte_row(None, false)];
+        let mut text = String::new();
+        background_lines(&mut text, BackgroundState::CannotRun, &records, &[]);
+        assert_eq!(
+            text,
+            "# background: cannot-run\n\
+             # sends with a matte available: 0 of 1 read exactly\n\
+             # first send with a matte available: none\n\
+             # segmenter runs: 0\n"
+        );
+    }
+
+    #[test]
+    fn check_models_fails_on_a_missing_segmenter_file() {
+        let Some(library) = std::env::var_os("GARIM_ONNXRUNTIME_TEST_LIBRARY") else {
+            panic!("GARIM_ONNXRUNTIME_TEST_LIBRARY is not set");
+        };
+        let library = PathBuf::from(library);
+        let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let detector = DetectorSource {
+            runtime_library: library.clone(),
+            model: models.join("yunet/face_detection_yunet_2023mar.onnx"),
+            model_sha256: YUNET_SHA256,
+            rule: DetectionRule::default(),
+        };
+        let landmarks = LandmarkSource {
+            runtime_library: library.clone(),
+            model: models.join("face_landmarks_detector/face_landmarks_detector.onnx"),
+            model_sha256: LANDMARKS_SHA256,
+        };
+        let missing = SegmenterSource {
+            runtime_library: library,
+            model: models.join("selfie_segmenter_landscape/person-name-absent.onnx"),
+            model_sha256: SEGMENTER_SHA256,
+        };
+        assert!(check_models(&detector, &landmarks, None).is_ok());
+        match check_models(&detector, &landmarks, Some(&missing)) {
+            Err(Failure::Setup(reason)) => {
+                assert!(
+                    reason.starts_with("the background model could not be built"),
+                    "{reason}"
+                );
+                assert!(!reason.contains("person-name"), "{reason}");
+            }
+            _ => panic!("a missing segmenter file passed the check"),
+        }
     }
 }

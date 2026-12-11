@@ -101,8 +101,8 @@ use crate::keeper::{
     CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
 };
 use crate::pipeline::{
-    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, landmark_factory_or_none,
-    yunet_factory,
+    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, SegmenterSource,
+    landmark_factory_or_none, segmenter_factory_or_none, yunet_factory,
 };
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -172,6 +172,10 @@ pub struct Source<C: Capture, M> {
     /// none or could not be found, and then every landmarker build of the
     /// loop fails. Read only by `start`.
     landmarks: Option<LandmarkSource>,
+    /// The background model, from the same paths; `None` when they name
+    /// none or could not be found, and then every segmenter build of the
+    /// loop fails. Read only by `start`.
+    segmenter: Option<SegmenterSource>,
     /// Decoded once (`artwork::load`'s doc: once per process).
     artwork: Result<BundledArtwork, StageError>,
     make_camera: M,
@@ -394,6 +398,7 @@ impl<C: Capture, M> Source<C, M> {
             capture,
             detector,
             landmarks: None,
+            segmenter: None,
             artwork,
             make_camera,
             watch: None,
@@ -881,7 +886,8 @@ impl RealSource {
     }
 }
 
-/// The real source: the detector's and landmarks' files at `paths`, the
+/// The real source: the detector's, landmarks' and background model's
+/// files at `paths` (named only: nothing here opens them), the
 /// decoded `artwork`, the grants of `access`, and the process's reader
 /// watch where this system has one, which `setup` follows from now on.
 fn open_real(
@@ -892,11 +898,13 @@ fn open_real(
 ) -> SystemSource {
     let paths = paths.map_or_else(install::installed, Ok);
     let landmarks = paths.as_ref().ok().and_then(install::landmark_source);
+    let segmenter = paths.as_ref().ok().and_then(install::segmenter_source);
     let detector = paths.map(install::detector_source);
     let make_camera: MakeSystemCamera = garim_vcam::system_camera;
     let mut source = Source::from_parts(SystemCapture, detector, artwork, make_camera)
         .sharing_grants_with(access);
     source.landmarks = landmarks;
+    source.segmenter = segmenter;
     match garim_vcam::system_reader_watch() {
         // One per process, and kept until exit by the watch's own
         // contract, so leaking loses nothing; it also means the watch's
@@ -978,15 +986,7 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
-            // Nothing loads the background model yet (ADR-0028; ADR-0019's
-            // amendment of 2026-12-11): the effect cannot run, and a frame
-            // with the effect on is drawn as having no matte.
-            || {
-                Err::<garim_vision::Segmenter, _>(StageError {
-                    stage: Stage::Segment,
-                    recovery: Recovery::Fatal,
-                })
-            },
+            segmenter_factory_or_none(self.segmenter.clone()),
             pipeline::MaskReady::dental(),
             cover_factory(self.artwork.clone(), size),
             settings,
