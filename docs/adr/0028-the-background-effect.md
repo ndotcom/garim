@@ -97,8 +97,10 @@ a matte of its own.
   `storage.googleapis.com/mediapipe-assets/`, SHA-256 `ef2e8d35…dade60`)
   says "LICENSED UNDER Apache License, Version 2.0" and covers the
   general and the landscape model. The folder holds `LICENSE` (MediaPipe's
-  root LICENSE at `bc2d6a3f`, unmodified), `MODEL_CARD.md` and the
-  conversion script; no NOTICE (upstream has none). The MANIFEST entry
+  root LICENSE at `bc2d6a3f`, unmodified), `MODEL_CARD.md` and the model;
+  no NOTICE (upstream has none). The conversion script is kept in
+  `research_notes/selfie-segmenter-conversion/`, as the landmark model's
+  is: a model's folder holds only the files its manifest entry declares. The MANIFEST entry
   carries the hash; `THIRD_PARTY.md` and the licence bundle gain the
   model. `license-auditor` reviews the slice that adds it
   (`licensing.md`).
@@ -439,7 +441,11 @@ bundled.
 **`CLAUDE.md`, invariant 5, with the model's slice.** "the Google Meet
 segmentation model" becomes "the Google Meet segmentation models under
 Google's Terms of Service (any file taken from Meet's web bundle, such as
-`segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)".
+`segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)"; and
+"Apache-2.0 MediaPipe assets (with NOTICE)" becomes "Apache-2.0 MediaPipe
+assets (the Face Landmarker and the Selfie Segmenter's landscape file;
+with NOTICE where upstream has one)": neither file has a NOTICE upstream,
+so the earlier words were not true of what is bundled.
 
 **`CLAUDE.md`, invariant 1, with the pipeline's slice.** A sentence of its
 own after the face-lost sentence ("... or show as is."): "With a
@@ -537,8 +543,11 @@ this ADR fixes for models, and refused before use when its hash differs
 from the one compiled in from `models/MANIFEST.toml`. Unlike theirs, a
 missing or refused background model is not fatal and gives no neutral
 frame: the background effect cannot run, the window says so, and a saved
-흐림 or 이미지 is drawn as having no matte (ADR-0028). The packaging
-scripts carry the file from the slice that adds it."
+흐림 or 이미지 is drawn as having no matte (ADR-0028). The Windows
+packaging and the release archives carry the file from the change that
+adds it, since they carry every model of the manifest; the macOS bundle
+carries it from the change to its bundle scripts that follows, which is
+made before the change that first loads the model."
 
 **ADR-0004, its citation of obs-backgroundremoval (the bullet "reuses its
 last mask with no age limit ...", at `locaal-ai/obs-backgroundremoval`

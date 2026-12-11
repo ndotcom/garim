@@ -181,8 +181,11 @@ use when its hash differs from the one compiled in from
 `models/MANIFEST.toml`. Unlike theirs, a missing or refused background
 model is not fatal and gives no neutral frame: the background effect
 cannot run, the window says so, and a saved 흐림 or 이미지 is drawn as
-having no matte (ADR-0028). The packaging scripts carry the file from the
-slice that adds it. Accepted with ADR-0028 (maintainer, 2026-12-11).
+having no matte (ADR-0028). The Windows
+packaging and the release archives carry the file from the change that
+adds it, since they carry every model of the manifest; the macOS bundle
+carries it from the change to its bundle scripts that follows, which is
+made before the change that first loads the model. Accepted with ADR-0028 (maintainer, 2026-12-11).
 
 ## More Information
 

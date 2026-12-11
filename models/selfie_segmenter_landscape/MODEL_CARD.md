@@ -192,6 +192,18 @@ evidence on both sides and the maintainer's decision.
 `ef2e8d350891ba71699ac1e079658e697fc8d48c0f9253922990e907ecdade60`; read
 2026-12-10). Page numbers below are the card's.
 
+Google's current MediaPipe documentation
+(<https://developers.google.com/edge/mediapipe/solutions/vision/image_segmenter>,
+read 2026-12-11) links the landscape model's card at
+<https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Landscape>.
+That repository is tagged `apache-2.0`, says the licence is "Stated as
+Apache License, Version 2.0 in the bundled upstream Google model-card
+PDF", and holds `selfie_segmenter_landscape.tflite` (250177 bytes,
+SHA-256 `490e9ea734313e0de10fa0cd9e3c6133e36ea4db2b7a49bde9ef019f72796b8e`,
+the file this one was converted from) beside the same card PDF (SHA-256
+`ef2e8d35…dade60`, above); read 2026-12-11. It ties this exact file to
+the Apache-2.0 card.
+
 - Authors Tingbo Hou, Siargey Pisarchyk, Karthik Raveendran, Google; date
   May 6, 2021; licence: "LICENSED UNDER Apache License, Version 2.0"
   (p. 1). It covers the general and the landscape model.

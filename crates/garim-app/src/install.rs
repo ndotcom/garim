@@ -419,7 +419,7 @@ mod tests {
     /// face models only, so no start-up step can open or require the
     /// segmenter through it.
     #[test]
-    fn an_installation_without_the_background_model_still_starts() {
+    fn an_installation_without_the_background_model_resolves() {
         let root = std::env::temp_dir().join(format!("garim-no-segmenter-{}", std::process::id()));
         let tree = LinkedInstallation(root.clone());
         let resources = root.join("Garim.app/Contents/Resources/models");
@@ -431,12 +431,16 @@ mod tests {
         let paths = installed_from(Ok(macos.join("Garim")), Some(Layout::MacBundle)).unwrap();
         assert!(!resources.join("selfie_segmenter_landscape").exists());
         assert!(landmark_source(&paths).is_some());
-        let names = [
-            Some(&paths.runtime_library),
-            Some(&paths.model),
-            paths.landmark_model.as_ref(),
-        ];
-        for path in names.into_iter().flatten() {
+        // Every field named and no `..`: a field added to `Paths` later is a
+        // compile error here, so whoever adds it must check it against
+        // ADR-0028 item 5 (the background model is never required at start).
+        let Paths {
+            runtime_library,
+            model,
+            landmark_model,
+        } = paths;
+        let names = [Some(runtime_library), Some(model), landmark_model];
+        for path in names.iter().flatten() {
             assert!(!path.ends_with(SEGMENTER_FILE), "{}", path.display());
         }
         drop(tree);

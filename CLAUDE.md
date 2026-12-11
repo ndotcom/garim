@@ -55,8 +55,9 @@ open (the preview), and sleeps afterwards.
    MatAnyone, the Google Meet segmentation models under Google's Terms of
    Service (any file taken from Meet's web bundle, such as
    `segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)) and
-   Ultralytics AGPL models are never bundled. Code copied from OBS/obs-backgroundremoval/etc. keeps its
-   copyright header and is listed in `THIRD_PARTY.md`.
+   Ultralytics AGPL models are never bundled. Code copied from
+   OBS/obs-backgroundremoval/etc. keeps its copyright header and is listed
+   in `THIRD_PARTY.md`.
 
 Rules 1–4 are reviewed by the `privacy-reviewer` subagent; rule 5 by
 `license-auditor` and `/license-check`. See `.claude/rules/` for details.
