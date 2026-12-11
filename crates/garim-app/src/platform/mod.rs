@@ -18,7 +18,9 @@
 //! password dialog is in front ([`frontmost`]), the start of a new
 //! instance of this bundle ([`launch_new_instance`]), the event-loop
 //! option that keeps a successor behind ([`event_loop_hook`]), and the
-//! system's "reduce motion" setting ([`reduce_motion`]).
+//! system's "reduce motion" setting ([`reduce_motion`]). For updates
+//! (macOS; nothing elsewhere): the check at start of Garim's own signature
+//! ([`start_self_check`]).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -45,6 +47,11 @@ mod linux;
 mod lock_watch;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS checks itself")
+)]
+mod self_check;
 #[cfg(any(target_os = "macos", windows))]
 mod tray_menu;
 #[cfg(windows)]
@@ -546,6 +553,17 @@ pub(crate) fn window_animation(on: bool) {
     macos::window_animation(on);
     #[cfg(not(target_os = "macos"))]
     let _ = on;
+}
+
+/// Starts the check at start on its own thread (macOS; nothing elsewhere:
+/// the verdict stays pending, which permits nothing). Never blocks; the
+/// verdict lands in `holder` once, with one log line. Tests must not call
+/// it: it would check the test process on a thread nobody joins.
+pub fn start_self_check(holder: crate::updater::SelfCheck) {
+    #[cfg(target_os = "macos")]
+    macos::start_self_check(holder);
+    #[cfg(not(target_os = "macos"))]
+    let _ = holder;
 }
 
 /// Tells the user, where the system has a way and somebody can see it,

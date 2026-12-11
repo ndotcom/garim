@@ -65,6 +65,10 @@ block2.workspace = true
 # winit's macOS option that keeps a successor's window behind
 # (`platform::macos::event_loop_hook`); the same crate eframe builds on.
 winit.workspace = true
+# The check at start of Garim's own signature (`platform::macos::System`,
+# ADR-0029): the code-signing calls, and the bundle's dictionary and URLs.
+security-framework.workspace = true
+core-foundation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The macOS tray, the address opener ([`open`]), the window's animation
 //! ([`window_animation`]), the loop threads'
-//! class ([`raise_loop_thread`]), and the calls of a Garim that restarts
-//! itself ([`launch_new_instance`] and its neighbours; all safe).
+//! class ([`raise_loop_thread`]), the calls of a Garim that restarts
+//! itself ([`launch_new_instance`] and its neighbours; all safe), and the
+//! code-signing calls of the check at start ([`start_self_check`]; safe).
 //!
 //! The tray is a status item in the menu bar, made with tray-icon:
 //!
@@ -27,7 +28,13 @@
 //! `NSAppleEventManager` and removed again before it is released.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::str::FromStr;
 use std::sync::{Arc, mpsc};
+
+use core_foundation::bundle::CFBundle;
+use core_foundation::string::CFString;
+use core_foundation::url::CFURL;
+use security_framework::os::macos::code_signing::{Flags, SecCode, SecRequirement, SecStaticCode};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -41,11 +48,13 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDictionary, NSError, NSProcessInfo, NSString, NSThread, NSURL};
 
+use super::self_check::{self, CheckError, Signing};
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
 use super::{
     Address, Frontmost, Launch, LoopThread, NoTray, RaiseStep, Raised, ThreadClass, TrayLabels,
     bundle_of, frontmost_of, log_failure, successor_environment,
 };
+use crate::updater::{SelfCheck, SelfOff, SelfVerdict};
 use crate::view_model::tray::{Glyph, TrayPresence};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle};
 
@@ -511,6 +520,81 @@ impl Drop for ReopenHandler {
     }
 }
 
+/// Starts the check at start on a thread of its own and returns at once;
+/// when the thread cannot be started the verdict is [`SelfOff::Spawn`],
+/// set on the calling thread.
+pub(super) fn start_self_check(holder: SelfCheck) {
+    let kept = holder.clone();
+    let started = std::thread::Builder::new()
+        .name("garim-self-check".to_owned())
+        .spawn(move || {
+            let verdict = self_check::caught(|| self_check::verdict_of(&System));
+            self_check::finish(&holder, verdict);
+        });
+    if started.is_err() {
+        self_check::finish(&kept, SelfVerdict::Off(SelfOff::Spawn));
+    }
+}
+
+/// The system's code-signing calls, through the safe API of
+/// `security-framework` and `core-foundation`. No path is logged or kept.
+struct System;
+
+impl Signing for System {
+    /// The bundle calls assert a non-null reference inside
+    /// `core-foundation`; a panic there is caught by the check's boundary.
+    fn team_entry(&self) -> Option<String> {
+        let info = CFBundle::main_bundle().info_dictionary();
+        let value = info.find(CFString::from_static_string(self_check::TEAM_KEY))?;
+        value.downcast::<CFString>().map(|text| text.to_string())
+    }
+
+    /// The running code, strictly and without the network; the dynamic
+    /// check accepts neither "all architectures" nor "nested code".
+    fn check_running(&self, requirement: &str) -> Result<(), CheckError> {
+        let requirement = parsed(requirement)?;
+        let flags = Flags::STRICT_VALIDATE | Flags::NO_NETWORK_ACCESS;
+        SecCode::for_self(Flags::NONE)
+            .and_then(|code| code.check_validity(flags, &requirement))
+            .map_err(|error| CheckError::Status(error.code()))
+    }
+
+    /// The running code's path, turned into its bundle's whatever form the
+    /// system returns (the bundle itself, or the executable inside it).
+    fn check_bundle(&self, requirement: &str) -> Result<(), CheckError> {
+        let url = SecCode::for_self(Flags::NONE)
+            .and_then(|code| code.path(Flags::NONE))
+            .map_err(|error| CheckError::Status(error.code()))?;
+        let path = url.to_path().ok_or(CheckError::NotABundle)?;
+        let bundle = if path.extension() == Some(std::ffi::OsStr::new("app")) {
+            path
+        } else {
+            bundle_of(&path).ok_or(CheckError::NotABundle)?
+        };
+        check_bundle_at(&bundle, requirement)
+    }
+}
+
+/// `requirement` as the system's requirement object.
+fn parsed(requirement: &str) -> Result<SecRequirement, CheckError> {
+    SecRequirement::from_str(requirement).map_err(|_| CheckError::RequirementText)
+}
+
+/// The bundle at `bundle` on disk against `requirement`, with the four
+/// flags of the install's check of a successor: every architecture, the
+/// nested code (the camera extension), strict, and no network.
+fn check_bundle_at(bundle: &std::path::Path, requirement: &str) -> Result<(), CheckError> {
+    let requirement = parsed(requirement)?;
+    let url = CFURL::from_path(bundle, true).ok_or(CheckError::NotABundle)?;
+    let flags = Flags::CHECK_ALL_ARCHITECTURES
+        | Flags::CHECK_NESTED_CODE
+        | Flags::STRICT_VALIDATE
+        | Flags::NO_NETWORK_ACCESS;
+    SecStaticCode::from_path(&url, Flags::NONE)
+        .and_then(|code| code.check_validity(flags, &requirement))
+        .map_err(|error| CheckError::Status(error.code()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,5 +904,62 @@ mod tests {
             let ignores = statement.contains(&call) && statement.ends_with(&ignored);
             assert!(!ignores, "{statement}");
         }
+    }
+
+    /// The status the system returns for flags a check does not accept
+    /// (`errSecCSInvalidFlags`).
+    const INVALID_FLAGS: i32 = -67070;
+
+    /// The requirement for a made-up team.
+    fn made_up_requirement() -> String {
+        let team = crate::updater::Team::parse("ABCDE12345").unwrap();
+        self_check::requirement(&team)
+    }
+
+    /// A test binary is no bundle and has no information dictionary with
+    /// the key; the core-foundation calls may assert on a null reference,
+    /// which must be a caught panic, never an escaped one.
+    #[test]
+    fn a_test_process_has_no_team_entry() {
+        let entry = catch_unwind(|| System.team_entry());
+        assert!(matches!(entry, Ok(None) | Err(_)));
+    }
+
+    #[test]
+    fn the_requirement_text_is_accepted_by_the_system() {
+        assert!(SecRequirement::from_str(&made_up_requirement()).is_ok());
+    }
+
+    /// The test process is not signed by the made-up team, so the check
+    /// fails; it must fail on the signature, not on the flags.
+    #[test]
+    fn the_running_checks_flags_are_accepted() {
+        let checked = System.check_running(&made_up_requirement());
+        assert!(
+            matches!(checked, Err(CheckError::Status(code)) if code != INVALID_FLAGS),
+            "{checked:?}"
+        );
+    }
+
+    /// Calculator lies on the sealed system volume of every macOS; Apple's
+    /// signature does not satisfy Garim's requirement, and the check must
+    /// fail on that, not on the four flags.
+    #[test]
+    fn the_static_flags_are_accepted_on_a_system_bundle() {
+        let calculator = std::path::Path::new("/System/Applications/Calculator.app");
+        let checked = check_bundle_at(calculator, &made_up_requirement());
+        assert!(
+            matches!(checked, Err(CheckError::Status(code)) if code != INVALID_FLAGS),
+            "{checked:?}"
+        );
+    }
+
+    #[test]
+    fn a_test_process_is_no_bundle_or_fails_the_bundle_check() {
+        let checked = System.check_bundle(&made_up_requirement());
+        assert!(
+            matches!(checked, Err(CheckError::NotABundle | CheckError::Status(_))),
+            "{checked:?}"
+        );
     }
 }

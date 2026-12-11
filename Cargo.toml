@@ -43,6 +43,10 @@ objc2-core-media-io = { version = "0.3", default-features = false, features = ["
 objc2-system-extensions = { version = "0.3.2", default-features = false, features = ["std", "dispatch2"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+# The macOS check at start of Garim's own signature (ADR-0029); both
+# already in the lock through the update check's TLS verifier.
+security-framework = { version = "3.7", default-features = false }
+core-foundation = "0.10"
 # Names winit's macOS event-loop option for garim-app; already in the lock through eframe.
 winit = { version = "0.30", default-features = false }
 # Pixel conversion (ADR-0016). Its default features are listed so a new

@@ -12874,9 +12874,9 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
         assert!(made < given && given < wired, "{body}");
         let main = compact_outside_tests(&with(include_str!("../../main.rs")));
         let start = main.find("fnopen_window(").expect("open_window");
-        let built =
-            "updates:garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),";
-        assert!(main[start..].contains(built), "{}", &main[start..]);
+        let made = main[start..].find("letupdates=garim_app::updater::UpdateHandle::new();");
+        let built = main[start..].find("updates:garim_app::window::UpdateSeam::of(updates),");
+        assert!(made.is_some() && made < built, "{}", &main[start..]);
     }
 }
 
