@@ -41,7 +41,7 @@
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
-//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio`; read at start, set only by editing the file |
+//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
 //! | `language` | `system`, `en`, `ko` |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
@@ -72,9 +72,8 @@
 //! never leaves a partial file. Keys this build does not know are kept:
 //! `save` re-reads the file's table and overwrites only its own keys, so an
 //! older build does not drop what a newer one wrote. Comments and key order
-//! are not kept; the file is not meant for hand editing, except for
-//! `background-picture`, which no control offers and which is set only by
-//! editing the file. The file is read once, at start, and every save writes
+//! are not kept; the file is not meant for hand editing. The file is read
+//! once, at start, and every save writes
 //! the stored value back, so an edit made while Garim runs is overwritten
 //! by the next save: edit it while Garim is not running. `rename` replaces a
 //! symbolic link at the target, not what it points to. `load` removes temp
@@ -147,8 +146,8 @@ pub struct UserSettings {
     /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
     /// 배경 이미지: which bundled picture the 이미지 background and the
-    /// face-lost cover's 이미지 fill draw. Read at start; no control offers
-    /// it, so only the settings file sets it.
+    /// face-lost cover's 이미지 fill draw. Chosen on the window's picker,
+    /// which the 배경 row's link 이미지 바꾸기 opens under 이미지.
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,

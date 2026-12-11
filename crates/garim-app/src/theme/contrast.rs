@@ -264,6 +264,14 @@ const ROWS: &[Row] = &[
     .on(BLOCK),
     pair(
         "fg-neutral",
+        TRACK,
+        Text,
+        "controls::paint_link, hovered: the link's text and its chevron (a mark, held to the \
+         text's 4.5) on the hover fill",
+    )
+    .on(BLOCK),
+    pair(
+        "fg-neutral",
         "bg-neutral-weak",
         Text,
         "about_view::weak_button, enabled",

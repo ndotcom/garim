@@ -118,14 +118,15 @@ impl BackgroundPicture {
 }
 
 /// A background picture's compiled-in bytes, by their format.
-enum Encoded {
+#[derive(Clone, Copy)]
+pub(crate) enum Encoded {
     Jpeg(&'static [u8]),
     Png(&'static [u8]),
 }
 
 /// The bytes of `picture`. Exhaustive, so a new picture does not compile
 /// until it has a file.
-fn encoded(picture: BackgroundPicture) -> Encoded {
+pub(crate) fn encoded(picture: BackgroundPicture) -> Encoded {
     use Encoded::{Jpeg, Png};
     match picture {
         BackgroundPicture::LivingRoom => Jpeg(include_bytes!(
@@ -441,10 +442,7 @@ pub fn decode_for_pick(
 /// naming it.
 fn background(picture: BackgroundPicture) -> Option<CoverPicture> {
     let name = picture.name();
-    let (width, height, pixels) = match encoded(picture) {
-        Encoded::Jpeg(bytes) => jpeg_pixels(name, bytes)?,
-        Encoded::Png(bytes) => png_pixels(name, bytes)?,
-    };
+    let (width, height, pixels) = bgra_pixels(name, encoded(picture))?;
     let decoded = CoverPicture::new(width, height, pixels.into());
     if decoded.is_none() {
         tracing::warn!(
@@ -453,6 +451,16 @@ fn background(picture: BackgroundPicture) -> Option<CoverPicture> {
         );
     }
     decoded
+}
+
+/// `encoded` as its width, height and BGRA pixels, or `None` after one
+/// warning naming the picture `name` (the decoders' own text is not
+/// logged). The window's thumbnails decode with it, as the covers do.
+pub(crate) fn bgra_pixels(name: &'static str, encoded: Encoded) -> Option<(u32, u32, Vec<u8>)> {
+    match encoded {
+        Encoded::Jpeg(bytes) => jpeg_pixels(name, bytes),
+        Encoded::Png(bytes) => png_pixels(name, bytes),
+    }
 }
 
 /// `bytes`, a JPEG, as its width, height and BGRA pixels, or `None` after

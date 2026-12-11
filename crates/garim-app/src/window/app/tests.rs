@@ -1117,7 +1117,14 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
         let shown = output_of(covered_facts(), false);
         let (user, mut pictures) = (UserSettings::default(), EmojiPictures::new());
         let tree = frame(&themed(), Vec::new(), |ui| {
-            paint(ui, system, &strings, &shown, (&user, &mut pictures, false));
+            paint(
+                ui,
+                system,
+                &strings,
+                &shown,
+                (&user, &mut pictures),
+                (false, false),
+            );
         });
         let expected = strings.text(&shown.view.badge);
         assert_eq!(badge_of(&tree), Some(expected), "{system:?}");
@@ -2170,8 +2177,9 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     let warning = bare.view.bare_output_warning().expect("a bare-face row");
     let warning = app.strings.text(warning);
     let tree = shown_twice(&themed(), |ui| {
-        let choices = (&app.saved.user, &mut app.pictures, app.has_segmenter);
-        paint(ui, System::Macos, &app.strings, &bare, choices);
+        let choices = (&app.saved.user, &mut app.pictures);
+        let flags = (app.has_segmenter, false);
+        paint(ui, System::Macos, &app.strings, &bare, choices, flags);
         app.refusal_dialog(ui.ctx());
     });
     let texts = tree.texts();
@@ -2290,8 +2298,9 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
                 true,
             );
             let tree = frame(&themed(), Vec::new(), |ui| {
-                let choices = (&app.saved.user, &mut app.pictures, app.has_segmenter);
-                paint(ui, system, &app.strings, &feeder, choices);
+                let choices = (&app.saved.user, &mut app.pictures);
+                let flags = (app.has_segmenter, false);
+                paint(ui, system, &app.strings, &feeder, choices, flags);
             });
             let strip = app.strings.label(STRIP_CLOSE_ID);
             let window = app.strings.label("window-close");
@@ -3065,8 +3074,10 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
         // bottom margin follows the controls.
         let painted_bottom = std::cell::Cell::new(f32::INFINITY);
         let mut draw = |ui: &mut Ui| {
-            let choices = (&user, &mut pictures, false);
-            let (_, _, choice) = paint(ui, System::Macos, &strings, &shown, choices);
+            let choices = (&user, &mut pictures);
+            let (_, _, output) =
+                paint(ui, System::Macos, &strings, &shown, choices, (false, false));
+            let choice = output.chosen;
             chosen = chosen.or(choice);
             painted_bottom.set(ui.min_rect().bottom());
         };
@@ -7448,7 +7459,8 @@ fn the_running_camera_row_has_no_button() {
             System::Macos,
             &strings,
             &shown,
-            (&user, &mut pictures, false),
+            (&user, &mut pictures),
+            (false, false),
         );
     });
     let strip = strings.label("state-strip-cannot-open-camera");
@@ -16207,4 +16219,221 @@ fn two_quick_picks_end_on_the_second_picture_without_further_input() {
     });
     let lake = Some(BackgroundPicture::Lake.id());
     assert_eq!(*built.lock().expect("the built settings"), lake);
+}
+
+// The picker's screen.
+
+/// An app on the main screen storing 배경 이미지, with pictures to pick and
+/// the background model usable: the link 이미지 바꾸기 is shown.
+fn with_pictures(system: System) -> App {
+    let mut app = app(system);
+    give_pictures(&mut app);
+    app
+}
+
+fn give_pictures(app: &mut App) {
+    app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
+    app.backgrounds = Some(Backgrounds::of(START.id(), Some(picture_of_width(100))));
+    app.has_segmenter = true;
+}
+
+/// `app` on the picker after one main pass.
+fn on_the_picker(ctx: &egui::Context, app: &mut App) -> Tree {
+    pass_of(ctx, app);
+    app.set_screen(ctx, Screen::Picker);
+    pass_of(ctx, app)
+}
+
+const LINK_ID: &str = "controls-background-change";
+
+#[test]
+fn the_link_opens_the_picker() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    press(&ctx, &mut app, LINK_ID);
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn without_pictures_there_is_no_link() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    app.backgrounds = None;
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.of_role(Role::Link).is_none());
+}
+
+#[test]
+fn the_link_does_nothing_under_the_refusal() {
+    let mut run = reading();
+    give_pictures(&mut run.app);
+    click_as_quit_is_refused(&mut run, LINK_ID);
+    assert_eq!(run.app.screen, Screen::Main);
+}
+
+#[test]
+fn the_picker_keeps_the_loop_wanted() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    assert!(!app.left_main, "the demand was ended");
+    assert!(app.wanted(Some(true)));
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn leaving_the_picker_for_another_screen_ends_the_demand() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Settings);
+    assert!(app.left_main);
+    assert!(!app.wanted(Some(true)));
+}
+
+#[test]
+fn back_returns_to_the_main_screen() {
+    assert_eq!(Screen::Picker.back(), Some(Screen::Main));
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+    assert!(!app.left_main, "the main screen's demand was ended");
+}
+
+#[test]
+fn any_setup_step_sends_the_picker_to_the_main_screen() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+    assert!(shows_step(&app, &tree));
+}
+
+#[test]
+fn a_refusal_on_the_picker_shows_its_dialog() {
+    let mut run = reading();
+    give_pictures(&mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    run.quit(Some(true));
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some());
+    assert!(tree.of_role(Role::Dialog).is_some(), "no dialog drawn");
+    assert_eq!(run.app.screen, Screen::Picker);
+}
+
+#[test]
+fn the_picker_repaints_at_the_camera_pace() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    let seen = repaints(&ctx);
+    pass_of(&ctx, &mut app);
+    assert!(asked(&seen, REPAINT));
+}
+
+/// The grid's names, in [`BackgroundPicture::ALL`]'s order, the chosen
+/// one selected; the grid inside the window.
+#[test]
+fn the_picker_shows_nine_tiles_in_order_with_the_chosen_one_selected() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let tree = on_the_picker(&ctx, &mut app);
+    let grid = tree.of_role(Role::ListBox).expect("no grid");
+    assert_eq!(
+        grid.label(),
+        Some(app.strings.label("picker-grid").as_str())
+    );
+    let options: Vec<_> = grid
+        .children()
+        .iter()
+        .filter_map(|id| tree.node(*id))
+        .collect();
+    let names: Vec<_> = options.iter().filter_map(|node| node.label()).collect();
+    let expected: Vec<String> = BackgroundPicture::ALL
+        .iter()
+        .map(|picture| {
+            app.strings
+                .label(&format!("picker-picture-{}", picture.name()))
+        })
+        .collect();
+    assert_eq!(names, expected);
+    let selected: Vec<_> = options
+        .iter()
+        .filter(|node| node.is_selected() == Some(true))
+        .filter_map(|node| node.label())
+        .collect();
+    assert_eq!(selected, [expected[0].as_str()]);
+    let area = bounds(grid);
+    assert!(area.bottom() <= tokens::WINDOW_HEIGHT, "{area:?}");
+    assert!(area.right() <= tokens::size::WINDOW_WIDTH, "{area:?}");
+}
+
+/// A tile clicked on the picker is chosen as the controls' choices are.
+#[test]
+fn a_tile_clicked_on_the_picker_is_chosen() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let backgrounds = app.backgrounds.clone().expect("pictures");
+    let rig = picks_on(&mut app, &backgrounds, |_| None);
+    let tree = on_the_picker(&ctx, &mut app);
+    let lake = app.strings.label("picker-picture-lake");
+    let at = bounds(tree.named(&lake).expect("no tile")).center();
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.user.background_picture, BackgroundPicture::Lake);
+    rig.began(BackgroundPicture::Lake);
+    rig.finish();
+}
+
+#[test]
+fn the_thumbnails_all_fill_without_input() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let seen = repaints(&ctx);
+    on_the_picker(&ctx, &mut app);
+    assert!(
+        asked(&seen, Duration::ZERO),
+        "no pass asked for the next one"
+    );
+    for _ in 0..9 {
+        pass_of(&ctx, &mut app);
+    }
+    assert!(!app.thumbs.pending());
+    assert!((0..9).all(|index| app.thumbs.texture(index).is_some()));
+}
+
+/// The main view's texts (state row, badge, strip) are drawn on the picker
+/// from the same pass, for each state swept.
+#[test]
+fn the_picker_shows_what_the_main_view_shows() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let user = under_the_picture();
+    let mut facts = vec![covered_facts()];
+    facts.push(Facts {
+        readers: Readers::NoReader,
+        ..covered_facts()
+    });
+    facts.push(Facts {
+        liveness: Liveness::Stopped,
+        picture: None,
+        start_failed: true,
+        ..covered_facts()
+    });
+    for facts in facts {
+        let shown = output_of(facts, true);
+        let alone = frame(&themed(), Vec::new(), |ui| {
+            main_view(ui, &shown, System::Macos, &strings);
+        });
+        let mut thumbs = crate::window::picker_view::BackgroundThumbs::new();
+        let picker = frame(&themed(), Vec::new(), |ui| {
+            paint_picker(ui, System::Macos, &strings, &shown, (&user, &mut thumbs));
+        });
+        let drawn = picker.texts();
+        for text in alone.texts() {
+            assert!(drawn.contains(&text), "{text:?} missing on the picker");
+        }
+    }
 }

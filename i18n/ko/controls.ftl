@@ -41,3 +41,27 @@ controls-background-blur = 흐림
 controls-background-image = 이미지
 controls-background-unavailable = 설치 파일에 문제가 있어요. 다시 설치해 주세요
 controls-background-unavailable-detail = 배경 효과에 필요한 파일이 없거나 손상됐어요. Garim을 다시 설치해 주세요
+# draft (picker): not yet confirmed by the maintainer
+controls-background-change = 이미지 바꾸기
+# draft (picker): not yet confirmed by the maintainer
+picker-title = 배경 이미지
+# draft (picker): not yet confirmed by the maintainer
+picker-grid = 배경 이미지 고르기
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-living-room = 거실 사진
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-sea = 바다
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-lake = 호수
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-living = 거실 그림
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-study = 서재
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-cafe = 카페
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-hills = 언덕
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-sky = 하늘
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-studio = 스튜디오

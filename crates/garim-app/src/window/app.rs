@@ -111,6 +111,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
 use garim_core::FrameSize;
+use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
 use crate::artwork::{self, BackgroundPicture, Backgrounds, Decoded, Installed, PickFailed};
@@ -135,10 +136,11 @@ use crate::view_model::{
 };
 use crate::window::about_view::{self, AboutAction, UpdateLook, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
-use crate::window::controls::{EmojiPictures, controls};
+use crate::window::controls::{ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
+use crate::window::picker_view::{self, BackgroundThumbs};
 use crate::window::settings_view::{
     self, CameraSection, SettingsOutput, StartLanguage, settings_view,
 };
@@ -948,6 +950,9 @@ enum Screen {
     About,
     /// Help, reached from the main screen's Help button and the tray.
     Help,
+    /// The background picker: the preview and the pictures, reached from
+    /// the link 이미지 바꾸기 on the 배경 row.
+    Picker,
 }
 
 impl Screen {
@@ -955,9 +960,15 @@ impl Screen {
     fn back(self) -> Option<Screen> {
         match self {
             Screen::Main => None,
-            Screen::Settings | Screen::Help => Some(Screen::Main),
+            Screen::Settings | Screen::Help | Screen::Picker => Some(Screen::Main),
             Screen::About => Some(Screen::Settings),
         }
+    }
+
+    /// Whether the screen shows the live preview, and so counts as the
+    /// main view for the loop's demand: the main screen and the picker.
+    fn main_like(self) -> bool {
+        matches!(self, Screen::Main | Screen::Picker)
     }
 }
 
@@ -1184,6 +1195,8 @@ struct App {
     /// gives it what the settings file says.
     guide: GuideState,
     pictures: EmojiPictures,
+    /// The picker's thumbnails, made one per picker pass.
+    thumbs: BackgroundThumbs,
     /// `Some` exactly when a tray was built; closing then hides.
     tray: Option<TrayState>,
     /// What [`Keeper::allow_reader_starts`] was last told; `None` before
@@ -1453,6 +1466,7 @@ impl App {
             saved,
             guide: GuideState::from(settings::Guide::Done),
             pictures: EmojiPictures::new(),
+            thumbs: BackgroundThumbs::new(),
             tray,
             reader_starts_sent: None,
             backgrounds: None,
@@ -1532,7 +1546,7 @@ impl App {
     /// the main screen forgets a remembered "open System Settings"; leaving
     /// About ends its visit for the update check's result.
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
-        if self.screen == Screen::Main && next != Screen::Main {
+        if self.screen.main_like() && !next.main_like() {
             self.left_main = true;
             self.open_after_request = None;
         }
@@ -1570,24 +1584,18 @@ impl App {
             cameras.refresh(keeper, view.cameras_listed);
             cameras.group_shown(stored)
         });
-        let choices = (&self.saved.user, &mut self.pictures, self.has_segmenter);
-        let (bar, main, chosen) = paint(ui, self.system, &self.strings, &shown, choices);
+        // The two main-like screens share this pass and differ only in what
+        // is painted under the preview and what is done with it.
+        let main = if self.screen == Screen::Picker {
+            self.draw_picker(ui, &shown, now.0)
+        } else {
+            self.draw_controls(ui, &shown, now.0)
+        };
         if main.strip_closed {
             self.take_strip_close();
         }
-        if bar.close_clicked {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-        }
-        // Nothing is chosen, and nothing navigates, under the refused
-        // Quit's dialog. egui blocks a modal's underlay only from the pass
-        // after the one that opened it (the top modal layer is set at the
-        // end of a pass), and the tray's Quit opens it in this pass's
-        // `logic`, so the app's own state decides.
-        if let Some(next) = chosen.filter(|_| self.refusal.is_none()) {
-            self.choose(next, now.0);
-        }
-        // Not under a dialog either, for the same reason. One press is one
-        // retry: after a failed start it starts the loop again, and on a
+        // Not under a dialog, for the reason `draw_controls` gives. One
+        // press is one retry: after a failed start it starts the loop again, and on a
         // running loop's camera row it asks that loop to reopen its camera.
         // Either way the row and its button leave while that runs.
         if main.try_again && !self.dialog_open() {
@@ -1599,13 +1607,70 @@ impl App {
         if main.choose_camera && !self.dialog_open() {
             self.open_camera_group(ui.ctx());
         }
-        if bar.settings_clicked && self.refusal.is_none() {
+        shown
+    }
+
+    /// The main screen's paint of `shown` at `now`: the bar, the preview
+    /// block and the controls; what the user did there is acted on, and the
+    /// strip's buttons are returned to [`App::draw`].
+    fn draw_controls(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
+        let can_pick = self.backgrounds.is_some();
+        let choices = (&self.saved.user, &mut self.pictures);
+        let flags = (self.has_segmenter, can_pick);
+        let (bar, main, output) = paint(ui, self.system, &self.strings, shown, choices, flags);
+        if bar.close_clicked {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        // This pass's own effect: the link acts only while it is painted.
+        let effect = output
+            .chosen
+            .map_or(self.saved.user.background, |next| next.background);
+        // Nothing is chosen, and nothing navigates, under the refused
+        // Quit's dialog. egui blocks a modal's underlay only from the pass
+        // after the one that opened it (the top modal layer is set at the
+        // end of a pass), and the tray's Quit opens it in this pass's
+        // `logic`, so the app's own state decides.
+        let free = self.refusal.is_none();
+        if let Some(next) = output.chosen.filter(|_| free) {
+            self.choose(next, now);
+        }
+        if output.change_picture && free && effect == BackgroundEffect::Picture {
+            self.set_screen(ui.ctx(), Screen::Picker);
+        }
+        if bar.settings_clicked && free {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
-        if bar.help_clicked && self.refusal.is_none() {
+        if bar.help_clicked && free {
             self.set_screen(ui.ctx(), Screen::Help);
         }
-        shown
+        main
+    }
+
+    /// The picker's paint of `shown` at `now`: the bar, the preview block
+    /// and the grid. A picture activated is chosen as the controls' choices
+    /// are (not under the refused Quit's dialog); Back and the close button
+    /// act as on the other sub-screens. Another pass is asked for while a
+    /// thumbnail is still to be made.
+    fn draw_picker(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
+        let choices = (&self.saved.user, &mut self.thumbs);
+        let (bar, main, picked) = paint_picker(ui, self.system, &self.strings, shown, choices);
+        if bar.close_clicked {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        if let Some(picture) = picked.filter(|_| self.refusal.is_none()) {
+            let next = UserSettings {
+                background_picture: picture,
+                ..self.saved.user
+            };
+            self.choose(next, now);
+        }
+        if bar.back_clicked && !self.dialog_open() {
+            self.set_screen(ui.ctx(), Screen::Main);
+        }
+        if self.thumbs.pending() {
+            ui.ctx().request_repaint();
+        }
+        main
     }
 
     /// The strip's close button was pressed in this pass. The strip closed
@@ -1980,7 +2045,7 @@ impl App {
         RestartFacts {
             successor: self.restart_seam.successor,
             attempt: self.attempt,
-            shown: self.visible(reported) != Some(false) && self.screen == Screen::Main,
+            shown: self.visible(reported) != Some(false) && self.screen.main_like(),
             frontmost: self.frontmost_now,
             quit_allowed: quit_allowed(facts.readers, facts.loop_exists_or_starting),
             loop_alive: view_model::loop_alive(self.keeper.view().phase) || self.demand_just_ended,
@@ -2271,8 +2336,15 @@ impl App {
                 self.set_screen(ui.ctx(), Screen::Settings);
             }
             match (self.screen, self.setup()) {
-                (Screen::Main, Some(step)) => self.draw_setup(ui, step, now.0),
-                (Screen::Main, None) => {
+                // A setup step shows on the main screen; the picker leaves
+                // for it, so it never holds the preview then.
+                (Screen::Main | Screen::Picker, Some(step)) => {
+                    if self.screen == Screen::Picker {
+                        self.set_screen(ui.ctx(), Screen::Main);
+                    }
+                    self.draw_setup(ui, step, now.0);
+                }
+                (Screen::Main | Screen::Picker, None) => {
                     self.setup_shown = false;
                     self.driver_shown = false;
                     self.draw_main(ui, now, reported);
@@ -2598,7 +2670,7 @@ impl App {
     /// renew the keeper's lease. Settings, About, Help, a setup step and a
     /// launch under way ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
-        self.screen == Screen::Main
+        self.screen.main_like()
             && !self.launching()
             && self.setup().is_none()
             && self.visible(reported) != Some(false)
@@ -3043,32 +3115,68 @@ fn confirm_body(
 /// Paints the window for one pass from `shown` alone: the frame, the top
 /// bar, the resize zones, the preview block and, on the same surface
 /// under it, the controls showing `choices`' settings, with the background
-/// effects offered only when `choices`' last member says the model is
-/// usable. Returns what the user did in the bar and in the block, and the
-/// settings chosen in the controls, if they changed.
+/// effects offered only when the model is usable (`has_segmenter`) and the
+/// link to the picker only when a picture can be picked (`can_pick`).
+/// Returns what the user did in the bar, in the block and in the controls.
 fn paint(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-    (user, pictures, has_segmenter): (&UserSettings, &mut EmojiPictures, bool),
-) -> (BarOutput, MainOutput, Option<UserSettings>) {
+    (user, pictures): (&UserSettings, &mut EmojiPictures),
+    (has_segmenter, can_pick): (bool, bool),
+) -> (BarOutput, MainOutput, ControlsOutput) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
     chrome::resize_zones(ui, system);
+    let (main, output) = block(ui, system, |ui| {
+        let main = main_view(ui, shown, system, strings);
+        let output = controls(ui, strings, user, pictures, has_segmenter, can_pick);
+        (main, output)
+    });
+    (bar, main, output)
+}
+
+/// The window's block under the bar (`bg-layer-default`, `space-x4` above
+/// and below, the system's corners), filled by `inside`.
+fn block<R>(ui: &mut Ui, system: System, inside: impl FnOnce(&mut Ui) -> R) -> R {
     let palette = tokens::palette(ui.ctx().theme());
     let block = tokens::space::X4 as i8;
-    let (main, chosen) = egui::Frame::NONE
+    egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
         .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            let main = main_view(ui, shown, system, strings);
-            (main, controls(ui, strings, user, pictures, has_segmenter))
+            inside(ui)
         })
-        .inner;
-    (bar, main, chosen)
+        .inner
+}
+
+/// Paints the picker for one pass from `shown` alone: the frame, the
+/// sub-screen bar with its title, the resize zones, the preview block as
+/// [`paint`] draws it and, under it, the grid of pictures with `user`'s
+/// picture chosen, making at most one thumbnail of `thumbs` first. Returns
+/// what the user did in the bar and in the block, and the picture
+/// activated, if any.
+fn paint_picker(
+    ui: &mut Ui,
+    system: System,
+    strings: &Strings,
+    shown: &PassOutput,
+    (user, thumbs): (&UserSettings, &mut BackgroundThumbs),
+) -> (BarOutput, MainOutput, Option<BackgroundPicture>) {
+    chrome::frame(ui, system);
+    let title = strings.label(picker_view::TITLE_ID);
+    let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
+    chrome::resize_zones(ui, system);
+    thumbs.make_one(ui.ctx());
+    let (main, picked) = block(ui, system, |ui| {
+        let main = main_view(ui, shown, system, strings);
+        let picked = picker_view::picker(ui, strings, user.background_picture, thumbs);
+        (main, picked)
+    });
+    (bar, main, picked)
 }
 
 /// Whether this pass's input holds a first press of Escape. The system's
@@ -3176,7 +3284,7 @@ fn paint_sub(
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
         Screen::Help => help_view::TITLE_ID,
-        Screen::About | Screen::Main => about_view::TITLE_ID,
+        Screen::About | Screen::Main | Screen::Picker => about_view::TITLE_ID,
     };
     let title = strings.label(title_id);
     let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
@@ -3208,7 +3316,7 @@ fn paint_sub(
                     help_view(ui, strings, warning.as_deref());
                     (SettingsOutput::default(), None)
                 }
-                Screen::Main => (SettingsOutput::default(), None),
+                Screen::Main | Screen::Picker => (SettingsOutput::default(), None),
             }
         })
         .inner;

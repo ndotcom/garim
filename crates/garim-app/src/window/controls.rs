@@ -23,7 +23,14 @@
 //! - The chosen colour's or emoji's name at the right of the label row is
 //!   painted text without a node: the chosen item already carries it. So
 //!   is the reason at the right of the 배경 label row while 흐림 and 이미지
-//!   are refused: the disabled items' descriptions carry the reason.
+//!   are refused: the disabled items' descriptions carry the reason. The
+//!   one exception is the link 이미지 바꾸기 at the right of the 배경 label
+//!   row under 이미지, which opens the picker: a real link node, always
+//!   followed by the window's navigation chevron, which the plain texts at
+//!   that place never carry. Its node is registered before the 배경 group,
+//!   from the effect as the pass began, so the keyboard order is the order
+//!   seen; it is painted after the group, from this pass's choice, so a
+//!   change of effect shows or hides it in the same pass.
 //! - Sizes, gaps, radii and colours are `design/components.css`'s (`.seg`,
 //!   `.group .label`, `.swatches`, `.swatch`, `.picked`) through
 //!   [`tokens`]; the few lengths the CSS writes as literals with no token
@@ -31,9 +38,11 @@
 
 use std::sync::Arc;
 
+use egui::accesskit::Role;
 use egui::{
-    Align, Color32, CornerRadius, FontSelection, Galley, Id, Painter, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, WidgetText, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontSelection, Galley, Id, Painter, Pos2, Rect,
+    Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, WidgetText,
+    pos2, vec2,
 };
 use garim_core::CoverStyle;
 use garim_render::{BackgroundEffect, EmojiChoice, MosaicSize};
@@ -41,8 +50,9 @@ use garim_render::{BackgroundEffect, EmojiChoice, MosaicSize};
 use crate::i18n::Strings;
 use crate::settings::{OFFERED_STYLES, Swatch, UserSettings};
 use crate::theme::fonts;
-use crate::theme::tokens::{self, Palette, TextToken, size, space};
-use crate::window::group::{Item, ItemLook, focus_ring, group, group_enabled, item_id};
+use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
+use crate::window::group::{Item, ItemLook, focus_ring, group, group_enabled, item_id, pressed};
+use crate::window::settings_view::chevron;
 
 /// `.seg button`'s `min-height`; no token holds it.
 const SEGMENT_HEIGHT: f32 = 34.0;
@@ -66,13 +76,16 @@ const BADGE_EDGE: f32 = 2.0;
 const BADGE_TICK: f32 = 9.0;
 /// `.icon.s16`: the tick in a swatch's centre.
 const SWATCH_TICK: f32 = 16.0;
+/// The box of the link's chevron: the bar's icon box, as the box of
+/// Settings' row to About.
+const CHEVRON_BOX: f32 = 18.0;
 
 const fn max(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
-/// The identifiers of `controls.ftl`, for the tests that hold the files
-/// and the code to the same list.
+/// The identifiers of `controls.ftl` (the picker's among them), for the
+/// tests that hold the files and the code to the same list.
 #[cfg(test)]
 pub(crate) const CONTROLS_IDS: &[&str] = &[
     STYLE_ID,
@@ -103,6 +116,18 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     BACKGROUND_IDS[2],
     BACKGROUND_UNAVAILABLE_ID,
     BACKGROUND_UNAVAILABLE_DETAIL_ID,
+    BACKGROUND_CHANGE_ID,
+    crate::window::picker_view::TITLE_ID,
+    crate::window::picker_view::GRID_ID,
+    crate::window::picker_view::PICTURE_IDS[0],
+    crate::window::picker_view::PICTURE_IDS[1],
+    crate::window::picker_view::PICTURE_IDS[2],
+    crate::window::picker_view::PICTURE_IDS[3],
+    crate::window::picker_view::PICTURE_IDS[4],
+    crate::window::picker_view::PICTURE_IDS[5],
+    crate::window::picker_view::PICTURE_IDS[6],
+    crate::window::picker_view::PICTURE_IDS[7],
+    crate::window::picker_view::PICTURE_IDS[8],
 ];
 
 const STYLE_ID: &str = "controls-style";
@@ -123,6 +148,8 @@ const BACKGROUND_IDS: [&str; 3] = [
 const BACKGROUND_UNAVAILABLE_ID: &str = "controls-background-unavailable";
 /// The refused segments' accessible description.
 const BACKGROUND_UNAVAILABLE_DETAIL_ID: &str = "controls-background-unavailable-detail";
+/// The link that opens the picker, at the right end of the 배경 label row.
+const BACKGROUND_CHANGE_ID: &str = "controls-background-change";
 
 /// The names of [`OFFERED_STYLES`], in its order.
 const STYLE_IDS: [&str; 3] = [
@@ -226,18 +253,31 @@ fn upload(ctx: &egui::Context, png: &[u8], index: usize) -> Option<TextureHandle
     Some(ctx.load_texture(format!("garim-emoji-{index}"), image, options))
 }
 
+/// What the controls did in one pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlsOutput {
+    /// `user` with this pass's choice applied, when the user changed
+    /// something.
+    pub(crate) chosen: Option<UserSettings>,
+    /// The link 이미지 바꾸기 was activated (a primary click, or a first
+    /// Enter or Space while it has the focus).
+    pub(crate) change_picture: bool,
+}
+
 /// Draws the controls for one pass under what `ui` has placed, at the
-/// window's side margins. Returns `user` with this pass's choice applied,
-/// when the user changed something; never touches the settings it does
-/// not show. `has_segmenter` says whether the background model is usable:
-/// without it 흐림 and 이미지 cannot be chosen.
+/// window's side margins, and says what the user did; never touches the
+/// settings it does not show. `has_segmenter` says whether the background
+/// model is usable: without it 흐림 and 이미지 cannot be chosen.
+/// `can_pick` says whether a picture can be picked (the pictures loaded):
+/// only then, under 이미지 with the model, is the link 이미지 바꾸기 shown.
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
     user: &UserSettings,
     pictures: &mut EmojiPictures,
     has_segmenter: bool,
-) -> Option<UserSettings> {
+    can_pick: bool,
+) -> ControlsOutput {
     // The preview and the first control are `space-x4` apart; egui already
     // puts its item spacing between the two allocations.
     let lead = (space::X4 - ui.spacing().item_spacing.y).max(0.0);
@@ -263,27 +303,94 @@ pub(crate) fn controls(
         pos2(inner.left(), slot.bottom() + space::X4),
         vec2(inner.width(), GROUP_HEIGHT),
     );
-    let background = (user.background, has_segmenter);
+    let linked = |effect| effect == BackgroundEffect::Picture && has_segmenter && can_pick;
+    let text = strings.label(BACKGROUND_CHANGE_ID);
+    let link_rect = link_rect(background_row);
+    // Before the group, so the link comes first in the keyboard order.
+    let link = linked(user.background).then(|| link_node(ui, link_rect, &text));
+    let background = (user.background, has_segmenter, can_pick && has_segmenter);
     if let Some(effect) = background_control(ui, strings, background_row, background) {
         next.background = effect;
     }
-    (next != *user).then_some(next)
+    if linked(next.background) {
+        paint_link(
+            ui,
+            link_rect,
+            &text,
+            link.as_ref().map(|(response, _)| response),
+        );
+    }
+    ControlsOutput {
+        chosen: (next != *user).then_some(next),
+        change_picture: link.is_some_and(|(_, activated)| activated),
+    }
+}
+
+/// The link's rectangle: the right half of the label row at the top of
+/// `row`, the label line's height.
+fn link_rect(row: Rect) -> Rect {
+    let width = name_width(row);
+    Rect::from_min_size(
+        pos2(row.right() - width, row.top()),
+        vec2(width, tokens::T4_MEDIUM.line_height),
+    )
+}
+
+/// The link's node over `rect`, named `text`, with the pointing hand on
+/// hover; whether it was activated in this pass ([`pressed`]).
+fn link_node(ui: &mut Ui, rect: Rect, text: &str) -> (Response, bool) {
+    let id = Id::unique("garim-controls-background-change");
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, text));
+    let activated = pressed(ui, &response);
+    (response, activated)
+}
+
+/// The link painted in `rect`: a faint fill while hovered, the focus ring
+/// while it has the focus, the text right-aligned in `t4-medium`
+/// `fg-neutral` (cut with an ellipsis if it does not fit) and the chevron
+/// in its box at the right end. `response` is its node's, when it has one
+/// in this pass.
+fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Response>) {
+    let palette = tokens::palette(ui.ctx().theme());
+    let painter = ui.painter();
+    let corners = CornerRadius::same(radius::R2 as u8);
+    if response.is_some_and(Response::hovered) {
+        painter.rect_filled(rect, corners, palette.bg_neutral_weak_alpha.color32());
+    }
+    if response.is_some_and(Response::has_focus) {
+        focus_ring(painter, rect, radius::R2, palette);
+    }
+    let colour = palette.fg_neutral.color32();
+    let centre = pos2(rect.right() - CHEVRON_BOX / 2.0, rect.center().y);
+    chevron(painter, centre, Stroke::new(1.5, colour));
+    let room = (rect.width() - CHEVRON_BOX - space::X1).max(0.0);
+    let galley = one_row(painter, text, &tokens::T4_MEDIUM, colour, room);
+    let right = rect.right() - CHEVRON_BOX - space::X1;
+    painter.galley(
+        pos2(right - galley.size().x, rect.top()),
+        galley,
+        Color32::PLACEHOLDER,
+    );
 }
 
 /// 배경: its label row and its segmented control. Without the model
 /// (`has_segmenter` false) only 그대로 can be chosen: the row's label row
 /// carries the reason, and each refused segment its fuller sentence as its
-/// accessible description. Returns the effect chosen in this pass, if it
-/// changed.
+/// accessible description. With `beside_link` the label keeps to the row's
+/// left half, the link's place. Returns the effect chosen in this pass, if
+/// it changed.
 fn background_control(
     ui: &mut Ui,
     strings: &Strings,
     row: Rect,
-    (background, has_segmenter): (BackgroundEffect, bool),
+    (background, has_segmenter, beside_link): (BackgroundEffect, bool, bool),
 ) -> Option<BackgroundEffect> {
     let label = strings.label(BACKGROUND_ID);
     let track = if has_segmenter {
-        label_row(ui, row, &label, false)
+        label_row(ui, row, &label, beside_link)
     } else {
         let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
         label_row_with_reason(ui, row, &label, &reason)
@@ -674,8 +781,9 @@ fn emoji(
 }
 
 /// `.picked`: 14 px, overhanging the tile's top right corner by 3 px, with
-/// a 2 px white edge and a white 9 px tick.
-fn badge(painter: &Painter, tile: Rect, palette: &Palette) {
+/// a 2 px white edge and a white 9 px tick. Also the picker's mark of the
+/// chosen picture.
+pub(crate) fn badge(painter: &Painter, tile: Rect, palette: &Palette) {
     let radius = BADGE / 2.0;
     let centre = pos2(
         tile.right() + BADGE_OVERHANG - radius,

@@ -23,8 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
+use std::num::NonZeroU8;
+
 use garim_app::artwork::{
-    BackgroundPicture, Backgrounds, BundledArtwork, cover_factory, load, load_with,
+    BackgroundPicture, Backgrounds, BundledArtwork, Installed, cover_factory, decode_for_pick,
+    load, load_with,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_app::settings::{FaceLost, UserSettings};
@@ -34,8 +37,8 @@ use garim_core::{
     PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover,
-    RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
+    FrameCover, RenderSettings,
 };
 use support::*;
 
@@ -629,4 +632,311 @@ fn a_render_setting_changed_while_frozen_sends_solid() {
     assert!(sent.bytes == covered.bytes, "not frame 6");
     let status = harness.wait_status(|status| status.sent == 9);
     assert_eq!(status.published, Some(FREEZE));
+}
+
+// A picture picked in the window while the loop runs: the window decodes
+// and fits it off the loop, installs it in the shared slot, then hands the
+// loop settings naming it. These drive the real factory and slot directly,
+// in that order, as the window does.
+
+/// Three one-colour pictures, none the neutral grey nor [`COLOUR`].
+const PIC_A: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+const PIC_B: [u8; 4] = [0x65, 0x43, 0x21, 0xFF];
+const PIC_C: [u8; 4] = [0x2A, 0x7B, 0x3C, 0xFF];
+
+fn id(n: u8) -> NonZeroU8 {
+    NonZeroU8::new(n).unwrap()
+}
+
+/// A one-colour picture, whose fit to any size is that colour.
+fn plain(colour: [u8; 4]) -> CoverPicture {
+    CoverPicture::new(1, 1, Arc::from(colour.as_slice())).unwrap()
+}
+
+/// `plain(colour)` fitted to the harness's size, as the window's worker
+/// hands it to `Backgrounds::install`.
+fn fitted(colour: [u8; 4]) -> Option<(garim_core::FrameSize, FittedPicture)> {
+    Some((size(), FittedPicture::fit(&plain(colour), size()).unwrap()))
+}
+
+/// The bundled covers sharing `backgrounds`' slot.
+fn artwork_on(backgrounds: &Backgrounds) -> BundledArtwork {
+    BundledArtwork {
+        backgrounds: backgrounds.clone(),
+        ..load().unwrap()
+    }
+}
+
+/// 영상에서 얼굴을 못 찾을 때 → 가리기 with the 이미지 fill: a picture in use.
+fn image_fill_user() -> UserSettings {
+    UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    }
+}
+
+/// A loop on the real factory over `backgrounds`, started with `settings`,
+/// whose model finds nothing; its start-up frame read.
+fn picture_loop(backgrounds: &Backgrounds, settings: Settings) -> Harness {
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        settings,
+        ..Setup::default()
+    }
+    .start_with_cover(cover_factory(Ok(artwork_on(backgrounds)), size()));
+    harness.next();
+    harness
+}
+
+/// The picture in use stays while the new one is installed; the settings
+/// naming the new one rebuild the cover, which draws it. No frame is
+/// neutral and every delivered frame is sent.
+#[test]
+fn a_pick_while_streaming_swaps_the_picture_without_a_neutral_frame() {
+    let backgrounds = with_background(Some(plain(PIC_A))).backgrounds;
+    let user = image_fill_user();
+    let first = BackgroundPicture::default().id();
+    let mut harness = picture_loop(&backgrounds, user.pipeline_with(Some(first)));
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
+    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    let sent = harness.send(2, 600);
+    assert!(
+        sent.policy == image && picture_alone(&sent, PIC_A),
+        "{sent:?}"
+    );
+
+    let studio = BackgroundPicture::Studio;
+    let (decoded, fit) = decode_for_pick(studio, backgrounds.size()).unwrap();
+    assert_eq!(
+        backgrounds.install(studio.id(), decoded, fit),
+        Installed::Fitted
+    );
+    for (n, millis) in [(3, 633), (4, 666)] {
+        let sent = harness.send(n, millis);
+        assert!(picture_alone(&sent, PIC_A), "frame {n}: {sent:?}");
+    }
+    let picked = UserSettings {
+        background_picture: studio,
+        ..user
+    };
+    harness
+        .pipeline()
+        .set_settings(picked.pipeline_with(Some(studio.id())));
+    for (n, millis) in [(5, 700), (6, 733)] {
+        let sent = harness.send(n, millis);
+        assert!(!is_neutral(&sent) && sent.policy == image, "frame {n}");
+        assert_eq!(pixel_at(&sent, ON_THE_FLOOR), STUDIO_FLOOR, "frame {n}");
+    }
+    harness.wait_status(|status| status.sent == 7);
+}
+
+/// A loop that starts after the window installed a new picture but before
+/// it handed over the settings naming it draws the old picture, which the
+/// factory that drew it left fitted in the slot; the settings then bring
+/// the new one.
+#[test]
+fn a_loop_started_between_the_slot_and_the_settings_draws_the_old_picture() {
+    let backgrounds = Backgrounds::of(id(1), Some(plain(PIC_A)));
+    drop(cover_factory(Ok(artwork_on(&backgrounds)), size()));
+    assert_eq!(
+        backgrounds.install(id(2), plain(PIC_B), fitted(PIC_B)),
+        Installed::Fitted
+    );
+    let user = image_fill_user();
+    let mut harness = picture_loop(&backgrounds, user.pipeline_with(Some(id(1))));
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
+    for (n, millis) in [(2, 600), (3, 633)] {
+        let sent = harness.send(n, millis);
+        assert!(picture_alone(&sent, PIC_A), "frame {n}: {sent:?}");
+    }
+    harness
+        .pipeline()
+        .set_settings(user.pipeline_with(Some(id(2))));
+    let sent = harness.send(4, 666);
+    assert!(picture_alone(&sent, PIC_B), "{sent:?}");
+}
+
+/// A pick while no picture is drawn (the defaults: blur when the face is
+/// lost, no background effect) gives settings equal to those in use, so
+/// the loop builds no new cover.
+#[test]
+fn equal_settings_build_no_new_cover() {
+    let builds = Arc::new(AtomicU64::new(0));
+    let backgrounds = Backgrounds::of(id(1), Some(plain(PIC_A)));
+    let user = UserSettings::default();
+    let make = cover_factory(Ok(artwork_on(&backgrounds)), size());
+    let mut harness = Setup {
+        settings: user.pipeline_with(Some(id(1))),
+        ..Setup::default()
+    }
+    .start_with_cover(counted(&builds, make));
+    harness.next();
+    harness.send(1, 0);
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "premise");
+    let sea = BackgroundPicture::Sea;
+    assert_eq!(
+        backgrounds.install(sea.id(), plain(PIC_B), fitted(PIC_B)),
+        Installed::Fitted
+    );
+    let picked = UserSettings {
+        background_picture: sea,
+        ..user
+    };
+    harness
+        .pipeline()
+        .set_settings(picked.pipeline_with(Some(sea.id())));
+    for (n, millis) in [(2, 33), (3, 66)] {
+        assert!(!is_neutral(&harness.send(n, millis)), "frame {n}");
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+}
+
+/// A loop started with settings naming a picture the slot holds no more
+/// (two picks made while it started) draws the solid colour, never the
+/// neutral frame and never another picture; the newest settings, which the
+/// keeper hands over at the end of that start's turn, bring their picture
+/// on the next frame.
+#[test]
+fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_settings() {
+    let backgrounds = Backgrounds::of(id(1), Some(plain(PIC_A)));
+    drop(cover_factory(Ok(artwork_on(&backgrounds)), size()));
+    backgrounds.install(id(2), plain(PIC_B), fitted(PIC_B));
+    backgrounds.install(id(3), plain(PIC_C), fitted(PIC_C));
+    let user = image_fill_user();
+    let started = user.pipeline_with(Some(id(1)));
+    let colour = started.render.colour;
+    let mut harness = picture_loop(&backgrounds, started);
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
+    for (n, millis) in [(2, 600), (3, 633)] {
+        let sent = harness.send(n, millis);
+        assert!(!is_neutral(&sent), "frame {n}");
+        assert!(filled(&sent, whole_frame(), colour), "frame {n}: {sent:?}");
+    }
+    harness
+        .pipeline()
+        .set_settings(user.pipeline_with(Some(id(3))));
+    let sent = harness.send(4, 666);
+    assert!(picture_alone(&sent, PIC_C), "{sent:?}");
+}
+
+/// 마지막 화면에서 멈추기 under 모자이크 (whose hold keeps the covered frames
+/// the freeze may send) with `background`, picture 1 ready.
+fn freeze_user(background: BackgroundEffect) -> UserSettings {
+    UserSettings {
+        style: CoverStyle::Mosaic,
+        face_lost: FaceLost::Freeze,
+        background,
+        ..UserSettings::default()
+    }
+}
+
+/// A loop under the freeze: whether a background effect is on, so each
+/// frame's detection waits for its matte run.
+struct FreezeLoop {
+    harness: Harness,
+    ordered: bool,
+}
+
+impl FreezeLoop {
+    /// Delivers frame `n` captured at `millis` and returns the frame
+    /// composed for it. Under a background effect a live frame drawn
+    /// without a matte is never kept for the freeze, and nothing orders the
+    /// matte thread before a frame; so, as `pipeline_background.rs` does,
+    /// detection is held until the matte thread has entered frame `n`'s run,
+    /// which comes after the previous run's matte was stored: from frame 2
+    /// on, a matte exists when the frame is composed.
+    fn step(&mut self, n: u32, millis: u64) -> garim_vcam::fake::Sent {
+        self.harness.deliver(n, millis);
+        if self.ordered {
+            if n >= 2 {
+                self.harness.segmenter.wait_frame(n);
+            }
+            self.harness.detector.release();
+        }
+        self.harness.next_composed()
+    }
+}
+
+/// A loop on the real factory over a slot holding picture 1 under
+/// `user`'s settings, whose model finds face A on frames 1 to 3 and 7;
+/// frames 1 to 5 sent, the last the freeze of frame 3. Returns the slot,
+/// the loop and frame 3.
+fn frozen_with_a_picture(user: UserSettings) -> (Backgrounds, FreezeLoop, Vec<u8>) {
+    let backgrounds = Backgrounds::of(id(1), Some(plain(PIC_A)));
+    let ordered = user.background != BackgroundEffect::None;
+    let harness = Setup {
+        detect: script(move |n| {
+            let faces = [matches!(n, 1..=3 | 7).then(face_a), None];
+            if ordered {
+                Step::Hold(faces)
+            } else {
+                Step::Faces(faces)
+            }
+        }),
+        settings: user.pipeline_with(Some(id(1))),
+        ..Setup::default()
+    }
+    .start_with_cover(cover_factory(Ok(artwork_on(&backgrounds)), size()));
+    let mut run = FreezeLoop { harness, ordered };
+    run.harness.next();
+    for (n, millis) in [(1, 0), (2, 33)] {
+        assert_eq!(run.step(n, millis).policy, PolicyOutput::Covered);
+    }
+    let covered = run.step(3, 66);
+    assert_eq!(covered.policy, PolicyOutput::Covered);
+    assert_eq!(run.step(4, 100).policy, PolicyOutput::Holding);
+    let frozen = run.step(5, 700);
+    assert_eq!(frozen.policy, FREEZE);
+    assert!(frozen.bytes == covered.bytes, "not frame 3");
+    (backgrounds, run, covered.bytes)
+}
+
+/// Picks picture 2 for `user`: installed, then the settings handed over.
+fn pick_second(backgrounds: &Backgrounds, harness: &Harness, user: UserSettings) {
+    let sea = BackgroundPicture::Sea;
+    assert_eq!(sea.id(), id(2), "premise");
+    backgrounds.install(id(2), plain(PIC_B), fitted(PIC_B));
+    let picked = UserSettings {
+        background_picture: sea,
+        ..user
+    };
+    harness
+        .pipeline()
+        .set_settings(picked.pipeline_with(Some(id(2))));
+}
+
+/// With 배경 이미지 the pick changes the render settings: the new cover
+/// keeps no frame, so the freeze falls to the solid cover until a face is
+/// found again, whose covered frame the freeze then holds.
+#[test]
+fn a_pick_under_the_freeze_sends_the_solid_cover_until_a_face_returns() {
+    let user = freeze_user(BackgroundEffect::Picture);
+    let colour = user.pipeline_with(None).render.colour;
+    let (backgrounds, mut run, _) = frozen_with_a_picture(user);
+    pick_second(&backgrounds, &run.harness, user);
+    let sent = run.step(6, 733);
+    assert_eq!((sent.policy, sent.fallback), (SOLID, None));
+    assert!(filled(&sent, whole_frame(), colour), "{sent:?}");
+    run.harness
+        .wait_status(|status| status.published == Some(SOLID));
+
+    let covered = run.step(7, 766);
+    assert_eq!(covered.policy, PolicyOutput::Covered);
+    assert_eq!(run.step(8, 800).policy, PolicyOutput::Holding);
+    let sent = run.step(9, 1400);
+    assert_eq!((sent.policy, sent.fallback), (FREEZE, None));
+    assert!(sent.bytes == covered.bytes, "not frame 7");
+}
+
+/// With no picture in use the pick leaves the settings equal: no new cover,
+/// and the freeze keeps sending the frozen frame.
+#[test]
+fn a_pick_under_the_freeze_without_the_picture_effect_keeps_the_frozen_frame() {
+    let user = freeze_user(BackgroundEffect::None);
+    let (backgrounds, mut run, covered) = frozen_with_a_picture(user);
+    pick_second(&backgrounds, &run.harness, user);
+    let sent = run.step(6, 733);
+    assert_eq!((sent.policy, sent.fallback), (FREEZE, None));
+    assert!(sent.bytes == covered, "not frame 3");
 }

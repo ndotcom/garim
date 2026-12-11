@@ -5860,6 +5860,45 @@ fn a_stand_pair_drawn_live_may_be_held() {
     assert_eq!(again.bytes, live.bytes);
 }
 
+/// A picture picked in the window while one is in use changes the render
+/// settings, so the loop builds a new cover, which has no kept frame: the
+/// frame after the pick is live, with the face that stood covered by the
+/// blur the renderer draws for it, never the kept picture. The picture is
+/// in use here through the face-lost cover's 이미지 fill, the setting under
+/// which these helpers can read the frame number (the background effect
+/// overwrites it); the settings are made as the window makes them.
+#[test]
+fn a_pick_during_a_stand_blurs_that_face() {
+    use garim_app::artwork::BackgroundPicture;
+    use garim_app::settings::{FaceLost, UserSettings};
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    };
+    let first = BackgroundPicture::default().id();
+    let mut harness = Setup {
+        settings: user.pipeline_with(Some(first)),
+        verdicts: script(masked_on_the_first_run),
+        ..Setup::default()
+    }
+    .start();
+    stood_after_the_first_run(&mut harness);
+    let sea = BackgroundPicture::Sea;
+    let picked = UserSettings {
+        background_picture: sea,
+        ..user
+    };
+    harness
+        .pipeline()
+        .set_settings(picked.pipeline_with(Some(sea.id())));
+    let live_at = STOOD + 1;
+    let live = harness.send(live_at, time_of(live_at));
+    assert!(harness.cover.stand_requested(live_at), "premise");
+    assert!(covered(&live, live_at, face_a()), "{live:?}");
+    harness.wait_status(|status| !status.published_stood);
+}
+
 #[test]
 fn a_late_stand_pair_never_sends_a_kept_frame_past_the_output_limit() {
     let mut harness = mask_hold(Setup {
