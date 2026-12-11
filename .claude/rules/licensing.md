@@ -28,10 +28,11 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   origin URL, commit, license, what was taken.
 
 ## Model weights (`models/`)
-- Bundled in phases 0 to 2: YuNet only (MIT model / Apache-2.0 zoo;
-  ADR-0006). Planned for phase 4, each added under the rule below:
-  MediaPipe assets (Face Landmarker, BlazePose, Selfie Segmenter;
-  Apache-2.0, with NOTICE where upstream has one) and RVM (GPL-3.0 code
+- Bundled: YuNet (MIT model / Apache-2.0 zoo; ADR-0006), the Face
+  Landmarker (ADR-0024) and the Selfie Segmenter's landscape file
+  (Garim's own conversion, ADR-0028). Planned for phase 4, each added
+  under the rule below: MediaPipe assets (BlazePose; Apache-2.0, with
+  NOTICE where upstream has one) and RVM (GPL-3.0 code
   and weights; selected at runtime only when a GPU execution provider
   exists, CPU uses Selfie Segmenter); MediaPipe's canonical face model is
   not a model under `models/`: what the product needs of it is Rust

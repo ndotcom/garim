@@ -39,6 +39,22 @@ pub const LANDMARKS_SHA256: [u8; 32] = [
     0xf9, 0x9b, 0x79, 0xa2, 0x61, 0xd5, 0x38, 0xa3, 0x4b, 0x4a, 0x6a, 0xb0, 0xe2, 0x5e, 0x91, 0xb2,
 ];
 
+/// The bundled background model's file name (`models/MANIFEST.toml`,
+/// ADR-0028). It lies at `models/selfie_segmenter_landscape/` beside the
+/// face models (ADR-0019, amendment of 2026-12-11).
+pub const SEGMENTER_FILE: &str = "selfie_segmenter_landscape.onnx";
+
+/// The bundled background model's SHA-256, as `models/MANIFEST.toml`
+/// records it; a test checks this value against the manifest and the file.
+/// Unlike the face models' files, this one is not required: [`Paths`] does
+/// not name it, so nothing at start-up opens or refuses it, and a missing
+/// or refused file only keeps the background effect from running
+/// (ADR-0028, item 5).
+pub const SEGMENTER_SHA256: [u8; 32] = [
+    0x9c, 0x97, 0xcb, 0xbb, 0xd7, 0x1b, 0x22, 0x25, 0x4e, 0x78, 0x19, 0xa1, 0x40, 0x79, 0x05, 0xb6,
+    0x76, 0x8a, 0x3a, 0x32, 0x8a, 0xb2, 0x93, 0xd0, 0x72, 0xf0, 0x5a, 0x2f, 0x73, 0xd7, 0x6f, 0xde,
+];
+
 /// Which system's installation layout to resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layout {
@@ -263,12 +279,10 @@ mod tests {
         assert_eq!(located("/garim", Layout::Linux), None);
     }
 
-    /// The real `Garim.app/Contents/MacOS/Garim` under a unique temp
-    /// directory and a launcher symlinked to it elsewhere; removed on drop.
-    #[cfg(unix)]
+    /// An installation tree under a unique temp directory (for the symlink
+    /// test, with a launcher symlinked to it elsewhere); removed on drop.
     struct LinkedInstallation(PathBuf);
 
-    #[cfg(unix)]
     impl Drop for LinkedInstallation {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -379,6 +393,53 @@ mod tests {
             LANDMARKS_SHA256,
             "the file"
         );
+    }
+
+    #[test]
+    fn the_compiled_segmenter_hash_equals_the_manifests_and_the_files() {
+        assert_eq!(
+            manifest_digest("selfie_segmenter_landscape"),
+            SEGMENTER_SHA256,
+            "the manifest"
+        );
+        let file = std::fs::read(
+            repository_file("models/selfie_segmenter_landscape").join(SEGMENTER_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&file)),
+            SEGMENTER_SHA256,
+            "the file"
+        );
+    }
+
+    /// A missing background model only refuses the background effect
+    /// (ADR-0028, item 5): an installation that holds the face models and
+    /// not the segmenter still resolves, and what it resolves names the
+    /// face models only, so no start-up step can open or require the
+    /// segmenter through it.
+    #[test]
+    fn an_installation_without_the_background_model_still_starts() {
+        let root = std::env::temp_dir().join(format!("garim-no-segmenter-{}", std::process::id()));
+        let tree = LinkedInstallation(root.clone());
+        let resources = root.join("Garim.app/Contents/Resources/models");
+        let macos = root.join("Garim.app/Contents/MacOS");
+        std::fs::create_dir_all(resources.join("yunet")).unwrap();
+        std::fs::create_dir_all(resources.join("face_landmarks_detector")).unwrap();
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("Garim"), b"").unwrap();
+        let paths = installed_from(Ok(macos.join("Garim")), Some(Layout::MacBundle)).unwrap();
+        assert!(!resources.join("selfie_segmenter_landscape").exists());
+        assert!(landmark_source(&paths).is_some());
+        let names = [
+            Some(&paths.runtime_library),
+            Some(&paths.model),
+            paths.landmark_model.as_ref(),
+        ];
+        for path in names.into_iter().flatten() {
+            assert!(!path.ends_with(SEGMENTER_FILE), "{}", path.display());
+        }
+        drop(tree);
     }
 
     fn located_landmarks(exe: &str, layout: Layout) -> Option<PathBuf> {

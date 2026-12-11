@@ -172,6 +172,18 @@ before the window exists would close most of it and is not done in 0.1.0.
 A machine whose only copy of the runtime is on `PATH` no longer runs
 Garim's inference; the installer's check names the missing runtime.
 
+## Amendment, 2026-12-11: the background model (ADR-0028)
+
+The Selfie Segmenter (landscape) that ADR-0028 adds is found and checked
+as the detector's and the landmark model's are: beside them in the
+installation, at the place this ADR fixes for models, and refused before
+use when its hash differs from the one compiled in from
+`models/MANIFEST.toml`. Unlike theirs, a missing or refused background
+model is not fatal and gives no neutral frame: the background effect
+cannot run, the window says so, and a saved 흐림 or 이미지 is drawn as
+having no matte (ADR-0028). The packaging scripts carry the file from the
+slice that adds it. Accepted with ADR-0028 (maintainer, 2026-12-11).
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:
