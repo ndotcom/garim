@@ -131,14 +131,16 @@ fn status_of_last_sent(harness: &Harness) -> Status {
 }
 
 /// Steps frames from `first` on, each drawn as having no matte, until the
-/// status reads `state` (at most 40 frames); returns the next frame number.
+/// status reads `state` (at most 200 frames: the matte thread's report is
+/// read at a frame, and nothing orders it before any one frame); returns the
+/// next frame number.
 fn no_matte_until(
     harness: &mut Harness,
     first: u32,
     background: BackgroundEffect,
     state: BackgroundState,
 ) -> u32 {
-    for n in first..first + 40 {
+    for n in first..first + 200 {
         let sent = step(harness, n);
         assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
         if harness.status_now().background == state {
@@ -662,6 +664,19 @@ fn a_build_panic_closes_the_stage() {
     }
     .start();
     assert!(is_neutral(&harness.next()));
+    build_panic_closes_the_stage(&mut harness, 1);
+}
+
+/// A build that panics only after ten frames were composed without it is
+/// read at a later frame and closes the stage the same way.
+#[test]
+fn a_build_panic_read_late_still_closes_the_stage() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::HoldThenPanic),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
     for n in 1..=10 {
         let sent = step(&mut harness, n);
         assert!(
@@ -669,9 +684,28 @@ fn a_build_panic_closes_the_stage() {
             "{n}: {sent:?}"
         );
     }
-    harness.wait_status(|status| status.background == BackgroundState::CannotRun);
+    harness.segmenter.release();
+    build_panic_closes_the_stage(&mut harness, 11);
+}
+
+/// Steps frames from `first`, each drawn with no matte, until the status
+/// reads the stage closed (the matte thread's report is read only at a
+/// frame), then checks that it was built once, nothing of it is alive, and
+/// later frames build nothing.
+fn build_panic_closes_the_stage(harness: &mut Harness, first: u32) {
+    let next = no_matte_until(
+        harness,
+        first,
+        BackgroundEffect::Blur,
+        BackgroundState::CannotRun,
+    );
     assert_eq!(harness.segmenter.builds(), 1);
     assert_eq!(harness.segmenter.alive(), 0);
+    for n in next..next + 5 {
+        let sent = step(harness, n);
+        assert!(no_matte_output(&sent, n, BackgroundEffect::Blur), "{n}");
+    }
+    assert_eq!(harness.segmenter.builds(), 1);
 }
 
 /// What the status says about the matte is what the output shows: for each

@@ -592,6 +592,14 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
     for n in 1..=LAST {
         harness.send(n, 100 * u64::from(n));
     }
-    assert_eq!(harness.status_now().background, BackgroundState::CannotRun);
+    // The matte thread's report of the failed build is read only at a
+    // frame, and nothing orders it before frame `LAST`: more frames, past
+    // the counted ones, until it was read.
+    let mut n = LAST;
+    while harness.status_now().background != BackgroundState::CannotRun {
+        n += 1;
+        assert!(n <= LAST + 200, "the background never read cannot run");
+        harness.send(n, 100 * u64::from(n));
+    }
     assert_no_allocation_between_readings(&harness);
 }

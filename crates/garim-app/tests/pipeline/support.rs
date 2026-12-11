@@ -2099,6 +2099,8 @@ pub enum SegmentBuild {
     Panic,
     /// Wait until released (one of the probe's holds), then build.
     Hold,
+    /// Wait until released (one of the probe's holds), then panic.
+    HoldThenPanic,
 }
 
 pub const SEGMENT_RETRY: StageError = StageError {
@@ -2178,6 +2180,10 @@ pub fn segmenter_factory(
             SegmentBuild::Fail(error) => return Err(error),
             SegmentBuild::Panic => panic!("scripted segmenter build panic"),
             SegmentBuild::Hold => probe.hold(),
+            SegmentBuild::HoldThenPanic => {
+                probe.hold();
+                panic!("scripted segmenter build panic after its hold");
+            }
         }
         probe.change(|state| state.alive += 1);
         Ok(ScriptedSegmenter {
