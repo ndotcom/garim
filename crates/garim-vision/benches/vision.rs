@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One criterion group per stage of detection and tracking: pre-processing,
-//! decoding with NMS, the tracker, and a full detect with the real model
-//! (which needs `GARIM_ONNXRUNTIME_TEST_LIBRARY`). Synthetic inputs only.
+//! the segmenter's input conversion, decoding with NMS, the tracker, and a
+//! full detect with the real model (which needs
+//! `GARIM_ONNXRUNTIME_TEST_LIBRARY`). Synthetic inputs only.
 
 #![expect(
     clippy::unwrap_used,
@@ -20,7 +21,9 @@ use garim_core::{
 };
 use garim_vision::hooks::Stages;
 use garim_vision::runtime::onnx_runtime;
-use garim_vision::{Detection, DetectionRule, FaceTracker, YunetDetector};
+use garim_vision::{
+    Detection, DetectionRule, FaceTracker, SEGMENT_INPUT_LEN, YunetDetector, segmenter_input,
+};
 
 /// A frame of `width` by `height` filled with a gradient, so no block is
 /// uniform.
@@ -46,6 +49,24 @@ fn preprocess(c: &mut Criterion) {
         let mut stages = Stages::new();
         group.bench_function(name, |b| b.iter(|| black_box(stages.preprocess(&frame))));
     }
+    group.finish();
+}
+
+fn segment_input(c: &mut Criterion) {
+    let mut group = c.benchmark_group("segment_input");
+    let buffer = gradient(1280, 720);
+    let frame = buffer.frame(fixed_generation(1), 0, at(0));
+    let mut input = vec![0.0_f32; SEGMENT_INPUT_LEN];
+    // A refusal returns early; measuring it would pass unnoticed.
+    assert!(segmenter_input(&frame, &mut input));
+    group.bench_function("720p", |b| {
+        b.iter(|| {
+            black_box(segmenter_input(
+                black_box(&frame),
+                black_box(&mut input[..]),
+            ))
+        })
+    });
     group.finish();
 }
 
@@ -141,5 +162,12 @@ fn detect_720p(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, preprocess, decode_nms, track_update, detect_720p);
+criterion_group!(
+    benches,
+    preprocess,
+    segment_input,
+    decode_nms,
+    track_update,
+    detect_720p
+);
 criterion_main!(benches);
