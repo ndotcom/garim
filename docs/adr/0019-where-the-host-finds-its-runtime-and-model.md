@@ -194,7 +194,10 @@ two (a bundle made in between passes its check without the model, and
 check of the background model (`--self-check`, which CI runs against the
 packaged bundle) is added only after the second. This is not a check on
 every start of the product: Garim starts without the model and draws
-"no matte" (ADR-0028, item 5).
+"no matte" (ADR-0028, item 5). The mode's check REQUIRES the file for an
+installation: a named model that is missing, changed or cannot be built
+exits 1, exactly as the landmark model does; only a development start
+that names no background model prints "not checked".
 Accepted with ADR-0028 (maintainer, 2026-12-11); the sentences on which
 system carries the file from which change, on the two pull requests, on
 no tag between them and on the self-check are the coordinator's own,

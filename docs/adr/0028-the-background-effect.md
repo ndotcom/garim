@@ -827,6 +827,39 @@ designed. The sentences they correct are left above as accepted.
    refuses 흐림 and 이미지 when the model is missing or fails its hash at
    start moves, with `has_segmenter`, to the window's slice, because
    nothing before the window's row can choose or refuse the setting.
+9. **Section 9, "the end-to-end run and the first frames' duration
+   measured before the window's slice": measured, with these limits**
+   (the UI lane, 2026-12-11; a release build of `replay_measure` at
+   130b63c on the development Mac (Apple M1); four ordinary clips, the
+   first 600 frames of each; the effect off, 흐림, 이미지; paced; the
+   product's matte thread and the real model). All twelve runs valid, no
+   frame late or dropped; sends per second unchanged by the effect (30.02
+   to 30.06; 25.05 to 25.06 on the 25 fps clip); the gap between sends 33.3
+   ms at the median, its 95th percentile moving by -0.2 to +1.2 ms. THE
+   FIRST MATTE: in all eight runs with the effect, the first composed
+   frame has none and the second has (18 to 31 ms later). The segmenter's
+   run on its thread: 3.2 to 3.6 ms at the median, 5.9 to 16.9 ms at most.
+   NOT measured: the effect's cost per frame in milliseconds (the tool
+   prints no per-stage time; the benches remain the per-stage figures,
+   and `segment_input/720p` stays provisional); which frame a send shows
+   under the effect (the composite paints over the tool's corner tags); a
+   COLD start's first matte (the model file was in the file cache;
+   emptying it needs a password or a restart of the Mac: taken at the
+   Mac's next restart); whole clips; any machine but the M1. One run lost
+   2 of 600 frames before the detector (read as load; not shown). The
+   coordinator takes this as enough for the window's slice to proceed;
+   the per-stage time is a condition for any statement of the effect's
+   cost per frame and for making the effect a default anywhere.
+10. **Item 5 and the window hidden** (the coordinator's own). With the
+    window hidden the tray is the status line (one of four glyphs and the
+    row's sentence). The window's slice makes the tray read the
+    background's status as well: a frame sent without a matte carries the
+    row's sentence in the tray too, and under 이미지 that sentence says
+    the picture alone is being sent. No notification is added. Between
+    the settings key's merge and the window's slice, the effect is
+    reachable only by a hand-edited settings file, and neither the window
+    nor the tray says that a frame went out without a matte; no release
+    tag is cut in that state (`docs/release.md`, "Before a tag").
 
 ## Pros and Cons of the Options
 
