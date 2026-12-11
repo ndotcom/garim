@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The two controls under the preview (`docs/ui-spec.md` section 4): 가리는
-//! 방식, a segmented control of four, and below it the middle control the
-//! mode selects, in a slot of one fixed height: the six colour swatches
-//! (마스크 색 for the mask, 가림 색 for the whole face: one stored colour),
-//! the three mosaic sizes, or the six emoji. Below the slot the 배경 row's
-//! height is left empty until the background effect exists.
+//! 방식, a segmented control of three (마스크, 모자이크, 이모지), and below it
+//! the middle control the mode selects, in a slot of one fixed height: the
+//! six colour swatches (마스크 색), the three mosaic sizes, or the six emoji.
+//! Below the slot the 배경 row's height is left empty until the background
+//! effect exists.
 //!
 //! Invariants:
 //! - These controls choose how a face is covered, never whether: they
@@ -36,7 +36,7 @@ use garim_core::CoverStyle;
 use garim_render::{EmojiChoice, MosaicSize};
 
 use crate::i18n::Strings;
-use crate::settings::{Swatch, UserSettings};
+use crate::settings::{OFFERED_STYLES, Swatch, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, size, space};
 use crate::window::group::{Item, ItemLook, focus_ring, group};
@@ -76,9 +76,7 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     STYLE_IDS[0],
     STYLE_IDS[1],
     STYLE_IDS[2],
-    STYLE_IDS[3],
     "controls-mask-colour",
-    "controls-cover-colour",
     "controls-mosaic-size",
     "controls-emoji",
     MOSAIC_IDS[0],
@@ -100,15 +98,9 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
 
 const STYLE_ID: &str = "controls-style";
 
-const STYLES: [CoverStyle; 4] = [
-    CoverStyle::Mask,
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Emoji,
-];
-const STYLE_IDS: [&str; 4] = [
+/// The names of [`OFFERED_STYLES`], in its order.
+const STYLE_IDS: [&str; 3] = [
     "controls-style-mask",
-    "controls-style-whole-face",
     "controls-style-mosaic",
     "controls-style-emoji",
 ];
@@ -234,7 +226,7 @@ pub(crate) fn controls(
     );
     let mut next = *user;
     if let Some(index) = style_control(ui, strings, style_row, user.style) {
-        next.style = STYLES[index];
+        next.style = OFFERED_STYLES[index];
     }
     // From the style chosen in this very pass, so the slot never shows the
     // old mode's control for a frame.
@@ -247,7 +239,7 @@ fn style_control(ui: &mut Ui, strings: &Strings, row: Rect, style: CoverStyle) -
     let label = strings.label(STYLE_ID);
     let track = label_row(ui, row, &label, false);
     let names = STYLE_IDS.map(|id| strings.label(id));
-    let chosen = index_of(&STYLES, style);
+    let chosen = index_of(&OFFERED_STYLES, style);
     segmented(
         ui,
         Id::unique("garim-controls-style"),
@@ -268,13 +260,11 @@ fn middle_control(
     pictures: &mut EmojiPictures,
 ) {
     match next.style {
+        // `WholeFace` is a style the window does not offer and the settings
+        // file does not yield; held in memory, it is drawn as the mask's row
+        // (the style group shows 마스크 chosen).
         CoverStyle::Mask | CoverStyle::WholeFace => {
-            let label_id = if next.style == CoverStyle::Mask {
-                "controls-mask-colour"
-            } else {
-                "controls-cover-colour"
-            };
-            if let Some(index) = swatches(ui, strings, slot, label_id, next.colour) {
+            if let Some(index) = swatches(ui, strings, slot, next.colour) {
                 next.colour = SWATCHES[index];
             }
         }
@@ -445,16 +435,10 @@ fn row_items<'a>(area: Rect, names: &'a [String]) -> Vec<Item<'a>> {
         .collect()
 }
 
-/// 마스크 색 or 가림 색: the six swatches, the chosen one ticked.
-fn swatches(
-    ui: &mut Ui,
-    strings: &Strings,
-    slot: Rect,
-    label_id: &str,
-    colour: Swatch,
-) -> Option<usize> {
+/// 마스크 색: the six swatches, the chosen one ticked.
+fn swatches(ui: &mut Ui, strings: &Strings, slot: Rect, colour: Swatch) -> Option<usize> {
     let palette = tokens::palette(ui.ctx().theme());
-    let label = strings.label(label_id);
+    let label = strings.label("controls-mask-colour");
     let names = SWATCH_IDS.map(|id| strings.label(id));
     let chosen = index_of(&SWATCHES, colour);
     let area = label_row(ui, slot, &label, true);
