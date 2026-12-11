@@ -77,3 +77,62 @@ fn a_thumbnail_that_fails_is_tried_once_and_stops_the_repaints() {
     let (_, logged) = crate::test_log::warnings_during(|| one_pass(&ctx, &mut thumbs));
     assert!(logged.is_empty(), "{logged:?}");
 }
+
+/// Runs one pass in which `thumbs` makes the picture at `index`; returns
+/// the sizes uploaded in it, the font atlas aside.
+fn make_pass(ctx: &egui::Context, thumbs: &mut BackgroundThumbs, index: usize) -> Vec<[usize; 2]> {
+    let tree = frame(ctx, Vec::new(), |ui| thumbs.make(index, ui.ctx()));
+    let fonts = egui::TextureId::default();
+    tree.uploads
+        .iter()
+        .filter(|(id, _)| *id != fonts)
+        .map(|(_, image)| image.size)
+        .collect()
+}
+
+#[test]
+fn a_named_picture_is_made_alone_and_once() {
+    let ctx = themed();
+    let mut thumbs = BackgroundThumbs::new();
+    assert_eq!(
+        make_pass(&ctx, &mut thumbs, 4),
+        [[THUMB_WIDTH, THUMB_HEIGHT]]
+    );
+    assert!(thumbs.texture(4).is_some());
+    let others = (0..9).filter(|index| *index != 4);
+    assert!(others.clone().all(|index| thumbs.texture(index).is_none()));
+    assert!(make_pass(&ctx, &mut thumbs, 4).is_empty(), "made twice");
+    // An index past the pictures makes nothing.
+    assert!(make_pass(&ctx, &mut thumbs, 9).is_empty());
+    assert!(others.clone().all(|index| thumbs.texture(index).is_none()));
+}
+
+#[test]
+fn a_named_picture_that_failed_is_not_tried_again() {
+    let ctx = themed();
+    let mut sources = BackgroundPicture::ALL.map(encoded);
+    sources[2] = Encoded::Png(b"not a png");
+    let mut thumbs = BackgroundThumbs::from_sources(sources);
+    let (_, logged) = crate::test_log::warnings_during(|| make_pass(&ctx, &mut thumbs, 2));
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let (made, logged) = crate::test_log::warnings_during(|| make_pass(&ctx, &mut thumbs, 2));
+    assert!(logged.is_empty(), "tried again: {logged:?}");
+    assert!(made.is_empty());
+    assert!(thumbs.texture(2).is_none());
+}
+
+/// After one picture was made by name, the passes of the picker make the
+/// rest in their order, skipping it.
+#[test]
+fn make_one_still_fills_in_order() {
+    let ctx = themed();
+    let mut thumbs = BackgroundThumbs::new();
+    make_pass(&ctx, &mut thumbs, 3);
+    for expected in [0, 1, 2, 4, 5, 6, 7, 8] {
+        assert_eq!(one_pass(&ctx, &mut thumbs).len(), 1, "{expected}");
+        assert!(thumbs.texture(expected).is_some(), "{expected}");
+        let later = (expected + 1..9).filter(|index| *index != 3);
+        assert!(later.clone().all(|index| thumbs.texture(index).is_none()));
+    }
+    assert!(!thumbs.pending());
+}

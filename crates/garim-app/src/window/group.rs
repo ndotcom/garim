@@ -28,7 +28,8 @@
 //!   a group that had focus keeps it. The focus ring shows only while the
 //!   focus came from the keyboard (Tab or an arrow), as the web's
 //!   `:focus-visible` and WinUI do: any press or release inside the
-//!   group's area clears that mark.
+//!   group's area, outside its holes ([`group_asking_holed`]), clears that
+//!   mark.
 //! - An item that asks first ([`group_asking`]) is never painted or
 //!   described as chosen by the group itself: it is returned, and becomes
 //!   the chosen item only when the caller passes it back as `chosen`.
@@ -129,6 +130,64 @@ pub(crate) fn group_enabled(
     chosen: usize,
     asks_first: impl Fn(usize) -> bool,
     enabled: impl Fn(usize) -> bool,
+    paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
+) -> Option<usize> {
+    let area = (area, &[][..]);
+    run_group(
+        ui, id, area, label, items, chosen, asks_first, enabled, paint,
+    )
+}
+
+/// [`group_asking`] over an `area` with `holes` in it: rectangles inside
+/// `area` where the caller draws other controls (a block of rows that
+/// depends on one item). A press or release in a hole is a press outside
+/// the group: the group gives up the focus (so the control in the hole can
+/// take it), and the press neither clears the keyboard mark nor stops the
+/// scroll on the focus's arrival. Holes hold no item.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group_asking's arguments plus the holes; a struct for one caller would only rename them"
+)]
+pub(crate) fn group_asking_holed(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    holes: &[Rect],
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+    asks_first: impl Fn(usize) -> bool,
+    paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
+) -> Option<usize> {
+    let enabled = |_: usize| true;
+    run_group(
+        ui,
+        id,
+        (area, holes),
+        label,
+        items,
+        chosen,
+        asks_first,
+        enabled,
+        paint,
+    )
+}
+
+/// The body of every group: [`group_enabled`]'s contract over `area` with
+/// the `holes` of [`group_asking_holed`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group_enabled's arguments; a struct for the three entry points would only rename them"
+)]
+fn run_group(
+    ui: &mut Ui,
+    id: Id,
+    (area, holes): (Rect, &[Rect]),
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+    asks_first: impl Fn(usize) -> bool,
+    enabled: impl Fn(usize) -> bool,
     mut paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
 ) -> Option<usize> {
     debug_assert!(chosen < items.len(), "chosen is out of range");
@@ -136,7 +195,13 @@ pub(crate) fn group_enabled(
     let (stepped, clicked) = members(ui, (id, area, label), items, chosen, &enabled);
     let picked = clicked.or(stepped).unwrap_or(chosen);
     let now = if asks_first(picked) { chosen } else { picked };
-    let pointer_inside = pointer_acted_in(ui, area);
+    let (acted, in_hole) = (pointer_acted_in(ui, area), pointer_in_any(ui, holes));
+    let pointer_inside = acted && !in_hole;
+    // The scope covers the holes, so egui counts it hovered there and would
+    // keep its focus over a hole's painted-only parts: give it up here.
+    if acted && in_hole {
+        ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
+    }
     // egui drops the focus of a widget when the pointer acts elsewhere, and
     // judges that when the group's scope closes; asking now is not undone.
     if pointer_inside && had_focus {
@@ -337,6 +402,13 @@ pub(crate) fn pointer_acted_in(ui: &Ui, area: Rect) -> bool {
         let acted = pointer.any_pressed() || pointer.any_released();
         acted && pointer.interact_pos().is_some_and(|at| area.contains(at))
     })
+}
+
+/// Whether the pointer's position, the one [`pointer_acted_in`] reads, lies
+/// in one of `holes`.
+fn pointer_in_any(ui: &Ui, holes: &[Rect]) -> bool {
+    let at = ui.input(|input| input.pointer.interact_pos());
+    at.is_some_and(|at| holes.iter().any(|hole| hole.contains(at)))
 }
 
 /// The "focus came from the keyboard" mark, updated for this pass and

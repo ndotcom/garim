@@ -307,7 +307,8 @@ pub(crate) fn controls(
     let text = strings.label(BACKGROUND_CHANGE_ID);
     let link_rect = link_rect(background_row);
     // Before the group, so the link comes first in the keyboard order.
-    let link = linked(user.background).then(|| link_node(ui, link_rect, &text));
+    let id = Id::unique("garim-controls-background-change");
+    let link = linked(user.background).then(|| link_node(ui, id, link_rect, &text));
     let background = (user.background, has_segmenter, can_pick && has_segmenter);
     if let Some(effect) = background_control(ui, strings, background_row, background) {
         next.background = effect;
@@ -336,10 +337,11 @@ fn link_rect(row: Rect) -> Rect {
     )
 }
 
-/// The link's node over `rect`, named `text`, with the pointing hand on
-/// hover; whether it was activated in this pass ([`pressed`]).
-fn link_node(ui: &mut Ui, rect: Rect, text: &str) -> (Response, bool) {
-    let id = Id::unique("garim-controls-background-change");
+/// The link `id`'s node over `rect`, named `text`, with the pointing hand
+/// on hover; whether it was activated in this pass ([`pressed`]). Shared
+/// by the main view's 이미지 바꾸기 and Settings' way to the picker; paint
+/// it with [`paint_link`].
+pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, text: &str) -> (Response, bool) {
     let response = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -352,8 +354,8 @@ fn link_node(ui: &mut Ui, rect: Rect, text: &str) -> (Response, bool) {
 /// while it has the focus, the text right-aligned in `t4-medium`
 /// `fg-neutral` (cut with an ellipsis if it does not fit) and the chevron
 /// in its box at the right end. `response` is its node's, when it has one
-/// in this pass.
-fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Response>) {
+/// in this pass ([`link_node`]).
+pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Response>) {
     let palette = tokens::palette(ui.ctx().theme());
     let painter = ui.painter();
     let corners = CornerRadius::same(radius::R2 as u8);

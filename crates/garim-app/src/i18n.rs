@@ -1269,7 +1269,8 @@ mod tests {
     }
 
     /// The Settings list's Korean is ui-spec 7's or the maintainer's
-    /// accepted text (2026-12-02; the two notes, 2026-12-09), character
+    /// accepted text (2026-12-02; the two notes, 2026-12-09; 가릴 화면 and
+    /// its two choices are ui-spec 7's own words), character
     /// for character, with no draft mark; every English line of it is a
     /// draft.
     #[test]
@@ -1279,6 +1280,9 @@ mod tests {
             ("settings-face-lost", "영상에서 얼굴을 못 찾을 때"),
             ("settings-face-lost-blur", "화면 전체를 강하게 흐리기"),
             ("settings-face-lost-cover", "화면 전체를 가리기"),
+            ("settings-face-lost-fill", "가릴 화면"),
+            ("settings-face-lost-fill-solid", "단색"),
+            ("settings-face-lost-fill-image", "이미지"),
             ("settings-face-lost-as-is", "그대로 보여주기"),
             (
                 "settings-face-lost-note",
