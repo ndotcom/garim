@@ -21,10 +21,11 @@ use std::time::{Duration, Instant};
 
 use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
+use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, SessionState, SetupFailure};
 
 use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
-use crate::pipeline::Status;
+use crate::pipeline::{BackgroundState, Status};
 use crate::platform::Frontmost;
 use crate::settings::MAX_CAMERA_BYTES;
 
@@ -403,6 +404,12 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-mask-standing",
     "state-strip-mask-blurred",
     "state-strip-mask-unavailable",
+    "state-strip-background-waiting-blur",
+    "state-strip-background-waiting-image",
+    "state-strip-background-waiting-solid",
+    "state-strip-background-unavailable-blur",
+    "state-strip-background-unavailable-image",
+    "state-strip-background-unavailable-solid",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
     "state-strip-stopped",
@@ -567,6 +574,13 @@ pub struct Facts {
     /// while the clock holds the strip back, and on every row but
     /// [`Row::FaceCovered`], which is the only row that reads it.
     pub mask_note: Option<MaskNote>,
+    /// What the strip says while the background effect is on and no
+    /// person-matte applies. Set by the window's passes from the loop's
+    /// status and from what the stored settings send without a matte
+    /// ([`background_condition`], through a [`BackgroundNoteClock`]); read
+    /// only on [`Row::FaceCovered`], [`Row::NoPerson`] and
+    /// [`Row::FaceNotFoundBlurred`].
+    pub background_note: Option<BackgroundNote>,
     /// The guide's sentence may be shown: no application has been seen
     /// reading Garim Camera yet, and the user did not close the sentence in
     /// this run. Set by the window's pass, as `mask_note` is; no row reads
@@ -602,6 +616,96 @@ impl MaskNote {
             MaskNote::Unavailable => "state-strip-mask-unavailable",
         }
     }
+}
+
+/// What is sent while the background effect is on and no person-matte
+/// applies to the frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoMatteOutput {
+    /// 흐림: the whole frame blurred, with the covers over it.
+    Blurred,
+    /// 이미지 with a whole-frame picture installed: that picture alone.
+    Picture,
+    /// 이미지 without one: the solid cover colour alone.
+    Solid,
+}
+
+/// Why no person-matte applies while the background effect is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackgroundFault {
+    /// The effect is starting, running or waiting to retry, and no frame
+    /// with a matte has been sent for longer than the status's bound.
+    Waiting,
+    /// The effect is closed by its rule, or does not answer.
+    CannotRun,
+}
+
+/// The strip's sentence about the background effect: why no matte applies,
+/// and what is sent instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BackgroundNote {
+    /// Why no matte applies.
+    pub fault: BackgroundFault,
+    /// What is sent instead.
+    pub sent: NoMatteOutput,
+}
+
+impl BackgroundNote {
+    /// The Fluent identifier of the strip that says this note; takes no
+    /// argument.
+    pub const fn strip_id(self) -> &'static str {
+        use BackgroundFault::{CannotRun, Waiting};
+        use NoMatteOutput::{Blurred, Picture, Solid};
+        match (self.fault, self.sent) {
+            (Waiting, Blurred) => "state-strip-background-waiting-blur",
+            (Waiting, Picture) => "state-strip-background-waiting-image",
+            (Waiting, Solid) => "state-strip-background-waiting-solid",
+            (CannotRun, Blurred) => "state-strip-background-unavailable-blur",
+            (CannotRun, Picture) => "state-strip-background-unavailable-image",
+            (CannotRun, Solid) => "state-strip-background-unavailable-solid",
+        }
+    }
+}
+
+/// What the stored `background` sends with no matte; `None` while the
+/// effect is off. `whole_frame_picture`: whether the installation has a
+/// whole-frame picture for 이미지.
+pub(crate) const fn no_matte_output(
+    background: BackgroundEffect,
+    whole_frame_picture: bool,
+) -> Option<NoMatteOutput> {
+    match background {
+        BackgroundEffect::None => None,
+        BackgroundEffect::Blur => Some(NoMatteOutput::Blurred),
+        BackgroundEffect::Picture if whole_frame_picture => Some(NoMatteOutput::Picture),
+        BackgroundEffect::Picture => Some(NoMatteOutput::Solid),
+    }
+}
+
+/// The background note the loop's `status` calls for (pure), for an effect
+/// that sends `sent` with no matte (`None`: the effect is off). A closed
+/// effect says so when the last frame had no matte or the wait is past its
+/// bound; an open one only once the wait is past its bound
+/// ([`Status::background_waiting`]). A stand is the caller's to handle
+/// (`Preview::background_note`): while a kept frame is sent, this note does
+/// not describe what goes out.
+pub(crate) fn background_condition(
+    status: &Status,
+    sent: Option<NoMatteOutput>,
+) -> Option<BackgroundNote> {
+    let sent = sent?;
+    let fault = match status.background {
+        BackgroundState::Off => None,
+        BackgroundState::CannotRun | BackgroundState::NotAnswering => (!status.matte_available
+            || status.background_waiting)
+            .then_some(BackgroundFault::CannotRun),
+        BackgroundState::Starting | BackgroundState::Running | BackgroundState::WaitingToRetry => {
+            status
+                .background_waiting
+                .then_some(BackgroundFault::Waiting)
+        }
+    };
+    fault.map(|fault| BackgroundNote { fault, sent })
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -1315,13 +1419,22 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// The guide's sentence goes only on the two rows that have no sentence of
 /// their own, [`Row::FaceCovered`] and [`Row::NoPerson`] (a mask note wins
 /// on the first), and never on facts that read a reader: that pass is the
-/// one that ends the guide.
+/// one that ends the guide. The background note ([`Facts::background_note`])
+/// comes first on the three rows whose picture it describes,
+/// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
+/// and on no other: a bare-face row keeps its warning.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let guide = || {
         (facts.guide && facts.readers != Readers::Reading).then(|| Message::plain(GUIDE_STRIP_ID))
     };
+    let background = facts
+        .background_note
+        .map(|note| Message::plain(note.strip_id()));
     match row {
+        Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred if background.is_some() => {
+            background
+        }
         // The only strip ui-spec gives this row names the app; a nameless
         // one is undecided, so without a name the row has no strip.
         Row::NormalCameraInUse => facts
@@ -1756,6 +1869,47 @@ impl MaskNoteClock {
     }
 }
 
+/// When the background note shows, from the condition on each pass
+/// ([`background_condition`]). Fed the time; reads no clock. It has no show
+/// delay, since [`Status::background_waiting`] already waits its bound and
+/// a closed effect is said at once; it keeps the last note for
+/// [`MASK_NOTE_HIDE_DELAY`] after the condition last held, so one frame with
+/// a matte does not flash the strip off and on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackgroundNoteClock {
+    last: Option<(Instant, BackgroundNote)>,
+}
+
+impl BackgroundNoteClock {
+    /// Records the condition at `now` and returns the note to show: a
+    /// condition that holds is shown at once; with none, the last note is
+    /// shown until [`MASK_NOTE_HIDE_DELAY`] after it last held, then the
+    /// clock is cleared. A `now` earlier than the instant stored counts as
+    /// that instant.
+    pub(crate) fn seen(
+        &mut self,
+        condition: Option<BackgroundNote>,
+        now: Instant,
+    ) -> Option<BackgroundNote> {
+        if let Some(note) = condition {
+            let at = self.last.map_or(now, |(last, _)| now.max(last));
+            self.last = Some((at, note));
+            return Some(note);
+        }
+        let (last, note) = self.last?;
+        if now.saturating_duration_since(last) < MASK_NOTE_HIDE_DELAY {
+            return Some(note);
+        }
+        self.last = None;
+        None
+    }
+
+    /// Drops the note: the next pass shows one only if its condition holds.
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 /// Whether the loop whose status is `status` is live, given that its
 /// composed-frame count has stood still for `still_for` (from
 /// [`StatusClock::seen`]). `None` is no loop. A loop whose last composed
@@ -1831,6 +1985,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            background_note: None,
             guide: false,
         }
     }
@@ -1880,6 +2035,19 @@ mod tests {
             .iter()
             .map(|(facts, camera_group)| window_view(facts, *camera_group))
             .collect();
+        // Each background note on each row that says it, so the files, the
+        // pseudo-locale and the fit of strips are checked for its sentence.
+        // Added here rather than to `one_facts_per_row`, whose sweeps pin
+        // the mask notes' strips on the face-covered row.
+        for (_, input) in background_rows() {
+            for (note, _) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                views.push(window_view(&with, false));
+            }
+        }
         views.push(StateView {
             row: Row::Resting,
             badge: badge_for(Row::Resting, &facts()),
@@ -3841,6 +4009,8 @@ mod tests {
                 camera_outdated: false,
                 // Changes the face-covered strip only; swept on its own.
                 mask_note: None,
+                // Changes three rows' strips only; swept on its own.
+                background_note: None,
                 // Changes two rows' strips only; swept on its own.
                 guide: false,
             }
@@ -4109,6 +4279,14 @@ mod tests {
         for note in MASK_NOTES {
             let input = Facts {
                 mask_note: Some(note),
+                ..facts()
+            };
+            returned.add_view(&window_view(&input, false));
+        }
+        // The background notes are set by the window's pass, not swept above.
+        for (note, _) in BACKGROUND_NOTES {
+            let input = Facts {
+                background_note: Some(note),
                 ..facts()
             };
             returned.add_view(&window_view(&input, false));
@@ -5091,6 +5269,7 @@ mod tests {
                 chosen_camera_not_found,
                 camera_outdated: false,
                 mask_note: None,
+                background_note: None,
                 guide: false,
             }
         })
@@ -5985,6 +6164,382 @@ mod tests {
         for row in ROWS.into_iter().filter(|row| *row != Row::Resting) {
             assert!(rows.contains(&row), "{row:?} is not reached");
         }
+    }
+
+    // The background effect's note.
+
+    const SENT: [NoMatteOutput; 3] = [
+        NoMatteOutput::Blurred,
+        NoMatteOutput::Picture,
+        NoMatteOutput::Solid,
+    ];
+
+    /// The six notes, each with the identifier its strip must carry.
+    const BACKGROUND_NOTES: [(BackgroundNote, &str); 6] = [
+        (
+            waiting(NoMatteOutput::Blurred),
+            "state-strip-background-waiting-blur",
+        ),
+        (
+            waiting(NoMatteOutput::Picture),
+            "state-strip-background-waiting-image",
+        ),
+        (
+            waiting(NoMatteOutput::Solid),
+            "state-strip-background-waiting-solid",
+        ),
+        (
+            cannot_run(NoMatteOutput::Blurred),
+            "state-strip-background-unavailable-blur",
+        ),
+        (
+            cannot_run(NoMatteOutput::Picture),
+            "state-strip-background-unavailable-image",
+        ),
+        (
+            cannot_run(NoMatteOutput::Solid),
+            "state-strip-background-unavailable-solid",
+        ),
+    ];
+
+    const fn waiting(sent: NoMatteOutput) -> BackgroundNote {
+        BackgroundNote {
+            fault: BackgroundFault::Waiting,
+            sent,
+        }
+    }
+
+    const fn cannot_run(sent: NoMatteOutput) -> BackgroundNote {
+        BackgroundNote {
+            fault: BackgroundFault::CannotRun,
+            sent,
+        }
+    }
+
+    #[test]
+    fn no_matte_output_follows_the_effect_and_the_picture() {
+        use BackgroundEffect::{Blur, None as Off, Picture as Image};
+        let table = [
+            (Off, false, None),
+            (Off, true, None),
+            (Blur, false, Some(NoMatteOutput::Blurred)),
+            (Blur, true, Some(NoMatteOutput::Blurred)),
+            (Image, false, Some(NoMatteOutput::Solid)),
+            (Image, true, Some(NoMatteOutput::Picture)),
+        ];
+        for (effect, picture, expected) in table {
+            assert_eq!(
+                no_matte_output(effect, picture),
+                expected,
+                "{effect:?} {picture}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_background_note_ids_are_six_distinct_listed_ids() {
+        let mut seen = HashSet::new();
+        for (note, id) in BACKGROUND_NOTES {
+            assert_eq!(note.strip_id(), id, "{note:?}");
+            assert!(STATE_IDS.contains(&id), "{id}");
+            assert!(seen.insert(id), "{id}");
+        }
+    }
+
+    const BACKGROUND_STATES: [BackgroundState; 6] = [
+        BackgroundState::Off,
+        BackgroundState::Starting,
+        BackgroundState::Running,
+        BackgroundState::WaitingToRetry,
+        BackgroundState::CannotRun,
+        BackgroundState::NotAnswering,
+    ];
+
+    /// The fault the rule gives each state, written out by hand:
+    /// (state, matte available, waiting) to the fault, for a stored effect
+    /// that is on.
+    const FAULTS: [(BackgroundState, bool, bool, Option<BackgroundFault>); 24] = {
+        use BackgroundFault::{CannotRun as C, Waiting as W};
+        use BackgroundState as S;
+        [
+            (S::Off, false, false, None),
+            (S::Off, false, true, None),
+            (S::Off, true, false, None),
+            (S::Off, true, true, None),
+            (S::Starting, false, false, None),
+            (S::Starting, false, true, Some(W)),
+            (S::Starting, true, false, None),
+            (S::Starting, true, true, Some(W)),
+            (S::Running, false, false, None),
+            (S::Running, false, true, Some(W)),
+            (S::Running, true, false, None),
+            (S::Running, true, true, Some(W)),
+            (S::WaitingToRetry, false, false, None),
+            (S::WaitingToRetry, false, true, Some(W)),
+            (S::WaitingToRetry, true, false, None),
+            (S::WaitingToRetry, true, true, Some(W)),
+            (S::CannotRun, false, false, Some(C)),
+            (S::CannotRun, false, true, Some(C)),
+            (S::CannotRun, true, false, None),
+            (S::CannotRun, true, true, Some(C)),
+            (S::NotAnswering, false, false, Some(C)),
+            (S::NotAnswering, false, true, Some(C)),
+            (S::NotAnswering, true, false, None),
+            (S::NotAnswering, true, true, Some(C)),
+        ]
+    };
+
+    fn background_status(state: BackgroundState, matte: bool, waiting: bool) -> Status {
+        Status {
+            background: state,
+            matte_available: matte,
+            background_waiting: waiting,
+            ..running(COVERED)
+        }
+    }
+
+    #[test]
+    fn the_background_condition_table() {
+        let mut checked = 0;
+        for (state, matte, waiting, fault) in FAULTS {
+            let status = background_status(state, matte, waiting);
+            for sent in [None, Some(SENT[0]), Some(SENT[1]), Some(SENT[2])] {
+                let expected = match (sent, fault) {
+                    (Some(sent), Some(fault)) => Some(BackgroundNote { fault, sent }),
+                    _ => None,
+                };
+                let got = background_condition(&status, sent);
+                assert_eq!(got, expected, "{state:?} {matte} {waiting} {sent:?}");
+                checked += 1;
+            }
+        }
+        // Every state, each with every pair of flags, is in the table.
+        for state in BACKGROUND_STATES {
+            assert_eq!(FAULTS.iter().filter(|row| row.0 == state).count(), 4);
+        }
+        assert_eq!(checked, 6 * 4 * 4);
+    }
+
+    const WAITING_BLUR: Option<BackgroundNote> = Some(waiting(NoMatteOutput::Blurred));
+    const CANNOT_RUN_BLUR: Option<BackgroundNote> = Some(cannot_run(NoMatteOutput::Blurred));
+
+    /// Feeds `condition` at each of `millis` after `start`; what the last
+    /// one showed.
+    fn feed_background(
+        clock: &mut BackgroundNoteClock,
+        start: Instant,
+        condition: Option<BackgroundNote>,
+        millis: impl IntoIterator<Item = u64>,
+    ) -> Option<BackgroundNote> {
+        let mut shown = None;
+        for ms in millis {
+            shown = clock.seen(condition, start + Duration::from_millis(ms));
+        }
+        shown
+    }
+
+    #[test]
+    fn a_single_matte_frame_does_not_flash_the_note_off() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        assert_eq!(
+            feed_background(&mut clock, start, WAITING_BLUR, [0, 33]),
+            WAITING_BLUR
+        );
+        assert_eq!(feed_background(&mut clock, start, None, [66]), WAITING_BLUR);
+        assert_eq!(
+            feed_background(&mut clock, start, WAITING_BLUR, [99]),
+            WAITING_BLUR
+        );
+    }
+
+    #[test]
+    fn the_note_goes_after_the_hide_delay() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, WAITING_BLUR, [0, 500]);
+        assert_eq!(
+            feed_background(&mut clock, start, None, [600, 1499]),
+            WAITING_BLUR
+        );
+        assert_eq!(feed_background(&mut clock, start, None, [1500]), None);
+        // Gone for good: a later `None` does not bring it back.
+        assert_eq!(feed_background(&mut clock, start, None, [1600]), None);
+    }
+
+    #[test]
+    fn a_cannot_run_note_shows_at_once() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        assert_eq!(
+            feed_background(&mut clock, start, CANNOT_RUN_BLUR, [0]),
+            CANNOT_RUN_BLUR
+        );
+    }
+
+    #[test]
+    fn the_latest_condition_replaces_the_note() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, WAITING_BLUR, [0]);
+        assert_eq!(
+            feed_background(&mut clock, start, CANNOT_RUN_BLUR, [33]),
+            CANNOT_RUN_BLUR
+        );
+        assert_eq!(
+            feed_background(&mut clock, start, None, [500]),
+            CANNOT_RUN_BLUR
+        );
+        let image = Some(cannot_run(NoMatteOutput::Picture));
+        assert_eq!(feed_background(&mut clock, start, image, [600]), image);
+    }
+
+    #[test]
+    fn an_earlier_now_counts_as_the_instant_seen() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        let later = start + Duration::from_secs(5);
+        assert_eq!(clock.seen(WAITING_BLUR, later), WAITING_BLUR);
+        // An earlier instant than the one stored is no time after it.
+        assert_eq!(clock.seen(None, start), WAITING_BLUR);
+        assert_eq!(clock.seen(None, later + MASK_NOTE_HIDE_DELAY), None);
+    }
+
+    #[test]
+    fn feeding_the_background_clock_twice_at_one_instant_changes_nothing() {
+        let start = Instant::now();
+        for condition in [None, WAITING_BLUR, CANNOT_RUN_BLUR] {
+            let mut once = BackgroundNoteClock::default();
+            let mut twice = BackgroundNoteClock::default();
+            feed_background(&mut once, start, WAITING_BLUR, [0]);
+            feed_background(&mut twice, start, WAITING_BLUR, [0]);
+            let first = feed_background(&mut once, start, condition, [700]);
+            feed_background(&mut twice, start, condition, [700]);
+            assert_eq!(feed_background(&mut twice, start, condition, [700]), first);
+            for ms in [1000, 1699, 1700, 2000] {
+                assert_eq!(
+                    feed_background(&mut once, start, None, [ms]),
+                    feed_background(&mut twice, start, None, [ms]),
+                    "{condition:?} {ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_the_clock_drops_the_note() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, CANNOT_RUN_BLUR, [0]);
+        clock.clear();
+        assert_eq!(feed_background(&mut clock, start, None, [1]), None);
+    }
+
+    /// The three rows that say what is sent with no matte, with facts that
+    /// reach each.
+    fn background_rows() -> [(Row, Facts); 3] {
+        [
+            (Row::FaceCovered, facts()),
+            (Row::NoPerson, showing(PolicyOutput::NoPerson)),
+            (Row::FaceNotFoundBlurred, showing(BLUR)),
+        ]
+    }
+
+    #[test]
+    fn the_background_note_replaces_the_strip_on_its_three_rows() {
+        for (row, input) in background_rows() {
+            for (note, id) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, row, "{note:?}");
+                assert_eq!(shown.picture, preview(Some(id)), "{row:?} {note:?}");
+            }
+        }
+        // On the face-covered row the note wins over every mask note and
+        // the guide.
+        let guided = Facts {
+            readers: Readers::NoReader,
+            guide: true,
+            ..facts()
+        };
+        for (note, id) in BACKGROUND_NOTES {
+            for mask_note in [None, STANDING, BLURRED, Some(MaskNote::Unavailable)] {
+                let with = Facts {
+                    background_note: Some(note),
+                    mask_note,
+                    ..guided.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, Row::FaceCovered);
+                assert_eq!(shown.picture, preview(Some(id)), "{mask_note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_note_never_replaces_a_bare_face_row() {
+        let bare = [
+            (
+                Row::BareFaceSent,
+                Facts {
+                    published: Some(AS_IS),
+                    ..facts()
+                },
+            ),
+            (
+                Row::BareFaceLastSent,
+                Facts {
+                    published: Some(AS_IS),
+                    liveness: Liveness::Stopped,
+                    ..facts()
+                },
+            ),
+            (Row::BareFaceShownHere, showing(AS_IS)),
+        ];
+        for (row, input) in bare {
+            let without = view(&input);
+            assert_eq!(without.row, row);
+            for (note, _) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown, without, "{row:?} {note:?}");
+                assert_eq!(
+                    shown.bare_output_warning(),
+                    without.bare_output_warning(),
+                    "{row:?} {note:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row() {
+        let three = [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred];
+        let mut on_three = 0_u64;
+        for input in every_facts() {
+            let without = view(&input);
+            for (note, id) in BACKGROUND_NOTES {
+                let with = view(&Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                });
+                if three.contains(&without.row) {
+                    assert_eq!(
+                        StateView {
+                            picture: without.picture.clone(),
+                            ..with.clone()
+                        },
+                        without,
+                        "{input:?} {note:?}"
+                    );
+                    assert_eq!(with.strip(), Some(&Message::plain(id)), "{note:?}");
+                    on_three += 1;
+                } else {
+                    assert_eq!(with, without, "{input:?} {note:?}");
+                }
+            }
+        }
+        assert!(on_three > 0);
     }
 
     // The setup steps (ui-spec 4.1).

@@ -552,6 +552,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            background_note: None,
             guide: false,
         }
     }

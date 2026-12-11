@@ -1308,9 +1308,14 @@ impl App {
         whole_frame_picture: bool,
     ) -> App {
         let Desktop { system, open } = desktop;
+        let mut preview = Preview::new();
+        preview.set_background_sent(view_model::no_matte_output(
+            saved.user.background,
+            whole_frame_picture,
+        ));
         App {
             keeper,
-            preview: Preview::new(),
+            preview,
             strings,
             language,
             system,
@@ -1481,11 +1486,17 @@ impl App {
     }
 
     /// The user chose `next` at `now`: the keeper has it in this pass, and
-    /// the file once it has stood.
+    /// the file once it has stood. The preview's background note follows
+    /// what `next` sends without a matte from this pass on.
     fn choose(&mut self, next: UserSettings, now: Instant) {
         if self.saved.choose(next, now) {
             self.keeper
                 .set_settings(next.pipeline(self.whole_frame_picture));
+            self.preview
+                .set_background_sent(view_model::no_matte_output(
+                    next.background,
+                    self.whole_frame_picture,
+                ));
         }
     }
 
