@@ -4,12 +4,12 @@
 # Assembles the host bundle Garim.app in ADR-0019's layout from files that
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
-# two models (YuNet and the face landmarks) with their model cards, the
-# licences, the app icon (assets/icon/, see its SOURCES.md), the camera
-# usage description (i18n/<language>/macos.ftl) and the extension's usage
-# description (i18n/en/macos-extension.ftl), both read by usage-string.sh,
-# come from this repository. Builds nothing, signs nothing, runs nothing of
-# what it copies.
+# bundled models (YuNet, the face landmarks and the person segmentation)
+# with their model cards, the licences, the app icon (assets/icon/, see its
+# SOURCES.md), the camera usage description (i18n/<language>/macos.ftl) and
+# the extension's usage description (i18n/en/macos-extension.ftl), both read
+# by usage-string.sh, come from this repository. Builds nothing, signs
+# nothing, runs nothing of what it copies.
 # Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
 # target.
 #
@@ -30,6 +30,10 @@
 set -euo pipefail
 
 repository=$(cd "$(dirname "$0")/../../.." && pwd)
+# The models the bundle carries, by their directory under models/, which is
+# also each one's manifest name (check-bundle.sh holds its own list and
+# checks each place by the manifest).
+bundled_models=(yunet face_landmarks_detector selfie_segmenter_landscape)
 
 usage() {
     [[ -z ${1:-} ]] || echo "bundle-host: $1" >&2
@@ -71,14 +75,15 @@ done
 # The output is removed and rewritten, so its place is fixed by name.
 [[ $(basename "$out") == HostBundle ]] || usage "--out $out must end in /HostBundle"
 
-models=("$repository"/models/yunet/*.onnx)
-[[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
-    { echo "bundle-host: models/yunet must hold exactly one .onnx file" >&2; exit 1; }
-model=${models[0]}
-models=("$repository"/models/face_landmarks_detector/*.onnx)
-[[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
-    { echo "bundle-host: models/face_landmarks_detector must hold exactly one .onnx file" >&2; exit 1; }
-landmark_model=${models[0]}
+# model_files[i] is the one .onnx file of bundled_models[i]. An unmatched
+# glob stays the pattern itself, which is not a file.
+model_files=()
+for name in "${bundled_models[@]}"; do
+    models=("$repository/models/$name"/*.onnx)
+    [[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
+        { echo "bundle-host: models/$name must hold exactly one .onnx file" >&2; exit 1; }
+    model_files+=("${models[0]}")
+done
 icon=$repository/assets/icon/Garim.icns
 [[ -f $icon && -s $icon ]] || { echo "bundle-host: $icon is missing or empty" >&2; exit 1; }
 # The extension's usage text (what System Settings shows where it lists
@@ -90,8 +95,8 @@ extension_text=$("$(dirname "$0")/usage-string.sh" --message extension-usage-des
 
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
-for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model" \
-    "$landmark_model" "$icon" "$repository"/i18n/{en,ko}/macos.ftl "$repository/i18n/en/macos-extension.ftl" \
+for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* \
+    "${model_files[@]}" "$icon" "$repository"/i18n/{en,ko}/macos.ftl "$repository/i18n/en/macos-extension.ftl" \
     ${page:+"$page"}; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
@@ -114,20 +119,20 @@ if [[ -e $app ]]; then
 fi
 contents=$app/Contents
 licenses=$contents/Resources/licenses
-mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/models/yunet" \
-    "$contents/Resources/models/face_landmarks_detector" "$contents/Library/SystemExtensions" \
-    "$licenses/models/yunet" "$licenses/models/face_landmarks_detector" "$licenses/onnxruntime"
+mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Library/SystemExtensions" \
+    "$licenses/onnxruntime"
 
 cp "$plist" "$contents/Info.plist"
 cp "$host" "$contents/MacOS/Garim"
 cp "$runtime_dir/libonnxruntime.dylib" "$contents/Frameworks/libonnxruntime.dylib"
-cp "$model" "$contents/Resources/models/yunet/"
-cp "$landmark_model" "$contents/Resources/models/face_landmarks_detector/"
-cp "$icon" "$contents/Resources/Garim.icns"
-cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"
-for bundled in yunet face_landmarks_detector; do
+for ((i = 0; i < ${#bundled_models[@]}; i++)); do
+    bundled=${bundled_models[i]}
+    mkdir -p "$contents/Resources/models/$bundled" "$licenses/models/$bundled"
+    cp "${model_files[i]}" "$contents/Resources/models/$bundled/"
     cp "$repository/models/$bundled/LICENSE" "$repository/models/$bundled/MODEL_CARD.md" "$licenses/models/$bundled/"
 done
+cp "$icon" "$contents/Resources/Garim.icns"
+cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"
 [[ -z $page ]] || cp "$page" "$licenses/THIRD_PARTY_LICENSES.html"
 [[ -z $source ]] || printf '%s\n' "$source" >"$licenses/SOURCE.txt"
 cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxruntime/"
