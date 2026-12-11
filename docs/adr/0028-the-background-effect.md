@@ -876,6 +876,30 @@ designed. The sentences they correct are left above as accepted.
     sent without the status saying so. The exact row needs a status field
     saying the frame was drawn under the effect with no matte: a change
     to the pipeline, its own slice, not planned for 0.1.0.
+12. **Section 9, how the default pictures ship: compiled in** (decided
+    in the plan of the picker's first slice, #680, 2026-12-12; the
+    coordinator agreed; wording to be reviewed by the maintainer).
+    Neither this ADR nor ADR-0015 said whether the default pictures are
+    compiled into the binary or read from the installation. They are
+    compiled in: they are the program's own content, and so there is no
+    "picture file missing" state; the user's own pictures, a later
+    slice, are files in the configuration directory. Precedents, read at
+    source by the UI lane's research on 2026-12-12 and listed with links
+    in #680 (not opened again by the coordinator): Webcamoid compiles in
+    its bundled masks and default background
+    (`libAvKys/Plugins/FaceDetect/masks.qrc`, tag 9.1.1), Zed its assets
+    in release builds (`crates/assets/src/assets.rs`), Alacritty its
+    icon; OBS compiles in its interface icons (`frontend/forms/obs.qrc`)
+    and ships themes as files so users can replace them; Jitsi and
+    backscrub ship backgrounds as files. They differ along one line: a
+    program's own content is compiled in, content users replace is
+    files. Measured (release, Apple M1, one build each): the binary grew
+    from 19,601,280 to 20,492,704 bytes (891,424 more) for eight more
+    pictures; decoding the stored picture at start takes 20.6 to 25.7 ms
+    for a photograph and 6.1 ms for a drawn scene. Nine pictures are
+    compiled in; `bookshelf.jpg` and `lounge.jpg` stay in the repository
+    and are held out until the maintainer has decided on the legible
+    text each shows.
 
 ## Pros and Cons of the Options
 
