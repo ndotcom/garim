@@ -865,15 +865,117 @@ fn the_window_installs_the_theme_its_parts_carry() {
     }
 }
 
+/// The fill of the first filled rectangle `tree` paints: the window's own,
+/// which `chrome::frame` paints before anything else.
+fn first_filled_rect(tree: &Tree) -> Option<Color32> {
+    let mut found = None;
+    each_shape(tree, &mut |shape| {
+        if let egui::Shape::Rect(rect) = shape
+            && rect.fill != Color32::TRANSPARENT
+            && found.is_none()
+        {
+            found = Some(rect.fill);
+        }
+    });
+    found
+}
+
+/// On macOS the window is opaque: a pass that paints nothing shows the
+/// clear colour, which is the window's own fill in either theme.
 #[test]
-fn the_window_clears_to_transparent() {
-    for system in SYSTEMS {
+fn on_macos_the_window_clears_to_its_own_fill() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let ctx = themed();
+        ctx.set_theme(theme);
+        let mut app = app(System::Macos);
+        let tree = pass_of(&ctx, &mut app);
+        let colour = eframe::App::clear_color(&app, &ctx.global_style().visuals);
+        let basement = tokens::palette(theme).bg_layer_basement.color32();
+        assert_eq!(colour, basement.to_normalized_gamma_f32(), "{theme:?}");
+        assert_eq!(colour[3], 1.0, "{theme:?}");
+        let fill = first_filled_rect(&tree).expect("the window's fill");
+        assert_eq!(colour, fill.to_normalized_gamma_f32(), "{theme:?}");
+    }
+    // The theme left to follow the system, which reports dark.
+    let ctx = themed();
+    let input = RawInput {
+        system_theme: Some(egui::Theme::Dark),
+        ..RawInput::default()
+    };
+    let mut output = ctx.run_ui(input, |_| {});
+    output.textures_delta.clear();
+    let app = app(System::Macos);
+    let colour = eframe::App::clear_color(&app, &ctx.global_style().visuals);
+    let dark = tokens::DARK.bg_layer_basement.color32();
+    assert_eq!(colour, dark.to_normalized_gamma_f32());
+}
+
+/// On Windows and Linux the window is transparent outside its rounded
+/// fill, and a pass that paints nothing shows nothing.
+#[test]
+fn on_windows_and_linux_the_window_clears_to_transparent() {
+    for system in [System::Windows, System::Linux] {
         let app = app(system);
         for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
             let colour = eframe::App::clear_color(&app, &visuals);
             assert_eq!(colour, [0.0; 4], "{system:?}");
         }
     }
+}
+
+/// A full pass with the window shown and focused, and a close request
+/// when `close`; the shapes it painted.
+fn full_shapes(ctx: &egui::Context, app: &mut App, close: bool) -> Vec<egui::epaint::ClippedShape> {
+    let input = input_focused(Some(true), close, Some(true), Vec::new());
+    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, Instant::now()));
+    output.textures_delta.clear();
+    output.shapes
+}
+
+/// A hidden window's pass and a launching window's pass paint nothing, so
+/// what they show is the clear colour alone. This pins what the clear
+/// colour relies on.
+#[test]
+fn a_hidden_or_launching_window_paints_nothing() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut hidden = app(system);
+        hidden.hidden = true;
+        let tree = pass_of(&ctx, &mut hidden);
+        assert_eq!(tree.shapes.len(), 0, "hidden {system:?}");
+        let mut rig = restarting_on(
+            themed(),
+            app(system),
+            DriverSetup::ApprovedNotVisible,
+            false,
+        );
+        rig.app.attempt = Attempt::Launching;
+        rig.app.launch_deadline = Some(rig.at(60_000));
+        let tree = rig.drawn_tree(0);
+        assert_eq!(tree.shapes.len(), 0, "launching {system:?}");
+    }
+}
+
+/// The pass that hides the window, by a close to the tray or by the
+/// restart rule, paints nothing: on macOS it shows the window's fill, not
+/// black. This pins what the clear colour relies on.
+#[test]
+fn the_pass_that_hides_paints_nothing_over_the_clear_colour() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    // Without a tray a close quits, and that pass is drawn.
+    tray_on(&mut app);
+    assert!(
+        !full_shapes(&ctx, &mut app, false).is_empty(),
+        "the main view"
+    );
+    let shapes = full_shapes(&ctx, &mut app, true);
+    assert!(app.hidden, "the close hid the window");
+    assert_eq!(shapes.len(), 0, "the close's pass");
+    let mut rig = restarting();
+    let tree = rig.drawn_tree(0);
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert_eq!(tree.shapes.len(), 0, "the restart's pass");
 }
 
 #[test]
