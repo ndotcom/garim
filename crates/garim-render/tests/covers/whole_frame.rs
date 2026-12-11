@@ -21,7 +21,7 @@ const SOLID: PolicyOutput =
 fn drawn(picture: &CoverPicture, size: FrameSize) -> FrameBuffer {
     let camera = uniform(size, [0x11, 0x22, 0x33, 0x44]);
     let artwork = artwork_with_picture(picture, size);
-    let mut cover = cover_with(size, settings(garim_core::CoverStyle::WholeFace), artwork);
+    let mut cover = cover_with(size, settings(garim_core::CoverStyle::Mosaic), artwork);
     draw(&mut cover, &camera, IMAGE, &[])
 }
 
@@ -90,7 +90,7 @@ fn a_fitted_picture_of_another_size_is_not_drawn() {
     let artwork = artwork_with_picture(&picture, size(16, 9));
     let mut cover = cover_with(
         camera.size(),
-        settings(garim_core::CoverStyle::WholeFace),
+        settings(garim_core::CoverStyle::Mosaic),
         artwork,
     );
     let out = draw(&mut cover, &camera, IMAGE, &[]);

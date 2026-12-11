@@ -541,6 +541,8 @@ fn a_frozen_frame_is_published_as_the_freeze() {
 /// chosen) rebuilds the cover, which keeps nothing: the next frame is the
 /// solid cover in the new colour, published as the solid cover. The next
 /// covered frame with every face detected is kept, and the freeze holds it.
+/// The new colour reaching the cover is the solid frame's assertion; the
+/// covered frame under 모자이크 shows no colour.
 #[test]
 fn a_render_setting_changed_while_frozen_sends_solid() {
     let mut harness = freeze_loop_finding(|n| matches!(n, 1 | 2 | 6));
@@ -567,7 +569,7 @@ fn a_render_setting_changed_while_frozen_sends_solid() {
 
     let covered = harness.send(6, 766);
     assert_eq!(covered.policy, PolicyOutput::Covered);
-    assert!(filled(&covered, face_a(), OTHER_COLOUR));
+    assert_eq!(bare_pixels(&covered, 6, face_a()), 0);
     assert_eq!(harness.send(7, 800).policy, PolicyOutput::Holding);
     let sent = harness.send(8, 1400);
     assert_eq!((sent.policy, sent.fallback), (FREEZE, None));

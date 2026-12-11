@@ -2813,7 +2813,7 @@ fn the_file_is_written_once_the_choice_has_stood_for_500_ms() {
     let changes = [
         (0, CoverStyle::Mosaic),
         (200, CoverStyle::Emoji),
-        (400, CoverStyle::WholeFace),
+        (400, CoverStyle::Mask),
         (600, CoverStyle::Mosaic),
         (800, CoverStyle::Emoji),
     ];

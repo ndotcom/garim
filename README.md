@@ -3,28 +3,37 @@
 > 단체 화상회의·온라인 강의에서 얼굴을 드러내고 싶지 않은 사람을 위한 무료 오픈소스 캠 필터.
 > A free, open-source webcam filter that covers your face for people who do not want to show it bare in group video calls and online lectures.
 
-**Status: research and planning.** No code yet. The research that drives every decision lives in this repository:
+**Status: in development; no release yet.** Garim builds and runs from source on macOS (Apple silicon), and signed test builds have been rehearsed there. The first release, 0.1.0, is for macOS. Windows follows it: its code and checks are in this repository. Linux work is paused; its code stays and keeps building.
+
+## What it does today
+
+- Finds the faces in the camera picture and covers each of them, in one of three styles: a health mask (the eyes stay visible), a mosaic, or an emoji. Every detected face is covered; there is no "only my face" mode.
+- Keeps the cover on when a face is partly hidden, turned away or briefly lost. When a person is there but no face can be found, the user's setting decides what is sent: a strong blur (the default), a solid frame or a picture, the last covered frame held still, or the picture as is. An error never shows the uncovered picture.
+- Publishes the result as a virtual camera, Garim Camera, that Zoom, Meet, Teams and browsers can select.
+- Sits in the menu bar, works only while an app reads the camera or its own window is open, and sleeps afterwards.
+- No face recognition, no telemetry, nothing stored: it finds where a face is, never whose it is, and frames never leave the machine.
+
+Garim covers faces for how its user looks in front of others. It is not an anonymity tool.
+
+## Being built for 0.1.0
+
+- A background effect: blur, or a picture behind the person.
+- A second mask shape.
+- Updates on macOS: Garim checks GitHub Releases, verifies the signed release data and the new app's code signature, and installs by itself. This is the only time it uses the network, and it can be switched off.
+
+## How it is made
+
+A Rust host (capture, detection with ONNX Runtime through `ort`, tracking, the cover policy, rendering, the menu-bar app) with native virtual-camera drivers: a Swift Core Media I/O camera extension on macOS and a C++ DirectShow filter on Windows.
 
 | Path | What it is |
 | --- | --- |
-| `reports/가림 캠 필터 공개코드 조사.md` | Consolidated research report (Korean): public models, crates, drivers, licenses, legal notes, architecture, roadmap |
-| `reports/garim-research.html` | Visual summary of the report |
-| `research_notes/` | Nine per-topic research notes with inline sources |
-| `docs/adr/` | Architecture Decision Records (GPL-3.0-or-later, Rust core + native drivers, direct distribution) |
-| `CLAUDE.md`, `.claude/` | Agent instructions, rules, skills, hooks for Claude Code |
-
-## What Garim will do
-
-- Detect the face and cover it with a 3D-shaded solid mask (white, beige, pink, blue, sky blue, black) or a blur, matched to the scene's lighting and colour tone.
-- Remove or replace the background.
-- Keep the cover on when the face is partially hidden, turned away or briefly lost. When the face cannot be found at all, the user chooses what is sent: strong blur (default), a solid frame or a chosen image, or the picture as is.
-- Publish the result as a virtual camera that Zoom, Meet, Teams, Webex, Discord and browsers can select, on Windows, macOS and Linux.
-- Wake only while an app reads the virtual camera, and sleep afterwards.
-- Update itself from GitHub Releases, opt-in and signature-verified. No telemetry, no network otherwise, no face recognition.
-
-## Planned stack
-
-Rust host (capture, inference with `ort`, tracking, cover policy, rendering, tray UI) with native virtual-camera drivers: a Swift Core Media I/O camera extension on macOS, a C++ DirectShow filter plus a Media Foundation virtual camera on Windows, and v4l2loopback/PipeWire on Linux.
+| `crates/` | The Rust workspace |
+| `platform/` | The macOS camera extension and release scripts, the Windows filter and installer, the Linux helper |
+| `models/` | Bundled model files, each with its licence and model card |
+| `docs/adr/` | Architecture Decision Records |
+| `docs/roadmap.md` | What was done and what is next |
+| `reports/`, `research_notes/` | The research behind the decisions |
+| `CLAUDE.md`, `.claude/` | Instructions and rules for the coding agents that build Garim |
 
 ## License
 

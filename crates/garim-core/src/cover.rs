@@ -28,15 +28,13 @@ pub enum CoverMargin {
     VeryGenerous,
 }
 
-/// What the user chose to cover a face with (가리는 방식): 마스크, 얼굴 전체,
-/// 모자이크, 이모지. There is deliberately no default and no parameter here;
+/// What the user chose to cover a face with (가리는 방식): 마스크, 모자이크,
+/// 이모지. There is deliberately no default and no parameter here;
 /// tracks A3 and A4 decide both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CoverStyle {
     /// A shaded mask over the face (마스크).
     Mask,
-    /// The whole face area drawn over (얼굴 전체).
-    WholeFace,
     /// A coarse mosaic over the face (모자이크).
     Mosaic,
     /// An emoji over the face (이모지).
