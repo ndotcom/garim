@@ -8,6 +8,7 @@
 )]
 
 mod artwork;
+mod background;
 mod common;
 mod failure_modes;
 mod fills;

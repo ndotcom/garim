@@ -16,6 +16,7 @@ use thiserror as _;
 
 mod artwork;
 mod blur;
+mod composite;
 mod dental_mask;
 mod frame_cover;
 #[cfg(feature = "test-hooks")]
@@ -33,5 +34,5 @@ mod whole_frame;
 pub use artwork::{Artwork, CoverArtwork};
 pub use frame_cover::FrameCover;
 pub use mask_geometry::{MaskShape, MaskTestPoints};
-pub use settings::{Bgr, EmojiChoice, MASK_WHITE, MosaicSize, RenderSettings};
+pub use settings::{BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MosaicSize, RenderSettings};
 pub use whole_frame::{CoverPicture, FittedPicture};
