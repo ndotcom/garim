@@ -876,7 +876,7 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
-**Five points of the app side, settled on 2026-12-12** (found by the UI
+**Six points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
 
 - Section 7 lists "writable by the user" as a condition, and About tells
@@ -897,6 +897,15 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   user asks. Sparkle with automatic downloads off and Firefox with
   `app.update.auto` false both fetch nothing before the user's action
   (`SPUUIBasedUpdateDriver.m:268-277`; `UpdateService.sys.mjs:4048-4056`).
+- The update file's name (section 3 (a) says it "must match
+  `[A-Za-z0-9._-]+`"): it must also END IN `.zip`, lower case: every
+  character in `[A-Za-z0-9._-]` and the suffix, in the app's reader and
+  in `scripts/update-manifest.sh` alike. The file is downloaded under
+  its signed name into the update directory, beside that directory's own
+  `new/`, `old/` and `refused/`; a signed name equal to one of them, or
+  `.` or `..`, would break the unpack and the sweep, and with the suffix
+  none can be signed. A bare `.zip` passes both, only so that the two say
+  the same; the workflow names the file itself.
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed
