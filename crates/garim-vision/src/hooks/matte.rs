@@ -1,229 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A person-matte runner for measuring, not the feature: it measures what a
-//! person matte costs in the real pipeline (`garim-app`'s `replay_measure`
-//! example). It is shaped for one model only, one RGB input of 256 x 144
-//! and one channel of weights out; it is not a general tensor runner. The
-//! matte lives in caller buffers only and is never logged, written or
-//! compared.
+//! The product's segmenter ([`crate::Segmenter`]) under the names the
+//! measuring tool (`garim-app`'s `replay_measure` example) was written
+//! against, with load failures as a `StageError` as that tool expects.
 
-use garim_core::{Frame, PixelFormat, Recovery, Stage, StageError};
-use ort::memory::Allocator;
-use ort::session::{HasSelectedOutputs, OutputSelector, RunOptions, Session};
-use ort::value::{Outlet, Tensor, TensorElementType};
+use garim_core::{Recovery, Stage, StageError};
 
-use crate::landmarks::sample;
-use crate::runtime::{OnnxRuntime, load_session};
+pub use crate::segment::{
+    SEGMENT_HEIGHT as MATTE_HEIGHT, SEGMENT_INPUT_LEN as MATTE_INPUT_LEN, SEGMENT_LEN as MATTE_LEN,
+    SEGMENT_WIDTH as MATTE_WIDTH, segmenter_input as matte_input,
+};
 
-/// The matte's width, in model pixels.
-pub const MATTE_WIDTH: usize = 256;
-/// The matte's height, in model pixels.
-pub const MATTE_HEIGHT: usize = 144;
-/// The number of weights [`MatteRunner::run`] writes, one per model pixel,
-/// row by row.
-pub const MATTE_LEN: usize = MATTE_WIDTH * MATTE_HEIGHT;
-/// The number of `f32`s [`matte_input`] writes: R, G, B in [0, 1] per model
-/// pixel, row by row (NHWC).
-pub const MATTE_INPUT_LEN: usize = 3 * MATTE_LEN;
+use crate::Segmenter;
+use crate::runtime::OnnxRuntime;
 
-const INPUT: &str = "input_1";
-const OUTPUT: &str = "segment_back";
-
-/// Fills `input` from the BGRA `frame` for the matte model: model pixel
-/// (i, j) is the bilinear sample of the frame at x = i W / 256,
-/// y = j H / 144 (the frame stretched onto the input, corners on corners,
-/// as MediaPipe's selfie-segmentation graph feeds it with
-/// `keep_aspect_ratio: false`), each channel rounded to 8 bits and scaled
-/// to [0, 1], with the landmark crop's sampler. Allocates nothing.
-///
-/// False when `input` is not [`MATTE_INPUT_LEN`] long or a row of the frame
-/// cannot be read; `input` then holds no usable picture.
-pub fn matte_input(frame: &Frame<'_>, input: &mut [f32]) -> bool {
-    match frame.format() {
-        PixelFormat::Bgra8 => {}
-    }
-    if input.len() != MATTE_INPUT_LEN {
-        return false;
-    }
-    let size = frame.size();
-    let (width, height) = (size.width() as f32, size.height() as f32);
-    for (j, row) in input
-        .as_chunks_mut::<{ 3 * MATTE_WIDTH }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let y = j as f32 * height / MATTE_HEIGHT as f32;
-        for (i, rgb) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            match sample(frame, [i as f32 * width / MATTE_WIDTH as f32, y]) {
-                Ok(value) => *rgb = value,
-                Err(_) => return false,
-            }
-        }
-    }
-    true
-}
-
-/// The person-matte model. Owned by one thread; every run takes `&mut self`,
-/// as ONNX Runtime's run is not safe to call concurrently.
-pub struct MatteRunner {
-    session: Session,
-    /// The one output, pre-allocated once and overwritten by every run.
-    run_options: RunOptions<HasSelectedOutputs>,
-    /// The input, [1, 144, 256, 3], overwritten by every run.
-    input: Tensor<f32>,
-    /// Set when the run options could not be reset after a failed run;
-    /// every later run fails with `Restart`.
-    broken: bool,
-    /// Treat the next reset of the run options as failed.
-    fail_next_reset: bool,
-    /// Called with `true` just before the run and `false` just after it.
-    around_run: Option<fn(bool)>,
-}
+/// [`Segmenter`] for the measuring tool.
+pub struct MatteRunner(Segmenter);
 
 impl MatteRunner {
-    /// Loads the model from `model`, the model file's bytes, into a session
-    /// of `runtime`, checks that it has exactly one input `input_1` (f32,
-    /// `[n, 144, 256, 3]`) and one output `segment_back` (f32,
-    /// `[n, 144, 256, 1]`) with `n` dynamic or 1, and allocates every buffer
-    /// a run uses. The session runs on the calling thread.
+    /// [`Segmenter::new`].
     ///
     /// # Errors
     ///
-    /// `StageError { Segment, Fatal }` when ONNX Runtime refuses the bytes,
-    /// the model has other inputs or outputs, or a buffer cannot be made.
-    /// The error does not say which.
+    /// `StageError { Segment, Fatal }` for every [`Segmenter::new`] error;
+    /// it does not say which.
     pub fn new(runtime: &OnnxRuntime, model: &[u8]) -> Result<MatteRunner, StageError> {
-        let fatal = |_| segment_error(Recovery::Fatal);
-        let session = load_session(runtime, model).map_err(fatal)?;
-        if !check_model(&session) {
-            return Err(segment_error(Recovery::Fatal));
-        }
-        let (input, run_options) = buffers().map_err(fatal)?;
-        Ok(MatteRunner {
-            session,
-            run_options,
-            input,
-            broken: false,
-            fail_next_reset: false,
-            around_run: None,
-        })
+        Segmenter::new(runtime, model)
+            .map(MatteRunner)
+            .map_err(|_| StageError {
+                stage: Stage::Segment,
+                recovery: Recovery::Fatal,
+            })
     }
 
-    /// Runs the model once on `input` ([`MATTE_INPUT_LEN`] values, as
-    /// [`matte_input`] writes them) and writes its [`MATTE_LEN`] weights
-    /// into `matte`. Allocates nothing outside `ort`'s run (ADR-0007).
+    /// [`Segmenter::run`].
     ///
     /// # Errors
     ///
-    /// Always `stage: Segment`; `matte` is then left as it was:
-    /// - `Retry` when `input` or `matte` has another length, the run fails or
-    ///   is terminated, the output is missing or of another length, or a
-    ///   weight is not finite;
-    /// - `Restart` once the run options could not be reset after a failed
-    ///   run, and on every run after that: build a new runner.
+    /// As [`Segmenter::run`].
     pub fn run(&mut self, input: &[f32], matte: &mut [f32]) -> Result<(), StageError> {
-        let retry = segment_error(Recovery::Retry);
-        if self.broken {
-            return Err(segment_error(Recovery::Restart));
-        }
-        if input.len() != MATTE_INPUT_LEN || matte.len() != MATTE_LEN {
-            return Err(retry);
-        }
-        let tensor = self
-            .input
-            .try_extract_tensor_mut::<f32>()
-            .map_err(|_| retry)?
-            .1;
-        if tensor.len() != input.len() {
-            return Err(retry);
-        }
-        tensor.copy_from_slice(input);
-        self.around_run.iter().for_each(|hook| hook(true));
-        let run = self
-            .session
-            .run_with_options(ort::inputs![&self.input], &self.run_options);
-        self.around_run.iter().for_each(|hook| hook(false));
-        let outputs = match run {
-            Ok(outputs) => outputs,
-            Err(_) => {
-                // Fields, not a `&mut self` method: `run` still borrows the
-                // session.
-                let refused = std::mem::take(&mut self.fail_next_reset);
-                if refused || self.run_options.unterminate().is_err() {
-                    self.broken = true;
-                    return Err(segment_error(Recovery::Restart));
-                }
-                return Err(retry);
-            }
-        };
-        let weights = outputs
-            .get(OUTPUT)
-            .and_then(|value| value.try_extract_tensor::<f32>().ok())
-            .map(|(_, values)| values)
-            .filter(|values| values.len() == MATTE_LEN && values.iter().all(|w| w.is_finite()))
-            .ok_or(retry)?;
-        matte.copy_from_slice(weights);
-        Ok(())
+        self.0.run(input, matte)
     }
-
-    /// Makes the next run fail as a terminated run does, for the run-error
-    /// tests. The flag is cleared by that failed run.
-    ///
-    /// # Errors
-    ///
-    /// When ONNX Runtime cannot set the flag.
-    pub fn terminate_next_run(&self) -> Result<(), ort::Error> {
-        self.run_options.terminate()
-    }
-
-    /// Makes the next reset of the run options, after a failed run, fail as
-    /// if ONNX Runtime refused it, for the broken-runner test.
-    pub fn fail_next_reset(&mut self) {
-        self.fail_next_reset = true;
-    }
-
-    /// Calls `hook(true)` just before every run and `hook(false)` just after
-    /// it returns, so the allocation test can count the run apart from the
-    /// code around it.
-    pub fn set_around_run(&mut self, hook: fn(bool)) {
-        self.around_run = Some(hook);
-    }
-}
-
-fn segment_error(recovery: Recovery) -> StageError {
-    StageError {
-        stage: Stage::Segment,
-        recovery,
-    }
-}
-
-/// The input tensor and the run options with the output pre-allocated.
-fn buffers() -> Result<(Tensor<f32>, RunOptions<HasSelectedOutputs>), ort::Error> {
-    let input = Tensor::from_array((
-        [1_usize, MATTE_HEIGHT, MATTE_WIDTH, 3],
-        vec![0.0_f32; MATTE_INPUT_LEN],
-    ))?;
-    let selector = OutputSelector::default().preallocate(
-        OUTPUT,
-        Tensor::<f32>::new(
-            &Allocator::default(),
-            [1_usize, MATTE_HEIGHT, MATTE_WIDTH, 1],
-        )?,
-    );
-    Ok((input, RunOptions::new()?.with_outputs(selector)))
-}
-
-/// Whether the session declares exactly the matte model's one input and one
-/// output, with the batch dynamic (-1) or 1.
-fn check_model(session: &Session) -> bool {
-    let (height, width) = (MATTE_HEIGHT as i64, MATTE_WIDTH as i64);
-    let declares = |outlets: &[Outlet], name: &str, channels: i64| {
-        let [outlet] = outlets else { return false };
-        let dtype = outlet.dtype();
-        let shape = dtype.tensor_shape().map(|s| &**s);
-        outlet.name() == name
-            && dtype.tensor_type() == Some(TensorElementType::Float32)
-            && matches!(shape, Some([-1 | 1, dims @ ..]) if dims == [height, width, channels])
-    };
-    declares(session.inputs(), INPUT, 3) && declares(session.outputs(), OUTPUT, 1)
 }

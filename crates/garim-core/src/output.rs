@@ -28,6 +28,7 @@ use std::ops::Range;
 use crate::cover::{CoverPlan, CoverRegion, RegionDraw, Slot, StandRequest};
 use crate::error::{Recovery, Stage, StageError};
 use crate::frame::{Frame, FrameMut};
+use crate::matte::Matte;
 use crate::pose::FacePose;
 use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput, WholeFrameFill};
 
@@ -116,6 +117,9 @@ pub(crate) fn ranges_overlap(a: Range<usize>, b: Range<usize>) -> bool {
 pub struct CoverInput<'a> {
     pub(crate) frame: Frame<'a>,
     pub(crate) plan: &'a CoverPlan,
+    /// The person matte offered with this frame, unfiltered;
+    /// [`CoverInput::matte`] gives it only within the bound.
+    matte: Option<&'a Matte>,
     /// What the cover reported, set by [`CoverInput::drew_solid_instead`],
     /// [`CoverInput::stood`] and [`CoverInput::blurred_instead_of_mask`]. A `Cell` makes the input `!Sync`; it lives
     /// on the output thread for one `cover` call.
@@ -161,11 +165,24 @@ enum Reported {
 }
 
 impl<'a> CoverInput<'a> {
-    /// The input for one `cover` call, with nothing reported yet.
+    /// The input for one `cover` call, with nothing reported yet and no
+    /// matte offered.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new(frame: Frame<'a>, plan: &'a CoverPlan) -> CoverInput<'a> {
+        CoverInput::with_matte(frame, plan, None)
+    }
+
+    /// The input for one `cover` call, with nothing reported yet, offering
+    /// `matte` with the frame.
+    pub(crate) fn with_matte(
+        frame: Frame<'a>,
+        plan: &'a CoverPlan,
+        matte: Option<&'a Matte>,
+    ) -> CoverInput<'a> {
         CoverInput {
             frame,
             plan,
+            matte,
             reported: Cell::new(Reported::Nothing),
         }
     }
@@ -231,6 +248,18 @@ impl<'a> CoverInput<'a> {
     pub fn mask_pose(&self, slot: Slot) -> Option<FacePose> {
         let this_frame = self.plan.stamp() == Some(self.frame.stamp());
         self.plan.mask_pose(slot).filter(|_| this_frame)
+    }
+
+    /// The person matte to composite this frame under (ADR-0028): `Some`
+    /// only when one was offered and [`Matte::usable_for`] this very frame
+    /// (stamped, of its capture generation, run on it or on one at most
+    /// [`MATTE_AGE_BOUND`](crate::MATTE_AGE_BOUND) frames earlier). The
+    /// bound is checked here, where the frame is, so no caller can use an
+    /// older outline. Its size is not checked: the cover checks it against
+    /// what it scales.
+    pub fn matte(&self) -> Option<&'a Matte> {
+        let frame = self.frame.stamp();
+        self.matte.filter(|matte| matte.usable_for(frame))
     }
 
     /// The plan's request for the standing picture, if it carries one
@@ -449,6 +478,23 @@ pub fn compose<'a>(
     cover: &mut dyn Cover,
     out: OutputLoan<'a>,
 ) -> OutputFrame<'a> {
+    compose_with_matte(input, plan, None, config, cover, out)
+}
+
+/// As [`compose`], offering the cover `matte`, the newest person matte the
+/// caller holds (ADR-0028). The cover gets it through
+/// [`CoverInput::matte`] only when it is usable for `input`; an unusable
+/// or absent matte is the same to the cover as none. Every refusal and
+/// fallback is [`compose`]'s; a matte never makes a frame neutral or
+/// lets one through.
+pub fn compose_with_matte<'a>(
+    input: Frame<'_>,
+    plan: &CoverPlan,
+    matte: Option<&Matte>,
+    config: &PolicyConfig,
+    cover: &mut dyn Cover,
+    out: OutputLoan<'a>,
+) -> OutputFrame<'a> {
     let out = out.frame;
     if let Some(reason) = refusal(&input, plan, config, &out) {
         return sealed::from_filled(
@@ -459,7 +505,7 @@ pub fn compose<'a>(
         );
     }
     let mut filled = out.into_neutral();
-    let cover_input = CoverInput::new(input, plan);
+    let cover_input = CoverInput::with_matte(input, plan, matte);
     let drawn = filled.cover_with(|out| {
         cover.cover(&cover_input, out)?;
         policy_drawn(plan, cover_input.drawn()?)
@@ -1754,5 +1800,112 @@ mod tests {
         // fields it would print hide their own coordinates.
         assert_eq!(format!("{point:?}"), "LandmarkPoint(..)");
         assert_eq!(format!("{landmarks:?}"), "FaceLandmarks { .. }");
+    }
+
+    /// Records whether the cover was given a matte, and writes the marker.
+    #[derive(Default)]
+    struct SeesMatte {
+        saw: Option<bool>,
+    }
+
+    impl Cover for SeesMatte {
+        fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+            self.saw = Some(input.matte().is_some());
+            FakeCover::marker().cover(input, out)
+        }
+    }
+
+    /// A matte run on frame `sequence` of the test generation.
+    fn matte_run_on(input: &FrameBuffer, sequence: u64) -> crate::matte::Matte {
+        let mut matte = crate::matte::Matte::new(4, 3).unwrap();
+        matte.alpha_mut().fill(255);
+        matte.commit(
+            input
+                .frame(generation(), sequence, at(sequence * 33))
+                .stamp(),
+        );
+        matte
+    }
+
+    /// Whether a cover drawing frame `frame_sequence` through
+    /// `compose_with_matte` is given the matte run on `matte_sequence`.
+    fn cover_sees_matte(matte_sequence: u64, frame_sequence: u64) -> bool {
+        let mut f = Fixture::new();
+        let matte = matte_run_on(&f.input, matte_sequence);
+        let frame = f
+            .input
+            .frame(generation(), frame_sequence, at(frame_sequence * 33));
+        let plan = plan_for(&frame, PolicyOutput::Covered);
+        let mut cover = SeesMatte::default();
+        let slot = lend(&mut f.slot);
+        compose_with_matte(frame, &plan, Some(&matte), &config(), &mut cover, slot);
+        cover.saw.unwrap()
+    }
+
+    #[test]
+    fn cover_input_gives_the_matte_only_within_the_bound() {
+        assert!(cover_sees_matte(5, 5), "this frame's matte");
+        assert!(
+            cover_sees_matte(5, 5 + crate::MATTE_AGE_BOUND),
+            "within the bound"
+        );
+        assert!(
+            !cover_sees_matte(5, 6 + crate::MATTE_AGE_BOUND),
+            "past the bound"
+        );
+        assert!(!cover_sees_matte(6, 5), "from a later frame");
+        let mut f = Fixture::new();
+        let matte = matte_run_on(&f.input, 0);
+        let other = f.input.frame(fixed_generation(9), 0, at(0));
+        let plan = plan_for(&other, PolicyOutput::Covered);
+        let input = CoverInput::with_matte(other, &plan, Some(&matte));
+        assert!(input.matte().is_none(), "another generation");
+        let frame = f.input.frame(generation(), 0, at(0));
+        assert!(
+            CoverInput::new(frame, &plan).matte().is_none(),
+            "none offered"
+        );
+        let mut cover = SeesMatte::default();
+        compose(
+            frame,
+            &plan_for(&frame, PolicyOutput::Covered),
+            &config(),
+            &mut cover,
+            lend(&mut f.slot),
+        );
+        assert_eq!(cover.saw, Some(false), "compose offers none");
+    }
+
+    #[test]
+    fn compose_without_a_matte_is_unchanged() {
+        let policies = [
+            PolicyOutput::Covered,
+            PolicyOutput::Neutral,
+            PolicyOutput::NoPerson,
+        ];
+        for policy in policies {
+            let mut f = Fixture::new();
+            let frame = f.input.frame(generation(), 0, at(0));
+            let plan = plan_for(&frame, policy);
+            let plain = compose(
+                frame,
+                &plan,
+                &config(),
+                &mut FakeCover::marker(),
+                lend(&mut f.slot),
+            );
+            let plain = (plain.plane().0.to_vec(), plain.policy(), plain.fallback());
+            let mut slot = picture(frame_size());
+            let with = compose_with_matte(
+                frame,
+                &plan,
+                None,
+                &config(),
+                &mut FakeCover::marker(),
+                lend(&mut slot),
+            );
+            let with = (with.plane().0.to_vec(), with.policy(), with.fallback());
+            assert_eq!(plain, with, "{policy:?}");
+        }
     }
 }

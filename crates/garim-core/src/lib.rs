@@ -13,6 +13,7 @@ mod cover;
 mod error;
 mod frame;
 mod geometry;
+mod matte;
 mod one_euro;
 mod output;
 mod policy;
@@ -30,9 +31,11 @@ pub use frame::{
     FrameSize, FrameStamp, PixelFormat,
 };
 pub use geometry::{PixelPoint, PixelRect};
+pub use matte::{MATTE_AGE_BOUND, Matte};
 pub use one_euro::OneEuro;
 pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
+    compose_with_matte,
 };
 pub use policy::{CoverPolicy, LandmarkTarget, MaskReadiness, Observed, PolicyInput};
 pub use pose::{

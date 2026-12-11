@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The matte runner of `garim_vision::hooks` against the ONNX Runtime library
-//! CI fetches (`GARIM_ONNXRUNTIME_TEST_LIBRARY`), with a synthetic model of
-//! the person matte's names and shapes that returns its input's red channel.
+//! The background effect's segmenter (`garim_vision::Segmenter`, and the
+//! measuring tool's names for it in `garim_vision::hooks`) against the ONNX
+//! Runtime library CI fetches (`GARIM_ONNXRUNTIME_TEST_LIBRARY`), with a
+//! synthetic model of the segmentation model's names and shapes that
+//! returns its input's red channel. The real model is not used here.
 //!
 //! This binary also counts allocations (the test-only exception in
 //! `rust.md`), in the manner of `tests/alloc.rs`: the fixture's bytes live
-//! only here, so the allocation test of the matte hook lives beside them.
+//! only here, so the allocation test of the segmenter lives beside them.
 
 #![expect(
     clippy::unwrap_used,
@@ -23,8 +25,14 @@ use std::cell::Cell;
 
 use common::{frame_at, library_path, model_bytes, uniform};
 use garim_core::{Recovery, Stage, StageError};
-use garim_vision::hooks::{MATTE_INPUT_LEN, MATTE_LEN, MatteRunner, matte_input};
-use garim_vision::runtime::onnx_runtime;
+use garim_vision::hooks::{
+    MATTE_HEIGHT, MATTE_INPUT_LEN, MATTE_LEN, MATTE_WIDTH, MatteRunner, matte_input,
+};
+use garim_vision::runtime::{OnnxRuntime, onnx_runtime};
+use garim_vision::{
+    SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_WIDTH, Segmenter, SegmenterLoadError,
+    segmenter_input,
+};
 
 /// A synthetic model with exactly the person matte's input and output:
 /// `input_1` f32 `[1, 144, 256, 3]` and `segment_back` f32
@@ -69,11 +77,15 @@ const MATTE_FIXTURE: [u8; 182] = [
     0x42, 0x04, 0x0a, 0x00, 0x10, 0x12,
 ];
 
-fn load(model: &[u8]) -> Result<MatteRunner, StageError> {
-    MatteRunner::new(onnx_runtime(&library_path()).unwrap(), model)
+fn runtime() -> &'static OnnxRuntime {
+    onnx_runtime(&library_path()).unwrap()
 }
 
-fn runner() -> MatteRunner {
+fn load(model: &[u8]) -> Result<Segmenter, SegmenterLoadError> {
+    Segmenter::new(runtime(), model)
+}
+
+fn segmenter() -> Segmenter {
     load(&MATTE_FIXTURE).unwrap()
 }
 
@@ -87,61 +99,76 @@ fn segment_error(recovery: Recovery) -> StageError {
 /// An input whose value k is a distinct number in [0, 1]: the red channel of
 /// pixel p is value 3 p.
 fn ramp() -> Vec<f32> {
-    (0..MATTE_INPUT_LEN)
+    (0..SEGMENT_INPUT_LEN)
         .map(|k| (k % 1000) as f32 / 1000.0)
         .collect()
 }
 
+/// A probability no run of the fixture writes: proof that a failed run left
+/// the caller's buffer as it was.
+const UNTOUCHED: f32 = -7.0;
+
 #[test]
 fn the_fixture_model_returns_the_red_channel_of_the_input() {
     let input = ramp();
-    let mut matte = vec![-1.0; MATTE_LEN];
-    runner().run(&input, &mut matte).unwrap();
+    let mut probabilities = vec![-1.0; SEGMENT_LEN];
+    segmenter().run(&input, &mut probabilities).unwrap();
     let red: Vec<f32> = input.iter().step_by(3).copied().collect();
-    assert_eq!(matte, red);
+    assert_eq!(probabilities, red);
 }
 
 #[test]
-fn a_model_with_other_inputs_and_outputs_is_refused_at_load() {
+fn segmenter_refuses_a_model_of_another_shape() {
     let refused = load(&model_bytes()).err();
-    assert_eq!(refused, Some(segment_error(Recovery::Fatal)));
+    assert!(
+        matches!(refused, Some(SegmenterLoadError::UnexpectedModel)),
+        "{refused:?}"
+    );
 }
 
 #[test]
 fn a_corrupt_model_is_refused_at_load() {
     for bytes in [&MATTE_FIXTURE[..100], b"not a model".as_slice(), &[]] {
-        assert_eq!(
-            load(bytes).err(),
-            Some(segment_error(Recovery::Fatal)),
-            "{} bytes",
+        let refused = load(bytes).err();
+        assert!(
+            matches!(refused, Some(SegmenterLoadError::Session(_))),
+            "{} bytes: {refused:?}",
             bytes.len()
         );
     }
 }
 
 #[test]
-fn a_terminated_run_is_an_err() {
-    let mut runner = runner();
-    let (input, mut matte) = (ramp(), vec![0.0; MATTE_LEN]);
-    runner.terminate_next_run().unwrap();
+fn segmenter_run_error_leaves_the_output_and_is_retry() {
+    let mut segmenter = segmenter();
+    let input = ramp();
+    let mut probabilities = vec![UNTOUCHED; SEGMENT_LEN];
+    segmenter.terminate_next_run().unwrap();
     assert_eq!(
-        runner.run(&input, &mut matte),
+        segmenter.run(&input, &mut probabilities),
         Err(segment_error(Recovery::Retry))
     );
-    // The flag is cleared by the failed run: the next one succeeds.
-    assert_eq!(runner.run(&input, &mut matte), Ok(()));
+    assert!(probabilities.iter().all(|&p| p == UNTOUCHED), "terminated");
+    // The model copies the red channel, so a NaN fed in comes out.
+    let mut not_finite = input.clone();
+    not_finite[3 * 1000] = f32::NAN;
+    assert_eq!(
+        segmenter.run(&not_finite, &mut probabilities),
+        Err(segment_error(Recovery::Retry))
+    );
+    assert!(probabilities.iter().all(|&p| p == UNTOUCHED), "not finite");
+    // The terminate flag was cleared by the failed run: the next succeeds.
+    assert_eq!(segmenter.run(&input, &mut probabilities), Ok(()));
 }
 
 #[test]
 fn a_non_finite_output_is_an_err() {
-    // The model copies the red channel, so a NaN or an infinity fed in
-    // comes out.
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut input = ramp();
         input[3 * 1000] = bad;
-        let mut matte = vec![0.0; MATTE_LEN];
+        let mut probabilities = vec![0.0; SEGMENT_LEN];
         assert_eq!(
-            runner().run(&input, &mut matte),
+            segmenter().run(&input, &mut probabilities),
             Err(segment_error(Recovery::Retry)),
             "{bad}"
         );
@@ -150,32 +177,65 @@ fn a_non_finite_output_is_an_err() {
 
 #[test]
 fn an_input_of_another_length_is_an_err() {
-    let mut runner = runner();
+    let mut segmenter = segmenter();
     let retry = Err(segment_error(Recovery::Retry));
-    let mut matte = vec![0.0; MATTE_LEN];
-    for len in [0, MATTE_INPUT_LEN - 1, MATTE_INPUT_LEN + 1] {
+    let mut probabilities = vec![0.0; SEGMENT_LEN];
+    for len in [0, SEGMENT_INPUT_LEN - 1, SEGMENT_INPUT_LEN + 1] {
         assert_eq!(
-            runner.run(&vec![0.0; len], &mut matte),
+            segmenter.run(&vec![0.0; len], &mut probabilities),
             retry,
             "input {len}"
         );
     }
-    for len in [0, MATTE_LEN - 1, MATTE_LEN + 1] {
-        let mut matte = vec![0.0; len];
-        assert_eq!(runner.run(&ramp(), &mut matte), retry, "matte {len}");
+    for len in [0, SEGMENT_LEN - 1, SEGMENT_LEN + 1] {
+        let mut probabilities = vec![0.0; len];
+        assert_eq!(
+            segmenter.run(&ramp(), &mut probabilities),
+            retry,
+            "output {len}"
+        );
     }
-    assert_eq!(runner.run(&ramp(), &mut matte), Ok(()));
+    assert_eq!(segmenter.run(&ramp(), &mut probabilities), Ok(()));
 }
 
 #[test]
-fn a_failed_reset_breaks_the_runner_and_later_runs_ask_for_a_restart() {
-    let mut runner = runner();
-    let (input, mut matte) = (ramp(), vec![0.0; MATTE_LEN]);
-    runner.fail_next_reset();
-    runner.terminate_next_run().unwrap();
+fn segmenter_is_restart_after_a_failed_reset() {
+    let mut segmenter = segmenter();
+    let (input, mut probabilities) = (ramp(), vec![UNTOUCHED; SEGMENT_LEN]);
+    segmenter.fail_next_reset();
+    segmenter.terminate_next_run().unwrap();
     let restart = Err(segment_error(Recovery::Restart));
-    assert_eq!(runner.run(&input, &mut matte), restart);
-    assert_eq!(runner.run(&input, &mut matte), restart);
+    assert_eq!(segmenter.run(&input, &mut probabilities), restart);
+    assert_eq!(segmenter.run(&input, &mut probabilities), restart);
+    assert!(probabilities.iter().all(|&p| p == UNTOUCHED));
+}
+
+/// The measuring tool's names reach the same segmenter, and its load
+/// failures arrive as `Fatal`, as the tool expects.
+#[test]
+fn the_hook_names_are_the_segmenter() {
+    assert_eq!(
+        (MATTE_WIDTH, MATTE_HEIGHT, MATTE_LEN, MATTE_INPUT_LEN),
+        (
+            SEGMENT_WIDTH,
+            SEGMENT_HEIGHT,
+            SEGMENT_LEN,
+            SEGMENT_INPUT_LEN
+        )
+    );
+    let refused = MatteRunner::new(runtime(), &model_bytes()).err();
+    assert_eq!(refused, Some(segment_error(Recovery::Fatal)));
+    let mut runner = MatteRunner::new(runtime(), &MATTE_FIXTURE).unwrap();
+    let grey = uniform(128, (64, 36));
+    let mut input = vec![0.0; MATTE_INPUT_LEN];
+    assert!(matte_input(&frame_at(&grey, 0), &mut input));
+    let mut probabilities = vec![-1.0; MATTE_LEN];
+    assert_eq!(runner.run(&input, &mut probabilities), Ok(()));
+    assert!(
+        probabilities
+            .iter()
+            .all(|&p| (p - 128.0 / 255.0).abs() < 1e-6)
+    );
 }
 
 /// Not counting.
@@ -267,20 +327,20 @@ fn allocations_in(work: impl FnOnce()) -> [usize; 2] {
 const ORT_PER_MATTE_RUN: usize = 0;
 
 #[test]
-fn the_matte_hook_allocates_nothing_around_a_run() {
-    let mut runner = runner();
+fn segmenter_run_allocates_nothing_outside_the_run() {
+    let mut runner = segmenter();
     runner.set_around_run(mark_run);
     let grey = uniform(128, (1280, 720));
-    let mut input = vec![0.0; MATTE_INPUT_LEN];
-    let mut matte = vec![0.0; MATTE_LEN];
+    let mut input = vec![0.0; SEGMENT_INPUT_LEN];
+    let mut matte = vec![0.0; SEGMENT_LEN];
     // Warm-up: the first run sizes whatever is lazily sized.
-    assert!(matte_input(&frame_at(&grey, 0), &mut input));
+    assert!(segmenter_input(&frame_at(&grey, 0), &mut input));
     runner.run(&input, &mut matte).unwrap();
 
     for millis in 1..=3 {
         let frame = frame_at(&grey, millis * 33);
         let [around, inside] = allocations_in(|| {
-            assert!(matte_input(&frame, &mut input));
+            assert!(segmenter_input(&frame, &mut input));
             assert_eq!(runner.run(&input, &mut matte), Ok(()));
         });
         assert_eq!(around, 0, "the input and the run's surroundings");
