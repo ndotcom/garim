@@ -44,6 +44,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
         emoji: EmojiChoice::default(),
         keep_covered: false,
         mask_hold: false,
+        background: garim_render::BackgroundEffect::None,
     }
 }
 
