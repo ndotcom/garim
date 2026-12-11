@@ -190,17 +190,24 @@ fn the_self_check_builds_the_landmarker_when_given() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.contains(READY), "{stderr}");
     assert!(stderr.contains(LANDMARKER_READY), "{stderr}");
-    assert!(
-        has_line_with(&stderr, &["the face landmarker was built", " build_ms="]),
+    assert_eq!(
+        lines_with(&stderr, &["the face landmarker was built", " build_ms="]),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        lines_with(&stderr, &["the face landmarker was built"]),
+        1,
         "{stderr}"
     );
 }
 
-/// Whether one line of `stderr` holds every one of `parts`.
-fn has_line_with(stderr: &str, parts: &[&str]) -> bool {
+/// How many lines of `stderr` hold every one of `parts`.
+fn lines_with(stderr: &str, parts: &[&str]) -> usize {
     stderr
         .lines()
-        .any(|line| parts.iter().all(|part| line.contains(part)))
+        .filter(|line| parts.iter().all(|part| line.contains(part)))
+        .count()
 }
 
 /// The detector is built first, so `READY` is logged before the landmark
@@ -216,6 +223,10 @@ fn a_changed_landmark_model_fails_the_self_check() {
     assert!(stderr.contains("model=\"landmarks\""), "{stderr}");
     assert!(stderr.contains(NO_LANDMARKER), "{stderr}");
     assert!(!stderr.contains(LANDMARKER_READY), "{stderr}");
+    assert!(
+        !stderr.contains("the face landmarker was built"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(test), "a path in the log: {stderr}");
 }
 
@@ -232,6 +243,10 @@ fn a_missing_landmark_model_fails_the_self_check() {
     );
     assert!(stderr.contains("model=\"landmarks\""), "{stderr}");
     assert!(stderr.contains(NO_LANDMARKER), "{stderr}");
+    assert!(
+        !stderr.contains("the face landmarker was built"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(test), "a path in the log: {stderr}");
 }
 
@@ -282,8 +297,14 @@ fn the_self_check_builds_the_segmenter_model() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.contains(READY), "{stderr}");
     assert!(stderr.contains(SEGMENTER_READY), "{stderr}");
-    assert!(
-        has_line_with(&stderr, &["the background model was built", " build_ms="]),
+    assert_eq!(
+        lines_with(&stderr, &["the background model was built", " build_ms="]),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        lines_with(&stderr, &["the background model was built"]),
+        1,
         "{stderr}"
     );
 }
@@ -302,6 +323,10 @@ fn a_missing_segmenter_model_fails_the_self_check() {
     assert!(stderr.contains("model=\"segmenter\""), "{stderr}");
     assert!(stderr.contains(NO_SEGMENTER), "{stderr}");
     assert!(!stderr.contains(SEGMENTER_READY), "{stderr}");
+    assert!(
+        !stderr.contains("the background model was built"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(test), "a path in the log: {stderr}");
 }
 
@@ -316,6 +341,10 @@ fn a_changed_segmenter_model_fails_the_self_check() {
     assert!(stderr.contains("model=\"segmenter\""), "{stderr}");
     assert!(stderr.contains(NO_SEGMENTER), "{stderr}");
     assert!(!stderr.contains(SEGMENTER_READY), "{stderr}");
+    assert!(
+        !stderr.contains("the background model was built"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(test), "a path in the log: {stderr}");
 }
 

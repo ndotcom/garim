@@ -167,10 +167,12 @@ fn setup(background: BackgroundEffect) -> Setup {
 
 /// The steps of `pipeline_background.rs`'s
 /// `background_follows_cover_policy_when_model_returns_nothing`, with the
-/// real model behind the product's factory: one build, a matte available
-/// from frame 3, every frame covered and none neutral, and every value the
-/// model gave a probability. What the model says of the synthetic picture
-/// is not asserted.
+/// real model behind the product's factory: one build; every frame planned
+/// `Covered` and none neutral; frames 1 and 2 either drawn as having no
+/// matte (the picture alone) or with the face's cover drawn; from frame 3
+/// a matte available and the face's cover drawn; and every value the model
+/// gave a probability. What the model says of the synthetic picture is not
+/// asserted.
 #[test]
 fn the_products_factory_feeds_the_loop() {
     let out_of_range = Arc::new(AtomicBool::new(false));
@@ -198,8 +200,14 @@ fn the_products_factory_feeds_the_loop() {
         assert_eq!(sent.policy, PolicyOutput::Covered, "{n}");
         let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
         // Frame 1 has no matte (its input was only built): the picture
-        // alone; frame 2 may or may not find its own run's matte.
-        if n >= 3 {
+        // alone; frame 2 may or may not find its own run's matte, and with
+        // it the cover is drawn.
+        if n < 3 {
+            assert!(
+                no_matte_output(&sent, n, BackgroundEffect::Picture) || face_covered(&sent),
+                "{n}"
+            );
+        } else {
             assert!(face_covered(&sent), "{n}");
             assert!(status.matte_available, "{n}");
         }

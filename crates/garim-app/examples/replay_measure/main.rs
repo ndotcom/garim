@@ -350,17 +350,19 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 --background runs the product's background effect (blur, or image: the
 bundled picture) with the product's segmenter factory over the model
-given, checked against the bundled model's digest and built once before
-the run. It is refused with a --matte flag and with --lockstep. After the
-verdict it adds
+given, checked against the bundled model's digest. The model is built
+twice: once by a check before the run, and again by the pipeline when the
+effect first runs. It is refused with a --matte flag and with --lockstep.
+After the verdict it adds
   # background: <state at the end>
   # sends with a matte available: <count> of <known> read exactly
   # first send with a matte available: <send|none>
   # segmenter runs: <count>[, median <ms> ms, max <ms> ms]
 A send is known when the reader's status copy was exactly its own (the
 rule of <cover_blurred>); a frame sent again and a lost row are not
-known. The runs are those of the segmenter's own call, at most one per
-replayed frame.
+known. Sends are numbered from 0, the neutral frame sent at start-up, so
+send n is the n-th after it. The runs are those of the segmenter's own
+call, at most one per replayed frame.
 --matte runs a person-segmentation model (one input 256x144 RGB, one
 channel out) through garim-vision's test hook inside the real pipeline,
 to measure what it costs the face cover; nothing of it reaches the
@@ -1925,7 +1927,9 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
 /// own (`mask_blurred_for`'s rule; a paced reader can take its copy after
 /// a later send, and then the row is not counted either way), the first
 /// such send, and the segmenter's runs. A frame sent again and a lost row
-/// are not counted.
+/// are not counted. The first send is its index in `records`, which counts
+/// every send from 0, the neutral frame sent at start-up: send n is the
+/// n-th after that neutral frame.
 fn background_lines(
     text: &mut String,
     state: BackgroundState,
