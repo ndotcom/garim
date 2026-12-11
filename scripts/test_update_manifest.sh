@@ -57,7 +57,8 @@ accepted "min_reader below in a lower field" 0.2.0 2026-12-08 0.1.9
 accepted "min_reader below with a shorter field" 0.10.0 2026-12-08 0.9.9
 accepted "a size of one byte" 0.1.1 2026-12-08 0.1.0 a.zip 1 "$hex"
 accepted "a size of 18 digits" 0.1.1 2026-12-08 0.1.0 a.zip 999999999999999999 "$hex"
-accepted "a name of dots, dashes and underscores" 0.1.1 2026-12-08 0.1.0 a_b-c.D9 1 "$hex"
+accepted "a name of dots, dashes and underscores ending in .zip" 0.1.1 2026-12-08 0.1.0 a_b-c.D9.zip 1 "$hex"
+accepted "a bare .zip, as the app's reader accepts it" 0.1.1 2026-12-08 0.1.0 .zip 1 "$hex"
 
 # refused <label> <args...>: exit 2, nothing on stdout, one line on stderr.
 refused() {
@@ -97,6 +98,14 @@ refused "a file name with a quote" 0.1.1 2026-12-08 0.1.0 'a".zip' 1 "$hex"
 refused "a file name with a newline" 0.1.1 2026-12-08 0.1.0 $'a.zip\n' 1 "$hex"
 refused "an empty file name" 0.1.1 2026-12-08 0.1.0 '' 1 "$hex"
 refused "a non-ASCII file name" 0.1.1 2026-12-08 0.1.0 é.zip 1 "$hex"
+refused "a file name of one dot" 0.1.1 2026-12-08 0.1.0 . 1 "$hex"
+refused "a file name of two dots" 0.1.1 2026-12-08 0.1.0 .. 1 "$hex"
+refused "the update directory's entry new as the file name" 0.1.1 2026-12-08 0.1.0 new 1 "$hex"
+refused "the update directory's entry old as the file name" 0.1.1 2026-12-08 0.1.0 old 1 "$hex"
+refused "the update directory's entry refused as the file name" 0.1.1 2026-12-08 0.1.0 refused 1 "$hex"
+refused "a file name ending in .part" 0.1.1 2026-12-08 0.1.0 a.zip.part 1 "$hex"
+refused "an upper-case .ZIP" 0.1.1 2026-12-08 0.1.0 a.ZIP 1 "$hex"
+refused "a file name with no dot before zip" 0.1.1 2026-12-08 0.1.0 zip 1 "$hex"
 refused "a size of zero" 0.1.1 2026-12-08 0.1.0 a.zip 0 "$hex"
 refused "a size with a leading zero" 0.1.1 2026-12-08 0.1.0 a.zip 012 "$hex"
 refused "a negative size" 0.1.1 2026-12-08 0.1.0 a.zip -1 "$hex"
