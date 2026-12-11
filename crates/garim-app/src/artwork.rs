@@ -308,7 +308,7 @@ mod tests {
     fn a_failed_load_fails_every_build_fatally() {
         let size = FrameSize::new(64, 36).unwrap();
         let mut make = cover_factory(Err(LOAD_FAILED), size);
-        for style in [CoverStyle::WholeFace, CoverStyle::Mask, CoverStyle::Emoji] {
+        for style in [CoverStyle::Mask, CoverStyle::Mosaic, CoverStyle::Emoji] {
             assert_eq!(make(render(style)).err(), Some(LOAD_FAILED));
         }
     }
@@ -358,7 +358,7 @@ mod tests {
         for (width, height) in [(64, 36), (128, 72), (1280, 720), (7, 5)] {
             let size = FrameSize::new(width, height).unwrap();
             let mut make = cover_factory(Ok(artwork.clone()), size);
-            let mut cover = make(render(CoverStyle::WholeFace)).unwrap();
+            let mut cover = make(render(CoverStyle::Mosaic)).unwrap();
             let out = whole_frame_cover(&mut cover, size);
             assert!(
                 out.as_chunks::<4>()

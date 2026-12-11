@@ -6,7 +6,8 @@
 //! Frames are synthetic: a one-pixel checkerboard of two marker colours,
 //! with the frame number in the top-left pixel. A face box is "bare" where
 //! an output pixel equals the camera pixel at that position: a fill, a
-//! blur of the checkerboard and the neutral frame never do. The scripts
+//! mosaic or a blur of the checkerboard (every block holds both colours)
+//! and the neutral frame never do. The scripts
 //! read the frame number from the frame itself, so a frame skipped by the
 //! newest-wins hand-offs cannot shift the script.
 //!
@@ -64,6 +65,13 @@ pub const OTHER_COLOUR: Bgr = Bgr {
     blue: 0x20,
     green: 0xD0,
     red: 0x40,
+};
+/// 크게's (and 잘게's) mosaic of [`face_a`]'s region (52, 26, 20, 20): every block
+/// is half of each checkerboard colour, so their rounded mean.
+pub const CHECKER_MEAN: Bgr = Bgr {
+    blue: 60,
+    green: 51,
+    red: 43,
 };
 
 /// Non-watchdog tests: no watchdog frame can come within the guard.
@@ -128,7 +136,7 @@ pub fn face_b() -> PixelRect {
 
 pub fn render(colour: Bgr) -> RenderSettings {
     RenderSettings {
-        style: CoverStyle::WholeFace,
+        style: CoverStyle::Mosaic,
         colour,
         mosaic: MosaicSize::Medium,
         emoji: EmojiChoice::default(),
@@ -138,8 +146,9 @@ pub fn render(colour: Bgr) -> RenderSettings {
     }
 }
 
-/// A 1x1 opaque picture as mask and every emoji: these tests draw 얼굴
-/// 전체, so the artwork is never drawn.
+/// A 1x1 opaque grey as mask and every emoji: the harness's default,
+/// 모자이크, draws no artwork; a test that sets 마스크 or 이모지 draws this
+/// grey.
 pub fn artwork() -> CoverArtwork {
     let picture = Arc::new(Artwork::new(1, vec![0x80, 0x80, 0x80, 0xFF]).unwrap());
     CoverArtwork {

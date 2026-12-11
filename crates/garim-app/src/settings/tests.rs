@@ -269,7 +269,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
 /// in `settings.rs` lists it too, so no variant can load as the default.
 fn variant_counts() -> [(usize, usize); 10] {
     let style = |it: CoverStyle| match it {
-        CoverStyle::Mask | CoverStyle::WholeFace | CoverStyle::Mosaic | CoverStyle::Emoji => 4,
+        CoverStyle::Mask | CoverStyle::Mosaic | CoverStyle::Emoji => 3,
     };
     let swatch = |it: Swatch| match it {
         Swatch::White

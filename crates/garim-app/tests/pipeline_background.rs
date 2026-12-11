@@ -23,7 +23,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use garim_app::pipeline::{BackgroundState, Status};
-use garim_core::{FaceLostSetting, PolicyOutput};
+use garim_core::{CoverStyle, FaceLostSetting, PixelRect, PolicyOutput};
 use garim_render::{BackgroundEffect, Bgr};
 use garim_vcam::fake::Sent;
 use support::*;
@@ -36,12 +36,18 @@ const PICTURE: Bgr = Bgr {
 };
 const PICTURE_PIXEL: [u8; 4] = [0x30, 0x90, 0x50, 0xFF];
 
+/// The harness under `background`, with the whole-frame picture and 이모지
+/// (the hold off, as the product sends it): the harness's opaque grey emoji
+/// covers face A's whole region whatever is under it, so a covered face is
+/// told apart from the blur and the picture, which a mosaic over the
+/// no-matte blur or the one-colour picture would equal.
 fn setup(background: BackgroundEffect) -> Setup {
     let mut setup = Setup {
         whole_frame: Some(PICTURE_PIXEL),
         ..Setup::default()
     };
     setup.settings.render.background = background;
+    setup.settings.render.style = CoverStyle::Emoji;
     setup
 }
 
@@ -67,26 +73,54 @@ fn no_matte_output(sent: &Sent, n: u32, background: BackgroundEffect) -> bool {
         }
 }
 
-/// Whether every pixel of `sent` that is not the cover's colour is one and
-/// the same colour: a solid frame with the cover over it. A blur of the
+/// The harness's emoji artwork's colour (`support::artwork`, an opaque 1x1
+/// grey drawn untinted), which is also the neutral frame's colour.
+const ARTWORK_GREY: Bgr = Bgr {
+    blue: 0x80,
+    green: 0x80,
+    red: 0x80,
+};
+
+/// Face A's cover region under the harness's `Generous` margin: the box
+/// (56, 30, 12) grown by 0.3 of its size on each side, edges rounded
+/// outward. The emoji's square is centred on it with its longer side, so
+/// it is exactly this square.
+const FACE_A_REGION: PixelRect = PixelRect {
+    x: 52,
+    y: 26,
+    width: 20,
+    height: 20,
+};
+
+/// Whether every pixel of `sent` outside [`FACE_A_REGION`] is one and the
+/// same colour: a solid frame with the cover over it. A blur of the
 /// camera's checkerboard, whose first pixel carries the frame number, is
 /// not one colour.
 fn one_colour_beside_the_cover(sent: &Sent) -> bool {
-    let cover = [COLOUR.blue, COLOUR.green, COLOUR.red, 0xFF];
+    let region = FACE_A_REGION;
+    let inside = |i: usize| {
+        let (x, y) = ((i as u32 % WIDTH) as i32, (i as u32 / WIDTH) as i32);
+        (region.x..region.x + region.width as i32).contains(&x)
+            && (region.y..region.y + region.height as i32).contains(&y)
+    };
     let mut rest = sent
         .bytes
         .as_chunks::<4>()
         .0
         .iter()
-        .filter(|p| **p != cover);
+        .enumerate()
+        .filter(|(i, _)| !inside(*i))
+        .map(|(_, p)| p);
     let first = rest.next();
     rest.all(|p| Some(p) == first)
 }
 
-/// Whether face A is covered as the harness's cover style draws it (the
-/// one place these tests say what a covered face looks like).
+/// Whether face A is covered as this file's 이모지 draws it (the one place
+/// these tests say what a covered face looks like): its whole cover region
+/// is the artwork's grey. That grey is the neutral frame's colour, so the
+/// neutral frame is ruled out here too.
 fn face_covered(sent: &Sent) -> bool {
-    filled(sent, face_a(), COLOUR)
+    !is_neutral(sent) && filled(sent, FACE_A_REGION, ARTWORK_GREY)
 }
 
 /// Under [`SHORT_WAIT`]: delivers frame `n`, captured at `n` × 100 ms, and

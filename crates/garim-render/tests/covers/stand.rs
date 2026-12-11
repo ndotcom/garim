@@ -219,7 +219,7 @@ fn no_stand_on_a_kept_frame_from_before_a_render_error() {
 fn mask_hold_with_another_style_draws_that_style_and_never_stands() {
     let camera = camera();
     let other = other_camera(camera.size());
-    for style in [CoverStyle::WholeFace, CoverStyle::Mosaic, CoverStyle::Emoji] {
+    for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
         let switched = RenderSettings {
             mask_hold: true,
             ..settings(style)
@@ -240,7 +240,7 @@ fn set_settings_style_change_never_stands_on_a_frame_of_the_old_style() {
     let (mut cover, _) = kept_cover(at_ms(0));
     cover.set_settings(RenderSettings {
         mask_hold: true,
-        ..settings(CoverStyle::WholeFace)
+        ..settings(CoverStyle::Mosaic)
     });
     cover.set_settings(mask_hold());
     assert_live(
@@ -520,7 +520,7 @@ fn freeze_at(cover: &mut FrameCover, camera: &FrameBuffer, millis: u64) -> (Fram
     (out, solid)
 }
 
-/// Leaving the hold for 얼굴 전체 by `set_settings` forgets the frame kept
+/// Leaving the hold for 모자이크 by `set_settings` forgets the frame kept
 /// under it: the freeze then draws the solid cover, never the region-blurred
 /// frame of the old style.
 #[test]
@@ -537,7 +537,7 @@ fn style_change_out_of_the_hold_forgets_the_kept_frame_for_the_freeze() {
     );
     assert_eq!(kept.fallback, None);
     cover.set_settings(RenderSettings {
-        style: CoverStyle::WholeFace,
+        style: CoverStyle::Mosaic,
         mask_hold: false,
         keep_covered: true,
         ..mask_hold()
@@ -598,11 +598,11 @@ fn a_colour_change_under_the_hold_never_stands_on_a_frame_of_the_old_colour() {
 }
 
 /// With the switch off a colour change keeps today's freeze: the frame
-/// kept before the change is still frozen, in the colour it was drawn in.
+/// kept before the change is still frozen.
 #[test]
 fn a_colour_change_with_the_switch_off_still_freezes_the_frame_kept_before_it() {
     let camera = camera();
-    let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
     let kept = shot(
         &mut cover,
         &camera,
@@ -617,7 +617,7 @@ fn a_colour_change_with_the_switch_off_still_freezes_the_frame_kept_before_it() 
             green: 2,
             red: 3,
         },
-        ..keeping(CoverStyle::WholeFace)
+        ..keeping(CoverStyle::Mosaic)
     });
     let (out, solid) = freeze_at(&mut cover, &other_camera(camera.size()), 10);
     assert!(!solid, "today's freeze forgot the frame on a colour change");

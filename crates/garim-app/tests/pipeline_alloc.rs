@@ -360,7 +360,7 @@ fn the_cover_factory_allocates_no_mask_drawing_with_the_hold_off() {
         ..render(COLOUR)
     };
     let other_hold = RenderSettings {
-        style: CoverStyle::WholeFace,
+        style: CoverStyle::Mosaic,
         mask_hold: true,
         ..render(COLOUR)
     };

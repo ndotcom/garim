@@ -93,13 +93,13 @@ fn pixels(buffer: &FrameBuffer) -> Vec<[u8; 4]> {
 
 /// The strong blur of `camera`, as the cover draws it with no effect.
 fn strong_blur_of(camera: &FrameBuffer) -> FrameBuffer {
-    draw_with(settings(CoverStyle::WholeFace), camera, BLUR, &[])
+    draw_with(settings(CoverStyle::Mosaic), camera, BLUR, &[])
 }
 
 /// The fitted picture, as the whole-frame picture cover draws it.
 fn the_picture() -> FrameBuffer {
     let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-    let mut cover = bg_cover(settings(CoverStyle::WholeFace));
+    let mut cover = bg_cover(settings(CoverStyle::Mosaic));
     draw_m(&mut cover, &camera(), image, &[], None)
 }
 
@@ -120,7 +120,7 @@ fn composite_with_full_matte_is_byte_identical_to_the_camera() {
     let camera = camera();
     for effect in EFFECTS {
         for policy in [SHOW, PolicyOutput::NoPerson] {
-            let mut cover = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+            let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
             let out = draw_m(&mut cover, &camera, policy, &[], Some(flat_matte(255)));
             assert_camera(&out, &camera, whole(&camera));
         }
@@ -133,7 +133,7 @@ fn composite_with_empty_matte_is_the_background() {
     for effect in EFFECTS {
         let expected = pixels(&backdrop_of(effect));
         for policy in [SHOW, PolicyOutput::NoPerson] {
-            let mut cover = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+            let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
             let out = draw_m(&mut cover, &camera, policy, &[], Some(flat_matte(0)));
             assert!(pixels(&out) == expected, "{effect:?} {policy:?}");
         }
@@ -155,7 +155,7 @@ fn composite_half_and_gradient_mattes_blend_as_stated() {
     let camera = camera();
     let picture = the_picture();
     let mut cover = bg_cover(with_effect(
-        settings(CoverStyle::WholeFace),
+        settings(CoverStyle::Mosaic),
         BackgroundEffect::Picture,
     ));
     let out = draw_m(&mut cover, &camera, SHOW, &[], Some(flat_matte(128)));
@@ -180,7 +180,7 @@ fn composite_half_and_gradient_mattes_blend_as_stated() {
 }
 
 /// 이미지 with no matte: the picture alone, under every live state, with
-/// fills, the hold's blur and masked regions, and the solid colour when
+/// the mosaic, the hold's blur and masked regions, and the solid colour when
 /// there is no picture (ADR-0028, item 4).
 #[test]
 fn no_camera_pixel_under_image_without_a_matte() {
@@ -193,7 +193,6 @@ fn no_camera_pixel_under_image_without_a_matte() {
     ];
     let picture = BackgroundEffect::Picture;
     for (settings, regions) in [
-        (settings(CoverStyle::WholeFace), &faces()[..]),
         (settings(CoverStyle::Mosaic), &faces()[..]),
         (mask_hold(), &held[..]),
     ] {
@@ -216,7 +215,7 @@ fn no_camera_pixel_under_image_without_a_matte() {
     }
     let solid = cover_with(
         camera.size(),
-        with_effect(settings(CoverStyle::WholeFace), picture),
+        with_effect(settings(CoverStyle::Mosaic), picture),
         artwork(),
     );
     let mut solid = solid;
@@ -224,27 +223,25 @@ fn no_camera_pixel_under_image_without_a_matte() {
     assert_all(&out, whole(&out), COLOUR_PIXEL);
 }
 
-/// 흐림 with no matte: the whole strong blur, the fills over it, and the
-/// hold's region blur sampling the blur.
+/// 흐림 with no matte: the whole strong blur, the mosaic over it, drawn
+/// from the blur, and the hold's region blur sampling the blur.
 #[test]
 fn blur_without_a_matte_is_the_whole_strong_blur_with_covers_over() {
     let camera = camera();
     let blurred = strong_blur_of(&camera);
     let blur = BackgroundEffect::Blur;
-    let mut cover = bg_cover(with_effect(settings(CoverStyle::WholeFace), blur));
+    let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), blur));
     let out = draw_m(&mut cover, &camera, PolicyOutput::Covered, &faces(), None);
-    for (x, y) in positions(whole(&camera)) {
-        let in_face = faces().iter().any(|f| {
-            let r = f.rect();
-            (r.x as u32..r.x as u32 + r.width).contains(&x)
-                && (r.y as u32..r.y as u32 + r.height).contains(&y)
-        });
-        let expected = if in_face {
-            COLOUR_PIXEL
-        } else {
-            pixel(&blurred, x, y)
-        };
-        assert_eq!(pixel(&out, x, y), expected, "({x}, {y})");
+    let mut mosaic = cover_with(camera.size(), settings(CoverStyle::Mosaic), artwork());
+    let mosaic_of_blur = draw_m(&mut mosaic, &blurred, PolicyOutput::Covered, &faces(), None);
+    assert!(pixels(&out) == pixels(&mosaic_of_blur));
+    let mosaic_of_camera = draw_m(&mut mosaic, &camera, PolicyOutput::Covered, &faces(), None);
+    for face in faces() {
+        assert!(
+            positions(face.rect())
+                .any(|(x, y)| pixel(&out, x, y) != pixel(&mosaic_of_camera, x, y)),
+            "sampled the camera"
+        );
     }
     let held = [held_blur(rect(60, 20, 40, 48), 1)];
     let mut cover = bg_cover(with_effect(mask_hold(), blur));
@@ -269,7 +266,7 @@ fn a_matte_of_the_wrong_size_is_an_err() {
         ] {
             let mut small = Matte::new(128, 72).unwrap();
             small.alpha_mut().fill(255);
-            let mut cover = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+            let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
             let drawn = try_draw_m(&mut cover, &camera, policy, regions, Some(small));
             assert!(drawn.is_err(), "{effect:?} {policy:?}");
         }
@@ -286,7 +283,7 @@ fn a_wrong_size_matte_sends_the_neutral_frame() {
     small.alpha_mut().fill(255);
     small.commit(input.stamp());
     let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
-    let image = with_effect(settings(CoverStyle::WholeFace), BackgroundEffect::Picture);
+    let image = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Picture);
     let mut cover = bg_cover(image);
     let mut slot = uniform(camera.size(), [0; 4]);
     let output = compose_with_matte(
@@ -318,23 +315,23 @@ fn a_matte_older_than_the_bound_draws_the_picture_alone() {
     old.commit(camera.frame(fixed_generation(1), 0, at(0)).stamp());
     let input = camera.frame(fixed_generation(1), 2, at(67));
     let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
-    let image = with_effect(settings(CoverStyle::WholeFace), BackgroundEffect::Picture);
+    let image = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Picture);
     let mut cover = bg_cover(image);
     let mut out = filled(camera.size(), |_, _| [0xEE; 4]);
     run_cover_with_matte(&mut cover, input, &plan, Some(&old), out.frame_mut()).unwrap();
     assert!(pixels(&out) == pixels(&the_picture()));
 }
 
-/// Per region: outside every region the composite, a fill's region the
-/// colour, and a held face's blur the region blur of the composite, not of
+/// Per region: outside every region the composite, a mosaic's blocks the
+/// means of the composite, and a held face's blur the region blur of the composite, not of
 /// the camera (ADR-0028, item 6).
 #[test]
 fn covers_are_drawn_over_the_composite() {
     let camera = camera();
     for effect in EFFECTS {
-        let mut through = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+        let mut through = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
         let composite = draw_m(&mut through, &camera, SHOW, &[], Some(soft_edge_matte()));
-        let mut cover = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+        let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
         let out = draw_m(
             &mut cover,
             &camera,
@@ -342,8 +339,22 @@ fn covers_are_drawn_over_the_composite() {
             &faces()[..1],
             Some(soft_edge_matte()),
         );
+        let mut mosaic = cover_with(camera.size(), settings(CoverStyle::Mosaic), artwork());
+        let one_face = &faces()[..1];
+        let mosaic_of_composite = draw_m(
+            &mut mosaic,
+            &composite,
+            PolicyOutput::Covered,
+            one_face,
+            None,
+        );
+        assert!(pixels(&out) == pixels(&mosaic_of_composite), "{effect:?}");
+        let mosaic_of_camera = draw_m(&mut mosaic, &camera, PolicyOutput::Covered, one_face, None);
         let face = faces()[0].rect();
-        assert_all(&out, face, COLOUR_PIXEL);
+        assert!(
+            positions(face).any(|(x, y)| pixel(&out, x, y) != pixel(&mosaic_of_camera, x, y)),
+            "{effect:?}: the mosaic sampled the camera"
+        );
         assert_camera(&out, &composite, rect(0, 70, 160, 20));
         let held = [held_blur(rect(60, 20, 40, 48), 1)];
         let mut cover = bg_cover(with_effect(mask_hold(), effect));
@@ -379,7 +390,7 @@ fn emoji_is_drawn_over_the_composite_with_nothing_under_it() {
     let square = rect(8, 8, 32, 32);
     let regions = [region(square), region(rect(150, 10, 1, 1))];
     for effect in EFFECTS {
-        let mut through = bg_cover(with_effect(settings(CoverStyle::WholeFace), effect));
+        let mut through = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
         let composite = draw_m(&mut through, &camera, SHOW, &[], Some(soft_edge_matte()));
         let mut cover = bg_cover(with_effect(settings(CoverStyle::Emoji), effect));
         let out = draw_m(
@@ -429,7 +440,7 @@ fn a_frame_drawn_without_a_matte_is_never_kept() {
     for effect in EFFECTS {
         for matte in [None, Some(soft_edge_matte())] {
             let kept = matte.is_some();
-            let mut cover = bg_cover(with_effect(keeping(CoverStyle::WholeFace), effect));
+            let mut cover = bg_cover(with_effect(keeping(CoverStyle::Mosaic), effect));
             let drawn = draw_m(&mut cover, &camera, PolicyOutput::Covered, &face, matte);
             let plan = fake_plan(frame(&camera).stamp(), FREEZE, &[]);
             let mut out = uniform(camera.size(), [0; 4]);
@@ -513,7 +524,7 @@ fn a_no_matte_live_frame_stops_a_stand_on_an_older_kept_frame() {
 fn a_kept_frame_from_another_background_setting_is_dropped() {
     let camera = camera();
     let face = [detected_as(rect(60, 20, 40, 48), 1, RegionDraw::AsStyle)];
-    let keeping = keeping(CoverStyle::WholeFace);
+    let keeping = keeping(CoverStyle::Mosaic);
     let mut cover = bg_cover(with_effect(keeping, BackgroundEffect::Blur));
     draw_m(
         &mut cover,
@@ -536,8 +547,8 @@ fn a_kept_frame_from_another_background_setting_is_dropped() {
 fn an_effect_set_on_a_cover_built_without_one_refuses_frames() {
     let camera = camera();
     for effect in EFFECTS {
-        let mut cover = bg_cover(settings(CoverStyle::WholeFace));
-        cover.set_settings(with_effect(settings(CoverStyle::WholeFace), effect));
+        let mut cover = bg_cover(settings(CoverStyle::Mosaic));
+        cover.set_settings(with_effect(settings(CoverStyle::Mosaic), effect));
         for policy in [PolicyOutput::Covered, SHOW, BLUR] {
             let regions = if policy == PolicyOutput::Covered {
                 &faces()[..]
@@ -557,7 +568,7 @@ fn strong_blur_face_lost_under_image_composites_the_blurred_camera() {
     let camera = camera();
     let blurred = pixels(&strong_blur_of(&camera));
     let picture = pixels(&the_picture());
-    let image = with_effect(settings(CoverStyle::WholeFace), BackgroundEffect::Picture);
+    let image = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Picture);
     for (matte, expected) in [
         (Some(flat_matte(255)), &blurred),
         (Some(flat_matte(0)), &picture),
@@ -568,7 +579,7 @@ fn strong_blur_face_lost_under_image_composites_the_blurred_camera() {
         assert!(pixels(&out) == *expected);
     }
     let mut cover = bg_cover(with_effect(
-        settings(CoverStyle::WholeFace),
+        settings(CoverStyle::Mosaic),
         BackgroundEffect::Blur,
     ));
     let out = draw_m(&mut cover, &camera, BLUR, &[], Some(flat_matte(0)));
@@ -582,7 +593,7 @@ fn show_as_is_under_image_is_the_person_over_the_picture() {
     let camera = camera();
     let picture = the_picture();
     let mut cover = bg_cover(with_effect(
-        settings(CoverStyle::WholeFace),
+        settings(CoverStyle::Mosaic),
         BackgroundEffect::Picture,
     ));
     let out = draw_m(&mut cover, &camera, SHOW, &[], Some(soft_edge_matte()));
@@ -603,7 +614,7 @@ fn show_as_is_under_image_is_the_person_over_the_picture() {
 #[test]
 fn background_follows_cover_policy_when_model_returns_nothing() {
     let camera = camera();
-    let plain = settings(CoverStyle::WholeFace);
+    let plain = settings(CoverStyle::Mosaic);
     for effect in EFFECTS {
         let backdrop = backdrop_of(effect);
         for policy in every_policy() {

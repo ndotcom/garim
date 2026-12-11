@@ -188,12 +188,7 @@ fn cover_allocates_nothing_after_construction() {
         .iter()
         .map(|policy| fake_plan(frame.stamp(), *policy, &regions))
         .collect();
-    for style in [
-        CoverStyle::WholeFace,
-        CoverStyle::Mosaic,
-        CoverStyle::Mask,
-        CoverStyle::Emoji,
-    ] {
+    for style in [CoverStyle::Mosaic, CoverStyle::Mask, CoverStyle::Emoji] {
         // Without a whole-frame picture and with one, so the image cover's
         // copy is counted too.
         for artwork in [artwork(), artwork_with_picture(size)] {
@@ -245,7 +240,7 @@ fn background_effect_allocates_nothing_per_frame() {
         .collect();
     let keeping = RenderSettings {
         keep_covered: true,
-        ..settings(CoverStyle::WholeFace)
+        ..settings(CoverStyle::Mosaic)
     };
     let hold = RenderSettings {
         mask_hold: true,
@@ -406,7 +401,7 @@ fn keeping_and_freezing_allocate_nothing() {
         .collect();
     let keeping = RenderSettings {
         keep_covered: true,
-        ..settings(CoverStyle::WholeFace)
+        ..settings(CoverStyle::Mosaic)
     };
     let mut cover = FrameCover::new(size, keeping, artwork()).unwrap();
     for (frame, plan) in &plans {
