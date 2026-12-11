@@ -863,9 +863,9 @@ this is what the product does until the later slices:
   face is found again, and under the health-mask style a face whose
   picture stood is blurred instead.
 
-Stated limits: with the model unusable and 이미지 stored the picture
-cannot be changed here; with the pictures not loaded the link is not
-offered; a loop that is starting while a pick is being installed can
+Stated limits: with the model unusable the 배경 row offers no link (the
+picture can then be changed from Settings' 가릴 화면 row, 7.0a); with the
+pictures not loaded the link is not offered; a loop that is starting while a pick is being installed can
 draw the solid colour, with the status saying "image", for at most about
 one frame after it starts (a running loop never does); a pick that fails
 in any way (the decode, the fit, a worker that cannot start or panics)
@@ -1007,6 +1007,32 @@ The image is a whole-frame substitute like the solid frame: no pixel of the
 camera picture is sent.
 
 The list scrolls when it is taller than the window. Keyboard focus brings its group or row into view by the least scroll (a group that gains the focus, the item an arrow steps to, the 가림 정보 row); a pointer click does not scroll. (Entered on the maintainer's word of 2026-12-02 to proceed; wording, and the Korean of the note above, to be reviewed by them.)
+
+### 7.0a The 가릴 화면 rows as built
+
+(Entered by the coordinator on 2026-12-12 from the UI lane's #692;
+strings are drafts for the maintainer's wording pass: 가릴 화면 / 단색 /
+이미지, English "Cover with" / "Solid colour" / "Image".)
+
+- The 가릴 화면 choices sit indented directly under 화면 전체를 가리기 and
+  are shown only while it is chosen. Garim reveals dependent rows rather
+  than dimming them (GNOME's settings reveal rows under a chosen option;
+  Microsoft's and Apple's guidelines indent a control that depends on
+  another: the precedents the UI lane read are in #692).
+- With 이미지: one line with the chosen picture (135 × 76 pt, from the
+  row's height), its name, and the link "이미지 바꾸기" as the line's only
+  control. A name too long for one line wraps to two (only the two
+  English living-room names do).
+- The link is not offered when the pictures did not load, or while a
+  setup step is pending.
+- The picker opened from here returns here, with the keyboard focus on
+  that link and the link brought into view.
+- Dependent rows appear one pass (about 16 ms) after the choice, not in
+  the same pass: the toolkit sizes its scroll area from the frame
+  before.
+- The arrow keys choose as they move through the face-lost choices, so
+  the dependent rows come and go as the selection passes 화면 전체를
+  가리기.
 
 ### 7.0 Choosing 그대로 보여주기
 
