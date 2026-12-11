@@ -1014,12 +1014,22 @@ const NARROW: f32 = 80.0;
 /// the block's header wraps.
 #[test]
 fn the_fill_block_fills_its_gap_exactly() {
+    let image_choice = FILL
+        .iter()
+        .find(|choice| choice.value == WholeFrameFill::Image)
+        .expect("FILL offers 이미지");
+    let last = FILL.last().expect("FILL is not empty");
+    assert_eq!(
+        last.value,
+        WholeFrameFill::Image,
+        "이미지 is the block's last row"
+    );
     for locale in [Locale::En, Locale::Ko] {
         for width in [size::WINDOW_WIDTH, NARROW] {
             for fill in [WholeFrameFill::Solid, WholeFrameFill::Image] {
                 let mut screen = Screen::new(locale, covering(fill));
                 let tree = screen.pass_within(width);
-                let image = rect_of(&tree, &screen.label(FILL[1].label_id));
+                let image = rect_of(&tree, &screen.label(image_choice.label_id));
                 let freeze = rect_of(&tree, &screen.label("settings-face-lost-freeze"));
                 let line = if fill == WholeFrameFill::Image {
                     2.0 * size::ROW_MIN
