@@ -19,9 +19,9 @@ mod support;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use garim_app::pipeline::Preview;
+use garim_app::pipeline::{BackgroundState, Preview};
 use garim_core::{CaptureErrorKind, CoverStyle, RegionDraw, Slot, StageError};
-use garim_render::{FrameCover, RenderSettings};
+use garim_render::{BackgroundEffect, FrameCover, RenderSettings};
 use support::*;
 
 thread_local! {
@@ -449,6 +449,157 @@ fn the_loop_allocates_nothing_per_frame_with_the_preview_wanted() {
         harness.send(n, 100 * u64::from(n));
         // Taking returns a picture to the loop, so its buffers rotate.
         assert!(harness.take_preview().is_some(), "frame {n} not copied");
+    }
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// [`Setup::default`] with the background effect `background`.
+fn with_background(background: BackgroundEffect) -> Setup {
+    let mut setup = Setup {
+        counter: Some(thread_allocations),
+        ..Setup::default()
+    };
+    setup.settings.render.background = background;
+    setup
+}
+
+/// With the effect on and the segmenter answering, nothing is allocated
+/// per frame on the inference, output or matte thread. Each frame waits
+/// until the matte thread entered its run (the first input is only built),
+/// so every counted frame was run.
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_background_on() {
+    let mut harness = with_background(BackgroundEffect::Blur).start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+    }
+    assert_no_allocation_between_readings(&harness);
+    let matte = harness.segmenter.reading(LAST) - harness.segmenter.reading(WARM);
+    assert_eq!(matte, 0, "allocations on the matte thread");
+}
+
+/// The segmenter fails `Retry` on frames 8 and 12, inside the counted
+/// window, and answers every other frame: the stage stays open and reads
+/// "running" on every counted frame (no status change, so no log line),
+/// and nothing is allocated per frame on the inference, output or matte
+/// thread.
+///
+/// A failure unread holds the next input back, and the input waiting when
+/// it was written is discarded, so after a failing frame the test does not
+/// wait for the next frames' runs: it waits again only once the
+/// segmenter's call count shows a run after the failure (the failure was
+/// read). The window ends at the first frame from `LAST` on whose run it
+/// waited after the second failure was read.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_segmenter_fails_and_recovers() {
+    let failing = |n: u32| n == 8 || n == 12;
+    let mut harness = Setup {
+        segment: script(move |n| {
+            if failing(n) {
+                SegmentStep::Fail(SEGMENT_RETRY)
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..with_background(BackgroundEffect::Blur)
+    }
+    .start();
+    harness.next();
+    // The calls when a failing run was entered, until a later run is.
+    let mut unread: Option<u64> = None;
+    let mut last = None;
+    for n in 1..48 {
+        harness.deliver(n, 100 * u64::from(n));
+        let waits = n >= 2 && unread.is_none();
+        assert!(
+            !failing(n) || waits,
+            "frame {n}: the failure before is unread"
+        );
+        if waits {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        let calls = harness.segmenter.calls();
+        if failing(n) {
+            unread = Some(calls);
+        } else if unread.is_some_and(|at| calls > at) {
+            unread = None;
+        }
+        if n >= WARM {
+            let status = harness.status_now();
+            assert_eq!(status.background, BackgroundState::Running, "{n}");
+            assert!(!status.background_waiting, "{n}");
+        }
+        // From `LAST` on, past frame 12: a wait means its failure was read.
+        if n >= LAST && waits {
+            last = Some(n);
+            break;
+        }
+    }
+    let last = last.expect("the second failure was never read");
+    assert_eq!(harness.segmenter.builds(), 1);
+    assert_no_allocation_up_to(&harness, last);
+    let matte = harness.segmenter.reading(last) - harness.segmenter.reading(WARM);
+    assert_eq!(matte, 0, "allocations on the matte thread");
+}
+
+/// The picture background with a segmenter that stops answering at frame
+/// 2: frames 100 ms apart, so the counted window crosses the bound from
+/// starting into not answering. The matte thread is blocked; the inference
+/// and output threads allocate nothing.
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_background_on_and_no_matte() {
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n >= 2 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..with_background(BackgroundEffect::Picture)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+        if n == 2 {
+            harness.segmenter.wait_held(1);
+        }
+    }
+    assert_eq!(
+        harness.status_now().background,
+        BackgroundState::NotAnswering
+    );
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// A segmenter that cannot be built: the stage is closed, and the
+/// inference and output threads allocate nothing per frame.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..with_background(BackgroundEffect::Blur)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+    }
+    // The matte thread's report of the failed build is read only at a
+    // frame, and nothing orders it before frame `LAST`: more frames, past
+    // the counted ones, until it was read.
+    let mut n = LAST;
+    while harness.status_now().background != BackgroundState::CannotRun {
+        n += 1;
+        assert!(n <= LAST + 200, "the background never read cannot run");
+        harness.send(n, 100 * u64::from(n));
     }
     assert_no_allocation_between_readings(&harness);
 }

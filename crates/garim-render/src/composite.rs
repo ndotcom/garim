@@ -24,13 +24,18 @@ use garim_core::{Frame, FrameBuffer, FrameMut, FrameSize, Matte, PixelFormat, St
 use crate::blur::StrongBlur;
 use crate::frame_cover::RETRY;
 
-/// The matte's width: copied from `garim_vision::SEGMENT_WIDTH`, which this
-/// crate cannot depend on; the pipeline checks that the two agree. A matte
-/// of another size is refused (`Err`).
-pub(crate) const MATTE_WIDTH: usize = 256;
-/// The matte's height: copied from `garim_vision::SEGMENT_HEIGHT`; the
-/// pipeline checks that the two agree.
-pub(crate) const MATTE_HEIGHT: usize = 144;
+/// The width, in weights, of every matte the compositor takes (ADR-0028):
+/// the segmentation model's output width. `garim-app` asserts at compile
+/// time that it equals `garim_vision::SEGMENT_WIDTH`, which this crate
+/// cannot depend on. A matte of another size is refused (`Err`, the neutral
+/// frame; see `checked`).
+pub const MATTE_WIDTH: usize = 256;
+/// The height, in weights, of every matte the compositor takes (ADR-0028):
+/// the segmentation model's output height. `garim-app` asserts at compile
+/// time that it equals `garim_vision::SEGMENT_HEIGHT`, which this crate
+/// cannot depend on. A matte of another size is refused (`Err`, the neutral
+/// frame; see `checked`).
+pub const MATTE_HEIGHT: usize = 144;
 
 /// Where one frame position reads the matte along one axis: the matte
 /// position at or before it and the weight of the next, in 256ths.
