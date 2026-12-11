@@ -41,7 +41,7 @@
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
-//! | `background-picture` | `living-room`, `lounge`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio`; read at start, set only by editing the file |
+//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio`; read at start, set only by editing the file |
 //! | `language` | `system`, `en`, `ko` |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
@@ -74,7 +74,9 @@
 //! older build does not drop what a newer one wrote. Comments and key order
 //! are not kept; the file is not meant for hand editing, except for
 //! `background-picture`, which no control offers and which is set only by
-//! editing the file. `rename` replaces a
+//! editing the file. The file is read once, at start, and every save writes
+//! the stored value back, so an edit made while Garim runs is overwritten
+//! by the next save: edit it while Garim is not running. `rename` replaces a
 //! symbolic link at the target, not what it points to. `load` removes temp
 //! files other processes left behind; if it removes the temp file of another
 //! instance saving at that moment, that save fails cleanly. Two processes

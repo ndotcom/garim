@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The bundled pictures of 마스크 and 이모지 (`assets/covers/`, ADR-0015)
-//! and the ten background pictures (issue #50; four photos and six drawn
+//! and the nine background pictures (issue #50; three photos and six drawn
 //! scenes, `assets/backgrounds/`), built into the binary, and the cover
 //! factory that shares them with every cover it builds. The covers and one
 //! background, the one [`load_with`] is given, are decoded once.
@@ -53,8 +53,6 @@ pub enum BackgroundPicture {
     /// 거실, the photo `living-room.jpg`; the first default.
     #[default]
     LivingRoom,
-    /// 라운지, the photo `lounge.jpg`.
-    Lounge,
     /// 바다, the photo `sea.jpg`.
     Sea,
     /// 호수, the photo `lake.jpg`.
@@ -75,9 +73,8 @@ pub enum BackgroundPicture {
 
 impl BackgroundPicture {
     /// Every bundled picture, the first default first.
-    pub const ALL: [BackgroundPicture; 10] = [
+    pub const ALL: [BackgroundPicture; 9] = [
         BackgroundPicture::LivingRoom,
-        BackgroundPicture::Lounge,
         BackgroundPicture::Sea,
         BackgroundPicture::Lake,
         BackgroundPicture::Living,
@@ -92,7 +89,6 @@ impl BackgroundPicture {
     pub const fn name(self) -> &'static str {
         match self {
             BackgroundPicture::LivingRoom => "living-room",
-            BackgroundPicture::Lounge => "lounge",
             BackgroundPicture::Sea => "sea",
             BackgroundPicture::Lake => "lake",
             BackgroundPicture::Living => "living",
@@ -118,9 +114,6 @@ fn encoded(picture: BackgroundPicture) -> Encoded {
     match picture {
         BackgroundPicture::LivingRoom => Jpeg(include_bytes!(
             "../../../assets/backgrounds/photos/living-room.jpg"
-        )),
-        BackgroundPicture::Lounge => Jpeg(include_bytes!(
-            "../../../assets/backgrounds/photos/lounge.jpg"
         )),
         BackgroundPicture::Sea => {
             Jpeg(include_bytes!("../../../assets/backgrounds/photos/sea.jpg"))
@@ -207,13 +200,13 @@ pub fn load() -> Result<BundledArtwork, StageError> {
 }
 
 /// Decodes the bundled mask, six emoji and `picture`, the background (one
-/// of the ten compiled in; the others are not decoded). Call it once per
+/// of the nine compiled in; the others are not decoded). Call it once per
 /// process and hand the result to [`cover_factory`]. Decoding the mask and
 /// emoji allocates about 7 MB and took 5 to 6 ms in a release build on an
 /// Apple M-series laptop (2026-12-01); an unoptimised build took about
 /// 0.4 s. A photo (1920x1080) adds 8.3 MB, a drawn scene (1280x720)
 /// 3.7 MB, held for the process. The whole call, covers included, took 21
-/// to 27 ms with a photo and 6 ms with the drawn scene `studio` in a release
+/// to 26 ms with a photo and 6 ms with the drawn scene `studio` in a release
 /// build on an Apple M1 (2026-12-12, one run each).
 ///
 /// Fails with stage `Render`, `Fatal`, when a mask or emoji picture does
@@ -469,7 +462,6 @@ mod tests {
             names,
             [
                 "living-room",
-                "lounge",
                 "sea",
                 "lake",
                 "living",
@@ -547,28 +539,21 @@ mod tests {
     /// (`[blue, green, red]`) shows there.
     type Relations = [((u32, u32), fn([f64; 3]) -> bool); 2];
 
+    /// `living-room`'s relations ([`photo_relations`]).
+    const LIVING_ROOM: Relations = [
+        ((250, 850), |[b, _, r]| b > r + 40.0),
+        ((1500, 200), |[b, g, r]| b > 160.0 && g > 160.0 && r > 160.0),
+    ];
+
     /// Written from looking at each photo, not from decoded values: the
     /// relations show that the right picture decoded with the right channel
     /// order, not exact colours. `living-room`: the blue sofa at the lower
-    /// left, the bright window at the upper right. `lounge`: the warm wall
-    /// at the upper left and the wooden floor. `sea`: the water at the lower
-    /// left and the pale sky. `lake`: the lake's water and the green shore.
-    fn photo_relations() -> [(BackgroundPicture, Relations); 4] {
+    /// left, the bright window at the upper right. `sea`: the water at the
+    /// lower left and the pale sky. `lake`: the lake's water and the green
+    /// shore.
+    fn photo_relations() -> [(BackgroundPicture, Relations); 3] {
         [
-            (
-                BackgroundPicture::LivingRoom,
-                [
-                    ((250, 850), |[b, _, r]| b > r + 40.0),
-                    ((1500, 200), |[b, g, r]| b > 160.0 && g > 160.0 && r > 160.0),
-                ],
-            ),
-            (
-                BackgroundPicture::Lounge,
-                [
-                    ((300, 250), |[b, _, r]| r > b + 15.0),
-                    ((250, 850), |[b, _, r]| r > b),
-                ],
-            ),
+            (BackgroundPicture::LivingRoom, LIVING_ROOM),
             (
                 BackgroundPicture::Sea,
                 [
@@ -601,7 +586,6 @@ mod tests {
         for ((picture, relations), (width, pixels)) in photos.iter().zip(&decoded) {
             for (point, holds) in relations {
                 let mean = block_mean(pixels, *width, *point);
-                println!("{} {point:?} {mean:.1?}", picture.name());
                 assert!(holds(mean), "{} at {point:?}: {mean:?}", picture.name());
             }
         }
@@ -645,6 +629,9 @@ mod tests {
         }
     }
 
+    /// `load` decodes `living-room`: its pixels, read back through a cover
+    /// of the picture's own size (whose fit is the picture itself), show
+    /// that photo's two relations, which every other photo fails.
     #[test]
     fn load_is_the_first_default() {
         // `CoverPicture` shows its size only through `Debug`.
@@ -655,7 +642,14 @@ mod tests {
             size(load_with(BackgroundPicture::default()).unwrap()),
             photo
         );
-        assert!(load().unwrap().has_background());
+        let frame = FrameSize::new(1920, 1080).unwrap();
+        let mut make = cover_factory(load(), frame);
+        let mut cover = make(render(CoverStyle::Mosaic)).unwrap();
+        let pixels = whole_frame_cover(&mut cover, frame);
+        for (point, holds) in LIVING_ROOM {
+            let mean = block_mean(&pixels, 1920, point);
+            assert!(holds(mean), "{point:?}: {mean:?}");
+        }
     }
 
     /// The drawn frame carries the stored picture: `studio.svg`'s floor
@@ -675,15 +669,15 @@ mod tests {
         assert_ne!(drawn(load()), floor);
     }
 
-    /// Prints how long [`load_with`] takes for each photo and one scene;
-    /// asserts nothing. Run in a release build:
+    /// Prints how long [`load_with`] takes for each photo and one scene; it
+    /// asserts only that each call succeeds with a background, not any
+    /// time. Run in a release build:
     /// `cargo test --release -p garim-app --lib the_background_decode_times -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a check"]
     fn the_background_decode_times() {
         for picture in [
             BackgroundPicture::LivingRoom,
-            BackgroundPicture::Lounge,
             BackgroundPicture::Sea,
             BackgroundPicture::Lake,
             BackgroundPicture::Studio,

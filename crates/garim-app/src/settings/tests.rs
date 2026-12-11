@@ -297,7 +297,6 @@ fn variant_counts() -> [(usize, usize); 12] {
     };
     let picture = |it: BackgroundPicture| match it {
         BackgroundPicture::LivingRoom
-        | BackgroundPicture::Lounge
         | BackgroundPicture::Sea
         | BackgroundPicture::Lake
         | BackgroundPicture::Living
@@ -305,7 +304,7 @@ fn variant_counts() -> [(usize, usize); 12] {
         | BackgroundPicture::Cafe
         | BackgroundPicture::Hills
         | BackgroundPicture::Sky
-        | BackgroundPicture::Studio => 10,
+        | BackgroundPicture::Studio => 9,
     };
     let language = |it: LanguageChoice| match it {
         LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko => 3,
@@ -369,7 +368,7 @@ fn every_type_lists_all_its_variants() {
 
 /// Every combination of every key's values (the styles a file may name),
 /// with the background picture at its default: each key is written and read
-/// on its own, so the ten pictures are not multiplied in;
+/// on its own, so the nine pictures are not multiplied in;
 /// `every_background_picture_round_trips` takes each of them alone.
 fn every_combination() -> Vec<UserSettings> {
     let mut all = Vec::new();
@@ -415,7 +414,9 @@ fn every_value_round_trips() {
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
-    // And every value of every key through the file itself.
+    // And every value of every key through the file itself; the background
+    // picture takes six of its nine here, and all nine in
+    // `every_background_picture_round_trips`.
     let scratch = Scratch::new("round-trip");
     for step in 0..6 {
         let settings = UserSettings {
@@ -547,7 +548,6 @@ fn file_names_match_the_module_doc() {
         ("background-picture", "lake"),
         ("background-picture", "living"),
         ("background-picture", "living-room"),
-        ("background-picture", "lounge"),
         ("background-picture", "sea"),
         ("background-picture", "sky"),
         ("background-picture", "studio"),
@@ -1089,12 +1089,13 @@ fn a_file_without_the_background_picture_reads_the_first_default() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
-/// `bookshelf` is a photo in `assets/backgrounds/photos/` that is not
-/// compiled in, so a file naming it reads as the first default.
+/// `bookshelf` and `lounge` are photos in `assets/backgrounds/photos/`
+/// that are not compiled in, so a file naming one reads as the first
+/// default.
 #[test]
 fn an_unknown_background_picture_reads_the_first_default_with_one_warning() {
     let scratch = Scratch::new("background-picture-unknown");
-    for value in ["\"bookshelf\"", "\"green\"", "3"] {
+    for value in ["\"bookshelf\"", "\"lounge\"", "\"green\"", "3"] {
         fs::write(
             scratch.file(),
             format!("background-picture = {value}\nmargin = \"snug\"\n"),

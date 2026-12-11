@@ -7,9 +7,10 @@ photographs in `photos/`, then six flat scenes drawn for Garim.
 
 `photos/*.jpg`, 1920×1080, all CC0 1.0. Sources, authors and hashes are in
 `photos/SOURCES.md`. The list starts with 거실 (`living-room.jpg`), which
-is the image used the first time someone chooses 이미지. Four of them are
-compiled into the application (`living-room.jpg`, `lounge.jpg`, `sea.jpg`,
-`lake.jpg`); `bookshelf.jpg` is not (`photos/SOURCES.md` says why).
+is the image used the first time someone chooses 이미지. Three of them are
+compiled into the application (`living-room.jpg`, `sea.jpg`, `lake.jpg`);
+two are not, `bookshelf.jpg` and `lounge.jpg`, held out until the
+maintainer decides (legible text behind the user; `photos/SOURCES.md`).
 
 ## Drawn scenes
 
