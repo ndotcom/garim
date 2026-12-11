@@ -143,9 +143,10 @@ fn open_window(
     let has_segmenter = garim_app::install::has_segmenter(paths.as_ref());
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths).with_reader_demand(
-        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
-    );
+    let source = garim_app::source::RealSource::new(paths, user.background_picture)
+        .with_reader_demand(garim_app::platform::reader_demand(
+            garim_app::platform::SYSTEM,
+        ));
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -1427,7 +1428,7 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
         let expected = concat!(
-            "letsource=garim_app::source::RealSource::new(paths)",
+            "letsource=garim_app::source::RealSource::new(paths,user.background_picture)",
             ".with_reader",
             "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
         );
@@ -1443,8 +1444,14 @@ mod tests {
             let body = &file[start..end];
             let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
             let asked = body.find(asked);
-            let built = body.find("letsource=garim_app::source::RealSource::new(paths)");
+            let built = body.find(
+                "letsource=garim_app::source::RealSource::new(paths,user.background_picture)",
+            );
             assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
+            // The stored picture is read with the settings before the
+            // source, which decodes it, is made.
+            let read = body.find("letuser=");
+            assert!(read.is_some() && read < built, "{ending:?}: {body}");
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
         }

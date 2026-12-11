@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use garim_app::artwork::{BundledArtwork, cover_factory, load};
+use garim_app::artwork::{BackgroundPicture, BundledArtwork, cover_factory, load, load_with};
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
@@ -32,7 +32,8 @@ use garim_core::{
     PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover, RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover,
+    RenderSettings,
 };
 use support::*;
 
@@ -451,6 +452,56 @@ fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     let status = harness.wait_status(|status| status.inference == InferenceState::Unavailable);
     assert_eq!(status.published, Some(PolicyOutput::Neutral));
     harness.detector.release();
+}
+
+/// `studio.svg`'s floor, `#ddd6cb` (its last `rect`, from y=168 of 218), as
+/// a BGRA pixel; the first default's photo has another colour there.
+const STUDIO_FLOOR: [u8; 4] = [0xcb, 0xd6, 0xdd, 0xff];
+
+/// The scene's (640, 700) at the harness's 128x72: on the floor, off the
+/// frame's last row, outside [`FACE_A_REGION`].
+const ON_THE_FLOOR: LandmarkPoint = LandmarkPoint { x: 64, y: 70 };
+
+/// The pixel at [`ON_THE_FLOOR`] of the face-lost cover with the 이미지 fill
+/// drawn from `artwork`.
+fn face_lost_picture_pixel(artwork: BundledArtwork) -> [u8; 4] {
+    let mut harness = image_cover_loop(artwork, |_| false);
+    let sent = harness.send(2, 600);
+    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
+    pixel_at(&sent, ON_THE_FLOOR)
+}
+
+/// The pixel at [`ON_THE_FLOOR`] of a frame under 배경 이미지 drawn from
+/// `artwork` while the segmenter yields no matte (every build fails), so
+/// the picture stands alone outside face A's cover.
+fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8; 4] {
+    let mut setup = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..Setup::default()
+    };
+    setup.settings.render.background = BackgroundEffect::Picture;
+    let mut harness = setup.start_with_cover(cover_factory(artwork, size()));
+    assert!(is_neutral(&harness.next()), "start-up");
+    harness.deliver(1, 100);
+    let sent = harness.next_composed();
+    assert!(
+        matches!(sent.policy, PolicyOutput::Covered | PolicyOutput::Holding),
+        "{:?}",
+        sent.policy
+    );
+    pixel_at(&sent, ON_THE_FLOOR)
+}
+
+/// The picture the source decodes (the stored `background-picture`) is the
+/// one both the face-lost cover's 이미지 fill and the 이미지 background draw.
+#[test]
+fn the_stored_background_picture_is_the_one_a_cover_draws() {
+    let studio = || load_with(BackgroundPicture::Studio);
+    assert_eq!(face_lost_picture_pixel(studio().unwrap()), STUDIO_FLOOR);
+    assert_eq!(no_matte_background_pixel(studio()), STUDIO_FLOOR);
+    assert_ne!(face_lost_picture_pixel(load().unwrap()), STUDIO_FLOOR);
+    assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
 }
 
 /// 마지막 화면에서 멈추기 as the settings send it: the freeze, and the cover

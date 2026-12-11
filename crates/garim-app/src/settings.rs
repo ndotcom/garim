@@ -41,6 +41,7 @@
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
+//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio`; read at start, set only by editing the file |
 //! | `language` | `system`, `en`, `ko` |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
@@ -71,7 +72,11 @@
 //! never leaves a partial file. Keys this build does not know are kept:
 //! `save` re-reads the file's table and overwrites only its own keys, so an
 //! older build does not drop what a newer one wrote. Comments and key order
-//! are not kept; the file is not meant for hand editing. `rename` replaces a
+//! are not kept; the file is not meant for hand editing, except for
+//! `background-picture`, which no control offers and which is set only by
+//! editing the file. The file is read once, at start, and every save writes
+//! the stored value back, so an edit made while Garim runs is overwritten
+//! by the next save: edit it while Garim is not running. `rename` replaces a
 //! symbolic link at the target, not what it points to. `load` removes temp
 //! files other processes left behind; if it removes the temp file of another
 //! instance saving at that moment, that save fails cleanly. Two processes
@@ -99,6 +104,7 @@ use garim_core::{CoverMargin, CoverStyle, FaceLostSetting, WholeFrameFill};
 use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
+use crate::artwork::BackgroundPicture;
 use crate::i18n::LanguageChoice;
 use crate::keeper::CameraChoice;
 use crate::pipeline;
@@ -139,6 +145,10 @@ pub struct UserSettings {
     /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
     /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
+    /// 배경 이미지: which bundled picture the 이미지 background and the
+    /// face-lost cover's 이미지 fill draw. Read at start; no control offers
+    /// it, so only the settings file sets it.
+    pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,
 }
@@ -154,6 +164,7 @@ impl Default for UserSettings {
             face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
             background: BackgroundEffect::None,
+            background_picture: BackgroundPicture::default(),
             language: LanguageChoice::default(),
         }
     }
@@ -169,7 +180,8 @@ impl UserSettings {
     /// window's strip, true. The stored fill is never changed. The
     /// background is sent as stored, a picture or not: the effect has no
     /// solid choice, "none" would send the room, and the cover draws the
-    /// solid colour for a picture it does not have (ADR-0028, item 5).
+    /// solid colour for a picture it does not have (ADR-0028, item 5). The
+    /// picture itself is decoded by the source at start.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
@@ -470,6 +482,13 @@ fn settings_from(table: &Table) -> UserSettings {
             background_name,
             defaults.background,
         ),
+        background_picture: read_key(
+            table,
+            "background-picture",
+            &BackgroundPicture::ALL,
+            BackgroundPicture::name,
+            defaults.background_picture,
+        ),
         language: read_key(
             table,
             "language",
@@ -546,6 +565,7 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
         ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
         ("background", background_name(settings.background)),
+        ("background-picture", settings.background_picture.name()),
         ("language", language_name(settings.language)),
     ] {
         table.insert(key.to_owned(), Value::String(name.to_owned()));

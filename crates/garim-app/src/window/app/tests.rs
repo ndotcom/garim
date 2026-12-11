@@ -8267,6 +8267,58 @@ fn a_stored_background_reaches_the_loop_and_survives_a_change_in_the_window() {
     assert_eq!(second, expected.pipeline(false));
 }
 
+/// The stored background picture, which no control offers, is written back
+/// unchanged when the window saves another setting.
+#[test]
+fn a_stored_background_picture_survives_a_save_of_another_setting() {
+    use crate::artwork::BackgroundPicture;
+    use crate::settings::Swatch;
+    let scratch = Scratch::new("background-picture-kept");
+    let stored = UserSettings {
+        background_picture: BackgroundPicture::Sky,
+        ..UserSettings::default()
+    };
+    crate::settings::save(&scratch.file(), &stored, &CameraChoice::Automatic).expect("saved");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let source: Box<dyn LoopSource> = Box::new(Remembers(Arc::clone(&seen)));
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let user = crate::settings::load(&scratch.file());
+    let parts = (source, user, CameraChoice::Automatic, Some(scratch.file()));
+    let (keeper, saved) = keeper_and_saved(parts, false, timing).expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        saved,
+        false,
+    ));
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let colour = Swatch::Blue;
+    app.choose(
+        UserSettings {
+            colour,
+            ..app.saved.user
+        },
+        Instant::now(),
+    );
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    let expected = UserSettings { colour, ..stored };
+    assert_eq!(written(&scratch.file()), Some(expected));
+    let text = std::fs::read_to_string(scratch.file()).expect("read");
+    assert!(
+        text.replace("\r\n", "\n")
+            .lines()
+            .any(|line| line == "background-picture = \"sky\""),
+        "{text}"
+    );
+}
+
 /// The six background notes' identifiers.
 const BACKGROUND_STRIPS: [&str; 6] = [
     "state-strip-background-waiting-blur",
