@@ -238,9 +238,12 @@ that weakens one needs an ADR and explicit user approval.
   state, probabilities and working matte (an outline, not a camera
   picture), the matte store's four mattes, the output thread's one copy
   and the mailbox's three input buffers (camera pictures downscaled to
-  256x144): bounded, zeroed when the effect is switched off, freed with
-  the loop (a matte thread left behind keeps its own until its step
-  returns or the process ends), never logged, written or compared. On the first frame of a new
+  256x144): bounded, zeroed when the effect is switched off (the output's
+  copy at that thread's next attempt to send, as on a new generation),
+  freed with the loop (a matte thread left behind keeps its own until
+  its step returns or the process ends; an inference thread left behind
+  inside a detection that does not return keeps its own input buffer as
+  it keeps the frame it is detecting), never logged, written or compared. On the first frame of a new
   capture generation the store, the waiting input and the inference
   thread's input are zeroed at once; the output's copy at that thread's
   next attempt to send; the matte thread's input, smoothing state,

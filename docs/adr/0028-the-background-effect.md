@@ -783,10 +783,12 @@ designed. The sentences they correct are left above as accepted.
    `privacy-invariants.md` were "bounded, zeroed when the effect is
    switched off and on a new capture generation, freed with the loop".
    The rule says less, and only what the pipeline does: "bounded, zeroed
-   when the effect is switched off, freed with the loop (a matte thread
-   left behind keeps its own until its step returns or
-   the process ends), never logged,
-   written or compared. On the first frame of a new capture generation
+   when the effect is switched off (the output's copy at that thread's
+   next attempt to send, as on a new generation), freed with the loop (a
+   matte thread left behind keeps its own until its step returns or the
+   process ends; an inference thread left behind inside a detection that
+   does not return keeps its own input buffer as it keeps the frame it is
+   detecting), never logged, written or compared. On the first frame of a new capture generation
    the store, the waiting input and the inference thread's input are
    zeroed at once; the output's copy at that thread's next attempt to
    send; the matte thread's input, smoothing state, probabilities and
@@ -806,6 +808,14 @@ designed. The sentences they correct are left above as accepted.
    of the step's start and the first frame after a switch-on of the
    effect, a gap in capture or a new capture generation. A pause in
    capture or a switch does not by itself make a run unanswered.
+7. **Section 8, two more clauses of the same sentence** (found by the
+   privacy review of the pipeline's slice). At the switch-off the output
+   thread's copy is zeroed at that thread's next attempt to send, as on
+   a new generation, not at the switch itself; and an inference thread
+   left behind at a stop inside a detection that does not return keeps
+   its own input buffer, as it already keeps the frame it is detecting.
+   Neither holds anything the thread did not hold before; the rule's
+   sentence names both.
 
 ## Pros and Cons of the Options
 
