@@ -876,7 +876,7 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
-**Seven points of the app side, settled on 2026-12-12** (found by the UI
+**Eight points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
 
 - Section 7 lists "writable by the user" as a condition, and About tells
@@ -922,6 +922,22 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   platforms' tables. How it treats its OWN table when that is malformed
   is decided, with its precedent, in the slice that builds it, and
   entered here when that merges.
+- The check at start (section 3 (b) says "checks itself against the
+  requirement once (`SecCode::for_self`)"): that call alone cannot
+  carry the strictness of the release script's check. Read by the UI
+  lane on 2026-12-12 in Apple's open-source Security (`SecCode.cpp`):
+  `SecCodeCopySelf` takes no flags, and the validity check of running
+  code accepts the strict and no-network flags but not "all
+  architectures" or "nested code", which belong to the static check of a
+  path. So the start makes BOTH checks, each against the requirement:
+  the dynamic one of the running code (strict, no network), which shows
+  that this process is the signed one; and the static one of its own
+  bundle (`SecCode::for_self` → its path → `SecStaticCode::from_path` →
+  the check with all four flags), which is the check the install makes
+  of the successor in place, so the two agree. Through the two crates
+  item 9 names, by their safe API: no `unsafe`, no `codesign` spawn. The
+  check runs on its own thread, off the start path; a failure, a panic
+  inside it, or no verdict yet all read as "does not update itself".
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed
