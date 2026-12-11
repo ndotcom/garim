@@ -628,8 +628,9 @@ const CHEVRON: f32 = 18.0;
 
 /// The chevron at the end of a link row, an own drawing in the 18-point
 /// box the bar's icons use: two strokes meeting at a point towards the
-/// trailing edge, 12 points tall.
-fn chevron(painter: &Painter, centre: Pos2, stroke: Stroke) {
+/// trailing edge, 12 points tall. Also drawn after the main view's link
+/// 이미지 바꾸기, which opens another screen as this row does.
+pub(crate) fn chevron(painter: &Painter, centre: Pos2, stroke: Stroke) {
     let points = vec![
         centre + vec2(-3.0, -6.0),
         centre + vec2(3.0, 0.0),

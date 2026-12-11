@@ -176,7 +176,9 @@ pub struct Source<C: Capture, M> {
     /// none or could not be found, and then every segmenter build of the
     /// loop fails. Read only by `start`.
     segmenter: Option<SegmenterSource>,
-    /// Decoded once (`artwork::load`'s doc: once per process).
+    /// Given by the caller (`RealSource::new`); its background slot is
+    /// shared with the window, so each start's covers fit the picture last
+    /// installed.
     artwork: Result<BundledArtwork, StageError>,
     make_camera: M,
     /// The process's reader watch, where this system has one.
@@ -688,9 +690,11 @@ impl<S: LoopSource> Gate<S> {
         self
     }
 
-    /// Whether the covers can draw the background picture
-    /// ([`Source::has_whole_frame_picture`]), known before the gate opens.
-    /// Never fails.
+    /// Whether the covers could draw the background picture when this gate
+    /// was made: the artwork it was given at start held one
+    /// ([`Source::has_whole_frame_picture`] reads the present). Known before
+    /// the gate opens; a picture installed later is not reflected. Never
+    /// fails.
     pub fn has_whole_frame_picture(&self) -> bool {
         self.whole_frame_picture
     }

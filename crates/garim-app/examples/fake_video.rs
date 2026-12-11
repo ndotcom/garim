@@ -388,6 +388,8 @@ fn main() -> ExitCode {
         fallback_theme: egui::Theme::Light,
         // The scripted covers (`pipeline/support.rs`) hold no picture.
         whole_frame_picture: false,
+        // No picture can be picked: the scripted covers draw none.
+        backgrounds: None,
         // `--model` decides whether the window offers the background
         // effects or refuses them.
         has_segmenter: has_segmenter(model),

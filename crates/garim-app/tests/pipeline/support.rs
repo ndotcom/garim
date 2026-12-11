@@ -143,6 +143,7 @@ pub fn render(colour: Bgr) -> RenderSettings {
         keep_covered: false,
         mask_hold: false,
         background: BackgroundEffect::None,
+        picture: None,
     }
 }
 

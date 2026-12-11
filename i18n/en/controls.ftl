@@ -60,3 +60,27 @@ controls-background-image = Image
 controls-background-unavailable = Installation problem. Install Garim again.
 # draft (background): not yet confirmed by the maintainer
 controls-background-unavailable-detail = A file the background effect needs is missing or damaged. Install Garim again.
+# draft (picker): not yet confirmed by the maintainer
+controls-background-change = Change image
+# draft (picker): not yet confirmed by the maintainer
+picker-title = Background image
+# draft (picker): not yet confirmed by the maintainer
+picker-grid = Choose a background image
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-living-room = Living room photo
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-sea = Sea
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-lake = Lake
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-living = Living room drawing
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-study = Study
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-cafe = Café
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-hills = Hills
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-sky = Sky
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-studio = Studio

@@ -44,8 +44,8 @@ fn draw_with(
     let mut chosen = None;
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
-        let scope = ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter));
-        chosen = scope.inner;
+        let scope = ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, false));
+        chosen = scope.inner.chosen;
         rect = scope.response.rect;
     });
     (tree, chosen, rect)
@@ -64,7 +64,7 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let at = bounds(item(&tree, name)).center();
     let mut chosen = None;
     click(&ctx, at, |ui| {
-        chosen = chosen.or(controls(ui, strings, user, &mut pictures, true));
+        chosen = chosen.or(controls(ui, strings, user, &mut pictures, true, false).chosen);
     });
     chosen
 }
@@ -228,7 +228,7 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
     let (tree, _, _) = draw(&ctx, strings, user, &mut pictures);
     let at = bounds(item(&tree, name)).center();
     click(&ctx, at, |ui| {
-        controls(ui, strings, user, &mut pictures, true);
+        controls(ui, strings, user, &mut pictures, true, false);
     })
 }
 
@@ -727,7 +727,7 @@ fn without_the_model_only_none_can_be_chosen() {
         let at = bounds(item(&tree, name)).center();
         let mut chosen = None;
         click(&ctx, at, |ui| {
-            chosen = chosen.or(controls(ui, &strings, &user, &mut pictures, false));
+            chosen = chosen.or(controls(ui, &strings, &user, &mut pictures, false, false).chosen);
         });
         assert_eq!(chosen, None, "{name}");
     }
@@ -986,4 +986,275 @@ fn with_the_model_there_is_no_reason_and_no_description() {
             assert!(!node.is_disabled(), "{locale:?}");
         }
     }
+}
+
+// The link 이미지 바꾸기 on the 배경 row's label line.
+
+/// One pass of the controls with pictures to pick, the model usable when
+/// `has_segmenter`; the tree, the output and the rect.
+fn draw_link(
+    ctx: &egui::Context,
+    (strings, user, has_segmenter): (&Strings, &UserSettings, bool),
+    pictures: &mut EmojiPictures,
+    events: Vec<egui::Event>,
+) -> (Tree, ControlsOutput, Rect) {
+    draw_picking(ctx, (strings, user, has_segmenter, true), pictures, events)
+}
+
+/// [`draw_link`], with pictures to pick only when `can_pick`.
+fn draw_picking(
+    ctx: &egui::Context,
+    (strings, user, has_segmenter, can_pick): (&Strings, &UserSettings, bool, bool),
+    pictures: &mut EmojiPictures,
+    events: Vec<egui::Event>,
+) -> (Tree, ControlsOutput, Rect) {
+    let mut output = ControlsOutput::default();
+    let mut rect = Rect::NOTHING;
+    let tree = frame(ctx, events, |ui| {
+        let scope = ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, can_pick));
+        output = scope.inner;
+        rect = scope.response.rect;
+    });
+    (tree, output, rect)
+}
+
+/// One pass under 이미지 with the model and pictures.
+fn with_link(strings: &Strings) -> (Tree, ControlsOutput, Rect) {
+    let user = with_background(BackgroundEffect::Picture);
+    draw_link(
+        &themed(),
+        (strings, &user, true),
+        &mut EmojiPictures::new(),
+        Vec::new(),
+    )
+}
+
+fn link(tree: &Tree) -> Option<&Node> {
+    tree.of_role(Role::Link)
+}
+
+/// The three-point strokes (the chevron's shape) inside `area`.
+fn chevrons_in(tree: &Tree, area: Rect) -> usize {
+    let mut found = 0;
+    each_shape(tree, &mut |shape| {
+        if let Shape::Path(path) = shape
+            && path.points.len() == 3
+            && path.points.iter().all(|point| area.contains(*point))
+        {
+            found += 1;
+        }
+    });
+    found
+}
+
+/// The label line above `group`: where a row's right-end text stands.
+fn label_line(group: &Node) -> Rect {
+    let top = bounds(group).top() - space::X2 - tokens::T4_MEDIUM.line_height;
+    Rect::from_min_max(
+        pos2(bounds(group).left(), top),
+        pos2(bounds(group).right(), bounds(group).top()),
+    )
+}
+
+#[test]
+fn the_link_shows_only_under_the_picture_effect_with_the_model_and_pictures() {
+    let strings = english();
+    let text = strings.label(BACKGROUND_CHANGE_ID);
+    for effect in BACKGROUND_EFFECTS {
+        for has_segmenter in [true, false] {
+            for can_pick in [true, false] {
+                let user = with_background(effect);
+                let ctx = themed();
+                let mut pictures = EmojiPictures::new();
+                let shown_with = (&strings, &user, has_segmenter, can_pick);
+                let (tree, _, _) = draw_picking(&ctx, shown_with, &mut pictures, vec![]);
+                let shown = effect == BackgroundEffect::Picture && has_segmenter && can_pick;
+                let case = format!("{effect:?} {has_segmenter} {can_pick}");
+                assert_eq!(link(&tree).is_some(), shown, "{case}");
+                assert_eq!(
+                    painted_texts(&tree, &text).len(),
+                    usize::from(shown),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
+    let strings = english();
+    let text = strings.label(BACKGROUND_CHANGE_ID);
+    let (tree, output, _) = with_link(&strings);
+    assert!(!output.change_picture);
+    let node = link(&tree).expect("no link");
+    assert_eq!(node.label(), Some(text.as_str()));
+    let rect = bounds(node);
+    assert_eq!(chevrons_in(&tree, rect), 1);
+    let background = groups(&tree)[2];
+    assert!(rect.bottom() <= bounds(background).top(), "{rect:?}");
+    assert!((rect.right() - bounds(background).right()).abs() < 0.5);
+
+    let user = with_background(BackgroundEffect::Picture);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
+    let mut opened = false;
+    click(&ctx, rect.center(), |ui| {
+        opened |= controls(ui, &strings, &user, &mut pictures, true, true).change_picture;
+    });
+    assert!(opened, "a click did not open");
+
+    // Tab order: the style group, the middle row, the link, then 배경.
+    let ctx = themed();
+    let mut pass = |events| draw_link(&ctx, (&strings, &user, true), &mut pictures, events);
+    pass(vec![]);
+    for _ in 0..3 {
+        pass(crate::window::test_support::key(egui::Key::Tab));
+    }
+    let (tree, _, _) = pass(vec![]);
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::Link));
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        let (_, output, _) = pass(crate::window::test_support::key(key));
+        assert!(output.change_picture, "{key:?}");
+    }
+}
+
+#[test]
+fn the_link_always_shows_its_chevron() {
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let (tree, _, _) = with_link(&Strings::new(locale));
+        let rect = bounds(link(&tree).expect("no link"));
+        assert_eq!(chevrons_in(&tree, rect), 1, "{locale:?}");
+    }
+}
+
+/// The chosen colour's or emoji's name and the refusal's sentence stand at
+/// the same place as the link and never carry a chevron.
+#[test]
+fn plain_right_end_texts_carry_no_chevron() {
+    let strings = english();
+    for style in [CoverStyle::Mask, CoverStyle::Emoji] {
+        let (tree, _) = shown(&strings, &user(style));
+        let middle = groups(&tree)[1];
+        assert_eq!(chevrons_in(&tree, label_line(middle)), 0, "{style:?}");
+    }
+    let user = with_background(BackgroundEffect::Picture);
+    let (tree, _) = refused(&strings, &user);
+    assert_eq!(chevrons_in(&tree, label_line(groups(&tree)[2])), 0);
+}
+
+#[test]
+fn the_link_and_the_refusal_never_stand_together() {
+    let strings = english();
+    let user = with_background(BackgroundEffect::Picture);
+    let ctx = themed();
+    let (tree, _, _) = draw_link(
+        &ctx,
+        (&strings, &user, false),
+        &mut EmojiPictures::new(),
+        vec![],
+    );
+    assert!(link(&tree).is_none());
+    let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
+    assert_eq!(painted_texts(&tree, &reason).len(), 1);
+    let text = strings.label(BACKGROUND_CHANGE_ID);
+    assert!(painted_texts(&tree, &text).is_empty());
+}
+
+#[test]
+fn the_link_changes_no_height() {
+    let strings = english();
+    let user = with_background(BackgroundEffect::Picture);
+    let (tree, offered) = shown(&strings, &user);
+    let (linked_tree, _, linked) = with_link(&strings);
+    assert_eq!(linked, offered);
+    assert_eq!(every_rect(&linked_tree, linked), every_rect(&tree, offered));
+}
+
+#[test]
+fn the_link_fits_uncut_in_english_and_korean() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let text = strings.label(BACKGROUND_CHANGE_ID);
+        let (tree, _, _) = with_link(&strings);
+        let painted = painted_texts(&tree, &text);
+        let [shape] = painted[..] else {
+            panic!("{locale:?}: painted {} times", painted.len());
+        };
+        assert!(!shape.galley.elided, "{locale:?}: cut");
+        println!("{locale:?}: {} wide", painted_rect(shape).width());
+    }
+}
+
+#[test]
+fn the_link_hover_fills_its_rect() {
+    let strings = english();
+    let user = with_background(BackgroundEffect::Picture);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let (tree, _, _) = draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
+    let rect = bounds(link(&tree).expect("no link"));
+    let fill = tokens::palette(egui::Theme::Light)
+        .bg_neutral_weak_alpha
+        .color32();
+    let filled = |tree: &Tree| {
+        let mut found = 0;
+        each_shape(tree, &mut |shape| {
+            if let Shape::Rect(shape) = shape
+                && shape.rect == rect
+                && shape.fill == fill
+            {
+                found += 1;
+            }
+        });
+        found
+    };
+    assert_eq!(filled(&tree), 0, "filled without a hover");
+    let moved = vec![egui::Event::PointerMoved(rect.center())];
+    draw_link(&ctx, (&strings, &user, true), &mut pictures, moved);
+    let (tree, _, _) = draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
+    assert_eq!(filled(&tree), 1);
+}
+
+/// A click on 이미지 paints the link at once; its node follows on the next
+/// pass, so the keyboard order stays the order seen.
+#[test]
+fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
+    let strings = english();
+    let text = strings.label(BACKGROUND_CHANGE_ID);
+    let user = with_background(BackgroundEffect::None);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let (tree, _, _) = draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
+    let at = bounds(item(&tree, "Image")).center();
+    let mut chosen = None;
+    let tree = click(&ctx, at, |ui| {
+        let output = controls(ui, &strings, &user, &mut pictures, true, true);
+        chosen = chosen.or(output.chosen);
+    });
+    assert_eq!(
+        chosen.map(|it| it.background),
+        Some(BackgroundEffect::Picture)
+    );
+    assert_eq!(painted_texts(&tree, &text).len(), 1);
+    assert!(link(&tree).is_none(), "the node came in the same pass");
+}
+
+#[test]
+fn choosing_away_stops_painting_the_link_in_the_same_pass() {
+    let strings = english();
+    let text = strings.label(BACKGROUND_CHANGE_ID);
+    let user = with_background(BackgroundEffect::Picture);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let (tree, _, _) = draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
+    let at = bounds(item(&tree, "Blur")).center();
+    let mut chosen = None;
+    let tree = click(&ctx, at, |ui| {
+        let output = controls(ui, &strings, &user, &mut pictures, true, true);
+        chosen = chosen.or(output.chosen);
+    });
+    assert_eq!(chosen.map(|it| it.background), Some(BackgroundEffect::Blur));
+    assert!(painted_texts(&tree, &text).is_empty());
 }

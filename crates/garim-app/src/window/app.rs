@@ -100,16 +100,21 @@
 //!   checking and the finding frame is, or would be, shown.
 
 use std::cell::{Cell, RefCell};
+use std::io;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
+use garim_core::FrameSize;
+use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
+use crate::artwork::{self, BackgroundPicture, Backgrounds, Decoded, Installed, PickFailed};
 use crate::i18n::Strings;
 use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
@@ -131,10 +136,11 @@ use crate::view_model::{
 };
 use crate::window::about_view::{self, AboutAction, UpdateLook, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
-use crate::window::controls::{EmojiPictures, controls};
+use crate::window::controls::{ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
+use crate::window::picker_view::{self, BackgroundThumbs};
 use crate::window::settings_view::{
     self, CameraSection, SettingsOutput, StartLanguage, settings_view,
 };
@@ -285,10 +291,16 @@ pub struct Parts {
     /// The theme used only when the system reports none; where it reports
     /// one (macOS and Windows, through winit), the system's theme wins.
     pub fallback_theme: egui::Theme,
-    /// Whether the source's covers can draw the background picture
-    /// (`Source::has_whole_frame_picture`); every `UserSettings::pipeline`
-    /// call is given it.
+    /// Whether the source's covers can draw the background picture at
+    /// start (`Source::has_whole_frame_picture`): the stored picture is
+    /// then the ready one, which every `UserSettings::pipeline_with` call is
+    /// given.
     pub whole_frame_picture: bool,
+    /// The background pictures the source's covers draw, shared with it
+    /// (`artwork::BundledArtwork::backgrounds`): a picture picked in the
+    /// window is installed there. `None` when the artwork did not load: no
+    /// picture is offered.
+    pub backgrounds: Option<Backgrounds>,
     /// Whether the background model's file was found usable at start
     /// (`install::has_segmenter`): only then may the 배경 row offer 흐림
     /// and 이미지. `false` refuses them; a stored effect stays in force.
@@ -668,6 +680,8 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.lock_watch = lock_watch;
             app.guide = GuideState::from(parts.guide);
             app.has_segmenter = parts.has_segmenter;
+            app.backgrounds = parts.backgrounds;
+            app.pick_wake = Arc::from(waker(&cc.egui_ctx));
             app.access = parts.access;
             app.set_access_wake(waker(&cc.egui_ctx));
             app.driver = parts.driver;
@@ -802,6 +816,114 @@ fn waker(ctx: &egui::Context) -> Box<dyn Fn() + Send + Sync> {
     Box::new(move || ctx.request_repaint())
 }
 
+/// How a picked background picture is decoded and fitted
+/// ([`artwork::decode_for_pick`] in the product; a test's own otherwise).
+type Decode =
+    Arc<dyn Fn(BackgroundPicture, Option<FrameSize>) -> Result<Decoded, PickFailed> + Send + Sync>;
+
+/// How the pick worker's thread is started ([`spawn_pick_thread`] in the
+/// product; a test's may fail).
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// Starts the pick worker's thread under its name.
+fn spawn_pick_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("garim-picture".to_owned())
+        .spawn(job)
+        .map(drop)
+}
+
+/// What the pick worker hands back for one picture.
+struct Picked {
+    picture: BackgroundPicture,
+    result: Result<Decoded, PickFailed>,
+}
+
+/// The worker's one-slot mailbox: the picture waiting to be decoded (a new
+/// pick replaces it), and whether the app has let the worker go.
+type Mailbox = Arc<(Mutex<(Option<BackgroundPicture>, bool)>, Condvar)>;
+
+/// One named thread that decodes and fits the picture last posted, off the
+/// window's thread and the loop's, and sends each result back with a wake.
+/// Dropping it lets the thread end after the decode it is in; nothing joins
+/// it.
+struct PickWorker {
+    mailbox: Mailbox,
+    results: mpsc::Receiver<Picked>,
+}
+
+impl PickWorker {
+    /// Starts the thread, which fits to the size `backgrounds` last
+    /// recorded. Fails only when the thread cannot be started.
+    fn start(
+        backgrounds: Backgrounds,
+        decode: Decode,
+        spawn: Spawn,
+        wake: Wake,
+    ) -> io::Result<Self> {
+        let mailbox = Mailbox::default();
+        let (sender, results) = mpsc::channel();
+        let shared = Arc::clone(&mailbox);
+        spawn(Box::new(move || {
+            // Declared before the sender, so dropped after it: when the
+            // thread ends for any reason (a decode that panics among them)
+            // the window is woken with the channel already closed, and
+            // [`App::drain_picks`] sees the worker gone at that pass.
+            let _ended = WakeOnDrop(Arc::clone(&wake));
+            let sender = sender;
+            while let Some(picture) = next_pick(&shared) {
+                let result = decode(picture, backgrounds.size());
+                if sender.send(Picked { picture, result }).is_err() {
+                    return;
+                }
+                wake();
+            }
+        }))?;
+        Ok(PickWorker { mailbox, results })
+    }
+
+    /// Posts `picture`, replacing one that waits.
+    fn post(&self, picture: BackgroundPicture) {
+        let (slot, ready) = &*self.mailbox;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).0 = Some(picture);
+        ready.notify_one();
+    }
+}
+
+impl Drop for PickWorker {
+    fn drop(&mut self) {
+        let (slot, ready) = &*self.mailbox;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        ready.notify_one();
+    }
+}
+
+/// Calls its wake when dropped: the pick worker's thread holds one so that
+/// its end, normal or by a panic, is seen by the window.
+struct WakeOnDrop(Wake);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// The next picture posted to `mailbox`, waiting for one; `None` once the
+/// worker is let go.
+fn next_pick(mailbox: &Mailbox) -> Option<BackgroundPicture> {
+    let (slot, ready) = &**mailbox;
+    let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if held.1 {
+            return None;
+        }
+        if let Some(picture) = held.0.take() {
+            return Some(picture);
+        }
+        held = ready.wait(held).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 /// The app's tray: `None` when none was built, whatever the reason, so
 /// closing the window quits.
 fn tray_from(built: Result<Box<dyn TrayHandle>, NoTray>) -> Option<TrayState> {
@@ -844,6 +966,9 @@ enum Screen {
     About,
     /// Help, reached from the main screen's Help button and the tray.
     Help,
+    /// The background picker: the preview and the pictures, reached from
+    /// the link 이미지 바꾸기 on the 배경 row.
+    Picker,
 }
 
 impl Screen {
@@ -851,9 +976,15 @@ impl Screen {
     fn back(self) -> Option<Screen> {
         match self {
             Screen::Main => None,
-            Screen::Settings | Screen::Help => Some(Screen::Main),
+            Screen::Settings | Screen::Help | Screen::Picker => Some(Screen::Main),
             Screen::About => Some(Screen::Settings),
         }
+    }
+
+    /// Whether the screen shows the live preview, and so counts as the
+    /// main view for the loop's demand: the main screen and the picker.
+    fn main_like(self) -> bool {
+        matches!(self, Screen::Main | Screen::Picker)
     }
 }
 
@@ -1080,13 +1211,31 @@ struct App {
     /// gives it what the settings file says.
     guide: GuideState,
     pictures: EmojiPictures,
+    /// The picker's thumbnails, made one per picker pass.
+    thumbs: BackgroundThumbs,
     /// `Some` exactly when a tray was built; closing then hides.
     tray: Option<TrayState>,
     /// What [`Keeper::allow_reader_starts`] was last told; `None` before
     /// the first pass.
     reader_starts_sent: Option<bool>,
-    /// [`Parts::whole_frame_picture`].
-    whole_frame_picture: bool,
+    /// [`Parts::backgrounds`]; `None` until [`run`] gives the parts'.
+    backgrounds: Option<Backgrounds>,
+    /// The id of the picture the covers can draw: the stored one at start
+    /// when [`Parts::whole_frame_picture`], then each picked picture once
+    /// it is installed. The settings sent name it, never a picture still
+    /// being prepared.
+    ready: Option<NonZeroU8>,
+    /// The thread that prepares picked pictures, started at the first pick.
+    picks: Option<PickWorker>,
+    /// What that thread decodes with; [`artwork::decode_for_pick`] unless a
+    /// test replaces it before the first pick.
+    decode: Decode,
+    /// How that thread is started; [`spawn_pick_thread`] unless a test
+    /// replaces it before the first pick.
+    spawn: Spawn,
+    /// Called by that thread after each result; [`run`] gives it the
+    /// window's wake, a no-op until then.
+    pick_wake: Wake,
     /// [`Parts::has_segmenter`]; `false` until [`run`] gives it, so an app
     /// nobody told about the model refuses the background effects.
     has_segmenter: bool,
@@ -1321,6 +1470,7 @@ impl App {
             saved.user.background,
             whole_frame_picture,
         ));
+        let ready = whole_frame_picture.then(|| saved.user.background_picture.id());
         App {
             keeper,
             preview,
@@ -1332,9 +1482,15 @@ impl App {
             saved,
             guide: GuideState::from(settings::Guide::Done),
             pictures: EmojiPictures::new(),
+            thumbs: BackgroundThumbs::new(),
             tray,
             reader_starts_sent: None,
-            whole_frame_picture,
+            backgrounds: None,
+            ready,
+            picks: None,
+            decode: Arc::new(artwork::decode_for_pick),
+            spawn: spawn_pick_thread,
+            pick_wake: Arc::new(|| {}),
             has_segmenter: false,
             hidden: false,
             quitting: false,
@@ -1406,7 +1562,7 @@ impl App {
     /// the main screen forgets a remembered "open System Settings"; leaving
     /// About ends its visit for the update check's result.
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
-        if self.screen == Screen::Main && next != Screen::Main {
+        if self.screen.main_like() && !next.main_like() {
             self.left_main = true;
             self.open_after_request = None;
         }
@@ -1444,24 +1600,18 @@ impl App {
             cameras.refresh(keeper, view.cameras_listed);
             cameras.group_shown(stored)
         });
-        let choices = (&self.saved.user, &mut self.pictures, self.has_segmenter);
-        let (bar, main, chosen) = paint(ui, self.system, &self.strings, &shown, choices);
+        // The two main-like screens share this pass and differ only in what
+        // is painted under the preview and what is done with it.
+        let main = if self.screen == Screen::Picker {
+            self.draw_picker(ui, &shown, now.0)
+        } else {
+            self.draw_controls(ui, &shown, now.0)
+        };
         if main.strip_closed {
             self.take_strip_close();
         }
-        if bar.close_clicked {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-        }
-        // Nothing is chosen, and nothing navigates, under the refused
-        // Quit's dialog. egui blocks a modal's underlay only from the pass
-        // after the one that opened it (the top modal layer is set at the
-        // end of a pass), and the tray's Quit opens it in this pass's
-        // `logic`, so the app's own state decides.
-        if let Some(next) = chosen.filter(|_| self.refusal.is_none()) {
-            self.choose(next, now.0);
-        }
-        // Not under a dialog either, for the same reason. One press is one
-        // retry: after a failed start it starts the loop again, and on a
+        // Not under a dialog, for the reason `draw_controls` gives. One
+        // press is one retry: after a failed start it starts the loop again, and on a
         // running loop's camera row it asks that loop to reopen its camera.
         // Either way the row and its button leave while that runs.
         if main.try_again && !self.dialog_open() {
@@ -1473,13 +1623,70 @@ impl App {
         if main.choose_camera && !self.dialog_open() {
             self.open_camera_group(ui.ctx());
         }
-        if bar.settings_clicked && self.refusal.is_none() {
+        shown
+    }
+
+    /// The main screen's paint of `shown` at `now`: the bar, the preview
+    /// block and the controls; what the user did there is acted on, and the
+    /// strip's buttons are returned to [`App::draw`].
+    fn draw_controls(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
+        let can_pick = self.backgrounds.is_some();
+        let choices = (&self.saved.user, &mut self.pictures);
+        let flags = (self.has_segmenter, can_pick);
+        let (bar, main, output) = paint(ui, self.system, &self.strings, shown, choices, flags);
+        if bar.close_clicked {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        // This pass's own effect: the link acts only while it is painted.
+        let effect = output
+            .chosen
+            .map_or(self.saved.user.background, |next| next.background);
+        // Nothing is chosen, and nothing navigates, under the refused
+        // Quit's dialog. egui blocks a modal's underlay only from the pass
+        // after the one that opened it (the top modal layer is set at the
+        // end of a pass), and the tray's Quit opens it in this pass's
+        // `logic`, so the app's own state decides.
+        let free = self.refusal.is_none();
+        if let Some(next) = output.chosen.filter(|_| free) {
+            self.choose(next, now);
+        }
+        if output.change_picture && free && effect == BackgroundEffect::Picture {
+            self.set_screen(ui.ctx(), Screen::Picker);
+        }
+        if bar.settings_clicked && free {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
-        if bar.help_clicked && self.refusal.is_none() {
+        if bar.help_clicked && free {
             self.set_screen(ui.ctx(), Screen::Help);
         }
-        shown
+        main
+    }
+
+    /// The picker's paint of `shown` at `now`: the bar, the preview block
+    /// and the grid. A picture activated is chosen as the controls' choices
+    /// are (not under the refused Quit's dialog); Back and the close button
+    /// act as on the other sub-screens. Another pass is asked for while a
+    /// thumbnail is still to be made.
+    fn draw_picker(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
+        let choices = (&self.saved.user, &mut self.thumbs);
+        let (bar, main, picked) = paint_picker(ui, self.system, &self.strings, shown, choices);
+        if bar.close_clicked {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        if let Some(picture) = picked.filter(|_| self.refusal.is_none()) {
+            let next = UserSettings {
+                background_picture: picture,
+                ..self.saved.user
+            };
+            self.choose(next, now);
+        }
+        if bar.back_clicked && !self.dialog_open() {
+            self.set_screen(ui.ctx(), Screen::Main);
+        }
+        if self.thumbs.pending() {
+            ui.ctx().request_repaint();
+        }
+        main
     }
 
     /// The strip's close button was pressed in this pass. The strip closed
@@ -1496,16 +1703,114 @@ impl App {
 
     /// The user chose `next` at `now`: the keeper has it in this pass, and
     /// the file once it has stood. The preview's background note follows
-    /// what `next` sends without a matte from this pass on.
+    /// what `next` sends without a matte from this pass on. The settings
+    /// sent name the ready picture; a change of picture to one that is not
+    /// ready is posted to the pick worker, and the settings name it only
+    /// once it is installed ([`App::drain_picks`]).
     fn choose(&mut self, next: UserSettings, now: Instant) {
+        let stored = self.saved.user.background_picture;
         if self.saved.choose(next, now) {
-            self.keeper
-                .set_settings(next.pipeline(self.whole_frame_picture));
-            self.preview
-                .set_background_sent(view_model::no_matte_output(
-                    next.background,
-                    self.whole_frame_picture,
-                ));
+            self.keeper.set_settings(next.pipeline_with(self.ready));
+            self.send_background_note();
+            let picture = next.background_picture;
+            if picture != stored && Some(picture.id()) != self.ready {
+                self.post_pick(picture, now);
+            }
+        }
+    }
+
+    /// Tells the preview what the stored settings send without a matte.
+    fn send_background_note(&mut self) {
+        self.preview
+            .set_background_sent(view_model::no_matte_output(
+                self.saved.user.background,
+                self.ready.is_some(),
+            ));
+    }
+
+    /// Hands `picture` to the pick worker, starting it on the first pick;
+    /// nothing without pictures. A worker that cannot start is a failed
+    /// pick ([`App::pick_failed`]).
+    fn post_pick(&mut self, picture: BackgroundPicture, now: Instant) {
+        let Some(backgrounds) = self.backgrounds.clone() else {
+            return;
+        };
+        if self.picks.is_none() {
+            let (decode, wake) = (Arc::clone(&self.decode), Arc::clone(&self.pick_wake));
+            match PickWorker::start(backgrounds, decode, self.spawn, wake) {
+                Ok(worker) => self.picks = Some(worker),
+                Err(_) => {
+                    self.pick_failed(picture, now);
+                    return;
+                }
+            }
+        }
+        if let Some(worker) = &self.picks {
+            worker.post(picture);
+        }
+    }
+
+    /// Takes the pick worker's results, in order ([`App::take_pick`]). A
+    /// worker whose thread ended (a decode that panicked) is dropped, so the
+    /// next pick starts a fresh one, and a chosen picture it left unready is
+    /// a failed pick ([`App::pick_failed`]).
+    fn drain_picks(&mut self, now: Instant) {
+        while let Some(worker) = &self.picks {
+            match worker.results.try_recv() {
+                Ok(picked) => self.take_pick(picked, now),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.picks = None;
+                    let stored = self.saved.user.background_picture;
+                    if Some(stored.id()) != self.ready {
+                        self.pick_failed(stored, now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One result: dropped unless its picture is still the chosen one and
+    /// not ready yet. A prepared picture is installed, then the settings
+    /// name it; one whose fit is for a size no loop runs at any more is
+    /// posted again; a failure is [`App::pick_failed`].
+    fn take_pick(&mut self, Picked { picture, result }: Picked, now: Instant) {
+        let id = picture.id();
+        let chosen = self.saved.user.background_picture == picture;
+        let Some(backgrounds) = self.backgrounds.clone().filter(|_| chosen) else {
+            return;
+        };
+        if self.ready == Some(id) {
+            return;
+        }
+        match result {
+            Ok((decoded, fitted)) => match backgrounds.install(id, decoded, fitted) {
+                Installed::Fitted => {
+                    self.ready = Some(id);
+                    self.keeper
+                        .set_settings(self.saved.user.pipeline_with(self.ready));
+                    self.send_background_note();
+                }
+                Installed::NeedsFit(_) => self.post_pick(picture, now),
+            },
+            Err(_) => self.pick_failed(picture, now),
+        }
+    }
+
+    /// `picture` could not be prepared: one warning naming it, and the
+    /// chosen picture is put back to the ready one (equal settings, so the
+    /// keeper is told nothing). With none ready the choice stays.
+    fn pick_failed(&mut self, picture: BackgroundPicture, now: Instant) {
+        tracing::warn!(
+            picture = picture.name(),
+            "a chosen background picture could not be prepared"
+        );
+        if let Some(back) = self.ready.and_then(BackgroundPicture::from_id) {
+            let next = UserSettings {
+                background_picture: back,
+                ..self.saved.user
+            };
+            self.saved.choose(next, now);
         }
     }
 
@@ -1565,6 +1870,7 @@ impl App {
         }
         self.drain_tray(ctx, now);
         self.drain_opened_again(ctx, close_requested);
+        self.drain_picks(now);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease. A launch under way asks
@@ -1764,7 +2070,7 @@ impl App {
         RestartFacts {
             successor: self.restart_seam.successor,
             attempt: self.attempt,
-            shown: self.visible(reported) != Some(false) && self.screen == Screen::Main,
+            shown: self.visible(reported) != Some(false) && self.screen.main_like(),
             frontmost: self.frontmost_now,
             quit_allowed: quit_allowed(facts.readers, facts.loop_exists_or_starting),
             loop_alive: view_model::loop_alive(self.keeper.view().phase) || self.demand_just_ended,
@@ -2055,8 +2361,15 @@ impl App {
                 self.set_screen(ui.ctx(), Screen::Settings);
             }
             match (self.screen, self.setup()) {
-                (Screen::Main, Some(step)) => self.draw_setup(ui, step, now.0),
-                (Screen::Main, None) => {
+                // A setup step shows on the main screen; the picker leaves
+                // for it, so it never holds the preview then.
+                (Screen::Main | Screen::Picker, Some(step)) => {
+                    if self.screen == Screen::Picker {
+                        self.set_screen(ui.ctx(), Screen::Main);
+                    }
+                    self.draw_setup(ui, step, now.0);
+                }
+                (Screen::Main | Screen::Picker, None) => {
                     self.setup_shown = false;
                     self.driver_shown = false;
                     self.draw_main(ui, now, reported);
@@ -2382,7 +2695,7 @@ impl App {
     /// renew the keeper's lease. Settings, About, Help, a setup step and a
     /// launch under way ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
-        self.screen == Screen::Main
+        self.screen.main_like()
             && !self.launching()
             && self.setup().is_none()
             && self.visible(reported) != Some(false)
@@ -2827,32 +3140,68 @@ fn confirm_body(
 /// Paints the window for one pass from `shown` alone: the frame, the top
 /// bar, the resize zones, the preview block and, on the same surface
 /// under it, the controls showing `choices`' settings, with the background
-/// effects offered only when `choices`' last member says the model is
-/// usable. Returns what the user did in the bar and in the block, and the
-/// settings chosen in the controls, if they changed.
+/// effects offered only when the model is usable (`has_segmenter`) and the
+/// link to the picker only when a picture can be picked (`can_pick`).
+/// Returns what the user did in the bar, in the block and in the controls.
 fn paint(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-    (user, pictures, has_segmenter): (&UserSettings, &mut EmojiPictures, bool),
-) -> (BarOutput, MainOutput, Option<UserSettings>) {
+    (user, pictures): (&UserSettings, &mut EmojiPictures),
+    (has_segmenter, can_pick): (bool, bool),
+) -> (BarOutput, MainOutput, ControlsOutput) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
     chrome::resize_zones(ui, system);
+    let (main, output) = block(ui, system, |ui| {
+        let main = main_view(ui, shown, system, strings);
+        let output = controls(ui, strings, user, pictures, has_segmenter, can_pick);
+        (main, output)
+    });
+    (bar, main, output)
+}
+
+/// The window's block under the bar (`bg-layer-default`, `space-x4` above
+/// and below, the system's corners), filled by `inside`.
+fn block<R>(ui: &mut Ui, system: System, inside: impl FnOnce(&mut Ui) -> R) -> R {
     let palette = tokens::palette(ui.ctx().theme());
     let block = tokens::space::X4 as i8;
-    let (main, chosen) = egui::Frame::NONE
+    egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
         .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            let main = main_view(ui, shown, system, strings);
-            (main, controls(ui, strings, user, pictures, has_segmenter))
+            inside(ui)
         })
-        .inner;
-    (bar, main, chosen)
+        .inner
+}
+
+/// Paints the picker for one pass from `shown` alone: the frame, the
+/// sub-screen bar with its title, the resize zones, the preview block as
+/// [`paint`] draws it and, under it, the grid of pictures with `user`'s
+/// picture chosen, making at most one thumbnail of `thumbs` first. Returns
+/// what the user did in the bar and in the block, and the picture
+/// activated, if any.
+fn paint_picker(
+    ui: &mut Ui,
+    system: System,
+    strings: &Strings,
+    shown: &PassOutput,
+    (user, thumbs): (&UserSettings, &mut BackgroundThumbs),
+) -> (BarOutput, MainOutput, Option<BackgroundPicture>) {
+    chrome::frame(ui, system);
+    let title = strings.label(picker_view::TITLE_ID);
+    let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
+    chrome::resize_zones(ui, system);
+    thumbs.make_one(ui.ctx());
+    let (main, picked) = block(ui, system, |ui| {
+        let main = main_view(ui, shown, system, strings);
+        let picked = picker_view::picker(ui, strings, user.background_picture, thumbs);
+        (main, picked)
+    });
+    (bar, main, picked)
 }
 
 /// Whether this pass's input holds a first press of Escape. The system's
@@ -2960,7 +3309,7 @@ fn paint_sub(
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
         Screen::Help => help_view::TITLE_ID,
-        Screen::About | Screen::Main => about_view::TITLE_ID,
+        Screen::About | Screen::Main | Screen::Picker => about_view::TITLE_ID,
     };
     let title = strings.label(title_id);
     let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
@@ -2992,7 +3341,7 @@ fn paint_sub(
                     help_view(ui, strings, warning.as_deref());
                     (SettingsOutput::default(), None)
                 }
-                Screen::Main => (SettingsOutput::default(), None),
+                Screen::Main | Screen::Picker => (SettingsOutput::default(), None),
             }
         })
         .inner;

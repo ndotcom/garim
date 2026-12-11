@@ -1255,12 +1255,15 @@ mod tests {
         }
     }
 
-    /// The emoji's Korean names and every English string are drafts.
+    /// The emoji's and the picker's Korean and every English string are
+    /// drafts.
     #[test]
     fn the_controls_drafts_are_marked() {
         for id in CONTROLS_IDS {
             assert!(marked_draft(EN_CONTROLS, id), "en {id}");
-            let draft_in_korean = id.starts_with("controls-emoji-");
+            let draft_in_korean = id.starts_with("controls-emoji-")
+                || id.starts_with("picker-")
+                || *id == "controls-background-change";
             assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");
         }
     }

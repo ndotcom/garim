@@ -41,7 +41,7 @@
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
-//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio`; read at start, set only by editing the file |
+//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
 //! | `language` | `system`, `en`, `ko` |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
@@ -72,9 +72,8 @@
 //! never leaves a partial file. Keys this build does not know are kept:
 //! `save` re-reads the file's table and overwrites only its own keys, so an
 //! older build does not drop what a newer one wrote. Comments and key order
-//! are not kept; the file is not meant for hand editing, except for
-//! `background-picture`, which no control offers and which is set only by
-//! editing the file. The file is read once, at start, and every save writes
+//! are not kept; the file is not meant for hand editing. The file is read
+//! once, at start, and every save writes
 //! the stored value back, so an edit made while Garim runs is overwritten
 //! by the next save: edit it while Garim is not running. `rename` replaces a
 //! symbolic link at the target, not what it points to. `load` removes temp
@@ -97,6 +96,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
@@ -146,8 +146,8 @@ pub struct UserSettings {
     /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
     /// 배경 이미지: which bundled picture the 이미지 background and the
-    /// face-lost cover's 이미지 fill draw. Read at start; no control offers
-    /// it, so only the settings file sets it.
+    /// face-lost cover's 이미지 fill draw. Chosen on the window's picker,
+    /// which the 배경 row's link 이미지 바꾸기 opens under 이미지.
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,
@@ -181,12 +181,27 @@ impl UserSettings {
     /// background is sent as stored, a picture or not: the effect has no
     /// solid choice, "none" would send the room, and the cover draws the
     /// solid colour for a picture it does not have (ADR-0028, item 5). The
-    /// picture itself is decoded by the source at start.
+    /// picture itself is decoded by the source at start. With a picture,
+    /// the stored [`UserSettings::background_picture`] is the one named:
+    /// [`UserSettings::pipeline_with`] its id.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
+        self.pipeline_with(whole_frame_picture.then(|| self.background_picture.id()))
+    }
+
+    /// [`UserSettings::pipeline`] with `ready`, the id of the picture the
+    /// covers can draw (`None`: none). `RenderSettings::picture` names it
+    /// while a picture is in use (the background effect is 이미지, or the
+    /// face-lost setting is the cover with the 이미지 fill), and is `None`
+    /// otherwise, so a change of picture while none is drawn leaves the
+    /// settings equal and the loop builds nothing. Never fails.
+    pub fn pipeline_with(&self, ready: Option<NonZeroU8>) -> pipeline::Settings {
+        let image_fill =
+            self.face_lost == FaceLost::Cover && self.face_lost_fill == WholeFrameFill::Image;
+        let in_use = self.background == BackgroundEffect::Picture || image_fill;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
             FaceLost::Cover => FaceLostSetting::WholeFrameCover(match self.face_lost_fill {
-                WholeFrameFill::Image if whole_frame_picture => WholeFrameFill::Image,
+                WholeFrameFill::Image if ready.is_some() => WholeFrameFill::Image,
                 _ => WholeFrameFill::Solid,
             }),
             FaceLost::Freeze => FaceLostSetting::Freeze,
@@ -208,6 +223,7 @@ impl UserSettings {
                 // frame-sized buffer a stand needs.
                 mask_hold: self.style == CoverStyle::Mask,
                 background: self.background,
+                picture: if in_use { ready } else { None },
             },
         }
     }

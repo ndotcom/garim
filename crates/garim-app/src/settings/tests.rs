@@ -771,6 +771,8 @@ fn pipeline_settings_follow_the_user_settings() {
             keep_covered: false,
             mask_hold: false,
             background: BackgroundEffect::Blur,
+            // The face-lost cover draws the picture, so it is named.
+            picture: Some(BackgroundPicture::Studio.id()),
         }
     );
     for (face_lost, fill, expected) in [
@@ -802,6 +804,84 @@ fn pipeline_settings_follow_the_user_settings() {
         };
         assert_eq!(settings.pipeline(true).face_lost, expected);
     }
+}
+
+/// The render settings name a picture only while one is drawn: the
+/// background effect is 이미지, or the face-lost setting is the cover with
+/// the 이미지 fill (and a picture is ready). Otherwise `None`, so choosing
+/// another picture then leaves the settings equal.
+#[test]
+fn pipeline_names_the_picture_only_while_one_is_in_use() {
+    let ready = Some(BackgroundPicture::Sea.id());
+    let effects = [
+        BackgroundEffect::None,
+        BackgroundEffect::Blur,
+        BackgroundEffect::Picture,
+    ];
+    let lost = [
+        (FaceLost::Blur, WholeFrameFill::Image),
+        (FaceLost::Cover, WholeFrameFill::Solid),
+        (FaceLost::Cover, WholeFrameFill::Image),
+        (FaceLost::Freeze, WholeFrameFill::Image),
+        (FaceLost::AsIs, WholeFrameFill::Image),
+    ];
+    for background in effects {
+        for (face_lost, face_lost_fill) in lost {
+            let settings = UserSettings {
+                background,
+                face_lost,
+                face_lost_fill,
+                background_picture: BackgroundPicture::Cafe,
+                ..UserSettings::default()
+            };
+            let in_use = background == BackgroundEffect::Picture
+                || (face_lost, face_lost_fill) == (FaceLost::Cover, WholeFrameFill::Image);
+            let expected = if in_use { ready } else { None };
+            let case = format!("{background:?} {face_lost:?} {face_lost_fill:?}");
+            assert_eq!(
+                settings.pipeline_with(ready).render.picture,
+                expected,
+                "{case}"
+            );
+            assert_eq!(settings.pipeline_with(None).render.picture, None, "{case}");
+            let other = UserSettings {
+                background_picture: BackgroundPicture::Hills,
+                ..settings
+            };
+            assert!(
+                other.pipeline_with(ready) == settings.pipeline_with(ready),
+                "{case}: the stored picture is not what is sent"
+            );
+        }
+    }
+}
+
+/// `pipeline(true)` names the stored picture (the start's ready picture is
+/// the stored one); `pipeline(false)` names none, as `pipeline_with(None)`.
+#[test]
+fn pipeline_true_names_the_chosen_picture() {
+    let settings = UserSettings {
+        background: BackgroundEffect::Picture,
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        background_picture: BackgroundPicture::Lake,
+        ..UserSettings::default()
+    };
+    assert_eq!(
+        settings.pipeline(true),
+        settings.pipeline_with(Some(BackgroundPicture::Lake.id()))
+    );
+    assert_eq!(settings.pipeline(false), settings.pipeline_with(None));
+    assert_eq!(
+        settings.pipeline(false).face_lost,
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
+    );
+    assert_eq!(
+        settings
+            .pipeline_with(Some(BackgroundPicture::Sea.id()))
+            .face_lost,
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
+    );
 }
 
 /// The background is sent as stored, unlike the whole-frame fill, whether
