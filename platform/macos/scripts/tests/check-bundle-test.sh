@@ -34,8 +34,11 @@ extension_name=me.netwalk.garim.camera-extension
 model_name=fixture_model.onnx
 landmark_name=fixture_landmarks.onnx
 landmark_place=models/face_landmarks_detector
+segmenter_name=fixture_segmenter.onnx
+segmenter_place=models/selfie_segmenter_landscape
 licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md
+    models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt
@@ -91,9 +94,11 @@ exe "$bin/main-rpath" arm64 13.0 "$bin/libextra.dylib" -Wl,-rpath,@executable_pa
 
 printf 'not a model: a fixture for check-bundle-test.sh\n' >"$bin/$model_name"
 model_hash=$(shasum -a 256 "$bin/$model_name" | cut -d' ' -f1)
-# The second model's bytes differ from the first's, so each hash names one file.
+# Each model's bytes differ from the others', so each hash names one file.
 printf 'not a landmark model: a fixture for check-bundle-test.sh\n' >"$bin/$landmark_name"
 landmark_hash=$(shasum -a 256 "$bin/$landmark_name" | cut -d' ' -f1)
+printf 'not a segmentation model: a fixture for check-bundle-test.sh\n' >"$bin/$segmenter_name"
+segmenter_hash=$(shasum -a 256 "$bin/$segmenter_name" | cut -d' ' -f1)
 
 # The commented entry ahead of the real ones must not be read. The landmark
 # entry comes first, as in the real manifest.
@@ -102,6 +107,16 @@ name    = \"yunet\"
 license = \"MIT\"
 file    = \"$model_name\"
 sha256  = \"$model_hash\""
+landmark_entry="[[model]]
+name    = \"face_landmarks_detector\"
+license = \"Apache-2.0\"
+file    = \"$landmark_name\"
+sha256  = \"$landmark_hash\""
+segmenter_entry="[[model]]
+name    = \"selfie_segmenter_landscape\"
+license = \"Apache-2.0\"
+file    = \"$segmenter_name\"
+sha256  = \"$segmenter_hash\""
 manifest=$tmp/MANIFEST.toml
 cat >"$manifest" <<EOF
 # [[model]]
@@ -109,11 +124,9 @@ cat >"$manifest" <<EOF
 # file     = "commented.onnx"
 # sha256   = "0000000000000000000000000000000000000000000000000000000000000000"
 
-[[model]]
-name    = "face_landmarks_detector"
-license = "Apache-2.0"
-file    = "$landmark_name"
-sha256  = "$landmark_hash"
+$landmark_entry
+
+$segmenter_entry
 
 $yunet_entry
 EOF
@@ -121,9 +134,12 @@ EOF
 # CFBundleShortVersionString, 0.0.1.
 workspace=$tmp/Cargo.toml
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2024"\n' >"$workspace"
-# The same manifest without the landmark entry.
+# Two copies of the manifest, one without the landmark entry and one
+# without the segmenter's.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
-printf '%s\n' "$yunet_entry" >"$no_landmark_manifest"
+printf '%s\n\n%s\n' "$segmenter_entry" "$yunet_entry" >"$no_landmark_manifest"
+no_segmenter_manifest=$tmp/no-segmenter-MANIFEST.toml
+printf '%s\n\n%s\n' "$landmark_entry" "$yunet_entry" >"$no_segmenter_manifest"
 
 # write_plist <file> <identifier> <executable> <build number>
 write_plist() {
@@ -168,12 +184,13 @@ echo 'fixture notices' >"$runtime_dir/ThirdPartyNotices.txt"
 good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
     "$good/Contents/Resources/models/yunet" "$good/Contents/Resources/$landmark_place" \
-    "$good/Contents/Library/SystemExtensions"
+    "$good/Contents/Resources/$segmenter_place" "$good/Contents/Library/SystemExtensions"
 cp "$host_plist" "$good/Contents/Info.plist"
 cp "$bin/main" "$good/Contents/MacOS/Garim"
 cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
 cp "$bin/$landmark_name" "$good/Contents/Resources/$landmark_place/$landmark_name"
+cp "$bin/$segmenter_name" "$good/Contents/Resources/$segmenter_place/$segmenter_name"
 for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
@@ -371,7 +388,7 @@ status=0
 out=$("$check" "$app" --manifest "$no_landmark_manifest" 2>&1) || status=$?
 verdict a_manifest_without_the_landmark_entry_fails 1 \
     "check-bundle: model-once: the manifest's face_landmarks_detector entry has no usable file and sha256" \
-    '!yunet entry' '!models/yunet'
+    '!yunet entry' '!selfie_segmenter_landscape entry' '!models/yunet'
 
 # An unusable entry of one model does not stop the check of the next one.
 fresh a_manifest_without_the_yunet_entry_still_checks_the_landmark_model
@@ -382,7 +399,38 @@ status=0
 out=$("$check" "$app" --manifest "$tmp/landmark-only-MANIFEST.toml" 2>&1) || status=$?
 verdict a_manifest_without_the_yunet_entry_still_checks_the_landmark_model 1 \
     "the manifest's yunet entry has no usable file and sha256" \
+    "the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
     "Contents/Resources/$landmark_place/$landmark_name does not have"
+
+# The third model, the person segmentation: each verdict names its own
+# place and never the other models'.
+fresh a_missing_segmenter_model_fails
+rm "$app/Contents/Resources/$segmenter_place/$segmenter_name"
+run_check
+verdict a_missing_segmenter_model_fails 1 \
+    "check-bundle: model-once: no Contents/Resources/$segmenter_place/$segmenter_name" \
+    '!models/yunet' '!face_landmarks_detector/'
+
+fresh a_segmenter_model_with_another_hash_fails
+printf 'X' | dd of="$app/Contents/Resources/$segmenter_place/$segmenter_name" bs=1 seek=0 conv=notrunc 2>/dev/null
+run_check
+verdict a_segmenter_model_with_another_hash_fails 1 \
+    "check-bundle: model-once: Contents/Resources/$segmenter_place/$segmenter_name does not have the manifest's SHA-256" \
+    '!models/yunet' '!face_landmarks_detector/'
+
+fresh a_manifest_without_the_segmenter_entry_fails
+status=0
+out=$("$check" "$app" --manifest "$no_segmenter_manifest" 2>&1) || status=$?
+verdict a_manifest_without_the_segmenter_entry_fails 1 \
+    "check-bundle: model-once: the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
+    '!yunet entry' '!face_landmarks_detector entry' '!models/yunet' '!face_landmarks_detector/'
+
+fresh a_missing_segmenter_licence_fails
+rm "$app/Contents/Resources/licenses/$segmenter_place/LICENSE"
+run_check
+verdict a_missing_segmenter_licence_fails 1 \
+    "check-bundle: licences: Contents/Resources/licenses/$segmenter_place/LICENSE is missing" \
+    '!models/yunet' '!face_landmarks_detector/'
 
 fresh a_wrong_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$app/Contents/Info.plist"
@@ -1134,7 +1182,7 @@ run_check
 verdict a_missing_health_mask_apache_text_fails 1 \
     'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE-2.0.txt is missing'
 
-for model in yunet face_landmarks_detector; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
     fresh "a_missing_model_card_fails_$model"
     rm "$(licenses_of)/models/$model/MODEL_CARD.md"
     run_check
@@ -1274,7 +1322,7 @@ verdict bundle_host_writes_the_source_line 0
 
 status=0
 out=""
-for model in yunet face_landmarks_detector; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
     cmp -s "$repository/models/$model/MODEL_CARD.md" "$with_page/models/$model/MODEL_CARD.md" || status=999
 done
 verdict bundle_host_copies_the_model_cards 0
@@ -1299,6 +1347,24 @@ run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extensi
     --out "$tmp/refused-source/HostBundle"
 [[ ! -e $tmp/refused-source/HostBundle ]] || status=999
 verdict bundle_host_refuses_a_source_of_two_lines 64 'bundle-host: --source must be one line'
+
+# A copy of bundle-host.sh in a tree of its own, which it takes for the
+# repository: the segmenter's directory holds two .onnx files, the others
+# one each. The script stops before it writes anything.
+two_onnx_tree=$tmp/two-onnx-tree
+mkdir -p "$two_onnx_tree/platform/macos/scripts"
+cp "$bundle" "$scripts/usage-string.sh" "$two_onnx_tree/platform/macos/scripts/"
+for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+    mkdir -p "$two_onnx_tree/models/$model"
+    echo "fixture $model" >"$two_onnx_tree/models/$model/$model.onnx"
+done
+echo 'fixture second file' >"$two_onnx_tree/models/selfie_segmenter_landscape/second.onnx"
+status=0
+out=$("$two_onnx_tree/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
+    --extension "$extension_src" --plist "$host_plist" --out "$tmp/two-onnx/HostBundle" 2>&1) || status=$?
+[[ ! -e $tmp/two-onnx/HostBundle ]] || status=999
+verdict bundle_host_refuses_two_onnx_files_in_a_model_directory 1 \
+    'bundle-host: models/selfie_segmenter_landscape must hold exactly one .onnx file' '!models/yunet'
 
 # fluent_text <language>: the message's text in the repository's fluent
 # file, read here with sed and not with usage-string.sh; trailing spaces

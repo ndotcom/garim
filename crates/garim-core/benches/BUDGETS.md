@@ -227,6 +227,15 @@ case is about 18 frame periods: it is recorded against
 <https://github.com/ndotcom/garim/issues/51> (a late frame becomes a
 neutral frame, never a bare face) and has no budget.
 
+The bench fixture's eye vector (`tilted()` in
+`crates/garim-render/benches/cover.rs`) grows with the region: (100, 36)
+up to a region 300 wide, a third of the width at the same slope above it,
+so (366, 131) in the `*_1_face_full_frame` rows and (426, 153) in the
+`*_64_full_frame` rows. Eye points closer than an eighth of the region's
+width are not used for the roll (`placement.rs`, `usable_eyes`); a fixed
+106 px vector is under an eighth of a full-frame region's width, and those
+rows would draw upright and stop measuring the turned artwork.
+
 `cover/*_mosaic_64_full_frame` are the mosaic's worst case
 (<https://github.com/ndotcom/garim/issues/51>): the cost is the sum of the
 mosaicked regions' areas, so 64 full-frame regions cost about 64 frames'

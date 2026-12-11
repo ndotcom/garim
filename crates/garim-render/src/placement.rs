@@ -5,9 +5,12 @@
 //! The artwork is a square centred on the region, its side the region's
 //! longer side (MediaPipe's `square_long`), turned so that its x axis runs
 //! along the eye line, from the subject's right eye to the left. Without
-//! landmarks (`Holding`) it turns back to upright. Only the artwork follows
-//! this placement; the 2D mask's opaque fill under it is taken from the
-//! region on every frame and never from here (the emoji has no fill).
+//! landmarks (`Holding`), or with eye points that are not usable (closer
+//! than an eighth of the region's width, or a line more than 45 degrees
+//! from upright, as on a face turned aside: [`usable_eyes`]), it turns back
+//! to upright. Only the artwork follows this placement; the 2D mask's
+//! opaque fill under it is taken from the region on every frame and never
+//! from here (the emoji has no fill).
 //!
 //! The filtered quantities are the centre, the side and the eye vector,
 //! all in pixels, each with its speed divided by the object's size (the
@@ -46,12 +49,13 @@ pub(crate) struct Placement {
 
 impl Placement {
     /// The placement from `region` alone: centred, its longer side, the
-    /// eye vector from its landmarks or `(side, 0)` (upright) without.
+    /// eye vector from its landmarks when they are usable ([`usable_eyes`])
+    /// or `(side, 0)` (upright) otherwise.
     pub(crate) fn raw(region: &CoverRegion) -> Placement {
         let rect = region.rect();
         let (width, height) = (rect.width as f32, rect.height as f32);
         let side = if width < height { height } else { width };
-        let (eye_x, eye_y) = match region.landmarks() {
+        let (eye_x, eye_y) = match region.landmarks().filter(|_| usable_eyes(region)) {
             Some(eyes) => (
                 eyes.left_eye.x as f32 - eyes.right_eye.x as f32,
                 eyes.left_eye.y as f32 - eyes.right_eye.y as f32,
@@ -75,10 +79,12 @@ impl Placement {
     /// The square's x axis as a unit vector: the eye vector over its
     /// length, or `(1, 0)` (upright) when it is shorter than a pixel, as
     /// coincident eyes give upright in MediaPipe
-    /// (`detections_to_rects_calculator.cc`). A fast turn through
-    /// upside-down can pass the filtered vector near zero and snap the
-    /// artwork upright for a frame; the 2D mask's fill under it does not
-    /// move.
+    /// (`detections_to_rects_calculator.cc`). Coincident or collapsed eye
+    /// points are not usable ([`usable_eyes`]) and never get here: every
+    /// vector fed in has an x component of at least a pixel, and the
+    /// filtered one is a weighted mean of such vectors, so this case is a
+    /// guard against rounding and non-finite values. The 2D mask's fill
+    /// under the artwork never follows this placement.
     pub(crate) fn direction(self) -> (f32, f32) {
         let length = self.length();
         if length >= 1.0 && length.is_finite() {
@@ -87,6 +93,29 @@ impl Placement {
             (1.0, 0.0)
         }
     }
+}
+
+/// Whether `region`'s eye points are used for the roll (ADR-0015: "when
+/// eye points count as usable"): they exist, they are at least an eighth of
+/// the region's width apart, and their line is within 45 degrees of
+/// upright. On a face turned aside the detector's two eye points collapse
+/// and their line points anywhere; such a pair is not used and the picture
+/// stands upright, eased as for a region without landmarks.
+///
+/// Integer arithmetic only, so both bounds are exact and inclusive on every
+/// platform. Landmarks are not clamped to the frame: the differences are
+/// taken in `i64` and the squares in `i128`, which no `i32` point or `u32`
+/// width can overflow.
+fn usable_eyes(region: &CoverRegion) -> bool {
+    let Some(eyes) = region.landmarks() else {
+        return false;
+    };
+    let dx = i64::from(eyes.left_eye.x) - i64::from(eyes.right_eye.x);
+    let dy = i64::from(eyes.left_eye.y) - i64::from(eyes.right_eye.y);
+    let (dx_wide, dy_wide) = (i128::from(dx), i128::from(dy));
+    let width = i128::from(region.rect().width);
+    let far_enough = 64 * (dx_wide * dx_wide + dy_wide * dy_wide) >= width * width;
+    far_enough && dx > 0 && dy.abs() <= dx
 }
 
 impl fmt::Debug for Placement {
@@ -215,9 +244,9 @@ impl Slot {
         };
         let rect = region.rect();
         let scale = 2.0 / (rect.width as f32 + rect.height as f32);
-        // Without landmarks the eye vector eases back to upright at the
-        // length it had, rather than snapping.
-        let (eye_x, eye_y) = match region.landmarks() {
+        // Without usable eye points the eye vector eases back to upright at
+        // the length it had, rather than snapping.
+        let (eye_x, eye_y) = match region.landmarks().filter(|_| usable_eyes(region)) {
             Some(_) => (raw.eye_x, raw.eye_y),
             None => (self.placement().length(), 0.0),
         };
@@ -399,6 +428,190 @@ mod tests {
         };
         let thirty_days = 30 * 24 * 3_600 * 1_000_000;
         assert_eq!(run(0), run(thirty_days));
+    }
+
+    /// A region of `size` at x 0 with no track and the eye vector `eyes`.
+    fn eyes_in(size: (u32, u32), eyes: (i32, i32)) -> CoverRegion {
+        sized(0, size, None, Some(eyes))
+    }
+
+    /// Whether `placed` stands upright as a region without landmarks does.
+    fn upright(placed: Placement) -> bool {
+        placed.eye_x == placed.side && placed.eye_y == 0.0
+    }
+
+    /// Whether `placed` turns along the eye vector `(dx, dy)`.
+    fn along(placed: Placement, (dx, dy): (i32, i32)) -> bool {
+        placed.eye_x == dx as f32 && placed.eye_y == dy as f32
+    }
+
+    #[test]
+    fn eyes_closer_than_an_eighth_of_the_region_are_not_used_for_roll() {
+        // 18.4 degrees: within the angle rule, so only the distance refuses.
+        assert!(upright(Placement::raw(&eyes_in((160, 160), (18, 6)))));
+        assert!(along(
+            Placement::raw(&eyes_in((160, 160), (20, 6))),
+            (20, 6)
+        ));
+        // Exactly an eighth of 160: usable.
+        assert!(along(
+            Placement::raw(&eyes_in((160, 160), (20, 0))),
+            (20, 0)
+        ));
+        // The bound is against the width, not the longer side: the same
+        // pair in a region 160 wide and 240 high is usable.
+        assert!(along(
+            Placement::raw(&eyes_in((160, 240), (20, 0))),
+            (20, 0)
+        ));
+    }
+
+    #[test]
+    fn an_eye_line_beyond_45_degrees_is_not_used_for_roll() {
+        assert!(upright(Placement::raw(&eyes_in((160, 160), (40, 41)))));
+        assert!(along(
+            Placement::raw(&eyes_in((160, 160), (40, 40))),
+            (40, 40)
+        ));
+        assert!(upright(Placement::raw(&eyes_in((160, 160), (40, -41)))));
+        assert!(along(
+            Placement::raw(&eyes_in((160, 160), (40, -40))),
+            (40, -40)
+        ));
+        assert!(upright(Placement::raw(&eyes_in((160, 160), (-40, 0)))));
+        assert!(upright(Placement::raw(&eyes_in((160, 160), (0, 40)))));
+        // Far enough apart for a 40-wide region: only the angle refuses.
+        assert!(upright(Placement::raw(&eyes_in((40, 40), (10, 30)))));
+    }
+
+    /// The gate's arithmetic at the types' extremes. The second case is
+    /// under the bound (64 x 4e8 squared, about 1.02e19, against a width
+    /// squared of about 1.84e19), but both sides pass `i64::MAX`, so a
+    /// saturating `i64` would call it usable; any exact arithmetic passes.
+    #[test]
+    fn the_gate_does_not_overflow_at_the_types_extremes() {
+        let region = |right: i32, left: i32| {
+            let rect = PixelRect {
+                x: 0,
+                y: 0,
+                width: u32::MAX,
+                height: 1,
+            };
+            let point = |x| LandmarkPoint { x, y: 0 };
+            let landmarks = FaceLandmarks {
+                right_eye: point(right),
+                left_eye: point(left),
+                nose_tip: point(0),
+                mouth_right: point(0),
+                mouth_left: point(0),
+            };
+            CoverRegion::new(rect, None, Some(landmarks))
+                .unwrap_or_else(|| unreachable!("the test rectangle is not empty"))
+        };
+        assert!(usable_eyes(&region(i32::MIN, i32::MAX)));
+        assert!(!usable_eyes(&region(0, 400_000_000)));
+    }
+
+    /// Track 1 of `size` at x 0, one frame every 33,333 us with the eye
+    /// vectors `eyes`: the placement drawn on each frame.
+    fn follow_track(size: (u32, u32), eyes: &[(i32, i32)]) -> Vec<Placement> {
+        let mut slots = Slots::new();
+        (0_u64..)
+            .zip(eyes)
+            .map(|(i, &eyes)| {
+                slots.begin(fixed_generation(1));
+                let placed = slots.place(&sized(0, size, Some(1), Some(eyes)), at(33_333 * i));
+                slots.end();
+                placed
+            })
+            .collect()
+    }
+
+    fn degrees(placed: Placement) -> f32 {
+        placed.eye_y.atan2(placed.eye_x).to_degrees()
+    }
+
+    #[test]
+    fn a_gated_frame_takes_the_no_landmarks_path() {
+        let mut eyes = vec![(40, 15); 10];
+        eyes.push((5, 1));
+        let placed = follow_track((160, 160), &eyes);
+        let (before, after) = (placed[9], placed[10]);
+        assert!(
+            (after.length() - before.length()).abs() < 0.1 * before.length(),
+            "{} to {}",
+            before.length(),
+            after.length()
+        );
+        assert!(degrees(after) <= degrees(before));
+    }
+
+    /// The requirement is the bound on every frame. The angle after the
+    /// last frame, 8.13e-7 degrees, is a figure this filter gives on this
+    /// sequence, pinned to notice a change of the filter, not a
+    /// requirement. The test isolates neither rule (tests above do).
+    #[test]
+    fn a_face_turning_aside_never_flips_the_picture() {
+        let mut eyes = vec![(40, 10), (25, 12), (12, 14), (4, 9), (-3, 6), (-6, -4)];
+        eyes.extend([(-6, -4); 60]);
+        let placed = follow_track((160, 160), &eyes);
+        for (i, placed) in placed.iter().enumerate() {
+            assert!(placed.eye_x > 0.0, "frame {i}");
+            assert!(degrees(*placed) <= 45.0, "frame {i}: {}", degrees(*placed));
+        }
+        let last = degrees(placed[placed.len() - 1]);
+        assert!((last - 8.134e-7).abs() < 1e-9, "{last:e}");
+    }
+
+    /// Frames alternating between `usable` and `gated`, 60 in all,
+    /// starting on `usable`.
+    fn alternating(usable: (i32, i32), gated: (i32, i32)) -> Vec<(i32, i32)> {
+        (0..60)
+            .map(|i| if i % 2 == 0 { usable } else { gated })
+            .collect()
+    }
+
+    fn assert_between(placed: &[Placement], top_degrees: f32) {
+        for (i, placed) in placed.iter().enumerate() {
+            let angle = degrees(*placed);
+            assert!(placed.eye_x >= 0.0, "frame {i}");
+            assert!(
+                (-0.5..=top_degrees + 0.5).contains(&angle),
+                "frame {i}: {angle}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_face_hovering_at_the_distance_bound_stays_between_its_targets() {
+        let placed = follow_track((160, 160), &alternating((21, 7), (19, 6)));
+        assert_between(&placed, 18.43);
+        for (i, pair) in placed.windows(2).enumerate().skip(10) {
+            let step = (pair[1].length() - pair[0].length()).abs();
+            assert!(step < 1.0, "frame {}: {step}", i + 1);
+        }
+    }
+
+    /// A too-close frame's line (here -79 degrees) is not fed to the filter.
+    #[test]
+    fn close_frames_with_a_wild_line_do_not_turn_a_hovering_face() {
+        let placed = follow_track((160, 160), &alternating((21, 7), (3, -15)));
+        assert_between(&placed, 18.43);
+    }
+
+    /// No bound on the length: on the way back from a gated frame the raw
+    /// eye vector is fed again and the length swings by a few pixels.
+    ///
+    /// Steps of the angle are not bounded either. Here the largest is
+    /// 41.7 degrees in one frame (43.5 to 1.9, frame 1), through the filter:
+    /// a gated frame feeds an upright vector, and the filter's speed term
+    /// lets it follow almost at once. The largest found on synthetic
+    /// sequences is 44.1 degrees, from a track's first frame, which is drawn
+    /// unfiltered: (40, 40) then a gated (39, 40) on this 80-wide region.
+    #[test]
+    fn an_eye_line_hovering_at_45_degrees_stays_between_its_targets() {
+        let placed = follow_track((80, 80), &alternating((20, 19), (19, 20)));
+        assert_between(&placed, 43.53);
     }
 
     fn coordinate() -> impl Strategy<Value = i32> {
