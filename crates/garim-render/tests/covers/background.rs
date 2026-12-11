@@ -644,3 +644,41 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
         }
     }
 }
+
+/// `picture` is the application's number for the picture it asks for; the
+/// cover does not read it. Settings that differ only there are unequal (so
+/// asking for another picture is a change of settings) and covers built
+/// from them draw byte for byte the same, under every state and effect.
+#[test]
+fn settings_that_differ_only_in_the_picture_are_unequal_and_draw_identically() {
+    let camera = camera();
+    let named = |settings: RenderSettings, id: u8| RenderSettings {
+        picture: std::num::NonZeroU8::new(id),
+        ..settings
+    };
+    let plain = settings(CoverStyle::Mosaic);
+    assert_ne!(plain, named(plain, 1));
+    assert_ne!(named(plain, 1), named(plain, 2));
+    for effect in [
+        BackgroundEffect::None,
+        BackgroundEffect::Blur,
+        BackgroundEffect::Picture,
+    ] {
+        for policy in every_policy() {
+            let regions = match policy {
+                PolicyOutput::Covered | PolicyOutput::Holding => &faces()[..],
+                _ => &[],
+            };
+            let base = with_effect(plain, effect);
+            let expected = draw_m(&mut bg_cover(base), &camera, policy, regions, None);
+            for id in [1, 9] {
+                let mut cover = bg_cover(named(base, id));
+                let out = draw_m(&mut cover, &camera, policy, regions, None);
+                assert!(
+                    pixels(&out) == pixels(&expected),
+                    "{effect:?} {policy:?} {id}"
+                );
+            }
+        }
+    }
+}

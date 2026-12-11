@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use garim_app::artwork::{BackgroundPicture, BundledArtwork, cover_factory, load, load_with};
+use garim_app::artwork::{
+    BackgroundPicture, Backgrounds, BundledArtwork, cover_factory, load, load_with,
+};
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
@@ -362,7 +364,7 @@ fn whole_frame() -> garim_core::PixelRect {
 /// The bundled covers with `background`.
 fn with_background(background: Option<CoverPicture>) -> BundledArtwork {
     BundledArtwork {
-        background: background.map(Arc::new),
+        backgrounds: Backgrounds::of(BackgroundPicture::default().id(), background),
         ..load().unwrap()
     }
 }

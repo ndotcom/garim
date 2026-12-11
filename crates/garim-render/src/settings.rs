@@ -45,6 +45,12 @@ pub struct RenderSettings {
     /// `Render`, `Retry`: the neutral frame) until a new cover is built,
     /// so it never draws the camera picture the user chose to hide.
     pub background: BackgroundEffect,
+    /// Which bundled background picture is asked for, as a number the
+    /// application assigns. `None`: the picture the cover was built with,
+    /// whichever it is. The cover does not read it: it is part of the
+    /// settings so that asking for another picture is a change of settings,
+    /// which the loop answers by building a cover with that picture.
+    pub picture: Option<std::num::NonZeroU8>,
 }
 
 /// 배경: 그대로, 흐림 or 이미지 (ADR-0028). With an effect, the camera

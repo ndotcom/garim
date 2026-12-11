@@ -860,6 +860,7 @@ mod tests {
             keep_covered,
             mask_hold,
             background: crate::BackgroundEffect::None,
+            picture: None,
         }
     }
 

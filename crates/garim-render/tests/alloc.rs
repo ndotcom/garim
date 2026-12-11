@@ -102,6 +102,7 @@ fn settings(style: CoverStyle) -> RenderSettings {
         keep_covered: false,
         mask_hold: false,
         background: garim_render::BackgroundEffect::None,
+        picture: None,
     }
 }
 

@@ -100,16 +100,20 @@
 //!   checking and the finding frame is, or would be, shown.
 
 use std::cell::{Cell, RefCell};
+use std::io;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
+use garim_core::FrameSize;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
+use crate::artwork::{self, BackgroundPicture, Backgrounds, Decoded, Installed, PickFailed};
 use crate::i18n::Strings;
 use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
@@ -285,10 +289,16 @@ pub struct Parts {
     /// The theme used only when the system reports none; where it reports
     /// one (macOS and Windows, through winit), the system's theme wins.
     pub fallback_theme: egui::Theme,
-    /// Whether the source's covers can draw the background picture
-    /// (`Source::has_whole_frame_picture`); every `UserSettings::pipeline`
-    /// call is given it.
+    /// Whether the source's covers can draw the background picture at
+    /// start (`Source::has_whole_frame_picture`): the stored picture is
+    /// then the ready one, which every `UserSettings::pipeline_with` call is
+    /// given.
     pub whole_frame_picture: bool,
+    /// The background pictures the source's covers draw, shared with it
+    /// (`artwork::BundledArtwork::backgrounds`): a picture picked in the
+    /// window is installed there. `None` when the artwork did not load: no
+    /// picture is offered.
+    pub backgrounds: Option<Backgrounds>,
     /// Whether the background model's file was found usable at start
     /// (`install::has_segmenter`): only then may the 배경 row offer 흐림
     /// and 이미지. `false` refuses them; a stored effect stays in force.
@@ -668,6 +678,8 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.lock_watch = lock_watch;
             app.guide = GuideState::from(parts.guide);
             app.has_segmenter = parts.has_segmenter;
+            app.backgrounds = parts.backgrounds;
+            app.pick_wake = Arc::from(waker(&cc.egui_ctx));
             app.access = parts.access;
             app.set_access_wake(waker(&cc.egui_ctx));
             app.driver = parts.driver;
@@ -800,6 +812,98 @@ fn tray_labels(strings: &Strings) -> TrayLabels {
 fn waker(ctx: &egui::Context) -> Box<dyn Fn() + Send + Sync> {
     let ctx = ctx.clone();
     Box::new(move || ctx.request_repaint())
+}
+
+/// How a picked background picture is decoded and fitted
+/// ([`artwork::decode_for_pick`] in the product; a test's own otherwise).
+type Decode =
+    Arc<dyn Fn(BackgroundPicture, Option<FrameSize>) -> Result<Decoded, PickFailed> + Send + Sync>;
+
+/// How the pick worker's thread is started ([`spawn_pick_thread`] in the
+/// product; a test's may fail).
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// Starts the pick worker's thread under its name.
+fn spawn_pick_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("garim-picture".to_owned())
+        .spawn(job)
+        .map(drop)
+}
+
+/// What the pick worker hands back for one picture.
+struct Picked {
+    picture: BackgroundPicture,
+    result: Result<Decoded, PickFailed>,
+}
+
+/// The worker's one-slot mailbox: the picture waiting to be decoded (a new
+/// pick replaces it), and whether the app has let the worker go.
+type Mailbox = Arc<(Mutex<(Option<BackgroundPicture>, bool)>, Condvar)>;
+
+/// One named thread that decodes and fits the picture last posted, off the
+/// window's thread and the loop's, and sends each result back with a wake.
+/// Dropping it lets the thread end after the decode it is in; nothing joins
+/// it.
+struct PickWorker {
+    mailbox: Mailbox,
+    results: mpsc::Receiver<Picked>,
+}
+
+impl PickWorker {
+    /// Starts the thread, which fits to the size `backgrounds` last
+    /// recorded. Fails only when the thread cannot be started.
+    fn start(
+        backgrounds: Backgrounds,
+        decode: Decode,
+        spawn: Spawn,
+        wake: Wake,
+    ) -> io::Result<Self> {
+        let mailbox = Mailbox::default();
+        let (sender, results) = mpsc::channel();
+        let shared = Arc::clone(&mailbox);
+        spawn(Box::new(move || {
+            while let Some(picture) = next_pick(&shared) {
+                let result = decode(picture, backgrounds.size());
+                if sender.send(Picked { picture, result }).is_err() {
+                    return;
+                }
+                wake();
+            }
+        }))?;
+        Ok(PickWorker { mailbox, results })
+    }
+
+    /// Posts `picture`, replacing one that waits.
+    fn post(&self, picture: BackgroundPicture) {
+        let (slot, ready) = &*self.mailbox;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).0 = Some(picture);
+        ready.notify_one();
+    }
+}
+
+impl Drop for PickWorker {
+    fn drop(&mut self) {
+        let (slot, ready) = &*self.mailbox;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        ready.notify_one();
+    }
+}
+
+/// The next picture posted to `mailbox`, waiting for one; `None` once the
+/// worker is let go.
+fn next_pick(mailbox: &Mailbox) -> Option<BackgroundPicture> {
+    let (slot, ready) = &**mailbox;
+    let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if held.1 {
+            return None;
+        }
+        if let Some(picture) = held.0.take() {
+            return Some(picture);
+        }
+        held = ready.wait(held).unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// The app's tray: `None` when none was built, whatever the reason, so
@@ -1085,8 +1189,24 @@ struct App {
     /// What [`Keeper::allow_reader_starts`] was last told; `None` before
     /// the first pass.
     reader_starts_sent: Option<bool>,
-    /// [`Parts::whole_frame_picture`].
-    whole_frame_picture: bool,
+    /// [`Parts::backgrounds`]; `None` until [`run`] gives the parts'.
+    backgrounds: Option<Backgrounds>,
+    /// The id of the picture the covers can draw: the stored one at start
+    /// when [`Parts::whole_frame_picture`], then each picked picture once
+    /// it is installed. The settings sent name it, never a picture still
+    /// being prepared.
+    ready: Option<NonZeroU8>,
+    /// The thread that prepares picked pictures, started at the first pick.
+    picks: Option<PickWorker>,
+    /// What that thread decodes with; [`artwork::decode_for_pick`] unless a
+    /// test replaces it before the first pick.
+    decode: Decode,
+    /// How that thread is started; [`spawn_pick_thread`] unless a test
+    /// replaces it before the first pick.
+    spawn: Spawn,
+    /// Called by that thread after each result; [`run`] gives it the
+    /// window's wake, a no-op until then.
+    pick_wake: Wake,
     /// [`Parts::has_segmenter`]; `false` until [`run`] gives it, so an app
     /// nobody told about the model refuses the background effects.
     has_segmenter: bool,
@@ -1321,6 +1441,7 @@ impl App {
             saved.user.background,
             whole_frame_picture,
         ));
+        let ready = whole_frame_picture.then(|| saved.user.background_picture.id());
         App {
             keeper,
             preview,
@@ -1334,7 +1455,12 @@ impl App {
             pictures: EmojiPictures::new(),
             tray,
             reader_starts_sent: None,
-            whole_frame_picture,
+            backgrounds: None,
+            ready,
+            picks: None,
+            decode: Arc::new(artwork::decode_for_pick),
+            spawn: spawn_pick_thread,
+            pick_wake: Arc::new(|| {}),
             has_segmenter: false,
             hidden: false,
             quitting: false,
@@ -1496,16 +1622,105 @@ impl App {
 
     /// The user chose `next` at `now`: the keeper has it in this pass, and
     /// the file once it has stood. The preview's background note follows
-    /// what `next` sends without a matte from this pass on.
+    /// what `next` sends without a matte from this pass on. The settings
+    /// sent name the ready picture; a change of picture to one that is not
+    /// ready is posted to the pick worker, and the settings name it only
+    /// once it is installed ([`App::drain_picks`]).
     fn choose(&mut self, next: UserSettings, now: Instant) {
+        let stored = self.saved.user.background_picture;
         if self.saved.choose(next, now) {
-            self.keeper
-                .set_settings(next.pipeline(self.whole_frame_picture));
-            self.preview
-                .set_background_sent(view_model::no_matte_output(
-                    next.background,
-                    self.whole_frame_picture,
-                ));
+            self.keeper.set_settings(next.pipeline_with(self.ready));
+            self.send_background_note();
+            let picture = next.background_picture;
+            if picture != stored && Some(picture.id()) != self.ready {
+                self.post_pick(picture, now);
+            }
+        }
+    }
+
+    /// Tells the preview what the stored settings send without a matte.
+    fn send_background_note(&mut self) {
+        self.preview
+            .set_background_sent(view_model::no_matte_output(
+                self.saved.user.background,
+                self.ready.is_some(),
+            ));
+    }
+
+    /// Hands `picture` to the pick worker, starting it on the first pick;
+    /// nothing without pictures. A worker that cannot start is a failed
+    /// pick ([`App::pick_failed`]).
+    fn post_pick(&mut self, picture: BackgroundPicture, now: Instant) {
+        let Some(backgrounds) = self.backgrounds.clone() else {
+            return;
+        };
+        if self.picks.is_none() {
+            let (decode, wake) = (Arc::clone(&self.decode), Arc::clone(&self.pick_wake));
+            match PickWorker::start(backgrounds, decode, self.spawn, wake) {
+                Ok(worker) => self.picks = Some(worker),
+                Err(_) => {
+                    self.pick_failed(picture, now);
+                    return;
+                }
+            }
+        }
+        if let Some(worker) = &self.picks {
+            worker.post(picture);
+        }
+    }
+
+    /// Takes the pick worker's results, in order ([`App::take_pick`]).
+    fn drain_picks(&mut self, now: Instant) {
+        while let Some(picked) = self
+            .picks
+            .as_ref()
+            .and_then(|worker| worker.results.try_recv().ok())
+        {
+            self.take_pick(picked, now);
+        }
+    }
+
+    /// One result: dropped unless its picture is still the chosen one and
+    /// not ready yet. A prepared picture is installed, then the settings
+    /// name it; one whose fit is for a size no loop runs at any more is
+    /// posted again; a failure is [`App::pick_failed`].
+    fn take_pick(&mut self, Picked { picture, result }: Picked, now: Instant) {
+        let id = picture.id();
+        let chosen = self.saved.user.background_picture == picture;
+        let Some(backgrounds) = self.backgrounds.clone().filter(|_| chosen) else {
+            return;
+        };
+        if self.ready == Some(id) {
+            return;
+        }
+        match result {
+            Ok((decoded, fitted)) => match backgrounds.install(id, decoded, fitted) {
+                Installed::Fitted => {
+                    self.ready = Some(id);
+                    self.keeper
+                        .set_settings(self.saved.user.pipeline_with(self.ready));
+                    self.send_background_note();
+                }
+                Installed::NeedsFit(_) => self.post_pick(picture, now),
+            },
+            Err(_) => self.pick_failed(picture, now),
+        }
+    }
+
+    /// `picture` could not be prepared: one warning naming it, and the
+    /// chosen picture is put back to the ready one (equal settings, so the
+    /// keeper is told nothing). With none ready the choice stays.
+    fn pick_failed(&mut self, picture: BackgroundPicture, now: Instant) {
+        tracing::warn!(
+            picture = picture.name(),
+            "a chosen background picture could not be prepared"
+        );
+        if let Some(back) = self.ready.and_then(BackgroundPicture::from_id) {
+            let next = UserSettings {
+                background_picture: back,
+                ..self.saved.user
+            };
+            self.saved.choose(next, now);
         }
     }
 
@@ -1565,6 +1780,7 @@ impl App {
         }
         self.drain_tray(ctx, now);
         self.drain_opened_again(ctx, close_requested);
+        self.drain_picks(now);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease. A launch under way asks

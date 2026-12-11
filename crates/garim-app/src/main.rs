@@ -144,6 +144,12 @@ fn open_window(
     // Decoded once, here, with the stored background picture; the source
     // shares it with every cover it builds.
     let artwork = garim_app::artwork::load_with(user.background_picture);
+    // The window installs picked pictures in the same slot the source's
+    // covers read: taken before the artwork moves into the source.
+    let backgrounds = artwork
+        .as_ref()
+        .ok()
+        .map(|artwork| artwork.backgrounds.clone());
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
     let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
@@ -154,6 +160,7 @@ fn open_window(
         system_languages,
         whole_frame_picture: source.has_whole_frame_picture(),
         has_segmenter,
+        backgrounds,
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
@@ -1445,6 +1452,20 @@ mod tests {
                 body.find("letartwork=garim_app::artwork::load_with(user.background_picture);");
             assert!(read.is_some() && read < decoded, "{ending:?}: {body}");
             assert!(decoded.is_some() && decoded < built, "{ending:?}: {body}");
+            // The window shares the artwork's pictures: taken after the
+            // decode and before the artwork moves into the source.
+            let shared = body.find(
+                "letbackgrounds=artwork.as_ref().ok().map(|artwork|artwork.backgrounds.clone());",
+            );
+            assert!(
+                shared.is_some() && decoded < shared && shared < built,
+                "{ending:?}: {body}"
+            );
+            assert_eq!(
+                body.matches("backgrounds,").count(),
+                1,
+                "{ending:?}: {body}"
+            );
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
         }

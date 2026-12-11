@@ -195,7 +195,12 @@ struct ReadingSource {
     /// What each loop's `reopen` and `reopening` are wired to; with `None`
     /// loops come with neither, as on a backend that cannot reopen.
     reopens: Option<Reopens>,
+    /// The picture the settings of the cover last built name.
+    built: Built,
 }
+
+/// The picture the render settings of a loop's last cover build named.
+type Built = Arc<Mutex<Option<NonZeroU8>>>;
 
 /// The test's side of [`Started::reopen`] and [`Started::reopening`]: every
 /// cause a loop's `reopen` is called with is sent on `causes`, and every
@@ -346,6 +351,7 @@ impl ReadingSource {
         let clock = Arc::clone(&self.clock);
         let driver = Arc::clone(&self.driver);
         let found = self.found.clone();
+        let built = Arc::clone(&self.built);
         let asked = match &self.found {
             Found::NoFaces => None,
             Found::OneFace { landmarker_asked } => Some(Arc::clone(landmarker_asked)),
@@ -376,7 +382,10 @@ impl ReadingSource {
             },
             || -> Result<garim_vision::Segmenter, StageError> { Err(FATAL) },
             pipeline::MaskReady::dental(),
-            |_| Ok(Grey),
+            move |render: garim_render::RenderSettings| {
+                *built.lock().map_err(|_| FATAL)? = render.picture;
+                Ok(Grey)
+            },
             settings,
             // Tests here read `composed_frames` growing as "a new frame was
             // composed". That holds only because under this long limit no
@@ -425,6 +434,7 @@ fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
         clock: Arc::new(AtomicU64::new(0)),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
     let app = on_guard(App::new(
@@ -554,7 +564,7 @@ fn reading_wrapped(
     found: (ReaderCount, bool, Found),
     wrap: fn(ReadingSource) -> Box<dyn LoopSource>,
 ) -> Reading {
-    reading_saved(settings, found, wrap, (unsaved(), false))
+    reading_saved(settings, found, wrap, (unsaved(), false, Arc::default()))
 }
 
 /// A shown [`Reading`] app on the default source, one known reader and one
@@ -563,6 +573,12 @@ fn reading_wrapped(
 /// what those settings give the loop. `user`'s style must ask for no
 /// landmarks (see [`Found::OneFace`]).
 fn reading_stored(user: UserSettings, whole_frame_picture: bool) -> Reading {
+    reading_stored_into(user, whole_frame_picture, Arc::default())
+}
+
+/// As [`reading_stored`], its loops' covers recording into `built` the
+/// picture their settings name.
+fn reading_stored_into(user: UserSettings, whole_frame_picture: bool, built: Built) -> Reading {
     let plain: fn(ReadingSource) -> Box<dyn LoopSource> = |source| Box::new(source);
     let saved = Saved::new(user, CameraChoice::Automatic, None);
     let found = Found::OneFace {
@@ -572,17 +588,18 @@ fn reading_stored(user: UserSettings, whole_frame_picture: bool) -> Reading {
         user.pipeline(whole_frame_picture),
         (ReaderCount::Known(1), false, found),
         plain,
-        (saved, whole_frame_picture),
+        (saved, whole_frame_picture, built),
     )
 }
 
-/// As [`reading_wrapped`], with the app's stored settings and whether its
-/// installation has a whole-frame picture.
+/// As [`reading_wrapped`], with the app's stored settings, whether its
+/// installation has a whole-frame picture, and where its covers record the
+/// picture their settings name.
 fn reading_saved(
     settings: pipeline::Settings,
     (readers, keep_unknown, found): (ReaderCount, bool, Found),
     wrap: fn(ReadingSource) -> Box<dyn LoopSource>,
-    (saved, whole_frame_picture): (Saved, bool),
+    (saved, whole_frame_picture, built): (Saved, bool, Built),
 ) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
@@ -596,6 +613,7 @@ fn reading_saved(
         clock: Arc::clone(&clock),
         keep_unknown,
         reopens: None,
+        built,
     });
     let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -883,6 +901,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             save_path: None,
             fallback_theme: theme,
             whole_frame_picture: false,
+            backgrounds: None,
             has_segmenter: false,
             guide: crate::settings::Guide::Done,
             access: CameraAccess::granted(),
@@ -3407,6 +3426,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let as_is = pipeline::Settings {
         face_lost: FaceLostSetting::ShowAsIs,
@@ -3473,6 +3493,7 @@ fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let as_is = pipeline::Settings {
         face_lost: FaceLostSetting::ShowAsIs,
@@ -5068,7 +5089,7 @@ fn choosing_cover_sends_the_stored_image_only_when_the_picture_exists() {
         (false, WholeFrameFill::Solid),
     ] {
         let (ctx, mut app, seen) = on_settings(user);
-        app.whole_frame_picture = picture;
+        app.ready = picture.then(|| app.saved.user.background_picture.id());
         choose_item(&ctx, &mut app, "settings-face-lost-cover");
         assert_eq!(app.saved.user, chosen);
         assert_eq!(
@@ -7008,6 +7029,7 @@ fn scripted_with(
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens,
+        built: Arc::default(),
     };
     let source = Box::new(Scripted {
         steps: script,
@@ -8512,6 +8534,7 @@ fn reading_on_settings(started_on: CameraChoice) -> Reading {
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let timing = Timing {
         pass_lease: RIG_LEASE,
@@ -9594,6 +9617,7 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
             clock: Arc::clone(&clock),
             keep_unknown: false,
             reopens: None,
+            built: Arc::default(),
         },
         Arc::clone(&owner),
     ));
@@ -15693,4 +15717,494 @@ fn the_frame_change_is_logged_once_per_change_with_its_name() {
     });
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("frame=\"checking\""), "{lines:?}");
+}
+
+use crate::artwork::{BackgroundPicture, Backgrounds, PickFailed};
+
+/// The picture in use at the pick tests' start.
+const START: BackgroundPicture = BackgroundPicture::LivingRoom;
+
+/// The test's side of the pick worker: the picture of each decode as it
+/// begins, the gate that lets one decode return, the worker's wake, and how
+/// many decodes were made.
+struct PickRig {
+    calls: std::sync::mpsc::Receiver<BackgroundPicture>,
+    gate: std::sync::mpsc::Sender<()>,
+    woken: std::sync::mpsc::Receiver<()>,
+    decodes: Arc<AtomicU64>,
+}
+
+impl PickRig {
+    /// Waits for the decode of `picture` to begin, lets it return, and
+    /// waits for the worker's wake, which comes after its result is sent.
+    fn release(&self, picture: BackgroundPicture) {
+        self.began(picture);
+        self.finish();
+    }
+
+    /// Waits for the decode of `picture` to begin: the worker has taken it
+    /// from its mailbox.
+    fn began(&self, picture: BackgroundPicture) {
+        assert_eq!(self.calls.recv_timeout(GUARD), Ok(picture));
+    }
+
+    /// Lets the decode that began return, and waits for the worker's wake.
+    fn finish(&self) {
+        self.gate.send(()).expect("the decode waits");
+        self.woken.recv_timeout(GUARD).expect("the worker's wake");
+    }
+
+    fn decodes(&self) -> u64 {
+        self.decodes.load(Ordering::SeqCst)
+    }
+}
+
+/// A picture of one pixel whose width is `width`: the tests tell decodes
+/// apart by it in the slot's `Debug`.
+fn picture_of_width(width: u32) -> garim_render::CoverPicture {
+    let bgra = [0x10, 0x20, 0x30, 0xFF].repeat(width as usize);
+    garim_render::CoverPicture::new(width, 1, bgra.into()).expect("a picture")
+}
+
+/// The slot's current entry as its `Debug` prints it.
+fn current_entry(backgrounds: &Backgrounds) -> String {
+    let text = format!("{backgrounds:?}");
+    let start = text.find("current:").expect("a current field");
+    let end = text.find("previous:").expect("a previous field");
+    text[start..end].to_owned()
+}
+
+/// Whether the slot's current picture is `picture`, from the decode whose
+/// picture is `width` wide.
+fn current_is(backgrounds: &Backgrounds, picture: BackgroundPicture, width: u32) -> bool {
+    let expected = format!(
+        "id: {}, decoded: Some(CoverPicture {{ width: {width},",
+        picture.id()
+    );
+    current_entry(backgrounds).contains(&expected)
+}
+
+/// Gives `app` the slot `backgrounds` (its current picture [`START`],
+/// ready), a decode that reports each call, waits for the rig's gate, then
+/// fails as `fails` says or returns a picture as wide as the decode's
+/// number (1 for the first), fitted to the size it is given; and a wake
+/// that signals the rig.
+fn picks_on(
+    app: &mut App,
+    backgrounds: &Backgrounds,
+    fails: fn(BackgroundPicture) -> Option<PickFailed>,
+) -> PickRig {
+    let (call, calls) = std::sync::mpsc::channel();
+    let (gate, opened) = std::sync::mpsc::channel::<()>();
+    let (wake, woken) = std::sync::mpsc::channel();
+    let opened = Mutex::new(opened);
+    let decodes = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&decodes);
+    app.backgrounds = Some(backgrounds.clone());
+    app.ready = Some(START.id());
+    app.decode = Arc::new(move |picture, size| {
+        let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = call.send(picture);
+        let _ = opened.lock().expect("the gate").recv_timeout(GUARD);
+        if let Some(failed) = fails(picture) {
+            return Err(failed);
+        }
+        let decoded = picture_of_width(number as u32);
+        let fitted = size.map(|size| {
+            let fit = garim_render::FittedPicture::fit(&decoded, size).expect("a fit");
+            (size, fit)
+        });
+        Ok((decoded, fitted))
+    });
+    app.pick_wake = Arc::new(move || {
+        let _ = wake.send(());
+    });
+    PickRig {
+        calls,
+        gate,
+        woken,
+        decodes,
+    }
+}
+
+/// The stored settings of the pick tests: 배경 이미지, so the picture is in
+/// use and the settings name it.
+fn under_the_picture() -> UserSettings {
+    UserSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        background_picture: START,
+        ..styled(CoverStyle::Mosaic)
+    }
+}
+
+/// An app on a [`Remembers`] source storing [`under_the_picture`], with a
+/// slot holding [`START`] and the pick rig; the slot and what the source
+/// remembers.
+fn picking(fails: fn(BackgroundPicture) -> Option<PickFailed>) -> Picking {
+    let (mut app, seen) = remembering();
+    app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
+    let backgrounds = Backgrounds::of(START.id(), Some(picture_of_width(100)));
+    let rig = picks_on(&mut app, &backgrounds, fails);
+    Picking {
+        app,
+        seen,
+        backgrounds,
+        rig,
+        starts: 0,
+        ctx: themed(),
+    }
+}
+
+struct Picking {
+    app: App,
+    seen: Arc<Mutex<Vec<pipeline::Settings>>>,
+    backgrounds: Backgrounds,
+    rig: PickRig,
+    starts: usize,
+    ctx: egui::Context,
+}
+
+impl Picking {
+    /// The user picks `picture` in the window.
+    fn pick(&mut self, picture: BackgroundPicture) {
+        let next = UserSettings {
+            background_picture: picture,
+            ..self.app.saved.user
+        };
+        self.app.choose(next, Instant::now());
+    }
+
+    /// One logic pass: the worker's results are taken.
+    fn logic(&mut self) {
+        logic(&self.ctx, &mut self.app, Some(true), false);
+    }
+
+    /// The picture the keeper's settings name, read from a start it is
+    /// made to try.
+    fn keepers_picture(&mut self) -> Option<NonZeroU8> {
+        self.app.keeper.not_shown();
+        self.app.keeper.shown(Instant::now());
+        self.starts += 1;
+        start_number(&self.app, &self.seen, self.starts)
+            .render
+            .picture
+    }
+}
+
+/// The pick posts one decode; until it is ready the settings still name the
+/// old picture and the slot still holds it; then both name the new one.
+#[test]
+fn a_pick_posts_one_decode_and_keeps_the_old_picture_until_it_is_ready() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::Sea);
+    assert_eq!(
+        run.app.saved.user.background_picture,
+        BackgroundPicture::Sea
+    );
+    assert_eq!(run.keepers_picture(), Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    run.rig.release(BackgroundPicture::Sea);
+    assert_eq!(run.app.ready, Some(START.id()), "taken before a logic pass");
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Sea.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::Sea, 1));
+    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Sea.id()));
+    assert_eq!(run.rig.decodes(), 1);
+}
+
+#[test]
+fn another_setting_changed_during_a_decode_sends_the_old_picture() {
+    use crate::settings::Swatch;
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::Sea);
+    let recoloured = UserSettings {
+        colour: Swatch::Blue,
+        ..run.app.saved.user
+    };
+    run.app.choose(recoloured, Instant::now());
+    let start = {
+        run.app.keeper.not_shown();
+        run.app.keeper.shown(Instant::now());
+        run.starts += 1;
+        start_number(&run.app, &run.seen, run.starts)
+    };
+    assert_eq!(start.render.colour, Swatch::Blue.bgr());
+    assert_eq!(start.render.picture, Some(START.id()));
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Sea.id()));
+    assert_eq!(run.rig.decodes(), 1);
+}
+
+#[test]
+fn a_second_pick_during_a_decode_wins_and_the_first_never_shows() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::Sea);
+    run.rig.began(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::Lake);
+    run.rig.finish();
+    run.logic();
+    assert_eq!(run.app.ready, Some(START.id()), "the first was taken");
+    assert!(current_is(&run.backgrounds, START, 100));
+    run.rig.release(BackgroundPicture::Lake);
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::Lake, 2));
+    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Lake.id()));
+}
+
+#[test]
+fn choosing_the_ready_picture_posts_nothing() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::Sea);
+    run.pick(START);
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    assert_eq!(run.app.ready, Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    assert_eq!(run.rig.decodes(), 1);
+    assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
+}
+
+/// A frame size and a tiny artwork, so a test can record a loop's start
+/// size in the slot as the source's factory does.
+fn record_a_loop_start(backgrounds: &Backgrounds, size: FrameSize) {
+    let grey = Arc::new(garim_render::Artwork::new(1, vec![0x80, 0x80, 0x80, 0xFF]).expect("art"));
+    let covers = garim_render::CoverArtwork {
+        mask: Arc::clone(&grey),
+        emoji: std::array::from_fn(|_| Arc::clone(&grey)),
+        whole_frame: None,
+    };
+    let artwork = crate::artwork::BundledArtwork {
+        covers,
+        backgrounds: backgrounds.clone(),
+    };
+    let _factory = crate::artwork::cover_factory(Ok(artwork), size);
+}
+
+/// A loop started at another size while the decode ran: the result's fit
+/// is stale, nothing is installed, the picture is decoded again for the new
+/// size and then applied.
+#[test]
+fn a_result_fitted_for_a_stale_size_is_posted_again_and_then_applied() {
+    let mut run = picking(|_| None);
+    record_a_loop_start(&run.backgrounds, loop_size());
+    run.pick(BackgroundPicture::Sea);
+    assert_eq!(
+        run.rig.calls.recv_timeout(GUARD),
+        Ok(BackgroundPicture::Sea)
+    );
+    let other = FrameSize::new(32, 18).expect("a size");
+    record_a_loop_start(&run.backgrounds, other);
+    run.rig.gate.send(()).expect("the decode waits");
+    run.rig.woken.recv_timeout(GUARD).expect("the wake");
+    run.logic();
+    assert_eq!(run.app.ready, Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Sea.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::Sea, 2));
+    assert_eq!(run.rig.decodes(), 2);
+}
+
+fn decode_fails(picture: BackgroundPicture) -> Option<PickFailed> {
+    (picture == BackgroundPicture::Sea).then_some(PickFailed::Decode)
+}
+
+fn fit_fails(picture: BackgroundPicture) -> Option<PickFailed> {
+    (picture == BackgroundPicture::Sea).then_some(PickFailed::Fit)
+}
+
+/// A failed decode installs nothing, warns once naming the picture, and
+/// puts the chosen picture back to the ready one; nothing is retried.
+#[test]
+fn a_failed_decode_keeps_the_old_picture_and_puts_the_choice_back() {
+    let mut run = picking(decode_fails);
+    run.pick(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::Sea);
+    let ((), warnings) = crate::test_log::warnings_during(|| run.logic());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("picture=\"sea\""), "{warnings:?}");
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.app.ready, Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    assert_eq!(run.keepers_picture(), Some(START.id()));
+    run.logic();
+    assert_eq!(run.rig.decodes(), 1);
+}
+
+#[test]
+fn a_failed_fit_is_not_retried() {
+    let mut run = picking(fit_fails);
+    run.pick(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    run.logic();
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.rig.decodes(), 1);
+    assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
+}
+
+/// A colour changed while a decode is held, and after a decode failed,
+/// posts no decode.
+#[test]
+fn a_setting_change_during_or_after_a_failed_decode_posts_nothing() {
+    use crate::settings::Swatch;
+    let mut run = picking(decode_fails);
+    run.pick(BackgroundPicture::Sea);
+    let blue = UserSettings {
+        colour: Swatch::Blue,
+        ..run.app.saved.user
+    };
+    run.app.choose(blue, Instant::now());
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    let pink = UserSettings {
+        colour: Swatch::Pink,
+        ..run.app.saved.user
+    };
+    run.app.choose(pink, Instant::now());
+    run.logic();
+    assert_eq!(run.rig.decodes(), 1);
+    assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
+}
+
+/// A result for the picture that is already ready is not installed again:
+/// the second decode of `Sea` (posted while the first ran) is dropped.
+#[test]
+fn a_result_for_the_ready_picture_is_dropped() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::Sea);
+    run.rig.began(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::Lake);
+    run.pick(BackgroundPicture::Sea);
+    run.rig.finish();
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Sea.id()));
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    assert!(current_is(&run.backgrounds, BackgroundPicture::Sea, 1));
+    assert_eq!(run.rig.decodes(), 2);
+}
+
+/// The pick is saved as any choice is: once it has stood for `SAVE_AFTER`.
+#[test]
+fn a_pick_is_saved_by_the_ordinary_rule() {
+    let scratch = Scratch::new("picked");
+    let mut run = picking(|_| None);
+    run.app.saved = Saved::new(
+        under_the_picture(),
+        CameraChoice::Automatic,
+        Some(scratch.file()),
+    );
+    run.pick(BackgroundPicture::Studio);
+    logic_at(&run.ctx, &mut run.app, Some(true), Instant::now());
+    assert_eq!(written(&scratch.file()), None, "written before it stood");
+    logic_at(
+        &run.ctx,
+        &mut run.app,
+        Some(true),
+        Instant::now() + SAVE_AFTER,
+    );
+    let stored = written(&scratch.file()).expect("the file");
+    assert_eq!(stored.background_picture, BackgroundPicture::Studio);
+    run.rig.release(BackgroundPicture::Studio);
+}
+
+/// Drops its sender when dropped: the decode that holds it is gone.
+struct Guard(std::sync::mpsc::Sender<()>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[test]
+fn the_worker_ends_when_the_app_is_dropped() {
+    let mut run = picking(|_| None);
+    let (gone, dropped) = std::sync::mpsc::channel();
+    let guard = Guard(gone);
+    let inner = Arc::clone(&run.app.decode);
+    run.app.decode = Arc::new(move |picture, size| {
+        let _held = &guard;
+        inner(picture, size)
+    });
+    run.pick(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::Sea);
+    drop(run.app);
+    assert_eq!(
+        dropped.recv_timeout(GUARD),
+        Ok(()),
+        "the worker kept its decode"
+    );
+}
+
+/// An app that was given no pictures (its artwork did not load) never
+/// decodes: the choice is stored, nothing is posted.
+#[test]
+fn without_pictures_a_pick_does_nothing() {
+    let mut run = picking(|_| None);
+    run.app.backgrounds = None;
+    run.pick(BackgroundPicture::Sea);
+    run.logic();
+    assert_eq!(run.rig.decodes(), 0);
+    assert!(run.app.picks.is_none());
+    assert_eq!(run.app.ready, Some(START.id()));
+}
+
+#[test]
+fn a_worker_that_cannot_start_puts_the_choice_back() {
+    let mut run = picking(|_| None);
+    run.app.spawn = |_| Err(std::io::Error::other("no thread"));
+    let ((), warnings) = crate::test_log::warnings_during(|| run.pick(BackgroundPicture::Sea));
+    // The unsaved app also warns, once, that choices are not saved.
+    let about_the_picture = warnings
+        .iter()
+        .filter(|line| line.contains("picture=\"sea\""))
+        .count();
+    assert_eq!(about_the_picture, 1, "{warnings:?}");
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.rig.decodes(), 0);
+    assert_eq!(run.app.ready, Some(START.id()));
+}
+
+/// Two picks before the first's result, on a running loop: with no further
+/// input after the decodes return, the loop's cover is built naming the
+/// second picture.
+#[test]
+fn two_quick_picks_end_on_the_second_picture_without_further_input() {
+    let built = Built::default();
+    let mut run = reading_stored_into(under_the_picture(), true, Arc::clone(&built));
+    let backgrounds = Backgrounds::of(START.id(), Some(picture_of_width(100)));
+    let rig = picks_on(&mut run.app, &backgrounds, |_| None);
+    let next = |picture| UserSettings {
+        background_picture: picture,
+        ..under_the_picture()
+    };
+    run.app.choose(next(BackgroundPicture::Sea), Instant::now());
+    rig.began(BackgroundPicture::Sea);
+    run.app
+        .choose(next(BackgroundPicture::Lake), Instant::now());
+    rig.finish();
+    logic(&run.ctx, &mut run.app, Some(true), false);
+    rig.release(BackgroundPicture::Lake);
+    logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
+    // A keeper turn after the last settings: they are the loop's.
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let before = run
+        .app
+        .keeper
+        .view()
+        .status
+        .map_or(0, |status| status.composed_frames);
+    run.deliver(100);
+    await_view(&run, |view| {
+        view.status
+            .is_some_and(|status| status.composed_frames > before)
+    });
+    let lake = Some(BackgroundPicture::Lake.id());
+    assert_eq!(*built.lock().expect("the built settings"), lake);
 }

@@ -14,7 +14,9 @@
 //! decode leaves no picture, and `UserSettings::pipeline` then asks for
 //! the solid fill, so what is reported is what is drawn.
 
-use std::sync::Arc;
+use std::fmt;
+use std::num::NonZeroU8;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use garim_core::{CoverStyle, FrameSize, Recovery, Stage, StageError};
 use garim_render::{
@@ -99,6 +101,20 @@ impl BackgroundPicture {
             BackgroundPicture::Studio => "studio",
         }
     }
+
+    /// The number `RenderSettings::picture` names this picture by: its
+    /// place in [`BackgroundPicture::ALL`], from 1.
+    pub fn id(self) -> NonZeroU8 {
+        let place = Self::ALL.iter().take_while(|&&it| it != self).count();
+        // `ALL` holds nine pictures, so the place fits a `u8`.
+        NonZeroU8::MIN.saturating_add(u8::try_from(place).unwrap_or(u8::MAX))
+    }
+
+    /// The picture [`BackgroundPicture::id`] gives `id`; `None` for a number
+    /// no picture of this build has.
+    pub fn from_id(id: NonZeroU8) -> Option<BackgroundPicture> {
+        Self::ALL.get(usize::from(id.get()) - 1).copied()
+    }
 }
 
 /// A background picture's compiled-in bytes, by their format.
@@ -181,16 +197,185 @@ pub struct BundledArtwork {
     /// The mask and emoji, with no whole-frame picture (it is fitted per
     /// frame size).
     pub covers: CoverArtwork,
-    /// `None` when the background did not decode: the whole-frame cover
-    /// then draws, and asks for, the solid fill.
-    pub background: Option<Arc<CoverPicture>>,
+    /// The background pictures, shared by every clone of this artwork: a
+    /// picture installed through one clone is the one the next factory made
+    /// from any clone draws. Holds none when the background did not decode:
+    /// the whole-frame cover then draws, and asks for, the solid fill.
+    pub backgrounds: Backgrounds,
 }
 
 impl BundledArtwork {
     /// Whether a cover built from this artwork can draw the background
-    /// picture: the value to hand `UserSettings::pipeline`.
+    /// picture: the value to hand `UserSettings::pipeline`. Read at the
+    /// call, so it reflects the pictures installed until then.
     pub fn has_background(&self) -> bool {
-        self.background.is_some()
+        self.backgrounds.has_picture()
+    }
+}
+
+/// One background picture held in [`Backgrounds`]: its id, its decoded
+/// pixels while it is the current picture, and its fit for one frame size.
+struct Entry {
+    id: NonZeroU8,
+    decoded: Option<Arc<CoverPicture>>,
+    fitted: Option<(FrameSize, FittedPicture)>,
+}
+
+/// Prints the id and the sizes, never pixels.
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("id", &self.id)
+            .field("decoded", &self.decoded)
+            .field("fitted", &self.fitted.as_ref().map(|(size, _)| size))
+            .finish()
+    }
+}
+
+/// What the lock of [`Backgrounds`] guards.
+#[derive(Debug, Default)]
+struct Slot {
+    current: Option<Entry>,
+    previous: Option<Entry>,
+    /// The frame size the last cover factory was made for.
+    size: Option<FrameSize>,
+}
+
+/// The background pictures the window and the loop share: the current one
+/// (decoded, and fitted to a frame size once a factory has fitted it or the
+/// window installed it fitted) and the one before it (fitted only), so that
+/// a loop started while settings still name the earlier picture draws it.
+/// Clones share one slot. Its lock is taken when a cover factory is made,
+/// when a cover is built (on a change of settings, never per frame) and by
+/// the window's install; under it only moves and `Arc` clones happen, so a
+/// lock poisoned by a panic elsewhere is read as it is. Nothing here fails
+/// or panics.
+#[derive(Clone, Debug, Default)]
+pub struct Backgrounds(Arc<Mutex<Slot>>);
+
+/// What [`Backgrounds::install`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// The picture is the current one.
+    Fitted,
+    /// Nothing was stored: a loop has been started at this size and the
+    /// picture was not fitted to it. Fit it to this size and install again.
+    NeedsFit(FrameSize),
+}
+
+impl Backgrounds {
+    /// A slot whose current picture is `decoded`, numbered `id`; holds none
+    /// when `decoded` is `None`.
+    pub fn of(id: NonZeroU8, decoded: Option<CoverPicture>) -> Backgrounds {
+        let current = decoded.map(|picture| Entry {
+            id,
+            decoded: Some(Arc::new(picture)),
+            fitted: None,
+        });
+        Backgrounds(Arc::new(Mutex::new(Slot {
+            current,
+            ..Slot::default()
+        })))
+    }
+
+    /// A slot that holds no picture: every cover draws the solid colour and
+    /// no factory fits anything.
+    pub fn none() -> Backgrounds {
+        Backgrounds::default()
+    }
+
+    /// Whether a current picture is held.
+    pub fn has_picture(&self) -> bool {
+        self.slot().current.is_some()
+    }
+
+    /// The frame size the last cover factory was made for; `None` before
+    /// any.
+    pub fn size(&self) -> Option<FrameSize> {
+        self.slot().size
+    }
+
+    /// Makes `decoded`, numbered `id`, the current picture, with `fitted`
+    /// as its fit. When a factory has recorded a size and `fitted` is not
+    /// for that size, nothing is stored and [`Installed::NeedsFit`] names
+    /// the size. Installing the current id again replaces it in place;
+    /// another id moves the current picture to `previous`, keeping its fit
+    /// and dropping its decoded pixels (after the lock is released).
+    pub fn install(
+        &self,
+        id: NonZeroU8,
+        decoded: CoverPicture,
+        fitted: Option<(FrameSize, FittedPicture)>,
+    ) -> Installed {
+        let entry = Entry {
+            id,
+            decoded: Some(Arc::new(decoded)),
+            fitted,
+        };
+        let mut slot = self.slot();
+        if let Some(size) = slot.size
+            && entry.fitted.as_ref().map(|(at, _)| *at) != Some(size)
+        {
+            return Installed::NeedsFit(size);
+        }
+        let replaced = slot.current.replace(entry);
+        let dropped = match replaced {
+            Some(old) if old.id == id => (Some(old), None),
+            Some(mut old) => {
+                let decoded = old.decoded.take();
+                (slot.previous.replace(old), decoded)
+            }
+            None => (None, None),
+        };
+        drop(slot);
+        drop(dropped);
+        Installed::Fitted
+    }
+
+    /// Records `size` and returns the current picture fitted to it: the
+    /// entry's fit when it has one for `size`, else a fit made here, outside
+    /// the lock, and stored in the entry if it is still current.
+    fn fit_for(&self, size: FrameSize) -> Result<Option<(NonZeroU8, FittedPicture)>, StageError> {
+        let (id, decoded) = {
+            let mut slot = self.slot();
+            slot.size = Some(size);
+            let Some(current) = &slot.current else {
+                return Ok(None);
+            };
+            if let Some((at, fitted)) = &current.fitted
+                && *at == size
+            {
+                return Ok(Some((current.id, fitted.clone())));
+            }
+            let Some(decoded) = &current.decoded else {
+                return Ok(None);
+            };
+            (current.id, Arc::clone(decoded))
+        };
+        let fitted = FittedPicture::fit(&decoded, size)?;
+        if let Some(current) = self.slot().current.as_mut()
+            && current.id == id
+        {
+            current.fitted = Some((size, fitted.clone()));
+        }
+        Ok(Some((id, fitted)))
+    }
+
+    /// The picture numbered `id`, current or previous, fitted to `size`.
+    fn fitted(&self, id: NonZeroU8, size: FrameSize) -> Option<FittedPicture> {
+        let slot = self.slot();
+        [&slot.current, &slot.previous]
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.id == id)
+            .find_map(|entry| match &entry.fitted {
+                Some((at, fitted)) if *at == size => Some(fitted.clone()),
+                _ => None,
+            })
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -213,12 +398,43 @@ pub fn load() -> Result<BundledArtwork, StageError> {
 /// not decode or is not a square [`Artwork::new`] accepts, after logging
 /// which one by its file name. A background that does not decode is not
 /// an error: it logs a warning naming the picture and leaves
-/// [`BundledArtwork::background`] `None`.
+/// [`BundledArtwork::backgrounds`] holding none.
 pub fn load_with(picture: BackgroundPicture) -> Result<BundledArtwork, StageError> {
     Ok(BundledArtwork {
         covers: load_from(&MASK, &EMOJI)?,
-        background: background(picture).map(Arc::new),
+        backgrounds: Backgrounds::of(picture.id(), background(picture)),
     })
+}
+
+/// Why a picture picked in the window could not be prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickFailed {
+    /// The compiled-in bytes did not decode (a fault of the build).
+    Decode,
+    /// The fit to the frame size failed (only for a size whose byte count
+    /// overflows).
+    Fit,
+}
+
+/// A picture decoded for [`Backgrounds::install`], with its fit.
+pub type Decoded = (CoverPicture, Option<(FrameSize, FittedPicture)>);
+
+/// Decodes `picture` and, when `size` is given (the size the last loop
+/// started at, [`Backgrounds::size`]), fits it to that size, ready for
+/// [`Backgrounds::install`]. Run off the window's and the loop's threads: a
+/// photograph's decode took 21 to 26 ms in a release build on an Apple M1.
+/// Fails as [`PickFailed`] says; a failed decode has logged one warning
+/// naming the picture.
+pub fn decode_for_pick(
+    picture: BackgroundPicture,
+    size: Option<FrameSize>,
+) -> Result<Decoded, PickFailed> {
+    let decoded = background(picture).ok_or(PickFailed::Decode)?;
+    let fitted = size
+        .map(|size| FittedPicture::fit(&decoded, size).map(|fitted| (size, fitted)))
+        .transpose()
+        .map_err(|_| PickFailed::Fit)?;
+    Ok((decoded, fitted))
 }
 
 /// `picture` decoded into a [`CoverPicture`], or `None` after one warning
@@ -326,13 +542,22 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 
 /// The `make_cover` for `garim_app::pipeline::Pipeline::start`: builds a
 /// [`FrameCover`] of `size` with the render settings it is given, sharing
-/// `artwork`'s pictures (no decode and no copy per build). The background
-/// is fitted to `size` once, here, off the frame path; every cover shares
-/// the fitted pixels. The fit is paid at every loop start (the source
-/// calls this on the keeper's thread), whatever the face-lost setting:
-/// 1920x1080 to 1280x720 took 5.4 ms in `garim-render`'s bench
+/// `artwork`'s pictures (no decode and no copy per build). Made, it records
+/// `size` in [`BundledArtwork::backgrounds`] and takes the current picture
+/// fitted to `size` as its own: the slot's fit for that size if there is
+/// one, else a fit made here, off the frame path, at every loop start (the
+/// source calls this on the keeper's thread), whatever the face-lost
+/// setting: 1920x1080 to 1280x720 took 5.4 ms in `garim-render`'s bench
 /// `cover/fit_1080p_picture_to_720p` (one run on a loaded Apple M-series
-/// laptop, 2026-12-02) and allocates 3.7 MB.
+/// laptop, 2026-12-02) and allocates 3.7 MB. Every cover shares the fitted
+/// pixels.
+///
+/// Which picture a build draws follows `RenderSettings::picture`: `None`
+/// or the own picture's id, the own picture; another id, that picture from
+/// the slot (current or previous) if it is fitted to `size`, and it becomes
+/// the own picture; otherwise no picture, so the cover draws the solid
+/// colour: a named picture that is not available is never answered with
+/// another one, and never with an error.
 ///
 /// A cover built while the hold's switch is on (`mask_hold` under the
 /// health-mask style, the condition under which the landmark stage runs)
@@ -354,23 +579,41 @@ pub fn cover_factory(
     artwork: Result<BundledArtwork, StageError>,
     size: FrameSize,
 ) -> impl FnMut(RenderSettings) -> Result<FrameCover, StageError> + Send + 'static {
-    let covers = artwork.and_then(|artwork| {
-        let whole_frame = artwork
-            .background
-            .map(|picture| FittedPicture::fit(&picture, size))
-            .transpose()?;
-        Ok(CoverArtwork {
-            whole_frame,
-            ..artwork.covers
-        })
+    let mut made = artwork.and_then(|artwork| {
+        let own = artwork.backgrounds.fit_for(size)?;
+        Ok((artwork.covers, artwork.backgrounds, own))
     });
     move |render| {
+        let (covers, backgrounds, own) = made.as_mut().map_err(|error| *error)?;
+        let whole_frame = picture_for(render.picture, own, backgrounds, size);
         let shape = if render.mask_hold && render.style == CoverStyle::Mask {
             MaskShape::dental()
         } else {
             None
         };
-        FrameCover::new(size, render, covers.clone()?)?.with_mask(shape)
+        let covers = CoverArtwork {
+            whole_frame,
+            ..covers.clone()
+        };
+        FrameCover::new(size, render, covers)?.with_mask(shape)
+    }
+}
+
+/// The fitted picture a cover built for settings naming `asked` draws (see
+/// [`cover_factory`]); a picture found in `backgrounds` becomes `own`.
+fn picture_for(
+    asked: Option<NonZeroU8>,
+    own: &mut Option<(NonZeroU8, FittedPicture)>,
+    backgrounds: &Backgrounds,
+    size: FrameSize,
+) -> Option<FittedPicture> {
+    match asked {
+        Some(id) if own.as_ref().is_none_or(|(held, _)| *held != id) => {
+            let found = backgrounds.fitted(id, size)?;
+            *own = Some((id, found.clone()));
+            Some(found)
+        }
+        _ => own.as_ref().map(|(_, fitted)| fitted.clone()),
     }
 }
 
@@ -635,13 +878,10 @@ mod tests {
     #[test]
     fn load_is_the_first_default() {
         // `CoverPicture` shows its size only through `Debug`.
-        let size = |artwork: BundledArtwork| format!("{:?}", artwork.background.unwrap());
-        let photo = "CoverPicture { width: 1920, height: 1080, .. }";
-        assert_eq!(size(load().unwrap()), photo);
-        assert_eq!(
-            size(load_with(BackgroundPicture::default()).unwrap()),
-            photo
-        );
+        let size = |artwork: BundledArtwork| format!("{:?}", artwork.backgrounds);
+        let photo = "id: 1, decoded: Some(CoverPicture { width: 1920, height: 1080, .. })";
+        assert!(size(load().unwrap()).contains(photo));
+        assert!(size(load_with(BackgroundPicture::default()).unwrap()).contains(photo));
         let frame = FrameSize::new(1920, 1080).unwrap();
         let mut make = cover_factory(load(), frame);
         let mut cover = make(render(CoverStyle::Mosaic)).unwrap();
@@ -697,7 +937,7 @@ mod tests {
     fn the_factory_fits_every_size_it_is_given() {
         let picture = CoverPicture::new(3, 2, [0x0A, 0x0B, 0x0C, 0xFF].repeat(6).into());
         let artwork = BundledArtwork {
-            background: picture.map(Arc::new),
+            backgrounds: Backgrounds::of(BackgroundPicture::default().id(), picture),
             ..load().unwrap()
         };
         for (width, height) in [(64, 36), (128, 72), (1280, 720), (7, 5)] {
@@ -826,6 +1066,231 @@ mod tests {
         );
     }
 
+    /// Each picture's place in `ALL`, from 1, and back.
+    #[test]
+    fn picture_ids_are_places_in_all_from_one_and_round_trip() {
+        for (place, picture) in BackgroundPicture::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(picture.id().get()), place + 1);
+            assert_eq!(BackgroundPicture::from_id(picture.id()), Some(picture));
+        }
+        assert_eq!(BackgroundPicture::from_id(id(10)), None);
+    }
+
+    const A: [u8; 4] = [0x0A, 0x0B, 0x0C, 0xFF];
+    const B: [u8; 4] = [0x1A, 0x1B, 0x1C, 0xFF];
+    const C: [u8; 4] = [0x2A, 0x2B, 0x2C, 0xFF];
+    const D: [u8; 4] = [0x3A, 0x3B, 0x3C, 0xFF];
+    /// [`render`]'s colour, which the whole-frame cover draws with no
+    /// picture.
+    const SOLID: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
+
+    fn id(n: u8) -> NonZeroU8 {
+        NonZeroU8::new(n).unwrap()
+    }
+
+    fn small() -> FrameSize {
+        FrameSize::new(16, 9).unwrap()
+    }
+
+    fn other_size() -> FrameSize {
+        FrameSize::new(8, 6).unwrap()
+    }
+
+    /// A one-colour picture.
+    fn plain(colour: [u8; 4]) -> CoverPicture {
+        CoverPicture::new(3, 2, colour.repeat(6).into()).unwrap()
+    }
+
+    /// `plain(colour)` fitted to `size`, as the window's worker hands it over.
+    fn fitted(colour: [u8; 4], size: FrameSize) -> Option<(FrameSize, FittedPicture)> {
+        Some((size, FittedPicture::fit(&plain(colour), size).unwrap()))
+    }
+
+    /// The bundled covers (without decoding a background) with `backgrounds`.
+    fn artwork_with(backgrounds: &Backgrounds) -> Result<BundledArtwork, StageError> {
+        Ok(BundledArtwork {
+            covers: load_from(&MASK, &EMOJI).unwrap(),
+            backgrounds: backgrounds.clone(),
+        })
+    }
+
+    /// The one colour of the whole-frame cover `make` builds for settings
+    /// naming `picture`, at `size`.
+    fn drawn(
+        make: &mut impl FnMut(RenderSettings) -> Result<FrameCover, StageError>,
+        picture: Option<u8>,
+        size: FrameSize,
+    ) -> [u8; 4] {
+        let settings = RenderSettings {
+            picture: picture.and_then(NonZeroU8::new),
+            ..render(CoverStyle::Mosaic)
+        };
+        let mut cover = make(settings).unwrap();
+        let out = whole_frame_cover(&mut cover, size);
+        let pixels = out.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|p| *p == pixels[0]), "not one colour");
+        pixels[0]
+    }
+
+    #[test]
+    fn no_picture_named_draws_the_factorys_own() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let mut make = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut make, None, small()), A);
+        assert_eq!(drawn(&mut make, Some(1), small()), A);
+    }
+
+    /// A picture found in the slot is the factory's own from then on: when
+    /// it has left the slot, settings naming it still draw it.
+    #[test]
+    fn a_named_picture_in_the_slot_is_drawn_and_becomes_own() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let mut make = cover_factory(artwork_with(&backgrounds), small());
+        let installed = backgrounds.install(id(2), plain(B), fitted(B, small()));
+        assert_eq!(installed, Installed::Fitted);
+        assert_eq!(drawn(&mut make, Some(2), small()), B);
+        backgrounds.install(id(3), plain(C), fitted(C, small()));
+        backgrounds.install(id(4), plain(D), fitted(D, small()));
+        assert_eq!(drawn(&mut make, Some(2), small()), B);
+        assert_eq!(drawn(&mut make, None, small()), B);
+    }
+
+    /// A named picture that is not available is answered with no picture
+    /// (the solid colour), never another picture and never an `Err`.
+    #[test]
+    fn a_named_picture_the_slot_does_not_hold_draws_the_solid_colour() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let mut make = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut make, Some(5), small()), SOLID);
+        // Held but not fitted for this size: not drawn either.
+        backgrounds.install(id(2), plain(B), fitted(B, other_size()));
+        assert_eq!(drawn(&mut make, Some(2), small()), SOLID);
+        assert_eq!(drawn(&mut make, None, small()), A);
+    }
+
+    /// A factory made later for another size does not take the earlier
+    /// factory's picture away from it.
+    #[test]
+    fn a_factory_made_for_another_size_keeps_its_own_fit() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let mut first = cover_factory(artwork_with(&backgrounds), small());
+        let mut second = cover_factory(artwork_with(&backgrounds), other_size());
+        assert_eq!(drawn(&mut first, Some(1), small()), A);
+        assert_eq!(drawn(&mut second, Some(1), other_size()), A);
+        assert_eq!(drawn(&mut first, None, small()), A);
+    }
+
+    /// The picture in use before an install stays in the slot, fitted by
+    /// the factory that drew it, so a loop started after the install whose
+    /// settings still name it draws it.
+    #[test]
+    fn after_an_install_the_previous_picture_is_still_found_fitted() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let _first = cover_factory(artwork_with(&backgrounds), small());
+        backgrounds.install(id(2), plain(B), fitted(B, small()));
+        let mut second = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut second, None, small()), B);
+        assert_eq!(drawn(&mut second, Some(1), small()), A);
+        assert_eq!(drawn(&mut second, Some(2), small()), B);
+    }
+
+    #[test]
+    fn installing_the_current_picture_again_replaces_it_in_place() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let _first = cover_factory(artwork_with(&backgrounds), small());
+        backgrounds.install(id(2), plain(B), fitted(B, small()));
+        backgrounds.install(id(2), plain(C), fitted(C, small()));
+        let mut second = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut second, Some(2), small()), C);
+        assert_eq!(drawn(&mut second, Some(1), small()), A);
+    }
+
+    /// With a size recorded, an install whose fit is missing or for another
+    /// size stores nothing: the old picture stays current and a factory made
+    /// at a new size fits it.
+    #[test]
+    fn install_reports_a_missing_fit_for_the_recorded_size_and_stores_nothing() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let _first = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(
+            backgrounds.install(id(2), plain(B), None),
+            Installed::NeedsFit(small())
+        );
+        assert_eq!(
+            backgrounds.install(id(2), plain(B), fitted(B, other_size())),
+            Installed::NeedsFit(small())
+        );
+        let mut second = cover_factory(artwork_with(&backgrounds), other_size());
+        assert_eq!(drawn(&mut second, None, other_size()), A);
+        assert_eq!(drawn(&mut second, Some(2), other_size()), SOLID);
+        assert_eq!(backgrounds.size(), Some(other_size()));
+    }
+
+    /// Before any loop has started no size is recorded: a picture without a
+    /// fit is stored, and the first factory fits it.
+    #[test]
+    fn before_any_loop_an_install_without_a_fit_is_fitted_by_the_first_factory() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        assert_eq!(backgrounds.size(), None);
+        assert_eq!(
+            backgrounds.install(id(2), plain(B), None),
+            Installed::Fitted
+        );
+        let mut make = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut make, Some(2), small()), B);
+    }
+
+    #[test]
+    fn install_drops_the_old_decoded_picture() {
+        let bytes: Arc<[u8]> = A.repeat(6).into();
+        let weak = Arc::downgrade(&bytes);
+        let backgrounds = Backgrounds::of(id(1), CoverPicture::new(3, 2, bytes));
+        let _make = cover_factory(artwork_with(&backgrounds), small());
+        assert!(weak.upgrade().is_some(), "premise");
+        backgrounds.install(id(2), plain(B), fitted(B, small()));
+        assert!(weak.upgrade().is_none(), "the old decoded picture is held");
+    }
+
+    #[test]
+    fn a_poisoned_slot_still_finds_its_pictures() {
+        let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
+        let held = backgrounds.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = held.0.lock();
+            panic!("poisons the slot");
+        })
+        .join();
+        assert!(panicked.is_err() && backgrounds.0.is_poisoned(), "premise");
+        let mut make = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut make, None, small()), A);
+        backgrounds.install(id(2), plain(B), fitted(B, small()));
+        assert_eq!(drawn(&mut make, Some(2), small()), B);
+        assert!(backgrounds.has_picture());
+    }
+
+    /// A start with no picture (the tests' source builds its artwork so)
+    /// draws the solid colour and fits nothing.
+    #[test]
+    fn a_factory_made_from_no_pictures_fits_nothing() {
+        let backgrounds = Backgrounds::none();
+        assert!(!backgrounds.has_picture());
+        let mut make = cover_factory(artwork_with(&backgrounds), small());
+        assert_eq!(drawn(&mut make, None, small()), SOLID);
+        assert_eq!(drawn(&mut make, Some(1), small()), SOLID);
+        assert!(!format!("{backgrounds:?}").contains("fitted: Some"));
+    }
+
+    /// The window's worker decodes a picked picture and fits it to the size
+    /// the last loop started at; before any loop it fits nothing.
+    #[test]
+    fn a_picked_picture_is_decoded_and_fitted_to_the_size_it_is_given() {
+        let (decoded, fitted) = decode_for_pick(BackgroundPicture::Studio, Some(small())).unwrap();
+        assert!(format!("{decoded:?}").contains("width: 1280, height: 720"));
+        assert_eq!(fitted.map(|(size, _)| size), Some(small()));
+        let (_, fitted) = decode_for_pick(BackgroundPicture::Studio, None).unwrap();
+        assert!(fitted.is_none());
+    }
+
     fn render(style: CoverStyle) -> RenderSettings {
         RenderSettings {
             style,
@@ -839,6 +1304,7 @@ mod tests {
             keep_covered: false,
             mask_hold: false,
             background: BackgroundEffect::None,
+            picture: None,
         }
     }
 }

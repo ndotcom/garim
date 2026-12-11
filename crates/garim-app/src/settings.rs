@@ -97,6 +97,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
@@ -181,12 +182,27 @@ impl UserSettings {
     /// background is sent as stored, a picture or not: the effect has no
     /// solid choice, "none" would send the room, and the cover draws the
     /// solid colour for a picture it does not have (ADR-0028, item 5). The
-    /// picture itself is decoded by the source at start.
+    /// picture itself is decoded by the source at start. With a picture,
+    /// the stored [`UserSettings::background_picture`] is the one named:
+    /// [`UserSettings::pipeline_with`] its id.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
+        self.pipeline_with(whole_frame_picture.then(|| self.background_picture.id()))
+    }
+
+    /// [`UserSettings::pipeline`] with `ready`, the id of the picture the
+    /// covers can draw (`None`: none). `RenderSettings::picture` names it
+    /// while a picture is in use (the background effect is 이미지, or the
+    /// face-lost setting is the cover with the 이미지 fill), and is `None`
+    /// otherwise, so a change of picture while none is drawn leaves the
+    /// settings equal and the loop builds nothing. Never fails.
+    pub fn pipeline_with(&self, ready: Option<NonZeroU8>) -> pipeline::Settings {
+        let image_fill =
+            self.face_lost == FaceLost::Cover && self.face_lost_fill == WholeFrameFill::Image;
+        let in_use = self.background == BackgroundEffect::Picture || image_fill;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
             FaceLost::Cover => FaceLostSetting::WholeFrameCover(match self.face_lost_fill {
-                WholeFrameFill::Image if whole_frame_picture => WholeFrameFill::Image,
+                WholeFrameFill::Image if ready.is_some() => WholeFrameFill::Image,
                 _ => WholeFrameFill::Solid,
             }),
             FaceLost::Freeze => FaceLostSetting::Freeze,
@@ -208,6 +224,7 @@ impl UserSettings {
                 // frame-sized buffer a stand needs.
                 mask_hold: self.style == CoverStyle::Mask,
                 background: self.background,
+                picture: if in_use { ready } else { None },
             },
         }
     }
