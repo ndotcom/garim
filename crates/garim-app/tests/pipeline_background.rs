@@ -19,8 +19,11 @@
 #[expect(dead_code, reason = "this binary uses only part of the harness")]
 mod support;
 
-use garim_app::pipeline::BackgroundState;
-use garim_core::PolicyOutput;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use garim_app::pipeline::{BackgroundState, Status};
+use garim_core::{FaceLostSetting, PolicyOutput};
 use garim_render::{BackgroundEffect, Bgr};
 use garim_vcam::fake::Sent;
 use support::*;
@@ -54,8 +57,55 @@ fn step(harness: &mut Harness, n: u32) -> Sent {
 fn no_matte_output(sent: &Sent, n: u32, background: BackgroundEffect) -> bool {
     match background {
         BackgroundEffect::Picture => picture_alone(sent, PICTURE_PIXEL),
-        _ => whole_blur(sent, n) && filled(sent, face_a(), COLOUR),
+        _ => whole_blur(sent, n) && face_covered(sent),
     }
+}
+
+/// Whether face A is covered as the harness's cover style draws it (the
+/// one place these tests say what a covered face looks like).
+fn face_covered(sent: &Sent) -> bool {
+    filled(sent, face_a(), COLOUR)
+}
+
+/// Under [`SHORT_WAIT`]: delivers frame `n`, captured at `n` × 100 ms, and
+/// returns the frame composed for it, skipping the neutral frames of the
+/// loop's own capture timeouts and frames sent again. The capture's pool
+/// has three slots and drops a picture delivered while all three are held
+/// (by the inference thread, the hand-off and the output), so these tests
+/// deliver a frame only once the one before it was sent.
+fn send_paced(harness: &mut Harness, n: u32) -> Sent {
+    harness.deliver(n, u64::from(n) * 100);
+    for _ in 0..40 {
+        let (sent, resent) = harness.next_resent();
+        if !resent && !is_neutral(&sent) {
+            return sent;
+        }
+    }
+    panic!("frame {n} was never sent");
+}
+
+/// Under [`SHORT_WAIT`]: [`send_paced`], then [`settled_status`] for it.
+fn status_after(harness: &mut Harness, n: u32) -> Status {
+    send_paced(harness, n);
+    settled_status(harness, n)
+}
+
+/// Under [`SHORT_WAIT`]: the status as frame `n`'s hand-over wrote it, read
+/// after the next capture timeout's hand-over, which comes after frame `n`'s
+/// detection and leaves `background` as frame `n` set it. (A capture error
+/// the test publishes cannot mark the read: it starts a new capture
+/// generation.)
+fn settled_status(harness: &Harness, n: u32) -> Status {
+    harness.detector.wait_frame(n);
+    let timeouts = harness.status_now().capture_timeouts;
+    harness.wait_status(|status| status.capture_timeouts > timeouts)
+}
+
+/// The status written with the last frame the output took so far (frames
+/// it sent again change neither matte fact).
+fn status_of_last_sent(harness: &Harness) -> Status {
+    let sent = harness.observer.sent();
+    harness.wait_status(|status| status.sent >= sent)
 }
 
 /// Steps frames from `first` on, each drawn as having no matte, until the
@@ -105,7 +155,7 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
             // or may not find its own run's matte stored when composed.)
             assert!(picture_alone(&sent, PICTURE_PIXEL), "{n}");
         } else if n >= 3 {
-            assert!(filled(&sent, face_a(), COLOUR), "{n}");
+            assert!(face_covered(&sent), "{n}");
             assert!(filled(&sent, rect(0, 0, 24), PICTURE), "{n}");
             let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
             assert!(status.matte_available, "{n}");
@@ -293,4 +343,373 @@ fn a_compositor_error_sends_the_neutral_frame() {
     assert!(is_neutral(&sent), "{sent:?}");
     assert_eq!(bare_pixels(&sent, 4, face_a()), 0);
     assert_eq!(sent.policy, PolicyOutput::Neutral);
+}
+
+/// A run that does not answer is declared at the bound of capture time
+/// from the frame it was taken for, not before; and a stop returns while
+/// it is still held, leaving the matte thread behind.
+#[test]
+fn a_hung_matte_run_is_declared_at_the_bound_and_a_stop_returns() {
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n == 2 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        limits: SHORT_WAIT,
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    send_paced(&mut harness, 1);
+    harness.segmenter.wait_alive(1);
+    assert_eq!(harness.segmenter.builds(), 1);
+    send_paced(&mut harness, 2);
+    harness.segmenter.wait_held(1);
+    for n in 3..=10 {
+        send_paced(&mut harness, n);
+    }
+    // Frame 11 is 900 ms after the held run's frame.
+    let status = status_after(&mut harness, 11);
+    assert!(
+        matches!(
+            status.background,
+            BackgroundState::Starting | BackgroundState::Running
+        ),
+        "{:?}",
+        status.background
+    );
+    let status = status_after(&mut harness, 12);
+    assert_eq!(status.background, BackgroundState::NotAnswering);
+
+    let pipeline = harness.pipeline.take().unwrap();
+    let (done, stopped) = mpsc::channel();
+    std::thread::spawn(move || {
+        pipeline.stop();
+        let _ = done.send(());
+    });
+    let returned = stopped.recv_timeout(Duration::from_secs(2));
+    harness.segmenter.release();
+    assert!(returned.is_ok(), "stop waited for the hung matte run");
+}
+
+/// A run declared not answering that then returns reopens the stage: it
+/// reads starting at the frame that sees the return, running once a new
+/// run answered, and a matte is offered again.
+#[test]
+fn a_hung_run_that_returns_reopens_the_stage() {
+    // A frame number past every frame the loops below deliver.
+    const MATTE_CHECK: u32 = 60;
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n == 2 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        detect: script(|n| {
+            if n == MATTE_CHECK {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        cover: script(|n| {
+            if n == MATTE_CHECK {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        limits: SHORT_WAIT,
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    send_paced(&mut harness, 1);
+    harness.segmenter.wait_alive(1);
+    send_paced(&mut harness, 2);
+    harness.segmenter.wait_held(1);
+    for n in 3..=10 {
+        send_paced(&mut harness, n);
+    }
+    let state = status_after(&mut harness, 11).background;
+    assert_ne!(state, BackgroundState::NotAnswering);
+    let state = status_after(&mut harness, 12).background;
+    assert_eq!(state, BackgroundState::NotAnswering);
+
+    harness.segmenter.release();
+    let mut n = 13;
+    let mut state = status_after(&mut harness, n).background;
+    while state == BackgroundState::NotAnswering {
+        n += 1;
+        assert!(n < 30, "the stage never reopened");
+        state = status_after(&mut harness, n).background;
+    }
+    assert_eq!(state, BackgroundState::Starting, "the reopen frame {n}");
+    while state != BackgroundState::Running {
+        n += 1;
+        assert!(n < 50, "never running after the reopen");
+        state = status_after(&mut harness, n).background;
+        assert!(
+            matches!(state, BackgroundState::Starting | BackgroundState::Running),
+            "{n}: {state:?}"
+        );
+    }
+    // Frame MATTE_CHECK is detected only once its own run has begun, so the
+    // run before it has stored its matte; its cover is held until every
+    // frame before it was sent, so the next frame sent is its own.
+    send_paced(&mut harness, MATTE_CHECK - 1);
+    harness.segmenter.wait_frame(MATTE_CHECK - 1);
+    harness.deliver(MATTE_CHECK, u64::from(MATTE_CHECK) * 100);
+    harness.segmenter.wait_frame(MATTE_CHECK);
+    harness.detector.release();
+    harness.cover.wait_held(1);
+    harness.skip_sent();
+    harness.cover.release();
+    let sent = harness.next();
+    // Under the blur a matte of 1.0 keeps the camera picture around the
+    // cover; with none the whole frame would be blurred.
+    assert!(!is_neutral(&sent));
+    assert!(face_covered(&sent));
+    assert!(!whole_blur(&sent, MATTE_CHECK), "no matte was offered");
+}
+
+/// The switch-off edge drops the segmenter: after runs, right after a run
+/// that failed and whose failure nobody read, and, for a run held across
+/// the edge, as soon as that run returns.
+#[test]
+fn a_switch_off_drops_the_segmenter_and_leaves_no_picture() {
+    let mut harness = Setup {
+        segment: script(|n| match n {
+            7 => SegmentStep::Fail(SEGMENT_RETRY),
+            11 => SegmentStep::Hold,
+            _ => SegmentStep::Probabilities(1.0),
+        }),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    let on = setup(BackgroundEffect::Blur).settings;
+    let off = setup(BackgroundEffect::None).settings;
+    assert!(is_neutral(&harness.next()));
+    step(&mut harness, 1);
+    harness.segmenter.wait_alive(1);
+    step(&mut harness, 2);
+    step(&mut harness, 3);
+    harness.segmenter.wait_frame(3);
+    harness.pipeline().set_settings(off);
+    step(&mut harness, 4);
+    harness.segmenter.wait_alive(0);
+
+    // A `Retry` keeps the segmenter; its failure is never read.
+    harness.pipeline().set_settings(on);
+    step(&mut harness, 5);
+    harness.segmenter.wait_alive(1);
+    step(&mut harness, 6);
+    harness.segmenter.wait_frame(6);
+    step(&mut harness, 7);
+    harness.segmenter.wait_frame(7);
+    harness.pipeline().set_settings(off);
+    step(&mut harness, 8);
+    harness.segmenter.wait_alive(0);
+
+    harness.pipeline().set_settings(on);
+    step(&mut harness, 9);
+    harness.segmenter.wait_alive(1);
+    step(&mut harness, 10);
+    harness.segmenter.wait_frame(10);
+    step(&mut harness, 11);
+    harness.segmenter.wait_held(1);
+    harness.pipeline().set_settings(off);
+    // Frame 12's composed frame was handed over after its edge.
+    step(&mut harness, 12);
+    assert_eq!(
+        harness.segmenter.alive(),
+        1,
+        "dropped while its run is held"
+    );
+    harness.segmenter.release();
+    harness.segmenter.wait_alive(0);
+}
+
+/// A run's `Fatal` closes the stage and drops the segmenter; after the
+/// effect is switched off and on, the segmenter is built exactly once more
+/// and runs.
+#[test]
+fn a_drop_is_consumed_before_the_next_build() {
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n == 3 {
+                SegmentStep::Fail(SEGMENT_FATAL)
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    step(&mut harness, 1);
+    harness.segmenter.wait_alive(1);
+    step(&mut harness, 2);
+    step(&mut harness, 3);
+    harness.segmenter.wait_frame(3);
+    let next = no_matte_until(
+        &mut harness,
+        4,
+        BackgroundEffect::Blur,
+        BackgroundState::CannotRun,
+    );
+    harness.segmenter.wait_alive(0);
+    assert_eq!(harness.segmenter.builds(), 1);
+
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::None).settings);
+    step(&mut harness, next);
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::Blur).settings);
+    step(&mut harness, next + 1);
+    harness.segmenter.wait_alive(1);
+    for n in next + 2..next + 6 {
+        step(&mut harness, n);
+        harness.segmenter.wait_frame(n);
+    }
+    step(&mut harness, next + 6);
+    harness.wait_status(|status| status.background == BackgroundState::Running);
+    assert_eq!(harness.segmenter.builds(), 2);
+    assert_eq!(harness.segmenter.alive(), 1);
+}
+
+/// A build that panics is a build's failure: it closes the stage for good,
+/// with no second build, and no frame is neutral.
+#[test]
+fn a_build_panic_closes_the_stage() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Panic),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..=10 {
+        let sent = step(&mut harness, n);
+        assert!(
+            no_matte_output(&sent, n, BackgroundEffect::Blur),
+            "{n}: {sent:?}"
+        );
+    }
+    harness.wait_status(|status| status.background == BackgroundState::CannotRun);
+    assert_eq!(harness.segmenter.builds(), 1);
+    assert_eq!(harness.segmenter.alive(), 0);
+}
+
+/// What the status says about the matte is what the output shows: for each
+/// frame, a matte is available exactly when the segmenter answered for the
+/// frame before it in time (every run here is held while its own frame is
+/// composed), the frame is drawn as having no matte exactly when none is,
+/// and the one-second fact follows the capture time since the last frame
+/// with a matte.
+#[test]
+fn the_status_matches_the_output_without_a_matte() {
+    // Whether run `n` is released before frame `n + 1` comes (otherwise
+    // it is held until frame `n + 1` has been composed).
+    let released_in_time = |n: u32| !matches!(n, 4 | 5 | 9);
+    let mut harness = Setup {
+        segment: script(|_| SegmentStep::Hold),
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let mut since = None;
+    for n in 1..=12 {
+        let millis = u64::from(n) * 600;
+        harness.deliver(n, millis);
+        // Run `n` (frame 1 is only built) begins only after the run before
+        // it stored its matte; it is held while frame `n` is composed.
+        let runs_now = n == 2 || (n > 2 && released_in_time(n - 1));
+        if runs_now {
+            harness.segmenter.wait_held(u64::from(n - 1));
+        }
+        harness.detector.release();
+        let sent = harness.next_composed();
+        let status = status_of_last_sent(&harness);
+        let available = n > 2 && released_in_time(n - 1);
+        assert_eq!(status.matte_available, available, "{n}");
+        assert_eq!(sent.policy, PolicyOutput::Covered, "{n}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{n}");
+        assert!(face_covered(&sent), "{n}");
+        let no_matte = no_matte_output(&sent, n, BackgroundEffect::Blur);
+        assert_eq!(no_matte, !available, "{n}");
+        if since.is_none() || available {
+            since = Some(millis);
+        }
+        let waiting = since.is_some_and(|since| millis - since > 1000);
+        assert_eq!(status.background_waiting, waiting, "{n}");
+        if n > 2 && !released_in_time(n - 1) {
+            harness.segmenter.release();
+            harness.segmenter.wait_held(u64::from(n - 1));
+        }
+        if n >= 2 && released_in_time(n) {
+            harness.segmenter.release();
+        }
+    }
+}
+
+/// Under the picture, a frame shown as is with no matte is the picture
+/// alone, and the status says shown as is with no matte.
+#[test]
+fn image_without_matte_status_under_show_as_is() {
+    let mut setup = Setup {
+        detect: script(|_| NOTHING),
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..setup(BackgroundEffect::Picture)
+    };
+    setup.settings.face_lost = FaceLostSetting::ShowAsIs;
+    let mut harness = setup.start();
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(1, 0);
+    harness.next_composed();
+    harness.deliver(2, 600);
+    let sent = harness.next_composed();
+    let shown = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+    assert_eq!(sent.policy, shown);
+    assert!(picture_alone(&sent, PICTURE_PIXEL));
+    let status = status_of_last_sent(&harness);
+    assert_eq!(status.published, Some(shown));
+    assert!(!status.matte_available);
+}
+
+/// The effect switched off and on again between two frames is never seen
+/// off: a stage closed by the rule stays closed and nothing is built.
+#[test]
+fn switching_off_and_on_within_one_frame_keeps_the_stage() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let next = no_matte_until(
+        &mut harness,
+        1,
+        BackgroundEffect::Blur,
+        BackgroundState::CannotRun,
+    );
+    assert_eq!(harness.segmenter.builds(), 1);
+    // The inference thread waits for frame `next` meanwhile.
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::None).settings);
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::Blur).settings);
+    for n in next..next + 5 {
+        let sent = step(&mut harness, n);
+        assert!(no_matte_output(&sent, n, BackgroundEffect::Blur), "{n}");
+    }
+    harness.wait_status(|status| status.background == BackgroundState::CannotRun);
+    assert_eq!(harness.segmenter.builds(), 1);
 }
