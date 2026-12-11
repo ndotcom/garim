@@ -43,8 +43,8 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
   GPL-3.0-or-later. YuNet was trained on WIDER FACE (CC BY-NC-ND); that
   risk is recorded in ADR-0006 and in its `MODEL_CARD.md`. A
-  "MediaPipe-only" build without YuNet and RVM is deferred and decided
-  again with the first MediaPipe asset bundled.
+  "MediaPipe-only" build without YuNet and RVM is not planned; one would
+  need an ADR of its own.
 - Canonical data from an Apache-2.0 MediaPipe asset that the product
   needs as constants is kept in Rust source with the upstream header and
   a change line, as `crates/garim-vision/src/pose/canonical.rs`

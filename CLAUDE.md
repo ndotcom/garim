@@ -49,8 +49,8 @@ open (the preview), and sleeps afterwards.
 5. **License hygiene.** Every bundled model has a license we may redistribute
    under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (the Face Landmarker
    and the Selfie Segmenter's landscape file; with NOTICE where upstream
-   has one), MIT YuNet, and GPL-3.0 RVM (bundled, auto-selected only when a
-   GPU execution provider is available). Non-commercial or unlicensed
+   has one) and MIT YuNet today, and GPL-3.0 RVM when it is added (planned;
+   selected only when a GPU execution provider is available). Non-commercial or unlicensed
    weights (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0,
    MatAnyone, the Google Meet segmentation models under Google's Terms of
    Service (any file taken from Meet's web bundle, such as
