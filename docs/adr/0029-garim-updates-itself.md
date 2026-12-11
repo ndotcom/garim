@@ -42,7 +42,7 @@ sentences of the rules that change with it.
   and install by itself, on by default; and "릴리즈는 나만 할 수 있게".
 - Invariant 3 as it stands ("off until the user enables it"), and the
   sentence of `privacy-invariants.md` that required dropping the CI-held
-  key first; both change here.
+  key first; both change with the implementing pull request (section 11).
 - Invariant 1 and the purpose paragraph of `privacy-invariants.md`: an
   update that interrupts a call's picture is a visible failure; a swap
   that fails must leave a working Garim or none, never a broken one.
@@ -96,7 +96,8 @@ chose it (items 2 and 7), with two checks before anything is installed
    Mac; so an agent, or whoever takes that log-in or that Mac, can
    produce an update Garim accepts, and with automatic install that
    reaches every user. Asked 가 (the public build trusts key 2 only; they
-   sign each release's manifest by hand; recommended) or 나 (as it is;
+   sign each release's manifest by hand, the manifest carrying the
+   download's hash; recommended) or 나 (as it is;
    "only I can release" then does not hold technically): "나. 지금
    그대로".
 5. Told that `privacy-invariants.md` already says an updater that checks
@@ -170,7 +171,9 @@ every architecture, strictly, and without the check going online
 outside the updater module), and must satisfy a requirement that names
 Garim's bundle identifier, Apple's Developer ID anchor, the developer
 team and, by item 8, notarisation. Squirrel.Mac checks an update against
-the installed app's designated requirement with exactly those flags
+the installed app's designated requirement with the first three of those
+flags (nested code, strict, all architectures; Garim adds
+`NO_NETWORK_ACCESS`)
 ([`Squirrel/SQRLCodeSignature.m`](https://github.com/Squirrel/Squirrel.Mac/blob/4ad097499fab/Squirrel/SQRLCodeSignature.m)
 :50, 80, 127); Sparkle checks the designated requirement too
 ([`Autoupdate/SUCodeSigningVerifier.m`](https://github.com/sparkle-project/Sparkle/blob/ab7d71291238/Autoupdate/SUCodeSigningVerifier.m)
@@ -375,8 +378,8 @@ design's; note, D3):
   in the system's item-replacement directory for
   `/Applications/Garim.app` (as Sparkle:
   [`Sparkle/SUFileManager.m`](https://github.com/sparkle-project/Sparkle/blob/ab7d71291238/Sparkle/SUFileManager.m)
-  :668; the one directory outside the config directory this adds, named
-  in the rule's review item 2); the installed bundle is renamed aside
+  :668; one of the places outside the config directory, all listed in
+  section 11); the installed bundle is renamed aside
   into that directory and the new one renamed into place; if the second
   rename fails the first is undone; if the undo fails too, no
   `/Applications/Garim.app` exists (R4's end (ii), and worse: nothing to
@@ -544,9 +547,10 @@ ways, each with its cost:
   installed 0.0.x updates itself up the chain, which is also what proves
   the path that 0.1.0's users will take. Recommended.
 - **R-2.** A rehearsal build that reads another address. Cost: a build
-  switch in the updater, which ADR-0026 forbade ("in every build"); it
-  would need an amendment, and what is rehearsed is then not the shipped
-  code path.
+  switch in the updater, whose address is a constant today and whose key
+  list is the same in every build (`crates/garim-app/src/updater/`); it
+  would need an amendment of ADR-0026, and what is rehearsed is then not
+  the shipped code path.
 - **R-3.** No rehearsal of the whole path: tests with a fake release
   host and a stand-in directory only. Cost: the first real automatic
   update is 0.1.0 to 0.1.1, in the field.
