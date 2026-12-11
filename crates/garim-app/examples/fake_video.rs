@@ -113,6 +113,12 @@ fn segmenter_build(model: Model) -> SegmentBuild {
     }
 }
 
+/// Whether the window is told the background model is usable for `model`:
+/// it offers the background effects then, and refuses them otherwise.
+fn has_segmenter(model: Model) -> bool {
+    model == Model::Present
+}
+
 /// The newer release `--update newer` answers with.
 const NEWER: (&str, &str) = ("0.2.0", "2026-12-31");
 
@@ -384,7 +390,7 @@ fn main() -> ExitCode {
         whole_frame_picture: false,
         // `--model` decides whether the window offers the background
         // effects or refuses them.
-        has_segmenter: model == Model::Present,
+        has_segmenter: has_segmenter(model),
         // A development window shows no first-run sentence.
         guide: garim_app::settings::Guide::Done,
         access,
@@ -512,6 +518,7 @@ mod tests {
             segmenter_build(Model::Present),
             support::SegmentBuild::Ok
         ));
+        assert!(has_segmenter(Model::Present) && !has_segmenter(Model::Missing));
     }
 
     #[test]
@@ -559,7 +566,8 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 22] = [
+        let refused: [&[&str]; 23] = [
+            &["--model", "--background", "blur"],
             &["--background", "green"],
             &["--background"],
             &["--background", "blur", "--background", "image"],
