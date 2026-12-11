@@ -282,7 +282,10 @@ impl FrameCover {
     /// makes it refuse every frame (`Retry`) until a new cover is built:
     /// the effect's buffers are made only at construction, and the app
     /// rebuilds the cover on a change of effect, so this never draws the
-    /// camera picture without them.
+    /// camera picture without them. `picture` is not compared: a change of
+    /// it alone keeps the kept frame and the picture the cover was built
+    /// with, so a new picture needs a new cover (the caller builds one) for
+    /// no stand to be made on a frame drawn with another picture.
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings.colour != self.settings.colour {
             artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);

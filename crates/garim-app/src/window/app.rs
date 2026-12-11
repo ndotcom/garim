@@ -865,6 +865,12 @@ impl PickWorker {
         let (sender, results) = mpsc::channel();
         let shared = Arc::clone(&mailbox);
         spawn(Box::new(move || {
+            // Declared before the sender, so dropped after it: when the
+            // thread ends for any reason (a decode that panics among them)
+            // the window is woken with the channel already closed, and
+            // [`App::drain_picks`] sees the worker gone at that pass.
+            let _ended = WakeOnDrop(Arc::clone(&wake));
+            let sender = sender;
             while let Some(picture) = next_pick(&shared) {
                 let result = decode(picture, backgrounds.size());
                 if sender.send(Picked { picture, result }).is_err() {
@@ -889,6 +895,16 @@ impl Drop for PickWorker {
         let (slot, ready) = &*self.mailbox;
         slot.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
         ready.notify_one();
+    }
+}
+
+/// Calls its wake when dropped: the pick worker's thread holds one so that
+/// its end, normal or by a panic, is seen by the window.
+struct WakeOnDrop(Wake);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -1734,14 +1750,23 @@ impl App {
         }
     }
 
-    /// Takes the pick worker's results, in order ([`App::take_pick`]).
+    /// Takes the pick worker's results, in order ([`App::take_pick`]). A
+    /// worker whose thread ended (a decode that panicked) is dropped, so the
+    /// next pick starts a fresh one, and a chosen picture it left unready is
+    /// a failed pick ([`App::pick_failed`]).
     fn drain_picks(&mut self, now: Instant) {
-        while let Some(picked) = self
-            .picks
-            .as_ref()
-            .and_then(|worker| worker.results.try_recv().ok())
-        {
-            self.take_pick(picked, now);
+        while let Some(worker) = &self.picks {
+            match worker.results.try_recv() {
+                Ok(picked) => self.take_pick(picked, now),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.picks = None;
+                    let stored = self.saved.user.background_picture;
+                    if Some(stored.id()) != self.ready {
+                        self.pick_failed(stored, now);
+                    }
+                }
+            }
         }
     }
 

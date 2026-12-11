@@ -275,7 +275,13 @@ fn nothing_happens_under_a_modal_layer() {
     let mut window = window(0).focused();
     window.modal = true;
     window.pass(Vec::new());
+    // egui moves the focus off the grid when the modal opens; given back,
+    // the grid's own check of the layer is what must stop the keys.
     for pressed in [Key::ArrowRight, Key::ArrowDown, Key::Enter, Key::Space] {
+        window
+            .ctx
+            .memory_mut(|memory| memory.request_focus(grid_id()));
+        assert!(window.has_focus(), "the grid has no focus");
         window.pass(key(pressed));
     }
     assert!(window.returned.is_empty(), "{:?}", window.returned);

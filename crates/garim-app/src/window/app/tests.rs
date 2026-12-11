@@ -16182,6 +16182,40 @@ fn a_worker_that_cannot_start_puts_the_choice_back() {
     assert_eq!(run.app.ready, Some(START.id()));
 }
 
+/// A decode that panics ends the worker's thread. The thread's end wakes
+/// the window (after its sender is gone, so the next pass sees the channel
+/// closed): the choice is put back with one warning, and a later pick
+/// starts a fresh worker that applies it.
+#[test]
+fn a_worker_that_panics_puts_the_choice_back_and_a_later_pick_works() {
+    let mut run = picking(|_| None);
+    let panicked = Arc::new(AtomicBool::new(false));
+    let inner = Arc::clone(&run.app.decode);
+    run.app.decode = Arc::new(move |picture, size| {
+        if !panicked.swap(true, Ordering::SeqCst) {
+            panic!("a decode that panics");
+        }
+        inner(picture, size)
+    });
+    run.pick(BackgroundPicture::Sea);
+    run.rig
+        .woken
+        .recv_timeout(GUARD)
+        .expect("the ended thread's wake");
+    let ((), warnings) = crate::test_log::warnings_during(|| run.logic());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("picture=\"sea\""), "{warnings:?}");
+    assert!(run.app.picks.is_none(), "the dead worker was kept");
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.app.ready, Some(START.id()));
+    run.pick(BackgroundPicture::Lake);
+    run.rig.release(BackgroundPicture::Lake);
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::Lake, 1));
+    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Lake.id()));
+}
+
 /// Two picks before the first's result, on a running loop: with no further
 /// input after the decodes return, the loop's cover is built naming the
 /// second picture.
@@ -16388,6 +16422,115 @@ fn a_tile_clicked_on_the_picker_is_chosen() {
     rig.finish();
 }
 
+/// The strip's 다시 시도 on the picker, clicked by an assistive client,
+/// starts again as on the main screen.
+#[test]
+fn the_strips_buttons_work_on_the_picker() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    give_pictures(&mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    let name = run.app.strings.label("state-action-try-again");
+    let (target, _) = node_of(&tree, Role::Button, &name).expect("no 다시 시도");
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "retried by itself");
+    steps.send(Step::Start).expect("sent");
+    accessibility_click(&run.ctx, &mut run.app, target);
+    await_running(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(run.app.screen, Screen::Picker);
+}
+
+#[test]
+fn close_on_the_picker_closes_the_window_as_on_the_main_screen() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Linux);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = frame(&ctx, Vec::new(), |ui| {
+        app.draw(ui, now());
+    });
+    let label = app.strings.label("window-close");
+    let at = bounds(tree.named(&label).expect("no close button")).center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut sent = Vec::new();
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(true)],
+        vec![button(false)],
+    ] {
+        sent.extend(commands(&ctx, &mut app, events));
+    }
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn escape_on_the_picker_goes_back_to_the_main_screen() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = with_pictures(system);
+        on_the_picker(&ctx, &mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        assert!(!app.left_main, "{system:?}: the demand was ended");
+    }
+}
+
+/// One pass in which an assistive client clicks each of `targets`, in
+/// order.
+fn accessibility_clicks(ctx: &egui::Context, app: &mut App, targets: &[NodeId]) {
+    let events = targets
+        .iter()
+        .map(|target| {
+            Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: *target,
+                data: None,
+            })
+        })
+        .collect();
+    frame(ctx, events, |ui| app.both(ui));
+}
+
+/// The link acts only under the effect of its own pass: clicked in the
+/// pass that switches the effect to 흐리게, it opens nothing (and the
+/// effect is chosen). The control: the link alone opens the picker.
+#[test]
+fn a_click_on_the_link_in_the_pass_the_effect_changes_away_opens_nothing() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let tree = pass_of(&ctx, &mut app);
+    let link_name = app.strings.label(LINK_ID);
+    let (link, _) = node_of(&tree, Role::Link, &link_name).expect("no link");
+    let blur_name = app.strings.label("controls-background-blur");
+    let (blur, _) = node_of(&tree, Role::RadioButton, &blur_name).expect("no 흐리게");
+    accessibility_clicks(&ctx, &mut app, &[link, blur]);
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.saved.user.background, BackgroundEffect::Blur);
+
+    let ctx = themed();
+    let mut control = with_pictures(System::Macos);
+    let tree = pass_of(&ctx, &mut control);
+    let (link, _) = node_of(&tree, Role::Link, &link_name).expect("no link");
+    accessibility_clicks(&ctx, &mut control, &[link]);
+    assert_eq!(
+        control.screen,
+        Screen::Picker,
+        "the request did not reach it"
+    );
+}
+
 #[test]
 fn the_thumbnails_all_fill_without_input() {
     let ctx = themed();
@@ -16405,8 +16548,18 @@ fn the_thumbnails_all_fill_without_input() {
     assert!((0..9).all(|index| app.thumbs.texture(index).is_some()));
 }
 
+/// The node that carries `text` as its label or value, as (role, live).
+fn node_carrying(tree: &Tree, text: &str) -> Option<(Role, Option<Live>)> {
+    tree.nodes
+        .iter()
+        .find(|node| node.label().or(node.value()) == Some(text))
+        .map(|node| (node.role(), node.live()))
+}
+
 /// The main view's texts (state row, badge, strip) are drawn on the picker
-/// from the same pass, for each state swept.
+/// from the same pass, for each state swept; while a bare face is sent
+/// ("show as is"), its warning is the same node (role and live region) on
+/// the picker as on the main view.
 #[test]
 fn the_picker_shows_what_the_main_view_shows() {
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -16422,6 +16575,7 @@ fn the_picker_shows_what_the_main_view_shows() {
         start_failed: true,
         ..covered_facts()
     });
+    facts.extend(bare_facts().into_iter().map(|(_, facts)| facts));
     for facts in facts {
         let shown = output_of(facts, true);
         let alone = frame(&themed(), Vec::new(), |ui| {
@@ -16431,6 +16585,12 @@ fn the_picker_shows_what_the_main_view_shows() {
         let picker = frame(&themed(), Vec::new(), |ui| {
             paint_picker(ui, System::Macos, &strings, &shown, (&user, &mut thumbs));
         });
+        if let Some(warning) = shown.view.bare_output_warning() {
+            let warning = strings.text(warning);
+            let main = node_carrying(&alone, &warning).expect("no warning on the main view");
+            let node = node_carrying(&picker, &warning);
+            assert_eq!(node, Some(main), "the warning's node on the picker");
+        }
         let drawn = picker.texts();
         for text in alone.texts() {
             assert!(drawn.contains(&text), "{text:?} missing on the picker");

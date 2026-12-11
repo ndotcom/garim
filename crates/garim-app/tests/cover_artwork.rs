@@ -820,6 +820,43 @@ fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_s
     assert!(picture_alone(&sent, PIC_C), "{sent:?}");
 }
 
+/// A loop that starts at a size the old picture was never fitted for,
+/// after the window installed a new picture but before it handed over the
+/// settings naming it: the old picture is not fitted to the loop's size, so
+/// the cover draws the solid colour (never the neutral frame, never the new
+/// picture unasked); the settings naming the new picture bring it on the
+/// next frame. This is the stated limit of about one frame of solid colour
+/// for a starting loop.
+#[test]
+fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_solid_colour_then_the_new_picture()
+ {
+    let earlier = garim_core::FrameSize::new(32, 18).unwrap();
+    assert_ne!(earlier, size(), "premise");
+    let backgrounds = Backgrounds::of(id(1), Some(plain(PIC_A)));
+    drop(cover_factory(Ok(artwork_on(&backgrounds)), earlier));
+    let fit = FittedPicture::fit(&plain(PIC_B), earlier).unwrap();
+    assert_eq!(
+        backgrounds.install(id(2), plain(PIC_B), Some((earlier, fit))),
+        Installed::Fitted
+    );
+    let user = image_fill_user();
+    let started = user.pipeline_with(Some(id(1)));
+    let colour = started.render.colour;
+    let mut harness = picture_loop(&backgrounds, started);
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
+    for (n, millis) in [(2, 600), (3, 633)] {
+        let sent = harness.send(n, millis);
+        assert!(!is_neutral(&sent), "frame {n}");
+        assert!(filled(&sent, whole_frame(), colour), "frame {n}: {sent:?}");
+    }
+    harness
+        .pipeline()
+        .set_settings(user.pipeline_with(Some(id(2))));
+    let sent = harness.send(4, 666);
+    assert!(picture_alone(&sent, PIC_B), "{sent:?}");
+    harness.wait_status(|status| status.sent == 5);
+}
+
 /// 마지막 화면에서 멈추기 under 모자이크 (whose hold keeps the covered frames
 /// the freeze may send) with `background`, picture 1 ready.
 fn freeze_user(background: BackgroundEffect) -> UserSettings {
