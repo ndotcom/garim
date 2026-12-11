@@ -91,6 +91,12 @@ a quiet machine, or repeat the run before calling a slowdown.
   `cover/*` command), 3.6 to 5.5 during the later commands; the load
   before / after each command is given per row. Figures read from
   `median.point_estimate`.
+- `segment_input/720p`, 2026-12-11, 11:30 to 11:31 KST, commit `2303a67`
+  with the bench uncommitted: three runs (A, B, C) of
+  `cargo bench -p garim-vision --bench vision -- 'segment_input|preprocess/720p'`,
+  under load (other sessions' work; 1-minute load 5.76 to 7.30); the load
+  before / after each run is given in the row. Figures read from
+  `median.point_estimate`.
 - Criterion's defaults (100 samples, 3 s warm-up, 5 s measurement).
 - The "M1 median" column is criterion's median of the per-iteration times
   of the samples, `median.point_estimate` in
@@ -108,6 +114,7 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `capture/publish_yuy2_1280x720` | Same, YUY2 | not set | 0.303 to 0.972 ms (A 0.303, B 0.972, C 0.317) | same | not measured |
 | `capture/publish_nv12_1280x960_cropped` | Fake NV12 1280x960 cropped to 1280x720 | not set | 0.211 to 0.505 ms (A 0.326, B 0.505, C 0.211) | same | not measured |
 | `preprocess/720p` | Gradient BGRA 1280x720 into the detector's input | not set | 0.994 ms | 11.09 13.48 11.70 / 9.16 12.58 11.50 | not measured |
+| `segment_input/720p` (same bench) | 1280 x 720 BGRA to the segmenter's 256 x 144 x 3 f32 (ADR-0028); on the inference thread before detection while the background effect is on | not set | 0.558 to 0.562 ms (A 0.558, B 0.562, C 0.562), 2026-12-11, `2303a67`. Provisional: its runs were at a 1-minute load of 5.76 to 7.30; to be read again on a quiet machine | A 7.30 6.11 7.58 / 6.11 5.93 7.48; B 5.86 5.88 7.45 / 6.08 5.95 7.43; C 5.76 5.89 7.40 / 6.77 6.07 7.41 | not measured |
 | `preprocess/1080p` | Gradient BGRA 1920x1080; off the 720p30 path | not set | 1.93 ms | same run | not measured |
 | `decode_nms/blank` | Decoding outputs with no prior above the threshold | not set | 0.080 ms | same run | not measured |
 | `decode_nms/8400_overlapping` | Every prior above the threshold, all boxes overlapping | not set | 0.228 ms | same run | not measured |
