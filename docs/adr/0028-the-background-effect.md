@@ -816,6 +816,17 @@ designed. The sentences they correct are left above as accepted.
    its own input buffer, as it already keeps the frame it is detecting.
    Neither holds anything the thread did not hold before; the rule's
    sentence names both.
+8. **The test named under the pipeline's slice.** The test
+   `a_missing_segmenter_model_refuses_the_setting_and_gives_item_4_at_start`,
+   named under the pipeline's slice, is two tests in two slices: that a
+   segmenter model which cannot be built gives item 4's output and the
+   status "cannot run", never the neutral frame, exists since the
+   pipeline's wiring as
+   `a_missing_segmenter_model_gives_item_4_and_the_status`
+   (`crates/garim-app/tests/pipeline_background.rs`); that the window
+   refuses 흐림 and 이미지 when the model is missing or fails its hash at
+   start moves, with `has_segmenter`, to the window's slice, because
+   nothing before the window's row can choose or refuse the setting.
 
 ## Pros and Cons of the Options
 
