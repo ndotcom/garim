@@ -89,8 +89,9 @@ Notes on provenance:
     `living-room.jpg`, so its date rests on Unsplash's own data as
     archived 19 days after that day.
   - The opened captures of the photo pages were searched for licence
-    wording ("CC0", "Creative Commons", "Free to use", "license") and
-    none was found on those pages.
+    wording ("CC0", "Creative Commons", "Free to use", "license",
+    "Free"): the only hits were in user biographies and a page script,
+    none about the photo's licence.
   - Not read: Unsplash's own API, which refused the requests (HTTP 403);
     and a capture of Unsplash's licence page dated 2017-05-02
     (https://web.archive.org/web/20170502220910/https://unsplash.com/license).

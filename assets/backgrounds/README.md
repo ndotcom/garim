@@ -1,7 +1,7 @@
 # Default backgrounds
 
-Offered when 배경 is set to 이미지 (`docs/ui-spec.md` section 4.4): five
-photographs in `photos/`, then six flat scenes drawn for Garim.
+Offered when 배경 is set to 이미지 (`docs/ui-spec.md` section 4.4): three
+of the five photographs in `photos/`, then six flat scenes drawn for Garim.
 
 ## Photographs
 
