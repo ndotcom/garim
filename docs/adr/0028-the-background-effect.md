@@ -547,7 +547,17 @@ frame: the background effect cannot run, the window says so, and a saved
 packaging and the release archives carry the file from the change that
 adds it, since they carry every model of the manifest; the macOS bundle
 carries it from the change to its bundle scripts that follows, which is
-made before the change that first loads the model."
+made before the change that first loads the model. It is built as two
+pull requests, as the landmark model was: the one that adds the model's
+directory and manifest entry, and the one that adds it to the macOS
+bundle scripts and their check. No release tag is cut between the two (a
+bundle made in between passes its check without the model, and 흐림 and
+이미지 would be refused in it), and a self-check of the background model
+at the host's start is added only after the second." (The sentences from
+"The Windows packaging" on are the coordinator's own, written when the
+model was added; the text first accepted said "The packaging scripts
+carry the file from the slice that adds it", which is not what the macOS
+bundle scripts do.)
 
 **ADR-0004, its citation of obs-backgroundremoval (the bullet "reuses its
 last mask with no age limit ...", at `locaal-ai/obs-backgroundremoval`

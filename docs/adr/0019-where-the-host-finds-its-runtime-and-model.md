@@ -191,7 +191,12 @@ model's directory and manifest entry, and the one that adds it to the
 macOS bundle scripts and their check. No release tag is cut between the
 two (a bundle made in between passes its check without the model, and
 흐림 and 이미지 would be refused in it), and a self-check of the
-background model at the host's start is added only after the second. Accepted with ADR-0028 (maintainer, 2026-12-11).
+background model at the host's start is added only after the second.
+Accepted with ADR-0028 (maintainer, 2026-12-11); the sentences on which
+system carries the file from which change, on the two pull requests, on
+no tag between them and on the self-check are the coordinator's own,
+written when the model was added (the text first accepted said "from the
+slice that adds it", which is not what the macOS bundle scripts do).
 
 ## More Information
 
