@@ -15,6 +15,14 @@ file    = "face_landmarks_detector.onnx"
 sha256  = "0325077da125fc520ce026c41769070ef99b79a261d538a34b4a6ab0e25e91b2"
 
 [[model]]
+name    = "selfie_segmenter_landscape"
+purpose = "person segmentation for the background effect: where a person is, never who (Google's selfie_segmenter_landscape.tflite, converted to ONNX by Garim; the conversion is in MODEL_CARD.md, ADR-0028)"
+license = "Apache-2.0"
+source  = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/1/selfie_segmenter_landscape.tflite"
+file    = "selfie_segmenter_landscape.onnx"
+sha256  = "9c97cbbbd71b22254e7819a1407905b6768a3a328ab293d072f05a2f73d76fde"
+
+[[model]]
 name    = "yunet"
 purpose = "primary face detector (fixed input shape; spike S2 kept this file, ADR-0006)"
 license = "MIT"
