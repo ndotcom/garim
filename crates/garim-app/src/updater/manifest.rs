@@ -45,8 +45,11 @@ pub(crate) enum Payload {
     None,
     /// The file to fetch, each field checked.
     File {
+        /// The file's name as signed; it passed the name's rule.
         file: String,
+        /// In bytes; above zero and at most [`MAX_PAYLOAD`].
         size: u64,
+        /// 64 lower-case hexadecimal digits.
         sha256: String,
     },
     /// A well-formed table whose `size` is above [`MAX_PAYLOAD`]: told, not fetched.

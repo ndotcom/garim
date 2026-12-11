@@ -266,6 +266,36 @@ fn a_bad_file_and_a_bad_size_fail_on_the_file() {
 }
 
 #[test]
+fn a_bad_size_and_a_bad_hash_fail_on_the_size() {
+    assert_eq!(
+        read_table("\"a.zip\"", "0", "\"x\""),
+        Err(PayloadError::Size)
+    );
+}
+
+#[test]
+fn the_tables_other_forms() {
+    let keys = format!("file = \"a.zip\"\nsize = 5\nsha256 = \"{HASH}\"\n");
+    let header_first = format!("[platforms]\n\n[platforms.macos-arm64]\n{keys}");
+    assert_eq!(
+        macos_payload(body(&header_first).as_bytes()),
+        Ok(file("a.zip", 5))
+    );
+    let dotted = format!(
+        "platforms.macos-arm64.file = \"a.zip\"\nplatforms.macos-arm64.size = 5\nplatforms.macos-arm64.sha256 = \"{HASH}\"\n"
+    );
+    assert_eq!(
+        macos_payload(body(&dotted).as_bytes()),
+        Ok(file("a.zip", 5))
+    );
+    let array = format!("[[platforms.macos-arm64]]\n{keys}");
+    assert_eq!(
+        macos_payload(body(&array).as_bytes()),
+        Err(PayloadError::NotATable)
+    );
+}
+
+#[test]
 fn other_platform_tables_and_unknown_keys_are_ignored() {
     let tables = format!(
         "[platforms.windows-x64]\nfile = 1\n\n[platforms.macos-arm64]\nfile = \"a.zip\"\nsize = 3\nsha256 = \"{HASH}\"\nnotes = \"x\"\n"
