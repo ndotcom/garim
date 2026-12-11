@@ -40,6 +40,7 @@
 //! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
+//! | `background` | `none`, `blur`, `image` |
 //! | `language` | `system`, `en`, `ko` |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
@@ -135,6 +136,9 @@ pub struct UserSettings {
     pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
+    /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
+    /// chosen; no control offers it, so only the settings file sets it.
+    pub background: BackgroundEffect,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,
 }
@@ -149,6 +153,7 @@ impl Default for UserSettings {
             face_lost: FaceLost::Blur,
             face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
+            background: BackgroundEffect::None,
             language: LanguageChoice::default(),
         }
     }
@@ -161,7 +166,10 @@ impl UserSettings {
     /// [`WholeFrameFill::Image`] is sent only then, and the solid fill
     /// otherwise, since that is what the cover draws without a picture;
     /// asking for what is drawn keeps what the loop reports, and so the
-    /// window's strip, true. The stored fill is never changed.
+    /// window's strip, true. The stored fill is never changed. The
+    /// background is sent as stored, a picture or not: the effect has no
+    /// solid choice, "none" would send the room, and the cover draws the
+    /// solid colour for a picture it does not have (ADR-0028, item 5).
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
@@ -187,7 +195,7 @@ impl UserSettings {
                 // other, so no other style builds a landmarker or keeps the
                 // frame-sized buffer a stand needs.
                 mask_hold: self.style == CoverStyle::Mask,
-                background: BackgroundEffect::None,
+                background: self.background,
             },
         }
     }
@@ -455,6 +463,13 @@ fn settings_from(table: &Table) -> UserSettings {
             defaults.face_lost_fill,
         ),
         margin: read_key(table, "margin", &ALL_MARGINS, margin_name, defaults.margin),
+        background: read_key(
+            table,
+            "background",
+            &ALL_BACKGROUNDS,
+            background_name,
+            defaults.background,
+        ),
         language: read_key(
             table,
             "language",
@@ -530,6 +545,7 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
         ("face-lost", face_lost_name(settings.face_lost)),
         ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
+        ("background", background_name(settings.background)),
         ("language", language_name(settings.language)),
     ] {
         table.insert(key.to_owned(), Value::String(name.to_owned()));
@@ -676,6 +692,20 @@ const fn margin_name(margin: CoverMargin) -> &'static str {
         CoverMargin::Snug => "snug",
         CoverMargin::Generous => "generous",
         CoverMargin::VeryGenerous => "very-generous",
+    }
+}
+
+const ALL_BACKGROUNDS: [BackgroundEffect; 3] = [
+    BackgroundEffect::None,
+    BackgroundEffect::Blur,
+    BackgroundEffect::Picture,
+];
+
+const fn background_name(background: BackgroundEffect) -> &'static str {
+    match background {
+        BackgroundEffect::None => "none",
+        BackgroundEffect::Blur => "blur",
+        BackgroundEffect::Picture => "image",
     }
 }
 

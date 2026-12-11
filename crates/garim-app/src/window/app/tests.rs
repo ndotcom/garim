@@ -8174,6 +8174,60 @@ fn a_stored_camera_survives_a_save_of_another_setting() {
     assert_eq!(crate::settings::load_camera(&scratch.file()), stored);
 }
 
+/// A background stored in an earlier run reaches the keeper's first start,
+/// and a change made in the window writes it back and keeps it in the
+/// settings the next start is given: no control shows the background, so
+/// nothing in the window may drop it.
+#[test]
+fn a_stored_background_reaches_the_loop_and_survives_a_change_in_the_window() {
+    use crate::settings::Swatch;
+    use garim_render::BackgroundEffect;
+    let scratch = Scratch::new("background-kept");
+    let stored = UserSettings {
+        background: BackgroundEffect::Blur,
+        ..UserSettings::default()
+    };
+    crate::settings::save(&scratch.file(), &stored, &CameraChoice::Automatic).expect("saved");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let source: Box<dyn LoopSource> = Box::new(Remembers(Arc::clone(&seen)));
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let user = crate::settings::load(&scratch.file());
+    let parts = (source, user, CameraChoice::Automatic, Some(scratch.file()));
+    let (keeper, saved) = keeper_and_saved(parts, false, timing).expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        saved,
+        false,
+    ));
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let first = start_number(&app, &seen, 1);
+    assert_eq!(first.render.background, BackgroundEffect::Blur);
+    let colour = Swatch::Blue;
+    app.choose(
+        UserSettings {
+            colour,
+            ..app.saved.user
+        },
+        Instant::now(),
+    );
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    let expected = UserSettings { colour, ..stored };
+    assert_eq!(written(&scratch.file()), Some(expected));
+    app.keeper.not_shown();
+    app.keeper.shown(Instant::now());
+    let second = start_number(&app, &seen, 2);
+    assert_eq!(second.render.background, BackgroundEffect::Blur);
+    assert_eq!(second, expected.pipeline(false));
+}
+
 /// A reader keeps a loop running on `started_on`, the window on Settings,
 /// the source listing [`TWO`].
 fn reading_on_settings(started_on: CameraChoice) -> Reading {
