@@ -76,6 +76,21 @@ pub fn segmenter_factory(
     }
 }
 
+/// Whether `source.model` is the file the factory would accept: the same
+/// read and digest check [`segmenter_factory`] makes, and nothing more. It
+/// builds no session and loads no ONNX Runtime. A file that cannot be read
+/// or has another digest is `false`; `verified_model` logs its fixed line
+/// for it, without a path.
+pub(crate) fn segmenter_file_ok(source: &SegmenterSource) -> bool {
+    verified_model(
+        &source.model,
+        &source.model_sha256,
+        "segmenter",
+        SEGMENT_FATAL,
+    )
+    .is_ok()
+}
+
 /// [`segmenter_factory`] for a source that may be absent (a development
 /// start without `--segmenter-model`, or no installation).
 ///
@@ -138,6 +153,38 @@ mod tests {
         let (kind, failed) = segmenter_failed(&SegmenterLoadError::UnexpectedModel);
         assert_eq!((kind, failed), ("unexpected-model", expected));
         assert!(!kind.contains(['/', '\\']), "{kind}");
+    }
+
+    /// The file check reads and hashes the model and nothing else: the
+    /// runtime library named is one that does not exist, so a check that
+    /// loaded ONNX Runtime would fail on the bundled model, and no ONNX
+    /// Runtime variable is set or needed. The time it takes on the bundled
+    /// model is printed, not asserted.
+    #[test]
+    fn the_segmenter_file_is_ok_only_with_its_digest() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bundled = root
+            .join("models/selfie_segmenter_landscape")
+            .join(crate::install::SEGMENTER_FILE);
+        let source = |model: PathBuf| SegmenterSource {
+            runtime_library: PathBuf::from("/no-such-dir/libonnxruntime.dylib"),
+            model,
+            model_sha256: crate::install::SEGMENTER_SHA256,
+        };
+        let started = Instant::now();
+        let ok = segmenter_file_ok(&source(bundled));
+        println!(
+            "segmenter_file_ok on the bundled model: {:?}",
+            started.elapsed()
+        );
+        assert!(ok, "the bundled model");
+        let missing = std::env::temp_dir().join("garim-no-such-dir/model.onnx");
+        assert!(!segmenter_file_ok(&source(missing)), "a missing file");
+        let other = std::env::temp_dir().join(format!("garim-other-{}.onnx", std::process::id()));
+        std::fs::write(&other, b"not the bundled model").unwrap();
+        let refused = segmenter_file_ok(&source(other.clone()));
+        std::fs::remove_file(&other).unwrap();
+        assert!(!refused, "a file of other bytes");
     }
 
     /// The product's factory builds through `timed`: inside

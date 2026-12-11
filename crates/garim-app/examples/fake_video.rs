@@ -331,6 +331,8 @@ fn main() -> ExitCode {
         fallback_theme: egui::Theme::Light,
         // The scripted covers (`pipeline/support.rs`) hold no picture.
         whole_frame_picture: false,
+        // No background model is checked: the window refuses its effects.
+        has_segmenter: false,
         // A development window shows no first-run sentence.
         guide: garim_app::settings::Guide::Done,
         access,

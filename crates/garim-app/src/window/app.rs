@@ -289,6 +289,10 @@ pub struct Parts {
     /// (`Source::has_whole_frame_picture`); every `UserSettings::pipeline`
     /// call is given it.
     pub whole_frame_picture: bool,
+    /// Whether the background model's file was found usable at start
+    /// (`install::has_segmenter`): only then may the 배경 row offer 흐림
+    /// and 이미지. `false` refuses them; a stored effect stays in force.
+    pub has_segmenter: bool,
     /// Whether the guide's sentence may still be shown
     /// ([`crate::settings::load_guide`]); [`settings::Guide::Pending`] when
     /// there is no save path.
@@ -663,6 +667,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             );
             app.lock_watch = lock_watch;
             app.guide = GuideState::from(parts.guide);
+            app.has_segmenter = parts.has_segmenter;
             app.access = parts.access;
             app.set_access_wake(waker(&cc.egui_ctx));
             app.driver = parts.driver;
@@ -1082,6 +1087,9 @@ struct App {
     reader_starts_sent: Option<bool>,
     /// [`Parts::whole_frame_picture`].
     whole_frame_picture: bool,
+    /// [`Parts::has_segmenter`]; `false` until [`run`] gives it, so an app
+    /// nobody told about the model refuses the background effects.
+    has_segmenter: bool,
     /// The user closed the window to the tray. Only the tray's Open, a
     /// refused Quit, or on macOS and Windows opening Garim again while it
     /// runs ([`App::drain_opened_again`]) shows it again. winit 0.30 reports no
@@ -1327,6 +1335,7 @@ impl App {
             tray,
             reader_starts_sent: None,
             whole_frame_picture,
+            has_segmenter: false,
             hidden: false,
             quitting: false,
             exit_wait: EXIT_WAIT,
@@ -1435,7 +1444,7 @@ impl App {
             cameras.refresh(keeper, view.cameras_listed);
             cameras.group_shown(stored)
         });
-        let choices = (&self.saved.user, &mut self.pictures);
+        let choices = (&self.saved.user, &mut self.pictures, self.has_segmenter);
         let (bar, main, chosen) = paint(ui, self.system, &self.strings, &shown, choices);
         if main.strip_closed {
             self.take_strip_close();
@@ -2817,15 +2826,16 @@ fn confirm_body(
 
 /// Paints the window for one pass from `shown` alone: the frame, the top
 /// bar, the resize zones, the preview block and, on the same surface
-/// under it, the controls showing `choices`' settings. Returns what the
-/// user did in the bar and in the block, and the settings chosen in the
-/// controls, if they changed.
+/// under it, the controls showing `choices`' settings, with the background
+/// effects offered only when `choices`' last member says the model is
+/// usable. Returns what the user did in the bar and in the block, and the
+/// settings chosen in the controls, if they changed.
 fn paint(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-    (user, pictures): (&UserSettings, &mut EmojiPictures),
+    (user, pictures, has_segmenter): (&UserSettings, &mut EmojiPictures, bool),
 ) -> (BarOutput, MainOutput, Option<UserSettings>) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
@@ -2839,7 +2849,7 @@ fn paint(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let main = main_view(ui, shown, system, strings);
-            (main, controls(ui, strings, user, pictures))
+            (main, controls(ui, strings, user, pictures, has_segmenter))
         })
         .inner;
     (bar, main, chosen)

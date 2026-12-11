@@ -32,6 +32,9 @@
 //! - An item that asks first ([`group_asking`]) is never painted or
 //!   described as chosen by the group itself: it is returned, and becomes
 //!   the chosen item only when the caller passes it back as `chosen`.
+//! - An item that is not enabled ([`group_enabled`]) is never picked by
+//!   the group: a click or an accessibility action on it is ignored, and an
+//!   arrow steps over it. It may still be the chosen item, as passed in.
 
 use egui::accesskit::Role;
 use egui::{
@@ -60,6 +63,10 @@ pub(crate) struct ItemLook {
     pub(crate) chosen: bool,
     /// The focus ring is to be drawn round it (under any badge).
     pub(crate) focus_ring: bool,
+    /// The item can be chosen ([`group_enabled`]); `false` asks for a look
+    /// that says it cannot. Always `true` under [`group`] and
+    /// [`group_asking`].
+    pub(crate) enabled: bool,
 }
 
 /// Runs the group `id` over `area` (the items and the track around them)
@@ -94,11 +101,39 @@ pub(crate) fn group_asking(
     items: &[Item<'_>],
     chosen: usize,
     asks_first: impl Fn(usize) -> bool,
+    paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
+) -> Option<usize> {
+    let enabled = |_: usize| true;
+    group_enabled(
+        ui, id, area, label, items, chosen, asks_first, enabled, paint,
+    )
+}
+
+/// [`group_asking`], where an item for which `enabled` is false cannot be
+/// chosen: a click or an accessibility action on it is ignored, an arrow
+/// steps over it to the next enabled item in its direction (with none, the
+/// arrow changes nothing), its node is announced as disabled, and `paint`
+/// is told ([`ItemLook::enabled`]) so its look says so. `chosen` may itself
+/// be an item that is not enabled (a stored choice that can no longer be
+/// made): it stays chosen until another item is picked.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group_asking's arguments plus the one predicate; a struct for two callers would only rename them"
+)]
+pub(crate) fn group_enabled(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+    asks_first: impl Fn(usize) -> bool,
+    enabled: impl Fn(usize) -> bool,
     mut paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
 ) -> Option<usize> {
     debug_assert!(chosen < items.len(), "chosen is out of range");
     let had_focus = ui.ctx().memory(|memory| memory.had_focus_last_frame(id));
-    let (stepped, clicked) = members(ui, id, area, label, items, chosen);
+    let (stepped, clicked) = members(ui, (id, area, label), items, chosen, &enabled);
     let picked = clicked.or(stepped).unwrap_or(chosen);
     let now = if asks_first(picked) { chosen } else { picked };
     let pointer_inside = pointer_acted_in(ui, area);
@@ -114,11 +149,12 @@ pub(crate) fn group_asking(
     if let Some(index) = stepped {
         bring_into_view(ui, items[index].rect);
     }
-    describe(ui, id, area, label, items, now);
+    describe(ui, (id, area, label), items, now, &enabled);
     for (index, item) in items.iter().enumerate() {
         let look = ItemLook {
             chosen: index == now,
             focus_ring: ring && index == now,
+            enabled: enabled(index),
         };
         paint(ui.painter(), index, item, look);
     }
@@ -133,14 +169,14 @@ pub(crate) fn item_id(group: Id, index: usize) -> Id {
 
 /// The group's scope: the focusable group node and the items inside it, so
 /// AccessKit makes them its children. Returns the index an arrow chose and
-/// the index a click chose, if any.
+/// the index a click chose, if any. An item that is not `enabled` senses
+/// only hover: no click event, and no Click action is advertised.
 fn members(
     ui: &mut Ui,
-    id: Id,
-    area: Rect,
-    label: &str,
+    (id, area, label): (Id, Rect, &str),
     items: &[Item<'_>],
     chosen: usize,
+    enabled: &dyn Fn(usize) -> bool,
 ) -> (Option<usize>, Option<usize>) {
     let builder = UiBuilder::new()
         .scope_id(id)
@@ -154,13 +190,18 @@ fn members(
     scope.expand_to_include_rect(area);
     let focused = scope.ctx().memory(|memory| memory.has_focus(id));
     let stepped = if focused {
-        step(&scope, chosen, items.len())
+        step(&scope, chosen, items.len(), enabled)
     } else {
         None
     };
     let mut clicked = None;
     for (index, item) in items.iter().enumerate() {
-        let response = scope.interact(item.rect, item_id(id, index), Sense::CLICK);
+        let sense = if enabled(index) {
+            Sense::CLICK
+        } else {
+            Sense::hover()
+        };
+        let response = scope.interact(item.rect, item_id(id, index), sense);
         if response.clicked() && index != chosen {
             clicked = Some(index);
         }
@@ -169,10 +210,10 @@ fn members(
 }
 
 /// The plain arrows of this pass, consumed, and egui's own spatial move
-/// cancelled; the index they lead to, clamped to the ends, when any plain
+/// cancelled; the enabled index they lead to ([`walk`]), when any plain
 /// arrow was pressed. Nothing while a modal layer (the refused Quit's
 /// dialog) is above the group.
-fn step(ui: &Ui, chosen: usize, count: usize) -> Option<usize> {
+fn step(ui: &Ui, chosen: usize, count: usize, enabled: &dyn Fn(usize) -> bool) -> Option<usize> {
     let layer = ui.layer_id();
     if !ui.ctx().memory(|memory| memory.allows_interaction(layer)) {
         return None;
@@ -207,8 +248,36 @@ fn step(ui: &Ui, chosen: usize, count: usize) -> Option<usize> {
     }
     ui.ctx()
         .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    let last = count.saturating_sub(1);
-    Some((chosen + forward).saturating_sub(back).min(last))
+    Some(walk(chosen, count, (forward, back), enabled))
+}
+
+/// From `chosen`, the net count of `forward` minus `back` single steps,
+/// each to the next index below `count` for which `enabled` is true in its
+/// direction; a step with no such index ahead ends the walk where it
+/// stands, so there is no wrap. A `chosen` at or past `count` starts from
+/// the last index, so the result is always below `count`, or 0 when
+/// `count` is 0, as the clamp before it gave: the caller indexes its items with it, and the `debug_assert!`
+/// on `chosen` is compiled out of a release build.
+fn walk(
+    chosen: usize,
+    count: usize,
+    (forward, back): (usize, usize),
+    enabled: &dyn Fn(usize) -> bool,
+) -> usize {
+    let ahead = forward >= back;
+    let mut at = chosen.min(count.saturating_sub(1));
+    for _ in 0..forward.abs_diff(back) {
+        let next = if ahead {
+            (at + 1..count).find(|&index| enabled(index))
+        } else {
+            (0..at).rev().find(|&index| enabled(index))
+        };
+        match next {
+            Some(index) => at = index,
+            None => break,
+        }
+    }
+    at
 }
 
 /// Whether the group has the focus now and did not when it was last drawn.
@@ -290,11 +359,19 @@ pub(crate) fn keyboard_mark(
     mark
 }
 
-/// The group's node and its items' nodes for AccessKit.
-fn describe(ui: &Ui, id: Id, area: Rect, label: &str, items: &[Item<'_>], chosen: usize) {
+/// The group's node and its items' nodes for AccessKit; an item that is
+/// not `enabled` is announced as disabled.
+fn describe(
+    ui: &Ui,
+    (id, area, label): (Id, Rect, &str),
+    items: &[Item<'_>],
+    chosen: usize,
+    enabled: &dyn Fn(usize) -> bool,
+) {
     for (index, item) in items.iter().enumerate() {
         let response = ui.ctx().read_response(item_id(id, index));
-        let info = || WidgetInfo::selected(Role::RadioButton, true, index == chosen, item.name);
+        let on = enabled(index);
+        let info = || WidgetInfo::selected(Role::RadioButton, on, index == chosen, item.name);
         if let Some(response) = response {
             response.widget_info(info);
         }

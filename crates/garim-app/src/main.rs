@@ -138,6 +138,9 @@ fn open_window(
         .map_or(settings::Guide::Pending, settings::load_guide);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
+    // Asked of the paths before the source takes them: whether the window
+    // may offer the background effects.
+    let has_segmenter = garim_app::install::has_segmenter(paths.as_ref());
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
     let source = garim_app::source::RealSource::new(paths).with_reader_demand(
@@ -147,6 +150,7 @@ fn open_window(
         strings: i18n::Strings::new(locale),
         system_languages,
         whole_frame_picture: source.has_whole_frame_picture(),
+        has_segmenter,
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
@@ -1430,6 +1434,20 @@ mod tests {
         // rustfmt adds a trailing comma when it wraps the argument.
         let body = file[start..end].replace(",)", ")");
         assert!(body.contains(expected), "{body}");
+        // Whether the background model is usable is asked of the same
+        // paths before the source takes them, and handed to the window.
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let start = file.find("fnopen_window(").unwrap();
+            let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+            let body = &file[start..end];
+            let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
+            let asked = body.find(asked);
+            let built = body.find("letsource=garim_app::source::RealSource::new(paths)");
+            assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
+            let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
+            assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
+        }
     }
 
     /// [`occurrences_in`] for the crate's `src` directory.
