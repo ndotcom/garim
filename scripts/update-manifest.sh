@@ -11,9 +11,9 @@
 # With the three file arguments it appends the update file's table
 # (ADR-0029, section 3 (a)); without them the output is the fixture's, byte
 # for byte. <file> is [A-Za-z0-9._-]* followed by .zip (the app's reader
-# refuses any other name: ADR-0029, amendment of 2026-12-12), <size> 1 to 18
-# digits with no leading zero (a TOML integer below i64's maximum), <sha256>
-# 64 lower-case hex digits.
+# must refuse any other name: ADR-0029, amendment of 2026-12-12), <size> 1
+# to 18 digits with no leading zero (a TOML integer below i64's maximum),
+# <sha256> 64 lower-case hex digits.
 # <version> and <min_reader> are x.y.z of digits with no leading zero and no
 # suffix, <min_reader> not above <version>; <released> is YYYY-MM-DD (shape
 # only: the job passes the UTC day it signs). Fields above what the reader
