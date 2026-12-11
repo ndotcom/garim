@@ -1,5 +1,6 @@
-# The two controls under the preview (docs/ui-spec.md section 4): the
-# cover style, and the middle control that follows it. One message per
+# The three controls under the preview (docs/ui-spec.md section 4): the
+# cover style, the middle control that follows it, and the background
+# effect. One message per
 # identifier in `window::controls::CONTROLS_IDS`. English is the source
 # and the fallback language.
 
@@ -8,15 +9,11 @@ controls-style = Cover style
 # draft (A4-5): not yet confirmed by the maintainer
 controls-style-mask = Mask
 # draft (A4-5): not yet confirmed by the maintainer
-controls-style-whole-face = Face
-# draft (A4-5): not yet confirmed by the maintainer
 controls-style-mosaic = Mosaic
 # draft (A4-5): not yet confirmed by the maintainer
 controls-style-emoji = Emoji
 # draft (A4-5): not yet confirmed by the maintainer
 controls-mask-colour = Mask colour
-# draft (A4-5): not yet confirmed by the maintainer
-controls-cover-colour = Cover colour
 # draft (A4-5): not yet confirmed by the maintainer
 controls-mosaic-size = Mosaic size
 # draft (A4-5): not yet confirmed by the maintainer
@@ -51,3 +48,15 @@ controls-emoji-cat = Cat
 controls-emoji-dog = Dog
 # draft (A4-5): not yet confirmed by the maintainer
 controls-emoji-panda = Panda
+# draft (background): not yet confirmed by the maintainer
+controls-background = Background
+# draft (background): not yet confirmed by the maintainer
+controls-background-none = As is
+# draft (background): not yet confirmed by the maintainer
+controls-background-blur = Blur
+# draft (background): not yet confirmed by the maintainer
+controls-background-image = Image
+# draft (background): not yet confirmed by the maintainer
+controls-background-unavailable = Installation problem. Install Garim again.
+# draft (background): not yet confirmed by the maintainer
+controls-background-unavailable-detail = A file the background effect needs is missing or damaged. Install Garim again.

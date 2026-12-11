@@ -14,7 +14,8 @@
 use garim_core::CaptureErrorKind;
 
 use super::{
-    DriverStep, Facts, Liveness, Message, Readers, Row, SetupStep, badge_for, window_view,
+    BackgroundFault, BackgroundNote, DriverStep, Facts, Liveness, Message, Readers, Row, SetupStep,
+    badge_for, window_view,
 };
 
 /// The tray's four glyphs (ui-spec section 3).
@@ -70,7 +71,14 @@ pub struct TrayView {
 ///    is. Either gives [`Glyph::HollowMask`] with the resting badge. A count
 ///    that is not known never matches the second clause, so a shown window
 ///    with a covered picture then gives the solid mask (ui-spec section 3).
-/// 5. Otherwise the row's glyph, with the window's badge as the sentence.
+/// 5. [`Row::FaceCovered`], [`Row::NoPerson`] or
+///    [`Row::FaceNotFoundBlurred`] with a background note
+///    ([`Facts::background_note`]): the note's sentence, with
+///    [`Glyph::MaskWithDot`] when the effect cannot run and the row's own
+///    glyph while it waits. The tray says no mask note, but it says this
+///    one: what goes out is not the person with the effect, and with the
+///    window hidden the tray is the status line (ADR-0028).
+/// 6. Otherwise the row's glyph, with the window's badge as the sentence.
 ///
 /// Why rule 4 exists: with no loop, the keeper reports an unknown reader
 /// count and either "not started" or a start error it kept, which the
@@ -110,9 +118,31 @@ pub fn tray_view(facts: &Facts, wanted: bool, setup: Option<SetupStep>) -> TrayV
         _ if resting_by_rule(facts, wanted) || nobody_reads(facts, view.row) => {
             (Glyph::HollowMask, badge_for(Row::Resting, facts))
         }
+        row @ (Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred)
+            if facts.background_note.is_some() =>
+        {
+            background_said(row, facts.background_note, view.badge)
+        }
         row => (glyph_for(row), view.badge),
     };
     TrayView { glyph, sentence }
+}
+
+/// Rule 5 of [`tray_view`]: the background note as the sentence, with the
+/// dot when the effect cannot run and the row's own glyph while it waits.
+/// `fallback` keeps the function total for a note of `None`, which the
+/// caller's guard excludes.
+fn background_said(row: Row, note: Option<BackgroundNote>, fallback: Message) -> (Glyph, Message) {
+    match note {
+        Some(note) => {
+            let glyph = match note.fault {
+                BackgroundFault::CannotRun => Glyph::MaskWithDot,
+                BackgroundFault::Waiting => glyph_for(row),
+            };
+            (glyph, Message::plain(note.strip_id()))
+        }
+        None => (glyph_for(row), fallback),
+    }
 }
 
 /// Rule 4 of [`tray_view`], its second clause: no application reads the
@@ -229,8 +259,9 @@ pub fn close_action(tray: TrayPresence) -> CloseAction {
 mod tests {
     use super::*;
     use crate::view_model::{
-        AppName, DriverStep, Picture, StartFailure, StateView, Tone, failed_start_row, picture_for,
-        row_for_policy, running_on_unavailable_camera, strip_can_close, tone_for, window_row,
+        AppName, BackgroundFault, BackgroundNote, DriverStep, NoMatteOutput, Picture, StartFailure,
+        StateView, Tone, failed_start_row, picture_for, row_for_policy,
+        running_on_unavailable_camera, strip_can_close, tone_for, window_row,
     };
     use garim_capture::Access;
     use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
@@ -288,6 +319,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            background_note: None,
             guide: false,
         }
     }
@@ -520,8 +552,15 @@ mod tests {
             state: garim_vcam::DriverSetup::NotRequested,
             listed: Some(false),
             may_open: true,
+            replacing: false,
         };
-        let step = crate::view_model::setup_step(Access::Refused, unlisted, false, false);
+        let step = crate::view_model::setup_step(
+            Access::Refused,
+            unlisted,
+            false,
+            false,
+            crate::view_model::Restart::No,
+        );
         assert_eq!(step, Some(SetupStep::Driver(DriverStep::Install)));
         let shown = tray_view(&refused, true, step);
         assert_eq!(shown.glyph, Glyph::MaskWithDot);
@@ -707,7 +746,8 @@ mod tests {
     /// Every combination of the facts that move a row, and of `wanted`:
     /// the picture and the last composed frame each take every policy, and
     /// whether the camera is unavailable and whether the guide may show are
-    /// varied too. The transport's failed start doubles the count.
+    /// varied too, and the background note (none, or one per fault). The
+    /// transport's failed start doubles the count.
     fn every_input() -> impl Iterator<Item = (Facts, bool)> {
         let pictures = [
             None,
@@ -735,8 +775,18 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count =
-            3 * pictures.len() * pictures.len() * 3 * 3 * sessions.len() * 3 * 2_usize.pow(9);
+        // One note per fault: what is sent changes the sentence's id only,
+        // which `the_tray_says_the_background_note_on_its_three_rows` pins.
+        let notes = [None, Some(WAITING_NOTE), Some(CANNOT_RUN_NOTE)];
+        let count = 3
+            * pictures.len()
+            * pictures.len()
+            * 3
+            * 3
+            * sessions.len()
+            * 3
+            * 2_usize.pow(9)
+            * notes.len();
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let facts = Facts {
@@ -769,6 +819,7 @@ mod tests {
                 chosen_camera_not_found: false,
                 camera_outdated: false,
                 mask_note: None,
+                background_note: pick(&notes, &mut i),
                 guide: pick(&[false, true], &mut i),
             };
             (facts, pick(&[false, true], &mut i))
@@ -777,20 +828,145 @@ mod tests {
 
     #[test]
     fn only_covered_rows_get_the_solid_mask() {
-        let mut seen = 0;
+        let (mut seen, mut dotted) = (0, 0);
         for (input, wanted) in every_input() {
             let live = input.liveness == Liveness::Live && !input.start_failed;
             if !wanted || !live || input.capture_error.is_some() {
                 continue;
             }
             let row = window_row(&input);
-            let solid = tray_view(&input, wanted, None).glyph == Glyph::SolidMask;
+            let glyph = tray_view(&input, wanted, None).glyph;
+            let solid = glyph == Glyph::SolidMask;
             // A covered picture nobody reads rests in the tray.
             let read = input.readers != Readers::NoReader || input.reader_lately;
-            assert_eq!(solid, is_covered_row(row) && read, "{input:?}");
+            // A covered row whose background cannot run has the dot.
+            let cannot_run = is_background_row(row)
+                && input
+                    .background_note
+                    .is_some_and(|note| note.fault == BackgroundFault::CannotRun);
+            assert_eq!(
+                solid,
+                is_covered_row(row) && read && !cannot_run,
+                "{input:?}"
+            );
+            if is_covered_row(row) && read && cannot_run {
+                assert_eq!(glyph, Glyph::MaskWithDot, "{input:?}");
+                dotted += 1;
+            }
             seen += 1;
         }
-        assert!(seen > 0);
+        assert!(seen > 0 && dotted > 0);
+    }
+
+    // The background effect's note.
+
+    /// The three rows that say the background note.
+    fn is_background_row(row: Row) -> bool {
+        matches!(
+            row,
+            Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred
+        )
+    }
+
+    const WAITING_NOTE: BackgroundNote = BackgroundNote {
+        fault: BackgroundFault::Waiting,
+        sent: NoMatteOutput::Blurred,
+    };
+    const CANNOT_RUN_NOTE: BackgroundNote = BackgroundNote {
+        fault: BackgroundFault::CannotRun,
+        sent: NoMatteOutput::Blurred,
+    };
+
+    /// Every note, each kind of what is sent with each fault.
+    fn every_note() -> Vec<BackgroundNote> {
+        let mut notes = Vec::new();
+        for fault in [BackgroundFault::Waiting, BackgroundFault::CannotRun] {
+            for sent in [
+                NoMatteOutput::Blurred,
+                NoMatteOutput::Picture,
+                NoMatteOutput::Solid,
+            ] {
+                notes.push(BackgroundNote { fault, sent });
+            }
+        }
+        notes
+    }
+
+    #[test]
+    fn the_tray_says_the_background_note_on_its_three_rows() {
+        for row in [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred] {
+            for note in every_note() {
+                let input = Facts {
+                    background_note: Some(note),
+                    ..facts_for(row)
+                };
+                assert_eq!(window_row(&input), row);
+                let glyph = match note.fault {
+                    BackgroundFault::CannotRun => Glyph::MaskWithDot,
+                    BackgroundFault::Waiting => Glyph::SolidMask,
+                };
+                let expected = TrayView {
+                    glyph,
+                    sentence: Message::plain(note.strip_id()),
+                };
+                for wanted in [false, true] {
+                    let shown = tray_view(&input, wanted, None);
+                    assert_eq!(shown, expected, "{row:?} {note:?} {wanted}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_face_tray_is_unchanged_by_a_background_note() {
+        for row in BARE_ROWS {
+            let input = facts_for(row);
+            for note in every_note() {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                for wanted in [false, true] {
+                    let before = tray_view(&input, wanted, None);
+                    assert_eq!(before.glyph, Glyph::Camera);
+                    assert_eq!(tray_view(&with, wanted, None), before, "{row:?} {note:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_setup_or_resting_tray_is_unchanged_by_a_background_note() {
+        let steps = [
+            Some(SetupStep::Checking),
+            Some(SetupStep::CameraAccess),
+            Some(SetupStep::Driver(DriverStep::Finding)),
+        ];
+        let resting = [nobody_reading(facts()), nobody_reading(showing(BLUR))];
+        for note in every_note() {
+            for row in [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred] {
+                let input = facts_for(row);
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                for setup in steps {
+                    let before = tray_view(&input, true, setup);
+                    assert_eq!(tray_view(&with, true, setup), before, "{setup:?}");
+                }
+            }
+            for input in &resting {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                for wanted in [false, true] {
+                    let before = tray_view(input, wanted, None);
+                    assert_eq!(before.sentence, Message::plain(RESTING));
+                    assert_eq!(tray_view(&with, wanted, None), before, "{note:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1333,7 +1509,9 @@ mod tests {
             S::Blocked => Some(S::Failed),
             S::Failed => Some(S::Finding),
             S::Finding => Some(S::Unreadable),
-            S::Unreadable => None,
+            S::Unreadable => Some(S::StillMissing),
+            S::StillMissing => Some(S::RestartFailed),
+            S::RestartFailed => None,
         };
         std::iter::successors(Some(S::Install), |&step| after(step)).collect()
     }
@@ -1353,7 +1531,7 @@ mod tests {
         for (index, step) in steps.iter().enumerate() {
             assert!(!steps[..index].contains(step), "{step:?} twice");
         }
-        assert_eq!(steps.len(), 9);
+        assert_eq!(steps.len(), 11);
     }
 
     #[test]
@@ -1526,11 +1704,15 @@ mod tests {
     }
 
     /// The tray is the tray of `window_row` with its rule for no reader
-    /// (the oracle below) for every input but the one class above, which
-    /// `a_composed_as_is_frame_with_no_picture_warns_in_the_tray` pins.
+    /// (the oracle below) for every input but two classes: the one above,
+    /// which `a_composed_as_is_frame_with_no_picture_warns_in_the_tray`
+    /// pins; and a background note on one of its three rows once the first
+    /// four rules of [`tray_view`] have passed it by (no bare face, no
+    /// normal camera, no setup step in this sweep, not resting), which says
+    /// the note with the dot for a fault that cannot run.
     #[test]
     fn the_tray_equals_the_old_tray_for_every_input_but_the_as_is_composed_class() {
-        let (mut compared, mut exempt) = (0_u64, 0_u64);
+        let (mut compared, mut exempt, mut noted) = (0_u64, 0_u64, 0_u64);
         for (input, wanted) in every_input() {
             let shown = tray_view(&input, wanted, None);
             let before = tray_with_the_resting_rule(&input, wanted, None);
@@ -1541,10 +1723,28 @@ mod tests {
                 exempt += 1;
                 continue;
             }
+            let row = window_row(&input);
+            let resting = resting_by_rule(&input, wanted) || nobody_reads(&input, row);
+            if let Some(note) = input.background_note.filter(|_| is_background_row(row))
+                && !resting
+            {
+                let glyph = match note.fault {
+                    BackgroundFault::CannotRun => Glyph::MaskWithDot,
+                    BackgroundFault::Waiting => Glyph::SolidMask,
+                };
+                let expected = TrayView {
+                    glyph,
+                    sentence: Message::plain(note.strip_id()),
+                };
+                assert_eq!(shown, expected, "{input:?} {wanted}");
+                assert_eq!(before.glyph, Glyph::SolidMask, "{input:?} {wanted}");
+                noted += 1;
+                continue;
+            }
             assert_eq!(shown, before, "{input:?} {wanted}");
             compared += 1;
         }
-        assert!(compared > 0 && exempt > 0);
+        assert!(compared > 0 && exempt > 0 && noted > 0);
     }
 
     /// The oracle: `window_row` with the rule it had between rules 15 and

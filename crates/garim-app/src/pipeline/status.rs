@@ -25,11 +25,34 @@ pub enum InferenceState {
     Stopped,
 }
 
+/// Whether the background effect can run (ADR-0028 item 5), as the
+/// inference thread last saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundState {
+    /// The effect is off (and before a loop's first frame with it on).
+    Off,
+    /// On and open, no successful run read since the switch-on, the last
+    /// loss of the segmenter, the last reopen or the last new capture
+    /// generation; also while a step from before a switch-off is in
+    /// flight, for [`super::HOLD_BOUND`].
+    Starting,
+    /// The segmenter answers.
+    Running,
+    /// Inside a `Restart`'s wait of one capture timeout.
+    WaitingToRetry,
+    /// Closed by the rule until the effect is switched off and on.
+    CannotRun,
+    /// A build or run has not answered for [`super::HOLD_BOUND`] of
+    /// capture time.
+    NotAnswering,
+}
+
 /// A copy of the loop's state, read with [`super::Pipeline::status`].
 ///
 /// The fields are written by two threads (`capture`, `capture_standing`,
-/// `inference`, `dropped_pairs` and `capture_timeouts` by the inference
-/// thread, the rest by the
+/// `inference`, `dropped_pairs`, `capture_timeouts` and `background` by the
+/// inference thread, the rest, `matte_available` and `background_waiting`
+/// included, by the
 /// output thread, which also sets `inference` to `Unavailable` when it
 /// waited too long for a plan or its hold ended by age), and a copy may be one
 /// update apart between them; a reader that shows the status reads it again
@@ -54,6 +77,19 @@ pub struct Status {
     /// new frame is counted (`sent` is that frame's number plus one) the
     /// flag is that frame's.
     pub published_mask_blurred: bool,
+    /// Whether the background effect can run; written by the inference
+    /// thread with each hand-over.
+    pub background: BackgroundState,
+    /// A matte usable for that frame was offered to the compose and the
+    /// frame is not neutral. It does not say the background was replaced
+    /// in that frame (a whole-frame cover, a held or a stood frame draws
+    /// no composite). Written by every composed frame the driver took, as
+    /// `published_mask_blurred` is; `false` for a neutral frame.
+    pub matte_available: bool,
+    /// The effect is on and no frame with a matte available has been sent
+    /// for more than [`super::HOLD_BOUND`] of capture time; written with
+    /// every update the output thread makes.
+    pub background_waiting: bool,
     /// The last capture error, cleared by the next frame.
     pub capture: Option<StageError>,
     /// The kind of the capture error that still stands: set by a capture
@@ -319,6 +355,9 @@ impl Status {
         fallback: None,
         published_stood: false,
         published_mask_blurred: false,
+        background: BackgroundState::Off,
+        matte_available: false,
+        background_waiting: false,
         capture: None,
         capture_standing: None,
         inference: InferenceState::Unavailable,
@@ -369,6 +408,11 @@ impl Status {
 /// carry running totals, and on one summary when the loop stops, as OBS
 /// prints its totals at stop.
 ///
+/// The background's state and whether its matte is waiting each have a
+/// line; `matte_available` is printed on the output line but is not one of
+/// the states compared, so a matte that comes and goes under load does not
+/// write a line per frame.
+///
 /// The cause of a bare neutral frame is printed on the output line but is
 /// not one of the states compared: with a camera gone the cause alternates
 /// on every frame (the capture's error, then the wait's limit) while the
@@ -405,6 +449,15 @@ pub(super) fn log_change(before: &Status, after: &Status) {
     if before.capture_standing != after.capture_standing {
         tracing::info!(standing = ?after.capture_standing, "capture changed");
     }
+    if before.background != after.background {
+        tracing::info!(background = ?after.background, "background state changed");
+    }
+    if before.background_waiting != after.background_waiting {
+        tracing::info!(
+            waiting = after.background_waiting,
+            "background matte waiting changed"
+        );
+    }
     // No field: the inference state's line of the same update names the
     // error (`Failed`).
     if before.detector_gone.is_none() && after.detector_gone.is_some() {
@@ -425,6 +478,7 @@ fn log_output_change(after: &Status) {
         neutral_cause = ?after.neutral_cause,
         stood = after.published_stood,
         mask_blurred = after.published_mask_blurred,
+        matte_available = after.matte_available,
         capture = ?after.capture,
         output = ?after.output,
         late = after.late,
@@ -468,7 +522,9 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{InferenceState, NeutralCause, NeutralCounts, Status, Timing, log_change};
+    use super::{
+        BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing, log_change,
+    };
 
     const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
     const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
@@ -550,7 +606,7 @@ mod tests {
             logged(&before, &after),
             [
                 "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
-                 neutral_cause=None stood=true mask_blurred=true \
+                 neutral_cause=None stood=true mask_blurred=true matte_available=false \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
@@ -570,7 +626,7 @@ mod tests {
         let line = |stood: bool, blurred: bool, capture_timeouts: u64| {
             format!(
                 "output changed published=Some(Covered) fallback=None neutral_cause=None \
-                 stood={stood} mask_blurred={blurred} \
+                 stood={stood} mask_blurred={blurred} matte_available=false \
                  capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
                  output=Some(StageError {{ stage: Render, recovery: Restart }}) \
                  late=1 dropped_pairs=2 capture_timeouts={capture_timeouts} \
@@ -610,6 +666,35 @@ mod tests {
                 "inference state changed inference=Unavailable late=5 dropped_pairs=6 capture_timeouts=7"
             ]
         );
+    }
+
+    /// The background's state and its waiting fact each write one line of
+    /// names and booleans; `matte_available` alone writes none, so a matte
+    /// that comes and goes under load does not log a line per frame.
+    #[test]
+    fn a_background_change_is_one_event_and_the_matte_fact_alone_none() {
+        let before = running();
+        let after = Status {
+            background: BackgroundState::NotAnswering,
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &after),
+            ["background state changed background=NotAnswering"]
+        );
+        let waiting = Status {
+            background_waiting: true,
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &waiting),
+            ["background matte waiting changed waiting=true"]
+        );
+        let available = Status {
+            matte_available: true,
+            ..before
+        };
+        assert!(logged(&before, &available).is_empty());
     }
 
     #[test]

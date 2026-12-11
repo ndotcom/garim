@@ -22,14 +22,20 @@ open (the preview), and sleeps afterwards.
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
    seconds under "the last covered frame held still"; this is not on
-   purpose (a limit the maintainer accepted on 2026-12-07; ADR-0025). A
-   brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
+   purpose (a limit the maintainer accepted on 2026-12-07; ADR-0025).
+   Under the emoji style a found face is covered by its emoji (or blurred
+   when the emoji cannot be drawn), and what the emoji does not reach,
+   lags behind or leaves transparent stays visible. A brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid frame or a picture), the last
    covered frame held still (for at most 60 seconds, then the solid
-   cover), or show as is. Nobody in the picture: the scene
-   passes through. Start-up, device changes and errors send a neutral
-   frame; an error never falls through to the raw frame. Garim covers faces
+   cover), or show as is. With a background effect on (ADR-0028) the
+   camera picture is composited over a blurred background or a picture
+   before the covers are drawn; while the background cannot be separated
+   the whole frame is blurred or the picture alone is sent, and a fault of
+   the background model alone does the same, never the raw frame. Nobody
+   in the picture: the scene passes through. Start-up, device changes
+   and errors send a neutral frame; an error never falls through to the raw frame. Garim covers faces
    for appearance; it is not an anonymity tool and is never described as
    one.
 2. **No face recognition, ever.** We detect *where* a face is; we never
@@ -47,13 +53,17 @@ open (the preview), and sleeps afterwards.
 4. **Nothing persists images.** No frame, crop or landmark is written to disk
    outside explicit, user-triggered debug exports. Never log pixel data.
 5. **License hygiene.** Every bundled model has a license we may redistribute
-   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (with NOTICE), MIT
-   YuNet, and GPL-3.0 RVM (bundled, auto-selected only when a GPU execution
-   provider is available). Non-commercial or unlicensed weights
-   (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0, MatAnyone, the
-   Google Meet segmentation model) and Ultralytics AGPL models are never
-   bundled. Code copied from OBS/obs-backgroundremoval/etc. keeps its
-   copyright header and is listed in `THIRD_PARTY.md`.
+   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (the Face Landmarker
+   and the Selfie Segmenter's landscape file; with NOTICE where upstream
+   has one) and MIT YuNet today, and GPL-3.0 RVM when it is added (planned;
+   selected only when a GPU execution provider is available). Non-commercial or unlicensed
+   weights (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0,
+   MatAnyone, the Google Meet segmentation models under Google's Terms of
+   Service (any file taken from Meet's web bundle, such as
+   `segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)) and
+   Ultralytics AGPL models are never bundled. Code copied from
+   OBS/obs-backgroundremoval/etc. keeps its copyright header and is listed
+   in `THIRD_PARTY.md`.
 
 Rules 1–4 are reviewed by the `privacy-reviewer` subagent; rule 5 by
 `license-auditor` and `/license-check`. See `.claude/rules/` for details.

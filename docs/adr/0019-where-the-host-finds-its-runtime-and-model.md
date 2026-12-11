@@ -64,7 +64,12 @@ Places, resolved from `std::env::current_exe()` (canonicalised):
   build with debug assertions. No environment variable names either
   file in any build. On Windows the library's path is refused before
   the load when it is written with `/` (the error's kind is
-  `before-load`; amendment of 2026-12-08 below).
+  `before-load`; amendment of 2026-12-08 below). With the Mask style's
+  hold on, a start without `--landmark-model` shows a neutral first
+  frame and then blurred faces with the "unavailable" strip under the
+  default style (`a_missing_landmark_model_sends_neutral_once_then_blurs_every_face`,
+  `crates/garim-app/tests/pipeline.rs`). (Entered by the coordinator on
+  2026-12-09; wording to be reviewed by the maintainer.)
 - **Integrity.** The host computes the model's SHA-256 before loading it
   and refuses a file whose hash differs from the one compiled in from
   `models/MANIFEST.toml` (`Fatal`, neutral output, reported). The
@@ -166,6 +171,46 @@ the process-wide call would not prevent that either. Loading the runtime
 before the window exists would close most of it and is not done in 0.1.0.
 A machine whose only copy of the runtime is on `PATH` no longer runs
 Garim's inference; the installer's check names the missing runtime.
+
+## Amendment, 2026-12-11: the background model (ADR-0028)
+
+The Selfie Segmenter (landscape) that ADR-0028 adds is found and checked
+as the detector's and the landmark model's are: beside them in the
+installation, at the place this ADR fixes for models, and refused before
+use when its hash differs from the one compiled in from
+`models/MANIFEST.toml`. Unlike theirs, a missing or refused background
+model is not fatal and gives no neutral frame: the background effect
+cannot run, the window says so, and a saved 흐림 or 이미지 is drawn as
+having no matte (ADR-0028). The Windows
+packaging and the release archives carry the file from the change that
+adds it, since they carry every model of the manifest; the macOS bundle
+carries it from the change to its bundle scripts that follows, which is
+made before the change that first loads the model. It is built as
+two pull requests, as the landmark model was: the one that adds the
+model's directory and manifest entry, and the one that adds it to the
+macOS bundle scripts and their check. No release tag is cut between the
+two (a bundle made in between passes its check without the model, and
+흐림 and 이미지 would be refused in it), and the self-check mode's
+check of the background model (`--self-check`, which CI runs against the
+packaged bundle) is added only after the second. This is not a check on
+every start of the product: Garim starts without the model and draws
+"no matte" (ADR-0028, item 5). The mode's check REQUIRES the file for an
+installation: a named model that is missing, changed or cannot be built
+exits 1, exactly as the landmark model does; only a development start
+that names no background model prints "not checked".
+Since #676 (be26829, 2026-12-12) the product also reads and hashes the
+background model's file once at each start, off the frame path, only to
+tell the window whether 흐림 and 이미지 can be offered; a missing or
+changed file is not an error of the start (measured 5.0 and 4.5 ms in two
+debug test runs on the M1; not measured in a release build). Both
+statements hold: the mode's check builds the model and decides an exit
+code; the start's read decides only what the window offers. (Entered by
+the coordinator; wording to be reviewed by the maintainer.)
+Accepted with ADR-0028 (maintainer, 2026-12-11); the sentences on which
+system carries the file from which change, on the two pull requests, on
+no tag between them and on the self-check are the coordinator's own,
+written when the model was added (the text first accepted said "from the
+slice that adds it", which is not what the macOS bundle scripts do).
 
 ## More Information
 

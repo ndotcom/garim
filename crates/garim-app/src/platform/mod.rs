@@ -2,7 +2,9 @@
 //! The per-system code of the tray app and window. Here: settling, at
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
 //! the system's colour scheme, the tray ([`build_tray`]), handing an
-//! address to the system's own handler for it ([`open`]), telling the
+//! address to the system's own handler for it ([`open`]), switching the
+//! system's animation of the window on or off ([`window_animation`];
+//! macOS; nothing elsewhere), telling the
 //! user that the window could not be opened ([`tell_window_failed`]),
 //! raising the loop's threads above the default class
 //! ([`raise_loop_thread`]), watching whether the session is locked
@@ -10,7 +12,13 @@
 //! terminal Garim was started from ([`attach_parent_console`]; Windows
 //! only), and hearing that the user opened Garim again while it runs
 //! ([`on_reopen`], with [`ask_running_instance_to_show`] the asking side
-//! on Windows; macOS and Windows).
+//! on Windows; macOS and Windows). For a Garim that restarts itself
+//! (macOS; the functions do nothing elsewhere): the marker a successor
+//! was started with ([`restart_marker`]), whether System Settings or the
+//! password dialog is in front ([`frontmost`]), the start of a new
+//! instance of this bundle ([`launch_new_instance`]), the event-loop
+//! option that keeps a successor behind ([`event_loop_hook`]), and the
+//! system's "reduce motion" setting ([`reduce_motion`]).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -547,6 +555,19 @@ pub(crate) fn open(address: Address) {
     let _ = address;
 }
 
+/// Switches the system's automatic animation of Garim's window on or off,
+/// for the window's next show or hide. On macOS it sets
+/// `NSWindow.animationBehavior` on the application's titled windows
+/// (`macos::window_animation` says which, and why); elsewhere it does
+/// nothing. Call it on the main thread; off it, or with no titled window,
+/// it sets nothing and logs one warning line.
+pub(crate) fn window_animation(on: bool) {
+    #[cfg(target_os = "macos")]
+    macos::window_animation(on);
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+}
+
 /// Tells the user, where the system has a way and somebody can see it,
 /// that the window could not be opened: on Windows one message box with
 /// `title` and `text`, shown only when this process's window station is
@@ -686,6 +707,174 @@ pub fn ask_running_instance_to_show() {
     windows::ask_running_instance_to_show();
 }
 
+/// The environment variable a Garim that restarts itself gives its
+/// successor: `front` when the successor should take the front, `back`
+/// when it should open behind. Anyone who starts Garim can set it; a
+/// forged value can only make a Garim that never restarts itself (a
+/// successor does not restart again) and, with `back`, one that does not
+/// take the front at start.
+pub(crate) const RESTART_MARKER: &str = "GARIM_RESTARTED";
+
+/// What [`restart_marker`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RestartMarker {
+    /// This process was started by a Garim that restarted itself.
+    pub successor: bool,
+    /// It should take the front at start (`front`); `false` for `back`
+    /// and for a process that is not a successor.
+    pub activate: bool,
+}
+
+/// Reads [`RESTART_MARKER`] from this process's environment. Read once, by
+/// `main`; never fails: anything but exactly `front` or `back` is "not a
+/// successor".
+pub fn restart_marker() -> RestartMarker {
+    marker_of(std::env::var_os(RESTART_MARKER).as_deref())
+}
+
+/// The marker a value of [`RESTART_MARKER`] stands for.
+fn marker_of(value: Option<&std::ffi::OsStr>) -> RestartMarker {
+    let is = |word: &str| value == Some(std::ffi::OsStr::new(word));
+    RestartMarker {
+        successor: is("front") || is("back"),
+        activate: is("front"),
+    }
+}
+
+/// Which application is in front, as far as a restart cares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Frontmost {
+    /// Neither System Settings nor the password dialog.
+    Clear,
+    /// System Settings or the password dialog: a restart would take the
+    /// user's place there.
+    Busy,
+    /// The system named no application or no bundle.
+    Unknown,
+}
+
+/// What is in front (macOS: the frontmost application's bundle
+/// identifier); `Clear` on other systems, where nothing restarts. Tests
+/// must not call it: it asks the running system.
+pub fn frontmost() -> Frontmost {
+    #[cfg(target_os = "macos")]
+    return macos::frontmost();
+    #[cfg(not(target_os = "macos"))]
+    Frontmost::Clear
+}
+
+/// System Settings and the password dialog are busy; no bundle is
+/// unknown; anything else is clear.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads the frontmost application")
+)]
+fn frontmost_of(bundle: Option<&str>) -> Frontmost {
+    match bundle {
+        Some("com.apple.systempreferences" | "com.apple.SecurityAgent") => Frontmost::Busy,
+        Some(_) => Frontmost::Clear,
+        None => Frontmost::Unknown,
+    }
+}
+
+/// What the system reported about [`launch_new_instance`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Launch {
+    /// The system reported no error.
+    Launched,
+    /// The system reported an error, or the call was not made.
+    Refused,
+}
+
+/// Starts a new instance of this process's own application bundle, with
+/// this process's environment and [`RESTART_MARKER`] set to `front` when
+/// `activate` (the system brings it forward) or `back`.
+/// `Launched` is not evidence that a successor lives: the caller checks
+/// the one-instance lock for that. The bundle is the one around the
+/// canonical executable path, found by its layout alone
+/// (`<name>.app/Contents/MacOS/<exe>`); where it lies is not checked
+/// (the camera driver's own check of an installed bundle also requires
+/// the Applications folder). Without such a bundle nothing is asked and
+/// `done` gets `Refused`; on other systems too. Only ever this process's
+/// own bundle is started. Tests must not call it: it starts an
+/// application.
+///
+/// `done` may be called on the calling thread before this function
+/// returns (no bundle; every system but macOS), so the caller must not
+/// hold across the call a borrow or a lock that `done` takes. On macOS it
+/// is otherwise called from a thread of a system queue and must not
+/// panic. The system gives no promise that it is called exactly once.
+pub fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Send + Sync>) {
+    #[cfg(target_os = "macos")]
+    macos::launch_new_instance(activate, done);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = activate;
+        done(Launch::Refused);
+    }
+}
+
+/// The application bundle around `exe`, when `exe` lies in a bundle's
+/// layout: its parent is named `MacOS`, that one's parent `Contents`,
+/// and the third parent ends in `.app`. Where the bundle lies is not
+/// checked.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS restarts itself")
+)]
+fn bundle_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let named = |path: Option<&std::path::Path>, name: &str| {
+        path.and_then(std::path::Path::file_name) == Some(std::ffi::OsStr::new(name))
+    };
+    let mut parents = exe.ancestors().skip(1);
+    let laid_out = named(parents.next(), "MacOS") && named(parents.next(), "Contents");
+    let bundle = parents.next()?;
+    let is_app = bundle.extension() == Some(std::ffi::OsStr::new("app"));
+    (laid_out && is_app).then(|| bundle.to_path_buf())
+}
+
+/// The successor's environment: `vars` (this process's) without entries
+/// whose name or value is not UTF-8, with [`RESTART_MARKER`] set to
+/// `front` or `back` in place of any inherited one.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS restarts itself")
+)]
+fn successor_environment(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    activate: bool,
+) -> Vec<(String, String)> {
+    let mut environment: Vec<(String, String)> = vars
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| name != RESTART_MARKER)
+        .collect();
+    let marker = if activate { "front" } else { "back" };
+    environment.push((RESTART_MARKER.to_owned(), marker.to_owned()));
+    environment
+}
+
+/// For a successor marked `back`, on macOS, the hook that builds the
+/// event loop with winit's activation at launch off, so it opens behind;
+/// `None` otherwise and on other systems.
+pub fn event_loop_hook(marker: RestartMarker) -> Option<eframe::EventLoopBuilderHook> {
+    if !marker.successor || marker.activate {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    return Some(macos::event_loop_hook());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// Whether the user asked the system to reduce motion (macOS); `false`
+/// on other systems.
+pub fn reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::reduce_motion();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// The one line a failed open writes: the address's kind and the
 /// system's code, if any; never the address, which is the user's
 /// business with the program it opens in.
@@ -789,6 +978,147 @@ mod tests {
                 (x11, session_bus, accessibility)
             );
         }
+    }
+
+    #[test]
+    fn the_marker_reads_front_back_and_nothing_else() {
+        let of = |value: Option<&str>| marker_of(value.map(std::ffi::OsStr::new));
+        let none = RestartMarker {
+            successor: false,
+            activate: false,
+        };
+        assert_eq!(
+            of(Some("front")),
+            RestartMarker {
+                successor: true,
+                activate: true
+            }
+        );
+        assert_eq!(
+            of(Some("back")),
+            RestartMarker {
+                successor: true,
+                activate: false
+            }
+        );
+        for other in [
+            None,
+            Some(""),
+            Some("FRONT"),
+            Some("front "),
+            Some("Back"),
+            Some("1"),
+        ] {
+            assert_eq!(of(other), none, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn system_settings_and_the_password_dialog_are_busy() {
+        assert_eq!(
+            frontmost_of(Some("com.apple.systempreferences")),
+            Frontmost::Busy
+        );
+        assert_eq!(
+            frontmost_of(Some("com.apple.SecurityAgent")),
+            Frontmost::Busy
+        );
+        assert_eq!(frontmost_of(None), Frontmost::Unknown);
+        for clear in [
+            "me.netwalk.garim",
+            "com.apple.finder",
+            "",
+            "com.apple.SystemPreferences",
+        ] {
+            assert_eq!(frontmost_of(Some(clear)), Frontmost::Clear, "{clear}");
+        }
+    }
+
+    #[test]
+    fn the_bundle_is_the_third_parent_ending_in_app() {
+        let exe = std::path::Path::new("/Applications/Garim.app/Contents/MacOS/garim-app");
+        assert_eq!(
+            bundle_of(exe),
+            Some(std::path::PathBuf::from("/Applications/Garim.app"))
+        );
+    }
+
+    #[test]
+    fn an_executable_outside_a_bundle_has_none() {
+        for exe in [
+            "/Users/someone/garim/target/debug/garim-app",
+            "/Applications/Garim.app/Contents/garim-app",
+            "/Garim.app/garim-app",
+            "garim-app",
+            "/Applications/Garim.apps/Contents/MacOS/garim-app",
+            "/x.app/a/b/garim-app",
+            "/x.app/Contents/Resources/garim-app",
+            "/x.app/Other/MacOS/garim-app",
+        ] {
+            assert_eq!(bundle_of(std::path::Path::new(exe)), None, "{exe}");
+        }
+    }
+
+    /// A name or a value that is not UTF-8.
+    #[cfg(unix)]
+    fn not_utf8() -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec(vec![b'x', 0xff])
+    }
+
+    /// A name or a value that is not UTF-8.
+    #[cfg(windows)]
+    fn not_utf8() -> std::ffi::OsString {
+        use std::os::windows::ffi::OsStringExt as _;
+        std::ffi::OsString::from_wide(&[u16::from(b'x'), 0xD800])
+    }
+
+    #[test]
+    fn the_marker_replaces_an_inherited_one_and_non_utf8_entries_are_left_out() {
+        let vars = || {
+            [
+                ("HOME", "/Users/someone"),
+                (RESTART_MARKER, "front"),
+                ("LANG", "ko_KR.UTF-8"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .chain([(not_utf8(), "value".into()), ("NAME".into(), not_utf8())])
+        };
+        let owned = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            successor_environment(vars(), false),
+            owned(&[
+                ("HOME", "/Users/someone"),
+                ("LANG", "ko_KR.UTF-8"),
+                (RESTART_MARKER, "back"),
+            ])
+        );
+        assert_eq!(
+            successor_environment(vars(), true),
+            owned(&[
+                ("HOME", "/Users/someone"),
+                ("LANG", "ko_KR.UTF-8"),
+                (RESTART_MARKER, "front"),
+            ])
+        );
+    }
+
+    #[test]
+    fn only_a_successor_marked_back_gets_the_hook() {
+        let marker = |successor, activate| RestartMarker {
+            successor,
+            activate,
+        };
+        assert!(event_loop_hook(marker(true, true)).is_none());
+        assert!(event_loop_hook(marker(false, false)).is_none());
+        assert!(event_loop_hook(marker(false, true)).is_none());
+        let back = event_loop_hook(marker(true, false));
+        assert_eq!(back.is_some(), cfg!(target_os = "macos"));
     }
 
     /// The real start on Windows (the look reaches the session service;

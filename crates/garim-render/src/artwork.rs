@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The pictures of 마스크 and 이모지 and how one is drawn over a cover's
-//! fill (ADR-0015).
+//! The pictures of 마스크 and 이모지 and how one is drawn: the 2D mask over
+//! a cover's fill, the emoji alone (ADR-0015, amended 2026-12-11).
 //!
 //! Pictures are held premultiplied, converted once when they are made, and
 //! sampled bilinearly and blended source-over on premultiplied values, as
@@ -9,10 +9,10 @@
 //! pixel back into the picture (inverse mapping, as MediaPipe's
 //! `affine_transformation_runner_opencv.cc` with `WARP_INVERSE_MAP`), with
 //! no minification filter, as MediaPipe and OpenCV's `warpAffine`: a large
-//! picture on a small face aliases, and the opaque fill under it is what
-//! covers. The arithmetic is integer, or `f32` with `+ − × ÷` and square
-//! root only, which IEEE 754 defines exactly, so the output is the same on
-//! every platform.
+//! picture on a small face aliases (under the 2D mask the opaque fill
+//! under it is what covers). The arithmetic is integer, or `f32` with
+//! `+ − × ÷` and square root only, which IEEE 754 defines exactly, so the
+//! output is the same on every platform.
 
 use std::fmt;
 use std::sync::Arc;
@@ -88,7 +88,8 @@ impl fmt::Debug for Artwork {
     }
 }
 
-/// What [`crate::FrameCover`] draws over the fill for 마스크 and 이모지.
+/// What [`crate::FrameCover`] draws for 마스크 (over its fill) and 이모지
+/// (alone).
 /// Shared, so the app decodes the pictures once and every cover it builds
 /// uses the same pixels.
 #[derive(Clone, Debug)]
@@ -158,12 +159,19 @@ pub(crate) fn tint_into(mask: &Artwork, colour: Bgr, out: &mut [u8]) {
 
 /// Draws `picture` into `out` as a square placed by `at`, clipped to the
 /// frame. Every failure inside draws nothing more: there is no error, so
-/// the fill drawn before this stays whatever happens here. A square under
-/// two pixels a side draws nothing.
-pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) {
+/// what was drawn before this (the 2D mask's fill) stays whatever happens
+/// here. A square under two pixels a side draws nothing.
+///
+/// Returns whether the square met the frame: true when at least one frame
+/// pixel was visited, whatever the picture's alpha there (wholly
+/// transparent artwork still "drew"); false for a picture of side 0, a
+/// square under two pixels a side, or a square that misses the frame
+/// (a turned one can miss it while its bounding box meets it).
+#[must_use]
+pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) -> bool {
     let drawable = at.side >= 2.0 && picture.side > 0;
     if !drawable {
-        return;
+        return false;
     }
     let (ux, uy) = at.direction();
     let n = picture.side as f32;
@@ -173,11 +181,12 @@ pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) 
     let reach = at.side * 0.5 * (ux.abs() + uy.abs());
     let size = out.size();
     let Some((x0, x1)) = covered(at.centre_x, reach, size.width()) else {
-        return;
+        return false;
     };
     let Some((y0, y1)) = covered(at.centre_y, reach, size.height()) else {
-        return;
+        return false;
     };
+    let mut drew = false;
     let texels = picture.pixels.as_chunks::<4>().0;
     // One pixel to the right moves the sample by a constant step. Each
     // pixel's sample is the row's first, from the exact inverse mapping,
@@ -188,7 +197,7 @@ pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) 
     let count = x1 - x0;
     for y in y0..y1 {
         let Some(row) = out.row_mut(y) else {
-            return;
+            return drew;
         };
         let dy = y as f32 + 0.5 - at.centre_y;
         let row_ax = (first_dx * ux + dy * uy) * scale + n * 0.5;
@@ -204,9 +213,11 @@ pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) 
             let inside = ax >= 0.0 && ax < n && ay >= 0.0 && ay < n;
             if let (true, Some(px)) = (inside, pixels.get_mut((x0 + t) as usize)) {
                 blend(px, sample(texels, picture.side, ax, ay));
+                drew = true;
             }
         }
     }
+    drew
 }
 
 /// The offsets `t` in `0..count` at which `start + t · step` can lie in
@@ -428,7 +439,7 @@ mod tests {
             let mut slow = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
             background(&mut fast);
             background(&mut slow);
-            draw(&mut fast.frame_mut(), picture, at);
+            let _ = draw(&mut fast.frame_mut(), picture, at);
             reference_draw(&mut slow.frame_mut(), picture, at);
             let (a, b) = (
                 fast.frame_mut().plane_mut().0.to_vec(),
@@ -437,6 +448,30 @@ mod tests {
             let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
             assert_eq!(differing, 0, "case {i}");
         }
+    }
+
+    #[test]
+    fn artwork_draw_reports_whether_it_drew() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let clear = [0_u8; 4 * 2 * 2];
+        let transparent = Picture::new(2, &clear);
+        let upright = (1.0, 0.0);
+        let mut drew = |picture, at| draw(&mut buffer.frame_mut(), picture, at);
+        // Transparent artwork still visits frame pixels: it drew.
+        assert!(drew(transparent, placement((10.0, 10.0), 4.0, upright)));
+        assert!(!drew(transparent, placement((10.0, 10.0), 1.9, upright)));
+        assert!(!drew(
+            Picture::new(0, &[]),
+            placement((10.0, 10.0), 4.0, upright)
+        ));
+        assert!(!drew(transparent, placement((-50.0, -50.0), 4.0, upright)));
+        // Turned 45 degrees about (-19, -19): the bounding box reaches
+        // 28.3 px and so meets the frame, the turned square does not (every
+        // frame pixel centre is at least 19.5 + 19.5 = 39 > 28.3 away along
+        // the diagonal).
+        let diamond = placement((-19.0, -19.0), 40.0, (1.0, 1.0));
+        assert!(!drew(transparent, diamond));
     }
 
     #[test]

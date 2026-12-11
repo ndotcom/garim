@@ -29,7 +29,7 @@ use garim_core::{
     CaptureErrorKind, Cover, CoverInput, FaceLostSetting, Fallback, Frame, FrameMut, FrameSize,
     PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError, WholeFrameFill,
 };
-use garim_render::{FrameCover, RenderSettings};
+use garim_render::{FrameCover, MosaicSize, RenderSettings};
 use garim_vcam::fake::{FakeDriver, Sent};
 use garim_vcam::{SessionState, VirtualCamera as _};
 use garim_vision::Detection;
@@ -96,13 +96,68 @@ fn start_up_before_the_first_plan_sends_nothing_or_neutral() {
     }
 }
 
+/// What a `FrameCover` built as the product's factory builds it for the
+/// harness's render settings draws for frame `n` of the harness's camera
+/// under a `Covered` plan with the one region `rect`, as BGRA rows.
+fn drawn_as_the_harness(n: u32, rect: garim_core::PixelRect) -> Vec<[u8; 4]> {
+    use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+    use garim_core::{CoverRegion, FrameBuffer, PixelFormat};
+    let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let mut view = camera.frame_mut();
+    let (bytes, stride) = view.plane_mut();
+    for (x, y) in (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y))) {
+        let at = y as usize * stride + 4 * x as usize;
+        bytes[at..at + 4].copy_from_slice(&camera_pixel(n, x, y));
+    }
+    let frame = camera.frame(fixed_generation(1), 0, at(0));
+    let region = CoverRegion::new(rect, None, None).unwrap();
+    let plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+    let mut cover = real_cover_of(size(), render(COLOUR)).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    run_cover(&mut cover, frame, &plan, out.frame_mut()).unwrap();
+    let mut view = out.frame_mut();
+    let (bytes, stride) = view.plane_mut();
+    let row = |y: usize| &bytes[y * stride..y * stride + 4 * WIDTH as usize];
+    (0..HEIGHT as usize)
+        .flat_map(|y| row(y).as_chunks::<4>().0.to_vec())
+        .collect()
+}
+
+/// The two block colours of 보통's mosaic inside face A's box: every pixel
+/// of the box lies in a 3x3 block (side 3 for the 20-pixel region), which
+/// holds five pixels of one checkerboard colour and four of the other, so
+/// its rounded mean is one of these two.
+const MEDIUM_BLOCKS: [[u8; 4]; 2] = [[55, 49, 43, 0xFF], [64, 53, 42, 0xFF]];
+
+/// `covered` asserts the policy, the frame and no bare pixel in the face.
+/// Face A's region is then, pixel for pixel, what a cover built as the
+/// harness builds it draws over that region of the same camera frame
+/// (which rules out a cover of another place or size, a whole-frame blur
+/// or a grey); and, independent of the renderer, every pixel of the box is
+/// one of 보통's two block colours and both occur (which rules out a
+/// region blur, near one colour, drawn in the mosaic's place).
 #[test]
 fn a_detected_face_is_covered_in_the_frame_it_was_detected_in() {
     let mut harness = Setup::default().start();
     harness.next();
     let sent = harness.send(1, 0);
     assert!(covered(&sent, 1, face_a()), "{sent:?}");
-    assert!(filled(&sent, face_a(), COLOUR));
+    let expected = drawn_as_the_harness(1, FACE_A_REGION);
+    let region = FACE_A_REGION;
+    for y in region.y..region.y + region.height as i32 {
+        for x in region.x..region.x + region.width as i32 {
+            let point = garim_core::LandmarkPoint { x, y };
+            let want = expected[(y * WIDTH as i32 + x) as usize];
+            assert_eq!(pixel_at(&sent, point), want, "({x}, {y})");
+        }
+    }
+    let face = face_a();
+    let box_pixels: Vec<[u8; 4]> = (face.y..face.y + face.height as i32)
+        .flat_map(|y| (face.x..face.x + face.width as i32).map(move |x| (x, y)))
+        .map(|(x, y)| pixel_at(&sent, garim_core::LandmarkPoint { x, y }))
+        .collect();
+    assert!(box_pixels.iter().all(|p| MEDIUM_BLOCKS.contains(p)));
+    assert!(MEDIUM_BLOCKS.iter().all(|b| box_pixels.contains(b)));
     // Outside the cover the picture passes: only the face is covered.
     assert_eq!(bare_pixels(&sent, 1, rect(4, 4, 8)), 64);
 }
@@ -121,6 +176,9 @@ fn a_face_moving_half_its_width_per_100ms_stays_covered_on_every_output_frame() 
     }
 }
 
+/// `covered` carries the subject: on the checkerboard no mosaic block
+/// equals a camera pixel, and the two frames' regions do not overlap, so a
+/// cover drawn at the other frame's place leaves this frame's face bare.
 #[test]
 fn output_never_composes_a_frame_with_another_frames_plan() {
     // A slow sender: the cover holds frame 1 while frames 2 to 6 are
@@ -156,7 +214,6 @@ fn output_never_composes_a_frame_with_another_frames_plan() {
         let sent = harness.next();
         assert_eq!(frame_number(&sent.bytes), Some(expected));
         assert!(covered(&sent, expected, moving(expected)), "{sent:?}");
-        assert!(filled(&sent, moving(expected), COLOUR));
     }
 }
 
@@ -1461,11 +1518,13 @@ fn model_returns_nothing_follows_the_cover_policy() {
 fn settings_changed_while_running_take_effect() {
     let mut harness = Setup::default().start();
     harness.next();
-    assert!(filled(&harness.send(1, 0), face_a(), COLOUR));
+    let before = harness.send(1, 0);
+    assert!(covered(&before, 1, face_a()), "{before:?}");
+    assert!(!filled(&before, face_a(), CHECKER_MEAN));
     let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
+    changed.render.mosaic = MosaicSize::Coarse;
     harness.pipeline().set_settings(changed);
-    assert!(filled(&harness.send(2, 100), face_a(), OTHER_COLOUR));
+    assert!(filled(&harness.send(2, 100), face_a(), CHECKER_MEAN));
     assert_eq!(harness.cover.builds(), 2);
 }
 
@@ -1651,6 +1710,7 @@ fn start_refuses_a_capture_timeout_not_below_the_output_limit() {
         || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
         || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
+        || -> Result<garim_vision::Segmenter, StageError> { Err(SEGMENT_FATAL) },
         ScriptedGate::default(),
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
@@ -1679,6 +1739,7 @@ fn start_refuses_limits_whose_refresh_is_zero() {
         || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
         || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
+        || -> Result<garim_vision::Segmenter, StageError> { Err(SEGMENT_FATAL) },
         ScriptedGate::default(),
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
@@ -1966,7 +2027,9 @@ fn a_margin_changed_while_running_takes_effect_on_the_next_frame() {
     let mut generous = snug;
     generous.margin = garim_core::CoverMargin::VeryGenerous;
     harness.pipeline().set_settings(generous);
-    assert!(filled(&harness.send(2, 100), beside, COLOUR));
+    let sent = harness.send(2, 100);
+    assert_eq!((sent.policy, sent.fallback), (PolicyOutput::Covered, None));
+    assert_eq!(bare_pixels(&sent, 2, beside), 0);
 }
 
 #[test]
@@ -3966,9 +4029,10 @@ fn a_resent_show_as_is_frame_is_still_reported_as_show_as_is() {
     }
 }
 
-// The face-landmark stage under the health-mask style's hold. The switch is
-// off everywhere in the product; these tests turn it on through
-// `Settings.render` (`mask_hold_settings`). The scripted landmarker records
+// The face-landmark stage under the health-mask style's hold. The product
+// turns it on under the Mask style (`UserSettings::pipeline`); these tests
+// turn it on through `Settings.render` (`mask_hold_settings`), with the
+// harness's own margin and colour. The scripted landmarker records
 // every crop it is handed, so a test sees whether the follower started a
 // face from its detection or followed it from its last points.
 
@@ -4240,7 +4304,7 @@ fn the_landmarker_is_built_on_the_first_frame_under_the_style() {
 #[test]
 fn the_switch_without_the_mask_style_and_the_style_without_the_switch_build_no_landmarker() {
     let mut switch_only = mask_hold_settings();
-    switch_only.render.style = garim_core::CoverStyle::WholeFace;
+    switch_only.render.style = garim_core::CoverStyle::Mosaic;
     let mut style_only = mask_hold_settings();
     style_only.render.mask_hold = false;
     for settings in [switch_only, style_only] {
@@ -5048,6 +5112,8 @@ fn after_a_fatal_landmark_run_and_after_a_closing_the_picture_says_masks_are_una
         FIRST_RUN + 1..=FIRST_RUN + 2,
         MaskHint::Unavailable,
     );
+    // A fatal run closes the stage at once: no build after it.
+    assert_eq!(fatal.landmarker.builds(), 1);
 
     let mut closed = mask_hold(Setup {
         landmarks: script(retry_on_frames_4_to_6),
@@ -5083,6 +5149,10 @@ fn during_a_restarts_back_off_the_picture_says_blurred_not_unavailable() {
         MaskHint::Blurred,
     );
     assert_eq!(harness.landmarker.builds(), 1);
+    // A frame captured when the back-off has run out builds again.
+    let after = FIRST_RUN + 4;
+    send_hinted(&mut harness, after, time_of(FIRST_RUN) + 30_000);
+    assert_eq!(harness.landmarker.builds(), 2);
 }
 
 #[test]
@@ -5127,14 +5197,16 @@ fn a_new_camera_start_builds_the_landmarker_again() {
     assert_eq!(started.landmarker.builds(), 1);
 }
 
-/// The product's own settings (the Mask style, its hold off) with a
-/// landmark build that would fail and a face in view: no picture says
-/// anything of masks, and no landmarker is built. This is the proof that
-/// nothing of the hint is reachable while `mask_hold` is false.
+/// The product's own settings (the Mask style) with the hold switched off
+/// explicitly, a landmark build that would fail and a face in view: no
+/// picture says anything of masks, and no landmarker is built. This is the
+/// proof that nothing of the hint is reachable while `mask_hold` is false.
 #[test]
 fn with_the_hold_off_no_picture_says_blurred_or_unavailable() {
+    let mut settings = garim_app::settings::UserSettings::default().pipeline(false);
+    settings.render.mask_hold = false;
     let mut harness = Setup {
-        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        settings,
         landmarker_builds: script(|_| Some(POSE_FATAL)),
         ..previewed()
     }
@@ -5142,6 +5214,194 @@ fn with_the_hold_off_no_picture_says_blurred_or_unavailable() {
     hinted_start(&mut harness);
     hinted_covered(&mut harness, 1..=8, MaskHint::NoBlur);
     assert_eq!(harness.landmarker.builds(), 0);
+}
+
+/// The product's default settings (the Mask style, its hold on) with no
+/// landmark model: the build fails on frame 1, which is neutral, and from
+/// then on every face is blurred, never bare, and the picture says masks
+/// are unavailable. One build only.
+#[test]
+fn a_missing_landmark_model_sends_neutral_once_then_blurs_every_face() {
+    let builds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut make = garim_app::pipeline::landmark_factory_or_none(None);
+    let counted = Arc::clone(&builds);
+    let mut harness = Setup {
+        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        ..previewed()
+    }
+    .start_with_landmarker(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        make()
+    });
+    hinted_start(&mut harness);
+    hinted_neutral(&mut harness, 1, time_of(1));
+    hinted_covered(&mut harness, 2..=8, MaskHint::Unavailable);
+    for n in 2..=8 {
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+}
+
+/// The product's default settings, a face followed, and the landmark run
+/// on its first run failing: the neutral frame at once, as under the
+/// tests' own hold settings (`mask_hold_sends_neutral_frame_when_landmarks_
+/// error_or_time_out`), which differ from these in margin and colour only.
+#[test]
+fn the_products_default_settings_send_neutral_when_the_landmark_run_errors() {
+    let mut harness = Setup {
+        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        landmarks: script(|n| {
+            if n == FIRST_RUN {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..FIRST_RUN {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    let sent = harness.send(FIRST_RUN, time_of(FIRST_RUN));
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(sent.fallback, Some(Fallback::NeutralPolicy));
+    assert_eq!(harness.landmarker.calls(), 1);
+}
+
+/// The user's settings under `style`, as the window hands them to the loop.
+fn user_style(style: garim_core::CoverStyle) -> Settings {
+    garim_app::settings::UserSettings {
+        style,
+        ..garim_app::settings::UserSettings::default()
+    }
+    .pipeline(false)
+}
+
+/// The loop runs under another style with a face in view; the style is
+/// set to Mask and the landmarker's build does not return. While it is
+/// held the neutral frame comes at the output limit (no frame made under
+/// the old style is sent again after the first neutral one); after it
+/// returns the face is blurred, never bare, until the gate lets it be
+/// masked, which only a hold switched on by the style can do.
+#[test]
+fn a_slow_landmark_build_after_a_switch_to_mask_goes_neutral_and_never_sends_a_bare_face() {
+    let track = READY_FACE.generate().1;
+    let rect = READY_FACE.rect;
+    let mut harness = Setup {
+        settings: user_style(garim_core::CoverStyle::Mosaic),
+        limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
+        landmarker_build_holds: script(|k| k == 0),
+        ..real_gate_setup(&[&READY_FACE], |_| 0)
+    }
+    .start();
+    let sent = sent_frame(&mut harness, 1, time_of(1));
+    assert!(covered(&sent, 1, rect), "premise: {sent:?}");
+    harness
+        .pipeline()
+        .set_settings(user_style(garim_core::CoverStyle::Mask));
+    harness.deliver(2, time_of(2));
+    harness.landmarker.wait_held(1);
+    harness.skip_sent();
+    // Frame 1 sent again may come first: it raced the build.
+    let mut sent = harness.next();
+    if frame_number(&sent.bytes) == Some(1) {
+        sent = harness.next();
+    }
+    for neutral in [sent, harness.next()] {
+        assert!(is_neutral(&neutral), "{neutral:?}");
+        assert_eq!(frame_number(&neutral.bytes), None);
+    }
+    harness.landmarker.release();
+    for n in 3..40 {
+        let sent = sent_frame(&mut harness, n, time_of(n));
+        if masked(&sent, n, &track) {
+            return;
+        }
+        assert_eq!(bare_pixels(&sent, n, rect), 0, "frame {n}: {sent:?}");
+        let policy = [PolicyOutput::Covered, PolicyOutput::Holding];
+        assert!(policy.contains(&sent.policy), "frame {n}: {sent:?}");
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+    panic!("the face was never masked after the switch");
+}
+
+/// A stand under the Mask style; the user then picks another style. The
+/// next frame sent is the live capture of its own frame, covered, never
+/// the kept picture.
+#[test]
+fn leaving_the_mask_style_during_a_stand_sends_a_live_frame_next() {
+    let rect = READY_FACE.rect;
+    let mut harness = Setup {
+        verdicts: script(masked_on_the_first_run),
+        ..real_gate_setup(&[&READY_FACE], |_| 0)
+    }
+    .start();
+    harness.next();
+    for n in 1..=FIRST_RUN {
+        harness.send(n, time_of(n));
+    }
+    let masked_draw = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(harness.cover.draws(FIRST_RUN), masked_draw, "premise");
+    harness.deliver(STOOD, time_of(STOOD));
+    let stood = harness.next_composed();
+    assert_eq!(frame_number(&stood.bytes), Some(FIRST_RUN), "premise");
+    harness.wait_status(|status| status.published_stood);
+    harness
+        .pipeline()
+        .set_settings(user_style(garim_core::CoverStyle::Mosaic));
+    let n = STOOD + 1;
+    let sent = harness.send(n, time_of(n));
+    assert!(covered(&sent, n, rect), "{sent:?}");
+    assert!(!harness.cover.stand_requested(n));
+}
+
+/// 마지막 화면에서 멈추기 under the default style (Mask, its hold on). The
+/// hold keeps every live `Covered` and `Holding` frame (`garim-render`'s
+/// `FrameCover::keep`), and the freeze may send only a kept frame whose
+/// regions were all detected (`Kept::for_freeze`). The `Holding` frames
+/// of the grace period are kept last, so when the face is lost the freeze
+/// has no frame it may send and the solid cover goes out, reported as the
+/// whole-frame cover (ADR-0004's amendment names this a known cost). No
+/// frame shows the camera's face.
+#[test]
+fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_never_a_bare_face() {
+    let settings = garim_app::settings::UserSettings {
+        face_lost: garim_app::settings::FaceLost::Freeze,
+        ..garim_app::settings::UserSettings::default()
+    }
+    .pipeline(false);
+    assert!(settings.render.mask_hold && settings.render.keep_covered);
+    let colour = settings.render.colour;
+    let mut harness = Setup {
+        detect: script(face_then_nobody),
+        settings,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=4 {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+    // Inside the policy's grace period (500 ms): held, its region blurred.
+    for (n, millis) in [(5, time_of(4) + 200), (6, time_of(4) + 400)] {
+        let sent = harness.send(n, millis);
+        assert_eq!(sent.policy, PolicyOutput::Holding, "frame {n}: {sent:?}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
+    }
+    // Past it: no frame the freeze may send, so the solid cover.
+    let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    for (n, millis) in [(7, time_of(4) + 2_000), (8, time_of(4) + 2_100)] {
+        let sent = harness.send(n, millis);
+        assert_eq!(sent.policy, solid, "frame {n}: {sent:?}");
+        assert!(filled(&sent, whole_frame(), colour), "frame {n}");
+        assert_eq!(bare_pixels(&sent, n, whole_frame()), 0, "frame {n}");
+    }
 }
 
 #[test]
@@ -5310,9 +5570,9 @@ fn a_style_change_away_from_the_mask_forgets_the_followed_faces() {
     // frame 7, back under it, lists the same track 200 ms after frame 5.
     let mut harness = mask_hold(Setup::default());
     followed_through(&mut harness, 5);
-    let mut whole_face = mask_hold_settings();
-    whole_face.render.style = garim_core::CoverStyle::WholeFace;
-    harness.pipeline().set_settings(whole_face);
+    let mut mosaic = mask_hold_settings();
+    mosaic.render.style = garim_core::CoverStyle::Mosaic;
+    harness.pipeline().set_settings(mosaic);
     assert!(covered(&harness.send(6, time_of(6)), 6, face_a()));
     assert!(harness.landmarker.crops_of(6).is_empty());
     harness.pipeline().set_settings(mask_hold_settings());
@@ -5685,9 +5945,9 @@ fn a_style_change_away_from_the_mask_plans_no_stand_request() {
         ..Setup::default()
     });
     stood_after_the_first_run(&mut harness);
-    let mut whole_face = mask_hold_settings();
-    whole_face.render.style = garim_core::CoverStyle::WholeFace;
-    harness.pipeline().set_settings(whole_face);
+    let mut mosaic = mask_hold_settings();
+    mosaic.render.style = garim_core::CoverStyle::Mosaic;
+    harness.pipeline().set_settings(mosaic);
     // Delivered after the change, so planned under it.
     for n in STOOD + 1..=STOOD + 3 {
         let sent = harness.send(n, time_of(n));
@@ -5699,7 +5959,7 @@ fn a_style_change_away_from_the_mask_plans_no_stand_request() {
 #[test]
 fn the_switch_without_the_mask_style_and_the_style_without_the_switch_plan_no_request() {
     let mut switch_only = mask_hold_settings();
-    switch_only.render.style = garim_core::CoverStyle::WholeFace;
+    switch_only.render.style = garim_core::CoverStyle::Mosaic;
     let mut style_only = mask_hold_settings();
     style_only.render.mask_hold = false;
     for settings in [switch_only, style_only] {
@@ -6477,9 +6737,9 @@ fn a_pair_planned_under_the_hold_and_drawn_after_it_is_switched_off_shows_the_st
 /// As above with the style changed and the hold left on.
 #[test]
 fn a_pair_planned_under_the_mask_style_and_drawn_under_another_shows_that_styles_cover() {
-    let mut whole_face = mask_hold_settings();
-    whole_face.render.style = garim_core::CoverStyle::WholeFace;
-    let (sent, hint, status) = drawn_after_a_switch(whole_face);
+    let mut mosaic = mask_hold_settings();
+    mosaic.render.style = garim_core::CoverStyle::Mosaic;
+    let (sent, hint, status) = drawn_after_a_switch(mosaic);
     let k = FIRST_RUN + 2;
     assert!(covered(&sent, k, READY_FACE.rect), "{sent:?}");
     assert!(!status.published_mask_blurred);

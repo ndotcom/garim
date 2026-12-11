@@ -4,14 +4,15 @@
 //! Every drawing routine writes whole pixels with alpha 0xFF, and every
 //! byte of the plane that is not a pixel is zeroed afterwards, so the
 //! cover writes every byte in every state (`Cover`'s contract). A region's
-//! fill or mosaic reads only the camera frame, never `out`, so overlapping
-//! regions never cover each other's output; the artwork of 마스크 and 이모지
-//! is then blended onto the fill already in `out`.
+//! fill or mosaic reads only its source (the camera frame, or under the
+//! background effect its composite), never `out`, so overlapping regions
+//! never cover each other's output; the artwork of 마스크 is then blended
+//! onto the fill already in `out`, and the emoji of 이모지 onto the picture
+//! there (ADR-0015, amended 2026-12-11).
 
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut,
-    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError,
-    WholeFrameFill,
+    Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut, FrameSize,
+    PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
 };
 
 mod masks;
@@ -19,12 +20,13 @@ mod masks;
 use crate::MaskShape;
 use crate::artwork::{self, CoverArtwork, Picture};
 use crate::blur::StrongBlur;
+use crate::composite::{self, Backdrop, Composite, Person};
 use crate::kept::{Kept, KeptFrom};
 use crate::mask_draw::mask_colour;
 use crate::mosaic;
 use crate::placement::Slots;
 use crate::region_blur::RegionBlur;
-use crate::settings::RenderSettings;
+use crate::settings::{BackgroundEffect, RenderSettings};
 use masks::{MaskDrawing, Masks};
 
 /// A layout or index that `CoverPlan` and the size guard rule out; this
@@ -88,14 +90,18 @@ impl Span {
 /// output stays neutral until the caller builds a new cover, which it does
 /// on every new capture generation.
 ///
-/// [`CoverStyle::Mask`] and [`CoverStyle::Emoji`] first fill the region in
-/// the cover colour, exactly as 얼굴 전체, then draw their artwork over it
-/// (ADR-0015: the cover is the shape, not the picture). The artwork is
-/// placed by the region and the eye line and steadied per track; the fill
-/// never is, so lagging or transparent artwork shows the fill, never the
-/// face. Filter state lives in the cover: a rebuilt cover, or a new
-/// capture generation, starts every track afresh, whose first frame is
-/// placed unfiltered.
+/// [`CoverStyle::Mask`]'s 2D artwork first fills the region in the cover
+/// colour, then draws its artwork over it (ADR-0015: the cover is the
+/// shape, not the picture), so lagging or transparent
+/// artwork shows the fill. [`CoverStyle::Emoji`] draws its emoji alone over
+/// the camera picture, or under the background effect its composite
+/// (ADR-0015, amended 2026-12-11): where the emoji does not reach, lags or
+/// is transparent, that picture shows; a region whose emoji cannot be
+/// drawn at all is blurred. The artwork is placed by the region and, when
+/// its eye points are usable (`placement.rs`), the eye line, and steadied
+/// per track; the fill never is. Filter state lives
+/// in the cover: a rebuilt cover, or a new capture generation, starts
+/// every track afresh, whose first frame is placed unfiltered.
 ///
 /// [`WholeFrameFill::Image`] (<https://github.com/ndotcom/garim/issues/50>)
 /// draws the artwork's [`crate::FittedPicture`], copied row by row with
@@ -138,6 +144,21 @@ impl Span {
 /// frame. A stood frame reads no camera pixel. The freeze then sends the
 /// kept frame only when it was drawn `Covered` with every region detected.
 ///
+/// The background effect ([`RenderSettings::background`], ADR-0028): before
+/// any cover, the camera picture is composited under the frame's person
+/// matte ([`CoverInput::matte`], of the model's 256 x 144; a matte of
+/// another size is refused with `Err`) over the strong blur or the picture,
+/// and the regions are drawn over that composite, their blurs and mosaics
+/// sampling it. With no matte 흐림 draws the regions over the whole strong
+/// blur, and 이미지 draws the picture alone, with no camera pixel and no
+/// cover. Under `FaceNotFound(StrongBlur)` 이미지 composites the blurred
+/// camera picture; under `NoPerson` and "show as is" the composite is sent
+/// with no cover. A live `Covered` or `Holding` frame drawn with no matte
+/// is never kept, and no stand after it reaches back to a frame kept
+/// before it. A change of the effect forgets the kept frame. The
+/// whole-frame covers, the freeze and a stood frame are drawn as without
+/// the effect.
+///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
 /// beyond that. Their strengths are provisional
 /// (<https://github.com/ndotcom/garim/issues/49>).
@@ -162,11 +183,21 @@ pub struct FrameCover {
     /// The health mask's shape and buffers; `None` until
     /// [`FrameCover::with_mask`] gives a shape.
     masks: Option<MaskDrawing>,
+    /// The background effect's buffers; `Some` when the cover was built
+    /// with an effect. Taken out while covers are drawn over its composite
+    /// and put back after, so a panic there leaves `None`, and every later
+    /// frame with an effect is refused (the neutral frame), never drawn
+    /// without it.
+    background: Option<Composite>,
 }
 
 impl FrameCover {
     /// A cover for frames of `size`, drawing with `settings` and `artwork`.
-    /// Allocates the strong blur's scratch planes and the tinted mask. A
+    /// Allocates the strong blur's scratch planes and the tinted mask, and
+    /// with a background effect two frame-sized pictures (the composite and
+    /// the blurred camera, about 7.4 MB at 1280x720, 16.6 MB at 1920x1080
+    /// and 66 MB at 3840x2160), made once per cover; a new frame size is a
+    /// new cover. A
     /// whole-frame picture fitted to another size than `size` is dropped
     /// (the solid fill is drawn instead), not refused.
     /// Fails (stage `Render`, `Fatal`) only when a scratch size for `size`
@@ -180,6 +211,12 @@ impl FrameCover {
         let rows = usize::try_from(size.height()).map_err(|_| FATAL)?;
         let row_bytes = width.checked_mul(4).ok_or(FATAL)?;
         let blur = StrongBlur::new(width, rows).ok_or(FATAL)?;
+        let background = match settings.background {
+            BackgroundEffect::None => None,
+            BackgroundEffect::Blur | BackgroundEffect::Picture => {
+                Some(Composite::new(size).ok_or(FATAL)?)
+            }
+        };
         let kept = if settings.keep_covered || settings.mask_hold {
             let len = row_bytes.checked_mul(rows).ok_or(FATAL)?;
             Some(Kept::new(len, settings.mask_hold))
@@ -214,6 +251,7 @@ impl FrameCover {
             drew_live_for_a_stand: false,
             region_blur: RegionBlur::new(width, rows).ok_or(FATAL)?,
             masks: None,
+            background,
         })
     }
 
@@ -239,7 +277,12 @@ impl FrameCover {
     /// until a new cover is built. A change of the hold's effective switch,
     /// or of the style or the colour while either side has `mask_hold`,
     /// forgets the kept frame, so no stand is ever made on a frame drawn
-    /// with other settings.
+    /// with other settings; so does a change of the background effect,
+    /// whatever the hold. An effect given to a cover built without one
+    /// makes it refuse every frame (`Retry`) until a new cover is built:
+    /// the effect's buffers are made only at construction, and the app
+    /// rebuilds the cover on a change of effect, so this never draws the
+    /// camera picture without them.
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings.colour != self.settings.colour {
             artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);
@@ -260,18 +303,20 @@ impl FrameCover {
         self.settings = settings;
     }
 
-    /// Whether `settings` change the look of a frame kept under the hold:
-    /// its effective switch, or, while either side has `mask_hold`, the
-    /// style or the colour (the fill and the mask's tint). `mosaic` and
-    /// `emoji` draw nothing under the health-mask style, and
+    /// Whether `settings` change the look of a kept frame: the background
+    /// effect; the hold's effective switch; or, while either side has
+    /// `mask_hold`, the style or the colour (the fill and the mask's tint).
+    /// `mosaic` and `emoji` draw nothing under the health-mask style, and
     /// `keep_covered` draws nothing at all. With `mask_hold` off on both
-    /// sides only the switch could change, and it cannot, so the freeze
-    /// keeps today's behaviour: its kept frame survives a new colour.
+    /// sides the style and the colour do not count, so the freeze's kept
+    /// frame survives a new colour.
     fn looks_changed(&self, settings: RenderSettings) -> bool {
         let old = self.settings;
         let under_hold = settings.mask_hold || old.mask_hold;
         let drawn_differently = settings.style != old.style || settings.colour != old.colour;
-        hold_switch(settings) != hold_switch(old) || (under_hold && drawn_differently)
+        hold_switch(settings) != hold_switch(old)
+            || (under_hold && drawn_differently)
+            || settings.background != old.background
     }
 
     /// Whether the hold may stand: the effective switch, and a buffer made
@@ -283,6 +328,9 @@ impl FrameCover {
     /// Draws the plan, or stands; returns whether it stood.
     fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<bool, StageError> {
         let frame = input.frame();
+        if self.settings.background != BackgroundEffect::None && self.background.is_none() {
+            return Err(RETRY);
+        }
         let drawn = match input.policy() {
             // Nothing to draw over the copy would pass the camera picture
             // through; `compose` refuses this plan too (`NoRegions`).
@@ -290,12 +338,14 @@ impl FrameCover {
                 Err(RETRY)
             }
             PolicyOutput::Covered | PolicyOutput::Holding => return self.draw_covering(input, out),
-            PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => self.blur.draw(&frame, out),
+            PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => {
+                self.draw_lost_blur(input, out)
+            }
             PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(choice)) => {
                 self.draw_whole_frame(choice, out)
             }
             PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs) | PolicyOutput::NoPerson => {
-                copy_picture(&frame, out)
+                self.draw_through(&frame, input, out)
             }
             PolicyOutput::FaceNotFound(FaceLostSetting::Freeze) => self.draw_freeze(input, out),
             // `compose` never calls a cover for it.
@@ -317,9 +367,49 @@ impl FrameCover {
             input.stood();
             return Ok(true);
         }
-        if !hold_switch(self.settings) {
-            self.draw_regions(input, out, &Masks::NONE, false)?;
+        if self.settings.background == BackgroundEffect::None {
+            self.draw_live(&input.frame(), input, out)?;
             return Ok(false);
+        }
+        // Taken out so that its composite and `self`'s other buffers can be
+        // used together; put back on every return, an `Err` included.
+        let mut background = self.background.take().ok_or(RETRY)?;
+        let drawn = self.draw_over_composite(&mut background, input, out);
+        self.background = Some(background);
+        drawn.map(|()| false)
+    }
+
+    /// A live `Covered` or `Holding` frame with the background effect
+    /// (ADR-0028): the covers over the composite, or over the whole strong
+    /// blur when 흐림 has no matte; 이미지 with no matte draws the picture
+    /// alone and no cover, so the frame holds no camera pixel.
+    fn draw_over_composite(
+        &mut self,
+        background: &mut Composite,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        let frame = input.frame();
+        let matte = composite::checked(input.matte())?;
+        let backdrop = backdrop(self.settings, &self.artwork).ok_or(RETRY)?;
+        let layers = (Person::Camera, backdrop);
+        if matte.is_none() && !matches!(backdrop, Backdrop::Blur) {
+            return background.draw(layers, &frame, None, &mut self.blur, out);
+        }
+        let source = background.source(layers, &frame, matte, &mut self.blur)?;
+        self.draw_live(&source, input, out)
+    }
+
+    /// The plan drawn live over `source`, the camera picture or its
+    /// composite: every region, with the hold's masks when it is on.
+    fn draw_live(
+        &mut self,
+        source: &Frame<'_>,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        if !hold_switch(self.settings) {
+            return self.draw_regions(source, input, out, &Masks::NONE, false);
         }
         // Taken out for the draw, so that the prepared masks (borrowing its
         // slots) and `self`'s other buffers can be used together; put back
@@ -328,12 +418,54 @@ impl FrameCover {
         // region is blurred, which is safe (and the app rebuilds a cover
         // after a panic).
         let mut drawing = self.masks.take();
-        let drawn = self.draw_held(drawing.as_mut(), input, out);
+        let drawn = self.draw_held(drawing.as_mut(), source, input, out);
         self.masks = drawing;
         if drawn? {
             input.blurred_instead_of_mask();
         }
-        Ok(false)
+        Ok(())
+    }
+
+    /// `FaceNotFound(StrongBlur)`: the whole frame strongly blurred; under
+    /// 이미지 the blurred camera picture over the picture by the matte, or
+    /// the picture alone with no matte (ADR-0028, item 6). Only blurred
+    /// camera pixels are written.
+    fn draw_lost_blur(
+        &mut self,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        let frame = input.frame();
+        if self.settings.background != BackgroundEffect::None {
+            // Refused in every state the effect draws, this one included,
+            // though 흐림 here composites nothing (ADR-0028, item 6).
+            composite::checked(input.matte())?;
+        }
+        match backdrop(self.settings, &self.artwork) {
+            None | Some(Backdrop::Blur) => self.blur.draw(&frame, out),
+            Some(backdrop) => {
+                let background = self.background.as_mut().ok_or(RETRY)?;
+                let layers = (Person::Blurred, backdrop);
+                background.draw(layers, &frame, input.matte(), &mut self.blur, out)
+            }
+        }
+    }
+
+    /// `NoPerson` and `FaceNotFound(ShowAsIs)`: the camera picture, or with
+    /// the background effect the person over the background by the matte,
+    /// or the background alone with no matte.
+    fn draw_through(
+        &mut self,
+        frame: &Frame<'_>,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        let Some(backdrop) = backdrop(self.settings, &self.artwork) else {
+            return copy_picture(frame, out);
+        };
+        let background = self.background.as_mut().ok_or(RETRY)?;
+        let layers = (Person::Camera, backdrop);
+        background.draw(layers, frame, input.matte(), &mut self.blur, out)
     }
 
     /// The hold's live draw: masks prepared, then the picture, the blurs
@@ -343,11 +475,12 @@ impl FrameCover {
     fn draw_held(
         &mut self,
         drawing: Option<&mut MaskDrawing>,
+        source: &Frame<'_>,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
     ) -> Result<bool, StageError> {
         let Some(drawing) = drawing else {
-            self.draw_regions(input, out, &Masks::NONE, true)?;
+            self.draw_regions(source, input, out, &Masks::NONE, true)?;
             return Ok(Masks::NONE.blurs_a_mask_region(input.regions()));
         };
         // Derived from the settings at every draw, so a colour given to
@@ -356,25 +489,26 @@ impl FrameCover {
         let colour = mask_colour(self.settings.colour);
         let (mut masks, strip) = drawing.prepare(input, self.size);
         loop {
-            self.draw_regions(input, out, &masks, true)?;
+            self.draw_regions(source, input, out, &masks, true)?;
             if !masks.draw(colour, strip, out)? {
                 return Ok(masks.blurs_a_mask_region(input.regions()));
             }
         }
     }
 
-    /// The camera picture, then every region that is not drawn as a mask:
-    /// with the hold's switch (`by_choice`) a `Blur` or `Mask` region as its
-    /// blur, else the style's own cover.
+    /// `source` (the camera picture, or its composite), then every region
+    /// that is not drawn as a mask: with the hold's switch (`by_choice`) a
+    /// `Blur` or `Mask` region as its blur, else the style's own cover.
+    /// Region blurs and mosaics sample `source` only (ADR-0028, item 6).
     fn draw_regions(
         &mut self,
+        source: &Frame<'_>,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
         masks: &Masks<'_>,
         by_choice: bool,
     ) -> Result<(), StageError> {
-        let frame = input.frame();
-        copy_picture(&frame, out)?;
+        copy_picture(source, out)?;
         for (index, region) in input.regions().iter().enumerate() {
             let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
             match (by_choice, region.draw()) {
@@ -382,13 +516,13 @@ impl FrameCover {
                 (true, RegionDraw::Blur | RegionDraw::Mask(_)) => {
                     let rect = region.rect();
                     let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
-                    self.region_blur.draw(&frame, out, span, longer)?;
+                    self.region_blur.draw(source, out, span, longer)?;
                 }
                 // `AsStyle` with the switch: only a plan of `update` reaching
                 // this cover around a settings change; the style's own cover.
                 _ => {
-                    self.draw_region(&frame, out, span)?;
-                    self.draw_artwork(region, frame.time(), out);
+                    self.draw_region(source, out, span)?;
+                    self.draw_artwork(source, region, span, out)?;
                 }
             }
         }
@@ -453,6 +587,15 @@ impl FrameCover {
     /// when the freeze's setting asks for it.
     fn keep(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) {
         let policy = input.policy();
+        let live = matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding);
+        let without_matte =
+            self.settings.background != BackgroundEffect::None && input.matte().is_none();
+        if live && without_matte {
+            // Never kept, and no stand reaches back past it to an older
+            // kept frame (ADR-0028, item 6).
+            self.drew_live_for_a_stand = true;
+            return;
+        }
         let all_detected = policy == PolicyOutput::Covered
             && input.regions().iter().all(|r| r.landmarks().is_some());
         let hold = self.may_stand();
@@ -485,7 +628,10 @@ impl FrameCover {
     ) -> Result<(), StageError> {
         let colour = self.settings.colour.pixel();
         match self.settings.style {
-            CoverStyle::WholeFace | CoverStyle::Mask | CoverStyle::Emoji => fill(out, span, colour),
+            CoverStyle::Mask => fill(out, span, colour),
+            // The emoji alone covers (ADR-0015, amended 2026-12-11): `out`
+            // keeps the picture `draw_regions` copied.
+            CoverStyle::Emoji => Ok(()),
             CoverStyle::Mosaic => {
                 let blocks = self.settings.mosaic.blocks_across();
                 match mosaic::block_side(span, blocks) {
@@ -498,16 +644,36 @@ impl FrameCover {
         }
     }
 
-    /// Draws the artwork of 마스크 or 이모지 over `region`'s fill; nothing for
-    /// the other styles. Cannot fail: the fill is already drawn.
-    fn draw_artwork(&mut self, region: &CoverRegion, time: CaptureTime, out: &mut FrameMut<'_>) {
+    /// Draws the artwork of 마스크 over `region`'s fill, or the emoji of
+    /// 이모지 alone over the picture `draw_regions` copied from `frame`, its
+    /// source (the camera picture, or its composite); nothing for the other
+    /// styles. An emoji that cannot be drawn at all (a square under two
+    /// pixels a side, a placement that is not finite, or one that misses
+    /// the frame; none comes from the detector's regions today) leaves the
+    /// region blurred instead, so a region is never left with no cover; that
+    /// blur reads `frame` and, drawn in region order, can paint over an
+    /// earlier region's emoji where the two overlap. `Err` only from that
+    /// blur.
+    fn draw_artwork(
+        &mut self,
+        frame: &Frame<'_>,
+        region: &CoverRegion,
+        span: Span,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
         let picture = match self.settings.style {
             CoverStyle::Mask => Picture::new(self.artwork.mask.side() as usize, &self.tinted_mask),
             CoverStyle::Emoji => self.artwork.emoji[self.settings.emoji.index()].picture(),
-            CoverStyle::WholeFace | CoverStyle::Mosaic => return,
+            CoverStyle::Mosaic => return Ok(()),
         };
-        let at = self.slots.place(region, time);
-        artwork::draw(out, picture, at);
+        let at = self.slots.place(region, frame.time());
+        let drew = artwork::draw(out, picture, at);
+        if !drew && self.settings.style == CoverStyle::Emoji {
+            let rect = region.rect();
+            let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
+            self.region_blur.draw(frame, out, span, longer)?;
+        }
+        Ok(())
     }
 
     /// Zeroes every byte of the plane that is not a pixel: row padding where
@@ -573,6 +739,20 @@ impl Cover for FrameCover {
         if let Some(drawing) = self.masks.as_mut() {
             drawing.forget();
         }
+    }
+}
+
+/// What the background effect of `settings` draws behind the person (the
+/// picture, or the solid cover colour when the cover has none); `None`
+/// under 그대로.
+fn backdrop(settings: RenderSettings, artwork: &CoverArtwork) -> Option<Backdrop<'_>> {
+    match settings.background {
+        BackgroundEffect::None => None,
+        BackgroundEffect::Blur => Some(Backdrop::Blur),
+        BackgroundEffect::Picture => Some(match &artwork.whole_frame {
+            Some(picture) => Backdrop::Picture(picture.bgra()),
+            None => Backdrop::Solid(settings.colour.pixel()),
+        }),
     }
 }
 
@@ -660,6 +840,7 @@ mod tests {
     use crate::artwork::Artwork;
     use crate::mask_draw::MaskSlot;
     use crate::settings::{Bgr, EmojiChoice, MosaicSize};
+    use garim_core::CaptureTime;
     use std::sync::Arc;
 
     fn settings(keep_covered: bool) -> RenderSettings {
@@ -668,7 +849,7 @@ mod tests {
 
     fn settings_with(keep_covered: bool, mask_hold: bool) -> RenderSettings {
         RenderSettings {
-            style: CoverStyle::WholeFace,
+            style: CoverStyle::Mosaic,
             colour: Bgr {
                 blue: 1,
                 green: 2,
@@ -678,6 +859,7 @@ mod tests {
             emoji: EmojiChoice::default(),
             keep_covered,
             mask_hold,
+            background: crate::BackgroundEffect::None,
         }
     }
 

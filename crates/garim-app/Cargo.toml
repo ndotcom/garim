@@ -53,11 +53,18 @@ tray-icon = { workspace = true, features = ["ksni"] }
 # On Windows also the one registry read for the tray glyph's colour
 # (`SystemUsesLightTheme`, rust.md's `unsafe` exceptions).
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit.workspace = true
+# Also the window's animation switch (`platform::macos::window_animation`).
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSWindow", "NSResponder"] }
 objc2-foundation.workspace = true
 # The autorelease pool around a loop thread's class read
 # (`platform::macos::current_thread_class`).
 objc2.workspace = true
+# The completion handler of the call that starts a successor
+# (`platform::macos::launch_new_instance`).
+block2.workspace = true
+# winit's macOS option that keeps a successor's window behind
+# (`platform::macos::event_loop_hook`); the same crate eframe builds on.
+winit.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

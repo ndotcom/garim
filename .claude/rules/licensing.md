@@ -28,10 +28,11 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   origin URL, commit, license, what was taken.
 
 ## Model weights (`models/`)
-- Bundled in phases 0 to 2: YuNet only (MIT model / Apache-2.0 zoo;
-  ADR-0006). Planned for phase 4, each added under the rule below:
-  MediaPipe assets (Face Landmarker, BlazePose, Selfie Segmenter;
-  Apache-2.0, with NOTICE where upstream has one) and RVM (GPL-3.0 code
+- Bundled: YuNet (MIT model / Apache-2.0 zoo; ADR-0006), the Face
+  Landmarker (ADR-0024) and the Selfie Segmenter's landscape file
+  (Garim's own conversion, ADR-0028). Planned for phase 4, each added
+  under the rule below: MediaPipe assets (BlazePose; Apache-2.0, with
+  NOTICE where upstream has one) and RVM (GPL-3.0 code
   and weights; selected at runtime only when a GPU execution provider
   exists, CPU uses Selfie Segmenter); MediaPipe's canonical face model is
   not a model under `models/`: what the product needs of it is Rust
@@ -42,8 +43,8 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
   GPL-3.0-or-later. YuNet was trained on WIDER FACE (CC BY-NC-ND); that
   risk is recorded in ADR-0006 and in its `MODEL_CARD.md`. A
-  "MediaPipe-only" build without YuNet and RVM is deferred and decided
-  again with the first MediaPipe asset bundled.
+  "MediaPipe-only" build without YuNet and RVM is not planned; one would
+  need an ADR of its own.
 - Canonical data from an Apache-2.0 MediaPipe asset that the product
   needs as constants is kept in Rust source with the upstream header and
   a change line, as `crates/garim-vision/src/pose/canonical.rs`
@@ -55,7 +56,10 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   (AGPL-3.0; GPLv3 §13 would attach AGPL terms, prefer pure-GPL weights such
   as deepcam-cn/yolov5-face), CrowdHuman-trained heads (non-commercial),
   RMBG-2.0 (CC BY-NC), MatAnyone (S-Lab non-commercial), the Google Meet
-  segmentation model (no redistribution licence), DECA/FLAME (non-commercial),
+  segmentation models under Google's Terms of Service (any file taken
+  from Meet's web bundle, such as `segm_full_v679`, `segm_lite_v681` and
+  `segm_lite_v509`; no redistribution licence; ADR-0028), DECA/FLAME
+  (non-commercial),
   anything with no license file.
 - A session may download weights and add them under `models/` when all of
   these hold: an accepted ADR names the model; its licence is one this file

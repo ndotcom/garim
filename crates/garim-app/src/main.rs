@@ -54,6 +54,8 @@ fn main() -> ExitCode {
     // the program starts again from the top with a corrected environment,
     // so nothing that must happen once per start may come before it.
     let environment = garim_app::platform::settle_start_environment();
+    // The lock step is inside `run`; nothing before it may touch AppKit or
+    // Launch Services (see `take_instance_lock`).
     garim_app::start::run(
         std::env::args_os().skip(1),
         cfg!(debug_assertions),
@@ -77,6 +79,12 @@ fn main() -> ExitCode {
 /// (`instance`); when the running Garim keeps it, the start ends
 /// there. Called only by a window start or a start by a camera reader,
 /// after the Linux restart, so the first process image never holds it.
+///
+/// Nothing before this step may touch AppKit or Launch Services: macOS
+/// counts a started Garim as launched only at a step after this one, so a
+/// Garim that restarts itself hears that its successor started only once
+/// the successor has tried the lock, and then reads whether a successor
+/// lives from the lock being held (a source-order test in this file).
 fn take_instance_lock(
     start: Start,
 ) -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
@@ -104,10 +112,20 @@ fn take_instance_lock(
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
+    lock: garim_app::instance::SharedLock,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
+    // Read here, after the lock step: nothing before it may touch AppKit
+    // or Launch Services (see `take_instance_lock`).
+    let marker = garim_app::platform::restart_marker();
+    if marker.successor {
+        tracing::info!(
+            front = marker.activate,
+            "started by a Garim that restarted itself"
+        );
+    }
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -120,21 +138,32 @@ fn open_window(
         .map_or(settings::Guide::Pending, settings::load_guide);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
+    // Asked of the paths before the source takes them: whether the window
+    // may offer the background effects.
+    let has_segmenter = garim_app::install::has_segmenter(paths.as_ref());
+    // Decoded once, here, with the stored background picture; the source
+    // shares it with every cover it builds.
+    let artwork = garim_app::artwork::load_with(user.background_picture);
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths).with_reader_demand(
+    let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
         garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
     );
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
         whole_frame_picture: source.has_whole_frame_picture(),
+        has_segmenter,
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
         // Decodes the compiled-in keys and nothing else: no client, no
         // connection; About draws the row when the keys decode (ADR-0026).
         updates: garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),
+        // The window releases and retakes the lock through it when Garim
+        // restarts itself.
+        restart: garim_app::window::RestartSeam::of(lock, marker),
+        event_loop_hook: garim_app::platform::event_loop_hook(marker),
         source: Box::new(source),
         user,
         camera,
@@ -338,6 +367,62 @@ mod tests {
         }
     }
 
+    /// The window is given the lock it releases and retakes when Garim
+    /// restarts itself, in its parts, through the restart seam; the marker
+    /// and the event-loop hook are read inside `open_window`, after the
+    /// lock step. Nothing else in the build would notice a lock bound and
+    /// dropped instead.
+    #[test]
+    fn the_window_is_given_the_lock_through_the_restart_seam() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for expected in [
+                "lock:garim_app::instance::SharedLock,",
+                "letmarker=garim_app::platform::restart_marker();",
+                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
+            ] {
+                assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
+            }
+            let read = body.find("letmarker=").unwrap();
+            let given = body
+                .find("restart:garim_app::window::RestartSeam::of(")
+                .unwrap();
+            assert!(read < given, "{ending:?}");
+            assert_eq!(file.matches("restart_marker()").count(), 1, "{ending:?}");
+            assert_eq!(file.matches("event_loop_hook(").count(), 1, "{ending:?}");
+        }
+    }
+
+    /// A Garim started by one that restarted itself says so in one INFO
+    /// line, with whether it was asked to take the front, right after
+    /// `open_window` reads the marker (after the lock step), and nowhere
+    /// else.
+    #[test]
+    fn a_restarted_garim_says_so_once_after_reading_the_marker() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let line = concat!(
+                "ifmarker.successor{tracing::info!(front=marker.activate,",
+                "\"startedbyaGarimthatrestarteditself\");}"
+            );
+            assert_eq!(file.matches(line).count(), 1, "{ending:?}");
+            assert_eq!(file.matches("restarteditself\"").count(), 1, "{ending:?}");
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            let read = body.find("letmarker=garim_app::platform::restart_marker();");
+            let said = body.find(line);
+            assert!(
+                read.is_some() && said.is_some() && read < said,
+                "{ending:?}"
+            );
+        }
+    }
+
     /// `text` with every line ending made `ending`, whatever the checkout
     /// gave it (LF, or CRLF on a Windows checkout).
     fn with_ending(text: &str, ending: &str) -> String {
@@ -430,6 +515,107 @@ mod tests {
                 .count();
             assert_eq!(asks, 1, "the ask outside `take_instance_lock`");
         }
+    }
+
+    /// Why nothing new may come before the lock step.
+    const BEFORE_THE_LOCK: &str = "nothing before the one-instance lock step may touch AppKit or \
+        Launch Services: macOS counts a started Garim as launched only at a step after the lock \
+        step, and a Garim that restarts itself tells a living successor by the lock being held";
+
+    /// The non-comment lines of main.rs outside tests, trimmed, from the
+    /// line that starts with `first` up to (not including) the first line
+    /// after it that contains `end`; LF-normalised, read by lines.
+    fn lines_before(first: &str, end: &str) -> Vec<String> {
+        let text = include_str!("main.rs").replace("\r\n", "\n");
+        let product: Vec<&str> = text
+            .lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect();
+        let Some(start) = product.iter().position(|l| l.starts_with(first)) else {
+            panic!("main.rs has no line starting with `{first}`");
+        };
+        let Some(length) = product[start + 1..].iter().position(|l| l.contains(end)) else {
+            panic!("no `{end}` after `{first}`");
+        };
+        product[start..=start + length]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every line in `lines` is one of `allowed`.
+    fn assert_only(lines: &[String], allowed: &[&str], place: &str) {
+        for line in lines {
+            assert!(
+                allowed.contains(&line.as_str()),
+                "`{line}` in {place}: {BEFORE_THE_LOCK}"
+            );
+        }
+    }
+
+    /// `main` up to its call of `start::run` (inside which the lock step
+    /// is taken) holds only the statements it holds today.
+    #[test]
+    fn main_does_only_its_known_steps_before_the_lock_step() {
+        let lines = lines_before("fn main()", "garim_app::start::run(");
+        let allowed = [
+            "fn main() -> ExitCode {",
+            "unsafe {",
+            "std::env::set_var(\"ORT_DISABLE_TELEMETRY\", \"1\");",
+            "std::env::set_var(\"ORT_RUNNING_UNIT_TESTS\", \"1\");",
+            "}",
+            "let hardened = garim_app::harden::harden();",
+            "if garim_app::start::parse(std::env::args_os().skip(1), false)",
+            "!= Ok(garim_app::start::Mode::ByCamera)",
+            "{",
+            "garim_app::platform::attach_parent_console();",
+            "garim_app::start::logging();",
+            "garim_app::start::report(&hardened);",
+            "let environment = garim_app::platform::settle_start_environment();",
+        ];
+        assert_only(&lines, &allowed, "`main` before the lock step");
+    }
+
+    /// `take_instance_lock` up to `instance::acquire(` holds only the
+    /// feed check, the ask of a window start, and the settings path.
+    #[test]
+    fn the_lock_step_does_only_its_known_steps_before_the_lock() {
+        let lines = lines_before("fn take_instance_lock(", "instance::acquire(");
+        let allowed = [
+            "fn take_instance_lock(",
+            "start: Start,",
+            ") -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {",
+            "if !garim_vcam::may_feed() {",
+            "return Err(garim_app::instance::Refusal::BelowMedium);",
+            "}",
+            "if start == Start::Window {",
+            "garim_app::platform::ask_running_instance_to_show();",
+            "use garim_app::instance;",
+            "let settings = garim_app::settings::default_path();",
+            "let dir = settings.as_deref().and_then(std::path::Path::parent);",
+        ];
+        assert_only(&lines, &allowed, "`take_instance_lock` before the lock");
+    }
+
+    /// eframe's winit and the direct line `garim-app` names for its macOS
+    /// event-loop option must stay one crate: two would give the option to
+    /// an event loop eframe never builds.
+    #[test]
+    fn the_lock_holds_one_winit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let entries = text
+            .lines()
+            .filter(|line| *line == "name = \"winit\"")
+            .count();
+        assert_eq!(
+            entries, 1,
+            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct line must stay one crate"
+        );
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
@@ -924,12 +1110,16 @@ mod tests {
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
+        // `Raised` again, on the matte thread.
+        ("pipeline/matte.rs", "?raised", 1),
         // `garim_core::StageError`: `Stage` (fieldless, or a fieldless
         // `CaptureErrorKind`) and `Recovery` (fieldless).
         ("keeper.rs", "?error", 1),
         ("pipeline/output.rs", "?error", 1),
         // `InferenceState`: fieldless, or a `StageError`.
         ("pipeline/status.rs", "inference=?after.inference", 1),
+        // `BackgroundState`: fieldless.
+        ("pipeline/status.rs", "background=?after.background", 1),
         // `Option<CaptureErrorKind>`: fieldless.
         ("pipeline/status.rs", "standing=?after.capture_standing", 1),
         // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` and
@@ -1218,21 +1408,10 @@ mod tests {
     fn the_source_is_given_the_systems_reader_demand() {
         let call = concat!(".with_reader", "_demand(");
         let path_call = concat!("::with_reader", "_demand(");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut pending: Vec<_> = ["src", "examples", "benches"]
-            .iter()
-            .map(|dir| root.join(dir))
-            .collect();
         let (mut count, mut path_count) = (0, 0);
-        while let Some(path) = pending.pop() {
-            if path.is_dir() {
-                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
-            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
-            {
-                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
-                count += text.matches(call).count();
-                path_count += text.matches(path_call).count();
-            }
+        for (_, text) in compact_sources_outside_tests(&["src", "examples", "benches"]) {
+            count += text.matches(call).count();
+            path_count += text.matches(path_call).count();
         }
         assert_eq!(count, 1, "{call} outside tests");
         assert_eq!(path_count, 0, "{path_call} outside tests");
@@ -1240,13 +1419,129 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
         let expected = concat!(
-            "letsource=garim_app::source::RealSource::new(paths)",
+            "letsource=garim_app::source::RealSource::new(paths,artwork)",
             ".with_reader",
             "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
         );
         // rustfmt adds a trailing comma when it wraps the argument.
         let body = file[start..end].replace(",)", ")");
         assert!(body.contains(expected), "{body}");
+        // Whether the background model is usable is asked of the same
+        // paths before the source takes them, and handed to the window.
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let start = file.find("fnopen_window(").unwrap();
+            let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+            let body = &file[start..end];
+            let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
+            let asked = body.find(asked);
+            let built = body.find("letsource=garim_app::source::RealSource::new(paths,artwork)");
+            assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
+            // The settings are read before the artwork is decoded with the
+            // stored picture, and the artwork before the source that is
+            // handed it.
+            let read = body.find("letuser=");
+            let decoded =
+                body.find("letartwork=garim_app::artwork::load_with(user.background_picture);");
+            assert!(read.is_some() && read < decoded, "{ending:?}: {body}");
+            assert!(decoded.is_some() && decoded < built, "{ending:?}: {body}");
+            let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
+            assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
+        }
+    }
+
+    /// Every `.rs` file under the crate's directories `dirs` other than a
+    /// `tests.rs`, as its path and its text through
+    /// [`compact_outside_tests`] (cut at its first `#[cfg(test)]`).
+    fn compact_sources_outside_tests(dirs: &[&str]) -> Vec<(std::path::PathBuf, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending: Vec<_> = dirs.iter().map(|dir| root.join(dir)).collect();
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
+            {
+                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
+                files.push((path, text));
+            }
+        }
+        files
+    }
+
+    /// The bundled cover pictures are decoded in one place, `open_window`
+    /// (that it is before the source is made is pinned by
+    /// `the_source_is_given_the_systems_reader_demand`). Counted are calls,
+    /// in the text [`compact_sources_outside_tests`] gives, of every file
+    /// but `src/artwork.rs` (which holds the definitions and `load`'s call
+    /// of `load_with`): `load_with(` occurs once in `src`, `examples` and
+    /// `benches`, inside `open_window`, and the name `load_with` never
+    /// occurs there without a `(` right after it, so an import under another
+    /// name or a reference to the function fails; and no file under `src`
+    /// calls the artwork module's `load()`, by its path (`artwork::load(`)
+    /// or, where the file imports it, by its bare name. The examples may
+    /// call `artwork::load()`. What remains: `load` imported under another
+    /// name and called by it, or passed as a reference, is not seen. The
+    /// names are assembled with `concat!` so this test's own text does not
+    /// count.
+    #[test]
+    fn the_artwork_is_decoded_in_one_place() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let definitions = root.join("src").join("artwork.rs");
+        let decode = concat!("load", "_with(");
+        let path_load = concat!("artwork::", "load(");
+        let mut decodes = 0;
+        for (path, text) in compact_sources_outside_tests(&["src", "examples", "benches"]) {
+            if path == definitions {
+                continue;
+            }
+            decodes += text.matches(decode).count();
+            let name = concat!("load", "_with");
+            let not_called = text
+                .match_indices(name)
+                .filter(|&(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at + name.len()..].chars().next();
+                    !before.is_some_and(is_identifier)
+                        && !after.is_some_and(is_identifier)
+                        && after != Some('(')
+                })
+                .count();
+            assert_eq!(not_called, 0, "{name} not called: {}", path.display());
+            if path.starts_with(root.join("src")) {
+                assert_eq!(text.matches(path_load).count(), 0, "{}", path.display());
+                if imports_artworks_load(&text) {
+                    let bare = text
+                        .match_indices(concat!("load", "()"))
+                        .filter(|&(at, _)| {
+                            !text[..at].chars().next_back().is_some_and(is_identifier)
+                        })
+                        .count();
+                    assert_eq!(bare, 0, "{}", path.display());
+                }
+            }
+        }
+        assert_eq!(decodes, 1, "{decode} outside tests");
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fnopen_window(").unwrap();
+        let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+        assert_eq!(file[start..end].matches(decode).count(), 1);
+    }
+
+    /// Whether a compact source (no whitespace) imports `load` from the
+    /// artwork module: `…artwork::load;`, or `load` (or `load as …`) in an
+    /// `…artwork::{…}` group.
+    fn imports_artworks_load(text: &str) -> bool {
+        if text.contains(concat!("artwork::", "load;")) {
+            return true;
+        }
+        text.match_indices("artwork::{").any(|(at, open)| {
+            let group = &text[at + open.len()..];
+            let group = &group[..group.find('}').unwrap_or(group.len())];
+            group
+                .split(',')
+                .any(|item| item == "load" || item.starts_with("loadas"))
+        })
     }
 
     /// [`occurrences_in`] for the crate's `src` directory.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Golden images: one per style under `Covered`, 마스크 and 이모지 also
-//! turned by the eye line, `Holding` for the mosaic and the emoji, the
+//! Golden images: the renderer's plain fill and one per style under
+//! `Covered`, 마스크 and 이모지 also
+//! turned by a usable eye line, `Holding` for the mosaic and the emoji, the
 //! strong blur, the whole-frame cover (solid, and with a picture) and the
 //! freeze, at 160x90 on the generated
 //! pattern with the synthetic artwork of `common.rs`
@@ -106,13 +107,14 @@ fn artwork_golden(
     assert_golden(name, &out);
 }
 
+/// The renderer's plain `fill` over `FACES`: 마스크 with transparent artwork
+/// and the hold off, a renderer-level input no product setting produces.
 #[test]
-fn golden_whole_face() {
-    golden(
-        "covered_whole_face",
-        CoverStyle::WholeFace,
-        PolicyOutput::Covered,
-    );
+fn golden_fill() {
+    let camera = pattern(size(160, 90));
+    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), clear_artwork());
+    let out = draw(&mut cover, &camera, PolicyOutput::Covered, &FACES);
+    assert_golden("covered_fill", &out);
 }
 
 #[test]
@@ -222,13 +224,13 @@ fn golden_whole_frame_image() {
     assert_golden("whole_frame_image", &out);
 }
 
-/// 마지막 화면에서 멈추기: 얼굴 전체 drawn over `FACES`, both detected, then
+/// 마지막 화면에서 멈추기: 모자이크 drawn over `FACES`, both detected, then
 /// the freeze drawn 1 s later on a uniform camera picture: the golden is
 /// the kept frame.
 #[test]
 fn golden_freeze() {
     let camera = pattern(size(160, 90));
-    let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
     let covered = fake_plan(
         frame(&camera).stamp(),
         PolicyOutput::Covered,
@@ -285,4 +287,52 @@ fn golden_blur_then_mask_overlap() {
         crate::hold::detected_as(rect(70, 30, 60, 50), 2, crate::hold::MASK),
     ];
     hold_golden("blur_then_mask_overlap", &regions);
+}
+
+/// 배경 (ADR-0028) over the soft-edged synthetic matte
+/// (`hooks::soft_edge_matte`), `FACES` covered by 모자이크 over the
+/// composite: 흐림 the person over the camera's strong blur, 이미지 over a
+/// synthetic picture.
+fn background_golden(name: &str, effect: garim_render::BackgroundEffect) {
+    let picture = cover_picture(240, 100, |x, y| {
+        [x as u8, (2 * y) as u8, (x + y) as u8 ^ 0x5A, 0xFF]
+    });
+    let camera = pattern(size(160, 90));
+    let artwork = artwork_with_picture(&picture, camera.size());
+    let settings = garim_render::RenderSettings {
+        background: effect,
+        ..settings(CoverStyle::Mosaic)
+    };
+    let mut cover = cover_with(camera.size(), settings, artwork);
+    let input = frame(&camera);
+    let mut matte = garim_render::hooks::soft_edge_matte();
+    matte.commit(input.stamp());
+    let regions: Vec<CoverRegion> = FACES.iter().copied().map(region).collect();
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &regions);
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    garim_core::test_support::run_cover_with_matte(
+        &mut cover,
+        input,
+        &plan,
+        Some(&matte),
+        out.frame_mut(),
+    )
+    .unwrap();
+    assert_golden(name, &out);
+}
+
+#[test]
+fn golden_background_blur() {
+    background_golden(
+        "background_blur_soft_edge_160x90",
+        garim_render::BackgroundEffect::Blur,
+    );
+}
+
+#[test]
+fn golden_background_image() {
+    background_golden(
+        "background_image_soft_edge_160x90",
+        garim_render::BackgroundEffect::Picture,
+    );
 }

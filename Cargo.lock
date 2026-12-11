@@ -1504,6 +1504,7 @@ dependencies = [
 name = "garim-app"
 version = "0.0.0"
 dependencies = [
+ "block2 0.6.2",
  "criterion",
  "dirs",
  "eframe",
@@ -1532,6 +1533,7 @@ dependencies = [
  "unic-langid",
  "ureq",
  "windows-sys 0.61.2",
+ "winit",
  "zbus",
  "zune-jpeg",
 ]

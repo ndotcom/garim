@@ -1,10 +1,13 @@
 # Release skeleton: tag v* -> check that the tag is the workspace's version
 # -> build the Linux archives, the Windows setup programs and the unsigned
-# macOS image, sign the update manifest -> make a draft GitHub Release that
-# holds the signed update manifest alone.
+# macOS image -> make a draft GitHub Release with generated notes and no
+# file.
 # The macOS disk image is signed, notarised and attached to that draft
 # afterwards, on the maintainer's Mac, from this run's unsigned image and
-# licence page (ADR-0003, platform/macos/README.md "Release"). The Linux
+# licence page (ADR-0003, platform/macos/README.md "Release"), together
+# with the update file (a zip of the app) and both checksum files; the
+# update manifest is then signed and attached by the hand-started workflow
+# sign-update.yml (ADR-0029, section 4). The Linux
 # archives and the Windows setup programs are built on every run as
 # checks and uploaded as workflow artifacts; they are not attached to the
 # draft. A manual run builds and uploads artifacts and never publishes.
@@ -15,8 +18,9 @@
 # docs/adr/0003-direct-distribution.md and reports/*.md §6. Revisit if that changes.
 #
 # What this workflow reads beyond its own token:
-#   - the update key of the environment `release`, in the job `sign` alone
-#     (ADR-0026; a test in garim-core's repo_conventions.rs holds it there)
+#   - nothing for the update key: sign-update.yml's job `sign` alone reads
+#     it (ADR-0029, section 4; a test in garim-core's repo_conventions.rs
+#     holds it there)
 #   - nothing for macOS: it is signed and notarised on the maintainer's Mac
 #   - nothing for Windows: the setup programs are not Authenticode-signed;
 #     if that changes, a signing job of its own downloads the artifact
@@ -284,73 +288,12 @@ jobs:
           path: ${{ runner.temp }}/dmg/*.dmg
           if-no-files-found: error
 
-  # Signs the update manifest (ADR-0026). The only job that names the
-  # environment `release` and its update key. No key: it fails, and nothing
-  # is published (Tauri's bundler fails when a public key is set and the
-  # private key is missing).
-  sign:
-    name: update manifest
-    needs: tag
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment: release
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The file the app compiles in (garim-app's updater): the job verifies
-      # with the same bytes.
-      - name: the update key is in the repository
-        run: |
-          set -euo pipefail
-          test -s crates/garim-app/src/updater/keys/garim-update-1.pub || { echo "::error::no update key in the repository: nothing is signed, nothing is published"; exit 1; }
-      # The archive and its SHA-256 that ADR-0026 pins.
-      - name: minisign 2.0.0
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" \
-            https://github.com/jedisct1/minisign/releases/download/2.0.0/minisign-2.0.0-linux.tar.gz
-          echo "4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/minisign"
-          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign"
-      # released: the UTC day this job signs (as Tauri's and electron-builder's
-      # update files take the run's clock). min_reader: the first version a
-      # reader with keys can be; raised by hand with a format change. The key
-      # file lives only inside this step; the verify reads the file back the
-      # way the app splits it.
-      - name: write, sign and check garim-update.txt
-        env:
-          GARIM_UPDATE_KEY: ${{ secrets.GARIM_UPDATE_KEY }}
-        run: |
-          set -euo pipefail
-          MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign"
-          test -n "$GARIM_UPDATE_KEY" || { echo "::error::the update key's secret is empty"; exit 1; }
-          umask 077
-          key="$RUNNER_TEMP/garim-update.key"
-          trap 'rm -f "$key"' EXIT
-          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
-          scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 > garim-update.toml
-          printf 'untrusted comment: garim\n%s\n' "$GARIM_UPDATE_KEY" > "$key"
-          "$MINISIGN" -S -s "$key" -m garim-update.toml -t "garim-update $version"
-          rm -f "$key"
-          cat garim-update.toml.minisig garim-update.toml > garim-update.txt
-          test "$(wc -c < garim-update.txt)" -le 4096
-          head -n 4 garim-update.txt > check.minisig
-          tail -n +5 garim-update.txt > check.toml
-          cmp check.toml garim-update.toml
-          "$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: update-manifest
-          path: garim-update.txt
-          if-no-files-found: error
-
-  # The draft waits for the signed manifest it attaches and for the macOS
-  # image's build (the platform being released); a red Linux or Windows
-  # check does not hold it back.
+  # The draft waits for the macOS image's build (the platform being
+  # released); a red Linux or Windows check does not hold it back. It holds
+  # no file: the image, the update file and their checksum files are
+  # attached by hand, garim-update.txt by sign-update.yml.
   publish:
-    needs: [sign, macos-dmg]
+    needs: macos-dmg
     # Only a tag's push may create a release; a manual run builds and
     # uploads artifacts and never publishes (a manual run started on a tag
     # ref does not publish either).
@@ -359,19 +302,8 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      # The signed manifest alone: no other artifact of this run reaches the
-      # draft. It carries its own signature, which the app verifies with its
-      # bundled key; the signed disk image is attached later by hand.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: update-manifest
-          path: artifacts
-      # The one file, by its name; a missing file fails the step instead of
-      # making an empty draft (the action's default only warns).
       - name: GitHub Release (draft)
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: artifacts/garim-update.txt

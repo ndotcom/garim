@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{
-    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover, set_mask_pose,
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover, run_cover_with_matte,
+    set_mask_pose,
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
@@ -112,9 +113,12 @@ fn picture() -> CoverPicture {
     CoverPicture::new(1920, 1080, bgra.into()).unwrap()
 }
 
-/// `regions` again, each with a track and eyes tilted by about 20 degrees
-/// (the eye vector (100, 36)), so the artwork is drawn rotated and the
-/// filter slots are looked up.
+/// `regions` again, each with a track and eyes tilted by about 20 degrees,
+/// so the artwork is drawn rotated and the filter slots are looked up. The
+/// eye vector is (100, 36) up to a region 300 wide and grows with wider
+/// ones (a third of the width, same slope): eye points closer than an
+/// eighth of the region's width are not used for the roll, and the
+/// full-frame rows would then draw upright.
 fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
     regions
         .iter()
@@ -125,10 +129,13 @@ fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
                 rect.x + rect.width as i32 / 2,
                 rect.y + rect.height as i32 / 2,
             );
+            let dx = (rect.width as i32 / 3).max(100);
+            let dy = dx * 36 / 100;
+            let (right_x, right_y) = (cx - dx / 2, cy - dy / 2);
             let point = |x, y| LandmarkPoint { x, y };
             let landmarks = FaceLandmarks {
-                right_eye: point(cx - 50, cy - 18),
-                left_eye: point(cx + 50, cy + 18),
+                right_eye: point(right_x, right_y),
+                left_eye: point(right_x + dx, right_y + dy),
                 nose_tip: point(cx, cy),
                 mouth_right: point(cx - 30, cy + 40),
                 mouth_left: point(cx + 30, cy + 40),
@@ -150,10 +157,11 @@ fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
         emoji: EmojiChoice::default(),
         keep_covered,
         mask_hold: false,
+        background: garim_render::BackgroundEffect::None,
     }
 }
 
-/// 마지막 화면에서 멈추기 at 720p with 얼굴 전체: a covered frame of one
+/// 마지막 화면에서 멈추기 at 720p with 모자이크: a covered frame of one
 /// detected face with the frame kept (the copy into the kept frame on
 /// every call), and the freeze sending that kept frame.
 fn freeze(c: &mut Criterion) {
@@ -167,10 +175,10 @@ fn freeze(c: &mut Criterion) {
     let covered = fake_plan(frame.stamp(), PolicyOutput::Covered, &tilted(&one_face()));
     let frozen = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     let freeze = fake_plan(frame.stamp(), frozen, &[]);
-    let keeping = settings(CoverStyle::WholeFace, true);
+    let keeping = settings(CoverStyle::Mosaic, true);
     let mut cover = FrameCover::new(size(), keeping, artwork()).unwrap();
     let mut group = c.benchmark_group("cover");
-    group.bench_function("720p_whole_face_1_face_kept", |b| {
+    group.bench_function("720p_mosaic_1_face_kept", |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &covered, out.frame_mut()).unwrap());
     });
     // Kept here too, so a filtered run that skips the bench above still
@@ -301,19 +309,11 @@ fn bench_in(
 }
 
 fn covers(c: &mut Criterion) {
-    use CoverStyle::{Mosaic, WholeFace};
+    use CoverStyle::Mosaic;
     use FaceLostSetting::WholeFrameCover;
     use PolicyOutput::{Covered, FaceNotFound, NoPerson};
     let blur = FaceNotFound(FaceLostSetting::StrongBlur);
-    bench_one(c, "720p_whole_face_1_face", WholeFace, Covered, &one_face());
     freeze(c);
-    bench_one(
-        c,
-        "720p_whole_face_8_faces",
-        WholeFace,
-        Covered,
-        &eight_faces(),
-    );
     bench_one(c, "720p_mosaic_1_face", Mosaic, Covered, &one_face());
     bench_one(c, "720p_mosaic_8_faces", Mosaic, Covered, &eight_faces());
     let overlapping = sixty_four_overlapping();
@@ -324,12 +324,12 @@ fn covers(c: &mut Criterion) {
         Covered,
         &overlapping,
     );
-    bench_one(c, "720p_strong_blur", WholeFace, blur, &[]);
-    bench_one(c, "720p_pass_through", WholeFace, NoPerson, &[]);
+    bench_one(c, "720p_strong_blur", Mosaic, blur, &[]);
+    bench_one(c, "720p_pass_through", Mosaic, NoPerson, &[]);
     let solid = FaceNotFound(WholeFrameCover(WholeFrameFill::Solid));
     let image = FaceNotFound(WholeFrameCover(WholeFrameFill::Image));
-    bench_one(c, "720p_whole_frame_solid", WholeFace, solid, &[]);
-    bench_one(c, "720p_whole_frame_image", WholeFace, image, &[]);
+    bench_one(c, "720p_whole_frame_solid", Mosaic, solid, &[]);
+    bench_one(c, "720p_whole_frame_image", Mosaic, image, &[]);
     // Off the frame path: once per cover factory, not per frame.
     let picture = picture();
     c.benchmark_group("cover")
@@ -562,5 +562,144 @@ fn mask_cover(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, covers, mask_hold, mask_draw, mask_cover, gate);
+/// The background effect's synthetic mattes (ADR-0028): soft-edged, flat
+/// 128 (every pixel blended), empty and full.
+fn mattes() -> [(&'static str, garim_core::Matte); 4] {
+    use garim_render::hooks::{flat_matte, soft_edge_matte};
+    [
+        ("soft_edge", soft_edge_matte()),
+        ("half", flat_matte(128)),
+        ("empty", flat_matte(0)),
+        ("full", flat_matte(255)),
+    ]
+}
+
+/// `composite/720p_{blur,picture}_{matte}`: `FrameCover::cover` under
+/// `NoPerson` with 흐림 or 이미지 (a fitted 1920x1080 picture) and a
+/// matte run on the frame: the composite written straight into the output.
+fn composite(c: &mut Criterion) {
+    use garim_render::BackgroundEffect;
+    let camera = pattern(size());
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let plan = fake_plan(frame.stamp(), PolicyOutput::NoPerson, &[]);
+    let mut group = c.benchmark_group("composite");
+    for (label, effect) in [
+        ("blur", BackgroundEffect::Blur),
+        ("picture", BackgroundEffect::Picture),
+    ] {
+        for (shape, mut matte) in mattes() {
+            matte.commit(frame.stamp());
+            let settings = RenderSettings {
+                background: effect,
+                ..settings(CoverStyle::Mosaic, false)
+            };
+            let mut cover = FrameCover::new(size(), settings, artwork_with_background()).unwrap();
+            group.bench_function(format!("720p_{label}_{shape}"), |b| {
+                b.iter(|| {
+                    run_cover_with_matte(
+                        &mut cover,
+                        black_box(frame),
+                        &plan,
+                        Some(&matte),
+                        out.frame_mut(),
+                    )
+                    .unwrap()
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+/// The synthetic artwork with the 1920x1080 picture fitted to 720p.
+fn artwork_with_background() -> CoverArtwork {
+    CoverArtwork {
+        whole_frame: Some(FittedPicture::fit(&picture(), size()).unwrap()),
+        ..artwork()
+    }
+}
+
+/// `cover/720p_dental_mask_{1_face,close_face}_bg_{blur,picture}`: the
+/// `720p_dental_mask_*` rows with the background effect and the soft-edged
+/// matte run on the frame: the composite, the picture copied from it, the
+/// mask drawn over it and the frame kept.
+fn background_cover(c: &mut Criterion) {
+    use garim_render::BackgroundEffect;
+    let hold = RenderSettings {
+        mask_hold: true,
+        ..settings(CoverStyle::Mask, false)
+    };
+    let near = (region(490, 180, 300, 360), [0.0, 0.0, -NEAR_CM]);
+    let close = (region(90, 10, 1100, 700), [0.0, 0.0, -CLOSE_CM]);
+    let cases = [
+        (
+            "720p_dental_mask_1_face_bg_blur",
+            near,
+            BackgroundEffect::Blur,
+        ),
+        (
+            "720p_dental_mask_1_face_bg_picture",
+            near,
+            BackgroundEffect::Picture,
+        ),
+        (
+            "720p_dental_mask_close_face_bg_blur",
+            close,
+            BackgroundEffect::Blur,
+        ),
+    ];
+    let camera = pattern(size());
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let mut matte = garim_render::hooks::soft_edge_matte();
+    matte.commit(frame.stamp());
+    let mut group = c.benchmark_group("cover");
+    for (name, (face, at), effect) in cases {
+        let regions =
+            [region_drawn(face.rect(), None, None, RegionDraw::Mask(Slot::First)).unwrap()];
+        let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &regions);
+        set_mask_pose(&mut plan, Slot::First, mask_pose((0.0, 1.0), at));
+        let settings = RenderSettings {
+            background: effect,
+            ..hold
+        };
+        let mut cover = FrameCover::new(size(), settings, artwork_with_background())
+            .unwrap()
+            .with_mask(MaskShape::dental())
+            .unwrap();
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                run_cover_with_matte(
+                    &mut cover,
+                    black_box(frame),
+                    &plan,
+                    Some(&matte),
+                    out.frame_mut(),
+                )
+                .unwrap()
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    covers,
+    mask_hold,
+    mask_draw,
+    mask_cover,
+    gate,
+    composite,
+    background_cover
+);
 criterion_main!(benches);

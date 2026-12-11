@@ -27,15 +27,17 @@ use std::time::Duration;
 
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
-    CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FacePose, FaceTrack, Frame,
-    FrameSize, FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, Observed,
-    PersonSignal, PolicyConfig, PolicyInput, Recovery, Stage, StageError, TrackId,
+    CaptureErrorKind, CaptureGeneration, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FacePose,
+    FaceTrack, Frame, FrameSize, FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint,
+    Observed, PersonSignal, PolicyConfig, PolicyInput, Recovery, Stage, StageError, TrackId,
 };
+use garim_render::BackgroundEffect;
 use garim_vision::{FaceTracker, Followed, LandmarkFollower};
 
 use super::handoff::Pair;
-use super::status::InferenceState;
-use super::{Context, Detect, Landmarks, MaskGate, Settings, catch};
+use super::matte::{Desk, Failure, FailureKind, InFlight, MatteLink, Report};
+use super::status::{BackgroundState, InferenceState};
+use super::{Context, Detect, HOLD_BOUND, Landmarks, MaskGate, Settings, catch};
 
 /// A frame of another size than the pipeline was started for: the capture
 /// was opened for another size, which only a restart of it fixes.
@@ -192,6 +194,319 @@ struct Stages<D, F, L, G, M> {
     /// Beside the landmark stage, not in it, so it can be lent while the
     /// stage is borrowed mutably; kept across `restart` (it holds nothing).
     gate: M,
+    /// The background stage's rule; kept across `restart`.
+    segment: SegmentStage,
+}
+
+/// The background stage's fault rule (ADR-0028 item 5): the landmark
+/// stage's rule (`Failures`, `GIVE_UP_AFTER`, `STABLE_AFTER`,
+/// `STABLE_FRAMES`, a wait of one capture timeout after `Restart`), kept on
+/// this thread while the segmenter lives on the matte thread, which reports
+/// through the mailbox. A build or run that has not answered for
+/// [`HOLD_BOUND`] of capture time counts as one failure. No fault of the
+/// model is an error of the frame: the frame is drawn as having no matte.
+struct SegmentStage {
+    /// `SEGMENT_INPUT_LEN` values: the input being filled; all zero at a
+    /// close, at the start of a wait, at the switch-off edge, on a new
+    /// capture generation, after a panic on this thread and when the frame
+    /// gives no input. Between frames it may hold an older input that a
+    /// newer post replaced before the matte thread took it, until the next
+    /// fill.
+    own: Box<[f32]>,
+    failures: Failures,
+    closed: Closed,
+    /// A `Restart`'s wait: the failed input's capture time.
+    wait_from: Option<CaptureTime>,
+    /// A success was read since the stretch began (the later of: the
+    /// switch-on, a failure that lost the segmenter, a reopen, a new
+    /// generation).
+    ran: bool,
+    /// The effect was on at the last frame that ran this stage; false at
+    /// every loop start.
+    was_on: bool,
+    switched_on: Option<CaptureTime>,
+    /// Set only by [`SegmentStage::generation_seen`].
+    generation: Option<CaptureGeneration>,
+    /// The capture time of the last frame with the effect on: a longer gap
+    /// than [`HOLD_BOUND`] (a sleep) moves the anchor.
+    last_seen: Option<CaptureTime>,
+    /// The unanswered bound counts from the later of this and the step's
+    /// own capture time.
+    anchor: Option<CaptureTime>,
+    /// The value `hand_over` writes.
+    reported: BackgroundState,
+}
+
+/// Whether the background stage posts inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    Open,
+    /// By the rule: `Fatal`, a build's error or panic, `GIVE_UP_AFTER`, a
+    /// dead matte thread or a poisoned mailbox. Until the switch-off edge.
+    ByRule,
+    /// The step taken for the input of `step` did not answer within the
+    /// bound; counted once. Reopens when it returns.
+    Hung {
+        step: FrameStamp,
+    },
+    /// A step taken before the last switch-off edge is still in flight;
+    /// not counted. Reopens when it returns.
+    Older,
+}
+
+impl SegmentStage {
+    /// An open stage with the effect off, around `own`
+    /// (`SEGMENT_INPUT_LEN` zeros).
+    fn new(own: Box<[f32]>) -> SegmentStage {
+        SegmentStage {
+            own,
+            failures: Failures::default(),
+            closed: Closed::Open,
+            wait_from: None,
+            ran: false,
+            was_on: false,
+            switched_on: None,
+            generation: None,
+            last_seen: None,
+            anchor: None,
+            reported: BackgroundState::Off,
+        }
+    }
+
+    /// The only place a new capture generation is seen, for every frame
+    /// while the effect is on or was on at the last frame, before the size
+    /// check. On a new generation the waiting input is discarded, the store
+    /// cleared and the matte thread told to forget its smoothing, so no
+    /// picture or matte of the old device is used, and an old step in
+    /// flight is measured from here, not from the old device's times.
+    fn generation_seen(&mut self, link: &MatteLink, stamp: FrameStamp, timeout: Duration) {
+        let new_generation = self
+            .generation
+            .is_some_and(|seen| seen != stamp.generation());
+        self.generation = Some(stamp.generation());
+        if !new_generation {
+            return;
+        }
+        let now = stamp.time();
+        (self.anchor, self.last_seen, self.ran) = (Some(now), Some(now), false);
+        self.own.fill(0.0);
+        link.mailbox.section(|desk| {
+            desk.discard();
+            // The only place two locks are held: the mailbox's, then the
+            // store's (the store takes no other lock while it holds its own).
+            link.store.clear();
+            desk.forget();
+        });
+        self.reported = self.state(now, timeout);
+    }
+
+    /// A frame with the effect on, after its size was checked: fills and
+    /// posts its input, reads what the matte thread reported, and applies
+    /// the rule, in one critical section of the mailbox.
+    fn frame_on(&mut self, link: &MatteLink, view: &Frame<'_>, timeout: Duration) {
+        let stamp = view.stamp();
+        let now = stamp.time();
+        if !self.was_on {
+            (self.was_on, self.switched_on, self.ran) = (true, Some(now), false);
+            self.anchor = Some(now);
+        }
+        // A gap that cannot be computed (time went back) or is longer than
+        // the bound moves the anchor: never a count the clock does not prove.
+        let gap = self.last_seen.is_some_and(|seen| {
+            now.checked_duration_since(seen)
+                .is_none_or(|gap| gap > HOLD_BOUND)
+        });
+        if gap {
+            self.anchor = Some(now);
+        }
+        self.last_seen = Some(now);
+        let was_waiting = self.waiting(now, timeout);
+        let fill = self.closed == Closed::Open && !was_waiting;
+        let filled = fill && garim_vision::segmenter_input(view, &mut self.own);
+        if fill && !filled {
+            self.own.fill(0.0);
+        }
+        let (closed_now, posted) = link
+            .mailbox
+            .section(|desk| self.in_section(desk, stamp, filled, timeout));
+        let wait_began = !was_waiting && self.waiting(now, timeout);
+        if (filled && !posted) || closed_now || wait_began {
+            self.own.fill(0.0);
+        }
+        self.reported = self.state(now, timeout);
+    }
+
+    /// The frame's one critical section: reads the report, checks the step
+    /// in flight, applies a close, and posts. Returns whether the stage
+    /// closed in it and whether the input was posted. Nothing here can
+    /// panic.
+    fn in_section(
+        &mut self,
+        desk: &mut Desk<'_>,
+        stamp: FrameStamp,
+        filled: bool,
+        timeout: Duration,
+    ) -> (bool, bool) {
+        let now = stamp.time();
+        let before = self.closed;
+        if desk.poisoned() || desk.ended() {
+            self.closed = Closed::ByRule;
+        } else {
+            let report = desk.take_report();
+            self.read(report, desk.in_flight().is_none());
+            if self.closed == Closed::Open
+                && let Some(step) = desk.in_flight()
+            {
+                self.check_unanswered(step, desk.switches(), now);
+            }
+        }
+        let closed_now = self.closed != Closed::Open && self.closed != before;
+        if closed_now {
+            desk.discard();
+            if self.closed == Closed::ByRule {
+                desk.drop_all();
+                self.ran = false;
+            }
+        }
+        let posted = filled
+            && self.closed == Closed::Open
+            && !self.waiting(now, timeout)
+            && desk.post(&mut self.own, stamp);
+        (closed_now, posted)
+    }
+
+    /// Applies a report by the state it finds; `settled` is whether no step
+    /// is in flight now.
+    fn read(&mut self, report: Report, settled: bool) {
+        match self.closed {
+            // A late return on a stage closed by the rule counts nothing.
+            Closed::ByRule => {}
+            // The hung step returned: counted once already, so its success
+            // is no good run, its build is not applied, and its own failure
+            // is applied without counting.
+            Closed::Hung { step } if settled => {
+                (self.closed, self.ran) = (Closed::Open, false);
+                if let Some(failure) = report.failure.filter(|f| f.stamp == step) {
+                    self.apply_failure(failure, false);
+                }
+            }
+            Closed::Older if settled => {
+                (self.closed, self.ran) = (Closed::Open, false);
+                self.apply(report);
+            }
+            _ => self.apply(report),
+        }
+    }
+
+    fn apply(&mut self, report: Report) {
+        if let Some(built) = report.built {
+            self.failures.built(built.time());
+        }
+        for _ in 0..report.successes.min(u32::from(STABLE_FRAMES)) {
+            self.failures.good_frame();
+        }
+        if report.successes > 0 {
+            self.ran = true;
+        }
+        if let Some(failure) = report.failure {
+            self.apply_failure(failure, true);
+        }
+    }
+
+    /// Every failure but `Retry` loses the segmenter. `Fatal` and a build's
+    /// failure close the stage; a counted failure that reaches
+    /// `GIVE_UP_AFTER` too; a `Restart` starts the wait.
+    fn apply_failure(&mut self, failure: Failure, count: bool) {
+        if failure.kind != FailureKind::Retry {
+            self.ran = false;
+        }
+        let at = failure.stamp.time();
+        match failure.kind {
+            FailureKind::Fatal | FailureKind::Build => self.closed = Closed::ByRule,
+            _ if count && self.failures.failed(at) => self.closed = Closed::ByRule,
+            FailureKind::Restart => self.wait_from = Some(at),
+            FailureKind::Retry | FailureKind::Panic => {}
+        }
+    }
+
+    /// The step in flight under the current switch count is unanswered once
+    /// `HOLD_BOUND` has passed since the later of its capture time and the
+    /// anchor; a step from before the last edge is `Older` and not counted.
+    fn check_unanswered(&mut self, step: InFlight, switches: u64, now: CaptureTime) {
+        if step.switches != switches {
+            self.closed = Closed::Older;
+            return;
+        }
+        let taken = step.stamp.time();
+        let from = self.anchor.map_or(taken, |anchor| anchor.max(taken));
+        let past = now
+            .checked_duration_since(from)
+            .is_some_and(|age| age >= HOLD_BOUND);
+        if past {
+            self.closed = if self.failures.failed(taken) {
+                Closed::ByRule
+            } else {
+                Closed::Hung { step: step.stamp }
+            };
+        }
+    }
+
+    /// The landmark rule's wait: `timeout` of capture time from a
+    /// `Restart`'s failed input (a time that went back is not waiting).
+    fn waiting(&self, now: CaptureTime, timeout: Duration) -> bool {
+        self.wait_from.is_some_and(|from| {
+            now.checked_duration_since(from)
+                .is_some_and(|since| since < timeout)
+        })
+    }
+
+    fn state(&self, now: CaptureTime, timeout: Duration) -> BackgroundState {
+        match self.closed {
+            Closed::ByRule => BackgroundState::CannotRun,
+            Closed::Hung { .. } => BackgroundState::NotAnswering,
+            Closed::Older => {
+                let young = self
+                    .switched_on
+                    .and_then(|on| now.checked_duration_since(on))
+                    .is_none_or(|since| since < HOLD_BOUND);
+                if young {
+                    BackgroundState::Starting
+                } else {
+                    BackgroundState::NotAnswering
+                }
+            }
+            Closed::Open if self.waiting(now, timeout) => BackgroundState::WaitingToRetry,
+            Closed::Open if self.ran => BackgroundState::Running,
+            Closed::Open => BackgroundState::Starting,
+        }
+    }
+
+    /// A frame with the effect off. Only the switch-off edge does anything:
+    /// it zeroes the own box, discards the waiting input, clears the report,
+    /// asks the matte thread to drop everything, moves the switch count,
+    /// clears the store and forgives the rule. After it nothing of this
+    /// stage takes a lock or writes, frame after frame.
+    fn frame_off(&mut self, link: &MatteLink) {
+        if !self.was_on {
+            return;
+        }
+        self.own.fill(0.0);
+        link.mailbox.section(|desk| desk.switch_off());
+        link.store.clear();
+        (self.closed, self.wait_from, self.failures.count) = (Closed::Open, None, 0);
+        (self.ran, self.was_on) = (false, false);
+        self.reported = BackgroundState::Off;
+    }
+}
+
+/// Prints no buffer and no stamp.
+impl std::fmt::Debug for SegmentStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentStage")
+            .field("reported", &self.reported)
+            .field("was_on", &self.was_on)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The landmark stage's state: the model with its build state, the
@@ -234,6 +549,7 @@ pub(super) fn run<D, F, L, G, M>(
     make_landmarker: G,
     gate: M,
     plan: CoverPlan,
+    segment_box: Box<[f32]>,
 ) where
     D: Detect,
     F: FnMut() -> Result<D, StageError>,
@@ -241,7 +557,7 @@ pub(super) fn run<D, F, L, G, M>(
     G: FnMut() -> Result<L, StageError>,
     M: MaskGate,
 {
-    let mut stages = Stages::new(make_detector, make_landmarker, gate);
+    let mut stages = Stages::new(make_detector, make_landmarker, gate, segment_box);
     run_stages(context, receiver, &mut stages, plan);
 }
 
@@ -298,6 +614,7 @@ fn run_stages<D, F, L, G, M>(
             settings,
             masks_unavailable,
             detector_gone,
+            stages.segment.reported,
         );
         if pause {
             // No busy loop on a closed or failing camera; `stop` ends it.
@@ -311,7 +628,11 @@ fn run_stages<D, F, L, G, M>(
 /// under, the current epoch and whether the landmark stage is closed for
 /// it in the mailbox, reports it, and returns the plan the inference
 /// thread holds next. `detector_gone` is written to the status when it is
-/// `Some`, in the same update as the inference state.
+/// `Some`, in the same update as the inference state; `background` always.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the facts of one hand-over; a struct would only rename them"
+)]
 fn hand_over(
     context: &Context,
     next: Result<PooledFrame, StageError>,
@@ -320,6 +641,7 @@ fn hand_over(
     settings: Settings,
     masks_unavailable: bool,
     detector_gone: Option<StageError>,
+    background: BackgroundState,
 ) -> CoverPlan {
     let captured = match &next {
         Ok(frame) => frame.stamp().time(),
@@ -349,6 +671,7 @@ fn hand_over(
         if detector_gone.is_some() {
             status.detector_gone = detector_gone;
         }
+        status.background = background;
         status.dropped_pairs += u64::from(returned.displaced);
     });
     returned.plan
@@ -387,7 +710,8 @@ where
 {
     /// Every stage before its first frame; builds nothing but the
     /// landmark follower's buffers and the points (once per loop).
-    fn new(make_detector: F, make_landmarker: G, gate: M) -> Self {
+    /// `segment_box` is the background stage's input box.
+    fn new(make_detector: F, make_landmarker: G, gate: M, segment_box: Box<[f32]>) -> Self {
         Stages {
             make_detector,
             detector: None,
@@ -400,6 +724,7 @@ where
             policy: CoverPolicy::new(),
             landmarks: LandmarkStage::new(make_landmarker),
             gate,
+            segment: SegmentStage::new(segment_box),
         }
     }
 
@@ -412,6 +737,21 @@ where
         next: &Result<PooledFrame, StageError>,
         plan: &mut CoverPlan,
     ) -> Option<InferenceState> {
+        let link = &*context.shared.background;
+        let on = settings.render.background != BackgroundEffect::None;
+        // First, before the size check: a new capture generation is seen
+        // on every frame while the effect is on or was on until now.
+        if let Ok(frame) = next
+            && (on || self.segment.was_on)
+        {
+            let timeout = context.limits.capture_timeout;
+            self.segment.generation_seen(link, frame.stamp(), timeout);
+        }
+        // On every pass, capture errors included, so the edge waits for no
+        // frame.
+        if !on {
+            self.segment.frame_off(link);
+        }
         let state = self.plan_next(context, settings, next, plan);
         // The one clear site, after every way out of `plan_next`: a frame
         // that did not follow forgets the followed faces (`LandmarkFollower`'s
@@ -467,7 +807,8 @@ where
             face_lost: settings.face_lost,
             margin: settings.margin,
         };
-        let ready = match self.ready_to_detect(context, settings, stamp) {
+        let view = frame.frame();
+        let ready = match self.ready_to_detect(context, settings, &view) {
             Ok(ready) => ready,
             Err(error) => {
                 self.policy
@@ -489,7 +830,6 @@ where
             return InferenceState::Unavailable;
         };
         let timeout = context.limits.capture_timeout;
-        let view = frame.frame();
         self.detecting = true;
         let detected = detector.detect(&view);
         self.detecting = false;
@@ -522,6 +862,8 @@ where
     }
 
     /// The checks before the detector runs, in order: the frame's size,
+    /// with the background effect on its input posted to the matte thread
+    /// (never an error: a fault of that model is no error of the frame),
     /// the detector (built when there is none and building is allowed), and
     /// under the style the landmarker (likewise). Every frame off the style
     /// forgives the landmark stage, whatever its checks give, and is
@@ -532,8 +874,9 @@ where
         &mut self,
         context: &Context,
         settings: Settings,
-        stamp: FrameStamp,
+        view: &Frame<'_>,
     ) -> Result<Option<Ready>, StageError> {
+        let stamp = view.stamp();
         let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
         if !styled {
             self.landmarks.forgive();
@@ -542,6 +885,10 @@ where
             return Err(OTHER_SIZE);
         }
         let (now, timeout) = (stamp.time(), context.limits.capture_timeout);
+        if settings.render.background != BackgroundEffect::None {
+            self.segment
+                .frame_on(&context.shared.background, view, timeout);
+        }
         self.ensure_detector(now, timeout)?;
         if !styled {
             return Ok(None);
@@ -677,6 +1024,8 @@ where
         self.tracker = FaceTracker::new();
         self.policy = CoverPolicy::new();
         self.policy.reset(plan);
+        // A panic may have come between a fill and its post.
+        self.segment.own.fill(0.0);
     }
 }
 
@@ -1064,10 +1413,15 @@ mod tests {
     use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
     use super::{
-        DETECT_PANICKED, Failures, GIVE_UP_AFTER, GIVE_UP_AFTER_FRAMES, LandmarkStage, POSE_RETRY,
-        Points, Ready, STABLE_FRAMES, Stages, ZERO_POINT, answers, hand_over, must_clear,
-        run_stages, tracks_for,
+        BackgroundState, DETECT_PANICKED, Failures, GIVE_UP_AFTER, GIVE_UP_AFTER_FRAMES,
+        LandmarkStage, POSE_RETRY, Points, Ready, STABLE_FRAMES, Stages, ZERO_POINT, answers,
+        hand_over, must_clear, run_stages, tracks_for,
     };
+
+    /// The background stage's input box, as `Pipeline::start` makes it.
+    fn segment_box() -> Box<[f32]> {
+        vec![0.0; garim_vision::SEGMENT_INPUT_LEN].into_boxed_slice()
+    }
     use crate::pipeline::handoff::Slot;
     use crate::pipeline::{
         Context, Detect, Landmarks, Limits, MaskGate, Readiness, Settings, Shared, catch, lock,
@@ -1077,7 +1431,7 @@ mod tests {
         let settings = crate::settings::UserSettings::default().pipeline(false);
         let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
         Context {
-            shared: Arc::new(Shared::new(settings, slot)),
+            shared: Arc::new(Shared::new(settings, slot).unwrap()),
             size,
             limits: Limits {
                 capture_timeout: Duration::from_millis(100),
@@ -1094,8 +1448,13 @@ mod tests {
         lock(&context.shared.status).0.capture_timeouts
     }
 
+    /// The product's default settings with the health-mask hold off: the
+    /// tests here turn the hold on where they are about it, and read these
+    /// as the settings off the style.
     fn settings() -> Settings {
-        crate::settings::UserSettings::default().pipeline(false)
+        let mut settings = crate::settings::UserSettings::default().pipeline(false);
+        settings.render.mask_hold = false;
+        settings
     }
 
     /// The pair carries the settings it is handed with, not those current
@@ -1117,6 +1476,7 @@ mod tests {
             planned,
             false,
             None,
+            BackgroundState::Off,
         );
         let stop = AtomicBool::new(false);
         let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
@@ -1131,7 +1491,16 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut plan = CoverPlan::new();
         for closed in [true, false] {
-            plan = hand_over(&context, Err(timeout), plan, None, settings(), closed, None);
+            plan = hand_over(
+                &context,
+                Err(timeout),
+                plan,
+                None,
+                settings(),
+                closed,
+                None,
+                BackgroundState::Off,
+            );
             let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
             assert_eq!(pair.masks_unavailable, closed);
             context.shared.slot.shelve(pair.plan);
@@ -1147,7 +1516,16 @@ mod tests {
         let mut plan = CoverPlan::new();
         let timeout = StageError::capture(CaptureErrorKind::Timeout);
         assert_eq!(timeout.recovery, Recovery::Retry);
-        plan = hand_over(&context, Err(timeout), plan, None, settings(), false, None);
+        plan = hand_over(
+            &context,
+            Err(timeout),
+            plan,
+            None,
+            settings(),
+            false,
+            None,
+            BackgroundState::Off,
+        );
         assert_eq!(counted(&context), 1);
         let escalated = StageError {
             stage: Stage::Capture(CaptureErrorKind::Timeout),
@@ -1161,6 +1539,7 @@ mod tests {
             settings(),
             false,
             None,
+            BackgroundState::Off,
         );
         assert_eq!(counted(&context), 2);
         let not_found = StageError::capture(CaptureErrorKind::NotFound);
@@ -1172,10 +1551,20 @@ mod tests {
             settings(),
             false,
             None,
+            BackgroundState::Off,
         );
         assert_eq!(counted(&context), 2);
         let other = StageError::capture(CaptureErrorKind::Other);
-        plan = hand_over(&context, Err(other), plan, None, settings(), false, None);
+        plan = hand_over(
+            &context,
+            Err(other),
+            plan,
+            None,
+            settings(),
+            false,
+            None,
+            BackgroundState::Off,
+        );
         assert_eq!(counted(&context), 2);
 
         let capture = FakeCapture::new();
@@ -1187,7 +1576,16 @@ mod tests {
         );
         let frame = receivers[0].next_frame(Duration::from_secs(1));
         assert!(frame.is_ok());
-        let _plan = hand_over(&context, frame, plan, None, settings(), false, None);
+        let _plan = hand_over(
+            &context,
+            frame,
+            plan,
+            None,
+            settings(),
+            false,
+            None,
+            BackgroundState::Off,
+        );
         assert_eq!(counted(&context), 2);
     }
 
@@ -1258,7 +1656,7 @@ mod tests {
             Bench {
                 context: context(size),
                 settings: settings(),
-                stages: Stages::new(make, make_marks, Verdicts::default()),
+                stages: Stages::new(make, make_marks, Verdicts::default(), segment_box()),
                 camera,
                 receiver: receivers.remove(0),
                 picture: FakePicture::marker(Layout::Bgra, size),
@@ -2201,6 +2599,7 @@ mod tests {
             (|| Ok(Panics)) as fn() -> Result<Panics, StageError>,
             (|| Ok(Marks::default())) as MakeMarks,
             Verdicts::default(),
+            segment_box(),
         );
         mem::swap(&mut stages.landmarks, &mut bench.stages.landmarks);
         stages.detector = Some(Panics);
@@ -2296,7 +2695,12 @@ mod tests {
                 inner: Marks::default(),
             })
         };
-        let mut stages = Stages::new(make_detector, make_landmarker, Verdicts::default());
+        let mut stages = Stages::new(
+            make_detector,
+            make_landmarker,
+            Verdicts::default(),
+            segment_box(),
+        );
         let picture = FakePicture::marker(Layout::Bgra, size);
         let receiver = receivers.remove(0);
         std::thread::scope(|scope| {
@@ -2394,7 +2798,7 @@ mod tests {
             let make_marks: MakeMarks = || Ok(Marks::default());
             Rig {
                 bench: Bench::new(),
-                stages: Stages::new(make, make_marks, Verdicts::default()),
+                stages: Stages::new(make, make_marks, Verdicts::default(), segment_box()),
                 run,
                 builds,
                 refuse,
@@ -2613,5 +3017,642 @@ mod tests {
         rig.frames(40, Run::Find);
         assert_eq!(rig.builds.get(), builds);
         assert!(rig.stages.detector.is_none());
+    }
+
+    // --- The background stage's protocol, driven by hand ---
+    //
+    // A real mailbox and store; the matte thread's side is played by
+    // calling `try_next` and `finish` directly. No thread, capture time
+    // only.
+
+    use garim_core::test_support::fixed_generation;
+    use garim_core::{FrameBuffer, FrameStamp, Matte, PixelFormat};
+    use garim_render::BackgroundEffect;
+
+    use super::{BackgroundState as Background, Closed, SegmentStage};
+    use crate::pipeline::Halt;
+    use crate::pipeline::matte::{FailureKind, MatteLink, Next, Outcome, failure_of};
+
+    /// A capture timeout, the `Restart` wait.
+    const WAIT: Duration = Duration::from_millis(100);
+
+    fn picture_of(width: u32, height: u32) -> FrameBuffer {
+        let size = FrameSize::new(width, height).unwrap();
+        let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        {
+            let mut frame = buffer.frame_mut();
+            for y in 0..height {
+                if let Some(row) = frame.row_mut(y) {
+                    row.fill(0x80);
+                }
+            }
+        }
+        buffer
+    }
+
+    fn zero(values: &[f32]) -> bool {
+        values.iter().all(|&v| v == 0.0)
+    }
+
+    struct Protocol {
+        stage: SegmentStage,
+        link: MatteLink,
+        /// The matte thread's own box.
+        matte_own: Box<[f32]>,
+        picture: FrameBuffer,
+        timeout: Duration,
+    }
+
+    impl Protocol {
+        fn new() -> Protocol {
+            let halt = Arc::new(std::sync::Mutex::new(Halt {
+                inference_done: false,
+                matte_done: false,
+            }));
+            let link = MatteLink::new(halt, Arc::new(std::sync::Condvar::new())).unwrap();
+            Protocol {
+                stage: SegmentStage::new(segment_box()),
+                link,
+                matte_own: segment_box(),
+                picture: picture_of(64, 36),
+                timeout: WAIT,
+            }
+        }
+
+        fn stamp(&self, generation: u64, n: u64, millis: u64) -> FrameStamp {
+            self.picture
+                .frame(fixed_generation(generation), n, at(millis))
+                .stamp()
+        }
+
+        /// A frame of generation 1 with the effect on, as `Stages::plan`
+        /// runs one of the loop's size; returns what the status reads.
+        fn on(&mut self, n: u64, millis: u64) -> Background {
+            self.on_in(1, n, millis)
+        }
+
+        fn on_in(&mut self, generation: u64, n: u64, millis: u64) -> Background {
+            let frame = self
+                .picture
+                .frame(fixed_generation(generation), n, at(millis));
+            let link = &self.link;
+            self.stage
+                .generation_seen(link, frame.stamp(), self.timeout);
+            self.stage.frame_on(link, &frame, self.timeout);
+            self.stage.reported
+        }
+
+        /// A frame with the effect off, of the generation seen last.
+        fn off(&mut self) {
+            self.stage.frame_off(&self.link);
+        }
+
+        fn next(&mut self) -> Option<Next> {
+            self.link
+                .mailbox
+                .try_next(&mut self.matte_own, &self.link.store)
+        }
+
+        /// The matte thread takes the waiting input (controls first);
+        /// returns its stamp.
+        fn take(&mut self) -> FrameStamp {
+            loop {
+                match self.next() {
+                    Some(Next::Input { stamp, .. }) => return stamp,
+                    Some(Next::Stop) | None => panic!("no input to take"),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        fn finish(&mut self, outcome: Outcome) {
+            self.matte_own.fill(0.0);
+            self.link.mailbox.finish(outcome);
+        }
+
+        fn count(&self) -> u8 {
+            self.stage.failures.count
+        }
+
+        fn hung(&self) -> bool {
+            matches!(self.stage.closed, Closed::Hung { .. })
+        }
+
+        /// Takes the waiting input, then frames until it is declared
+        /// unanswered `HOLD_BOUND` later; then it returns as `outcome`, and
+        /// the next frame reopens.
+        fn hang(&mut self, from: u64, outcome: Outcome) -> u64 {
+            self.take();
+            assert_eq!(self.on(from, from), Background::NotAnswering);
+            self.finish(outcome);
+            from + 100
+        }
+    }
+
+    /// A built segmenter, a success and a `Fatal` written between the last
+    /// frame with the effect on and the switch-off edge are not read after
+    /// the next switch-on: the stage is open and starting.
+    #[test]
+    fn a_result_written_before_the_edge_is_not_read_after_it() {
+        for outcome in [
+            Outcome::Built,
+            Outcome::Ran,
+            Outcome::Failed(FailureKind::Fatal),
+        ] {
+            let mut p = Protocol::new();
+            p.on(1, 0);
+            p.take();
+            p.finish(outcome);
+            p.off();
+            assert_eq!(p.on(2, 100), Background::Starting, "{outcome:?}");
+            assert_eq!(p.stage.closed, Closed::Open, "{outcome:?}");
+            assert!(!p.stage.ran, "{outcome:?}");
+            assert_eq!(p.stage.failures, Failures::default(), "{outcome:?}");
+        }
+    }
+
+    /// A build, then a run, each unanswered for the bound: counted once
+    /// each, at the bound and not at the frames after it; the late return
+    /// adds no count and no good run.
+    #[test]
+    fn an_unanswered_build_and_an_unanswered_run_each_count_once() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        assert_eq!(p.on(2, 999), Background::Starting);
+        assert_eq!(p.count(), 0, "under the bound");
+        assert_eq!(p.on(3, 1000), Background::NotAnswering);
+        assert_eq!(p.count(), 1);
+        assert_eq!(p.on(4, 1500), Background::NotAnswering);
+        assert_eq!(p.count(), 1, "counted once");
+        p.finish(Outcome::Built);
+        assert_eq!(p.on(5, 1600), Background::Starting, "reopened");
+        // The reopening frame was not filled (the stage was not open when
+        // the frame began); the next one posts.
+        p.on(6, 1700);
+        p.take();
+        p.on(7, 2699);
+        assert_eq!(p.count(), 1);
+        assert_eq!(p.on(8, 2700), Background::NotAnswering);
+        assert_eq!(p.count(), 2);
+        p.finish(Outcome::Ran);
+        assert_eq!(p.on(9, 2800), Background::Starting, "no good run");
+        assert_eq!(p.stage.failures.good, 0);
+        assert_eq!(p.count(), 2);
+    }
+
+    #[test]
+    fn the_third_unanswered_run_closes_the_stage_for_good_and_drops_the_segmenter() {
+        let mut p = Protocol::new();
+        let next = closed_by_three_hangs(&mut p);
+        assert_eq!(p.stage.reported, Background::CannotRun);
+        assert_eq!(p.stage.closed, Closed::ByRule);
+        assert_eq!(p.next(), Some(Next::DropAll));
+        assert_eq!(p.on(next, next), Background::CannotRun);
+    }
+
+    /// Three steps unanswered in turn: the stage is closed by the rule at
+    /// the third, whose step is still in flight. Returns the next time.
+    fn closed_by_three_hangs(p: &mut Protocol) -> u64 {
+        p.on(0, 0);
+        let mut next = 1000;
+        for _ in 0..2 {
+            let reopened = p.hang(next, Outcome::Ran);
+            assert_eq!(p.on(reopened, reopened), Background::Starting);
+            // The reopening frame was not filled; the next one posts.
+            p.on(reopened + 100, reopened + 100);
+            next = reopened + 1100;
+        }
+        p.take();
+        assert_eq!(p.on(next, next), Background::CannotRun);
+        assert_eq!(p.count(), GIVE_UP_AFTER);
+        next + 100
+    }
+
+    /// A step taken before the switch-off edge is still in flight after the
+    /// switch-on: `Older`, not counted, and the stage reopens when it
+    /// returns.
+    #[test]
+    fn a_step_in_flight_across_a_switch_off_is_not_counted_against_the_new_stage() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        p.off();
+        p.on(2, 100);
+        assert_eq!(p.stage.closed, Closed::Older);
+        p.on(3, 3000);
+        assert_eq!(p.count(), 0);
+        p.finish(Outcome::Ran);
+        p.on(4, 3100);
+        assert_eq!(p.stage.closed, Closed::Open);
+        assert_eq!(p.count(), 0);
+        assert!(matches!(p.next(), Some(Next::DropAll)), "the edge's drop");
+        p.on(5, 3200);
+        assert_eq!(p.take(), p.stamp(1, 5, 3200), "posting again");
+    }
+
+    /// While a step from before the edge is in flight the stage reads
+    /// starting for the bound after the switch-on, then not answering.
+    #[test]
+    fn a_step_from_before_the_edge_reads_starting_not_not_answering() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        p.off();
+        assert_eq!(p.on(2, 100), Background::Starting);
+        assert_eq!(p.on(3, 1099), Background::Starting);
+        assert_eq!(p.on(4, 1100), Background::NotAnswering);
+    }
+
+    /// A build that takes 2.5 s: one count at the bound, one reopen when it
+    /// returns, then a fresh post.
+    #[test]
+    fn a_build_of_two_and_a_half_seconds_is_unanswered_once_and_reopens_once() {
+        let mut p = Protocol::new();
+        p.on(0, 0);
+        p.take();
+        let mut reopens = 0;
+        let mut was_hung = false;
+        for n in 1..=26 {
+            if n == 25 {
+                p.finish(Outcome::Built);
+            }
+            p.on(n, n * 100);
+            reopens += usize::from(was_hung && !p.hung());
+            was_hung = p.hung();
+        }
+        assert_eq!(p.count(), 1);
+        assert_eq!(reopens, 1);
+        assert_eq!(p.take(), p.stamp(1, 26, 2600));
+    }
+
+    /// No step in flight, no count: a run that finished before a 5 s stall.
+    #[test]
+    fn a_finished_run_is_not_unanswered_after_a_stall() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        p.finish(Outcome::Built);
+        p.on(2, 100);
+        p.take();
+        p.finish(Outcome::Ran);
+        assert_eq!(p.on(3, 200), Background::Running);
+        // A stall of the matte thread: frames 100 ms apart (no gap moves
+        // the anchor), the last input never taken.
+        for n in 4..=52 {
+            assert_eq!(p.on(n, n * 100), Background::Running, "{n}");
+        }
+        assert_eq!(p.count(), 0);
+    }
+
+    /// The first frame after a sleep longer than the bound does not count
+    /// a step taken before it; a frame the bound after the wake does.
+    #[test]
+    fn a_run_in_flight_across_a_wake_is_not_counted_at_the_first_frame() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        p.on(2, 100);
+        p.on(3, 10_000);
+        assert_eq!(p.count(), 0, "the wake's first frame");
+        p.on(4, 10_999);
+        assert_eq!(p.count(), 0);
+        assert_eq!(p.on(5, 11_000), Background::NotAnswering);
+        assert_eq!(p.count(), 1);
+    }
+
+    /// A `Restart`'s wait of 30 s has nothing in flight: no count beyond the
+    /// failure's own.
+    #[test]
+    fn a_restart_wait_longer_than_the_bound_is_not_unanswered() {
+        let mut p = Protocol::new();
+        p.timeout = Duration::from_secs(30);
+        p.on(1, 0);
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Restart));
+        assert_eq!(p.on(2, 100), Background::WaitingToRetry);
+        assert_eq!(p.count(), 1);
+        // Frames 100 ms apart, so no gap moves the anchor.
+        for n in 3..300 {
+            assert_eq!(p.on(n, n * 100), Background::WaitingToRetry, "{n}");
+        }
+        assert_eq!(p.count(), 1);
+        assert_eq!(p.on(300, 30_000), Background::Starting);
+        assert_eq!(p.take(), p.stamp(1, 300, 30_000));
+    }
+
+    /// A hung step that returns `Retry` reopens without a second count; one
+    /// that returns `Fatal` closes the stage for good.
+    #[test]
+    fn a_retry_read_on_a_hung_stage_does_not_close_it_for_good_and_a_fatal_does() {
+        let mut p = Protocol::new();
+        p.on(0, 0);
+        let reopened = p.hang(1000, Outcome::Failed(FailureKind::Retry));
+        assert_eq!(p.on(reopened, reopened), Background::Starting);
+        assert_eq!((p.stage.closed, p.count()), (Closed::Open, 1));
+
+        let mut p = Protocol::new();
+        p.on(0, 0);
+        let reopened = p.hang(1000, Outcome::Failed(FailureKind::Fatal));
+        assert_eq!(p.on(reopened, reopened), Background::CannotRun);
+        assert_eq!(p.stage.closed, Closed::ByRule);
+    }
+
+    #[test]
+    fn a_late_return_on_a_stage_closed_by_the_rule_counts_nothing_and_adds_no_good_run() {
+        for outcome in [
+            Outcome::Ran,
+            Outcome::Built,
+            Outcome::Failed(FailureKind::Retry),
+        ] {
+            let mut p = Protocol::new();
+            let next = closed_by_three_hangs(&mut p);
+            let before = p.stage.failures;
+            p.finish(outcome);
+            assert_eq!(p.on(next, next), Background::CannotRun, "{outcome:?}");
+            assert_eq!(p.stage.failures, before, "{outcome:?}");
+            assert!(!p.stage.ran, "{outcome:?}");
+        }
+    }
+
+    /// A run's `WaitForDevice` is a `Retry`: counted, no wait, the
+    /// segmenter kept, the next input posted.
+    #[test]
+    fn wait_for_device_from_a_run_is_treated_as_retry() {
+        assert_eq!(failure_of(Recovery::WaitForDevice), FailureKind::Retry);
+        assert_eq!(failure_of(Recovery::WaitForUser), FailureKind::Retry);
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        p.finish(Outcome::Built);
+        p.on(2, 100);
+        p.take();
+        p.finish(Outcome::Failed(failure_of(Recovery::WaitForDevice)));
+        assert_ne!(p.on(3, 200), Background::WaitingToRetry);
+        assert_eq!(p.count(), 1);
+        // The segmenter is kept: no drop comes before the next input.
+        let next = p.next();
+        let expected = p.stamp(1, 3, 200);
+        assert!(
+            matches!(next, Some(Next::Input { stamp, .. }) if stamp == expected),
+            "{next:?}"
+        );
+    }
+
+    /// Closed by the rule, or waiting after a `Restart`, the stage fills no
+    /// input: its own box and the waiting box stay zero.
+    #[test]
+    fn a_closed_stage_fills_no_input() {
+        for kind in [FailureKind::Fatal, FailureKind::Restart] {
+            let mut p = Protocol::new();
+            p.on(1, 0);
+            p.take();
+            p.finish(Outcome::Failed(kind));
+            for n in 2..6 {
+                p.on(n, n * 10);
+                assert!(zero(&p.stage.own), "{kind:?} {n}");
+                assert!(p.link.mailbox.waiting_is_empty_and_zero(), "{kind:?} {n}");
+            }
+        }
+    }
+
+    /// With the effect on, a frame's one section; at the edge one more;
+    /// with the effect off after it, none at all, and the store's lock is
+    /// not asked for either.
+    #[test]
+    fn the_effect_off_takes_no_lock_after_the_edge() {
+        let mut bench = Bench::new();
+        bench.settings.render.background = BackgroundEffect::Blur;
+        let mailbox = &bench.context.shared.background.mailbox;
+        let before = mailbox.sections();
+        bench.deliver(0);
+        bench.deliver(33);
+        let on = bench.context.shared.background.mailbox.sections();
+        assert_eq!(on - before, 2, "one section a frame");
+        bench.settings.render.background = BackgroundEffect::None;
+        bench.deliver(66);
+        let link = &bench.context.shared.background;
+        let (edge, store_locks) = (link.mailbox.sections(), link.store.locks());
+        assert_eq!(edge - on, 1, "the edge");
+        for k in 0..10 {
+            bench.deliver(100 + 33 * k);
+        }
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        let link = &bench.context.shared.background;
+        assert_eq!(link.mailbox.sections(), edge);
+        assert_eq!(link.store.locks(), store_locks, "the store's lock");
+    }
+
+    /// The switch-off edge waits for no frame: a pass with a capture error
+    /// takes it, in one section, leaving no picture in either box.
+    #[test]
+    fn the_switch_off_is_taken_on_a_capture_error_pass() {
+        let mut bench = Bench::new();
+        bench.settings.render.background = BackgroundEffect::Blur;
+        bench.deliver(0);
+        let link = &bench.context.shared.background;
+        assert!(!link.mailbox.waiting_is_empty_and_zero(), "premise: posted");
+        let before = link.mailbox.sections();
+        bench.settings.render.background = BackgroundEffect::None;
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        let link = &bench.context.shared.background;
+        assert_eq!(link.mailbox.sections() - before, 1, "the edge's section");
+        assert!(zero(&bench.stages.segment.own));
+        assert!(link.mailbox.waiting_is_empty_and_zero());
+        assert_eq!(bench.stages.segment.reported, Background::Off);
+    }
+
+    /// A new capture generation with the effect off since the loop's start
+    /// takes no lock either.
+    #[test]
+    fn a_new_generation_with_the_effect_off_since_the_start_takes_no_lock() {
+        let mut bench = Bench::new();
+        bench.deliver(0);
+        // Another capture of the same size: its frames are of a new
+        // generation.
+        let capture = FakeCapture::new();
+        let size = bench.context.size;
+        let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+        camera.deliver(
+            &bench.picture.picture(),
+            CaptureTime::from_duration(Duration::from_millis(33)),
+        );
+        let next = receivers[0].next_frame(Duration::from_secs(1));
+        assert!(next.is_ok(), "{:?}", next.as_ref().err());
+        bench.plan_next(&next);
+        drop(next);
+        bench.deliver(66);
+        assert_eq!(bench.context.shared.background.mailbox.sections(), 0);
+    }
+
+    /// A new generation discards the old device's waiting input and clears
+    /// the store, whether the stage is open or closed; a closed stage stays
+    /// closed.
+    #[test]
+    fn a_new_generation_does_not_run_the_old_devices_picture() {
+        for close in [false, true] {
+            let mut p = Protocol::new();
+            p.on(1, 0);
+            p.take();
+            p.finish(Outcome::Built);
+            p.on(2, 33);
+            if close {
+                p.link.mailbox.end();
+            }
+            p.on(3, 66);
+            assert!(
+                close || !p.link.mailbox.waiting_is_empty_and_zero(),
+                "premise"
+            );
+            assert!(
+                p.link
+                    .store
+                    .put(&matte_for(p.stamp(1, 3, 66)), p.link.store.count())
+            );
+            let new = p.stamp(2, 1, 100);
+            p.stage.generation_seen(&p.link, new, WAIT);
+            assert!(p.link.mailbox.waiting_is_empty_and_zero(), "{close}");
+            let mut out = empty_matte();
+            assert!(
+                !p.link.store.copy_for(p.stamp(1, 3, 66), &mut out),
+                "{close}"
+            );
+            let expected = if close {
+                Background::CannotRun
+            } else {
+                Background::Starting
+            };
+            assert_eq!(p.stage.reported, expected);
+        }
+    }
+
+    fn empty_matte() -> Matte {
+        Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT).unwrap()
+    }
+
+    fn matte_for(stamp: FrameStamp) -> Matte {
+        let mut matte = empty_matte();
+        matte.alpha_mut().fill(200);
+        matte.commit(stamp);
+        matte
+    }
+
+    /// The new generation's first frame, refused for its size, still
+    /// discards, clears the store and tells the matte thread to forget; the
+    /// old device's step in flight is measured from it, not from its own
+    /// capture time; the status reads starting.
+    #[test]
+    fn a_new_generation_of_another_size_clears_the_store_and_forgets() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        assert_eq!(p.on(2, 500), Background::Starting);
+        p.on(3, 550);
+        assert!(!zero(&p.stage.own), "premise: frame 2's untaken picture");
+        assert!(
+            p.link
+                .store
+                .put(&matte_for(p.stamp(1, 2, 500)), p.link.store.count())
+        );
+        let refused = picture_of(32, 18)
+            .frame(fixed_generation(2), 1, at(600))
+            .stamp();
+        p.stage.generation_seen(&p.link, refused, WAIT);
+        assert_eq!(p.stage.reported, Background::Starting);
+        assert!(p.link.mailbox.waiting_is_empty_and_zero());
+        assert!(zero(&p.stage.own));
+        let mut out = empty_matte();
+        assert!(!p.link.store.copy_for(p.stamp(1, 2, 500), &mut out));
+        assert_eq!(p.on_in(2, 2, 1500), Background::Starting, "900 ms after");
+        assert_eq!(p.count(), 0);
+        assert_eq!(p.next(), Some(Next::Forget));
+    }
+
+    #[test]
+    fn the_store_is_cleared_when_the_effect_is_switched_off() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        assert!(p.stage.was_on);
+        let n = p.stamp(1, 1, 0);
+        assert!(p.link.store.put(&matte_for(n), p.link.store.count()));
+        let mut out = empty_matte();
+        assert!(p.link.store.copy_for(n, &mut out), "premise: stored");
+        p.off();
+        assert!(!p.link.store.copy_for(n, &mut out));
+        assert_eq!(out.stamp(), None);
+        assert!(out.alpha().iter().all(|&a| a == 0));
+    }
+
+    /// A frame that is both a new capture generation and the switch-off
+    /// edge, taken as `Stages::plan` takes it (the generation first, then
+    /// the edge): the matte thread is told to drop everything once, and the
+    /// generation's `forget` goes with that drop; the store keeps nothing
+    /// and no box holds a picture.
+    #[test]
+    fn a_new_generation_on_the_switch_off_frame_drops_all_and_forgets_nothing_more() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.on(2, 33);
+        assert!(!zero(&p.stage.own), "premise: the older picture came back");
+        assert!(!p.link.mailbox.waiting_is_empty_and_zero(), "premise");
+        let old = p.stamp(1, 2, 33);
+        assert!(p.link.store.put(&matte_for(old), p.link.store.count()));
+        p.stage.generation_seen(&p.link, p.stamp(2, 1, 66), WAIT);
+        p.off();
+        assert_eq!(p.next(), Some(Next::DropAll));
+        assert_eq!(p.next(), None, "no forget after the drop");
+        let mut out = empty_matte();
+        assert!(!p.link.store.copy_for(old, &mut out));
+        assert!(zero(&p.stage.own) && zero(&p.matte_own));
+        assert!(p.link.mailbox.waiting_is_empty_and_zero());
+        assert_eq!(p.stage.reported, Background::Off);
+    }
+
+    /// The box a newer post handed back holds a picture the matte thread
+    /// never took; the edge zeroes it.
+    #[test]
+    fn the_edge_zeroes_an_own_box_that_holds_an_untaken_older_picture() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.on(2, 33);
+        assert!(!zero(&p.stage.own), "premise: the older picture came back");
+        p.off();
+        assert!(zero(&p.stage.own));
+        assert!(p.link.mailbox.waiting_is_empty_and_zero());
+    }
+
+    #[test]
+    fn a_stage_closed_for_an_hour_keeps_no_picture_in_any_box() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Fatal));
+        for minute in 1..=60 {
+            assert_eq!(p.on(minute, minute * 60_000), Background::CannotRun);
+            assert!(zero(&p.stage.own) && zero(&p.matte_own));
+            assert!(p.link.mailbox.waiting_is_empty_and_zero());
+        }
+    }
+
+    #[test]
+    fn a_dead_matte_thread_closes_the_stage_and_keeps_no_picture() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.link.mailbox.end();
+        assert_eq!(p.on(2, 33), Background::CannotRun);
+        assert!(p.link.mailbox.waiting_is_empty_and_zero());
+        assert!(zero(&p.stage.own));
+        assert_eq!(p.next(), Some(Next::DropAll));
+        assert_eq!(p.next(), None, "nothing posted");
+    }
+
+    #[test]
+    fn a_poisoned_mailbox_closes_the_stage() {
+        let mut p = Protocol::new();
+        p.on(1, 0);
+        p.link.mailbox.poison();
+        assert_eq!(p.on(2, 33), Background::CannotRun);
+        assert_eq!(p.stage.closed, Closed::ByRule);
+        assert!(zero(&p.stage.own));
     }
 }

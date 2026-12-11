@@ -44,6 +44,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
         emoji: EmojiChoice::default(),
         keep_covered: false,
         mask_hold: false,
+        background: garim_render::BackgroundEffect::None,
     }
 }
 
@@ -119,7 +120,8 @@ pub fn artwork() -> CoverArtwork {
     }
 }
 
-/// Fully transparent artwork, so 마스크 and 이모지 show their fill alone.
+/// Fully transparent artwork, so 마스크 shows its fill alone and 이모지 the
+/// picture under it.
 pub fn clear_artwork() -> CoverArtwork {
     artwork_of(solid([0; 4]))
 }
@@ -329,9 +331,4 @@ pub fn every_policy() -> [PolicyOutput; 8] {
     ]
 }
 
-pub const EVERY_STYLE: [CoverStyle; 4] = [
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Mask,
-    CoverStyle::Emoji,
-];
+pub const EVERY_STYLE: [CoverStyle; 3] = [CoverStyle::Mosaic, CoverStyle::Mask, CoverStyle::Emoji];

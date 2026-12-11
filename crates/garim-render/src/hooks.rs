@@ -10,7 +10,7 @@
 //! integer over 2^16 cm, so `f32` holds it exactly and
 //! `tools/mask_emulation.py` builds the same mesh bit for bit.
 
-use garim_core::{FacePose, FrameMut, FrameSize, StageError};
+use garim_core::{FacePose, FrameMut, FrameSize, Matte, StageError};
 
 use crate::mask_draw::{
     CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, mask_colour,
@@ -311,4 +311,36 @@ impl MaskBench {
         }
         Ok(opaque)
     }
+}
+
+/// A synthetic person matte of the model's size (256 x 144), unstamped:
+/// an ellipse about (128, 84) with radii 56 and 72 (it runs off the
+/// bottom), 255 inside, 0 outside, ramped over about a seventh of its
+/// radius. No outline of a person.
+pub fn soft_edge_matte() -> Matte {
+    let mut matte = flat_matte(0);
+    let rows = matte
+        .alpha_mut()
+        .as_chunks_mut::<256>()
+        .0
+        .iter_mut()
+        .enumerate();
+    for (y, row) in rows {
+        for (x, weight) in row.iter_mut().enumerate() {
+            let dx = (x as f64 - 128.0) / 56.0;
+            let dy = (y as f64 - 84.0) / 72.0;
+            let inside = (1.0 - (dx * dx + dy * dy).sqrt()) * 7.0;
+            *weight = (inside.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    matte
+}
+
+/// A matte of the model's size with every weight `value`, unstamped.
+pub fn flat_matte(value: u8) -> Matte {
+    let Some(mut matte) = Matte::new(256, 144) else {
+        unreachable!("a fixed nonzero size");
+    };
+    matte.alpha_mut().fill(value);
+    matte
 }

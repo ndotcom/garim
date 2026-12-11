@@ -419,6 +419,7 @@ mod tests {
             regions: 0,
             listed: [None; MOST_REGIONS],
             inner_error: false,
+            matte: None,
         }
     }
 

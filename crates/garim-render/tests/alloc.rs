@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use garim_core::test_support::{
-    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover,
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover, run_cover_with_matte,
 };
 use garim_core::{
     CaptureTime, CoverPlan, CoverPolicy, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting,
@@ -27,8 +27,8 @@ use garim_core::{
     RegionDraw, Slot, TrackId, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
-    MaskTestPoints, MosaicSize, RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
+    FrameCover, MaskShape, MaskTestPoints, MosaicSize, RenderSettings,
 };
 
 thread_local! {
@@ -101,6 +101,7 @@ fn settings(style: CoverStyle) -> RenderSettings {
         emoji: EmojiChoice::default(),
         keep_covered: false,
         mask_hold: false,
+        background: garim_render::BackgroundEffect::None,
     }
 }
 
@@ -187,12 +188,7 @@ fn cover_allocates_nothing_after_construction() {
         .iter()
         .map(|policy| fake_plan(frame.stamp(), *policy, &regions))
         .collect();
-    for style in [
-        CoverStyle::WholeFace,
-        CoverStyle::Mosaic,
-        CoverStyle::Mask,
-        CoverStyle::Emoji,
-    ] {
+    for style in [CoverStyle::Mosaic, CoverStyle::Mask, CoverStyle::Emoji] {
         // Without a whole-frame picture and with one, so the image cover's
         // copy is counted too.
         for artwork in [artwork(), artwork_with_picture(size)] {
@@ -205,6 +201,85 @@ fn cover_allocates_nothing_after_construction() {
             }
         }
     }
+}
+
+/// The background effect (ADR-0028), 흐림 and 이미지, with and without a
+/// picture, a soft-edged matte and none, under every state, with the
+/// freeze's keeping and with the hold's region blurs: nothing allocated.
+#[test]
+fn background_effect_allocates_nothing_per_frame() {
+    use garim_render::hooks::soft_edge_matte;
+    let size = FrameSize::new(320, 180).unwrap();
+    let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let mut matte = soft_edge_matte();
+    matte.commit(frame.stamp());
+    let regions = [
+        region_drawn(
+            PixelRect {
+                x: 25,
+                y: 25,
+                width: 75,
+                height: 90,
+            },
+            None,
+            None,
+            RegionDraw::Blur,
+        )
+        .unwrap(),
+        region(150, 88, 50, 50),
+    ];
+    let plans: Vec<CoverPlan> = every_policy()
+        .iter()
+        .map(|policy| fake_plan(frame.stamp(), *policy, &regions))
+        .collect();
+    let keeping = RenderSettings {
+        keep_covered: true,
+        ..settings(CoverStyle::Mosaic)
+    };
+    let hold = RenderSettings {
+        mask_hold: true,
+        ..settings(CoverStyle::Mask)
+    };
+    let effects = [BackgroundEffect::Blur, BackgroundEffect::Picture];
+    for (base, effect) in [keeping, hold]
+        .into_iter()
+        .flat_map(|s| effects.map(|e| (s, e)))
+    {
+        let settings = RenderSettings {
+            background: effect,
+            ..base
+        };
+        for artwork in [artwork(), artwork_with_picture(size)] {
+            let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+            for (plan, matte) in plans.iter().flat_map(|p| [(p, Some(&matte)), (p, None)]) {
+                let counted = allocations_in(|| {
+                    run_cover_with_matte(&mut cover, frame, plan, matte, out.frame_mut()).unwrap();
+                });
+                assert_eq!(counted, 0, "{effect:?} {:?}", plan.policy());
+            }
+        }
+    }
+}
+
+/// Every whole-frame and per-face policy.
+fn every_policy() -> [PolicyOutput; 8] {
+    use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+    [
+        PolicyOutput::Covered,
+        PolicyOutput::Holding,
+        PolicyOutput::FaceNotFound(StrongBlur),
+        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
+        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+        PolicyOutput::FaceNotFound(ShowAsIs),
+        PolicyOutput::FaceNotFound(Freeze),
+        PolicyOutput::NoPerson,
+    ]
 }
 
 /// `CoverPolicy::MAX_REGIONS` regions, each with a track and tilted eyes,
@@ -326,7 +401,7 @@ fn keeping_and_freezing_allocate_nothing() {
         .collect();
     let keeping = RenderSettings {
         keep_covered: true,
-        ..settings(CoverStyle::WholeFace)
+        ..settings(CoverStyle::Mosaic)
     };
     let mut cover = FrameCover::new(size, keeping, artwork()).unwrap();
     for (frame, plan) in &plans {

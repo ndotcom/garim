@@ -21,10 +21,12 @@ use std::time::{Duration, Instant};
 
 use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
+use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, SessionState, SetupFailure};
 
-use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS};
-use crate::pipeline::Status;
+use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
+use crate::pipeline::{BackgroundState, Status};
+use crate::platform::Frontmost;
 use crate::settings::MAX_CAMERA_BYTES;
 
 pub mod tray;
@@ -68,6 +70,11 @@ pub enum DriverStep {
     Finding,
     /// The extension's state could not be read: the button reads it again.
     Unreadable,
+    /// A Garim that was started by a Garim restarting itself still cannot
+    /// see the camera: quit and open Garim again.
+    StillMissing,
+    /// Garim could not restart itself: quit and open Garim again.
+    RestartFailed,
 }
 
 /// The camera driver's facts as the window reads them on a pass: one
@@ -84,6 +91,10 @@ pub(crate) struct DriverFacts {
     /// `listed` stays unknown and the state alone decides the screen. Once
     /// `true` it stays `true` in the system's driver.
     pub(crate) may_open: bool,
+    /// An update's replacement of Garim Camera is not finished. It picks
+    /// the checking frame's sentence and nothing else: no rule, step or
+    /// timer reads it.
+    pub(crate) replacing: bool,
 }
 
 impl DriverFacts {
@@ -92,6 +103,7 @@ impl DriverFacts {
         state: DriverSetup::NotApplicable,
         listed: None,
         may_open: true,
+        replacing: false,
     };
 }
 
@@ -121,12 +133,23 @@ impl DriverFacts {
 /// 6. No driver step and access pending: the camera access step.
 /// 7. Otherwise none (a refused access: the main view and its permission
 ///    panel).
+///
+/// Before all of these, in the restart state ([`restart_state`]),
+/// `restart` (the pass's [`restart`] decision) picks the screen: the
+/// waiting frame while the restart fires or holds (decided before the
+/// give-way of rule 1, which does not apply to it: its own bounds are the
+/// app's), screen 3 when it asks, and the two failure screens; `No` is
+/// today's screen. Outside the restart state `restart` is ignored.
 pub(crate) fn setup_step(
     access: Access,
     driver: DriverFacts,
     after_step: bool,
     unsettled_long: bool,
+    restart: Restart,
 ) -> Option<SetupStep> {
+    if let Some(step) = restart_step(driver, restart) {
+        return Some(step);
+    }
     let pending = access == Access::Pending;
     match driver_step(driver, after_step || pending) {
         Some(SetupStep::Checking | SetupStep::Driver(DriverStep::Finding))
@@ -161,6 +184,127 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
         D::Unknown => return (held || after_step).then_some(SetupStep::Checking),
         D::Approved => return held.then_some(SetupStep::Checking),
         D::NotApplicable => return None,
+    };
+    Some(SetupStep::Driver(screen))
+}
+
+/// How far this process's restart of itself has come. Never goes back to
+/// `None`: one attempt per process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// Nothing was launched.
+    None,
+    /// The lock was released and a new instance asked for; its answer, or
+    /// the deadline, is awaited.
+    Launching,
+    /// The restart did not happen and this process holds the lock.
+    Failed,
+}
+
+/// What a pass knows for [`restart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestartFacts {
+    /// This process was started by a Garim that restarted itself.
+    pub(crate) successor: bool,
+    pub(crate) attempt: Attempt,
+    /// The window shows its main screen to the user: not hidden to the
+    /// tray, not reported invisible, not minimised, on the main screen.
+    pub(crate) shown: bool,
+    /// What is in front, read once per pass.
+    pub(crate) frontmost: Frontmost,
+    /// The tray's Quit would go ahead (`tray::quit_allowed`).
+    pub(crate) quit_allowed: bool,
+    /// The keeper's phase is anything but idle ([`loop_alive`]).
+    pub(crate) loop_alive: bool,
+    /// In the restart state with no attempt made, the keeper has not been
+    /// idle for longer than the app's hold limit.
+    pub(crate) held_long: bool,
+    /// Nothing is unsaved in the settings and nothing owed by the guide.
+    pub(crate) saved: bool,
+}
+
+/// What the restart rule decides on a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Restart {
+    /// Not the restart state.
+    No,
+    /// Restart now.
+    Fire,
+    /// Wait on the waiting frame: a loop is stopping, or a launch is
+    /// awaited.
+    Hold,
+    /// Screen 3: the automatic restart may not fire on this pass.
+    Ask,
+    /// Screen 4: a restarted Garim still cannot see the camera.
+    StillMissing,
+    /// Screen 5: the attempt failed.
+    Failed,
+    /// Screen 5: the loop did not stop in time; nothing is launched.
+    GiveUp,
+}
+
+/// Whether `driver` is the restart state: the screen today's
+/// [`setup_step`] gives is "restart Garim" (switched on, the camera not
+/// listed to this process).
+pub(crate) fn restart_state(driver: DriverFacts) -> bool {
+    driver_step(driver, false) == Some(SetupStep::Driver(DriverStep::RestartGarim))
+}
+
+/// Whether a loop holds or may hold the camera: the keeper is starting,
+/// running or still stopping one.
+pub(crate) fn loop_alive(phase: Phase) -> bool {
+    phase != Phase::Idle
+}
+
+/// The restart rule for one pass; `pressed`: screen 3's button was pressed
+/// in this pass. `No` outside the restart state; else the first match:
+/// a successor never restarts (`StillMissing`); a failed attempt stays
+/// failed; a launch under way holds. With no attempt: unless pressed, a
+/// window not shown or anything but a clear front asks; a refused quit
+/// asks; a living loop holds, or gives up once held long; something
+/// unsaved asks unless pressed; else fire. Pure; every pass applies the
+/// guards again.
+pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -> Restart {
+    if !restart_state(driver) {
+        return Restart::No;
+    }
+    if facts.successor {
+        return Restart::StillMissing;
+    }
+    match facts.attempt {
+        Attempt::Failed => return Restart::Failed,
+        Attempt::Launching => return Restart::Hold,
+        Attempt::None => {}
+    }
+    let guarded = !facts.shown || facts.frontmost != Frontmost::Clear;
+    if guarded && !pressed || !facts.quit_allowed {
+        return Restart::Ask;
+    }
+    if facts.loop_alive {
+        return if facts.held_long {
+            Restart::GiveUp
+        } else {
+            Restart::Hold
+        };
+    }
+    if !facts.saved && !pressed {
+        return Restart::Ask;
+    }
+    Restart::Fire
+}
+
+/// The setup step `restart` gives in the restart state; `None` outside it
+/// and for `No`.
+fn restart_step(driver: DriverFacts, restart: Restart) -> Option<SetupStep> {
+    if !restart_state(driver) {
+        return None;
+    }
+    let screen = match restart {
+        Restart::No => return None,
+        Restart::Fire | Restart::Hold => return Some(SetupStep::Checking),
+        Restart::Ask => DriverStep::RestartGarim,
+        Restart::StillMissing => DriverStep::StillMissing,
+        Restart::Failed | Restart::GiveUp => DriverStep::RestartFailed,
     };
     Some(SetupStep::Driver(screen))
 }
@@ -260,6 +404,12 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-mask-standing",
     "state-strip-mask-blurred",
     "state-strip-mask-unavailable",
+    "state-strip-background-waiting-blur",
+    "state-strip-background-waiting-image",
+    "state-strip-background-waiting-solid",
+    "state-strip-background-unavailable-blur",
+    "state-strip-background-unavailable-image",
+    "state-strip-background-unavailable-solid",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
     "state-strip-stopped",
@@ -424,6 +574,13 @@ pub struct Facts {
     /// while the clock holds the strip back, and on every row but
     /// [`Row::FaceCovered`], which is the only row that reads it.
     pub mask_note: Option<MaskNote>,
+    /// What the strip says while the background effect is on and no
+    /// person-matte applies. Set by the window's passes from the loop's
+    /// status and from what the stored settings send without a matte
+    /// ([`background_condition`], through a [`BackgroundNoteClock`]); read
+    /// only on [`Row::FaceCovered`], [`Row::NoPerson`] and
+    /// [`Row::FaceNotFoundBlurred`].
+    pub background_note: Option<BackgroundNote>,
     /// The guide's sentence may be shown: no application has been seen
     /// reading Garim Camera yet, and the user did not close the sentence in
     /// this run. Set by the window's pass, as `mask_note` is; no row reads
@@ -459,6 +616,96 @@ impl MaskNote {
             MaskNote::Unavailable => "state-strip-mask-unavailable",
         }
     }
+}
+
+/// What is sent while the background effect is on and no person-matte
+/// applies to the frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoMatteOutput {
+    /// 흐림: the whole frame blurred, with the covers over it.
+    Blurred,
+    /// 이미지 with a whole-frame picture installed: that picture alone.
+    Picture,
+    /// 이미지 without one: the solid cover colour alone.
+    Solid,
+}
+
+/// Why no person-matte applies while the background effect is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackgroundFault {
+    /// The effect is starting, running or waiting to retry, and no frame
+    /// with a matte has been sent for longer than the status's bound.
+    Waiting,
+    /// The effect is closed by its rule, or does not answer.
+    CannotRun,
+}
+
+/// The strip's sentence about the background effect: why no matte applies,
+/// and what is sent instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BackgroundNote {
+    /// Why no matte applies.
+    pub fault: BackgroundFault,
+    /// What is sent instead.
+    pub sent: NoMatteOutput,
+}
+
+impl BackgroundNote {
+    /// The Fluent identifier of the strip that says this note; takes no
+    /// argument.
+    pub const fn strip_id(self) -> &'static str {
+        use BackgroundFault::{CannotRun, Waiting};
+        use NoMatteOutput::{Blurred, Picture, Solid};
+        match (self.fault, self.sent) {
+            (Waiting, Blurred) => "state-strip-background-waiting-blur",
+            (Waiting, Picture) => "state-strip-background-waiting-image",
+            (Waiting, Solid) => "state-strip-background-waiting-solid",
+            (CannotRun, Blurred) => "state-strip-background-unavailable-blur",
+            (CannotRun, Picture) => "state-strip-background-unavailable-image",
+            (CannotRun, Solid) => "state-strip-background-unavailable-solid",
+        }
+    }
+}
+
+/// What the stored `background` sends with no matte; `None` while the
+/// effect is off. `whole_frame_picture`: whether the installation has a
+/// whole-frame picture for 이미지.
+pub(crate) const fn no_matte_output(
+    background: BackgroundEffect,
+    whole_frame_picture: bool,
+) -> Option<NoMatteOutput> {
+    match background {
+        BackgroundEffect::None => None,
+        BackgroundEffect::Blur => Some(NoMatteOutput::Blurred),
+        BackgroundEffect::Picture if whole_frame_picture => Some(NoMatteOutput::Picture),
+        BackgroundEffect::Picture => Some(NoMatteOutput::Solid),
+    }
+}
+
+/// The background note the loop's `status` calls for (pure), for an effect
+/// that sends `sent` with no matte (`None`: the effect is off). A closed
+/// effect says so when the last frame had no matte or the wait is past its
+/// bound; an open one only once the wait is past its bound
+/// ([`Status::background_waiting`]). A stand is the caller's to handle
+/// (`Preview::background_note`): while a kept frame is sent, this note does
+/// not describe what goes out.
+pub(crate) fn background_condition(
+    status: &Status,
+    sent: Option<NoMatteOutput>,
+) -> Option<BackgroundNote> {
+    let sent = sent?;
+    let fault = match status.background {
+        BackgroundState::Off => None,
+        BackgroundState::CannotRun | BackgroundState::NotAnswering => (!status.matte_available
+            || status.background_waiting)
+            .then_some(BackgroundFault::CannotRun),
+        BackgroundState::Starting | BackgroundState::Running | BackgroundState::WaitingToRetry => {
+            status
+                .background_waiting
+                .then_some(BackgroundFault::Waiting)
+        }
+    };
+    fault.map(|fault| BackgroundNote { fault, sent })
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -1172,13 +1419,22 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// The guide's sentence goes only on the two rows that have no sentence of
 /// their own, [`Row::FaceCovered`] and [`Row::NoPerson`] (a mask note wins
 /// on the first), and never on facts that read a reader: that pass is the
-/// one that ends the guide.
+/// one that ends the guide. The background note ([`Facts::background_note`])
+/// comes first on the three rows whose picture it describes,
+/// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
+/// and on no other: a bare-face row keeps its warning.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let guide = || {
         (facts.guide && facts.readers != Readers::Reading).then(|| Message::plain(GUIDE_STRIP_ID))
     };
+    let background = facts
+        .background_note
+        .map(|note| Message::plain(note.strip_id()));
     match row {
+        Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred if background.is_some() => {
+            background
+        }
         // The only strip ui-spec gives this row names the app; a nameless
         // one is undecided, so without a name the row has no strip.
         Row::NormalCameraInUse => facts
@@ -1613,6 +1869,47 @@ impl MaskNoteClock {
     }
 }
 
+/// When the background note shows, from the condition on each pass
+/// ([`background_condition`]). Fed the time; reads no clock. It has no show
+/// delay, since [`Status::background_waiting`] already waits its bound and
+/// a closed effect is said at once; it keeps the last note for
+/// [`MASK_NOTE_HIDE_DELAY`] after the condition last held, so one frame with
+/// a matte does not flash the strip off and on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackgroundNoteClock {
+    last: Option<(Instant, BackgroundNote)>,
+}
+
+impl BackgroundNoteClock {
+    /// Records the condition at `now` and returns the note to show: a
+    /// condition that holds is shown at once; with none, the last note is
+    /// shown until [`MASK_NOTE_HIDE_DELAY`] after it last held, then the
+    /// clock is cleared. A `now` earlier than the instant stored counts as
+    /// that instant.
+    pub(crate) fn seen(
+        &mut self,
+        condition: Option<BackgroundNote>,
+        now: Instant,
+    ) -> Option<BackgroundNote> {
+        if let Some(note) = condition {
+            let at = self.last.map_or(now, |(last, _)| now.max(last));
+            self.last = Some((at, note));
+            return Some(note);
+        }
+        let (last, note) = self.last?;
+        if now.saturating_duration_since(last) < MASK_NOTE_HIDE_DELAY {
+            return Some(note);
+        }
+        self.last = None;
+        None
+    }
+
+    /// Drops the note: the next pass shows one only if its condition holds.
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 /// Whether the loop whose status is `status` is live, given that its
 /// composed-frame count has stood still for `still_for` (from
 /// [`StatusClock::seen`]). `None` is no loop. A loop whose last composed
@@ -1688,6 +1985,7 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            background_note: None,
             guide: false,
         }
     }
@@ -1737,6 +2035,19 @@ mod tests {
             .iter()
             .map(|(facts, camera_group)| window_view(facts, *camera_group))
             .collect();
+        // Each background note on each row that says it, so the files, the
+        // pseudo-locale and the fit of strips are checked for its sentence.
+        // Added here rather than to `one_facts_per_row`, whose sweeps pin
+        // the mask notes' strips on the face-covered row.
+        for (_, input) in background_rows() {
+            for (note, _) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                views.push(window_view(&with, false));
+            }
+        }
         views.push(StateView {
             row: Row::Resting,
             badge: badge_for(Row::Resting, &facts()),
@@ -2563,6 +2874,9 @@ mod tests {
                 fallback: None,
                 published_stood: false,
                 published_mask_blurred: false,
+                background: crate::pipeline::BackgroundState::Off,
+                matte_available: false,
+                background_waiting: false,
                 capture: None,
                 capture_standing: None,
                 inference: InferenceState::Running,
@@ -2780,6 +3094,9 @@ mod tests {
                 fallback: None,
                 published_stood: false,
                 published_mask_blurred: false,
+                background: crate::pipeline::BackgroundState::Off,
+                matte_available: false,
+                background_waiting: false,
                 capture: Some(garim_core::StageError::capture(CaptureErrorKind::Timeout)),
                 capture_standing: None,
                 inference: InferenceState::Unavailable,
@@ -3692,6 +4009,8 @@ mod tests {
                 camera_outdated: false,
                 // Changes the face-covered strip only; swept on its own.
                 mask_note: None,
+                // Changes three rows' strips only; swept on its own.
+                background_note: None,
                 // Changes two rows' strips only; swept on its own.
                 guide: false,
             }
@@ -3960,6 +4279,14 @@ mod tests {
         for note in MASK_NOTES {
             let input = Facts {
                 mask_note: Some(note),
+                ..facts()
+            };
+            returned.add_view(&window_view(&input, false));
+        }
+        // The background notes are set by the window's pass, not swept above.
+        for (note, _) in BACKGROUND_NOTES {
+            let input = Facts {
+                background_note: Some(note),
                 ..facts()
             };
             returned.add_view(&window_view(&input, false));
@@ -4942,6 +5269,7 @@ mod tests {
                 chosen_camera_not_found,
                 camera_outdated: false,
                 mask_note: None,
+                background_note: None,
                 guide: false,
             }
         })
@@ -5318,6 +5646,9 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            background: crate::pipeline::BackgroundState::Off,
+            matte_available: false,
+            background_waiting: false,
             capture: None,
             capture_standing: None,
             inference: crate::pipeline::InferenceState::Running,
@@ -5835,6 +6166,382 @@ mod tests {
         }
     }
 
+    // The background effect's note.
+
+    const SENT: [NoMatteOutput; 3] = [
+        NoMatteOutput::Blurred,
+        NoMatteOutput::Picture,
+        NoMatteOutput::Solid,
+    ];
+
+    /// The six notes, each with the identifier its strip must carry.
+    const BACKGROUND_NOTES: [(BackgroundNote, &str); 6] = [
+        (
+            waiting(NoMatteOutput::Blurred),
+            "state-strip-background-waiting-blur",
+        ),
+        (
+            waiting(NoMatteOutput::Picture),
+            "state-strip-background-waiting-image",
+        ),
+        (
+            waiting(NoMatteOutput::Solid),
+            "state-strip-background-waiting-solid",
+        ),
+        (
+            cannot_run(NoMatteOutput::Blurred),
+            "state-strip-background-unavailable-blur",
+        ),
+        (
+            cannot_run(NoMatteOutput::Picture),
+            "state-strip-background-unavailable-image",
+        ),
+        (
+            cannot_run(NoMatteOutput::Solid),
+            "state-strip-background-unavailable-solid",
+        ),
+    ];
+
+    const fn waiting(sent: NoMatteOutput) -> BackgroundNote {
+        BackgroundNote {
+            fault: BackgroundFault::Waiting,
+            sent,
+        }
+    }
+
+    const fn cannot_run(sent: NoMatteOutput) -> BackgroundNote {
+        BackgroundNote {
+            fault: BackgroundFault::CannotRun,
+            sent,
+        }
+    }
+
+    #[test]
+    fn no_matte_output_follows_the_effect_and_the_picture() {
+        use BackgroundEffect::{Blur, None as Off, Picture as Image};
+        let table = [
+            (Off, false, None),
+            (Off, true, None),
+            (Blur, false, Some(NoMatteOutput::Blurred)),
+            (Blur, true, Some(NoMatteOutput::Blurred)),
+            (Image, false, Some(NoMatteOutput::Solid)),
+            (Image, true, Some(NoMatteOutput::Picture)),
+        ];
+        for (effect, picture, expected) in table {
+            assert_eq!(
+                no_matte_output(effect, picture),
+                expected,
+                "{effect:?} {picture}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_background_note_ids_are_six_distinct_listed_ids() {
+        let mut seen = HashSet::new();
+        for (note, id) in BACKGROUND_NOTES {
+            assert_eq!(note.strip_id(), id, "{note:?}");
+            assert!(STATE_IDS.contains(&id), "{id}");
+            assert!(seen.insert(id), "{id}");
+        }
+    }
+
+    const BACKGROUND_STATES: [BackgroundState; 6] = [
+        BackgroundState::Off,
+        BackgroundState::Starting,
+        BackgroundState::Running,
+        BackgroundState::WaitingToRetry,
+        BackgroundState::CannotRun,
+        BackgroundState::NotAnswering,
+    ];
+
+    /// The fault the rule gives each state, written out by hand:
+    /// (state, matte available, waiting) to the fault, for a stored effect
+    /// that is on.
+    const FAULTS: [(BackgroundState, bool, bool, Option<BackgroundFault>); 24] = {
+        use BackgroundFault::{CannotRun as C, Waiting as W};
+        use BackgroundState as S;
+        [
+            (S::Off, false, false, None),
+            (S::Off, false, true, None),
+            (S::Off, true, false, None),
+            (S::Off, true, true, None),
+            (S::Starting, false, false, None),
+            (S::Starting, false, true, Some(W)),
+            (S::Starting, true, false, None),
+            (S::Starting, true, true, Some(W)),
+            (S::Running, false, false, None),
+            (S::Running, false, true, Some(W)),
+            (S::Running, true, false, None),
+            (S::Running, true, true, Some(W)),
+            (S::WaitingToRetry, false, false, None),
+            (S::WaitingToRetry, false, true, Some(W)),
+            (S::WaitingToRetry, true, false, None),
+            (S::WaitingToRetry, true, true, Some(W)),
+            (S::CannotRun, false, false, Some(C)),
+            (S::CannotRun, false, true, Some(C)),
+            (S::CannotRun, true, false, None),
+            (S::CannotRun, true, true, Some(C)),
+            (S::NotAnswering, false, false, Some(C)),
+            (S::NotAnswering, false, true, Some(C)),
+            (S::NotAnswering, true, false, None),
+            (S::NotAnswering, true, true, Some(C)),
+        ]
+    };
+
+    fn background_status(state: BackgroundState, matte: bool, waiting: bool) -> Status {
+        Status {
+            background: state,
+            matte_available: matte,
+            background_waiting: waiting,
+            ..running(COVERED)
+        }
+    }
+
+    #[test]
+    fn the_background_condition_table() {
+        let mut checked = 0;
+        for (state, matte, waiting, fault) in FAULTS {
+            let status = background_status(state, matte, waiting);
+            for sent in [None, Some(SENT[0]), Some(SENT[1]), Some(SENT[2])] {
+                let expected = match (sent, fault) {
+                    (Some(sent), Some(fault)) => Some(BackgroundNote { fault, sent }),
+                    _ => None,
+                };
+                let got = background_condition(&status, sent);
+                assert_eq!(got, expected, "{state:?} {matte} {waiting} {sent:?}");
+                checked += 1;
+            }
+        }
+        // Every state, each with every pair of flags, is in the table.
+        for state in BACKGROUND_STATES {
+            assert_eq!(FAULTS.iter().filter(|row| row.0 == state).count(), 4);
+        }
+        assert_eq!(checked, 6 * 4 * 4);
+    }
+
+    const WAITING_BLUR: Option<BackgroundNote> = Some(waiting(NoMatteOutput::Blurred));
+    const CANNOT_RUN_BLUR: Option<BackgroundNote> = Some(cannot_run(NoMatteOutput::Blurred));
+
+    /// Feeds `condition` at each of `millis` after `start`; what the last
+    /// one showed.
+    fn feed_background(
+        clock: &mut BackgroundNoteClock,
+        start: Instant,
+        condition: Option<BackgroundNote>,
+        millis: impl IntoIterator<Item = u64>,
+    ) -> Option<BackgroundNote> {
+        let mut shown = None;
+        for ms in millis {
+            shown = clock.seen(condition, start + Duration::from_millis(ms));
+        }
+        shown
+    }
+
+    #[test]
+    fn a_single_matte_frame_does_not_flash_the_note_off() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        assert_eq!(
+            feed_background(&mut clock, start, WAITING_BLUR, [0, 33]),
+            WAITING_BLUR
+        );
+        assert_eq!(feed_background(&mut clock, start, None, [66]), WAITING_BLUR);
+        assert_eq!(
+            feed_background(&mut clock, start, WAITING_BLUR, [99]),
+            WAITING_BLUR
+        );
+    }
+
+    #[test]
+    fn the_note_goes_after_the_hide_delay() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, WAITING_BLUR, [0, 500]);
+        assert_eq!(
+            feed_background(&mut clock, start, None, [600, 1499]),
+            WAITING_BLUR
+        );
+        assert_eq!(feed_background(&mut clock, start, None, [1500]), None);
+        // Gone for good: a later `None` does not bring it back.
+        assert_eq!(feed_background(&mut clock, start, None, [1600]), None);
+    }
+
+    #[test]
+    fn a_cannot_run_note_shows_at_once() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        assert_eq!(
+            feed_background(&mut clock, start, CANNOT_RUN_BLUR, [0]),
+            CANNOT_RUN_BLUR
+        );
+    }
+
+    #[test]
+    fn the_latest_condition_replaces_the_note() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, WAITING_BLUR, [0]);
+        assert_eq!(
+            feed_background(&mut clock, start, CANNOT_RUN_BLUR, [33]),
+            CANNOT_RUN_BLUR
+        );
+        assert_eq!(
+            feed_background(&mut clock, start, None, [500]),
+            CANNOT_RUN_BLUR
+        );
+        let image = Some(cannot_run(NoMatteOutput::Picture));
+        assert_eq!(feed_background(&mut clock, start, image, [600]), image);
+    }
+
+    #[test]
+    fn an_earlier_now_counts_as_the_instant_seen() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        let later = start + Duration::from_secs(5);
+        assert_eq!(clock.seen(WAITING_BLUR, later), WAITING_BLUR);
+        // An earlier instant than the one stored is no time after it.
+        assert_eq!(clock.seen(None, start), WAITING_BLUR);
+        assert_eq!(clock.seen(None, later + MASK_NOTE_HIDE_DELAY), None);
+    }
+
+    #[test]
+    fn feeding_the_background_clock_twice_at_one_instant_changes_nothing() {
+        let start = Instant::now();
+        for condition in [None, WAITING_BLUR, CANNOT_RUN_BLUR] {
+            let mut once = BackgroundNoteClock::default();
+            let mut twice = BackgroundNoteClock::default();
+            feed_background(&mut once, start, WAITING_BLUR, [0]);
+            feed_background(&mut twice, start, WAITING_BLUR, [0]);
+            let first = feed_background(&mut once, start, condition, [700]);
+            feed_background(&mut twice, start, condition, [700]);
+            assert_eq!(feed_background(&mut twice, start, condition, [700]), first);
+            for ms in [1000, 1699, 1700, 2000] {
+                assert_eq!(
+                    feed_background(&mut once, start, None, [ms]),
+                    feed_background(&mut twice, start, None, [ms]),
+                    "{condition:?} {ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_the_clock_drops_the_note() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, CANNOT_RUN_BLUR, [0]);
+        clock.clear();
+        assert_eq!(feed_background(&mut clock, start, None, [1]), None);
+    }
+
+    /// The three rows that say what is sent with no matte, with facts that
+    /// reach each.
+    fn background_rows() -> [(Row, Facts); 3] {
+        [
+            (Row::FaceCovered, facts()),
+            (Row::NoPerson, showing(PolicyOutput::NoPerson)),
+            (Row::FaceNotFoundBlurred, showing(BLUR)),
+        ]
+    }
+
+    #[test]
+    fn the_background_note_replaces_the_strip_on_its_three_rows() {
+        for (row, input) in background_rows() {
+            for (note, id) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, row, "{note:?}");
+                assert_eq!(shown.picture, preview(Some(id)), "{row:?} {note:?}");
+            }
+        }
+        // On the face-covered row the note wins over every mask note and
+        // the guide.
+        let guided = Facts {
+            readers: Readers::NoReader,
+            guide: true,
+            ..facts()
+        };
+        for (note, id) in BACKGROUND_NOTES {
+            for mask_note in [None, STANDING, BLURRED, Some(MaskNote::Unavailable)] {
+                let with = Facts {
+                    background_note: Some(note),
+                    mask_note,
+                    ..guided.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, Row::FaceCovered);
+                assert_eq!(shown.picture, preview(Some(id)), "{mask_note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_note_never_replaces_a_bare_face_row() {
+        let bare = [
+            (
+                Row::BareFaceSent,
+                Facts {
+                    published: Some(AS_IS),
+                    ..facts()
+                },
+            ),
+            (
+                Row::BareFaceLastSent,
+                Facts {
+                    published: Some(AS_IS),
+                    liveness: Liveness::Stopped,
+                    ..facts()
+                },
+            ),
+            (Row::BareFaceShownHere, showing(AS_IS)),
+        ];
+        for (row, input) in bare {
+            let without = view(&input);
+            assert_eq!(without.row, row);
+            for (note, _) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown, without, "{row:?} {note:?}");
+                assert_eq!(
+                    shown.bare_output_warning(),
+                    without.bare_output_warning(),
+                    "{row:?} {note:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row() {
+        let three = [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred];
+        let mut on_three = 0_u64;
+        for input in every_facts() {
+            let without = view(&input);
+            for (note, id) in BACKGROUND_NOTES {
+                let with = view(&Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                });
+                if three.contains(&without.row) {
+                    assert_eq!(
+                        StateView {
+                            picture: without.picture.clone(),
+                            ..with.clone()
+                        },
+                        without,
+                        "{input:?} {note:?}"
+                    );
+                    assert_eq!(with.strip(), Some(&Message::plain(id)), "{note:?}");
+                    on_three += 1;
+                } else {
+                    assert_eq!(with, without, "{input:?} {note:?}");
+                }
+            }
+        }
+        assert!(on_three > 0);
+    }
+
     // The setup steps (ui-spec 4.1).
 
     const ACCESSES: [Access; 3] = [Access::Granted, Access::Pending, Access::Refused];
@@ -5869,6 +6576,7 @@ mod tests {
             state,
             listed,
             may_open,
+            replacing: false,
         }
     }
 
@@ -5935,7 +6643,7 @@ mod tests {
     fn the_setup_step_table() {
         for (access, facts, after, long) in every_setup_input() {
             assert_eq!(
-                setup_step(access, facts, after, long),
+                setup_step(access, facts, after, long, Restart::No),
                 expected_step(access, facts, after, long),
                 "{access:?} {facts:?} after {after} long {long}"
             );
@@ -5944,7 +6652,9 @@ mod tests {
         // checking, and a settled one on the main view or (access pending)
         // the access step, never a Garim Camera screen.
         for access in ACCESSES {
-            let step = |state, listed| setup_step(access, driver(state, listed), false, false);
+            let step = |state, listed| {
+                setup_step(access, driver(state, listed), false, false, Restart::No)
+            };
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
             assert_eq!(
                 step(DriverSetup::NotRequested, None),
@@ -5974,7 +6684,8 @@ mod tests {
                 Access::Pending,
                 driver(DriverSetup::Unknown, Some(false)),
                 false,
-                false
+                false,
+                Restart::No
             ),
             Some(SetupStep::Checking)
         );
@@ -5984,8 +6695,15 @@ mod tests {
     /// first one.
     #[test]
     fn a_pending_access_waits_for_the_garim_camera_step() {
-        let pending =
-            |state, listed| setup_step(Access::Pending, driver(state, listed), false, false);
+        let pending = |state, listed| {
+            setup_step(
+                Access::Pending,
+                driver(state, listed),
+                false,
+                false,
+                Restart::No,
+            )
+        };
         assert_eq!(
             pending(DriverSetup::NotRequested, Some(false)),
             Some(SetupStep::Driver(DriverStep::Install))
@@ -6000,7 +6718,8 @@ mod tests {
                 Access::Pending,
                 driver(DriverSetup::Unknown, None),
                 true,
-                true
+                true,
+                Restart::No
             ),
             Some(SetupStep::CameraAccess)
         );
@@ -6011,7 +6730,7 @@ mod tests {
         for (access, facts, after, long) in every_setup_input() {
             if access == Access::Pending {
                 assert!(
-                    setup_step(access, facts, after, long).is_some(),
+                    setup_step(access, facts, after, long, Restart::No).is_some(),
                     "{facts:?} after {after} long {long}"
                 );
             }
@@ -6024,7 +6743,7 @@ mod tests {
             if facts.listed == Some(true) {
                 let expected = (access == Access::Pending).then_some(SetupStep::CameraAccess);
                 assert_eq!(
-                    setup_step(access, facts, after, long),
+                    setup_step(access, facts, after, long, Restart::No),
                     expected,
                     "{access:?} {facts:?}"
                 );
@@ -6036,10 +6755,13 @@ mod tests {
     fn an_unsettled_state_after_the_first_look_keeps_the_main_view() {
         let unsettled = driver(DriverSetup::Unknown, Some(false));
         assert!(driver_unsettled(unsettled));
-        assert_eq!(setup_step(Access::Granted, unsettled, false, false), None);
+        assert_eq!(
+            setup_step(Access::Granted, unsettled, false, false, Restart::No),
+            None
+        );
         // Right after a step the window waits on the checking frame.
         assert_eq!(
-            setup_step(Access::Granted, unsettled, true, false),
+            setup_step(Access::Granted, unsettled, true, false, Restart::No),
             Some(SetupStep::Checking)
         );
         // Not looked for yet is unsettled too; a settled state is not, and
@@ -6060,14 +6782,21 @@ mod tests {
         for (access, facts, after, long) in every_setup_input() {
             if access == Access::Refused {
                 assert_eq!(
-                    setup_step(access, facts, after, long),
+                    setup_step(access, facts, after, long, Restart::No),
                     expected_driver_step(facts, after, long),
                     "{facts:?} after {after} long {long}"
                 );
             }
         }
-        let refused =
-            |state, listed| setup_step(Access::Refused, driver(state, listed), false, false);
+        let refused = |state, listed| {
+            setup_step(
+                Access::Refused,
+                driver(state, listed),
+                false,
+                false,
+                Restart::No,
+            )
+        };
         assert_eq!(
             refused(DriverSetup::NotRequested, Some(false)),
             Some(SetupStep::Driver(DriverStep::Install))
@@ -6086,7 +6815,7 @@ mod tests {
                 && facts.state != DriverSetup::NotApplicable;
             if held {
                 assert!(
-                    setup_step(access, facts, after, long).is_some(),
+                    setup_step(access, facts, after, long, Restart::No).is_some(),
                     "{access:?} {facts:?} after {after} long {long}"
                 );
             }
@@ -6098,7 +6827,13 @@ mod tests {
     #[test]
     fn listed_unknown_is_checking_only_when_a_look_is_coming() {
         let step = |state, may_open| {
-            setup_step(Access::Granted, gated(state, None, may_open), false, false)
+            setup_step(
+                Access::Granted,
+                gated(state, None, may_open),
+                false,
+                false,
+                Restart::No,
+            )
         };
         let install = Some(SetupStep::Driver(DriverStep::Install));
         assert_eq!(
@@ -6119,7 +6854,7 @@ mod tests {
         // Under a held gate the wait does not give way.
         let held = gated(DriverSetup::Unknown, None, false);
         assert_eq!(
-            setup_step(Access::Granted, held, true, true),
+            setup_step(Access::Granted, held, true, true, Restart::No),
             Some(SetupStep::Checking)
         );
     }
@@ -6132,7 +6867,7 @@ mod tests {
                 for may_open in [false, true] {
                     let facts = gated(DriverSetup::Finding, listed, may_open);
                     assert_eq!(
-                        setup_step(access, facts, false, false),
+                        setup_step(access, facts, false, false, Restart::No),
                         finding,
                         "{facts:?}"
                     );
@@ -6141,11 +6876,17 @@ mod tests {
             }
             let listed = driver(DriverSetup::Finding, Some(true));
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
-            assert_eq!(setup_step(access, listed, false, false), settled);
+            assert_eq!(
+                setup_step(access, listed, false, false, Restart::No),
+                settled
+            );
         }
         // It gives way past its wait, as checking does.
         let open = driver(DriverSetup::Finding, None);
-        assert_eq!(setup_step(Access::Granted, open, true, true), None);
+        assert_eq!(
+            setup_step(Access::Granted, open, true, true, Restart::No),
+            None
+        );
         assert!(driver_hold(Some(Access::Granted), open, false));
         assert!(!driver_hold(Some(Access::Granted), open, true));
     }
@@ -6156,25 +6897,32 @@ mod tests {
         let screen = Some(SetupStep::Driver(DriverStep::Unreadable));
         for may_open in [false, true] {
             let facts = gated(unreadable, Some(false), may_open);
-            assert_eq!(setup_step(Access::Granted, facts, false, false), screen);
+            assert_eq!(
+                setup_step(Access::Granted, facts, false, false, Restart::No),
+                screen
+            );
         }
         assert_eq!(
             setup_step(
                 Access::Granted,
                 gated(unreadable, None, false),
                 false,
-                false
+                false,
+                Restart::No
             ),
             screen
         );
         // A look on its way: checking; listed: none.
         let coming = driver(unreadable, None);
         assert_eq!(
-            setup_step(Access::Granted, coming, false, false),
+            setup_step(Access::Granted, coming, false, false, Restart::No),
             Some(SetupStep::Checking)
         );
         let listed = driver(unreadable, Some(true));
-        assert_eq!(setup_step(Access::Granted, listed, false, false), None);
+        assert_eq!(
+            setup_step(Access::Granted, listed, false, false, Restart::No),
+            None
+        );
     }
 
     /// Walks `snapshots` as the window reads them, one per pass, under
@@ -6182,7 +6930,7 @@ mod tests {
     fn walk(access: Access, snapshots: &[(DriverFacts, Option<SetupStep>)]) {
         let mut after = false;
         for (index, (facts, expected)) in snapshots.iter().enumerate() {
-            let step = setup_step(access, *facts, after, false);
+            let step = setup_step(access, *facts, after, false, Restart::No);
             assert_eq!(step, *expected, "{access:?} #{index} {facts:?}");
             after = step.is_some();
         }
@@ -6499,9 +7247,289 @@ mod tests {
         }
         // Never one segment.
         for (access, facts, after, long) in every_setup_input() {
-            if let Some(step) = setup_step(access, facts, after, long) {
+            if let Some(step) = setup_step(access, facts, after, long, Restart::No) {
                 let progress = setup_progress(step, facts);
                 assert!(progress.is_none_or(|(_, total)| total == 2), "{step:?}");
+            }
+        }
+    }
+
+    /// The restart state: switched on, this process cannot see the camera.
+    fn restart_driver() -> DriverFacts {
+        driver(DriverSetup::ApprovedNotVisible, Some(false))
+    }
+
+    /// Facts under which the rule fires: shown, nothing in front, quit
+    /// allowed, no loop, nothing unsaved.
+    fn restart_facts() -> RestartFacts {
+        RestartFacts {
+            successor: false,
+            attempt: Attempt::None,
+            shown: true,
+            frontmost: Frontmost::Clear,
+            quit_allowed: true,
+            loop_alive: false,
+            held_long: false,
+            saved: true,
+        }
+    }
+
+    const ATTEMPTS: [Attempt; 3] = [Attempt::None, Attempt::Launching, Attempt::Failed];
+    const EVERY_RESTART: [Restart; 7] = [
+        Restart::No,
+        Restart::Fire,
+        Restart::Hold,
+        Restart::Ask,
+        Restart::StillMissing,
+        Restart::Failed,
+        Restart::GiveUp,
+    ];
+
+    fn restart_step_of(rule: Restart) -> Option<SetupStep> {
+        setup_step(Access::Granted, restart_driver(), false, false, rule)
+    }
+
+    #[test]
+    fn restart_fires_when_shown_clear_and_idle() {
+        for pressed in [false, true] {
+            assert_eq!(
+                restart(restart_driver(), restart_facts(), pressed),
+                Restart::Fire
+            );
+        }
+        // Not shown: asks (the window's own reading of "shown" is the
+        // app's tests').
+        let unseen = RestartFacts {
+            shown: false,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unseen, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_asks_while_system_settings_or_the_password_dialog_is_frontmost() {
+        let busy = RestartFacts {
+            frontmost: Frontmost::Busy,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), busy, false), Restart::Ask);
+        // The guard comes before the loop's: a loop held too long does
+        // not fail the attempt while System Settings is in front.
+        let held = RestartFacts {
+            loop_alive: true,
+            held_long: true,
+            ..busy
+        };
+        assert_eq!(restart(restart_driver(), held, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_does_not_fire_with_frontmost_unknown() {
+        let unknown = RestartFacts {
+            frontmost: Frontmost::Unknown,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unknown, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_holds_while_a_loop_runs() {
+        let alive = RestartFacts {
+            loop_alive: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), alive, false), Restart::Hold);
+        assert_eq!(restart(restart_driver(), alive, true), Restart::Hold);
+        for phase in [Phase::Starting, Phase::Running] {
+            assert!(loop_alive(phase), "{phase:?}");
+        }
+    }
+
+    /// A loop that is still closing the camera counts as alive, unlike
+    /// [`Facts::loop_exists_or_starting`].
+    #[test]
+    fn restart_holds_while_the_loop_is_stopping() {
+        assert!(loop_alive(Phase::Stopping));
+        assert!(!loop_alive(Phase::Idle));
+        let stopping = RestartFacts {
+            loop_alive: loop_alive(Phase::Stopping),
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), stopping, false), Restart::Hold);
+    }
+
+    #[test]
+    fn restart_gives_up_when_held_long() {
+        let long = RestartFacts {
+            loop_alive: true,
+            held_long: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), long, false), Restart::GiveUp);
+        assert_eq!(restart(restart_driver(), long, true), Restart::GiveUp);
+        assert_eq!(
+            restart_step_of(Restart::GiveUp),
+            screen(DriverStep::RestartFailed)
+        );
+        // With no loop the clock means nothing.
+        let idle = RestartFacts {
+            held_long: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), idle, false), Restart::Fire);
+    }
+
+    #[test]
+    fn restart_not_requested_when_quit_refused() {
+        let refused = RestartFacts {
+            quit_allowed: false,
+            ..restart_facts()
+        };
+        for pressed in [false, true] {
+            assert_eq!(restart(restart_driver(), refused, pressed), Restart::Ask);
+        }
+    }
+
+    #[test]
+    fn a_successor_never_restarts_and_shows_still_missing() {
+        for attempt in ATTEMPTS {
+            for pressed in [false, true] {
+                let facts = RestartFacts {
+                    successor: true,
+                    attempt,
+                    ..restart_facts()
+                };
+                let rule = restart(restart_driver(), facts, pressed);
+                assert_eq!(rule, Restart::StillMissing, "{attempt:?} {pressed}");
+            }
+        }
+        assert_eq!(
+            restart_step_of(Restart::StillMissing),
+            screen(DriverStep::StillMissing)
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_shows_its_screen_only_in_the_restart_state() {
+        let failed = RestartFacts {
+            attempt: Attempt::Failed,
+            ..restart_facts()
+        };
+        for pressed in [false, true] {
+            assert_eq!(restart(restart_driver(), failed, pressed), Restart::Failed);
+        }
+        assert_eq!(
+            restart_step_of(Restart::Failed),
+            screen(DriverStep::RestartFailed)
+        );
+        // The camera listed in the meantime: the main view.
+        let listed = driver(DriverSetup::ApprovedNotVisible, Some(true));
+        assert_eq!(restart(listed, failed, false), Restart::No);
+        for rule in EVERY_RESTART {
+            assert_eq!(
+                setup_step(Access::Granted, listed, false, false, rule),
+                None
+            );
+        }
+        // A launch under way holds the waiting frame in the state.
+        let launching = RestartFacts {
+            attempt: Attempt::Launching,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), launching, false), Restart::Hold);
+    }
+
+    #[test]
+    fn a_press_fires_without_the_shown_and_frontmost_guards() {
+        for frontmost in [Frontmost::Busy, Frontmost::Unknown, Frontmost::Clear] {
+            let facts = RestartFacts {
+                shown: false,
+                frontmost,
+                ..restart_facts()
+            };
+            assert_eq!(restart(restart_driver(), facts, true), Restart::Fire);
+            assert_eq!(restart(restart_driver(), facts, false), Restart::Ask);
+        }
+    }
+
+    #[test]
+    fn an_unsaved_choice_asks_instead_of_firing() {
+        let unsaved = RestartFacts {
+            saved: false,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unsaved, false), Restart::Ask);
+        assert_eq!(restart(restart_driver(), unsaved, true), Restart::Fire);
+    }
+
+    /// Everywhere but the restart state the rule says nothing and the
+    /// setup step is today's, whatever the facts and the rule given.
+    #[test]
+    fn the_rule_applies_only_to_approved_not_visible_unlisted() {
+        for (access, facts, after, long) in every_setup_input() {
+            let state = expected_driver_step(facts, false, false)
+                == screen(DriverStep::RestartGarim)
+                && facts.state == DriverSetup::ApprovedNotVisible;
+            let rule = restart(facts, restart_facts(), false);
+            assert_eq!(rule == Restart::Fire, state, "{facts:?}");
+            if !state {
+                assert_eq!(rule, Restart::No, "{facts:?}");
+                for given in EVERY_RESTART {
+                    assert_eq!(
+                        setup_step(access, facts, after, long, given),
+                        expected_step(access, facts, after, long),
+                        "{access:?} {facts:?} {given:?}"
+                    );
+                }
+            }
+        }
+        // In the state, "no" is today's screen.
+        assert_eq!(
+            restart_step_of(Restart::No),
+            screen(DriverStep::RestartGarim)
+        );
+        assert_eq!(
+            restart_step_of(Restart::Ask),
+            screen(DriverStep::RestartGarim)
+        );
+    }
+
+    #[test]
+    fn fire_and_hold_read_the_waiting_frame_and_the_tray_says_preparing() {
+        use tray::{Glyph, tray_view};
+        for rule in [Restart::Fire, Restart::Hold] {
+            let step = restart_step_of(rule);
+            assert_eq!(step, CHECKING_STEP, "{rule:?}");
+            let shown = tray_view(&facts(), false, step);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{rule:?}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
+        }
+        for rule in [
+            Restart::No,
+            Restart::Ask,
+            Restart::StillMissing,
+            Restart::Failed,
+            Restart::GiveUp,
+        ] {
+            let shown = tray_view(&facts(), false, restart_step_of(rule));
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{rule:?}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-setup-needed"));
+        }
+    }
+
+    /// The waiting frame of a restart has its own bounds and stays past
+    /// the unsettled wait, under any access.
+    #[test]
+    fn hold_is_not_given_way_by_unsettled_long() {
+        for access in ACCESSES {
+            for rule in [Restart::Fire, Restart::Hold] {
+                for (after, long) in [(false, true), (true, true)] {
+                    assert_eq!(
+                        setup_step(access, restart_driver(), after, long, rule),
+                        CHECKING_STEP,
+                        "{access:?} {rule:?}"
+                    );
+                }
             }
         }
     }

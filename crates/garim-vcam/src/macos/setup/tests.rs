@@ -1792,6 +1792,8 @@ const NEVER: Bounds = Bounds {
     wait: HOUR,
     retry: HOUR,
     burst: [HOUR, HOUR],
+    replaced_window: HOUR,
+    look: HOUR,
 };
 
 /// A `System` that records each submit and never answers. Its `InFlight`
@@ -2084,6 +2086,7 @@ fn the_delegate_routes_each_method_to_its_fact() {
                 id: 8,
                 entries: vec![]
             },
+            Event::Replacing { id: 7 },
             Event::ReplacementCancelled { id: 7 },
             failed(7, 11, true, true),
         ]
@@ -2107,7 +2110,13 @@ fn the_replacement_is_judged_from_the_kind_and_the_four_strings() {
             fact: Some(Event::ReplacementCancelled { id: 7 }),
         }
     );
-    assert_eq!(judge_replacement(Kind::Activation, 7, same, other), replace);
+    assert_eq!(
+        judge_replacement(Kind::Activation, 7, same, other),
+        Judged {
+            fact: Some(Event::Replacing { id: 7 }),
+            ..replace.clone()
+        }
+    );
     assert_eq!(judge_replacement(Kind::Read, 8, same, same), replace);
     assert_eq!(judge_replacement(Kind::Read, 8, same, other), replace);
 }
@@ -2221,6 +2230,7 @@ fn the_snapshot_is_one_word() {
                         listed,
                         in_place,
                         may_open,
+                        replacing: false,
                     };
                     assert_eq!(unpack(pack(snapshot)), snapshot);
                 }
@@ -2809,7 +2819,7 @@ fn the_published_sequences() {
 /// machine on a dispatch queue's thread) cache a callsite as never enabled
 /// (tokio-rs/tracing issues 3611 and 2874). Those helpers only count
 /// warnings; these tests need the text, and DEBUG too, so this keeps both.
-mod log_record {
+pub(in crate::macos) mod log_record {
     use std::cell::{Cell, RefCell};
     use std::fmt;
     use std::sync::OnceLock;
@@ -2830,7 +2840,7 @@ mod log_record {
     ///
     /// Panics if another global subscriber was installed first, and if this
     /// thread is already recording.
-    pub(super) fn logged(body: impl FnOnce()) -> Vec<(Level, String)> {
+    pub(in crate::macos) fn logged(body: impl FnOnce()) -> Vec<(Level, String)> {
         let installed = *INSTALLED
             .get_or_init(|| tracing::subscriber::set_global_default(RecordOnThread).is_ok());
         assert!(
@@ -3153,4 +3163,1016 @@ fn judge_replacement_logs_replacing_only_for_an_activation_with_different_versio
         [info("kept the installed extension: same versions")]
     );
     assert_eq!(info_and_above(&judged(Kind::Read, ("2", "1.0"))), []);
+}
+
+// --- the replacement and the early verdict ---------------------------------
+
+const FIRST_LOOK_FOUND: &str = "the first look found Garim Camera";
+const FIRST_LOOK_MISSED: &str = "the first look did not find Garim Camera";
+
+fn lost_checks_in(effects: &[Effect]) -> Vec<u64> {
+    effects
+        .iter()
+        .filter_map(|e| match *e {
+            Effect::After(Timer::LostCheck(n), delay) => {
+                assert_eq!(delay, Bounds::PRODUCT.look);
+                Some(n)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn stays_in(effects: &[Effect]) -> Vec<u64> {
+    effects
+        .iter()
+        .filter_map(|e| match *e {
+            Effect::After(Timer::Stayed(n), _) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+fn window(id: u64) -> Effect {
+    Effect::After(Timer::ReplacedWindow(id), Bounds::PRODUCT.replaced_window)
+}
+
+fn fire(machine: &mut Machine, timer: Timer) -> Vec<Effect> {
+    machine.step(Event::Timer(timer))
+}
+
+/// Answers every read `effects` submitted, and every read those answers
+/// submitted in turn, with `entries`; all the effects, `effects` included.
+fn reads_answer(machine: &mut Machine, effects: Vec<Effect>, entries: &[Entry]) -> Vec<Effect> {
+    let mut pending = reads_in(&effects);
+    let mut all = effects;
+    for _ in 0..10 {
+        let Some(read) = pending.pop() else {
+            return all;
+        };
+        let more = machine.step(found(read, entries));
+        pending.extend(reads_in(&more));
+        all.extend(more);
+    }
+    panic!("reads keep coming: {all:?}");
+}
+
+/// Steps `event` and answers the reads it causes with a switched-on copy.
+fn step_on(machine: &mut Machine, event: Event) -> Vec<Effect> {
+    let effects = machine.step(event);
+    reads_answer(machine, effects, &[ON])
+}
+
+/// The launch's update request (the launch read found the copy on) after
+/// its replacement callback answered "replace"; the request's id.
+fn replacing_launch() -> (Machine, u64) {
+    let (mut machine, activation) = launch_requesting();
+    assert_eq!(machine.step(Event::Replacing { id: activation }), []);
+    (machine, activation)
+}
+
+/// `replacing_launch`, then the first look lists the old device and the next
+/// look has lost it; the count of the check that loss armed.
+fn forced_loss() -> (Machine, u64, u64) {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let check = one(lost_checks_in(&machine.step(Event::Listed(false))));
+    (machine, activation, check)
+}
+
+/// `forced_loss`, then "completed" (asserting the window's timer), and the
+/// read the loss submitted (still in flight at "completed"), and every read
+/// since, answered with the copy on; the count of the check "completed"
+/// armed again in place of the loss's.
+fn forced_loss_completed() -> (Machine, u64, u64) {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let mut effects = machine.step(Event::Listed(false));
+    let lost = one(lost_checks_in(&effects));
+    let at_completed = machine.step(completed(activation));
+    assert!(
+        at_completed.contains(&window(activation)),
+        "{at_completed:?}"
+    );
+    let check = one(lost_checks_in(&at_completed));
+    assert_ne!(check, lost);
+    effects.extend(at_completed);
+    reads_answer(&mut machine, effects, &[ON]);
+    (machine, activation, check)
+}
+
+/// Three failed launch reads, so the gate opened with no switched-on copy
+/// known.
+fn unreadable_at_launch() -> Machine {
+    let (mut machine, read) = started();
+    let read = fail_and_retry(&mut machine, read);
+    let read = fail_and_retry(&mut machine, read);
+    machine.step(failed(read, 1));
+    assert!(machine.snapshot().may_open);
+    machine
+}
+
+#[test]
+fn a_first_listing_lost_during_a_replacement_waives_the_settle_after_one_look_period() {
+    let (mut machine, _, check) = forced_loss_completed();
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Unknown, "before the check");
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    // No `Timer::Settle` was ever stepped: the settle time was waived.
+}
+
+#[test]
+fn the_same_in_the_other_order_of_arrival() {
+    let (mut machine, activation) = replacing_launch();
+    let effects = machine.step(completed(activation));
+    assert!(effects.contains(&window(activation)), "{effects:?}");
+    reads_answer(&mut machine, effects, &[ON]);
+    machine.step(Event::Listed(true));
+    let effects = machine.step(Event::Listed(false));
+    let check = one(lost_checks_in(&effects));
+    reads_answer(&mut machine, effects, &[ON]);
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_loss_before_any_replacement_callback_does_not_count() {
+    let (mut machine, activation) = launch_requesting();
+    let mut effects = machine.step(Event::Listed(true));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    effects.extend(machine.step(Event::Replacing { id: activation }));
+    // The replacement's completion begins the settle again.
+    let at_completed = step_on(&mut machine, completed(activation));
+    let episode = one(settles_in(&at_completed));
+    effects.extend(at_completed);
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    fire(&mut machine, Timer::Settle(episode));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_users_activation_without_a_replacement_never_arms_the_second_trigger() {
+    let mut machine = launched(&[ON]);
+    let activation = requested(&mut machine);
+    let mut effects = step_on(&mut machine, completed(activation));
+    effects.extend(machine.step(Event::Listed(true)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert!(!machine.came_here);
+}
+
+#[test]
+fn a_listing_that_followed_a_not_listed_look_is_not_judged_early() {
+    let (mut machine, activation) = replacing_launch();
+    let mut effects = step_on(&mut machine, Event::Listed(false));
+    effects.extend(machine.step(Event::Listed(true)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    effects.extend(step_on(&mut machine, completed(activation)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+}
+
+#[test]
+fn two_not_listed_looks_close_together_do_not_decide() {
+    let (mut machine, _, check) = forced_loss_completed();
+    let mut effects = step_on(&mut machine, Event::Listed(false));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.lost_check, Some(check));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_camera_that_is_back_at_the_check_is_not_blind() {
+    let (mut machine, _, check) = forced_loss_completed();
+    machine.step(Event::Listed(true));
+    fire(&mut machine, Timer::LostCheck(check));
+    assert_eq!(machine.face().0, DriverSetup::Approved);
+    let effects = step_on(&mut machine, Event::Listed(false));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+}
+
+#[test]
+fn a_loss_after_the_replacement_window_keeps_the_settle() {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    fire(&mut machine, Timer::ReplacedWindow(activation));
+    machine.step(Event::Listed(true));
+    let effects = step_on(&mut machine, Event::Listed(false));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert_eq!(settles_in(&effects).len(), 1);
+}
+
+#[test]
+fn the_confirming_read_showing_the_copy_off_is_not_the_verdict() {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let read = one(reads_in(&machine.step(Event::Listed(false))));
+    let check = one(lost_checks_in(&machine.step(completed(activation))));
+    machine.step(Event::Listed(false));
+    fire(&mut machine, Timer::LostCheck(check));
+    assert_eq!(
+        machine.face().0,
+        DriverSetup::Unknown,
+        "no read of the episode"
+    );
+    // The read the completion asked for while the first was in flight.
+    let read = read_after(&mut machine, found(read, &[OFF]));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    machine.step(found(read, &[OFF]));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    assert!(machine.snapshot().in_place, "still being confirmed");
+    let read = read_after(&mut machine, Event::Timer(Timer::Confirm(activation)));
+    machine.step(found(read, &[OFF]));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    assert!(!machine.snapshot().in_place);
+}
+
+#[test]
+fn a_replacement_that_does_not_complete_forgets_itself() {
+    type Ending = fn(u64) -> Event;
+    let endings: [Ending; 3] = [
+        |id| failed(id, 9),
+        |id| finished_with(id, Finish::AfterReboot),
+        |id| finished_with(id, Finish::Unknown(7)),
+    ];
+    for ending in endings {
+        let (mut machine, activation) = replacing_launch();
+        let end = ending(activation);
+        let mut effects = step_on(&mut machine, end.clone());
+        assert!(!effects.contains(&window(activation)), "{end:?}");
+        assert!(!machine.snapshot().replacing, "{end:?}");
+        effects.extend(machine.step(Event::Listed(true)));
+        effects.extend(step_on(&mut machine, Event::Listed(false)));
+        assert_eq!(lost_checks_in(&effects), [] as [u64; 0], "{end:?}");
+    }
+}
+
+#[test]
+fn the_check_due_before_the_pair_waives_the_episode_when_it_begins() {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let read = one(reads_in(&machine.step(Event::Listed(false))));
+    machine.step(found(read, &[OFF]));
+    let effects = machine.step(completed(activation));
+    let burst_read = one(reads_in(&effects));
+    let check = one(lost_checks_in(&effects));
+    machine.step(Event::Listed(false));
+    fire(&mut machine, Timer::LostCheck(check));
+    assert!(machine.waive_due);
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    let effects = machine.step(found(burst_read, &[ON]));
+    let episode = one(settles_in(&effects));
+    assert_eq!(machine.settle, Settle::Passed(episode), "begun waived");
+    assert_eq!(machine.face().0, DriverSetup::Unknown, "no read of it yet");
+    reads_answer(&mut machine, effects, &[ON]);
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn replacing_is_published_until_a_listing_has_stayed_one_period() {
+    let (mut machine, activation) = launch_requesting();
+    assert!(!machine.snapshot().replacing);
+    machine.step(Event::Replacing { id: activation });
+    assert!(machine.snapshot().replacing);
+    step_on(&mut machine, completed(activation));
+    machine.step(Event::Listed(true));
+    assert!(machine.snapshot().replacing, "listed, not yet stayed");
+    let check = one(lost_checks_in(&step_on(&mut machine, Event::Listed(false))));
+    step_on(&mut machine, Event::Listed(false));
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    fire(&mut machine, Timer::ReplacedWindow(activation));
+    let snapshot = machine.snapshot();
+    assert_eq!(snapshot.state, DriverSetup::ApprovedNotVisible);
+    assert!(snapshot.replacing, "after the window, in the verdict");
+    let stay = one(stays_in(&machine.step(Event::Listed(true))));
+    assert!(machine.snapshot().replacing);
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+}
+
+#[test]
+fn replacing_is_false_without_a_replacement() {
+    let (mut machine, activation) = launch_requesting();
+    step_on(&mut machine, Event::ReplacementCancelled { id: activation });
+    machine.step(Event::Listed(true));
+    assert!(!machine.snapshot().replacing, "kept");
+    let (mut machine, _, read) = approved_here(&[]);
+    machine.step(found(read, &[ON]));
+    let effects = machine.step(Event::Listed(true));
+    assert_eq!(stays_in(&effects), [] as [u64; 0]);
+    assert!(!machine.snapshot().replacing, "a first activation");
+}
+
+#[test]
+fn the_snapshot_word_round_trips_replacing() {
+    for replacing in [false, true] {
+        for listed in [None, Some(false), Some(true)] {
+            for (in_place, may_open) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let snapshot = SetupSnapshot {
+                    state: DriverSetup::ApprovedNotVisible,
+                    listed,
+                    in_place,
+                    may_open,
+                    replacing,
+                };
+                assert_eq!(unpack(pack(snapshot)), snapshot);
+            }
+        }
+    }
+    let only = SetupSnapshot {
+        state: DriverSetup::NotApplicable,
+        listed: None,
+        in_place: false,
+        may_open: false,
+        replacing: true,
+    };
+    assert_eq!(pack(only), 1 << 12);
+}
+
+#[test]
+fn judge_replacement_queues_the_replacing_fact_for_an_activation_only() {
+    let same = ("12", "0.1.0");
+    let other = ("13", "0.1.0");
+    assert_eq!(
+        judge_replacement(Kind::Activation, 7, same, other).fact,
+        Some(Event::Replacing { id: 7 })
+    );
+    assert_eq!(judge_replacement(Kind::Read, 8, same, other).fact, None);
+    assert_eq!(
+        judge_replacement(Kind::Activation, 7, same, same).fact,
+        Some(Event::ReplacementCancelled { id: 7 })
+    );
+}
+
+#[test]
+fn the_replacing_fact_is_not_an_answer_of_the_request() {
+    let (mut machine, activation) = launch_requesting();
+    let effects = machine.step(Event::Replacing { id: activation });
+    assert!(!effects.contains(&Effect::LaunchEnded), "{effects:?}");
+    assert_eq!(machine.phase, Phase::Requesting(activation));
+    assert!(!machine.snapshot().may_open);
+    assert_eq!(machine.answer, None);
+    let effects = fire(&mut machine, Timer::Cap(activation));
+    assert!(effects.contains(&Effect::LaunchEnded));
+    assert_eq!(machine.answer, Some(Answer::Failed(SetupFailure::Other)));
+}
+
+#[test]
+fn a_lost_check_fired_at_once_does_not_decide_on_the_arming_look_alone() {
+    let (mut machine, _, check) = forced_loss_completed();
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_cap_after_replacing_keeps_the_window_for_its_time() {
+    let (mut machine, activation) = replacing_launch();
+    let effects = fire(&mut machine, Timer::Cap(activation));
+    assert!(effects.contains(&window(activation)), "{effects:?}");
+    reads_answer(&mut machine, effects, &[ON]);
+    assert!(machine.snapshot().may_open);
+    machine.step(Event::Listed(true));
+    assert_eq!(lost_checks_in(&machine.step(Event::Listed(false))).len(), 1);
+
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, Event::Timer(Timer::Cap(activation)));
+    fire(&mut machine, Timer::ReplacedWindow(activation));
+    machine.step(Event::Listed(true));
+    assert_eq!(
+        lost_checks_in(&machine.step(Event::Listed(false))),
+        [] as [u64; 0]
+    );
+}
+
+#[test]
+fn a_button_request_inside_the_window_keeps_it_open() {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    let button = requested(&mut machine);
+    assert_ne!(button, activation);
+    step_on(&mut machine, Event::ReplacementCancelled { id: button });
+    machine.step(Event::Listed(true));
+    assert_eq!(lost_checks_in(&machine.step(Event::Listed(false))).len(), 1);
+}
+
+#[test]
+fn the_forced_sequence_with_a_read_flip_reaches_the_verdict_at_the_check() {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let read = one(reads_in(&machine.step(Event::Listed(false))));
+    machine.step(found(read, &[OFF]));
+    let effects = machine.step(completed(activation));
+    let burst_read = one(reads_in(&effects));
+    let check = one(lost_checks_in(&effects));
+    assert_eq!(
+        reads_in(&machine.step(found(burst_read, &[ON]))),
+        [] as [u64; 0]
+    );
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn replacing_is_false_after_a_replacement_that_failed() {
+    for end in [Finish::AfterReboot, Finish::Unknown(7)] {
+        let (mut machine, activation) = replacing_launch();
+        machine.step(finished_with(activation, end));
+        assert!(!machine.snapshot().replacing, "{end:?}");
+    }
+    let (mut machine, activation) = replacing_launch();
+    machine.step(failed(activation, 9));
+    assert!(!machine.snapshot().replacing, "failed");
+}
+
+#[test]
+fn a_stayed_timer_after_a_flip_is_ignored() {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    let first = one(stays_in(&machine.step(Event::Listed(true))));
+    machine.step(Event::Listed(false));
+    let second = one(stays_in(&machine.step(Event::Listed(true))));
+    fire(&mut machine, Timer::Stayed(first));
+    assert!(machine.snapshot().replacing);
+    fire(&mut machine, Timer::Stayed(second));
+    assert!(!machine.snapshot().replacing);
+}
+
+#[test]
+fn approved_not_visible_does_not_flap_while_nothing_changes() {
+    let (mut machine, _, check) = forced_loss_completed();
+    step_on(&mut machine, Event::Listed(false));
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    let mut states = Vec::new();
+    for _ in 0..3 {
+        step_on(&mut machine, Event::Listed(false));
+        states.push(machine.face().0);
+        step_on(&mut machine, Event::Refresh);
+        states.push(machine.face().0);
+    }
+    assert!(
+        states.iter().all(|s| *s == DriverSetup::ApprovedNotVisible),
+        "{states:?}"
+    );
+    machine.step(Event::Listed(true));
+    assert_eq!(machine.face().0, DriverSetup::Approved);
+    let effects = step_on(&mut machine, Event::Listed(false));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    fire(&mut machine, Timer::Settle(one(settles_in(&effects))));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_second_replacement_in_one_run_resets_replacing() {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    let stay = one(stays_in(&machine.step(Event::Listed(true))));
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+    let button = requested(&mut machine);
+    machine.step(Event::Replacing { id: button });
+    assert!(machine.snapshot().replacing);
+    assert_eq!(machine.replaced, Replaced::Open(button));
+}
+
+#[test]
+fn a_listing_after_a_fired_check_cancels_it() {
+    let (mut machine, _, check) = forced_loss_completed();
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    machine.step(Event::Listed(true));
+    let effects = step_on(&mut machine, Event::Listed(false));
+    let episode = one(settles_in(&effects));
+    assert_eq!(machine.settle, Settle::Running(episode));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Unknown, "until the settle");
+    fire(&mut machine, Timer::Settle(episode));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_replacement_that_fails_after_the_loss_drops_the_check() {
+    let (mut machine, activation, check) = forced_loss();
+    step_on(&mut machine, failed(activation, 9));
+    assert_eq!(machine.lost_check, None);
+    step_on(&mut machine, Event::Listed(false));
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert!(!machine.waive_due);
+    assert!(!machine.check_fired);
+    assert!(matches!(machine.settle, Settle::Running(_)));
+}
+
+#[test]
+fn an_ordinary_launch_never_comes_into_place_here() {
+    type Ending = fn(u64) -> Event;
+    let endings: [Ending; 2] = [|id| Event::ReplacementCancelled { id }, completed];
+    for ending in endings {
+        let (mut machine, activation) = launch_requesting();
+        let mut effects = step_on(&mut machine, ending(activation));
+        effects.extend(step_on(&mut machine, Event::Listed(false)));
+        effects.extend(step_on(&mut machine, Event::Listed(false)));
+        assert!(!machine.came_here);
+        assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+        let episode = one(settles_in(&effects));
+        assert_eq!(machine.face().0, DriverSetup::Unknown);
+        fire(&mut machine, Timer::Settle(episode));
+        assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    }
+}
+
+#[test]
+fn finding_does_not_begin_in_a_replacement() {
+    let (mut machine, activation) = replacing_launch();
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[OFF]));
+    machine.step(completed(activation));
+    let snapshot = machine.snapshot();
+    assert_eq!(snapshot.state, DriverSetup::Unknown);
+    assert!(snapshot.replacing);
+}
+
+#[test]
+fn a_miss_at_the_first_look_after_coming_into_place_waives_after_one_period() {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    assert!(machine.came_here);
+    let effects = step_on(&mut machine, Event::Listed(false));
+    let check = one(lost_checks_in(&effects));
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_listing_before_the_check_cancels_the_first_trigger() {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    let check = one(lost_checks_in(&step_on(&mut machine, Event::Listed(false))));
+    machine.step(Event::Listed(true));
+    assert_eq!(machine.face().0, DriverSetup::Approved);
+    fire(&mut machine, Timer::LostCheck(check));
+    let effects = step_on(&mut machine, Event::Listed(false));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+}
+
+#[test]
+fn the_first_look_is_logged_once() {
+    for (first, text) in [(false, FIRST_LOOK_MISSED), (true, FIRST_LOOK_FOUND)] {
+        let mut machine = launched(&[ON]);
+        let lines = log_record::logged(|| {
+            machine.step(Event::Listed(first));
+            machine.step(Event::Listed(first));
+            machine.step(Event::Listed(!first));
+        });
+        assert_eq!(info_and_above(&lines), [info(text)]);
+    }
+}
+
+#[test]
+fn a_first_approval_edge_comes_into_place_once() {
+    // By the button's request completing, then a read showing the copy on.
+    let (mut machine, _, read) = approved_here(&[]);
+    assert!(machine.came_here);
+    let mut effects = machine.step(found(read, &[ON]));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects).len(), 1, "{effects:?}");
+    // By a read, then the request completing.
+    let mut machine = launched(&[OFF]);
+    let read = read_after(&mut machine, Event::Refresh);
+    let mut effects = machine.step(found(read, &[ON]));
+    assert!(machine.came_here);
+    let activation = requested(&mut machine);
+    effects.extend(step_on(&mut machine, completed(activation)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects).len(), 1, "{effects:?}");
+}
+
+#[test]
+fn a_first_look_before_coming_into_place_arms_when_it_comes() {
+    let mut machine = unreadable_at_launch();
+    let effects = machine.step(Event::Listed(false));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    let read = read_after(&mut machine, Event::Refresh);
+    let check = one(lost_checks_in(&machine.step(found(read, &[ON]))));
+    assert!(machine.came_here);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_first_look_before_coming_into_place_and_a_listing_since_never_arms() {
+    let mut machine = unreadable_at_launch();
+    machine.step(Event::Listed(false));
+    machine.step(Event::Listed(true));
+    let read = read_after(&mut machine, Event::Refresh);
+    let mut effects = machine.step(found(read, &[ON]));
+    assert!(machine.came_here);
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    let episode = one(settles_in(&effects));
+    assert_eq!(machine.settle, Settle::Running(episode));
+}
+
+#[test]
+fn may_open_is_true_in_the_step_of_completed_for_an_update() {
+    let (mut machine, activation) = replacing_launch();
+    assert!(!machine.snapshot().may_open);
+    machine.step(completed(activation));
+    assert!(machine.snapshot().may_open);
+}
+
+#[test]
+fn a_launch_read_that_failed_then_reads_on_counts_as_coming_into_place() {
+    let (mut machine, read) = started();
+    machine.step(failed(read, 1));
+    assert_eq!(machine.phase, Phase::Ended);
+    assert!(!machine.came_here);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[ON]));
+    assert!(machine.came_here);
+}
+
+#[test]
+fn a_first_look_that_lists_never_arms_the_first_trigger() {
+    let (mut machine, _, read) = approved_here(&[]);
+    assert!(machine.came_here);
+    let mut effects = machine.step(found(read, &[ON]));
+    effects.extend(machine.step(Event::Listed(true)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    let episode = one(settles_in(&effects));
+    assert_eq!(machine.settle, Settle::Running(episode));
+}
+
+#[test]
+fn a_first_approval_miss_goes_from_finding_to_approved_not_visible_at_the_check() {
+    let mut machine = launched(&[OFF]);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[ON]));
+    assert_eq!(machine.face().0, DriverSetup::Finding);
+    let finding_end = machine.finding_until.unwrap();
+    let check = one(lost_checks_in(&step_on(&mut machine, Event::Listed(false))));
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::Finding);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    fire(&mut machine, Timer::FindingEnd(finding_end));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn replacing_stays_true_while_the_old_device_is_listed_before_the_request_ends() {
+    let (mut machine, activation) = replacing_launch();
+    let effects = step_on(&mut machine, Event::NeedsApproval { id: activation });
+    assert!(effects.contains(&Effect::LaunchEnded));
+    let effects = machine.step(Event::Listed(true));
+    assert_eq!(stays_in(&effects), [] as [u64; 0], "the old device");
+    assert!(machine.snapshot().replacing);
+    let effects = step_on(&mut machine, completed(activation));
+    let stay = one(stays_in(&effects));
+    assert!(machine.snapshot().replacing);
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+}
+
+#[test]
+fn a_second_replacement_with_the_camera_listed_throughout_ends_replacing_one_period_after_completed()
+ {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, completed(activation));
+    let stay = one(stays_in(&machine.step(Event::Listed(true))));
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+    let button = requested(&mut machine);
+    machine.step(Event::Replacing { id: button });
+    assert!(machine.snapshot().replacing);
+    assert_eq!(stays_in(&machine.step(Event::Listed(true))), [] as [u64; 0]);
+    let stay = one(stays_in(&step_on(&mut machine, completed(button))));
+    assert_eq!(stays_in(&machine.step(Event::Listed(true))), [] as [u64; 0]);
+    assert!(machine.snapshot().replacing);
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+}
+
+/// The launch's update awaits approval (the launch step ends, the cap never
+/// fires), and the old device's listing is lost and its check comes due
+/// before "completed"; the machine and the count of that check.
+fn check_due_before_completed() -> (Machine, u64, u64) {
+    let (mut machine, activation) = replacing_launch();
+    step_on(&mut machine, Event::NeedsApproval { id: activation });
+    machine.step(Event::Listed(true));
+    let check = one(lost_checks_in(&step_on(&mut machine, Event::Listed(false))));
+    step_on(&mut machine, Event::Listed(false));
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert!(machine.waive_due);
+    (machine, activation, check)
+}
+
+#[test]
+fn a_check_due_before_completed_is_counted_again_from_completed() {
+    let (mut machine, activation, check) = check_due_before_completed();
+    let fresh = one(lost_checks_in(&step_on(
+        &mut machine,
+        completed(activation),
+    )));
+    assert_ne!(fresh, check);
+    assert!(!machine.waive_due);
+    assert!(!machine.check_fired);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(fresh)));
+    assert_ne!(
+        machine.face().0,
+        DriverSetup::ApprovedNotVisible,
+        "no later look"
+    );
+    step_on(&mut machine, Event::Listed(false));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn completed_after_a_check_came_due_is_not_the_verdict_in_its_step() {
+    let (mut machine, activation, _) = check_due_before_completed();
+    step_on(&mut machine, completed(activation));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    step_on(&mut machine, Event::Listed(true));
+    assert_eq!(machine.face().0, DriverSetup::Approved, "the new device");
+}
+
+#[test]
+fn a_capped_replacement_whose_listing_is_lost_reaches_the_verdict_by_a_read() {
+    for (entries, verdict) in [([ON], true), ([OFF], false)] {
+        let (mut machine, activation) = replacing_launch();
+        let effects = fire(&mut machine, Timer::Cap(activation));
+        reads_answer(&mut machine, effects, &entries);
+        machine.step(Event::Listed(true));
+        let effects = machine.step(Event::Listed(false));
+        let check = one(lost_checks_in(&effects));
+        reads_answer(&mut machine, effects, &entries);
+        let effects = machine.step(Event::Listed(false));
+        reads_answer(&mut machine, effects, &entries);
+        assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+        let effects = fire(&mut machine, Timer::LostCheck(check));
+        reads_answer(&mut machine, effects, &entries);
+        assert_eq!(
+            machine.face().0 == DriverSetup::ApprovedNotVisible,
+            verdict,
+            "{entries:?}"
+        );
+    }
+}
+
+fn count_of(lines: &[(tracing::Level, String)], text: &str) -> usize {
+    info_and_above(lines)
+        .iter()
+        .filter(|line| **line == info(text))
+        .count()
+}
+
+#[test]
+fn the_early_verdict_lines_are_logged_once_each() {
+    const LOST: &str = "the listed Garim Camera went away during the replacement";
+    const NOT_LISTED: &str = "Garim Camera is not listed after the extension came into place";
+    const VERDICT: &str = "this process does not list Garim Camera";
+    let (mut machine, activation) = replacing_launch();
+    let lines = log_record::logged(|| {
+        machine.step(Event::Listed(true));
+        step_on(&mut machine, Event::Listed(false));
+        step_on(&mut machine, completed(activation));
+        step_on(&mut machine, Event::Listed(false));
+    });
+    assert_eq!(count_of(&lines, LOST), 1, "{lines:?}");
+    assert_eq!(count_of(&lines, NOT_LISTED), 0, "{lines:?}");
+
+    let (mut machine, activation) = replacing_launch();
+    let lines = log_record::logged(|| {
+        step_on(&mut machine, completed(activation));
+        step_on(&mut machine, Event::Listed(false));
+        step_on(&mut machine, Event::Listed(false));
+    });
+    assert_eq!(count_of(&lines, NOT_LISTED), 1, "{lines:?}");
+    assert_eq!(count_of(&lines, LOST), 0, "{lines:?}");
+
+    let (mut machine, _, check) = forced_loss_completed();
+    let lines = log_record::logged(|| {
+        step_on(&mut machine, Event::Listed(false));
+        step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+        for _ in 0..3 {
+            step_on(&mut machine, Event::Listed(false));
+            step_on(&mut machine, Event::Refresh);
+        }
+    });
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    assert_eq!(count_of(&lines, VERDICT), 1, "{lines:?}");
+}
+
+#[test]
+fn a_second_replacement_that_fails_inside_the_first_window_drops_the_check() {
+    // An armed check, then one that fired and waits for a later look.
+    for fire_it in [false, true] {
+        let (mut machine, activation) = replacing_launch();
+        step_on(&mut machine, completed(activation));
+        machine.step(Event::Listed(true));
+        let check = one(lost_checks_in(&step_on(&mut machine, Event::Listed(false))));
+        if fire_it {
+            step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+            assert!(machine.check_fired);
+        }
+        let button = requested(&mut machine);
+        machine.step(Event::Replacing { id: button });
+        step_on(&mut machine, failed(button, 9));
+        assert_eq!(machine.replaced, Replaced::None);
+        assert_eq!(machine.lost_check, None);
+        assert!(!machine.check_fired);
+        assert!(!machine.waive_due);
+        step_on(&mut machine, Event::Listed(false));
+        step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+        // The failure's answer outranks the settle in the fold, so the
+        // settle is read from the machine: it waits for its own time again.
+        let Settle::Running(episode) = machine.settle else {
+            panic!("{:?}", machine.settle);
+        };
+        fire(&mut machine, Timer::Settle(episode));
+        assert_eq!(machine.settle, Settle::Passed(episode));
+    }
+}
+
+#[test]
+fn the_early_verdict_comes_at_most_once_per_run() {
+    let (mut machine, _, check) = forced_loss_completed();
+    step_on(&mut machine, Event::Listed(false));
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    machine.step(Event::Listed(true));
+    let button = requested(&mut machine);
+    machine.step(Event::Replacing { id: button });
+    let mut effects = step_on(&mut machine, completed(button));
+    effects.extend(machine.step(Event::Listed(true)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    effects.extend(step_on(&mut machine, Event::Listed(false)));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.face().0, DriverSetup::Unknown);
+    fire(&mut machine, Timer::Settle(one(settles_in(&effects))));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+/// The launch's request (with `Replacing` when `replacing`) awaits
+/// approval; the first look misses (no check is armed: nothing came into
+/// place yet) and episode 1's own settle time passes with a read of it
+/// showing the copy on; the machine and the request's id.
+fn settle_passed_awaiting_approval(replacing: bool) -> (Machine, u64) {
+    let (mut machine, activation) = if replacing {
+        replacing_launch()
+    } else {
+        launch_requesting()
+    };
+    step_on(&mut machine, Event::NeedsApproval { id: activation });
+    let effects = step_on(&mut machine, Event::Listed(false));
+    assert_eq!(lost_checks_in(&effects), [] as [u64; 0]);
+    let episode = one(settles_in(&effects));
+    step_on(&mut machine, Event::Refresh);
+    fire(&mut machine, Timer::Settle(episode));
+    assert_eq!(machine.settle, Settle::Passed(episode));
+    assert_eq!(machine.fresh_for, Some(episode));
+    (machine, activation)
+}
+
+#[test]
+fn a_settle_that_passed_before_a_replacement_completed_is_counted_again_from_completed() {
+    let (mut machine, activation) = settle_passed_awaiting_approval(true);
+    let old = machine.episode;
+    let effects = step_on(&mut machine, completed(activation));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    let episode = one(settles_in(&effects));
+    assert_eq!(episode, old + 1);
+    assert_eq!(machine.settle, Settle::Running(episode));
+    fire(&mut machine, Timer::Settle(old));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible, "stale");
+    assert_eq!(machine.fresh_for, Some(episode), "a read of the new one");
+    fire(&mut machine, Timer::Settle(episode));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_completion_without_a_replacement_keeps_its_settle() {
+    let (mut machine, activation) = settle_passed_awaiting_approval(false);
+    let episode = machine.episode;
+    let effects = step_on(&mut machine, completed(activation));
+    assert_eq!(settles_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.episode, episode);
+    assert_eq!(machine.settle, Settle::Passed(episode));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_second_replacement_that_fails_clears_a_due_waiver_for_the_next_episode() {
+    let (mut machine, _, check) = forced_loss_completed();
+    step_on(&mut machine, Event::Listed(false));
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(check)));
+    assert!(machine.waive_due);
+    let button = requested(&mut machine);
+    machine.step(Event::Replacing { id: button });
+    let effects = machine.step(failed(button, 9));
+    assert!(!machine.waive_due);
+    reads_answer(&mut machine, effects, &[OFF]);
+    assert_eq!(machine.settle, Settle::Idle);
+    // The pair holds again with no listing in between: a waiver still due
+    // would pass this episode at once.
+    let read = read_after(&mut machine, Event::Refresh);
+    let episode = one(settles_in(&machine.step(found(read, &[ON]))));
+    assert_eq!(machine.settle, Settle::Running(episode));
+}
+
+const VERDICT_LINE: &str = "this process does not list Garim Camera";
+
+#[test]
+fn the_verdict_line_is_logged_once_when_a_check_came_due_before_completed() {
+    let mut state = None;
+    let lines = log_record::logged(|| {
+        let (mut machine, activation, _) = check_due_before_completed();
+        let fresh = one(lost_checks_in(&step_on(
+            &mut machine,
+            completed(activation),
+        )));
+        step_on(&mut machine, Event::Timer(Timer::LostCheck(fresh)));
+        step_on(&mut machine, Event::Listed(false));
+        state = Some(machine.face().0);
+    });
+    assert_eq!(state, Some(DriverSetup::ApprovedNotVisible));
+    assert_eq!(count_of(&lines, VERDICT_LINE), 1, "{lines:?}");
+}
+
+#[test]
+fn a_check_due_before_a_replacement_that_ends_without_completing_keeps_the_settle() {
+    let (mut machine, activation, _) = check_due_before_completed();
+    let episode = machine.episode;
+    assert_eq!(machine.settle, Settle::Running(episode), "no waiver yet");
+    step_on(&mut machine, cancelled(activation, 11, true));
+    assert_eq!(machine.answer, Some(Answer::SaysNothing));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    step_on(&mut machine, Event::Listed(false));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+    fire(&mut machine, Timer::Settle(episode));
+    assert_eq!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+#[test]
+fn a_cap_with_the_old_device_listed_counts_the_stay_from_the_cap() {
+    let (mut machine, activation) = replacing_launch();
+    assert_eq!(stays_in(&machine.step(Event::Listed(true))), [] as [u64; 0]);
+    let stay = one(stays_in(&step_on(
+        &mut machine,
+        Event::Timer(Timer::Cap(activation)),
+    )));
+    assert!(machine.snapshot().replacing);
+    fire(&mut machine, Timer::Stayed(stay));
+    assert!(!machine.snapshot().replacing);
+}
+
+#[test]
+fn a_cap_or_a_failure_of_the_replacing_request_does_not_restart_the_settle() {
+    let (mut machine, activation) = settle_passed_awaiting_approval(true);
+    let episode = machine.episode;
+    let effects = machine.step(failed(activation, 9));
+    assert_eq!(settles_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.episode, episode);
+    // The cap fires only before any answer, so its episode is begun by a
+    // look while the request is still unanswered (the machine allows it,
+    // though the product's watch looks only after the launch step).
+    let (mut machine, activation) = replacing_launch();
+    let episode = one(settles_in(&step_on(&mut machine, Event::Listed(false))));
+    let effects = machine.step(Event::Timer(Timer::Cap(activation)));
+    assert_eq!(settles_in(&effects), [] as [u64; 0]);
+    assert_eq!(machine.episode, episode);
+}
+
+#[test]
+fn the_loss_check_is_stale_after_completed() {
+    let (mut machine, activation) = replacing_launch();
+    machine.step(Event::Listed(true));
+    let mut effects = machine.step(Event::Listed(false));
+    let lost = one(lost_checks_in(&effects));
+    effects.extend(machine.step(completed(activation)));
+    reads_answer(&mut machine, effects, &[ON]);
+    step_on(&mut machine, Event::Timer(Timer::LostCheck(lost)));
+    step_on(&mut machine, Event::Listed(false));
+    assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
 }

@@ -43,6 +43,21 @@ behaviour are in section 10 and need ADRs.
    keyboard shortcut for it.
    (Entered by the coordinator on 2026-12-08 under the maintainer's
    delegation; wording to be reviewed by them.)
+   One section is about the Mask style, after the section on a blurred
+   picture; all four of its lines are drafts. Title: "얼굴 하나만
+   흐려지거나 화면이 잠깐 멈춰요" / "One face is blurred, or the picture
+   stops for a moment". First paragraph: "마스크 방식에서는 마스크를
+   제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를
+   믿을 수 없게 되면 몇 초 동안 조금 전 화면을 그대로 보내기도 해요." /
+   "With the Mask style, Garim blurs a face until it can place the mask.
+   If a mask can no longer be trusted, it may send an earlier picture
+   for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
+   흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시
+   시도해요. 가림 창을 닫아 둔 동안에는 화면 위의 안내가 보이지 않아요."
+   / "If masks can't be used at all, faces stay blurred. Choose another
+   style and then "Mask" again, and Garim tries again. While Garim's
+   window is closed, nothing on screen tells you this." The only way
+   back it names is choosing another style and then 마스크 again.
 
 There is no wizard, no popover, no separate dialog window, no apps list
 and no status dashboard. The one dialog there is, for a refused Quit
@@ -96,10 +111,15 @@ The tray decides in this order; the first match wins.
 | 4a | A loop runs, no application reads Garim Camera (a known count of none, and none until a moment ago), and the window's row only says what its own picture is (face covered, the face-not-found covers, nobody, preparing) | Hollow mask | 쉬는 중 / Resting |
 | 5 | A loop runs and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
 | 6 | Starting, preparing | Hollow mask | That row's sentence |
+| 6a | One of the background effect's notes applies (section 4) on "Face covered", "Nobody in the picture" or "Face not found (blur setting)", while an application reads Garim Camera, or the count is not known | Mask with dot when the effect cannot run (a hung run included); the row's own glyph when the background is only getting ready | The note's sentence, the window's |
 | 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture, while an application reads Garim Camera, or the count is not known | Solid mask | That row's sentence |
 
 (Rows 4a, 6 and 7 entered by the coordinator on 2026-12-08 under the
 maintainer's delegation; wording to be reviewed by them.)
+(Row 6a entered by the coordinator on 2026-12-11: with the window hidden
+the tray is the status line, so a frame that goes out without a matte is
+said there too; no notification is added. With no reader the tray rests
+as rows 4 and 4a say. Wording to be reviewed by the maintainer.)
 
 Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
 until it quits or a new loop sends. Where the reader count is unknown
@@ -172,13 +192,12 @@ resizable in height only. From top to bottom:
   2026-12-02).
 - **Three controls** directly under the preview, on the same surface with no
   divider between them:
-  - 가리는 방식: 마스크 / 얼굴 전체 / 모자이크 / 이모지
+  - 가리는 방식: 마스크 / 모자이크 / 이모지
   - 마스크 색: six round swatches, with the selected colour's name
     at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
-  The 배경 row is added with the background effect (roadmap phase 4);
-  until then the window shows the first two, and its layout leaves room
-  for the third (maintainer, 2026-12-02).
+  The 배경 row came with the background effect (#676; maintainer,
+  2026-12-02, on the layout leaving room for it).
 - Settings opens in the same window (back arrow returns).
 - Launching Garim while it runs opens this window.
 
@@ -188,9 +207,18 @@ so changing the mode never moves the other controls or resizes the window.
 | 가리는 방식 | Middle control |
 | --- | --- |
 | 마스크 | 마스크 색: six swatches, colour name on the right |
-| 얼굴 전체 | 가림 색: the same six swatches |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six choices, name on the right |
+
+The style 얼굴 전체 was removed (maintainer, 2026-12-11; ADR-0015's
+amendment of that day). A settings file that still says `whole-face`
+reads as 모자이크, the remaining style that covers the whole region, with
+one warning in the log naming the key; the window says nothing about it.
+The colour row is shown under 마스크 only. The colour chosen there is
+also the colour of the whole-frame solid cover and of the solid frame
+that stands in for "the last covered frame held still", under every
+style, and of the corner fallback of 모자이크; there is no second place to
+choose it.
 
 The chosen item is marked with a tick and never with a ring, the same way
 everywhere:
@@ -212,7 +240,7 @@ tried again at the next choice, the next hide or the quit; the window
 shows no message for it (Firefox waits 500 ms before it writes its
 preferences, `Preferences.cpp`).
 
-The four segments of 가리는 방식 have equal widths on one line. A label
+The three segments of 가리는 방식 have equal widths on one line. A label
 that does not fit its segment is cut with an ellipsis; its full text
 remains its name for screen readers (libadwaita, GTK). The shipped
 languages' labels fit uncut. An emoji choice is the emoji's picture drawn
@@ -226,12 +254,49 @@ When 배경 is 이미지, the right end of its label row shows "이미지 바꾸
 which opens the background picker (4.4). The first time, the first default
 image is used at once; after that the last choice is reused.
 
+The 배경 row as first built (ADR-0028; entered by the coordinator on
+2026-12-12 from the UI lane's closed design; wording to be reviewed by
+the maintainer). A choice is stored and reaches the running loop at once.
+이미지 draws the installation's whole-frame picture, or the solid cover
+colour when there is none; "이미지 바꾸기" comes with the picker's slice.
+
+Once at each start, before the window shows, Garim reads the background
+model's file and compares its hash (ADR-0019); a missing or changed file
+is not an error of the start. When the file is missing or changed, and in
+a start without an installation:
+
+- 흐림 and 이미지 cannot be chosen: a click does nothing, the arrow keys
+  step over them (so a stored 이미지 can still reach 그대로 by keys), and
+  assistive technology hears them as disabled. GTK, Qt and Chromium skip
+  a disabled radio in the same way.
+- A stored 흐림 or 이미지 stays chosen and in force; the strip's "cannot
+  run" note says what is sent. The user can leave it for 그대로 and cannot
+  return until the installation is repaired.
+- A refused segment that is not chosen is dimmed (the disabled text
+  colour). One that is chosen keeps its selection fill with the muted
+  text colour, as libadwaita's flat buttons dim a checked one less: it
+  names the effect still in force. In the dark theme that muted text
+  differs little from an ordinary chosen segment's; there the refusal
+  reads from the dimmed neighbours and the sentence.
+- The reason stands at the right end of the 배경 label row, on one line,
+  never wrapped, using the row's remaining width, so no height changes:
+  "설치 파일에 문제가 있어요. 다시 설치해 주세요" / "Installation problem.
+  Install Garim again." The window has no tooltips and gains none for
+  this. Each disabled segment's accessible description is the fuller
+  sentence: "배경 효과에 필요한 파일이 없거나 손상됐어요. Garim을 다시
+  설치해 주세요" / "A file the background effect needs is missing or
+  damaged. Install Garim again."
+
+Stated limits: the check is made at start only; with the model
+unavailable and 그대로 chosen the only way back is installing again, and
+the row offers no repair action.
+
 The window in each state (the controls stay usable in all of them):
 
 | State | Badge on the preview | Preview area |
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
-| Face covered, the mask style holding (ADR-0004's amendment on the health mask; not shown before that style is switched on) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip |
+| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
@@ -262,6 +327,46 @@ names an application only when one may be reading. "쉬는 중 / Resting" is
 the tray's word, not a row of the window. (Entered by the coordinator on
 2026-12-08 under the maintainer's delegation; wording to be reviewed by
 them.)
+
+The background effect's notes (ADR-0028; entered by the coordinator on
+2026-12-11 from the UI lane's design of the window's status slice;
+wording to be reviewed by the maintainer). A note applies when the stored
+effect is 흐림 or 이미지, the frame is a live one (not a standing
+picture), and either no frame with a matte has been sent for more than
+one second of capture time while the background stage is open ("getting
+ready"), or the stage is closed or a run was declared hung and no matte
+applies ("cannot run"). A note ends one second after its condition last
+held, so one frame with a matte does not flash it off; a standing picture
+clears it at once.
+
+- It changes three rows only: "Face covered", "Nobody in the picture" and
+  "Face not found (blur setting)". There the note's sentence replaces the
+  row's strip, above every mask note and the guide; the row, its badge,
+  the picture and the action do not change.
+- Every bare-face row is untouched: its strip, its warning and the Camera
+  glyph. Under "show as is" with the effect on and no matte, no bare face
+  is sent (a whole-frame blur, the picture or a solid frame is), and the
+  window still says one is: it over-warns, because the status cannot tell
+  that case exactly (ADR-0028, corrections of 2026-12-11, item 11).
+- The whole-frame covers, the freeze, the neutral and starting rows and
+  the rows for a camera that is not feeding say nothing of the background.
+
+| Note | When | Strip |
+| --- | --- | --- |
+| Getting ready, 흐림 | no matte yet, the stage open | "배경을 준비하고 있어서 화면 전체를 흐리게 했어요" / "The background is getting ready, so the whole picture is blurred" |
+| Getting ready, 이미지 | as above, with a background image | "배경을 준비하고 있어서 배경 이미지만 보내고 있어요" / "The background is getting ready, so only the background image is being sent" |
+| Getting ready, 이미지 without an image | as above, no whole-frame picture | "배경을 준비하고 있어서 단색 화면만 보내고 있어요" / "The background is getting ready, so only a solid frame is being sent" |
+| Cannot run, 흐림 | the stage closed, or a run hung | "배경 효과를 쓸 수 없어서 화면 전체를 흐리게 했어요" / "The background effect can't run, so the whole picture is blurred" |
+| Cannot run, 이미지 | as above, with a background image | "배경 효과를 쓸 수 없어서 배경 이미지만 보내고 있어요" / "The background effect can't run, so only the background image is being sent" |
+| Cannot run, 이미지 without an image | as above, no whole-frame picture | "배경 효과를 쓸 수 없어서 단색 화면만 보내고 있어요" / "The background effect can't run, so only a solid frame is being sent" |
+
+The sentences avoid "나가고 있어요" / "going out", the bare-face line's
+words. Stated limits: the "cannot run" note can trail the stage's closing
+by up to the matte's bound; each note stays one second after its
+condition ends; for that second, under 이미지, the strip can still say
+"only the background image" while frames with the person go out. A change
+of the stored effect clears a note at once, and a new loop starts without
+the previous loop's note.
 
 Reopening the camera of a running loop (entered on the maintainer's word
 of 2026-12-02 to proceed; wording to be reviewed by them):
@@ -452,8 +557,20 @@ under the maintainer's delegation; wording to be reviewed by them):
   view; they differ on colour (GNOME's error icon is neutral, Mullvad
   uses a status badge), and Garim keeps the accent colour. Before the
   extension's first answer the window shows a checking frame: the setup
-  frame with one sentence ("Garim Camera를 확인하고 있어요" / "Checking
-  Garim Camera"), no button, and no camera. If nothing settles within
+  frame with one sentence, no button, and no camera. The sentence is
+  "Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요." ("Getting Garim
+  Camera ready. One moment."); while this run has replaced the installed
+  Garim Camera (an update) and the camera has not yet stayed listed, it is
+  "업데이트를 마무리하고 있어요. 잠시만 기다려 주세요." ("Finishing the
+  update. One moment."); for about the first third of a second of such a
+  start the first sentence shows before the second. On the checking
+  frame and on the "finding" frame a ring turns once the wait has lasted
+  a second (24 px, a three-quarter ring, one turn a second; under the
+  system's "Reduce motion" one turn in two seconds, not still: a
+  stationary indicator reads as a stalled app); it is not exposed to
+  assistive technology, the sentence being the frame's status. (The
+  maintainer, 2026-12-10: "스피너 하나 돌아가면 어때", and "좋아" to the
+  sentences.) If nothing settles within
   30 seconds after the camera system may start (the host's launch step
   has ended and Garim Camera is in place, or the driver cannot say;
   ADR-0012; before that the checking frame stands with no limit of the
@@ -478,7 +595,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   | --- | --- | --- |
   | Not installed yet | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14 (a draft): "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
   | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
-  | Switched on, but this Garim cannot see the camera | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요." | 가림 종료 |
+  | Switched on, but this Garim cannot see the camera, and Garim may not restart itself just now | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요." | 다시 시작 |
+  | A Garim that restarted itself and still cannot see the camera | "가림을 다시 시작해 주세요" · "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
+  | The restart could not be made | "가림을 다시 시작해 주세요" · "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
   | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
   | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
   | Blocked by an administrator's policy | "이 Mac에서는 설치할 수 없어요" · "관리자가 Garim Camera 설치를 막아 두었어요." | none |
@@ -545,6 +664,38 @@ under the maintainer's delegation; wording to be reviewed by them):
   yet: a later "reopen Garim" screen would read 1 of 2, and the bar
   must not run backwards).
   (Entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them.)
+- Garim restarts itself, once (macOS; ADR-0012's amendment of
+  2026-12-10; the maintainer, that day: "자동으로 꺼졌다 켜지게", and
+  "가가 나을 것 같네" to the restart without a wait before it). When the
+  driver reports "switched on, but this Garim cannot see the camera",
+  Garim restarts itself with no press while its window shows its main
+  screen (not Settings, About or Help), is not hidden to the tray and
+  not minimised, the frontmost application is neither System Settings
+  nor the system's password dialog (if the frontmost application cannot
+  be read, not on that pass), no loop of this Garim is running or
+  stopping, nothing in Settings is unsaved, and this Garim is not itself
+  a restarted one and has not tried before. A loop of this Garim that
+  has not stopped within five seconds fails the restart without a
+  launch: the row "the restart could not be made". The checking frame stands meanwhile and the
+  tray reads 준비 중; the window is hidden at the restart and a new one
+  opens at the default place (Garim stores no window position), in
+  front only if Garim's window had the focus. Otherwise the row "may not
+  restart itself just now" stands with its button, which does the same
+  without waiting for those two conditions and also with a Settings
+  choice unsaved, and the rule fires by itself when the condition clears (after a first
+  approval: when System Settings is no longer in front). A restarted
+  Garim never restarts itself again. While a restart is under way the
+  tray's Open, Settings and Help do nothing, and two tray icons can show
+  for a moment.
+  What a user sees after an update that replaced Garim Camera, started
+  as an app: the checking frame with the update sentence and the ring
+  for about five seconds, the window goes, a new window with the
+  ordinary sentence for under a second, the main view: about six to
+  seven seconds from the start (expected from the design; measured at
+  the third rehearsal). A meeting app reading Garim Camera in those
+  seconds shows the camera extension's own picture, as on any start.
+  (Entered by the coordinator on 2026-12-10; wording to be reviewed by
+  the maintainer.)
 - Known debts of this wording (accepted for 0.1.0): the first screen is
   also the repair screen, so someone whose Garim Camera was removed
   later reads the opening line and "먼저" again; a screen reader
@@ -592,7 +743,7 @@ and dragging it moves the window. The window has the same rounded corners
 | Platform | Top bar, left to right | Closing the window |
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
-| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
+| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux without a tray host: minimises instead, so the window is never unreachable |
 
 On Windows, until Garim can know that its icon is in the notification area
 (the tray's second step), closing the window quits although a tray exists;
@@ -615,6 +766,9 @@ main screen and brings a visible or minimised one forward.
 
 - macOS: the system draws its three buttons inside the top bar (transparent
   title bar, full-size content); Garim does not draw its own.
+  Command-W (⌘ and no other modifier) closes the window as the red button
+  does, on every screen: it hides to the tray, and quits where no tray
+  exists. While a dialog is open it does nothing.
 - Windows and Linux: the window is undecorated and Garim draws only the
   close button. There is no minimise or maximise button; the window is not
   resizable in width.
@@ -714,7 +868,7 @@ operating-system notification needs a permission and can be switched off.
 | Setting | Values |
 | --- | --- |
 | 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
-| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기, with the line under it: "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요."; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." Choosing 그대로 보여주기 asks first (7.0). |
+| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기, with the line under it: "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요."; note: "잠깐 놓친 정도면 계속 가려 둬요." (the maintainer's, 2026-12-09; English, a draft: "A brief loss keeps the face covered."), and after it, always shown whatever the style: "마스크는 하관을 가려 줘요." (`settings-mask-note`; the maintainer's wording, 2026-12-09; English, a draft: "The mask covers the lower half of your face."; not under the style picker, since the main window's controls keep one height). Choosing 그대로 보여주기 asks first (7.0). |
 | ↳ 가릴 화면 (shown under 화면 전체를 가리기 while it is chosen) | 단색 (default) / 이미지. 이미지 shows the chosen picture's thumbnail and name with "이미지 바꾸기", which opens the background picker (4.4). It starts with the image chosen for 배경, or the first default image |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
@@ -748,10 +902,27 @@ camera reads as not connected and is chosen again. The group's strings
 are drafts (English: "Camera", "Default camera", "Default camera
 (<name>)", "· not connected", "The camera in use changes after the
 video app disconnects").
-A brief face loss always holds the mask; the grace period is not a setting.
+A brief face loss keeps the face covered under every style: under 마스크
+the briefly lost face's region is blurred, a little larger, or the
+picture stands on an earlier frame drawn with every face masked or
+blurred (at most 11 seconds when that face is the only masked one,
+1 second when others are masked); under the other styles the cover is
+held at the predicted place and enlarged. The grace period is not a
+setting.
 The face-not-found setting applies while a person is in the picture
 (`FaceNotFound`, ADR-0004); with nobody in the picture the scene passes
 through as before.
+Under 마스크, whose hold is on, the setting 마지막 화면에서 멈추기
+(`settings-freeze-detail`) will usually send the solid cover instead of
+a kept picture: every live covered or holding frame replaces the kept
+frame, and the freeze may send only a kept frame in which every cover
+region was detected in that same frame; after a brief loss the kept
+frame has a held region, so the solid cover is sent (ADR-0004's
+amendment of 2026-12-05, "What this costs", items 9 and 15; held by
+the pipeline test
+`the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_never_a_bare_face`). The detail
+string's wording is on the list for the maintainer's wording pass.
+(Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
 
 The image choice under 화면 전체를 가리기 exists because a plain solid
 frame reads as a fault. Comparable tools show the demand: OBS's virtual
@@ -770,8 +941,12 @@ The list scrolls when it is taller than the window. Keyboard focus brings its gr
 
 ### 7.0 Choosing 그대로 보여주기
 
-"그대로 보여주기" is the only setting under which a bare face is sent, so
-it is never chosen by moving through the list. Choosing it by an arrow
+"그대로 보여주기" is the only setting under which a bare face is sent on
+purpose, so it is never chosen by moving through the list. A found face
+is always covered; under 마스크 by its mask (nose,
+mouth and chin; the eyes stay visible by design), or by a blur over its
+region, or the picture stands on a frame in which it was masked or
+blurred. Choosing it by an arrow
 key, a click or an assistive action opens a confirmation; the choice
 is stored and sent only by the dialog's own button. Only this
 direction asks: leaving 그대로 보여주기 for another option applies at

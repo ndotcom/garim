@@ -2562,7 +2562,7 @@ fn real_source_shares_its_handles_grants_and_follows_its_watch() {
         // one `access`.
         let new = body_of(
             &text,
-            "    pub fn new(paths: Option<Paths>) -> RealSource {",
+            "    pub fn new(paths: Option<Paths>, artwork: Result<BundledArtwork, StageError>) -> RealSource {",
             "    }",
         );
         let lines: Vec<&str> = new.lines().map(str::trim).collect();

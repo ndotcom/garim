@@ -25,7 +25,9 @@ settings-face-lost-freeze = Freeze on the last picture
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-as-is = Show as is
 # draft (A4-6): not yet confirmed by the maintainer
-settings-face-lost-note = A brief loss keeps the mask in place.
+settings-face-lost-note = A brief loss keeps the face covered.
+# draft (mask style): not yet confirmed by the maintainer
+settings-mask-note = The mask covers the lower half of your face.
 # draft (F3): not yet confirmed by the maintainer
 settings-freeze-detail = Stays on the last picture in which faces were covered. A face, or part of one, that the picture did not cover stays visible for up to a minute; after a minute, or when a cover setting changes, the whole picture is covered.
 # draft (A4-6): not yet confirmed by the maintainer

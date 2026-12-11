@@ -119,6 +119,9 @@ Preconditions, in this order, before any secret exists:
    `releaseDate` take the run's clock, and `min_reader = "0.0.1"`, the first version a reader with keys
    can be; without a key file or a secret it fails, as Tauri's bundler fails when a public key is set and
    the private key is missing; `docs/release.md`.)
+   (2026-12-11: replaced by [ADR-0029](0029-garim-updates-itself.md), section 4: the tag's run no
+   longer signs. `.github/workflows/sign-update.yml`, started by hand (`workflow_dispatch`) on the
+   tag's ref, signs, and its job `sign` is the only one naming the environment `release`.)
 2. Maintainer: the environment `release` set to "Selected branches and tags" with ONE rule, a TAG
    rule `v*`, and no branch rule (a branch named `v…` must not reach the key), with
    administrator bypass disallowed; a tag ruleset on `v*` with "Restrict creations", bypass for the

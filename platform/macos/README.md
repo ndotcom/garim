@@ -23,7 +23,7 @@ build for macOS 12.3 and have not been run below 14.
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) and `lib-update-entry.sh` (the developer team entry and the update requirement, tested by `tests/lib-update-entry-test.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
 
 The usage description macOS shows for the extension comes from
 `i18n/en/macos-extension.ftl` in the host bundle (`bundle-host.sh` sets
@@ -53,7 +53,9 @@ Beside the tool bundle above, the CMake target `GarimHostBundle` assembles
 the host's bundle in ADR-0019's layout: the cargo-built host as
 `Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
 the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
-model in `Contents/Resources/models/face_landmarks_detector`, the licence files
+model in `Contents/Resources/models/face_landmarks_detector`, the
+person-segmentation model in
+`Contents/Resources/models/selfie_segmenter_landscape`, the licence files
 and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
 `Contents/Library/SystemExtensions`. The bundle's icon is
@@ -89,7 +91,10 @@ scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic b
 The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,
 and writes only the camera usage description and the extension's (below); it prints each
 input's path and SHA-256. `check-bundle.sh` prints one
-line per violation and exits 1. A fresh build directory is configured by
+line per violation and exits 1. Its rule `attributes` fails any file,
+directory or link of the bundle that carries `com.apple.quarantine` or
+`com.apple.metadata:kMDItemWhereFroms`, the marks of a downloaded file
+(it reads the attributes' names, never a value). A fresh build directory is configured by
 `scripts/build.sh` first, which sets the deployment target; the `cmake`
 line above only adds the two paths. The plist carries no window keys yet.
 
@@ -300,18 +305,34 @@ image is a new version. The signed image is made here:
 release workflow's run of the tag's push (`fetch-licence-page.sh`: the run
 chosen by the tag's commit and ref, and only if its macOS job succeeded).
 It builds in a temporary directory of its own; the bundle's `SOURCE.txt`
-names this repository and the tag (GPL-3.0 section 6). It checks the
-unsigned bundle with `check-bundle.sh --release`, given the repository's
-`i18n` directory so that the extension's usage text must be the fluent
-text (in all three forms, signed or not), signs it, notarises and
-staples the app, makes `Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`:
-the app and a link to `/Applications`, volume "Garim <version>"), signs,
-notarises and staples the image, then mounts it read-only and checks the
-app inside again. It prints the file's name, size and SHA-256, and
-writes `<image>.sha256` beside the image: one line in the format of
-`shasum -a 256`, so that `shasum -a 256 -c <image>.sha256` in the
-directory that holds both verifies the image. The unsigned images get
-no checksum file.
+names this repository and the tag (GPL-3.0 section 6). It writes the
+signing identity's team into the host's `Info.plist` as
+`GarimDeveloperTeam` (`lib-update-entry.sh`): an installed Garim builds
+from that entry the requirement an update must satisfy (ADR-0029), and a
+bundle without it never updates itself. It checks the unsigned bundle
+with `check-bundle.sh --release --developer-team required` (`--release`
+is passed at the tag only, the developer team in the signed form alone),
+given the repository's `i18n` directory so that the extension's usage
+text must be the fluent text (the directory is given in all three forms,
+signed or not), signs it, notarises and staples the app, and makes the update file
+`Garim-<version>-macos-arm64.zip` from the stapled app with
+`ditto -c -k --keepParent` (refused if the app carries
+`com.apple.quarantine`, which `ditto` would keep in the zip). It unpacks
+the zip again, checks that it holds `Garim.app` alone, and checks the
+unpacked app as an installed Garim would: its entry is the signing team
+and `codesign --verify --deep --strict --test-requirement` with the
+requirement built from it passes. It makes
+`Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`: the app and a link to
+`/Applications`, volume "Garim <version>"), signs, notarises and staples
+the image, then mounts it read-only and checks the app inside again, with
+the same requirement. It prints, for the image and then for the zip, the
+file's name, size and SHA-256, then the two checksum files' names, and
+writes `<file>.sha256` beside each: one line in the format of
+`shasum -a 256`, so that `shasum -a 256 -c <file>.sha256` in the
+directory that holds both verifies the file. The unsigned images get
+no checksum file, no update file and no `GarimDeveloperTeam`.
+`sign.sh --host` does not write the entry, so a bundle signed by hand
+for trying or measuring does not update itself.
 
 `--unsigned --third-party-licences <file>` (CI's form, given the page CI
 rendered in the same job) runs the same script without signing,
@@ -358,22 +379,29 @@ developer's Mac, whose shell can carry flags from other work, so it
 refuses them rather than inherit them, and names the Cargo configuration
 files cargo would read from outside the checkout.
 
-Nothing is published by these scripts. The signed image and its
-`.sha256`, the two files `release.sh` wrote, are uploaded together, and
-nothing else of this script's, to the draft release only after the
+Nothing is published by these scripts. The signed image, the zip and
+their two `.sha256` files, the four files `release.sh` wrote, are
+uploaded together, and nothing else of this script's, to the draft
+release only after the
 image's app, installed on this Mac, has run with its detector running
 and frames sent and no unexplained warning in its log; the release is
 published only after the covered picture has been seen with a person in
-view. The release's notes link the tag's source, the directions GPL-3.0
-section 6(d) asks for next to the object code; ONNX Runtime's source is
-named in `THIRD_PARTY.md`.
+view. The signed update manifest, which names the zip's file, size and
+SHA-256, is not made here: a separate workflow, started by hand on the
+tag's ref once the zip is on the draft, signs it, as ADR-0029 section 4
+decides. The release's notes link the tag's source, the
+directions GPL-3.0 section 6(d) asks for next to the object code; ONNX
+Runtime's source is named in `THIRD_PARTY.md`.
 
 The checksum is not a signature: it tells a damaged download, not where
 a file came from; the image's Developer ID signature, which Apple
-notarised, does that. A signed image in `--out` without its `.sha256`, or
-the message that the image in `--out` does not match the image that was
-built, means the run did not finish: remove the image and run again. A
-checksum file is never written by hand.
+notarised, does that. A run that fails while it moves its outputs into
+`--out` takes back each one that is still the file it built, and says so
+("removed <file> from --out: the run did not finish"); a file it names as
+not the file this run built, or as one it could not read or remove, is
+not uploaded and is deleted before the next run, which refuses to start
+while one of its output names is in `--out`. A checksum file is never
+written by hand.
 
 Two builds of one version carry one `CFBundleVersion` and do not replace
 each other on a Mac, so a fix is always a new version.

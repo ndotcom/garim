@@ -34,8 +34,11 @@ extension_name=me.netwalk.garim.camera-extension
 model_name=fixture_model.onnx
 landmark_name=fixture_landmarks.onnx
 landmark_place=models/face_landmarks_detector
+segmenter_name=fixture_segmenter.onnx
+segmenter_place=models/selfie_segmenter_landscape
 licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md
+    models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt
@@ -91,9 +94,11 @@ exe "$bin/main-rpath" arm64 13.0 "$bin/libextra.dylib" -Wl,-rpath,@executable_pa
 
 printf 'not a model: a fixture for check-bundle-test.sh\n' >"$bin/$model_name"
 model_hash=$(shasum -a 256 "$bin/$model_name" | cut -d' ' -f1)
-# The second model's bytes differ from the first's, so each hash names one file.
+# Each model's bytes differ from the others', so each hash names one file.
 printf 'not a landmark model: a fixture for check-bundle-test.sh\n' >"$bin/$landmark_name"
 landmark_hash=$(shasum -a 256 "$bin/$landmark_name" | cut -d' ' -f1)
+printf 'not a segmentation model: a fixture for check-bundle-test.sh\n' >"$bin/$segmenter_name"
+segmenter_hash=$(shasum -a 256 "$bin/$segmenter_name" | cut -d' ' -f1)
 
 # The commented entry ahead of the real ones must not be read. The landmark
 # entry comes first, as in the real manifest.
@@ -102,6 +107,16 @@ name    = \"yunet\"
 license = \"MIT\"
 file    = \"$model_name\"
 sha256  = \"$model_hash\""
+landmark_entry="[[model]]
+name    = \"face_landmarks_detector\"
+license = \"Apache-2.0\"
+file    = \"$landmark_name\"
+sha256  = \"$landmark_hash\""
+segmenter_entry="[[model]]
+name    = \"selfie_segmenter_landscape\"
+license = \"Apache-2.0\"
+file    = \"$segmenter_name\"
+sha256  = \"$segmenter_hash\""
 manifest=$tmp/MANIFEST.toml
 cat >"$manifest" <<EOF
 # [[model]]
@@ -109,11 +124,9 @@ cat >"$manifest" <<EOF
 # file     = "commented.onnx"
 # sha256   = "0000000000000000000000000000000000000000000000000000000000000000"
 
-[[model]]
-name    = "face_landmarks_detector"
-license = "Apache-2.0"
-file    = "$landmark_name"
-sha256  = "$landmark_hash"
+$landmark_entry
+
+$segmenter_entry
 
 $yunet_entry
 EOF
@@ -121,9 +134,12 @@ EOF
 # CFBundleShortVersionString, 0.0.1.
 workspace=$tmp/Cargo.toml
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2024"\n' >"$workspace"
-# The same manifest without the landmark entry.
+# Two copies of the manifest, one without the landmark entry and one
+# without the segmenter's.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
-printf '%s\n' "$yunet_entry" >"$no_landmark_manifest"
+printf '%s\n\n%s\n' "$segmenter_entry" "$yunet_entry" >"$no_landmark_manifest"
+no_segmenter_manifest=$tmp/no-segmenter-MANIFEST.toml
+printf '%s\n\n%s\n' "$landmark_entry" "$yunet_entry" >"$no_segmenter_manifest"
 
 # write_plist <file> <identifier> <executable> <build number>
 write_plist() {
@@ -168,12 +184,13 @@ echo 'fixture notices' >"$runtime_dir/ThirdPartyNotices.txt"
 good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
     "$good/Contents/Resources/models/yunet" "$good/Contents/Resources/$landmark_place" \
-    "$good/Contents/Library/SystemExtensions"
+    "$good/Contents/Resources/$segmenter_place" "$good/Contents/Library/SystemExtensions"
 cp "$host_plist" "$good/Contents/Info.plist"
 cp "$bin/main" "$good/Contents/MacOS/Garim"
 cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
 cp "$bin/$landmark_name" "$good/Contents/Resources/$landmark_place/$landmark_name"
+cp "$bin/$segmenter_name" "$good/Contents/Resources/$segmenter_place/$segmenter_name"
 for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
@@ -244,7 +261,7 @@ verdict() {
 
 fresh the_good_bundle_passes
 run_check
-verdict the_good_bundle_passes 0 '!check-bundle: layout:' '!check-bundle: model-once:'
+verdict the_good_bundle_passes 0 '!check-bundle: layout:' '!check-bundle: model-once:' '!check-bundle: attributes:'
 
 fresh the_manifest_is_required
 status=0
@@ -371,7 +388,7 @@ status=0
 out=$("$check" "$app" --manifest "$no_landmark_manifest" 2>&1) || status=$?
 verdict a_manifest_without_the_landmark_entry_fails 1 \
     "check-bundle: model-once: the manifest's face_landmarks_detector entry has no usable file and sha256" \
-    '!yunet entry' '!models/yunet'
+    '!yunet entry' '!selfie_segmenter_landscape entry' '!models/yunet'
 
 # An unusable entry of one model does not stop the check of the next one.
 fresh a_manifest_without_the_yunet_entry_still_checks_the_landmark_model
@@ -382,7 +399,38 @@ status=0
 out=$("$check" "$app" --manifest "$tmp/landmark-only-MANIFEST.toml" 2>&1) || status=$?
 verdict a_manifest_without_the_yunet_entry_still_checks_the_landmark_model 1 \
     "the manifest's yunet entry has no usable file and sha256" \
+    "the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
     "Contents/Resources/$landmark_place/$landmark_name does not have"
+
+# The third model, the person segmentation: each verdict names its own
+# place and never the other models'.
+fresh a_missing_segmenter_model_fails
+rm "$app/Contents/Resources/$segmenter_place/$segmenter_name"
+run_check
+verdict a_missing_segmenter_model_fails 1 \
+    "check-bundle: model-once: no Contents/Resources/$segmenter_place/$segmenter_name" \
+    '!models/yunet' '!face_landmarks_detector/'
+
+fresh a_segmenter_model_with_another_hash_fails
+printf 'X' | dd of="$app/Contents/Resources/$segmenter_place/$segmenter_name" bs=1 seek=0 conv=notrunc 2>/dev/null
+run_check
+verdict a_segmenter_model_with_another_hash_fails 1 \
+    "check-bundle: model-once: Contents/Resources/$segmenter_place/$segmenter_name does not have the manifest's SHA-256" \
+    '!models/yunet' '!face_landmarks_detector/'
+
+fresh a_manifest_without_the_segmenter_entry_fails
+status=0
+out=$("$check" "$app" --manifest "$no_segmenter_manifest" 2>&1) || status=$?
+verdict a_manifest_without_the_segmenter_entry_fails 1 \
+    "check-bundle: model-once: the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
+    '!yunet entry' '!face_landmarks_detector entry' '!models/yunet' '!face_landmarks_detector/'
+
+fresh a_missing_segmenter_licence_fails
+rm "$app/Contents/Resources/licenses/$segmenter_place/LICENSE"
+run_check
+verdict a_missing_segmenter_licence_fails 1 \
+    "check-bundle: licences: Contents/Resources/licenses/$segmenter_place/LICENSE is missing" \
+    '!models/yunet' '!face_landmarks_detector/'
 
 fresh a_wrong_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$app/Contents/Info.plist"
@@ -971,6 +1019,90 @@ set_build_number 0.0.1
 run_check --workspace-manifest "$workspace" --release
 verdict "a_release_needs_cfbundleversion_to_be_the_version (0.0.1 passes)" 0 '!check-bundle: version:'
 
+# ---- cases: check-bundle.sh, the developer team (ADR-0029) ----------------
+
+# A made-up team; no output may hold it.
+fixture_team=ABCDE12345
+team_missing='check-bundle: developer-team: Contents/Info.plist has no GarimDeveloperTeam'
+team_malformed="check-bundle: developer-team: Contents/Info.plist's GarimDeveloperTeam is not one string of ten characters A-Z and 0-9"
+
+fresh the_developer_team_is_demanded_and_missing_fails
+run_check --developer-team required
+verdict the_developer_team_is_demanded_and_missing_fails 1 "$team_missing"
+
+fresh the_developer_team_is_demanded_and_well_formed_passes
+plutil -insert GarimDeveloperTeam -string "$fixture_team" "$app/Contents/Info.plist"
+run_check --developer-team required
+verdict the_developer_team_is_demanded_and_well_formed_passes 0 '!check-bundle: developer-team:' "!$fixture_team"
+
+# team_form <case> <plutil type and value...>: a fresh copy whose host plist
+# holds the key in that form.
+team_form() {
+    fresh "$1"
+    plutil -insert GarimDeveloperTeam "${@:2}" "$app/Contents/Info.plist"
+}
+for form in 'an_integer -integer 5' 'an_empty_string -string ""' 'lower_case -string abcde12345' \
+    'eleven_characters -string ABCDE123456' "a_string_with_a_trailing_newline -string \$'ABCDE12345\\n'" \
+    'a_string_with_a_leading_space -string " ABCDE1234"' 'an_array -array' 'a_dict -dictionary' \
+    'data -data QUJDREUxMjM0NQ=='; do
+    eval "team_form a_developer_team_that_is_$form"
+    run_check --developer-team required
+    verdict "a_developer_team_that_is_${form%% *}_fails" 1 "$team_malformed" "!$team_missing" "!$fixture_team"
+done
+# The trailing newline is in the fixture: plutil prints the string over two lines.
+[[ $(plutil -extract GarimDeveloperTeam raw -o - \
+    "$tmp/cases/a_developer_team_that_is_a_string_with_a_trailing_newline/Garim.app/Contents/Info.plist") == ABCDE12345 &&
+    $(plutil -extract GarimDeveloperTeam xml1 -o - \
+        "$tmp/cases/a_developer_team_that_is_a_string_with_a_trailing_newline/Garim.app/Contents/Info.plist" | wc -l | tr -d ' ') == 6 ]] ||
+    { echo "FAIL the trailing-newline fixture does not hold a value over two lines"; failures=$((failures + 1)); }
+
+fresh no_developer_team_passes_when_not_demanded
+run_check
+verdict no_developer_team_passes_when_not_demanded 0 '!check-bundle: developer-team:'
+
+team_form a_malformed_developer_team_fails_even_when_not_demanded -string abcde12345
+run_check
+verdict a_malformed_developer_team_fails_even_when_not_demanded 1 "$team_malformed"
+
+fresh the_developer_team_option_takes_only_required
+run_check --developer-team optional
+verdict "the_developer_team_option_takes_only_required (another value)" 64 '!check-bundle: '
+run_check --developer-team
+verdict "the_developer_team_option_takes_only_required (no value)" 64 '!check-bundle: '
+
+# ---- cases: check-bundle.sh, extended attributes --------------------------
+
+# A file written on this Mac carries com.apple.provenance, which passes
+# (the_good_bundle_passes); a downloaded file's two marks fail, named.
+fresh a_file_with_a_quarantine_attribute_fails
+xattr -w com.apple.quarantine '0081;00000000;Safari;' "$app/Contents/Resources/Garim.icns"
+run_check
+verdict a_file_with_a_quarantine_attribute_fails 1 \
+    'check-bundle: attributes: Contents/Resources/Garim.icns carries com.apple.quarantine' '!0081;'
+
+fresh a_file_with_a_where_froms_attribute_fails
+xattr -w com.apple.metadata:kMDItemWhereFroms fixture "$app/Contents/Info.plist"
+run_check
+verdict a_file_with_a_where_froms_attribute_fails 1 \
+    'check-bundle: attributes: Contents/Info.plist carries com.apple.metadata:kMDItemWhereFroms' '!fixture'
+
+fresh another_attribute_passes
+xattr -w com.example.x fixture "$app/Contents/Resources/Garim.icns"
+run_check
+verdict another_attribute_passes 0 '!check-bundle: attributes:'
+
+fresh a_quarantined_bundle_directory_fails
+xattr -w com.apple.quarantine '0081;00000000;Safari;' "$app"
+run_check
+verdict a_quarantined_bundle_directory_fails 1 'check-bundle: attributes: . carries com.apple.quarantine'
+
+fresh an_unreadable_file_makes_the_attributes_unreadable
+chmod 000 "$app/Contents/Resources/Garim.icns"
+run_check
+chmod 644 "$app/Contents/Resources/Garim.icns"
+verdict an_unreadable_file_makes_the_attributes_unreadable 1 \
+    "check-bundle: attributes: the bundle's extended attributes could not be read"
+
 # ---- cases: check-bundle.sh, the licence page and the source line ---------
 
 # release_copy <case>: a fresh copy whose CFBundleVersion is the version, so
@@ -1134,7 +1266,7 @@ run_check
 verdict a_missing_health_mask_apache_text_fails 1 \
     'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE-2.0.txt is missing'
 
-for model in yunet face_landmarks_detector; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
     fresh "a_missing_model_card_fails_$model"
     rm "$(licenses_of)/models/$model/MODEL_CARD.md"
     run_check
@@ -1274,7 +1406,7 @@ verdict bundle_host_writes_the_source_line 0
 
 status=0
 out=""
-for model in yunet face_landmarks_detector; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
     cmp -s "$repository/models/$model/MODEL_CARD.md" "$with_page/models/$model/MODEL_CARD.md" || status=999
 done
 verdict bundle_host_copies_the_model_cards 0
@@ -1299,6 +1431,24 @@ run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extensi
     --out "$tmp/refused-source/HostBundle"
 [[ ! -e $tmp/refused-source/HostBundle ]] || status=999
 verdict bundle_host_refuses_a_source_of_two_lines 64 'bundle-host: --source must be one line'
+
+# A copy of bundle-host.sh in a tree of its own, which it takes for the
+# repository: the segmenter's directory holds two .onnx files, the others
+# one each. The script stops before it writes anything.
+two_onnx_tree=$tmp/two-onnx-tree
+mkdir -p "$two_onnx_tree/platform/macos/scripts"
+cp "$bundle" "$scripts/usage-string.sh" "$two_onnx_tree/platform/macos/scripts/"
+for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+    mkdir -p "$two_onnx_tree/models/$model"
+    echo "fixture $model" >"$two_onnx_tree/models/$model/$model.onnx"
+done
+echo 'fixture second file' >"$two_onnx_tree/models/selfie_segmenter_landscape/second.onnx"
+status=0
+out=$("$two_onnx_tree/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
+    --extension "$extension_src" --plist "$host_plist" --out "$tmp/two-onnx/HostBundle" 2>&1) || status=$?
+[[ ! -e $tmp/two-onnx/HostBundle ]] || status=999
+verdict bundle_host_refuses_two_onnx_files_in_a_model_directory 1 \
+    'bundle-host: models/selfie_segmenter_landscape must hold exactly one .onnx file' '!models/yunet'
 
 # fluent_text <language>: the message's text in the repository's fluent
 # file, read here with sed and not with usage-string.sh; trailing spaces
@@ -1761,6 +1911,27 @@ after_run "$app"
 matches_golden "$scripts/tests/sign-tool-commands.golden"
 verdict the_tool_path_runs_the_same_commands 0 "signed: $app" '!com.apple.security.device.camera'
 
+# Writing into an existing file keeps that file's attributes, so an embedded
+# profile already in place, quarantined, must be replaced, not written over.
+# The tool path, because with --host the check before signing refuses such
+# a bundle first.
+copy_bundle sign_sh_embeds_the_profiles_also_over_an_existing_embedded_profile "$tool"
+existing=("$app/Contents/embedded.provisionprofile"
+    "$app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/embedded.provisionprofile")
+for embedded in "${existing[@]}"; do
+    echo 'an earlier profile' >"$embedded"
+    xattr -w com.apple.quarantine '0081;00000000;Safari;' "$embedded"
+done
+run_sign over-existing "$app" "$tmp/app.provisionprofile" "$tmp/extension.provisionprofile"
+for embedded in "${existing[@]}"; do
+    names=$(xattr "$embedded" 2>&1) || status=999
+    if grep -qxF com.apple.quarantine <<<"$names"; then
+        status=999
+        out+=$'\n'"$embedded carries: $names"
+    fi
+done
+verdict sign_sh_embeds_the_profiles_also_over_an_existing_embedded_profile 0 "signed: $app"
+
 copy_bundle the_three_argument_form_reaches_the_profiles "$tool"
 run_sign none "$app" "$tmp/no-app-profile" "$tmp/no-extension-profile"
 verdict the_three_argument_form_reaches_the_profiles 1 'no such profile' '!host bundle'
@@ -1846,7 +2017,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences)
+rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 
@@ -1917,6 +2088,38 @@ host_copy a_signed_bundle_that_fails_its_check_is_reported
 SIGN_STUB_BREAK=1 run_sign broken --host "$app" "${profiles[@]}"
 verdict a_signed_bundle_that_fails_its_check_is_reported 1 'check-bundle: layout:' \
     'sign.sh: the signed bundle fails its check; assemble the bundle again before signing' '!signed: '
+
+# A profile downloaded with a browser carries a quarantine attribute and the
+# address it came from; neither may reach the bundle. Copies of the fixture
+# profiles carry them, so that no other case sees the attributes.
+host_copy sign_sh_embeds_the_profiles_without_their_extended_attributes
+mkdir -p "$tmp/attributed"
+attributed=("$tmp/attributed/app.provisionprofile" "$tmp/attributed/extension.provisionprofile")
+cp "${profiles[0]}" "${attributed[0]}"
+cp "${profiles[1]}" "${attributed[1]}"
+given_attributes=(com.apple.quarantine com.apple.metadata:kMDItemWhereFroms com.example.x)
+for profile in "${attributed[@]}"; do
+    xattr -w com.apple.quarantine '0081;00000000;Safari;' "$profile"
+    xattr -w com.apple.metadata:kMDItemWhereFroms fixture "$profile"
+    xattr -w com.example.x fixture "$profile"
+done
+run_sign attributed --host "$app" "${attributed[@]}"
+for embedded in "$app/Contents/embedded.provisionprofile" \
+    "$app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/embedded.provisionprofile"; do
+    names=$(xattr "$embedded" 2>&1) || status=999
+    if grep -qxF -e "${given_attributes[0]}" -e "${given_attributes[1]}" -e "${given_attributes[2]}" <<<"$names"; then
+        status=999
+        out+=$'\n'"$embedded carries: $names"
+    fi
+done
+# The profiles sign.sh was given are read, never changed.
+for profile in "${attributed[@]}"; do
+    names=$(xattr "$profile" 2>&1) || status=999
+    for attribute in "${given_attributes[@]}"; do
+        grep -qxF "$attribute" <<<"$names" || { status=999; out+=$'\n'"$profile lost $attribute"; }
+    done
+done
+verdict sign_sh_embeds_the_profiles_without_their_extended_attributes 0 "signed: $app"
 
 # ---- cases: the host's entitlements ---------------------------------------
 

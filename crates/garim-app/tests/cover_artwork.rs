@@ -23,16 +23,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use garim_app::artwork::{BundledArtwork, cover_factory, load};
+use garim_app::artwork::{BackgroundPicture, BundledArtwork, cover_factory, load, load_with};
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
-    CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PolicyOutput, Recovery,
-    Stage, StageError, WholeFrameFill,
+    CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, LandmarkPoint, PixelFormat,
+    PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover, RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover,
+    RenderSettings,
 };
 use support::*;
 
@@ -205,13 +206,32 @@ fn sent_with_bundled_artwork(render: RenderSettings) -> garim_vcam::fake::Sent {
     harness.send(1, 0)
 }
 
+/// The emoji alone covers (ADR-0015, amended 2026-12-11): the 12x12 box of
+/// face A lies inside the grinning emoji's opaque disc, so none of its
+/// pixels is the camera's, and none is the cover colour (no fill); the
+/// region's corner, outside the disc, is the camera's. Face A's box
+/// (56, 30, 12) grown by 0.3 of 12 on each side and rounded outward is the
+/// region (52, 26, 20, 20); frame 1 is the track's first, so the emoji is
+/// placed raw on that region.
 #[test]
-fn the_bundled_emoji_is_drawn_over_the_fill_in_the_loop() {
+fn the_bundled_emoji_is_drawn_with_no_fill_in_the_loop() {
     let sent = sent_with_bundled_artwork(emoji_settings(EmojiChoice::Grinning));
     assert_eq!(sent.policy, PolicyOutput::Covered);
     assert_eq!(sent.fallback, None);
     assert_eq!(bare_pixels(&sent, 1, face_a()), 0);
-    assert!(!filled(&sent, face_a(), COLOUR));
+    let area = face_a();
+    let colour = [COLOUR.blue, COLOUR.green, COLOUR.red, 0xFF];
+    for y in area.y..area.y + area.height as i32 {
+        for x in area.x..area.x + area.width as i32 {
+            assert_ne!(
+                pixel_at(&sent, LandmarkPoint { x, y }),
+                colour,
+                "({x}, {y})"
+            );
+        }
+    }
+    let corner = LandmarkPoint { x: 52, y: 26 };
+    assert_eq!(pixel_at(&sent, corner), camera_pixel(1, 52, 26));
 }
 
 #[test]
@@ -434,6 +454,56 @@ fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     harness.detector.release();
 }
 
+/// `studio.svg`'s floor, `#ddd6cb` (its last `rect`, from y=168 of 218), as
+/// a BGRA pixel; the first default's photo has another colour there.
+const STUDIO_FLOOR: [u8; 4] = [0xcb, 0xd6, 0xdd, 0xff];
+
+/// The scene's (640, 700) at the harness's 128x72: on the floor, off the
+/// frame's last row, outside [`FACE_A_REGION`].
+const ON_THE_FLOOR: LandmarkPoint = LandmarkPoint { x: 64, y: 70 };
+
+/// The pixel at [`ON_THE_FLOOR`] of the face-lost cover with the 이미지 fill
+/// drawn from `artwork`.
+fn face_lost_picture_pixel(artwork: BundledArtwork) -> [u8; 4] {
+    let mut harness = image_cover_loop(artwork, |_| false);
+    let sent = harness.send(2, 600);
+    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
+    pixel_at(&sent, ON_THE_FLOOR)
+}
+
+/// The pixel at [`ON_THE_FLOOR`] of a frame under 배경 이미지 drawn from
+/// `artwork` while the segmenter yields no matte (every build fails), so
+/// the picture stands alone outside face A's cover.
+fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8; 4] {
+    let mut setup = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..Setup::default()
+    };
+    setup.settings.render.background = BackgroundEffect::Picture;
+    let mut harness = setup.start_with_cover(cover_factory(artwork, size()));
+    assert!(is_neutral(&harness.next()), "start-up");
+    harness.deliver(1, 100);
+    let sent = harness.next_composed();
+    assert!(
+        matches!(sent.policy, PolicyOutput::Covered | PolicyOutput::Holding),
+        "{:?}",
+        sent.policy
+    );
+    pixel_at(&sent, ON_THE_FLOOR)
+}
+
+/// The picture the source decodes (the stored `background-picture`) is the
+/// one both the face-lost cover's 이미지 fill and the 이미지 background draw.
+#[test]
+fn the_stored_background_picture_is_the_one_a_cover_draws() {
+    let studio = || load_with(BackgroundPicture::Studio);
+    assert_eq!(face_lost_picture_pixel(studio().unwrap()), STUDIO_FLOOR);
+    assert_eq!(no_matte_background_pixel(studio()), STUDIO_FLOOR);
+    assert_ne!(face_lost_picture_pixel(load().unwrap()), STUDIO_FLOOR);
+    assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
+}
+
 /// 마지막 화면에서 멈추기 as the settings send it: the freeze, and the cover
 /// told to keep its last covered frame.
 fn freeze_settings() -> Settings {
@@ -522,6 +592,8 @@ fn a_frozen_frame_is_published_as_the_freeze() {
 /// chosen) rebuilds the cover, which keeps nothing: the next frame is the
 /// solid cover in the new colour, published as the solid cover. The next
 /// covered frame with every face detected is kept, and the freeze holds it.
+/// The new colour reaching the cover is the solid frame's assertion; the
+/// covered frame under 모자이크 shows no colour.
 #[test]
 fn a_render_setting_changed_while_frozen_sends_solid() {
     let mut harness = freeze_loop_finding(|n| matches!(n, 1 | 2 | 6));
@@ -548,7 +620,7 @@ fn a_render_setting_changed_while_frozen_sends_solid() {
 
     let covered = harness.send(6, 766);
     assert_eq!(covered.policy, PolicyOutput::Covered);
-    assert!(filled(&covered, face_a(), OTHER_COLOUR));
+    assert_eq!(bare_pixels(&covered, 6, face_a()), 0);
     assert_eq!(harness.send(7, 800).policy, PolicyOutput::Holding);
     let sent = harness.send(8, 1400);
     assert_eq!((sent.policy, sent.fallback), (FREEZE, None));

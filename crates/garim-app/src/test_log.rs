@@ -81,6 +81,19 @@ pub(crate) fn captured(body: impl FnOnce()) -> String {
     String::from_utf8_lossy(&guard.take()).into_owned()
 }
 
+/// The text of every warning logged on this thread while `run` runs, one
+/// formatted line each.
+pub(crate) fn warnings_during<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let mut result = None;
+    let text = crate::test_log::captured(|| result = Some(run()));
+    let warnings = text
+        .lines()
+        .filter(|line| line.contains(" WARN "))
+        .map(str::to_owned)
+        .collect();
+    (result.expect("`captured` runs the body"), warnings)
+}
+
 /// Ends this thread's capture when dropped, a panic in the body included.
 struct Capture;
 

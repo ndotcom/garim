@@ -26,8 +26,9 @@ use garim_vcam::ReaderCount;
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
 use crate::pipeline::{InferenceState, MaskHint, PreviewReader};
 use crate::view_model::{
-    self, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock, Picture, Readers, RefusedClock, Row,
-    STALE_AFTER, StartFailure, StateView, StatusClock,
+    self, BackgroundNote, BackgroundNoteClock, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock,
+    NoMatteOutput, Picture, Readers, RefusedClock, Row, STALE_AFTER, StartFailure, StateView,
+    StatusClock,
 };
 use crate::window::picture::{PictureFacts, PreviewTexture};
 
@@ -58,6 +59,8 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// `picture` is the facts of the texture drawn on this pass; only its
 /// policy is read here. [`Facts::mask_note`] is `None`: the pass sets it
 /// from its strip clock, which reads the picture's `stood` and mask hint.
+/// [`Facts::background_note`] is `None`: the passes set it from their
+/// per-loop note clock ([`Preview::set_background_sent`]).
 /// [`Facts::guide`] is `false`: a drawn pass sets it
 /// ([`Preview::set_guide`]); unseen facts never carry it.
 /// Nothing reports the normal camera or application names before a later
@@ -129,6 +132,7 @@ pub fn facts(
         chosen_camera_not_found: chosen_camera_not_found(view),
         camera_outdated: view.camera_outdated,
         mask_note: None,
+        background_note: None,
         guide: false,
     }
 }
@@ -283,6 +287,12 @@ pub struct Preview {
     /// The drawn passes hold the "Garim Camera missing" row back
     /// ([`Preview::set_hold`], [`view_model::held`]).
     hold: bool,
+    /// What the stored settings send without a matte
+    /// ([`Preview::set_background_sent`]).
+    background_sent: Option<NoMatteOutput>,
+    /// One background note clock per loop, with that loop's generation, fed
+    /// on drawn and unseen passes alike.
+    background: Option<(u64, BackgroundNoteClock)>,
 }
 
 impl Preview {
@@ -379,9 +389,24 @@ impl Preview {
     /// keeper the window is shown.
     pub fn unseen_facts(&mut self, keeper: &Keeper, now: Instant) -> Facts {
         let view = keeper.view();
-        let liveness = shown_liveness(&view, self.still_for(&view, now));
-        let refused_long = self.refused_long(&view, now);
-        facts(&view, liveness, None, refused_long)
+        self.unseen_facts_of(&view, now)
+    }
+
+    /// What [`Preview::unseen_facts`] computes from one view of the keeper:
+    /// the facts with no picture, on the loop's clocks, with the background
+    /// note of the loop's status (no picture is drawn, so whether the last
+    /// published frame stood decides a stand).
+    fn unseen_facts_of(&mut self, view: &LoopView, now: Instant) -> Facts {
+        let liveness = shown_liveness(view, self.still_for(view, now));
+        let refused_long = self.refused_long(view, now);
+        let stood = view
+            .status
+            .as_ref()
+            .is_some_and(|status| status.published_stood);
+        Facts {
+            background_note: self.background_note(view, stood, now),
+            ..facts(view, liveness, None, refused_long)
+        }
     }
 
     /// The user closed the strip of the view last returned.
@@ -401,6 +426,21 @@ impl Preview {
     /// ([`view_model::held`]) before the row is chosen; `false` until set.
     pub fn set_hold(&mut self, hold: bool) {
         self.hold = hold;
+    }
+
+    /// What the stored settings send while the background effect is on and
+    /// no matte applies ([`view_model::no_matte_output`]), for the background
+    /// note of the passes from now on; `None` (the effect is off) until set.
+    /// A new value drops the note at once (the loop's clock is cleared, not
+    /// replaced): a note kept for its hide delay would say what is no longer
+    /// sent. The same value again changes nothing.
+    pub fn set_background_sent(&mut self, sent: Option<NoMatteOutput>) {
+        if sent != self.background_sent
+            && let Some((_, clock)) = self.background.as_mut()
+        {
+            clock.clear();
+        }
+        self.background_sent = sent;
     }
 
     /// Whether the strip of the view last returned is the guide's
@@ -508,9 +548,21 @@ impl Preview {
         // here too, before the row is chosen, so a held row keeps its
         // picture rather than having it cleared below.
         let (guide, hold) = (self.guide, self.hold);
+        // Fed once per pass, before the view is chosen: like the guide it
+        // changes only the strip of three rows. A picture on screen stands
+        // by its own flag; with none, by the last published frame's.
+        let stood = match self.texture.facts() {
+            Some(picture) => picture.stood,
+            None => view
+                .status
+                .as_ref()
+                .is_some_and(|status| status.published_stood),
+        };
+        let background_note = self.background_note(view, stood, now);
         let guided = |picture| {
             let joined = Facts {
                 guide,
+                background_note,
                 ..facts(view, liveness, picture, refused_long)
             };
             view_model::held(joined, hold)
@@ -539,6 +591,33 @@ impl Preview {
             texture,
             facts: drawn,
         }
+    }
+
+    /// The background note of `view`'s loop at `now`, on that loop's own
+    /// clock (a new loop starts a new one, so no note is carried over from
+    /// another loop). A stand clears the clock: what goes out is then a kept
+    /// frame, which the note does not describe. No status, no note.
+    fn background_note(
+        &mut self,
+        view: &LoopView,
+        stood: bool,
+        now: Instant,
+    ) -> Option<BackgroundNote> {
+        let status = view.status.as_ref()?;
+        if self
+            .background
+            .as_ref()
+            .is_none_or(|(generation, _)| *generation != view.generation)
+        {
+            self.background = Some((view.generation, BackgroundNoteClock::default()));
+        }
+        let (_, clock) = self.background.as_mut()?;
+        if stood {
+            clock.clear();
+            return None;
+        }
+        let condition = view_model::background_condition(status, self.background_sent);
+        clock.seen(condition, now)
     }
 
     /// The note for the picture held, under `row`, from the strip clock of
@@ -596,6 +675,9 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            background: crate::pipeline::BackgroundState::Off,
+            matte_available: false,
+            background_waiting: false,
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,
@@ -1178,6 +1260,232 @@ mod tests {
         assert_eq!(passes.at(1600, 2, Some(STOOD)), None);
         assert_eq!(passes.at(2599, 2, Some(STOOD)), None);
         assert_eq!(passes.at(2600, 2, Some(STOOD)), STANDING_ID);
+    }
+
+    // The background effect's note, through the passes' own clock.
+
+    use crate::pipeline::BackgroundState;
+    use crate::view_model::{BackgroundFault, BackgroundNote, NoMatteOutput};
+
+    const CANNOT_RUN_BLUR: Option<BackgroundNote> = Some(BackgroundNote {
+        fault: BackgroundFault::CannotRun,
+        sent: NoMatteOutput::Blurred,
+    });
+    const WAITING_BLUR: Option<BackgroundNote> = Some(BackgroundNote {
+        fault: BackgroundFault::Waiting,
+        sent: NoMatteOutput::Blurred,
+    });
+
+    /// A live covered loop of `generation` read by one app, whose effect
+    /// is in `state` with the two flags, and whose last published frame
+    /// stood when `stood`.
+    fn background_loop(
+        generation: u64,
+        state: BackgroundState,
+        (matte_available, background_waiting): (bool, bool),
+        stood: bool,
+    ) -> LoopView {
+        LoopView {
+            generation,
+            status: Some(Status {
+                background: state,
+                matte_available,
+                background_waiting,
+                published_stood: stood,
+                ..status()
+            }),
+            ..running()
+        }
+    }
+
+    /// A loop whose effect cannot run and whose last frame had no matte.
+    fn cannot_run(generation: u64, stood: bool) -> LoopView {
+        background_loop(
+            generation,
+            BackgroundState::CannotRun,
+            (false, false),
+            stood,
+        )
+    }
+
+    /// A preview that sends the whole frame blurred without a matte.
+    fn blurring() -> Preview {
+        let mut preview = Preview::new();
+        preview.set_background_sent(Some(NoMatteOutput::Blurred));
+        preview
+    }
+
+    /// One shown pass of `preview` over `view` at `now`, with `picture`
+    /// on screen.
+    fn shown_with(
+        preview: &mut Preview,
+        view: &LoopView,
+        picture: PictureFacts,
+        now: Instant,
+    ) -> PassOutput {
+        let ctx = egui::Context::default();
+        let rows = [[0_u8; 8]; 2];
+        let rows = rows.iter().map(|row| row.as_slice());
+        // A texture of this call's context, whose upload the pass below
+        // hands over (as `Passes::at` does), so the next call may write the
+        // picture again.
+        preview.texture.clear();
+        preview.texture.upload(&ctx, [2, 2], rows, picture);
+        preview.picture_loop = Some(view.generation);
+        let shown = preview.output(view, Liveness::Live, false, false, now);
+        let mut painted = ctx.run_ui(egui::RawInput::default(), |_| {});
+        painted.textures_delta.clear();
+        shown
+    }
+
+    const LIVE: PictureFacts = PictureFacts::live(PolicyOutput::Covered);
+    const UNAVAILABLE_BLUR_ID: Option<&str> = Some("state-strip-background-unavailable-blur");
+
+    #[test]
+    fn a_hidden_window_tray_says_the_background_cannot_run() {
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), Instant::now());
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let tray = view_model::tray::tray_view(&facts, false, None);
+        assert_eq!(tray.glyph, view_model::tray::Glyph::MaskWithDot);
+        assert_eq!(
+            tray.sentence.id(),
+            "state-strip-background-unavailable-blur"
+        );
+    }
+
+    #[test]
+    fn a_status_that_cannot_run_puts_the_note_on_the_covered_row() {
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, Instant::now());
+        assert_eq!(shown.view.row, Row::FaceCovered);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let strip = shown.view.strip().map(view_model::Message::id);
+        assert_eq!(strip, UNAVAILABLE_BLUR_ID);
+        assert!(shown.texture.is_some());
+        // Nothing sent without a matte: no note.
+        let mut off = Preview::new();
+        let shown = shown_with(&mut off, &cannot_run(1, false), LIVE, Instant::now());
+        assert_eq!(shown.facts.background_note, None);
+    }
+
+    #[test]
+    fn a_new_loop_does_not_inherit_the_waiting_note() {
+        let start = Instant::now();
+        let waits = (false, true);
+        let answers = (true, false);
+        let first = background_loop(1, BackgroundState::Starting, waits, false);
+        let second = background_loop(2, BackgroundState::Running, answers, false);
+        let later = start + Duration::from_millis(10);
+        // Hidden passes.
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&first, start);
+        assert_eq!(facts.background_note, WAITING_BLUR);
+        assert_eq!(
+            preview.unseen_facts_of(&second, later).background_note,
+            None
+        );
+        // Shown passes.
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &first, LIVE, start);
+        assert_eq!(shown.facts.background_note, WAITING_BLUR);
+        let shown = shown_with(&mut preview, &second, LIVE, later);
+        assert_eq!(shown.facts.background_note, None);
+        // The same loop keeps it for the hide delay.
+        let mut preview = blurring();
+        shown_with(&mut preview, &first, LIVE, start);
+        let same = background_loop(1, BackgroundState::Running, answers, false);
+        let shown = shown_with(&mut preview, &same, LIVE, later);
+        assert_eq!(shown.facts.background_note, WAITING_BLUR);
+    }
+
+    #[test]
+    fn a_stand_clears_the_background_note_at_once() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(10);
+        // The shown pass reads the picture's own flag.
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, start);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), STOOD, later);
+        assert_eq!(shown.facts.background_note, None);
+        assert_ne!(
+            shown.view.strip().map(view_model::Message::id),
+            UNAVAILABLE_BLUR_ID
+        );
+        // The hidden pass reads the status's.
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let facts = preview.unseen_facts_of(&cannot_run(1, true), later);
+        assert_eq!(facts.background_note, None);
+        // The stand cleared the clock: a pass after it without the
+        // condition shows nothing either.
+        let answers = background_loop(1, BackgroundState::Running, (true, false), false);
+        let after = later + Duration::from_millis(10);
+        assert_eq!(
+            preview.unseen_facts_of(&answers, after).background_note,
+            None
+        );
+    }
+
+    #[test]
+    fn a_preview_with_no_reader_says_the_background_cannot_run() {
+        let view = LoopView {
+            readers: ReaderCount::Known(0),
+            ..background_loop(1, BackgroundState::CannotRun, (true, true), true)
+        };
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &view, LIVE, Instant::now());
+        assert_eq!(shown.view.row, Row::FaceCovered);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let strip = shown.view.strip().map(view_model::Message::id);
+        assert_eq!(strip, UNAVAILABLE_BLUR_ID);
+    }
+
+    #[test]
+    fn switching_the_effect_off_drops_the_note_at_once() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(10);
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        preview.set_background_sent(None);
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), later);
+        assert_eq!(facts.background_note, None);
+        let tray = view_model::tray::tray_view(&facts, false, None);
+        assert_ne!(tray.glyph, view_model::tray::Glyph::MaskWithDot);
+        assert_ne!(
+            tray.sentence.id(),
+            "state-strip-background-unavailable-blur"
+        );
+        // From 흐림 to 이미지 with the condition gone: the note kept for the
+        // hide delay would name what is no longer sent.
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        preview.set_background_sent(Some(NoMatteOutput::Picture));
+        let answers = background_loop(1, BackgroundState::CannotRun, (true, false), false);
+        let facts = preview.unseen_facts_of(&answers, later);
+        assert_eq!(facts.background_note, None);
+        // The same value again keeps the clock.
+        let mut preview = blurring();
+        preview.unseen_facts_of(&cannot_run(1, false), start);
+        preview.set_background_sent(Some(NoMatteOutput::Blurred));
+        let facts = preview.unseen_facts_of(&answers, later);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    #[test]
+    fn the_hidden_and_the_shown_pass_share_one_background_clock_per_loop() {
+        let start = Instant::now();
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let answers = background_loop(1, BackgroundState::Running, (true, false), false);
+        let later = start + Duration::from_millis(10);
+        let shown = shown_with(&mut preview, &answers, LIVE, later);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
     }
 
     #[test]

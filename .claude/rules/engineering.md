@@ -80,7 +80,11 @@ guess, or by picking the first thing that works.
   policy code, so the state machine is testable without sleeping.
 - Errors carry what the caller needs to decide (which stage, recoverable or
   not). The hot path never panics; a panic in inference is caught at the
-  thread boundary and becomes a transition to `Neutral`.
+  thread boundary and becomes a transition to `Neutral`; a panic on the
+  background model's own thread is caught around each of its steps and
+  is a fault of that model: the frame is drawn as having no matte; a
+  panic that ends that thread closes the stage, with no matte too
+  (ADR-0028; maintainer, 2026-12-11).
 - Names say what, not how: `cover_region_for(track)` not
   `compute_bbox_v2`. No abbreviations beyond `fps`, `roi`, `bgr`, `uv`.
 - Functions fit on a screen (~40 lines). If a function needs a comment to
@@ -167,7 +171,13 @@ as with a synthetic clip, without asking:
 - On the development Mac an agent may change system settings and click
   system permission and approval prompts (Garim's camera prompt, the
   camera extension's approval) where the work needs it. An agent types
-  no password, so a step that asks for one waits for the maintainer; a
+  no password, so a step that asks for one waits for the maintainer:
+  when a click of an agent's raises a password or Touch ID dialog, the
+  agent cancels that dialog and sees that it is gone before it does
+  anything else, and says so; a dialog left up is a switch waiting for
+  whoever next types the password (on 2026-12-09 one was left, and the
+  maintainer's password completed that click 31 hours later;
+  maintainer, 2026-12-11: "응"); a
   protection of the system is switched off only after the maintainer
   has been told which one; what was changed is recorded where the run
   is reported.

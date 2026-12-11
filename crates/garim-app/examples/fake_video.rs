@@ -2,12 +2,11 @@
 //! Garim's real window on synthetic video, for looking at the window and
 //! for smoke runs: `cargo run -p garim-app --example fake_video`, or with
 //! the cover style it starts with, `cargo run -p garim-app --example
-//! fake_video -- emoji` (`mask`, the default, `whole-face`, `mosaic` or
-//! `emoji`). So that the tick and the badge show on something other than
-//! the first item, `whole-face` starts with the colour 블루 and `emoji`
-//! with the cat.
+//! fake_video -- emoji` (`mask`, the default, `mosaic` or `emoji`). So
+//! that the badge shows on something other than the first item, `emoji`
+//! starts with the cat.
 //!
-//! Two options may stand beside the style word, in any order, each at
+//! Options may stand beside the style word, in any order, each at
 //! most once. `--language en` or `--language ko` sets the language the
 //! window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
@@ -29,7 +28,16 @@
 //! the product shows only once a key is compiled in, over a seam that
 //! answers without a network (`UpdateSeam::answering`): `idle`, `checking`
 //! (shown at once), and `uptodate`, `newer` (0.2.0, released 2026-12-31)
-//! and `failed` (shown after a click on the row's button). Any other
+//! and `failed` (shown after a click on the row's button).
+//! `--background none | blur | image` sets the stored background effect
+//! (default `none`), and `--model present | missing` decides whether the
+//! window is told the background model is usable (default `missing`).
+//! With `--model missing` a stored effect cannot run: the 배경 row refuses
+//! 흐림 and 이미지 and the strip says what is sent, and the loop's
+//! segmenter fails to build, as the product's does without its file. With
+//! `--model present` the scripted segmenter calls every pixel the person,
+//! so no background shows; 이미지 has no picture here and would draw the
+//! solid colour. Any other
 //! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
@@ -38,7 +46,11 @@
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
 //! a scripted detector that reports a "face" where a coloured square moves
 //! across a checkerboard, the real cover drawn over it, and the fake
-//! virtual camera. A feeder thread delivers about 30 synthetic frames a
+//! virtual camera. Under `mask` the demo's moving face is shown blurred,
+//! with the note that it is not masked yet: the mask is drawn only on a
+//! real face's points, and the demo's scripted landmarks are not a real
+//! face's. To see the mask, use a build of the app with a camera. A
+//! feeder thread delivers about 30 synthetic frames a
 //! second to whichever loop the keeper started; the loop stops and starts
 //! with the window as the real one does.
 //!
@@ -66,23 +78,46 @@ use std::time::{Duration, Instant};
 
 use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::platform::{self, StartEnvironment};
-use garim_app::settings::{Swatch, UserSettings};
+use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_app::updater::{FailureKind, UpdateState};
 use garim_app::window::{CameraAccess, DriverSetupSeam, UpdateSeam};
 use garim_capture::Access;
 use garim_capture::fake::FakeCapture;
 use garim_core::{CaptureErrorKind, CoverStyle, StageError};
-use garim_render::EmojiChoice;
+use garim_render::{BackgroundEffect, EmojiChoice};
 use garim_vcam::{DriverSetup, SetupFailure};
-use support::{Feed, FeedSource, Setup, moving_face, one, script};
+use support::{Feed, FeedSource, SEGMENT_FATAL, SegmentBuild, Setup, moving_face, one, script};
 
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
 
-const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji] \
+const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
-    [--language en | ko] [--update idle | checking | uptodate | newer | failed]";
+    [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--background none | blur | image] [--model present | missing]";
+
+/// Whether the window is told the background model is usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    Present,
+    Missing,
+}
+
+/// What the loop's segmenter build does for `model`: a failed build for a
+/// missing model, as the product's factory fails without its file.
+fn segmenter_build(model: Model) -> SegmentBuild {
+    match model {
+        Model::Present => SegmentBuild::Ok,
+        Model::Missing => SegmentBuild::Fail(SEGMENT_FATAL),
+    }
+}
+
+/// Whether the window is told the background model is usable for `model`:
+/// it offers the background effects then, and refuses them otherwise.
+fn has_segmenter(model: Model) -> bool {
+    model == Model::Present
+}
 
 /// The newer release `--update newer` answers with.
 const NEWER: (&str, &str) = ("0.2.0", "2026-12-31");
@@ -103,13 +138,6 @@ fn starting_settings(argument: Option<&str>) -> Option<UserSettings> {
     let defaults = UserSettings::default();
     let (style, settings) = match argument.unwrap_or("mask") {
         "mask" => (CoverStyle::Mask, defaults),
-        "whole-face" => (
-            CoverStyle::WholeFace,
-            UserSettings {
-                colour: Swatch::Blue,
-                ..defaults
-            },
-        ),
         "mosaic" => (CoverStyle::Mosaic, defaults),
         "emoji" => (
             CoverStyle::Emoji,
@@ -147,12 +175,14 @@ struct Options {
     /// What the update check answers; `None` draws no row, as the product
     /// without a key.
     update: Option<Answer>,
+    model: Model,
 }
 
 /// The command line's options, in any order, each at most once; `None`
 /// for anything else, which `main` answers with [`USAGE`].
 fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
+    let (mut background, mut model) = (None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
@@ -164,22 +194,39 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                     _ => return None,
                 });
             }
-            "--setup" | "--language" | "--update" => return None,
+            "--background" if background.is_none() => {
+                background = Some(match arguments.next()?.as_str() {
+                    "none" => BackgroundEffect::None,
+                    "blur" => BackgroundEffect::Blur,
+                    "image" => BackgroundEffect::Picture,
+                    _ => return None,
+                });
+            }
+            "--model" if model.is_none() => {
+                model = Some(match arguments.next()?.as_str() {
+                    "present" => Model::Present,
+                    "missing" => Model::Missing,
+                    _ => return None,
+                });
+            }
+            "--setup" | "--language" | "--update" | "--background" | "--model" => return None,
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
     }
-    // A word that is not one of the two options is taken as the style word
+    // A word that is not one of the options is taken as the style word
     // and judged by `starting_settings`, the one judge of it; a second such
     // word was refused in the loop above.
     let user = starting_settings(style.as_deref())?;
     Some(Options {
         user: UserSettings {
             language: language.unwrap_or_default(),
+            background: background.unwrap_or_default(),
             ..user
         },
         setup,
         update,
+        model: model.unwrap_or(Model::Missing),
     })
 }
 
@@ -287,7 +334,12 @@ fn seams(setup: Option<Screen>) -> (CameraAccess, DriverSetupSeam) {
 fn main() -> ExitCode {
     let parsed = parse(std::env::args().skip(1))
         .and_then(|options| Some((update_seam(options.update)?, options)));
-    let (updates, Options { user, setup, .. }) = match parsed {
+    let (
+        updates,
+        Options {
+            user, setup, model, ..
+        },
+    ) = match parsed {
         Some(parsed) => parsed,
         None => {
             // As `main` writes its start lines: to standard error, with
@@ -308,8 +360,9 @@ fn main() -> ExitCode {
     };
     let (feeds, received) = mpsc::channel();
     let source = FeedSource {
-        setups: Arc::new(|_| Setup {
+        setups: Arc::new(move |_| Setup {
             detect: script(|n| one(moving_face(n))),
+            segmenter_builds: script(move |_| segmenter_build(model)),
             ..Setup::default()
         }),
         feeds,
@@ -335,11 +388,17 @@ fn main() -> ExitCode {
         fallback_theme: egui::Theme::Light,
         // The scripted covers (`pipeline/support.rs`) hold no picture.
         whole_frame_picture: false,
+        // `--model` decides whether the window offers the background
+        // effects or refuses them.
+        has_segmenter: has_segmenter(model),
         // A development window shows no first-run sentence.
         guide: garim_app::settings::Guide::Done,
         access,
         driver,
         updates,
+        // A development window never restarts itself.
+        restart: garim_app::window::RestartSeam::never(),
+        event_loop_hook: None,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -410,6 +469,56 @@ mod tests {
         assert_eq!(english.user.style, CoverStyle::Mask);
         assert_eq!(english.user.language, LanguageChoice::En);
         assert_eq!(english.setup, Some(Screen::RestartMac));
+        let mixed = parsed(&[
+            "--model",
+            "present",
+            "mosaic",
+            "--background",
+            "blur",
+            "--language",
+            "en",
+        ])
+        .unwrap();
+        assert_eq!(mixed.user.style, CoverStyle::Mosaic);
+        assert_eq!(mixed.user.language, LanguageChoice::En);
+        assert_eq!(mixed.user.background, BackgroundEffect::Blur);
+        assert_eq!(mixed.model, Model::Present);
+    }
+
+    #[test]
+    fn the_background_option_sets_the_stored_effect() {
+        assert_eq!(parsed(&[]).unwrap().user.background, BackgroundEffect::None);
+        let names = [
+            ("none", BackgroundEffect::None),
+            ("blur", BackgroundEffect::Blur),
+            ("image", BackgroundEffect::Picture),
+        ];
+        for (name, effect) in names {
+            let options = parsed(&["--background", name]).unwrap();
+            assert_eq!(options.user.background, effect, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_model_option_tells_the_window() {
+        assert_eq!(parsed(&[]).unwrap().model, Model::Missing);
+        let names = [("present", Model::Present), ("missing", Model::Missing)];
+        for (name, model) in names {
+            assert_eq!(parsed(&["--model", name]).unwrap().model, model, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_model_fails_the_segmenters_build_and_a_present_one_does_not() {
+        assert!(matches!(
+            segmenter_build(Model::Missing),
+            support::SegmentBuild::Fail(error) if error == support::SEGMENT_FATAL
+        ));
+        assert!(matches!(
+            segmenter_build(Model::Present),
+            support::SegmentBuild::Ok
+        ));
+        assert!(has_segmenter(Model::Present) && !has_segmenter(Model::Missing));
     }
 
     #[test]
@@ -457,7 +566,17 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 13] = [
+        let refused: [&[&str]; 23] = [
+            &["--model", "--background", "blur"],
+            &["--background", "green"],
+            &["--background"],
+            &["--background", "blur", "--background", "image"],
+            &["--model", "maybe"],
+            &["--model"],
+            &["--model", "present", "--model", "missing"],
+            &["--background", "--model", "present"],
+            &["blur"],
+            &["whole-face"],
             &["--setup", "nope"],
             &["--colour", "red"],
             &["--setup", "install", "--setup", "failed"],

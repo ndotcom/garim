@@ -28,15 +28,13 @@ pub enum CoverMargin {
     VeryGenerous,
 }
 
-/// What the user chose to cover a face with (가리는 방식): 마스크, 얼굴 전체,
-/// 모자이크, 이모지. There is deliberately no default and no parameter here;
+/// What the user chose to cover a face with (가리는 방식): 마스크, 모자이크,
+/// 이모지. There is deliberately no default and no parameter here;
 /// tracks A3 and A4 decide both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CoverStyle {
     /// A shaded mask over the face (마스크).
     Mask,
-    /// The whole face area drawn over (얼굴 전체).
-    WholeFace,
     /// A coarse mosaic over the face (모자이크).
     Mosaic,
     /// An emoji over the face (이모지).
@@ -90,9 +88,11 @@ pub struct StandRequest {
 ///
 /// The rectangle is the final area: already grown by [`CoverMargin`], and
 /// while `Holding` also the held, enlarged box. It is not smoothed; a cover
-/// may smooth what it draws, but its opaque fill contains this rectangle on
-/// every frame (ADR-0015). Smoothing state is keyed by [`CoverRegion::track`];
-/// a region without a track carries no smoothing state.
+/// may smooth what it draws, but what a cover draws in it is the style's: a
+/// fill or blocks that contain it, a blur over it, or, under the emoji
+/// style, the emoji alone (ADR-0015, amended 2026-12-11). Smoothing state
+/// is keyed by [`CoverRegion::track`]; a region without a track carries no
+/// smoothing state.
 #[derive(Clone, Copy)]
 pub struct CoverRegion {
     rect: PixelRect,

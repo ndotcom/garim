@@ -400,6 +400,73 @@ impl Watch {
     }
 }
 
+/// `'!obj'`, `kCMIOHardwareBadObjectError` (`CMIOHardware.h`): the object
+/// id does not map to an object. 560947818.
+pub(super) const BAD_OBJECT: i32 = i32::from_be_bytes(*b"!obj");
+
+/// What the device list says of a device after a listener on it could not
+/// be removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceAfterRemoval {
+    /// The device list could not be read.
+    Unreadable,
+    /// The list was read and does not hold the id.
+    Absent,
+    /// The id is listed and still answers with Garim Camera's identifier.
+    ListedAnswering,
+    /// The id is listed and does not answer with Garim Camera's identifier.
+    ListedSilent,
+}
+
+/// Where `device` stands, from `list` (`None` when the device list could
+/// not be read). `answers` is asked only when the list was read and holds
+/// `device`: another Garim Camera under a new id does not matter here.
+pub(super) fn device_after_removal(
+    list: Option<&[CMIOObjectID]>,
+    device: CMIOObjectID,
+    answers: impl FnOnce() -> bool,
+) -> DeviceAfterRemoval {
+    match list {
+        None => DeviceAfterRemoval::Unreadable,
+        Some(list) if !list.contains(&device) => DeviceAfterRemoval::Absent,
+        Some(_) if answers() => DeviceAfterRemoval::ListedAnswering,
+        Some(_) => DeviceAfterRemoval::ListedSilent,
+    }
+}
+
+/// Reads the device list once and `device`'s identifier at most once.
+/// Assumes `device` was Garim Camera, as every caller of
+/// [`Listening::start`] guarantees (the reader watch follows the device by
+/// that identifier and the feed opens it by it): a device of another
+/// identifier would read as `ListedSilent` while it still lives.
+pub(super) fn read_device_after_removal(device: CMIOObjectID) -> DeviceAfterRemoval {
+    let list = read_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices);
+    device_after_removal(list.as_deref().ok(), device, || {
+        has_uid(device, super::GARIM_CAMERA_UID)
+    })
+}
+
+/// Whether a removal that answered `status` on `object` failed only because
+/// its device went away. A device that goes away (its extension replaced or
+/// stopped) takes its listeners with it, and Core Media I/O then answers
+/// `BAD_OBJECT` for the removal: that is the expected end, not a fault. It
+/// counts only when the device list was read and no longer shows the device
+/// as Garim Camera; an unreadable list, a device still answering, the system
+/// object or any other status stays a fault. `after` is asked only for
+/// `BAD_OBJECT` on an object other than the system object.
+pub(super) fn removal_went_with_the_device(
+    object: CMIOObjectID,
+    status: i32,
+    after: impl FnOnce() -> DeviceAfterRemoval,
+) -> bool {
+    status == BAD_OBJECT
+        && object != kCMIOObjectSystemObject
+        && matches!(
+            after(),
+            DeviceAfterRemoval::Absent | DeviceAfterRemoval::ListedSilent
+        )
+}
+
 pub(super) type ListenerBlock = RcBlock<dyn Fn(u32, *mut CMIOObjectPropertyAddress)>;
 
 /// One listener block on the reader count, the device's liveness and the
@@ -489,7 +556,13 @@ impl Drop for Listening {
                     RcBlock::as_ptr(&self.block),
                 )
             };
-            if status != 0 {
+            if status == 0 {
+                continue;
+            }
+            if removal_went_with_the_device(*object, status, || read_device_after_removal(*object))
+            {
+                tracing::debug!(status, "a Core Media I/O listener went with its device");
+            } else {
                 tracing::warn!(status, "a Core Media I/O listener could not be removed");
             }
         }

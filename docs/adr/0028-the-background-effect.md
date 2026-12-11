@@ -1,0 +1,986 @@
+---
+status: "accepted"
+date: 2026-12-11
+decision-makers: [maintainer, coordinator]
+consulted: [UI lane]
+informed: [macOS lane, Windows lane]
+---
+
+# The background effect: blur or a picture behind the person, from MediaPipe's landscape Selfie Segmenter converted by Garim, on a thread of its own
+
+> **Accepted by the coordinator under the delegation of 2026-12-02
+> (self-approved), on the maintainer's answers of 2026-12-10 and
+> 2026-12-11**, quoted with their questions under "The maintainer's
+> word". The maintainer has not read this text as a whole. Decisions
+> marked **the coordinator's own** were not put to the maintainer as
+> questions; they are to be reviewed by the maintainer with this ADR.
+
+## Context and Problem Statement
+
+On 2026-12-10 the maintainer asked for a background effect beside the
+release work and, offered a picture in place of the background, a blurred
+background, or both, chose both ("둘다"). On 2026-12-11 they made it part
+of release 0.1.0. The roadmap plans it (`docs/roadmap.md`, phase 4A;
+`reports/가림 캠 필터 공개코드 조사.md`, its part on segmentation); the UI
+specification has a 배경 row (그대로 / 흐림 / 이미지) and a background
+picker (`docs/ui-spec.md`, 4.4); eleven default pictures (six drawings
+and five photographs) are in `assets/backgrounds/`. There is no
+segmentation model, no matte type, no compositing and no setting. The
+cover policy's sentences were written when a camera pixel outside a
+face's region was always sent unchanged. This ADR decides the model, where
+it runs, how old a matte may be, what is sent without one, what a fault
+of the background model sends, how the effect meets each cover state, and
+the sentences of the rules that change with it.
+
+## Decision Drivers
+
+- Invariant 1: a found face is covered whatever the background does; an
+  error never shows the raw frame.
+- The maintainer's words on the time before the background is separated
+  (2026-12-10): "배경분리를 아직 못했을 때 / * 흐림: 전체를 흐리게 /
+  * 이미지: 이미지만 보이게".
+- The face cover's timing at 720p30: the inference thread has about 2 to
+  4 ms left by the budgets; the effect may not take it.
+- Invariant 5 and `licensing.md`: only weights Garim may redistribute;
+  "the Google Meet segmentation model" is never bundled.
+- Invariant 2: the matte says where a person is, never who; two people
+  are one matte and are not told apart.
+- The purpose paragraph of `privacy-invariants.md`: a cover on a
+  non-face, a flicker or a grey flash is a failure as a bare face is; a
+  matte that flickers or trails is weighed the same way.
+
+## Considered Options
+
+1. No background effect.
+2. MediaPipe's Selfie Segmenter, landscape file (256x144), run on the
+   inference thread, every frame or every Nth frame.
+3. The same file on a thread of its own.
+4. The Selfie Segmenter's general file (256x256).
+5. RVM (Robust Video Matting, GPL-3.0).
+
+## Decision Outcome
+
+Chosen option: "3. The landscape Selfie Segmenter on a thread of its
+own", because it is the only schedule measured that leaves the face
+cover's timing within about a millisecond while giving nearly every frame
+a matte of its own.
+
+### 1. The model
+
+- **The file.** `models/selfie_segmenter_landscape/selfie_segmenter_landscape.onnx`,
+  Garim's own conversion of Google's published TFLite
+  (`storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/1/selfie_segmenter_landscape.tflite`,
+  250,177 bytes, SHA-256 `490e9ea7…796b8e`): tf2onnx 1.17.0, tensorflow
+  2.21.0, onnx 1.22.0, opset 18, the NHWC input kept. Input RGB in
+  [0, 1], 144x256; one output channel, already a probability (the last op
+  is a sigmoid); 106,449 parameters. One hand repair: tf2onnx cannot
+  convert MediaPipe's custom op `Convolution2DTransposeBias`; the
+  conversion script maps it to Transpose, `ConvTranspose` with the
+  file's own parameters (stride 2, kernel 2x2, no padding) and Transpose,
+  refuses any other parameter set and fails if a non-standard node
+  remains. No opset repair is needed at opset 18. The script reads
+  MediaPipe's generated flatbuffer schema files from the `mediapipe`
+  1.3.0 wheel; the model card says so, with the wheel's version, and
+  records those two files' provenance and licence.
+- **Reproducibility**, as ADR-0024's: two runs give the same graph and
+  weights and different generated names; `MANIFEST.toml` pins the
+  committed file's SHA-256; the canonical form has one hash across four
+  conversions (`39cb26e7…dafd91`). The file measured below is one such
+  conversion, 450,132 bytes, SHA-256 `9c97cbbb…d76fde`.
+- **Equivalence** with the TFLite file (ONNX Runtime 1.31.0 against
+  TFLite XNNPACK, one thread each): on 100 frames of ten ordinary clips,
+  the largest difference 7.15e-05, and no pixel's decision at 0.5
+  differs; on 100 random tensors 2.40e-06 (they give an almost empty
+  mask and test little).
+- **Licence.** Google's model card "Model Card MediaPipe Selfie
+  Segmentation" (May 6, 2021; read at
+  `storage.googleapis.com/mediapipe-assets/`, SHA-256 `ef2e8d35…dade60`)
+  says "LICENSED UNDER Apache License, Version 2.0" and covers the
+  general and the landscape model. The folder holds `LICENSE` (MediaPipe's
+  root LICENSE at `bc2d6a3f`, unmodified), `MODEL_CARD.md` and the model;
+  no NOTICE (upstream has none). The conversion script is kept in
+  `research_notes/selfie-segmenter-conversion/`, as the landmark model's
+  is: a model's folder holds only the files its manifest entry declares. The MANIFEST entry
+  carries the hash; `THIRD_PARTY.md` and the licence bundle gain the
+  model. `license-auditor` reviews the slice that adds it
+  (`licensing.md`).
+- **The lineage, and why the exclusion does not reach this file.** The
+  landscape file's flatbuffer description is
+  `keras2tflite_meet_1655.tflite.generated`, and MediaPipe's own
+  documentation said "a variant of the landscape model is powering Google
+  Meet" (`docs/solutions/selfie_segmentation.md`, google-ai-edge/mediapipe
+  4dc4b19, lines 46-48). The excluded files are Meet's own:
+  `segm_full_v679` and `segm_lite_v681`, taken from Meet's web bundle and
+  never published by MediaPipe as downloads. Their card, "Meet
+  Segmentation", said "Apache License, Version 2.0" on October 12, 2020
+  and "Google Terms of Service" on January 21, 2021 (both versions read;
+  only the licence line and the date differ). The landscape Selfie file
+  is another file of the same line: same authors, same architecture
+  sentence, build strings that cross (the Meet file's build string, `selfiesegmentation_web`, is known from
+  a quotation in Volcomix/virtual-background's issue 2, not from a file
+  Garim read; this file's is `meet_1655`), but 106,449
+  parameters against "about 193K" (Google's blog), 250,177 bytes against
+  407,248, one sigmoid channel against a two-channel softmax; and its own
+  card, dated May 6, 2021, three and a half months after the Meet card
+  changed, says Apache-2.0. The Meet files themselves were not
+  downloaded or compared; their sizes are from directory listings.
+  Jitsi Meet made the same distinction for the same reason: commit
+  `09441c26` (2022-01-06, from PR #9867, "so that the license is no
+  longer out of date") removed `segm_full_v679.tflite` and
+  `segm_lite_v681.tflite` and added `selfie_segmentation_landscape.tflite`.
+  obs-backgroundremoval and Live Background Removal Lite (both
+  GPL-3.0-or-later) ship the Selfie Segmenter as Apache-2.0. Not
+  established: whether the network Meet runs today is this file; any
+  Google statement on the relation. **The maintainer decided** to bundle
+  the file, reading the exclusion as the Meet files under Google's Terms
+  of Service (2026-12-11, "3. 응", below); `licensing.md` names those
+  files from now on (section 8).
+
+### 2. The thread
+
+- **The maintainer's decision** (2026-12-11, "3. 응", below): the
+  background model runs on a thread of its own.
+- A fourth loop thread runs the model. The inference thread downscales
+  each frame into a buffer made once and posts it to a one-slot mailbox
+  in which the newest input replaces a waiting one (`rust.md`'s bounded
+  hand-off). Nothing is allocated per frame on either side outside
+  `ort`'s run; the mailbox's three input buffers, the matte store's four
+  mattes and the output thread's one copy are made when the loop starts.
+  No lock is held across a run or a cover.
+- The thread is raised by the one approved scheduling call, as the
+  inference thread is (no new `unsafe`, no new exception). **The
+  coordinator's own:** it is started with the loop always and parks on
+  its mailbox; under 그대로 nothing is posted to it and no segmenter is
+  built (no model loaded, no run).
+- **Shut-down, the coordinator's own:** the stop reaches the thread
+  through the loop's own stop request; the inference and matte threads
+  are awaited together, to one deadline; a thread still inside a run at
+  the deadline is left, as `Pipeline::shut_down` already leaves a hung
+  detection. A left thread owns its session, its buffers and its
+  mailbox, writes only its own loop's shared state, which no later loop
+  reads, and anything it still makes is rejected by the capture
+  generation's check. It keeps its ONNX Runtime session until the
+  process ends (a stated limit). Precedent, where projects disagree:
+  wait a bounded time, then leave the thread: Tokio's
+  `Runtime::shutdown_timeout` (work that did not stop in time and
+  threads running it "are leaked", `runtime.rs:36-50`, tokio 1.54.1)
+  and crosvm's `BlockingPool::shutdown` (`recv_timeout` to a deadline,
+  then the rest "will just be detached",
+  `cros_async/src/blocking/pool.rs:283-316`, e5a8742); Chromium's
+  `CONTINUE_ON_SHUTDOWN` does not join a running worker and warns that
+  it can touch globals being torn down (`base/task/task_traits.h:74-103`,
+  2bf50cf). Block: OBS core (`pthread_join`, `libobs/obs.c:745-746`,
+  069b13f), Tokio's `Drop`. Kill: OBS's Windows game-capture hook
+  (`TerminateThread` after 500 ms, `graphics-hook.c:764-775`). Rust's
+  standard library cannot kill a thread. ONNX Runtime's terminate flag
+  is checked only between kernels (`stream_execution_context.cc:234-243`,
+  e332cb3), so it cannot end a call stuck inside one, and `ort`
+  2.0.0-rc.15's run options are `Sync` only with no selected outputs
+  (`run_options.rs:206-210`), which Garim's pre-allocated outputs are
+  not. Garim follows crosvm and Tokio's `shutdown_timeout`: blocking
+  would hang the user's quit on a call Garim cannot end, and killing is
+  not available in safe Rust; Chromium's risk is met by the left thread
+  reaching nothing a later loop reads. Not found: a Rust video or audio
+  application doing exactly this (code searches listed in the research
+  note; libraries not read one by one).
+- Precedent for the thread itself, where projects disagree: backscrub
+  runs inference on its own thread with a latest-frame mailbox that never
+  waits (`app/deepseg.cc:158-285`, c003ad7); Jitsi (a Web Worker awaited
+  for the frames it infers) and Cap (a thread the caller blocks on) use a
+  thread but wait for it; obs-backgroundremoval and Live Background
+  Removal Lite run on OBS's render thread, LiveKit's processor on the
+  page's main thread, ZoomIt on its capture thread. Garim follows
+  backscrub because its own measurement separates the options (below).
+- `PersonSignal` stays `Unknown`: the matte was measured unfit to say
+  that nobody is there (2026-12-04).
+
+### 3. A matte's age bound
+
+- A matte is used for a frame only when it was run on that frame or on
+  one at most `MATTE_AGE_BOUND` frames earlier in the capture sequence,
+  of the same capture generation; otherwise the frame has no matte
+  (item 4). **The bound's value, one frame, is the maintainer's** (2026-12-11,
+  "전부 응", to a question that said "older than the previous frame's").
+  A smaller bound is a look decision of the coordinator's, measured and
+  reported; a larger one goes to the maintainer. The check
+  is in `garim-core`, where a mask's pose is filtered to its own frame.
+- **The maintainer's decision** (2026-12-11, "전부 응", below): a frame
+  whose only matte is older than the bound is treated as having no matte.
+- The late-frame rule gains one sentence and loses none: a matte is not
+  part of the cover plan; a frame sent late is composed with the newest
+  matte inside the bound counted from that frame's own capture, or with
+  none.
+- Precedent: Garim's own choice against the majority. Jitsi (stride 2 on
+  the CPU), ZoomIt (every 3rd or 6th frame), Live Background Removal Lite
+  (motion-gated), openeffects (every 2nd frame) and backscrub reuse a
+  mask with no age bound; Cap bounds it (`max_mask_age`, 750 ms on its
+  Linux recording path only, `linux_camera.rs:292`, 564e4d6);
+  MediaPipe's graphs never pair a frame with an older mask (they drop
+  frames, `selfie_segmentation_cpu.pbtxt:9-27`, aaf5bf0). Reason: an old
+  outline shows the room where the person was.
+
+### 4. With no matte
+
+- **The maintainer's words** (2026-12-10, below) and **decision**
+  (2026-12-11, "전부 응"): whenever no matte inside the bound exists
+  (after every start, wake, device switch and switching the effect on; a
+  frame the matte thread missed; a fault of the background model, item
+  5): under 흐림 the whole frame is blurred and the face covers are drawn
+  over it; under 이미지 the picture alone is sent, with no camera pixel
+  and no cover. The whole-frame covers of `FaceNotFound`, the freeze and
+  the neutral frame are unchanged.
+- How long the first of these lasts after a start (the session's build
+  and the first run) is not measured; it is measured with the pipeline's
+  slice. The user sees the picture alone, or the blur, and then the
+  person appears.
+- **The coordinator's own:** the window's status strip does not change
+  for a gap without a matte shorter than one second of capture time; it
+  changes when no matte has applied for longer, when the stage is
+  closed, and when the model is unavailable (item 5). While no matte
+  applies, the window prefers those lines over "얼굴을 못 찾아서 화면을
+  흐리게 했어요" and "얼굴을 못 찾아서 화면이 그대로 나가고 있어요"; the UI
+  lane words them. Under "show as is" the strip returns to its
+  show-as-is line from the first frame sent with a bare face (the rule
+  requires that line while a bare face is sent).
+- Precedent, start-up: Live Background Removal Lite starts from a zeroed
+  mask, so its first frames show no person rather than the room
+  (`RenderingContext.cpp:44-53, 176-188`, a748da9: the same choice);
+  Jitsi, LiveKit and openeffects send the raw frame until a first mask;
+  obs-backgroundremoval, Cap and ZoomIt infer the first frame
+  synchronously; backscrub uses an uninitialised mask; Linux Fake
+  Background Webcam sends a black frame until its first composed frame.
+  A failed or missing result later: obs-backgroundremoval today
+  (`MPLSPipeline.cpp:109-116`, 713d236) and Lite draw nothing rather than
+  the unfiltered picture; Jitsi (up to 30 failures, then the raw frame),
+  Cap and openeffects keep the last mask (Cap's preview shows unblurred
+  frames on a processor error); LiveKit drops the frame; backscrub exits;
+  ZoomIt sends the raw frame.
+
+### 5. A fault of the background model
+
+- **The maintainer's decision** (2026-12-11, "전부 응", below): a fault
+  of the background model alone is not an `Err` on the hot path in the
+  sense of the `Neutral` paragraph; the frame is drawn as having no matte
+  (item 4) and the window says why. The face models' faults keep the
+  neutral frame, and so does an error of the compositor (it is a cover
+  `Err`).
+- A fault is a run that returns an error, a run that has not answered
+  within one second, or a panic on the matte thread, caught at the
+  thread's boundary (the first two by the maintainer's "전부 응"; the
+  panic by their answer of the same day, asked separately: "그림만",
+  below). Each counts as a failure of the stage. The loop reads no clock, so the second is one second of
+  capture time: the run is declared hung when the inference thread posts
+  a frame captured at least `HOLD_BOUND` (one second,
+  `crates/garim-app/src/pipeline/mod.rs`) after the frame under the run.
+  With no frames arriving there is nothing to composite either. With the
+  bound of item 3 a hung run already leaves every frame after the next
+  without a matte; the declaration changes the status line.
+- The stage's fault rule is the landmark stage's: three counted failures
+  close it (`GIVE_UP_AFTER`); every run error and every panic counts;
+  the count is forgiven after 30 seconds of capture time and 10 good
+  runs, applied at the next failure; an error that cannot be retried (a
+  model that cannot be loaded) closes it at once. A run declared hung
+  closes the stage until that run returns, since its thread cannot be rebuilt in that loop; the
+  next loop starts a new thread. A run declared hung that later returns
+  (a run in flight across a sleep or a stall of the system) reopens the
+  stage; its own matte is discarded by the bound. Switching the effect
+  off clears every matte and the smoothing state and reopens a stage
+  closed by counted failures, but not one closed as hung, which reopens only when its run returns or
+  when the next loop starts its thread. The inference
+  thread, which sees the setting on every frame, drives the clearing.
+- A poisoned lock in the matte store or the mailbox gives no matte,
+  never an `Err`.
+- **A missing or damaged model file** is not a fault of a run: the
+  window refuses 흐림 and 이미지 with a sentence saying why; when one of
+  them was already saved and the file is missing or fails its hash at
+  start, the output is item 4 and the window says so, until the user
+  chooses 그대로 or repairs the installation. No neutral frame is sent for
+  it (ADR-0019's amendment, section 8).
+- **The coordinator's own:** when the chosen picture cannot be decoded,
+  이미지 uses the solid background colour, as the whole-frame picture
+  cover falls back today; the window does not refuse 이미지 for it.
+
+### 6. The states
+
+The effect is applied to the camera picture before the cover wherever the
+camera picture is shown; the face covers are drawn last.
+
+| State | 흐림, with a matte | 흐림, no matte | 이미지, with a matte | 이미지, no matte |
+| --- | --- | --- | --- | --- |
+| `Covered`, `Holding` | person over the blurred camera; covers over it | whole frame blurred; covers over it | person over the picture; covers over it | the picture alone; no cover |
+| `FaceNotFound`, strong blur | the whole frame blurred | the whole frame blurred | the blurred camera over the picture | the picture alone |
+| `FaceNotFound`, whole-frame cover | unchanged | unchanged | unchanged | unchanged |
+| `FaceNotFound`, freeze | a kept frame or the solid cover | same | same | same |
+| `FaceNotFound`, show as is | the person bare over the blurred camera | the whole frame blurred | the person bare over the picture | the picture alone |
+| `NoPerson` (not reached while `PersonSignal` is `Unknown`) | as show as is | as show as is | as show as is | as show as is |
+| `Neutral` | neutral | neutral | neutral | neutral |
+
+Under 그대로 everything is as before.
+
+- **A face's blur samples the composite: the coordinator's own.** Under
+  이미지 no room pixel then shows, blurred, inside a face's region. Known
+  look, judged on the clips: the region's edge takes up the picture's
+  colour, and under 흐림 the region is a blur of a blur. Precedent: no
+  project was found that combines a replaced background with a face blur
+  and documents the order (searches in the research note). The general
+  convention is a filter chain in which a later filter samples the
+  earlier ones' output: OBS renders each filter's target, "the next
+  source in the filter chain" (`docs/sphinx/reference-sources.rst:1740-1747`;
+  `libobs/obs-source.c:3156-3158, 4468-4472`, 069b13f), and
+  royshil/obs-detect's blur copies and blurs the texture rendered from
+  that target (`src/obs-utils/obs-utils.cpp:22-44, 71-75`, a4f4928), so
+  placed after obs-backgroundremoval it blurs the composited picture. In
+  OBS the user orders the filters; Garim fixes the order.
+- **`FaceNotFound` with the strong blur: the maintainer's decision**
+  (2026-12-11, "전부 응"): the camera picture is strongly blurred first
+  and then composited under the matte over the chosen background. An
+  empty room shows the picture or the blurred background, a person whose
+  face is not found is a blurred figure, and only blurred camera pixels
+  are written.
+- **"Show as is"** with the effect on: the person bare over the
+  background, which is that setting's meaning; the status line says so
+  as today.
+- **Kept frames: the coordinator's own.** A live frame drawn without a
+  matte under 흐림 or 이미지 is never kept for the freeze or the standing
+  picture, and a stand asked after it does not stand on a frame kept
+  before it (the rule's own words then hold: "the picture is live again
+  with that face blurred"). Changing 배경 rebuilds the cover, which drops
+  every kept frame; a freeze then sends the solid cover and the status
+  says so. Without this, a frame showing the raw room could stand for up
+  to 11 seconds, or be frozen for 60, after the user chose to hide it.
+  The policy's record of since when a face was shown masked counts a
+  frame of the picture alone as shown masked; this is safe because such
+  a frame is never kept and stops a stand.
+- A face the matte misses (a second person behind) keeps its cover, over
+  the picture. Two people are one matte; nothing is told apart. A face
+  outside the matte is never rejected for it.
+
+### 7. The look
+
+- The smallest chain first. On the matte thread, at the model's
+  resolution: one temporal weight; then `smoothstep(0.10, 0.50)`. On the
+  output thread: bilinear upsampling and the blend. The blend is exact at
+  the ends, so a pixel the matte gives wholly to the background takes no
+  camera value under 이미지. A guided filter of the kept matte against
+  the new frame (Lite, Cap and openeffects use one) is the first
+  refinement measured.
+- **The temporal weight, the coordinator's own:**
+  `s = (1 - w) * p + w * s_prev` with `w = 0.75^(dt / T)`, where `dt`
+  is the capture time between this input and the previous run's input
+  and `T` is one thirtieth of a second. At 30 frames a second with no gap
+  it is a weight of 0.25 for the new matte; over a gap it is what that
+  many steady steps would leave, and it is the one continuous extension
+  of the per-frame weight (`w(a + b) = w(a) w(b)`). Counting time and
+  not frames keeps the trail the same length in milliseconds at any
+  camera rate: at 5 frames a second a per-frame weight would show the
+  room at 0.9 or more for about 600 ms behind a movement. `dt = 0`
+  leaves the state unchanged and makes no new matte. Hard resets: a new
+  capture generation, a fault, the effect switched off, a `dt` that is
+  negative or not finite. A gap in the sequence alone does not reset.
+  Precedent, where projects disagree: the weight 0.25 per frame is
+  Jitsi's (`DEFAULT_TEMPORAL_BLEND_RATIO = 0.75`, applied at the mask's
+  resolution) and Lite's (applied to its guided filter's output);
+  openeffects uses 0.5, ZoomIt 0.6, LiveKit 0.15 to 0.9 and Cap 0.18 to
+  0.90 by motion; neither Jitsi nor Lite weights by the gap (they run at
+  a fixed cadence). Weighting a smoothing by the time between samples is
+  what Garim's own one-euro filter does after MediaPipe's
+  (`crates/garim-core/src/one_euro.rs`, `alpha = 1 / (1 + tau / step)`),
+  in another form (a rational weight; here an exponential, which is what
+  repeated steps of the per-frame average amount to). Garim's own choice
+  where they differ, because its matte thread can be starved and its
+  cameras differ in rate.
+- **The smoothstep before upsampling, the coordinator's own.** The bounds
+  0.10 to 0.50 are Jitsi's (jitsi-meet c98d569). Jitsi applies its
+  smoothstep per output pixel after linear sampling and after a snap
+  toward the raw mask at strong camera edges (`WebGLCompositor.ts:69-71,
+  135-136`); Garim applies it once at the model's resolution (36,864
+  values on the matte thread instead of 921,600 on the output thread),
+  for cost. The variant after upsampling, by a lookup table, is measured
+  against it, and the look on the clips decides.
+- **The picture** is cover-fitted (Jitsi, LiveKit and Volcomix do so,
+  and obs-backgroundremoval's image mode, which draws the picture alone;
+  backscrub stretches it, and Linux Fake Background Webcam stretches by
+  default and cover-fits with its crop flag) and is not mirrored
+  (Garim's own rule). The fit is made once per loop.
+- **The compositor's cost: the coordinator's own** that no budget figure
+  is assumed. A plain scalar blend over a full-frame blur measured 8.7 to
+  9.0 ms median a frame on the output thread on the M1, quiet (item
+  "Numbers"). The compositor's candidates (a full-size background then
+  one blend loop; the same with spans of pure camera or pure background
+  copied; for 흐림, the small blurred plane upsampled inside the pass)
+  are measured with criterion and in the pipeline; they must give
+  byte-identical output; the simplest is taken unless a simpler-or-equal
+  candidate is beaten by more than the difference between two base runs;
+  its budget is set as `BUDGETS.md` sets budgets.
+- The looks on the ten ordinary clips and the two-faces clip are judged
+  for edge flicker, the trail behind motion, room shown at the edge under
+  이미지, the matte cutting into a face, the halo under 흐림, and 4:3 and
+  portrait sources. A change of the weight or the bounds after them is a
+  look decision of the coordinator's, measured and reported.
+
+### 8. Sentences of rules and contracts that change
+
+Each changes in the pull request that makes it true, except
+`licensing.md`'s naming of the excluded Meet files, which is true now and
+changes with this ADR.
+
+**`licensing.md`, now.** In "Never bundle", "the Google Meet segmentation
+model (no redistribution licence)" becomes "the Google Meet segmentation
+models under Google's Terms of Service (any file taken from Meet's web
+bundle, such as `segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`;
+no redistribution licence; ADR-0028)".
+
+**`licensing.md`, with the model's slice.** "Bundled in phases 0 to 2:
+YuNet only (MIT model / Apache-2.0 zoo; ADR-0006)." becomes "Bundled:
+YuNet (MIT model / Apache-2.0 zoo; ADR-0006), the Face Landmarker
+(ADR-0024) and the Selfie Segmenter's landscape file (Garim's own
+conversion, ADR-0028)."; the sentence after it, "Planned for phase 4 ...",
+loses the Face Landmarker and the Selfie Segmenter, which are then
+bundled.
+
+**`CLAUDE.md`, invariant 5, with the model's slice.** "the Google Meet
+segmentation model" becomes "the Google Meet segmentation models under
+Google's Terms of Service (any file taken from Meet's web bundle, such as
+`segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)"; and
+"Apache-2.0 MediaPipe assets (with NOTICE)" becomes "Apache-2.0 MediaPipe
+assets (the Face Landmarker and the Selfie Segmenter's landscape file;
+with NOTICE where upstream has one)": neither file has a NOTICE upstream,
+so the earlier words were not true of what is bundled.
+
+**`CLAUDE.md`, invariant 1, with the pipeline's slice.** A sentence of its
+own after the face-lost sentence ("... or show as is."): "With a
+background effect on (ADR-0028) the camera picture is composited over a
+blurred background or a picture before the covers are drawn; while the
+background cannot be separated the whole frame is blurred or the picture
+alone is sent, and a fault of the background model alone does the same,
+never the raw frame."
+
+**`privacy-invariants.md`, with the pipeline's slice.**
+- `FaceNotFound`: "a person is still segmented after the grace period"
+  becomes "no face is detected or held after the grace period and the
+  person signal does not say nobody is there (`Unknown` today)".
+- `NoPerson`: "the scene passes through with the background effect"
+  becomes "the scene passes through; with 배경 흐림 or 이미지, composited
+  as under "show as is" (not reached until a person detector exists)".
+- A new bullet, "Background effect (ADR-0028)": "With 배경 흐림 or 이미지
+  the camera picture is composited, before any cover is drawn, under a
+  person matte run on that frame or on one at most `MATTE_AGE_BOUND`
+  frames earlier of the same capture generation; the matte is smoothed
+  over time, so an outline up to about a quarter of a second old still
+  weighs in it, falling with its age. The face covers are drawn over the
+  composite and a face's blur samples it (the coordinator's decision, to
+  be reviewed by the maintainer with ADR-0028). Under `FaceNotFound` with
+  the strong blur the camera picture is strongly blurred first and then
+  composited under the matte over the chosen background (maintainer,
+  2026-12-11: "전부 응"). With no such matte (after a start, a frame whose
+  only matte is older, or a fault of the background model) 흐림 blurs the
+  whole frame, with the covers over it, and 이미지 sends the picture
+  alone, with no camera pixel and no cover; the whole-frame covers, the
+  freeze and the neutral frame are unchanged (maintainer, 2026-12-10:
+  "배경분리를 아직 못했을 때 / * 흐림: 전체를 흐리게 / * 이미지: 이미지만
+  보이게"; 2026-12-11: "전부 응"). A frame drawn without a matte is never
+  kept for the freeze or the standing picture, and a stand asked after
+  it does not stand on a frame kept before it (the coordinator's
+  decision, to be reviewed by the maintainer with ADR-0028)."
+- `Neutral`, after "a failed model run is, and sends the neutral frame
+  (maintainer, 2026-12-05).": "A fault of the background model alone (an
+  error, no answer within one second of capture time, or a panic of its
+  own thread) is not
+  an `Err` on the hot path in this sense: the frame is drawn as having no
+  matte and the window says why (maintainer, 2026-12-11: "전부 응"; for the panic,
+  the same day: "그림만"; ADR-0028)."
+- The late-frame paragraph, after "a late frame composed under the plan
+  made for that same frame.": "A matte is not part of the plan: a late
+  frame uses the newest matte within the bound counted from its own
+  capture, or none."
+- The mandatory-tests bullet gains: "for the background model the second
+  case expects the no-matte output and its status (ADR-0028)".
+- "No recognition, no templates", a new item: "The background effect
+  (ADR-0028) keeps the matte thread's smoothing state, the matte store's
+  four mattes, the output thread's one copy and the mailbox's three input
+  buffers (camera pictures downscaled to 256x144): bounded, zeroed when
+  the effect is switched off and on a new capture generation, freed with
+  the loop, never logged, written or compared."
+
+**`engineering.md`, "Design", with the pipeline's slice.** After "a panic
+in inference is caught at the thread boundary and becomes a transition to
+`Neutral`": "; a panic of the background model's own thread is caught
+there too and is a fault of that model: the frame is drawn as having no
+matte (ADR-0028; maintainer, 2026-12-11)".
+
+**`rust.md`, concurrency, with the pipeline's slice.** After "one output
+thread,": "and one matte thread, started with the loop and fed by the
+inference thread through such a mailbox only while 배경 is not 그대로
+(ADR-0028),".
+
+**`testing.md`, with the pipeline's slice.** After the two mandatory test
+names: "(the background effect: `<feature>_draws_no_matte_output_when_model_errors_or_times_out`
+in place of the second, ADR-0028)".
+
+**The `Cover` contract (`crates/garim-core/src/output.rs`), with the
+compositor's slice.**
+- "the camera picture is copied unchanged over the whole frame only under
+  `NoPerson` and `FaceNotFound(ShowAsIs)`" gains "with no background
+  effect; with one, its composite instead".
+- "Under `Covered` and `Holding` it is copied unchanged only outside the
+  regions" becomes "Under `Covered` and `Holding` the picture (the camera
+  picture, or its composite) is copied unchanged only outside the
+  regions".
+- "samples the camera picture only" becomes "samples that picture only".
+- "under `FaceNotFound(StrongBlur)` only blurred pixels are written"
+  becomes "under `FaceNotFound(StrongBlur)` only blurred camera pixels
+  are written, over the background picture under 이미지".
+
+**`CoverInput::mask_pose`'s contract, with the compositor's slice.** "a
+cover that gets `None` for a `Mask` region must blur that region" gains
+"except in a frame drawn with no camera pixel (이미지 with no matte),
+where nothing is drawn over the picture".
+
+**ADR-0019, an amendment with the model's slice.** "The Selfie Segmenter
+(landscape) that ADR-0028 adds is found and checked as the detector's and
+the landmark model's are: beside them in the installation, at the place
+this ADR fixes for models, and refused before use when its hash differs
+from the one compiled in from `models/MANIFEST.toml`. Unlike theirs, a
+missing or refused background model is not fatal and gives no neutral
+frame: the background effect cannot run, the window says so, and a saved
+흐림 or 이미지 is drawn as having no matte (ADR-0028). The Windows
+packaging and the release archives carry the file from the change that
+adds it, since they carry every model of the manifest; the macOS bundle
+carries it from the change to its bundle scripts that follows, which is
+made before the change that first loads the model. It is built as two
+pull requests, as the landmark model was: the one that adds the model's
+directory and manifest entry, and the one that adds it to the macOS
+bundle scripts and their check. No release tag is cut between the two (a
+bundle made in between passes its check without the model, and 흐림 and
+이미지 would be refused in it), and a self-check of the background model
+at the host's start is added only after the second." (The sentences from
+"The Windows packaging" on are the coordinator's own, written when the
+model was added; the text first accepted said "The packaging scripts
+carry the file from the slice that adds it", which is not what the macOS
+bundle scripts do.)
+
+**ADR-0004, its citation of obs-backgroundremoval (the bullet "reuses its
+last mask with no age limit ...", at `locaal-ai/obs-backgroundremoval`
+4b9a7ee).** It is to be read at its cited commit `4b9a7ee` before this
+amendment (the research read the 2023 mirror at `75e90ec`) and kept as a
+statement of that 2023 code, and it gains: "The same project, rewritten in 2026, draws
+nothing once a run has failed, rather than the unfiltered background
+(royshil/obs-backgroundremoval 713d236, `MPLSPipeline.cpp:109-116`)."
+
+**The status strings (the UI lane, with its slice):** the lines shown
+while no matte applies, while the stage is closed and while the model is
+unavailable.
+
+### 9. The setting and the slices
+
+- One setting, 배경: 그대로 (the default), 흐림, 이미지. The first slice
+  offers 흐림 and 이미지 in the row's plain control, 이미지 with the first
+  default picture; the picker's grid is the UI lane's next slice;
+  **"내 사진" (pictures the user adds; an untrusted file and a parser to
+  fuzz) is the slice after that, the coordinator's own.**
+- Release 0.1.0 includes the effect (**the maintainer**, 2026-12-11,
+  below); the slices merge to main as they close.
+- The default is 그대로 on every system. Before the 2018-class laptop is
+  measured, the effect is not made a default on Windows or Linux.
+- Order, each slice through its own six stages: the model; the types
+  (`garim-core`'s matte and its bound, `garim-vision`'s segmenter); the
+  compositor, its candidates measured and one chosen before the pipeline
+  merges; the pipeline (thread, store, mailbox, status, setting), with
+  the end-to-end run and the first frames' duration measured before the
+  window's slice; the window; the looks on the clips and on the
+  maintainer's camera.
+- Not decided here: RVM or any GPU path; a model download; a person
+  detector; light wrap.
+
+### The maintainer's word
+
+- 2026-12-10, asked "2. 무엇을 원하시는지: 가: 배경을 그림으로 바꾸기 / 나:
+  배경을 흐리게 하기 / 다: 둘 다": "둘다". Both effects.
+- 2026-12-10, told the plan's open question of what is shown under 흐림
+  or 이미지 while the background cannot be separated, unprompted:
+  "배경분리를 아직 못했을 때 / * 흐림: 전체를 흐리게 / * 이미지:
+  이미지만 보이게". Item 4.
+- 2026-12-11, asked "3. 배경을 따는 모델을 별도의 스레드에서 돌려도 될까요?":
+  "3. 응". Item 2.
+- 2026-12-11, asked "3. 가로형의 Selfie Segmenter를 번들해도 될까요?",
+  with the two readings of the Meet exclusion set side by side (the Meet
+  files under Google's Terms of Service; anything of Meet's lineage) and
+  the coordinator's reading (the first) stated: "3. 응". Item 1, read as the first reading.
+- 2026-12-11, asked three questions, each with a recommendation of yes,
+  recorded as: (1) a frame whose only matte is older than the previous
+  frame's treated as "아직 못 땄을 때"; (2) with no face found and the
+  effect on, the camera picture strongly blurred first and then
+  composited under the matte over the chosen background; (3) a fault of
+  the background model alone, "(an error; no answer within a second)",
+  treated as "아직 못 땄을 때" with the reason shown in the window, instead
+  of the neutral frame: "전부 응". Items 3,
+  6 and 5.
+- 2026-12-11, asked, for a panic of the background thread, "다른 고장처럼
+  '전체 흐림 / 그림만'으로 맞출까요? 답이 없으시면 지금대로 중립 화면으로
+  갑니다.": "2. 그림만". Read as the phrase asked: a panic is treated as
+  the other faults (흐림: the whole frame blurred; 이미지: the picture
+  alone). Item 5.
+- 2026-12-11, asked whether 0.1.0 ships with the background feature or
+  as it is with the feature beside it: "배경기능, KF94 마스크 모델링도
+  포함". For this ADR: 0.1.0 includes the background effect. The rest of
+  the answer concerns the mask's shape and is not decided here.
+
+### Numbers, and their conditions
+
+All on the Apple M1 (the macOS reference machine). None on the 2018-class
+laptop, Windows or Linux.
+
+- **Schedules in the real pipeline** (`replay_measure --matte` at
+  e60b18f, release build, 2026-12-10; four clips of 300 frames at
+  1280x720 with the face cover's default settings; 383 runs; the tool's
+  composite is a plain scalar blend). Quiet (1-minute load 1.74 to 3.96
+  at run starts; 41 controls and 5 runs per option per clip), the face
+  cover's delivery-to-send against each clip's controls: on a thread of
+  its own, median +0.5 to +0.7 ms, p95 +0.5 to +1.1 ms, a matte of age 0
+  on every live frame; on the inference thread every frame, median +3.3
+  to +3.7 ms (p95 +3.6 to +8.0, the most with two faces); every 2nd
+  frame +1.5 to +3.0 ms with half the live frames one frame stale; every
+  3rd frame +0.2 to +2.5 ms with p95 +3.1 to +3.5 ms and a third of live
+  frames two frames stale. No option sent a frame late. The segmenter's
+  run took 3.0 ms mean on its own thread (3.4 to 3.5 on the inference
+  thread), single runs up to about 16 ms; the hand-over on the inference
+  thread 0.6 ms mean.
+- **Under load** (four busy processes, 1-minute load 3.24 to 6.74 at run
+  starts, the two-faces clip, 25 controls and three runs an option: a
+  thin sample): own thread median -0.4 ms [-0.8, +0.3], p95 +1.1 ms
+  [+0.2, +2.8]; 97.6 % of live frames with a matte of age 0, 2.2 % of age
+  1, 0.2 % with none; the run took 8.0 ms mean.
+- **Voided runs.** The procedure's rule for voiding a run by its
+  neighbouring controls, with the calibration's spread (0.30 ms median),
+  voids 57 of 160 quiet option runs and 23 of 24 under load; the machine's
+  ordinary drift is wider than that calibration, so the rule cannot be
+  met there as written. The tables use all valid runs; leaving the voided
+  out moves every quiet difference by at most 0.4 ms (median) and 1.9 ms
+  (p95); under load no own-thread run survives the rule.
+- **The plain composite** cost 8.7 to 9.0 ms median (p95 9.1 to 9.5) a
+  frame on the output thread quiet, and 9.6 to 10.5 ms median (p95 17 to
+  19) under load.
+- **The candidates alone** (ONNX Runtime CPU, 720p frames of one clip,
+  load 5 to 7): landscape Selfie 3.03 ms median on one thread; general
+  Selfie 5.27; PP-HumanSegV2-Lite 9.08 (3.28 through the CoreML
+  provider); RVM 170 ms on one thread and 84 on four; the multiclass
+  Selfie 124; MODNet 858. Garim's own conversions (load about 3.3):
+  landscape 2.83 ms, general 5.33 ms, one thread.
+
+### Stated limits
+
+- A wrong matte shows parts of the room. The effect cannot promise that
+  no room pixel is ever shown.
+- Behind a moving edge the room shows at 0.9 opacity or more for about a
+  tenth of a second (three frames at 30 fps) and is gone by about a
+  quarter of a second (with a weight of 0.25 a pixel the person left
+  reads s = 0.75, 0.56, 0.42, 0.32, 0.18, 0.10 after 1, 2, 3, 4, 6, 8
+  frames, which the smoothstep makes 1, 1, 0.90, 0.56, 0.10, about 0).
+  The bound limits which matte is used, not what the smoothing
+  remembers.
+- Under 이미지 the user vanishes for any frame with no usable matte (0.2 %
+  of live frames in the load step; after every start).
+- While no matte applies no frame is kept, so the health-mask style's
+  standing picture does not stand then: a face whose mask cannot be
+  trusted is blurred live instead.
+- A thread left inside a hung run keeps its ONNX Runtime session until
+  the process ends: one per loop restart.
+- Hair is not matted strand by strand.
+- An empty room is `FaceNotFound`, not `NoPerson`, until a person
+  detector exists.
+- Every measurement is the M1's. The load step's sample is thin (three
+  runs an option) and its runs are void by the procedure's own rule.
+
+### Consequences
+
+- Good, because the face cover's timing is unchanged within about a
+  millisecond on the machine measured, and nearly every frame has a matte
+  from itself; one runtime stays; the file is one Garim made and can
+  remake.
+- Bad, because a fourth loop thread and a hand-over (0.6 ms mean on the
+  inference thread); a matte can be absent for a frame under load; the
+  plain composite measured (8.7 to 9.0 ms) does not fit beside a close
+  face on the output thread, so the product's compositor has to be
+  cheaper, by how much being measured; the limits above; a third kind of state across frames.
+- License consequence: one more Apache-2.0 model in `models/` with its
+  `LICENSE` and model card; `THIRD_PARTY.md` and the licence bundle gain
+  its entry; the Meet files are named in the never-bundle list.
+
+### Confirmation
+
+- The model's directory passes the licence check in CI;
+  `license-auditor` reviews the model's slice; `privacy-reviewer`
+  reviews every slice.
+- Tests: `background_follows_cover_policy_when_model_returns_nothing`
+  (an empty matte: the background fills the frame) and
+  `background_draws_no_matte_output_when_model_errors_or_times_out`
+  (with a fake segmenter that errs and one that never answers);
+  `a_detector_error_with_the_background_on_sends_the_neutral_frame`;
+  `a_compositor_error_sends_the_neutral_frame`;
+  `a_matte_older_than_the_bound_is_absent`;
+  `no_camera_pixel_under_image_without_a_matte`;
+  `covers_are_drawn_over_the_composite`;
+  `a_frame_drawn_without_a_matte_is_never_kept`;
+  `a_no_matte_live_frame_stops_a_stand_on_an_older_kept_frame`;
+  `a_kept_frame_from_another_background_setting_is_dropped`;
+  `a_matte_thread_panic_is_a_segmenter_fault`;
+  `a_hung_matte_run_is_declared_at_the_bound_and_a_stop_returns`;
+  `a_hung_run_that_returns_reopens_the_stage`;
+  `the_strip_says_show_as_is_from_the_first_bare_frame`;
+  `a_left_matte_thread_writes_nothing_the_new_loop_reads`;
+  `a_matte_is_not_evicted_before_its_frame_is_composed`;
+  `a_late_frame_whose_matte_was_evicted_has_no_matte`;
+  `a_late_frame_uses_its_own_frames_matte`;
+  `a_poisoned_matte_store_gives_no_matte`;
+  `a_matte_run_before_a_clear_is_not_stored`;
+  `the_smoothing_weight_decays_with_the_gap`;
+  `a_starved_matte_thread_does_not_show_an_old_outline`;
+  `a_missing_segmenter_model_refuses_the_setting_and_gives_item_4_at_start`;
+  `the_status_matches_the_output_without_a_matte`;
+  `the_segmenter_does_not_run_under_plain`;
+  `strong_blur_face_lost_under_image_composites_the_blurred_camera`;
+  `show_as_is_under_image_is_the_person_over_the_picture`;
+  `composite_candidates_are_byte_identical`; the allocation test's rows
+  for the segmenter and the compositor; a test that the compiled hash
+  equals the manifest's and the file's.
+- Measurements: `replay_measure` with the product's compositor before
+  and after, by the same procedure; the first frames' duration after a
+  start; the looks on the clips and on the maintainer's camera.
+
+### Corrections, 2026-12-11
+
+**The coordinator's own**, decided on 2026-12-11 while the pipeline was
+designed. The sentences they correct are left above as accepted.
+
+1. **Item 4, the status strip under "show as is".** It said: "While no
+   matte applies, the window prefers those lines over "얼굴을 못 찾아서
+   화면을 흐리게 했어요" and "얼굴을 못 찾아서 화면이 그대로 나가고
+   있어요"; the UI lane words them." and "Under "show as is" the strip
+   returns to its show-as-is line from the first frame sent with a bare
+   face (the rule requires that line while a bare face is sent)." In
+   their place: the show-as-is line stays keyed on the published policy
+   and ranks above the lines for no matte. While no matte applies under
+   "show as is", it therefore overstates: it says a bare face is sent
+   when the whole frame is blurred or the picture alone is sent. That is
+   the declared safe side; the line never understates.
+2. **Item 4, the one second.** "No matte has applied for longer" than
+   one second is true when, with the effect on, no frame has had a matte
+   available for longer than one second of capture time, whatever was
+   sent in between. A matte is available for a frame when a matte usable
+   for that frame was offered to the compose and the frame is not
+   neutral. A held frame or a whole-frame cover sent over a working
+   segmenter does not make it true. The second is counted again from a
+   loop's first frame, from the switch-on of the effect and from the
+   first frame of a new capture generation.
+3. **Item 2, where the frame is handed over.** The inference thread
+   hands the frame to the matte thread after the frame's size check and
+   before detection; the measurements under "Numbers" were made so. No
+   sentence above says otherwise; item 2 names no order.
+4. **Item 5, a build.** Item 5 counts a run that has not answered within
+   one second as a failure of the stage. A build of the segmenter that
+   does not answer within the same bound counts as one too.
+5. **Section 8, the zeroing of the stage's buffers.** Its words for
+   `privacy-invariants.md` were "bounded, zeroed when the effect is
+   switched off and on a new capture generation, freed with the loop".
+   The rule says less, and only what the pipeline does: "bounded, zeroed
+   when the effect is switched off (the output's copy at that thread's
+   next attempt to send, as on a new generation), freed with the loop (a
+   matte thread left behind keeps its own until its step returns or the
+   process ends; an inference thread left behind inside a detection that
+   does not return keeps its own input buffer as it keeps the frame it is
+   detecting), never logged, written or compared. On the first frame of a new capture generation
+   the store, the waiting input and the inference thread's input are
+   zeroed at once; the output's copy at that thread's next attempt to
+   send; the matte thread's input, smoothing state, probabilities and
+   working matte when that thread next waits, after a step in flight
+   returns. Under 그대로, once the matte thread has taken the switch-off
+   (at once when it is idle; when its step returns when one is in
+   flight), no background model is loaded and none of these buffers
+   holds a camera picture. A step that never returns keeps the model and
+   its one input for the rest of the loop, and a matte thread left
+   behind when a loop stops keeps them until its step returns or the process ends."
+6. **Item 5, when a run has not answered.** It said: "The loop reads no
+   clock, so the second is one second of capture time: the run is
+   declared hung when the inference thread posts a frame captured at
+   least `HOLD_BOUND` (one second, `crates/garim-app/src/pipeline/mod.rs`)
+   after the frame under the run." What is built is narrower, as the rule
+   says: the second is counted while frames keep arriving, from the later
+   of the step's start and the first frame after a switch-on of the
+   effect, a gap in capture or a new capture generation. A pause in
+   capture or a switch does not by itself make a run unanswered.
+7. **Section 8, two more clauses of the same sentence** (found by the
+   privacy review of the pipeline's slice). At the switch-off the output
+   thread's copy is zeroed at that thread's next attempt to send, as on
+   a new generation, not at the switch itself; and an inference thread
+   left behind at a stop inside a detection that does not return keeps
+   its own input buffer, as it already keeps the frame it is detecting.
+   Neither holds anything the thread did not hold before; the rule's
+   sentence names both.
+8. **The test named under the pipeline's slice.** The test
+   `a_missing_segmenter_model_refuses_the_setting_and_gives_item_4_at_start`,
+   named under the pipeline's slice, is two tests in two slices: that a
+   segmenter model which cannot be built gives item 4's output and the
+   status "cannot run", never the neutral frame, exists since the
+   pipeline's wiring as
+   `a_missing_segmenter_model_gives_item_4_and_the_status`
+   (`crates/garim-app/tests/pipeline_background.rs`); that the window
+   refuses 흐림 and 이미지 when the model is missing or fails its hash at
+   start moves, with `has_segmenter`, to the window's slice, because
+   nothing before the window's row can choose or refuse the setting.
+9. **Section 9, "the end-to-end run and the first frames' duration
+   measured before the window's slice": measured, with these limits**
+   (the UI lane, 2026-12-11; a release build of `replay_measure` at
+   130b63c on the development Mac (Apple M1); four ordinary clips, the
+   first 600 frames of each; the effect off, 흐림, 이미지; paced; the
+   product's matte thread and the real model). All twelve runs valid, no
+   frame late or dropped; sends per second unchanged by the effect (30.02
+   to 30.06; 25.05 to 25.06 on the 25 fps clip); the gap between sends 33.3
+   ms at the median, its 95th percentile moving by -0.2 to +1.2 ms. THE
+   FIRST MATTE: in all eight runs with the effect, the first composed
+   frame has none and the second has (18 to 31 ms later). The segmenter's
+   run on its thread: 3.2 to 3.6 ms at the median, 5.9 to 16.9 ms at most.
+   NOT measured: the effect's cost per frame in milliseconds (the tool
+   prints no per-stage time; the benches remain the per-stage figures,
+   and `segment_input/720p` stays provisional); which frame a send shows
+   under the effect (the composite paints over the tool's corner tags); a
+   COLD start's first matte (the model file was in the file cache;
+   emptying it needs a password or a restart of the Mac: taken at the
+   Mac's next restart); whole clips; any machine but the M1. One run lost
+   2 of 600 frames before the detector (read as load; not shown). The
+   coordinator takes this as enough for the window's slice to proceed;
+   the per-stage time is a condition for any statement of the effect's
+   cost per frame and for making the effect a default anywhere.
+10. **Item 5 and the window hidden** (the coordinator's own). With the
+    window hidden the tray is the status line (one of four glyphs and the
+    row's sentence). The window's slice makes the tray read the
+    background's status as well: a frame sent without a matte carries the
+    row's sentence in the tray too, and under 이미지 that sentence says
+    the picture alone is being sent. No notification is added. Between
+    the settings key's merge and the window's slice, the effect is
+    reachable only by a hand-edited settings file, and neither the window
+    nor the tray says that a frame went out without a matte; no release
+    tag is cut in that state (`docs/release.md`, "Before a tag").
+11. **Item 4 under "show as is": the window over-warns** (found by the
+    red team of the window's status slice; the coordinator's decision).
+    Under "show as is" with the effect on and no matte, no bare face is
+    sent: the composite draws only the backdrop (the whole-frame blur
+    under 흐림, the picture or the solid colour under 이미지). Item 4 says
+    the window then prefers the background's lines over the "shown as is"
+    line. That is NOT built: `Status` does not carry the effect a frame
+    was drawn under, and inferring it has exceptions (an earlier loop's
+    last published frame shown for a new loop; a switch while the driver
+    refuses frames). So every bare-face row, its warning and the camera
+    glyph stay exactly as they are, and in that state the window and the
+    tray say that a bare face goes out when a blur or the picture does.
+    Over-warning is the safe side of the rule that a bare face is never
+    sent without the status saying so. The exact row needs a status field
+    saying the frame was drawn under the effect with no matte: a change
+    to the pipeline, its own slice, not planned for 0.1.0.
+12. **Section 9, how the default pictures ship: compiled in** (decided
+    in the plan of the picker's first slice, #680, 2026-12-12; the
+    coordinator agreed; wording to be reviewed by the maintainer).
+    Neither this ADR nor ADR-0015 said whether the default pictures are
+    compiled into the binary or read from the installation. They are
+    compiled in: they are the program's own content, and so there is no
+    "picture file missing" state; the user's own pictures, a later
+    slice, are files in the configuration directory. Precedents, read at
+    source by the UI lane's research on 2026-12-12 and listed with links
+    in #680 (not opened again by the coordinator): Webcamoid compiles in
+    its bundled masks and default background
+    (`libAvKys/Plugins/FaceDetect/masks.qrc`, tag 9.1.1), Zed its assets
+    in release builds (`crates/assets/src/assets.rs`), Alacritty its
+    icon; OBS compiles in its interface icons (`frontend/forms/obs.qrc`)
+    and ships themes as files so users can replace them; Jitsi and
+    backscrub ship backgrounds as files. They differ along one line: a
+    program's own content is compiled in, content users replace is
+    files. Measured (release, Apple M1, one build each): the binary grew
+    from 19,601,280 to 20,492,704 bytes (891,424 more) for eight more
+    pictures; decoding the stored picture at start takes 20.6 to 25.7 ms
+    for a photograph and 6.1 ms for a drawn scene. Nine pictures are
+    compiled in; `bookshelf.jpg` and `lounge.jpg` stay in the repository
+    and are held out until the maintainer has decided on the legible
+    text each shows.
+
+## Pros and Cons of the Options
+
+### 1. No background effect
+
+- Good, because nothing is built.
+- Bad, because the feature the maintainer asked for, for 0.1.0, is not
+  there.
+
+### 2. Landscape file on the inference thread
+
+- Good, because no new thread.
+- Bad, because every frame costs +3.3 to +3.7 ms of the face cover's
+  median on a thread with about 2 to 4 ms left; every 3rd frame buys
+  back 1.1 to 3.2 ms of the median while its p95 stays +3.1 to +3.5 ms
+  over control on all four clips and a third of live frames use a matte
+  two frames old; a hung background run would hang face detection with
+  it.
+
+### 3. Landscape file on a thread of its own (chosen)
+
+- Good, because the face cover's timing is unchanged within about a
+  millisecond quiet, and a matte of age 0 on every live frame quiet and
+  97.6 % under load.
+- Bad, because a fourth thread, a hand-over, a matte that can be absent
+  for a frame under load, and a left thread when a run hangs.
+
+### 4. General file
+
+- Good, because no lineage question was raised about it.
+- Bad, because nearly twice the time (5.33 ms against 2.83 for Garim's
+  conversions, one thread); about 0.3 to 0.9 points more IOU on the
+  card's table did not buy that.
+
+### 5. RVM
+
+- Good, because the steadiest and least uncertain matte measured.
+- Bad, because 84 ms at four threads to 170 ms at one at 720p on the
+  M1's CPU, two and a half frame periods at best; its case rests on a
+  GPU path not measured.
+
+## More Information
+
+Relates to ADR-0004 (the cover policy), ADR-0007 (the runtime), ADR-0019
+(where the host finds its models), ADR-0024 (the conversion route and the
+landmark stage's fault rule), ADR-0025 (the standing picture). The
+research that planned the feature: `reports/가림 캠 필터 공개코드 조사.md`
+and the roadmap's 4A.
+
+Sources read, at these commits (the files and lines are given with each
+claim above):
+
+| Project | Commit | Licence |
+| --- | --- | --- |
+| floe/backscrub | c003ad7 | Apache-2.0 |
+| jitsi/jitsi-meet | c98d569 (and 09441c26, the model swap) | Apache-2.0 |
+| CapSoftware/Cap, `crates/camera-effects` | 564e4d6 | MIT (those crates) |
+| kaito-tokyo/live-backgroundremoval-lite | a748da9 | GPL-3.0-or-later |
+| royshil/obs-backgroundremoval | 713d236 (and 0c91b5d, its notices) | GPL-3.0-or-later |
+| obs-backgroundremoval/obs-backgroundremoval (2023 mirror) | 75e90ec | GPL-3.0 |
+| royshil/obs-detect | a4f4928 | (not recorded) |
+| obsproject/obs-studio | 069b13f | GPL-2.0-or-later |
+| livekit/track-processors-js | a67a4db | Apache-2.0 |
+| funinkina/openeffects | f89f0f6 | GPL-3.0 |
+| microsoft/PowerToys (ZoomIt) | d602cb2 | MIT |
+| google-ai-edge/mediapipe | aaf5bf0; 4dc4b19 (the docs on Meet) | Apache-2.0 |
+| fangfufu/Linux-Fake-Background-Webcam | 73eb71d | GPL-3.0 |
+| Volcomix/virtual-background | 99dfe4a | Apache-2.0 |
+| google/crosvm | e5a8742 | (not recorded) |
+| chromium/chromium (GitHub mirror) | 2bf50cf | (not recorded) |
+| microsoft/onnxruntime | e332cb3 | MIT |
+| tokio 1.54.1, `ort` 2.0.0-rc.15 | local registry | MIT; MIT OR Apache-2.0 |
+
+Not found: a camera background effect in Chromium's open tree at
+3bbda68 or in Firefox's `dom/media` (searchfox queries `backgroundBlur`,
+`background blur`, `BackgroundSegment`: 0 files); a project that combines
+background replacement and a face blur and documents the order; a Rust
+video or audio application with a bounded join and then a detach.
+
+The measurements: the conversion and its equivalence (2026-12-10); the
+candidates on the M1 (2026-12-10); the schedules in the pipeline
+(2026-12-10, 383 runs). Their notes are kept outside the repository; the
+conversion's note enters `research_notes/` with the model's slice, as
+ADR-0024's did.

@@ -20,9 +20,13 @@ setup-progress-1 = Step 1 of 2
 # draft (FR-3): not yet confirmed by the maintainer
 setup-progress-2 = Step 2 of 2
 
-# The frame shown while Garim Camera's state is not known yet.
+# The frame shown while Garim Camera's state is not known yet, or while
+# Garim waits for it to settle; `-update` while an update's replacement of
+# Garim Camera is not finished.
 # draft (FR-3): not yet confirmed by the maintainer
-setup-checking = Checking Garim Camera
+setup-checking = Getting Garim Camera ready. One moment.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-checking-update = Finishing the update. One moment.
 
 # The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.
@@ -43,7 +47,13 @@ setup-switch-on-body-14 = Allow it in System Settings > Privacy & Security > Sec
 # draft (FR-3): not yet confirmed by the maintainer
 setup-restart-garim-title = Restart Garim
 # draft (FR-3): not yet confirmed by the maintainer
-setup-restart-garim-body = Garim Camera is on. Quit Garim and open it again.
+setup-restart-garim-body = Garim Camera is on. Restart Garim to finish.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart = Restart
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-body = Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-failed-body = Garim could not restart itself. Quit Garim and open it again.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-quit = Quit Garim
 # draft (FR-3): not yet confirmed by the maintainer

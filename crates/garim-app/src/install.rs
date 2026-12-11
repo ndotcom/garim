@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Where the host finds its ONNX Runtime library, the YuNet model and the
-//! face-landmark model: at one fixed place per file inside its own
-//! installation, resolved from the
-//! executable's canonical path, and nowhere else (ADR-0019). Nothing here
+//! Where the host finds its ONNX Runtime library, the YuNet model, the
+//! face-landmark model and the background model: at one fixed place per
+//! file inside its own installation, resolved from the executable's
+//! canonical path, and nowhere else (ADR-0019). Nothing here
 //! reads an environment variable or searches a list of directories, so the
 //! absolute path the loader needs (ADR-0007) has one source.
 //!
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use garim_core::{Recovery, Stage, StageError};
 use garim_vision::DetectionRule;
 
-use crate::pipeline::{DetectorSource, LandmarkSource};
+use crate::pipeline::{DetectorSource, LandmarkSource, SegmenterSource, segmenter_file_ok};
 
 /// The bundled YuNet model's file name (`models/MANIFEST.toml`).
 pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
@@ -37,6 +37,23 @@ pub const LANDMARKS_FILE: &str = "face_landmarks_detector.onnx";
 pub const LANDMARKS_SHA256: [u8; 32] = [
     0x03, 0x25, 0x07, 0x7d, 0xa1, 0x25, 0xfc, 0x52, 0x0c, 0xe0, 0x26, 0xc4, 0x17, 0x69, 0x07, 0x0e,
     0xf9, 0x9b, 0x79, 0xa2, 0x61, 0xd5, 0x38, 0xa3, 0x4b, 0x4a, 0x6a, 0xb0, 0xe2, 0x5e, 0x91, 0xb2,
+];
+
+/// The bundled background model's file name (`models/MANIFEST.toml`,
+/// ADR-0028). It lies at `models/selfie_segmenter_landscape/` beside the
+/// face models (ADR-0019, amendment of 2026-12-11).
+pub const SEGMENTER_FILE: &str = "selfie_segmenter_landscape.onnx";
+
+/// The bundled background model's SHA-256, as `models/MANIFEST.toml`
+/// records it; a test checks this value against the manifest and the file.
+/// Unlike the face models' files, this one is not required: [`Paths`]
+/// names it, and a start only checks it ([`has_segmenter`]); it is loaded
+/// when the background effect first runs, and by the self-check. A missing
+/// or refused file only keeps the background effect from running
+/// (ADR-0028, item 5).
+pub const SEGMENTER_SHA256: [u8; 32] = [
+    0x9c, 0x97, 0xcb, 0xbb, 0xd7, 0x1b, 0x22, 0x25, 0x4e, 0x78, 0x19, 0xa1, 0x40, 0x79, 0x05, 0xb6,
+    0x76, 0x8a, 0x3a, 0x32, 0x8a, 0xb2, 0x93, 0xd0, 0x72, 0xf0, 0x5a, 0x2f, 0x73, 0xd7, 0x6f, 0xde,
 ];
 
 /// Which system's installation layout to resolve.
@@ -72,7 +89,7 @@ impl Layout {
     }
 }
 
-/// The three files of ADR-0019 and its amendment. Absolute when the
+/// The four files of ADR-0019 and its amendments. Absolute when the
 /// executable path they were resolved from is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -84,9 +101,17 @@ pub struct Paths {
     /// before use. Always set for an installation; absent only for a
     /// development start that did not pass `--landmark-model`.
     pub landmark_model: Option<PathBuf>,
+    /// The person-segmentation model file, checked against
+    /// [`SEGMENTER_SHA256`] before use. Named for every installation,
+    /// whether or not the file is there. A start reads and hashes it once,
+    /// off the frame path, only to tell the window whether 흐림 and 이미지
+    /// can be offered ([`has_segmenter`]); a missing or changed file is not
+    /// an error of the start (ADR-0028 item 5). Absent only for a
+    /// development start that did not pass `--segmenter-model`.
+    pub segmenter_model: Option<PathBuf>,
 }
 
-/// The three files for an executable at `exe` under `layout`. Pure: no file
+/// The four files for an executable at `exe` under `layout`. Pure: no file
 /// is read, and the result is built from `exe`'s ancestors (never a `..`
 /// component), so it is as normal as `exe`.
 ///
@@ -122,10 +147,15 @@ pub(crate) fn locate(exe: &Path, layout: Layout) -> Option<Paths> {
         runtime_library: library,
         model: models.join("yunet").join(YUNET_FILE),
         landmark_model: Some(models.join("face_landmarks_detector").join(LANDMARKS_FILE)),
+        segmenter_model: Some(
+            models
+                .join("selfie_segmenter_landscape")
+                .join(SEGMENTER_FILE),
+        ),
     })
 }
 
-/// The three files of this installation: `std::env::current_exe()`,
+/// The four files of this installation: `std::env::current_exe()`,
 /// canonicalised (a symlinked launcher resolves to the real installation;
 /// on Windows the result is a verbatim `\\?\` path, which `std::fs` and the
 /// library loader accept), then [`locate`] under [`Layout::current`].
@@ -162,6 +192,34 @@ pub(crate) fn landmark_source(paths: &Paths) -> Option<LandmarkSource> {
         model,
         model_sha256: LANDMARKS_SHA256,
     })
+}
+
+/// The background model to build from `paths`, with the bundled model's
+/// digest; `None` when `paths` names no background model (a development
+/// start without `--segmenter-model`).
+pub(crate) fn segmenter_source(paths: &Paths) -> Option<SegmenterSource> {
+    let model = paths.segmenter_model.clone()?;
+    Some(SegmenterSource {
+        runtime_library: paths.runtime_library.clone(),
+        model,
+        model_sha256: SEGMENTER_SHA256,
+    })
+}
+
+/// Whether the background model at `paths` (given, or else this
+/// installation's, as the real source resolves them) is the bundled one, so
+/// the window may offer 흐림 and 이미지. Reads and hashes the file once,
+/// off the frame path; loads no ONNX Runtime. `false` when no paths were
+/// given and the executable resolves to no installation (only under the
+/// macOS layout, outside a bundle: under the Windows and Linux layouts
+/// every executable resolves to paths, and the file decides), when no
+/// background model is named, or when the file is missing or has another
+/// digest; none of these is an error of the start.
+pub fn has_segmenter(paths: Option<&Paths>) -> bool {
+    match paths.cloned().map_or_else(installed, Ok) {
+        Ok(paths) => segmenter_source(&paths).is_some_and(|source| segmenter_file_ok(&source)),
+        Err(_) => false,
+    }
 }
 
 /// [`installed`] for a given executable path and layout, so the
@@ -263,12 +321,10 @@ mod tests {
         assert_eq!(located("/garim", Layout::Linux), None);
     }
 
-    /// The real `Garim.app/Contents/MacOS/Garim` under a unique temp
-    /// directory and a launcher symlinked to it elsewhere; removed on drop.
-    #[cfg(unix)]
+    /// An installation tree under a unique temp directory (for the symlink
+    /// test, with a launcher symlinked to it elsewhere); removed on drop.
     struct LinkedInstallation(PathBuf);
 
-    #[cfg(unix)]
     impl Drop for LinkedInstallation {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -381,6 +437,169 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_compiled_segmenter_hash_equals_the_manifests_and_the_files() {
+        assert_eq!(
+            manifest_digest("selfie_segmenter_landscape"),
+            SEGMENTER_SHA256,
+            "the manifest"
+        );
+        let file = std::fs::read(
+            repository_file("models/selfie_segmenter_landscape").join(SEGMENTER_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&file)),
+            SEGMENTER_SHA256,
+            "the file"
+        );
+    }
+
+    /// A missing background model only refuses the background effect
+    /// (ADR-0028, item 5): an installation that holds the face models and
+    /// not the segmenter still resolves, and it names the segmenter's place
+    /// without that file being there, so resolving neither opens nor
+    /// requires it.
+    #[test]
+    fn an_installation_without_the_background_model_resolves() {
+        let root = std::env::temp_dir().join(format!("garim-no-segmenter-{}", std::process::id()));
+        let tree = LinkedInstallation(root.clone());
+        let resources = root.join("Garim.app/Contents/Resources/models");
+        let macos = root.join("Garim.app/Contents/MacOS");
+        std::fs::create_dir_all(resources.join("yunet")).unwrap();
+        std::fs::create_dir_all(resources.join("face_landmarks_detector")).unwrap();
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("Garim"), b"").unwrap();
+        let paths = installed_from(Ok(macos.join("Garim")), Some(Layout::MacBundle)).unwrap();
+        assert!(!resources.join("selfie_segmenter_landscape").exists());
+        assert!(landmark_source(&paths).is_some());
+        // Every field named and no `..`: a field added to `Paths` later is a
+        // compile error here, so whoever adds it must check it against
+        // ADR-0028 item 5 (the background model is never required at start).
+        let Paths {
+            runtime_library,
+            model,
+            landmark_model,
+            segmenter_model,
+        } = paths;
+        let names = [Some(runtime_library), Some(model), landmark_model];
+        for path in names.iter().flatten() {
+            assert!(!path.ends_with(SEGMENTER_FILE), "{}", path.display());
+        }
+        let Some(segmenter) = segmenter_model else {
+            panic!("an installation names the background model");
+        };
+        assert!(
+            segmenter.ends_with(SEGMENTER_FILE),
+            "{}",
+            segmenter.display()
+        );
+        assert!(!segmenter.exists(), "{}", segmenter.display());
+        drop(tree);
+    }
+
+    #[test]
+    fn locate_names_the_segmenter_under_every_layout() {
+        let cases = [
+            (
+                "/Applications/Garim.app/Contents/MacOS/Garim",
+                Layout::MacBundle,
+                "/Applications/Garim.app/Contents/Resources/models/selfie_segmenter_landscape/\
+                 selfie_segmenter_landscape.onnx",
+            ),
+            (
+                "/Program Files/Garim/garim.exe",
+                Layout::Windows,
+                "/Program Files/Garim/models/selfie_segmenter_landscape/\
+                 selfie_segmenter_landscape.onnx",
+            ),
+            (
+                "/usr/bin/garim",
+                Layout::Linux,
+                "/usr/share/garim/models/selfie_segmenter_landscape/\
+                 selfie_segmenter_landscape.onnx",
+            ),
+        ];
+        for (exe, layout, expected) in cases {
+            let located = locate(Path::new(exe), layout).and_then(|paths| paths.segmenter_model);
+            assert_eq!(located, Some(PathBuf::from(expected)), "{exe}");
+        }
+    }
+
+    #[test]
+    fn the_installed_segmenter_source_uses_the_compiled_digest() {
+        let paths = locate(Path::new("/usr/bin/garim"), Layout::Linux).unwrap();
+        let source = segmenter_source(&paths).unwrap();
+        assert_eq!(source.model_sha256, SEGMENTER_SHA256);
+        assert_eq!(Some(source.model), paths.segmenter_model);
+        assert_eq!(source.runtime_library, paths.runtime_library);
+    }
+
+    #[test]
+    fn a_development_start_without_the_flag_has_no_segmenter_source() {
+        let paths = Paths {
+            runtime_library: PathBuf::from("/lib/ort"),
+            model: PathBuf::from("m.onnx"),
+            landmark_model: Some(PathBuf::from("l.onnx")),
+            segmenter_model: None,
+        };
+        assert!(segmenter_source(&paths).is_none());
+    }
+
+    /// Without given paths a test executable has no background model to
+    /// offer, on every system: under the macOS layout it is in no bundle,
+    /// so no installation resolves; under the Windows and Linux layouts the
+    /// installation's paths resolve beside or above the executable and name
+    /// a model file that is not there.
+    #[test]
+    fn a_test_executable_has_no_background_model_to_offer() {
+        assert!(!has_segmenter(None));
+    }
+
+    /// Each layout, chosen by `locate`'s argument and not by the host,
+    /// names a background model under an installation that does not exist,
+    /// and that named but missing file is not offered.
+    #[test]
+    fn a_located_installation_without_the_model_file_has_none() {
+        let root = std::env::temp_dir().join("garim-no-such-installation");
+        let cases = [
+            (
+                root.join("Garim.app/Contents/MacOS/Garim"),
+                Layout::MacBundle,
+            ),
+            (root.join("Garim/garim.exe"), Layout::Windows),
+            (root.join("bin/garim"), Layout::Linux),
+        ];
+        for (exe, layout) in cases {
+            let paths = locate(&exe, layout).unwrap();
+            assert!(paths.segmenter_model.is_some(), "{layout:?}");
+            assert!(!has_segmenter(Some(&paths)), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn has_segmenter_follows_the_named_file() {
+        let paths = |segmenter_model| Paths {
+            runtime_library: PathBuf::from("/no-such-dir/libonnxruntime.dylib"),
+            model: PathBuf::from("m.onnx"),
+            landmark_model: None,
+            segmenter_model,
+        };
+        let bundled = repository_file("models/selfie_segmenter_landscape").join(SEGMENTER_FILE);
+        assert!(
+            has_segmenter(Some(&paths(Some(bundled)))),
+            "the bundled model"
+        );
+        let missing = std::env::temp_dir()
+            .join("garim-no-such-dir")
+            .join(SEGMENTER_FILE);
+        assert!(
+            !has_segmenter(Some(&paths(Some(missing)))),
+            "a missing file"
+        );
+        assert!(!has_segmenter(Some(&paths(None))), "no model named");
+    }
+
     fn located_landmarks(exe: &str, layout: Layout) -> Option<PathBuf> {
         locate(Path::new(exe), layout).and_then(|paths| paths.landmark_model)
     }
@@ -434,6 +653,7 @@ mod tests {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
+            segmenter_model: None,
         };
         assert!(landmark_source(&paths).is_none());
     }
@@ -478,6 +698,14 @@ mod tests {
                 prop_assert!(landmarks.is_absolute(), "{}", landmarks.display());
                 prop_assert!(normal, "{}", landmarks.display());
                 prop_assert!(landmarks.ends_with(&place), "{}", landmarks.display());
+                let Some(segmenter) = paths.segmenter_model.as_deref() else {
+                    return Err(TestCaseError::fail("no background model"));
+                };
+                let normal = !segmenter.components().any(|c| c == Component::ParentDir);
+                let place = Path::new("models/selfie_segmenter_landscape").join(SEGMENTER_FILE);
+                prop_assert!(segmenter.is_absolute(), "{}", segmenter.display());
+                prop_assert!(normal, "{}", segmenter.display());
+                prop_assert!(segmenter.ends_with(&place), "{}", segmenter.display());
             }
         }
     }

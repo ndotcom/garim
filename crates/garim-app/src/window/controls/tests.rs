@@ -22,17 +22,29 @@ fn user(style: CoverStyle) -> UserSettings {
     }
 }
 
-/// One pass of the controls; the tree, what they returned and their rect.
+/// One pass of the controls with the background model usable; the tree,
+/// what they returned and their rect.
 fn draw(
     ctx: &egui::Context,
     strings: &Strings,
     user: &UserSettings,
     pictures: &mut EmojiPictures,
 ) -> (Tree, Option<UserSettings>, Rect) {
+    draw_with(ctx, (strings, user, true), pictures, Vec::new())
+}
+
+/// One pass of the controls with `events`, the background model usable
+/// when `has_segmenter`.
+fn draw_with(
+    ctx: &egui::Context,
+    (strings, user, has_segmenter): (&Strings, &UserSettings, bool),
+    pictures: &mut EmojiPictures,
+    events: Vec<egui::Event>,
+) -> (Tree, Option<UserSettings>, Rect) {
     let mut chosen = None;
     let mut rect = Rect::NOTHING;
-    let tree = frame(ctx, Vec::new(), |ui| {
-        let scope = ui.scope(|ui| controls(ui, strings, user, pictures));
+    let tree = frame(ctx, events, |ui| {
+        let scope = ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter));
         chosen = scope.inner;
         rect = scope.response.rect;
     });
@@ -52,7 +64,7 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let at = bounds(item(&tree, name)).center();
     let mut chosen = None;
     click(&ctx, at, |ui| {
-        chosen = chosen.or(controls(ui, strings, user, &mut pictures));
+        chosen = chosen.or(controls(ui, strings, user, &mut pictures, true));
     });
     chosen
 }
@@ -120,20 +132,24 @@ fn circles(tree: &Tree) -> Vec<&CircleShape> {
     found
 }
 
-const STYLES: [CoverStyle; 4] = [
-    CoverStyle::Mask,
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Emoji,
-];
+/// Each offered style's segment is named by its own message.
+#[test]
+fn the_style_names_follow_the_offered_styles_in_order() {
+    let expected = [
+        (CoverStyle::Mask, "controls-style-mask"),
+        (CoverStyle::Mosaic, "controls-style-mosaic"),
+        (CoverStyle::Emoji, "controls-style-emoji"),
+    ];
+    let found: Vec<_> = OFFERED_STYLES.into_iter().zip(STYLE_IDS).collect();
+    assert_eq!(found, expected);
+}
 
 #[test]
 fn the_middle_control_follows_the_mode() {
     let strings = english();
     let colours = ["White", "Beige", "Pink", "Blue", "Sky", "Black"];
-    let expected: [(&str, &[&str]); 4] = [
+    let expected: [(&str, &[&str]); 3] = [
         ("Mask colour", &colours),
-        ("Cover colour", &colours),
         ("Mosaic size", &["Fine", "Medium", "Coarse"]),
         (
             "Emoji",
@@ -147,10 +163,10 @@ fn the_middle_control_follows_the_mode() {
             ],
         ),
     ];
-    for (style, (label, names)) in STYLES.into_iter().zip(expected) {
+    for (style, (label, names)) in OFFERED_STYLES.into_iter().zip(expected) {
         let (tree, _) = shown(&strings, &user(style));
         let groups = groups(&tree);
-        assert_eq!(groups.len(), 2, "{style:?}");
+        assert_eq!(groups.len(), 3, "{style:?}");
         assert_eq!(groups[0].label(), Some("Cover style"), "{style:?}");
         assert_eq!(groups[1].label(), Some(label), "{style:?}");
         let found: Vec<_> = children(&tree, groups[1])
@@ -162,33 +178,47 @@ fn the_middle_control_follows_the_mode() {
             .into_iter()
             .map(|node| node.label().unwrap_or_default())
             .collect();
-        assert_eq!(segments, ["Mask", "Face", "Mosaic", "Emoji"]);
+        assert_eq!(segments, ["Mask", "Mosaic", "Emoji"]);
     }
 }
 
 #[test]
-fn mask_and_whole_face_share_one_colour() {
-    let strings = english();
-    for style in [CoverStyle::Mask, CoverStyle::WholeFace] {
-        let pink = UserSettings {
-            colour: Swatch::Pink,
-            ..user(style)
-        };
-        let (tree, _) = shown(&strings, &pink);
-        assert_eq!(toggled(&tree, groups(&tree)[1]), ["Pink"], "{style:?}");
+fn the_style_group_has_three_segments() {
+    for (locale, names) in [
+        (Locale::Ko, ["마스크", "모자이크", "이모지"]),
+        (Locale::En, ["Mask", "Mosaic", "Emoji"]),
+    ] {
+        let (tree, _) = shown(&Strings::new(locale), &user(CoverStyle::Mask));
+        let segments: Vec<_> = children(&tree, groups(&tree)[0])
+            .into_iter()
+            .map(|node| node.label().unwrap_or_default())
+            .collect();
+        assert_eq!(segments, names, "{locale:?}");
     }
-    let chosen = click_item(&strings, &user(CoverStyle::WholeFace), "Blue");
-    let expected = UserSettings {
-        colour: Swatch::Blue,
-        ..user(CoverStyle::WholeFace)
+}
+
+/// The swatch row, labelled 마스크 색, shows under 마스크 and under no other
+/// style.
+#[test]
+fn the_colour_row_shows_under_the_mask_only() {
+    let strings = Strings::new(Locale::Ko);
+    let pink = |style| UserSettings {
+        colour: Swatch::Pink,
+        ..user(style)
     };
-    assert_eq!(chosen, Some(expected));
-    let back = UserSettings {
-        style: CoverStyle::Mask,
-        ..expected
-    };
-    let (tree, _) = shown(&strings, &back);
-    assert_eq!(toggled(&tree, groups(&tree)[1]), ["Blue"]);
+    let (tree, _) = shown(&strings, &pink(CoverStyle::Mask));
+    let groups_of_mask = groups(&tree);
+    assert_eq!(toggled(&tree, groups_of_mask[0]), ["마스크"]);
+    assert_eq!(groups_of_mask[1].label(), Some("마스크 색"));
+    assert_eq!(toggled(&tree, groups_of_mask[1]), ["핑크"]);
+    for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
+        let (tree, _) = shown(&strings, &pink(style));
+        assert_ne!(groups(&tree)[1].label(), Some("마스크 색"), "{style:?}");
+        assert!(
+            tree.nodes.iter().all(|node| node.label() != Some("핑크")),
+            "{style:?}: a swatch is shown"
+        );
+    }
 }
 
 /// A click on `name`; the tree of the pass that made the choice.
@@ -198,7 +228,7 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
     let (tree, _, _) = draw(&ctx, strings, user, &mut pictures);
     let at = bounds(item(&tree, name)).center();
     click(&ctx, at, |ui| {
-        controls(ui, strings, user, &mut pictures);
+        controls(ui, strings, user, &mut pictures, true);
     })
 }
 
@@ -289,12 +319,15 @@ fn changing_the_mode_keeps_the_mosaic_size_and_the_emoji() {
 }
 
 /// Every rect the controls report: their own, and each group's and item's
-/// that lies outside the middle slot.
+/// that lies outside the middle slot (the style group above it, the
+/// background group below).
 fn rects_outside_the_slot(tree: &Tree, whole: Rect) -> Vec<Rect> {
     let groups = groups(tree);
-    let style = groups[0];
-    let mut rects = vec![whole, bounds(style)];
-    rects.extend(children(tree, style).into_iter().map(bounds));
+    let mut rects = vec![whole];
+    for group in [groups[0], groups[2]] {
+        rects.push(bounds(group));
+        rects.extend(children(tree, group).into_iter().map(bounds));
+    }
     rects
 }
 
@@ -302,7 +335,7 @@ fn rects_outside_the_slot(tree: &Tree, whole: Rect) -> Vec<Rect> {
 fn nothing_outside_the_slot_moves_between_modes() {
     let strings = english();
     let mut seen = Vec::new();
-    for style in STYLES {
+    for style in OFFERED_STYLES {
         let (tree, whole) = shown(&strings, &user(style));
         let slot = bounds(groups(&tree)[1]);
         assert!(whole.contains_rect(slot), "{style:?}");
@@ -509,7 +542,7 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
         let segments = segment_texts(&tree);
-        assert_eq!(segments.len(), 7, "{locale:?}");
+        assert_eq!(segments.len(), 9, "{locale:?}");
         for (name, room) in segments {
             let painted = painted_texts(&tree, &name);
             let [text] = painted[..] else {
@@ -528,7 +561,15 @@ fn a_label_too_long_is_cut_with_an_ellipsis_inside_its_segment_and_keeps_its_ful
     let names = [long, "B", "C", "D"].map(str::to_owned);
     let track = Rect::from_min_size(pos2(16.0, 100.0), vec2(388.0, TRACK_HEIGHT));
     let tree = frame(&themed(), Vec::new(), |ui| {
-        segmented(ui, Id::unique("too-long"), track, "Label", &names, 1);
+        segmented(
+            ui,
+            Id::unique("too-long"),
+            track,
+            "Label",
+            &names,
+            1,
+            |_| true,
+        );
     });
     let painted = painted_texts(&tree, long);
     let [text] = painted[..] else {
@@ -547,7 +588,7 @@ fn a_label_too_long_is_cut_with_an_ellipsis_inside_its_segment_and_keeps_its_ful
 
 #[test]
 fn the_pseudo_locale_moves_nothing() {
-    for style in STYLES {
+    for style in OFFERED_STYLES {
         let rects = |locale| {
             let (tree, whole) = shown(&Strings::new(locale), &user(style));
             let mut rects = vec![whole];
@@ -558,5 +599,391 @@ fn the_pseudo_locale_moves_nothing() {
             rects
         };
         assert_eq!(rects(Locale::Pseudo), rects(Locale::En), "{style:?}");
+    }
+}
+
+fn with_background(background: BackgroundEffect) -> UserSettings {
+    UserSettings {
+        background,
+        ..UserSettings::default()
+    }
+}
+
+/// The 배경 group, the third from the top, and its segments' names.
+fn background_names(tree: &Tree) -> (Option<String>, Vec<String>) {
+    let groups = groups(tree);
+    let group = groups[2];
+    let names = children(tree, group)
+        .into_iter()
+        .map(|node| node.label().unwrap_or_default().to_owned())
+        .collect();
+    (group.label().map(str::to_owned), names)
+}
+
+#[test]
+fn the_background_group_has_three_segments() {
+    for (locale, label, names) in [
+        (Locale::Ko, "배경", ["그대로", "흐림", "이미지"]),
+        (Locale::En, "Background", ["As is", "Blur", "Image"]),
+    ] {
+        let (tree, _) = shown(&Strings::new(locale), &UserSettings::default());
+        let (found_label, found) = background_names(&tree);
+        assert_eq!(found_label.as_deref(), Some(label), "{locale:?}");
+        assert_eq!(found, names, "{locale:?}");
+    }
+}
+
+#[test]
+fn the_chosen_background_follows_the_setting() {
+    let strings = english();
+    for (effect, name) in [
+        (BackgroundEffect::None, "As is"),
+        (BackgroundEffect::Blur, "Blur"),
+        (BackgroundEffect::Picture, "Image"),
+    ] {
+        let (tree, _) = shown(&strings, &with_background(effect));
+        assert_eq!(toggled(&tree, groups(&tree)[2]), [name], "{effect:?}");
+    }
+}
+
+#[test]
+fn a_click_on_a_background_segment_returns_the_setting() {
+    let strings = english();
+    let start = UserSettings {
+        colour: Swatch::Sky,
+        ..user(CoverStyle::Emoji)
+    };
+    for (name, effect) in [
+        ("Blur", BackgroundEffect::Blur),
+        ("Image", BackgroundEffect::Picture),
+    ] {
+        let chosen = click_item(&strings, &start, name);
+        let expected = UserSettings {
+            background: effect,
+            ..start
+        };
+        assert_eq!(chosen, Some(expected), "{name}");
+    }
+    let back = click_item(&strings, &with_background(BackgroundEffect::Blur), "As is");
+    assert_eq!(back, Some(UserSettings::default()));
+}
+
+// The refusal: the background model is not usable.
+
+/// One pass of the controls without the background model, in `theme`.
+fn refused_in(theme: egui::Theme, strings: &Strings, user: &UserSettings) -> (Tree, Rect) {
+    let ctx = themed();
+    ctx.set_theme(theme);
+    let (tree, _, rect) = draw_with(
+        &ctx,
+        (strings, user, false),
+        &mut EmojiPictures::new(),
+        Vec::new(),
+    );
+    (tree, rect)
+}
+
+fn refused(strings: &Strings, user: &UserSettings) -> (Tree, Rect) {
+    refused_in(egui::Theme::Light, strings, user)
+}
+
+/// Passes of the controls without the background model, one per entry of
+/// `script`, `user` following each choice; every choice returned.
+fn refused_passes(user: &mut UserSettings, script: Vec<Vec<egui::Event>>) -> Vec<UserSettings> {
+    let ctx = themed();
+    let strings = english();
+    let mut pictures = EmojiPictures::new();
+    let mut returned = Vec::new();
+    for events in script {
+        let (_, chosen, _) = draw_with(&ctx, (&strings, user, false), &mut pictures, events);
+        if let Some(next) = chosen {
+            returned.push(next);
+            *user = next;
+        }
+    }
+    returned
+}
+
+#[test]
+fn without_the_model_only_none_can_be_chosen() {
+    let strings = english();
+    let (tree, _) = refused(&strings, &UserSettings::default());
+    let disabled: Vec<(String, bool)> = children(&tree, groups(&tree)[2])
+        .into_iter()
+        .map(|node| {
+            (
+                node.label().unwrap_or_default().to_owned(),
+                node.is_disabled(),
+            )
+        })
+        .collect();
+    let expected = [("As is", false), ("Blur", true), ("Image", true)]
+        .map(|(name, off)| (name.to_owned(), off));
+    assert_eq!(disabled, expected);
+    for name in ["Blur", "Image"] {
+        let ctx = themed();
+        let mut pictures = EmojiPictures::new();
+        let user = UserSettings::default();
+        let at = bounds(item(&tree, name)).center();
+        let mut chosen = None;
+        click(&ctx, at, |ui| {
+            chosen = chosen.or(controls(ui, &strings, &user, &mut pictures, false));
+        });
+        assert_eq!(chosen, None, "{name}");
+    }
+}
+
+/// Tab reaches the 배경 group third; Left steps over 흐림 to 그대로, and
+/// Right from there finds nothing to step to.
+#[test]
+fn a_stored_picture_reaches_none_by_arrow_when_refused() {
+    use crate::window::test_support::key;
+    use egui::Key;
+    let mut user = with_background(BackgroundEffect::Picture);
+    let tab = || key(Key::Tab);
+    let script = vec![Vec::new(), tab(), tab(), tab(), key(Key::ArrowLeft)];
+    let returned = refused_passes(&mut user, script);
+    assert_eq!(returned, [UserSettings::default()]);
+    let returned = refused_passes(&mut user, vec![Vec::new(), tab(), tab(), tab()]);
+    assert!(returned.is_empty(), "{returned:?}");
+    let script = vec![key(Key::ArrowRight), key(Key::ArrowRight)];
+    assert!(refused_passes(&mut user, script).is_empty());
+    assert_eq!(user.background, BackgroundEffect::None);
+}
+
+#[test]
+fn a_stored_effect_stays_chosen_when_refused() {
+    let strings = english();
+    for (effect, name) in [
+        (BackgroundEffect::Blur, "Blur"),
+        (BackgroundEffect::Picture, "Image"),
+    ] {
+        let ctx = themed();
+        let user = with_background(effect);
+        let (tree, chosen, _) = draw_with(
+            &ctx,
+            (&strings, &user, false),
+            &mut EmojiPictures::new(),
+            Vec::new(),
+        );
+        assert_eq!(chosen, None, "{name}");
+        assert_eq!(toggled(&tree, groups(&tree)[2]), [name], "{name}");
+        assert!(item(&tree, name).is_disabled(), "{name}");
+    }
+}
+
+/// A segment's fill (the chosen one's, if painted) and its text's colour.
+fn segment_look(tree: &Tree, name: &str) -> (Option<Color32>, Color32) {
+    let rect = bounds(item(tree, name));
+    let mut fill = None;
+    each_shape(tree, &mut |shape| {
+        if let Shape::Rect(shape) = shape
+            && shape.rect == rect
+            && shape.fill != Color32::TRANSPARENT
+        {
+            fill = Some(shape.fill);
+        }
+    });
+    let painted = painted_texts(tree, name);
+    let [text] = painted[..] else {
+        panic!("{name}: painted {} times", painted.len());
+    };
+    (fill, text.galley.job.sections[0].format.color)
+}
+
+const THEMES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+
+#[test]
+fn a_chosen_refused_segment_keeps_its_fill_with_muted_text() {
+    for theme in THEMES {
+        let palette = tokens::palette(theme);
+        let (tree, _) = refused_in(theme, &english(), &with_background(BackgroundEffect::Blur));
+        let expected = (
+            Some(palette.palette_gray_00.color32()),
+            palette.fg_neutral_muted.color32(),
+        );
+        assert_eq!(segment_look(&tree, "Blur"), expected, "{theme:?}");
+    }
+}
+
+#[test]
+fn a_refused_segment_that_is_not_chosen_is_dimmed() {
+    for theme in THEMES {
+        let palette = tokens::palette(theme);
+        let dimmed = (None, palette.fg_disabled.color32());
+        let (tree, _) = refused_in(theme, &english(), &with_background(BackgroundEffect::Blur));
+        assert_eq!(segment_look(&tree, "Image"), dimmed, "{theme:?}");
+        let (tree, _) = refused_in(theme, &english(), &UserSettings::default());
+        for name in ["Blur", "Image"] {
+            assert_eq!(segment_look(&tree, name), dimmed, "{theme:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn enabled_segments_look_as_before() {
+    for theme in THEMES {
+        let palette = tokens::palette(theme);
+        let chosen = (
+            Some(palette.palette_gray_00.color32()),
+            palette.fg_neutral.color32(),
+        );
+        let other = (None, palette.fg_neutral_muted.color32());
+        let ctx = themed();
+        ctx.set_theme(theme);
+        let blur = with_background(BackgroundEffect::Blur);
+        let (tree, _, _) = draw(&ctx, &english(), &blur, &mut EmojiPictures::new());
+        assert_eq!(segment_look(&tree, "Blur"), chosen, "{theme:?}");
+        assert_eq!(segment_look(&tree, "As is"), other, "{theme:?}");
+        assert_eq!(segment_look(&tree, "Image"), other, "{theme:?}");
+        // The one enabled segment of a refused row.
+        let (tree, _) = refused_in(theme, &english(), &blur);
+        assert_eq!(segment_look(&tree, "As is"), other, "{theme:?}");
+        let (tree, _) = refused_in(theme, &english(), &UserSettings::default());
+        assert_eq!(segment_look(&tree, "As is"), chosen, "{theme:?}");
+    }
+}
+
+#[test]
+fn the_reason_is_drawn_uncut_in_english_and_korean() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
+        let (tree, _) = refused(&strings, &UserSettings::default());
+        let painted = painted_texts(&tree, &reason);
+        let [text] = painted[..] else {
+            panic!("{locale:?}: painted {} times", painted.len());
+        };
+        println!(
+            "{locale:?}: the reason is {} px wide",
+            text.galley.rect.width()
+        );
+        assert!(!text.galley.elided, "{locale:?}: cut");
+    }
+}
+
+/// The reason, at the right end of the 배경 label row, never runs into the
+/// label or past the row: under the pseudo-locale both texts are long, and
+/// the reason is painted cut with an ellipsis in the width left to it (the
+/// other allowed outcome, nothing painted, needs a narrower row).
+#[test]
+fn the_reason_stays_inside_the_row_under_the_pseudo_locale() {
+    let strings = Strings::new(Locale::Pseudo);
+    let (tree, whole) = refused(&strings, &UserSettings::default());
+    let label = painted_texts(&tree, &strings.label(BACKGROUND_ID));
+    let [label] = label[..] else {
+        panic!("the label painted {} times", label.len());
+    };
+    let label = painted_rect(label);
+    let reason = painted_texts(&tree, &strings.label(BACKGROUND_UNAVAILABLE_ID));
+    let [reason] = reason[..] else {
+        panic!("the reason painted {} times", reason.len());
+    };
+    let at = painted_rect(reason);
+    let right = whole.right() - space::X4;
+    assert!(
+        at.left() >= label.right() + space::X2 - 0.5,
+        "{at:?} {label:?}"
+    );
+    assert!(at.right() <= right + 0.5, "{at:?} {right}");
+    assert!(
+        (at.right() - right).abs() < 0.5,
+        "not right-aligned: {at:?}"
+    );
+    // At the window's width the pseudo-locale's reason is painted, cut.
+    assert!(reason.galley.elided, "{at:?}");
+}
+
+/// A label row too narrow to hold even the ellipsis after the label paints
+/// no reason, still paints the label, and leaves the same room below as a
+/// row with room for the reason.
+#[test]
+fn a_row_too_narrow_for_the_reason_paints_none() {
+    let strings = english();
+    let label = strings.label(BACKGROUND_ID);
+    let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
+    let row = |width: f32| Rect::from_min_size(pos2(16.0, 100.0), vec2(width, GROUP_HEIGHT));
+    let mut below = Vec::new();
+    let mut trees = Vec::new();
+    for width in [20.0, 388.0] {
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            below.push(label_row_with_reason(ui, row(width), &label, &reason));
+        });
+        trees.push(tree);
+    }
+    let [narrow, wide] = &trees[..] else {
+        panic!("two rows");
+    };
+    assert!(
+        painted_texts(narrow, &reason).is_empty(),
+        "the reason is painted"
+    );
+    assert_eq!(painted_texts(narrow, &label).len(), 1, "no label");
+    assert_eq!(
+        painted_texts(wide, &reason).len(),
+        1,
+        "the control: no reason"
+    );
+    assert_eq!(below[0].top(), below[1].top());
+    assert_eq!(below[0].bottom(), below[1].bottom());
+}
+
+/// Every rect of the controls, all groups and items with their own.
+fn every_rect(tree: &Tree, whole: Rect) -> Vec<Rect> {
+    let mut rects = vec![whole];
+    for group in groups(tree) {
+        rects.push(bounds(group));
+        rects.extend(children(tree, group).into_iter().map(bounds));
+    }
+    rects
+}
+
+#[test]
+fn the_refusal_changes_no_height() {
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let strings = Strings::new(locale);
+        for style in OFFERED_STYLES {
+            let settings = UserSettings {
+                background: BackgroundEffect::Picture,
+                ..user(style)
+            };
+            let (tree, whole) = shown(&strings, &settings);
+            let offered = every_rect(&tree, whole);
+            let (tree, whole) = refused(&strings, &settings);
+            assert_eq!(every_rect(&tree, whole), offered, "{locale:?} {style:?}");
+        }
+    }
+}
+
+#[test]
+fn the_disabled_segments_carry_the_reason_as_their_description() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let detail = strings.label(BACKGROUND_UNAVAILABLE_DETAIL_ID);
+        let (tree, _) = refused(&strings, &with_background(BackgroundEffect::Blur));
+        let found: Vec<Option<&str>> = children(&tree, groups(&tree)[2])
+            .into_iter()
+            .map(Node::description)
+            .collect();
+        assert_eq!(
+            found,
+            [None, Some(detail.as_str()), Some(detail.as_str())],
+            "{locale:?}"
+        );
+    }
+}
+
+#[test]
+fn with_the_model_there_is_no_reason_and_no_description() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let (tree, _) = shown(&strings, &with_background(BackgroundEffect::Blur));
+        let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
+        assert!(painted_texts(&tree, &reason).is_empty(), "{locale:?}");
+        let group = groups(&tree)[2];
+        for node in children(&tree, group) {
+            assert_eq!(node.description(), None, "{locale:?}");
+            assert!(!node.is_disabled(), "{locale:?}");
+        }
     }
 }

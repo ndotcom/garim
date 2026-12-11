@@ -1235,11 +1235,9 @@ mod tests {
         for (id, text) in [
             ("controls-style", "가리는 방식"),
             ("controls-style-mask", "마스크"),
-            ("controls-style-whole-face", "얼굴 전체"),
             ("controls-style-mosaic", "모자이크"),
             ("controls-style-emoji", "이모지"),
             ("controls-mask-colour", "마스크 색"),
-            ("controls-cover-colour", "가림 색"),
             ("controls-mosaic-size", "모자이크 크기"),
             ("controls-emoji", "이모지"),
             ("controls-mosaic-fine", "잘게"),
@@ -1268,8 +1266,9 @@ mod tests {
     }
 
     /// The Settings list's Korean is ui-spec 7's or the maintainer's
-    /// accepted text (2026-12-02), character for character, with no draft
-    /// mark; every English line of it is a draft.
+    /// accepted text (2026-12-02; the two notes, 2026-12-09), character
+    /// for character, with no draft mark; every English line of it is a
+    /// draft.
     #[test]
     fn the_settings_list_text_is_exact_and_its_drafts_marked() {
         let korean = Strings::new(Locale::Ko);
@@ -1280,8 +1279,9 @@ mod tests {
             ("settings-face-lost-as-is", "그대로 보여주기"),
             (
                 "settings-face-lost-note",
-                "잠깐 놓친 정도면 마스크를 그대로 둬요.",
+                "잠깐 놓친 정도면 계속 가려 둬요.",
             ),
+            ("settings-mask-note", "마스크는 하관을 가려 줘요."),
             (
                 "settings-as-is-detail",
                 "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.",
@@ -1421,7 +1421,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 21] = [
+    const HELP_TEXT: [(&str, &str, &str); 24] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -1479,6 +1479,21 @@ mod tests {
             "What is shown when no face is found can be changed in Settings, under \"When no face is found\".",
         ),
         (
+            "help-mask-blur-title",
+            "얼굴 하나만 흐려지거나 화면이 잠깐 멈춰요",
+            "One face is blurred, or the picture stops for a moment",
+        ),
+        (
+            "help-mask-blur-1",
+            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 화면을 그대로 보내기도 해요.",
+            "With the Mask style, Garim blurs a face until it can place the mask. If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
+        ),
+        (
+            "help-mask-blur-2",
+            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 화면 위의 안내가 보이지 않아요.",
+            "If masks can't be used at all, faces stay blurred. Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
+        ),
+        (
             "help-bare-title",
             "얼굴이 그대로 보여요",
             "My face shows as it is",
@@ -1522,8 +1537,9 @@ mod tests {
     ];
 
     /// The labels Help quotes are the Settings strings they name, in each
-    /// language: 영상에서 얼굴을 못 찾을 때 (the group) and 그대로 보여주기
-    /// (its option). The Korean quotes with `'`, the English with `"`.
+    /// language: 영상에서 얼굴을 못 찾을 때 (the group), 그대로 보여주기
+    /// (its option) and 마스크 (the style). The Korean quotes with `'`,
+    /// the English with `"`.
     #[test]
     fn the_quoted_settings_labels_in_help_are_the_settings_strings() {
         for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
@@ -1531,6 +1547,7 @@ mod tests {
             for (help, settings) in [
                 ("help-blurred-2", "settings-face-lost"),
                 ("help-bare-2", "settings-face-lost-as-is"),
+                ("help-mask-blur-2", "controls-style-mask"),
             ] {
                 let text = strings.label(help);
                 let quoted: Vec<&str> = text.split(quote).collect();
@@ -1923,7 +1940,7 @@ mod tests {
 
     /// The setup strings, character for character (the Korean particles
     /// after "Garim Camera", "가림" and "Mac" included). The Korean of
-    /// `SETUP_KOREAN_APPROVED` is the maintainer's text of 2026-12-09 and
+    /// `SETUP_KOREAN_APPROVED` is the maintainer's text and
     /// carries no draft mark, not even above the comment over its entry
     /// (Fluent attaches the whole comment run to the entry); every other
     /// line, in both files, is a draft with its mark directly above it.
@@ -1969,13 +1986,21 @@ mod tests {
         assert_eq!(ids, SETUP_IDS);
     }
 
-    /// The setup ids whose Korean the maintainer approved on 2026-12-09.
-    const SETUP_KOREAN_APPROVED: [&str; 5] = [
+    /// The setup ids whose Korean the maintainer approved: the first five on
+    /// 2026-12-09, the restart's four and the waiting frame's two on
+    /// 2026-12-10.
+    const SETUP_KOREAN_APPROVED: [&str; 11] = [
         "setup-access-title",
         "setup-access-body",
         "setup-access-button",
+        "setup-checking",
+        "setup-checking-update",
         "setup-install-title",
         "setup-install-body-15",
+        "setup-restart-garim-body",
+        "setup-restart",
+        "setup-still-missing-body",
+        "setup-restart-failed-body",
     ];
 
     /// The access step's strings: id, English, Korean.
@@ -1995,15 +2020,20 @@ mod tests {
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 28] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 32] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
         ("setup-progress-2", "Step 2 of 2", "2단계 중 2단계"),
         (
             "setup-checking",
-            "Checking Garim Camera",
-            "Garim Camera를 확인하고 있어요",
+            "Getting Garim Camera ready. One moment.",
+            "Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요.",
+        ),
+        (
+            "setup-checking-update",
+            "Finishing the update. One moment.",
+            "업데이트를 마무리하고 있어요. 잠시만 기다려 주세요.",
         ),
         (
             "setup-install-title",
@@ -2047,8 +2077,19 @@ mod tests {
         ),
         (
             "setup-restart-garim-body",
-            "Garim Camera is on. Quit Garim and open it again.",
-            "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요.",
+            "Garim Camera is on. Restart Garim to finish.",
+            "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요.",
+        ),
+        ("setup-restart", "Restart", "다시 시작"),
+        (
+            "setup-still-missing-body",
+            "Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.",
+            "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
+        ),
+        (
+            "setup-restart-failed-body",
+            "Garim could not restart itself. Quit Garim and open it again.",
+            "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
         ),
         ("setup-quit", "Quit Garim", "가림 종료"),
         (

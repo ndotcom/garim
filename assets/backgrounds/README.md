@@ -1,13 +1,16 @@
 # Default backgrounds
 
-Offered when 배경 is set to 이미지 (`docs/ui-spec.md` section 4.4): five
-photographs in `photos/`, then six flat scenes drawn for Garim.
+Offered when 배경 is set to 이미지 (`docs/ui-spec.md` section 4.4): three
+of the five photographs in `photos/`, then six flat scenes drawn for Garim.
 
 ## Photographs
 
 `photos/*.jpg`, 1920×1080, all CC0 1.0. Sources, authors and hashes are in
 `photos/SOURCES.md`. The list starts with 거실 (`living-room.jpg`), which
-is the image used the first time someone chooses 이미지.
+is the image used the first time someone chooses 이미지. Three of them are
+compiled into the application (`living-room.jpg`, `sea.jpg`, `lake.jpg`);
+two are not, `bookshelf.jpg` and `lounge.jpg`, held out until the
+maintainer decides (legible text behind the user; `photos/SOURCES.md`).
 
 ## Drawn scenes
 

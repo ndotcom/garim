@@ -73,6 +73,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     FACE_LOST[2].label_id,
     FACE_LOST[3].label_id,
     FACE_LOST_NOTE_ID,
+    MASK_NOTE_ID,
     FREEZE_DETAIL_ID,
     AS_IS_DETAIL_ID,
     CONFIRM_TITLE_ID,
@@ -100,6 +101,7 @@ const CAMERA_ABSENT_ID: &str = "settings-camera-absent";
 const CAMERA_NOTE_ID: &str = "settings-camera-note-in-use";
 const FACE_LOST_ID: &str = "settings-face-lost";
 const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
+const MASK_NOTE_ID: &str = "settings-mask-note";
 const AS_IS_DETAIL_ID: &str = "settings-as-is-detail";
 const FREEZE_DETAIL_ID: &str = "settings-freeze-detail";
 const MARGIN_ID: &str = "settings-margin";
@@ -309,6 +311,8 @@ fn list(
         None => {}
     }
     note(ui, &strings.label(FACE_LOST_NOTE_ID));
+    // Shown whatever the style: the sentence names the style it is about.
+    note(ui, &strings.label(MASK_NOTE_ID));
     let margin = Id::unique("garim-settings-margin");
     if let Some(choice) = choice_rows(ui, strings, margin, MARGIN_ID, MARGINS, user.margin) {
         next.margin = choice.value;

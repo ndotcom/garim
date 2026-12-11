@@ -200,3 +200,41 @@ changed to make a port pass.
 The numbers are outputs of MediaPipe (Apache-2.0 program and model) on
 renders of MediaPipe's canonical face mesh (Apache-2.0 data). Upstream has
 no NOTICE file. They are attributed in `THIRD_PARTY.md`.
+
+## The synthetic matte model (`tests/matte_hook.rs`, `MATTE_FIXTURE`)
+
+A 182-byte ONNX model with exactly the person matte's input and output
+names and shapes (`input_1` f32 `[1, 144, 256, 3]`, `segment_back` f32
+`[1, 144, 256, 1]`): one `Slice` node that keeps channel 0 of the input,
+so it returns the input's red channel. It has no weights; its three
+`int64` constants are the slice's start (0), end (1) and axis (3). It is
+not a model of anything and is not bundled (nothing under `models/`).
+Garim's own work, made on 2026-12-10, under the repository's licence
+(GPL-3.0-or-later).
+
+Its bytes are a constant in the test, with no copy on disk: a constant is
+not changed by a checkout's line endings, so there is no file to keep
+equal to it.
+
+Made with Python 3.15.0 and the package `onnx` 1.23.2 (with `protobuf`
+7.37.0), opset 18 (the default domain), IR version 8, by these lines, run
+twice with byte-identical output:
+
+```python
+from onnx import TensorProto, helper as h
+import onnx
+c = lambda n, v: h.make_tensor(n, TensorProto.INT64, [1], [v])
+graph = h.make_graph(
+    [h.make_node("Slice", ["input_1", "s", "e", "a"], ["segment_back"])],
+    "matte_fixture",
+    [h.make_tensor_value_info("input_1", TensorProto.FLOAT, [1, 144, 256, 3])],
+    [h.make_tensor_value_info("segment_back", TensorProto.FLOAT, [1, 144, 256, 1])],
+    [c("s", 0), c("e", 1), c("a", 3)])
+model = h.make_model(graph, opset_imports=[h.make_opsetid("", 18)], ir_version=8)
+onnx.checker.check_model(model, full_check=True)
+data = model.SerializeToString()
+```
+
+SHA-256 of the bytes, as provenance only (no test checks it; the tests
+check that the model loads and returns the red channel):
+`2ac25146acfeb385033c48215d0c693c2f0a2e031c9317733566fa8441fa2ca2`.
