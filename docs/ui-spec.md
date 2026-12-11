@@ -111,10 +111,15 @@ The tray decides in this order; the first match wins.
 | 4a | A loop runs, no application reads Garim Camera (a known count of none, and none until a moment ago), and the window's row only says what its own picture is (face covered, the face-not-found covers, nobody, preparing) | Hollow mask | 쉬는 중 / Resting |
 | 5 | A loop runs and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
 | 6 | Starting, preparing | Hollow mask | That row's sentence |
+| 6a | One of the background effect's notes applies (section 4) on "Face covered", "Nobody in the picture" or "Face not found (blur setting)", while an application reads Garim Camera, or the count is not known | Mask with dot when the effect cannot run (a hung run included); the row's own glyph when the background is only getting ready | The note's sentence, the window's |
 | 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture, while an application reads Garim Camera, or the count is not known | Solid mask | That row's sentence |
 
 (Rows 4a, 6 and 7 entered by the coordinator on 2026-12-08 under the
 maintainer's delegation; wording to be reviewed by them.)
+(Row 6a entered by the coordinator on 2026-12-11: with the window hidden
+the tray is the status line, so a frame that goes out without a matte is
+said there too; no notification is added. With no reader the tray rests
+as rows 4 and 4a say. Wording to be reviewed by the maintainer.)
 
 Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
 until it quits or a new loop sends. Where the reader count is unknown
@@ -286,6 +291,44 @@ names an application only when one may be reading. "쉬는 중 / Resting" is
 the tray's word, not a row of the window. (Entered by the coordinator on
 2026-12-08 under the maintainer's delegation; wording to be reviewed by
 them.)
+
+The background effect's notes (ADR-0028; entered by the coordinator on
+2026-12-11 from the UI lane's design of the window's status slice;
+wording to be reviewed by the maintainer). A note applies when the stored
+effect is 흐림 or 이미지, the frame is a live one (not a standing
+picture), and either no frame with a matte has been sent for more than
+one second of capture time while the background stage is open ("getting
+ready"), or the stage is closed or a run was declared hung and no matte
+applies ("cannot run"). A note ends one second after its condition last
+held, so one frame with a matte does not flash it off; a standing picture
+clears it at once.
+
+- It changes three rows only: "Face covered", "Nobody in the picture" and
+  "Face not found (blur setting)". There the note's sentence replaces the
+  row's strip, above every mask note and the guide; the row, its badge,
+  the picture and the action do not change.
+- Every bare-face row is untouched: its strip, its warning and the Camera
+  glyph. Under "show as is" with the effect on and no matte, no bare face
+  is sent (a whole-frame blur, the picture or a solid frame is), and the
+  window still says one is: it over-warns, because the status cannot tell
+  that case exactly (ADR-0028, corrections of 2026-12-11, item 11).
+- The whole-frame covers, the freeze, the neutral and starting rows and
+  the rows for a camera that is not feeding say nothing of the background.
+
+| Note | When | Strip |
+| --- | --- | --- |
+| Getting ready, 흐림 | no matte yet, the stage open | "배경을 준비하고 있어서 화면 전체를 흐리게 했어요" / "The background is getting ready, so the whole picture is blurred" |
+| Getting ready, 이미지 | as above, with a background image | "배경을 준비하고 있어서 배경 이미지만 보내고 있어요" / "The background is getting ready, so only the background image is being sent" |
+| Getting ready, 이미지 without an image | as above, no whole-frame picture | "배경을 준비하고 있어서 단색 화면만 보내고 있어요" / "The background is getting ready, so only a solid frame is being sent" |
+| Cannot run, 흐림 | the stage closed, or a run hung | "배경 효과를 쓸 수 없어서 화면 전체를 흐리게 했어요" / "The background effect can't run, so the whole picture is blurred" |
+| Cannot run, 이미지 | as above, with a background image | "배경 효과를 쓸 수 없어서 배경 이미지만 보내고 있어요" / "The background effect can't run, so only the background image is being sent" |
+| Cannot run, 이미지 without an image | as above, no whole-frame picture | "배경 효과를 쓸 수 없어서 단색 화면만 보내고 있어요" / "The background effect can't run, so only a solid frame is being sent" |
+
+The sentences avoid "나가고 있어요" / "going out", the bare-face line's
+words. Stated limits: the "cannot run" note can trail the stage's closing
+by up to the matte's bound; each note stays one second after its
+condition ends. Until the 배경 row exists the effect is reachable only by
+a hand-edited settings file (`docs/release.md`, "Before a tag").
 
 Reopening the camera of a running loop (entered on the maintainer's word
 of 2026-12-02 to proceed; wording to be reviewed by them):
