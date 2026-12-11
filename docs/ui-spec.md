@@ -196,9 +196,8 @@ resizable in height only. From top to bottom:
   - 마스크 색: six round swatches, with the selected colour's name
     at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
-  The 배경 row is added with the background effect (roadmap phase 4);
-  until then the window shows the first two, and its layout leaves room
-  for the third (maintainer, 2026-12-02).
+  The 배경 row came with the background effect (#676; maintainer,
+  2026-12-02, on the layout leaving room for it).
 - Settings opens in the same window (back arrow returns).
 - Launching Garim while it runs opens this window.
 
@@ -367,9 +366,7 @@ by up to the matte's bound; each note stays one second after its
 condition ends; for that second, under 이미지, the strip can still say
 "only the background image" while frames with the person go out. A change
 of the stored effect clears a note at once, and a new loop starts without
-the previous loop's note. Until the 배경 row exists the effect is
-reachable only by a hand-edited settings file (`docs/release.md`, "Before
-a tag").
+the previous loop's note.
 
 Reopening the camera of a running loop (entered on the maintainer's word
 of 2026-12-02 to proceed; wording to be reviewed by them):
