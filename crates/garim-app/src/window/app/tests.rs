@@ -551,8 +551,38 @@ fn reading_finding(
 /// As [`reading_finding`], with the source `wrap` makes of the rig's.
 fn reading_wrapped(
     settings: pipeline::Settings,
+    found: (ReaderCount, bool, Found),
+    wrap: fn(ReadingSource) -> Box<dyn LoopSource>,
+) -> Reading {
+    reading_saved(settings, found, wrap, (unsaved(), false))
+}
+
+/// A shown [`Reading`] app on the default source, one known reader and one
+/// face found, whose stored settings are `user` and whose installation has
+/// a whole-frame picture when `whole_frame_picture`; its loops start with
+/// what those settings give the loop. `user`'s style must ask for no
+/// landmarks (see [`Found::OneFace`]).
+fn reading_stored(user: UserSettings, whole_frame_picture: bool) -> Reading {
+    let plain: fn(ReadingSource) -> Box<dyn LoopSource> = |source| Box::new(source);
+    let saved = Saved::new(user, CameraChoice::Automatic, None);
+    let found = Found::OneFace {
+        landmarker_asked: Arc::default(),
+    };
+    reading_saved(
+        user.pipeline(whole_frame_picture),
+        (ReaderCount::Known(1), false, found),
+        plain,
+        (saved, whole_frame_picture),
+    )
+}
+
+/// As [`reading_wrapped`], with the app's stored settings and whether its
+/// installation has a whole-frame picture.
+fn reading_saved(
+    settings: pipeline::Settings,
     (readers, keep_unknown, found): (ReaderCount, bool, Found),
     wrap: fn(ReadingSource) -> Box<dyn LoopSource>,
+    (saved, whole_frame_picture): (Saved, bool),
 ) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
@@ -576,8 +606,8 @@ fn reading_wrapped(
         language,
         recording(System::Macos).0,
         None,
-        unsaved(),
-        false,
+        saved,
+        whole_frame_picture,
     ));
     let record = tray_on(&mut app);
     let ctx = themed();
@@ -1049,6 +1079,7 @@ fn covered_facts() -> Facts {
         chosen_camera_not_found: false,
         camera_outdated: false,
         mask_note: None,
+        background_note: None,
         guide: false,
     }
 }
@@ -8226,6 +8257,106 @@ fn a_stored_background_reaches_the_loop_and_survives_a_change_in_the_window() {
     let second = start_number(&app, &seen, 2);
     assert_eq!(second.render.background, BackgroundEffect::Blur);
     assert_eq!(second, expected.pipeline(false));
+}
+
+/// The six background notes' identifiers.
+const BACKGROUND_STRIPS: [&str; 6] = [
+    "state-strip-background-waiting-blur",
+    "state-strip-background-waiting-image",
+    "state-strip-background-waiting-solid",
+    "state-strip-background-unavailable-blur",
+    "state-strip-background-unavailable-image",
+    "state-strip-background-unavailable-solid",
+];
+
+/// Delivers frames 300 ms apart from `from` until the loop says its
+/// background effect cannot run; the time to deliver the next one at. The
+/// rig's segmenter cannot be built, so an effect that is on closes by rule.
+fn deliver_until_the_background_cannot_run(run: &Reading, from: u64) -> u64 {
+    for step in 0..40 {
+        let millis = from + step * 300;
+        run.deliver(millis);
+        let closed = run.app.keeper.wait_for_view(
+            |view| {
+                view.status
+                    .is_some_and(|status| status.background == pipeline::BackgroundState::CannotRun)
+            },
+            5,
+        );
+        if closed.is_some() {
+            return millis + 300;
+        }
+    }
+    panic!("the background effect never closed");
+}
+
+/// The background notes a drawn pass of `run` shows once it holds a
+/// picture, by identifier; frames are delivered from `from` on, 300 ms
+/// apart, each awaited as [`await_picture`] does, until a pass holds one.
+fn background_strips_drawn(run: &mut Reading, from: u64) -> Vec<&'static str> {
+    let mut millis = from;
+    pass_run(run);
+    while run.app.preview.picture_policy().is_none() && millis < from + 40 * 300 {
+        let view = run.app.keeper.view();
+        let before = view.status.map_or(0, |status| status.composed_frames);
+        run.deliver(millis);
+        await_view(run, |view| {
+            view.status
+                .is_some_and(|status| status.composed_frames > before)
+        });
+        pass_run(run);
+        millis += 300;
+    }
+    assert!(run.app.preview.picture_policy().is_some(), "no picture");
+    let texts = pass_run(run).texts();
+    BACKGROUND_STRIPS
+        .into_iter()
+        .filter(|id| texts.contains(&run.app.strings.label(id)))
+        .collect()
+}
+
+/// Delivers frames from `from` until the loop publishes a covered frame
+/// and says its background effect cannot run; then the background notes a
+/// drawn pass shows with a picture held.
+fn covered_with_the_background_closed(run: &mut Reading, from: u64) -> Vec<&'static str> {
+    let next = deliver_until_the_background_cannot_run(run, from);
+    let next = deliver_until(run, next, |policy| policy == Some(PolicyOutput::Covered));
+    background_strips_drawn(run, next)
+}
+
+/// Under 이미지 the note names the picture or the solid frame by whether
+/// the installation has a whole-frame picture; under 그대로 there is none;
+/// a choice of 흐림 in the window is what the note says next. The rig's
+/// segmenter cannot be built, so an effect that is on cannot run, and its
+/// detector finds one face (under mosaic, which asks for no landmarks), so
+/// the covered row is drawn.
+#[test]
+fn the_app_sets_what_is_sent_without_a_matte_from_the_stored_settings() {
+    use garim_render::BackgroundEffect;
+    let mosaic = styled(CoverStyle::Mosaic);
+    let image = UserSettings {
+        background: BackgroundEffect::Picture,
+        ..mosaic
+    };
+    for (whole_frame_picture, expected) in [
+        (true, "state-strip-background-unavailable-image"),
+        (false, "state-strip-background-unavailable-solid"),
+    ] {
+        let mut run = reading_stored(image, whole_frame_picture);
+        let drawn = covered_with_the_background_closed(&mut run, 0);
+        assert_eq!(drawn, [expected], "{whole_frame_picture}");
+    }
+    let mut run = reading_stored(mosaic, false);
+    let next = deliver_until(&run, 0, |policy| policy == Some(PolicyOutput::Covered));
+    assert_eq!(background_strips_drawn(&mut run, next), Vec::<&str>::new());
+    let blur = UserSettings {
+        background: BackgroundEffect::Blur,
+        ..run.app.saved.user
+    };
+    run.app.choose(blur, Instant::now());
+    // Later than every frame delivered above (at most 80 of 300 ms each).
+    let drawn = covered_with_the_background_closed(&mut run, 30_000);
+    assert_eq!(drawn, ["state-strip-background-unavailable-blur"]);
 }
 
 /// A reader keeps a loop running on `started_on`, the window on Settings,

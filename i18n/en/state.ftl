@@ -61,6 +61,18 @@ state-strip-mask-standing = The mask can't be placed right now, so the last pict
 state-strip-mask-blurred = The face isn't masked yet, so it is blurred
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unavailable = The Mask style can't be used, so faces are blurred
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-blur = The background is getting ready, so the whole picture is blurred
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-image = The background is getting ready, so only the background image is being sent
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-solid = The background is getting ready, so only a solid frame is being sent
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-blur = The background effect can't run, so the whole picture is blurred
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-image = The background effect can't run, so only the background image is being sent
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-solid = The background effect can't run, so only a solid frame is being sent
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-not-sent = No face found. With the current setting the picture goes out as it is
 # draft (M6): not yet confirmed by the maintainer
