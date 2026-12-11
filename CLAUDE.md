@@ -47,13 +47,17 @@ open (the preview), and sleeps afterwards.
 4. **Nothing persists images.** No frame, crop or landmark is written to disk
    outside explicit, user-triggered debug exports. Never log pixel data.
 5. **License hygiene.** Every bundled model has a license we may redistribute
-   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (with NOTICE), MIT
-   YuNet, and GPL-3.0 RVM (bundled, auto-selected only when a GPU execution
-   provider is available). Non-commercial or unlicensed weights
-   (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0, MatAnyone, the
-   Google Meet segmentation model) and Ultralytics AGPL models are never
-   bundled. Code copied from OBS/obs-backgroundremoval/etc. keeps its
-   copyright header and is listed in `THIRD_PARTY.md`.
+   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (the Face Landmarker
+   and the Selfie Segmenter's landscape file; with NOTICE where upstream
+   has one) and MIT YuNet today, and GPL-3.0 RVM when it is added (planned;
+   selected only when a GPU execution provider is available). Non-commercial or unlicensed
+   weights (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0,
+   MatAnyone, the Google Meet segmentation models under Google's Terms of
+   Service (any file taken from Meet's web bundle, such as
+   `segm_full_v679`, `segm_lite_v681` and `segm_lite_v509`)) and
+   Ultralytics AGPL models are never bundled. Code copied from
+   OBS/obs-backgroundremoval/etc. keeps its copyright header and is listed
+   in `THIRD_PARTY.md`.
 
 Rules 1–4 are reviewed by the `privacy-reviewer` subagent; rule 5 by
 `license-auditor` and `/license-check`. See `.claude/rules/` for details.
