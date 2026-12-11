@@ -906,12 +906,17 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   `.` or `..`, would break the unpack and the sweep, and with the suffix
   none can be signed. A bare `.zip` passes both, only so that the two say
   the same; the workflow names the file itself. The name is at most 128
-  bytes, so that `<name>.part` stays under macOS's 255.
+  bytes. The file system keeps a name of up to 255 bytes and the
+  download appends `.part`, so any bound up to 250 would be safe; 128 is
+  a margin, not a measured threshold: about four times a release's name
+  (27 bytes today), chosen in the reader's plan (the UI lane's), and the
+  script mirrors the reader. No precedent was looked for: nothing rests
+  on the number beyond its being the same in both places and under 250.
 - The manifest's format, for whoever changes it later: new keys only,
   written in TOML 1.0; a key's type and meaning never change, and a
   change of shape goes through `format` and `min_reader`. An installed
   Garim ignores keys and tables it does not know; the reader of the
-  macOS table must keep to that for keys inside its table and for other
+  macOS table (the UI lane's slice of the app side) must keep to that for keys inside its table and for other
   platforms' tables. How it treats its OWN table when that is malformed
   is decided, with its precedent, in the slice that builds it, and
   entered here when that merges.
