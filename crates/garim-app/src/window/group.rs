@@ -254,7 +254,10 @@ fn step(ui: &Ui, chosen: usize, count: usize, enabled: &dyn Fn(usize) -> bool) -
 /// From `chosen`, the net count of `forward` minus `back` single steps,
 /// each to the next index below `count` for which `enabled` is true in its
 /// direction; a step with no such index ahead ends the walk where it
-/// stands, so there is no wrap.
+/// stands, so there is no wrap. A `chosen` at or past `count` starts from
+/// the last index, so the result is always below `count`, or 0 when
+/// `count` is 0, as the clamp before it gave: the caller indexes its items with it, and the `debug_assert!`
+/// on `chosen` is compiled out of a release build.
 fn walk(
     chosen: usize,
     count: usize,
@@ -262,7 +265,7 @@ fn walk(
     enabled: &dyn Fn(usize) -> bool,
 ) -> usize {
     let ahead = forward >= back;
-    let mut at = chosen;
+    let mut at = chosen.min(count.saturating_sub(1));
     for _ in 0..forward.abs_diff(back) {
         let next = if ahead {
             (at + 1..count).find(|&index| enabled(index))

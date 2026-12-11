@@ -894,6 +894,40 @@ fn the_reason_stays_inside_the_row_under_the_pseudo_locale() {
     assert!(reason.galley.elided, "{at:?}");
 }
 
+/// A label row too narrow to hold even the ellipsis after the label paints
+/// no reason, still paints the label, and leaves the same room below as a
+/// row with room for the reason.
+#[test]
+fn a_row_too_narrow_for_the_reason_paints_none() {
+    let strings = english();
+    let label = strings.label(BACKGROUND_ID);
+    let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
+    let row = |width: f32| Rect::from_min_size(pos2(16.0, 100.0), vec2(width, GROUP_HEIGHT));
+    let mut below = Vec::new();
+    let mut trees = Vec::new();
+    for width in [20.0, 388.0] {
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            below.push(label_row_with_reason(ui, row(width), &label, &reason));
+        });
+        trees.push(tree);
+    }
+    let [narrow, wide] = &trees[..] else {
+        panic!("two rows");
+    };
+    assert!(
+        painted_texts(narrow, &reason).is_empty(),
+        "the reason is painted"
+    );
+    assert_eq!(painted_texts(narrow, &label).len(), 1, "no label");
+    assert_eq!(
+        painted_texts(wide, &reason).len(),
+        1,
+        "the control: no reason"
+    );
+    assert_eq!(below[0].top(), below[1].top());
+    assert_eq!(below[0].bottom(), below[1].bottom());
+}
+
 /// Every rect of the controls, all groups and items with their own.
 fn every_rect(tree: &Tree, whole: Rect) -> Vec<Rect> {
     let mut rects = vec![whole];

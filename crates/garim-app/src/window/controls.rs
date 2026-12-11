@@ -308,7 +308,8 @@ fn background_control(
 /// the row's left half, and `reason` stands at the row's right end in the
 /// style of [`chosen_name`], in the width the label leaves (one line, cut
 /// with an ellipsis); when that width cannot hold even the ellipsis,
-/// nothing of it is painted. Painted without a node.
+/// nothing of it is painted: a lone ellipsis would say nothing, and would
+/// run into the label. Painted without a node.
 fn label_row_with_reason(ui: &Ui, area: Rect, label: &str, reason: &str) -> Rect {
     let palette = tokens::palette(ui.ctx().theme());
     let token = &tokens::T4_MEDIUM;

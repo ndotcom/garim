@@ -580,6 +580,37 @@ fn group_with_every_item_enabled_is_group() {
     assert!(plain.returned.len() >= 4, "{:?}", plain.returned);
 }
 
+/// With every item enabled the walk is the clamp `step` made before items
+/// could be disabled: the net count added, held to the ends.
+#[test]
+fn the_walk_with_every_item_enabled_is_the_old_clamp() {
+    for count in 1..=4_usize {
+        for chosen in 0..count {
+            for forward in 0..=5 {
+                for back in 0..=5 {
+                    let walked = walk(chosen, count, (forward, back), &|_| true);
+                    let clamped = (chosen + forward).saturating_sub(back).min(count - 1);
+                    assert_eq!(walked, clamped, "{count} {chosen} {forward} {back}");
+                }
+            }
+        }
+    }
+}
+
+/// A `chosen` past the items (the `debug_assert!` is compiled out in a
+/// release build) never comes back out of range, whatever the arrows; with
+/// no items at all the walk gives 0, as the old clamp did.
+#[test]
+fn a_walk_from_out_of_range_lands_inside() {
+    for arrows in [(1, 0), (0, 1), (0, 0)] {
+        let walked = walk(5, 3, arrows, &|_| true);
+        assert!(walked < 3, "{arrows:?}: {walked}");
+    }
+    for arrows in [(1, 0), (0, 1), (0, 0)] {
+        assert_eq!(walk(5, 0, arrows, &|_| true), 0, "{arrows:?}");
+    }
+}
+
 /// A focused group 0 of a window whose items are `enabled`, with `chosen`.
 fn focused_enabling(enabled: [bool; 4], chosen: usize) -> Window {
     let mut window = enabling(1, enabled);
