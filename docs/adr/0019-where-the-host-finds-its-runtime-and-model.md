@@ -185,7 +185,13 @@ having no matte (ADR-0028). The Windows
 packaging and the release archives carry the file from the change that
 adds it, since they carry every model of the manifest; the macOS bundle
 carries it from the change to its bundle scripts that follows, which is
-made before the change that first loads the model. Accepted with ADR-0028 (maintainer, 2026-12-11).
+made before the change that first loads the model. It is built as
+two pull requests, as the landmark model was: the one that adds the
+model's directory and manifest entry, and the one that adds it to the
+macOS bundle scripts and their check. No release tag is cut between the
+two (a bundle made in between passes its check without the model, and
+흐림 and 이미지 would be refused in it), and a self-check of the
+background model at the host's start is added only after the second. Accepted with ADR-0028 (maintainer, 2026-12-11).
 
 ## More Information
 
