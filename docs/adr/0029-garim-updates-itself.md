@@ -876,7 +876,7 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
-**Six points of the app side, settled on 2026-12-12** (found by the UI
+**Seven points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
 
 - Section 7 lists "writable by the user" as a condition, and About tells
@@ -905,7 +905,16 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   `new/`, `old/` and `refused/`; a signed name equal to one of them, or
   `.` or `..`, would break the unpack and the sweep, and with the suffix
   none can be signed. A bare `.zip` passes both, only so that the two say
-  the same; the workflow names the file itself.
+  the same; the workflow names the file itself. The name is at most 128
+  bytes, so that `<name>.part` stays under macOS's 255.
+- The manifest's format, for whoever changes it later: new keys only,
+  written in TOML 1.0; a key's type and meaning never change, and a
+  change of shape goes through `format` and `min_reader`. An installed
+  Garim ignores keys and tables it does not know; the reader of the
+  macOS table must keep to that for keys inside its table and for other
+  platforms' tables. How it treats its OWN table when that is malformed
+  is decided, with its precedent, in the slice that builds it, and
+  entered here when that merges.
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed
