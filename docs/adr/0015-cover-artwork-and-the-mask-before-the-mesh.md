@@ -226,17 +226,22 @@ none enlarges the cover during a loss, as Garim's hold does. Signal,
 obs-detect and Streamlabs were read, not copied (Signal is AGPL-3.0,
 obs-detect GPL-2.0, Streamlabs' facemask-plugin GPL-2.0).
 
-**Left to the maintainer.**
-- The animals' size and centring. Measured on the six bundled pictures,
-  the largest fully opaque disc over the picture's side is 0.87 for the
-  smileys, 0.77 for the panda, 0.72 for the dog and 0.69 for the cat
-  (0.59 if centred), so at the default size the cat's opaque face is
-  about 1.1 box sides wide and sits low, and covers less than a smiley.
-  Whether to draw the animals larger and centred on their opaque face is
-  put to the maintainer with pictures.
-- Following the raw box instead of the filter: no lag on a fast move,
-  more jitter; put to the maintainer with a measurement on the sample
-  clips.
+**Seen and confirmed.** Before this change merged the maintainer was shown
+pictures of it on sample clips (each emoji with and without the fill; a
+smiley and the cat at the three sizes of 가리는 범위; a face turned
+aside, one half out of the frame, a small far one, two people; fast
+movement) and the share of the detection box left uncovered (the cat
+2.2 % at the default size and 14.2 % at the smallest; a smiley 0 and
+3.8 %), and asked again: the emoji alone, or a blur under and around it;
+and whether to draw the animal emoji larger and centred on their opaque
+face (measured: the largest fully opaque disc over the picture's side is
+0.87 for the smileys, 0.77 for the panda, 0.72 for the dog and 0.69 for
+the cat, which also sits low). Answered on 2026-12-11: "1. 나 / 2.
+그대로": the emoji alone; the animals stay as they are.
+
+**Left open.** Following the raw box instead of the filter (no lag on a
+fast move, more jitter): to be put to the maintainer with a measurement
+on the sample clips.
 
 **Stated limits.**
 - On a still face the emoji's opaque part can be smaller than the face
