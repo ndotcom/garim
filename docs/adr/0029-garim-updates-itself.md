@@ -705,6 +705,37 @@ reviewed by the maintainer.)
    of the stapled app carries `com.apple.quarantine`; what the running
    Garim does with an unpacked bundle that carries it (remove it or
    refuse the update) is left to the protocol's design.
+5. **Section 3 (b), the Security framework's call: confirmed** (the
+   macOS lane's hand run of the release script's new pieces, on a bundle
+   signed and notarised for the purpose; nothing installed).
+   `SecStaticCodeCheckValidity` with all architectures, nested code and
+   strict validation, and the FULL requirement of 3 (b), returns success
+   with `kSecCSNoNetworkAccess` and without it, and "requirement not
+   satisfied" (-67050) with another team under the flag. The limit
+   stays: that Mac was online and had seen the ticket; "offline, on a Mac
+   that has never seen the bundle" is still a rehearsal row.
+6. **Section 5, what the update file holds, measured.** The zip of that
+   bundle (26,188,951 bytes) holds nothing outside `Garim.app/`; unpacked
+   with `ditto -x -k` it gives `Garim.app` alone, with no quarantine. The
+   embedded provisioning profiles are written into the bundle as new
+   files with the profile's bytes only: files downloaded with a browser
+   carry `com.apple.quarantine` and the where-froms attribute, a plain
+   `cp` keeps both, `cp -X` still keeps quarantine, and writing over an
+   existing file keeps its attributes (all measured). The bundle check
+   refuses any file of a bundle that carries either attribute. Every
+   signed bundle made before this carried them on the two profiles; none
+   was published (the draft release of the third rehearsal was removed on
+   the maintainer's word, "초안 릴리즈 지워도 됨", 2026-12-11; its tag
+   stays).
+7. **Rows still owed, added.** Gatekeeper's assessment of a quarantined
+   copy of the notarised bundle (`spctl --assess --type execute`, no
+   launch) is "accepted, Notarized Developer ID", as for the unquarantined
+   one. Whether a dialog shows at the FIRST START of a quarantined,
+   notarised Garim was not measured (a system dialog nobody in that
+   session may answer) and is a rehearsal row. The host must not rely on
+   a bundle it downloaded being free of quarantine; remove or refuse is
+   the protocol's design. The release script's own signed path, end to
+   end, is first proved at a rehearsal tag.
 
 ## Pros and Cons of the Options
 

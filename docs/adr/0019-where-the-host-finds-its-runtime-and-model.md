@@ -190,8 +190,11 @@ two pull requests, as the landmark model was: the one that adds the
 model's directory and manifest entry, and the one that adds it to the
 macOS bundle scripts and their check. No release tag is cut between the
 two (a bundle made in between passes its check without the model, and
-흐림 and 이미지 would be refused in it), and a self-check of the
-background model at the host's start is added only after the second.
+흐림 and 이미지 would be refused in it), and the self-check mode's
+check of the background model (`--self-check`, which CI runs against the
+packaged bundle) is added only after the second. This is not a check on
+every start of the product: Garim starts without the model and draws
+"no matte" (ADR-0028, item 5).
 Accepted with ADR-0028 (maintainer, 2026-12-11); the sentences on which
 system carries the file from which change, on the two pull requests, on
 no tag between them and on the self-check are the coordinator's own,
