@@ -2819,7 +2819,7 @@ fn the_published_sequences() {
 /// machine on a dispatch queue's thread) cache a callsite as never enabled
 /// (tokio-rs/tracing issues 3611 and 2874). Those helpers only count
 /// warnings; these tests need the text, and DEBUG too, so this keeps both.
-mod log_record {
+pub(in crate::macos) mod log_record {
     use std::cell::{Cell, RefCell};
     use std::fmt;
     use std::sync::OnceLock;
@@ -2840,7 +2840,7 @@ mod log_record {
     ///
     /// Panics if another global subscriber was installed first, and if this
     /// thread is already recording.
-    pub(super) fn logged(body: impl FnOnce()) -> Vec<(Level, String)> {
+    pub(in crate::macos) fn logged(body: impl FnOnce()) -> Vec<(Level, String)> {
         let installed = *INSTALLED
             .get_or_init(|| tracing::subscriber::set_global_default(RecordOnThread).is_ok());
         assert!(

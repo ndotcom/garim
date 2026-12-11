@@ -41,7 +41,8 @@ use objc2_core_media::{
     CMClock, CMSampleBuffer, CMSimpleQueue, CMVideoFormatDescriptionMatchesImageBuffer,
 };
 use objc2_core_media_io::{
-    CMIOObjectPropertyAddress, kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject,
+    CMIOObjectPropertyAddress, CMIOObjectRemovePropertyListenerBlock,
+    kCMIODevicePropertyDeviceIsAlive, kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject,
 };
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
@@ -54,7 +55,11 @@ use objc2_core_video::{
 };
 
 use self::seams::AfterLookup;
-use super::device::{BACKSTOP, Listening, Watch, readers_for, readers_from, take_object};
+use super::device::{
+    BACKSTOP, BAD_OBJECT, DeviceAfterRemoval, ListenerBlock, Listening, Watch, address,
+    device_after_removal, find_device, read_device_after_removal, read_ids, read_u32, readers_for,
+    readers_from, removal_went_with_the_device, take_object,
+};
 use super::reader_watch::{Follow, Following, Shared, Supervisor, follow_garim_camera};
 use super::sink::{self, HEIGHT, Locked, Output, ROW, WIDTH};
 use super::{Feed, SinkCamera};
@@ -891,6 +896,164 @@ fn dropping_the_listeners_removes_them() {
     // Only the test and the backstop tick, which drops its own when it
     // fires and finds the watch closed.
     assert!(Arc::strong_count(&watch) <= 2);
+}
+
+#[test]
+fn dropping_listeners_that_were_removed_logs_nothing() {
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+    let listening = Listening::over(&watch, &devices).unwrap();
+    // The removals and their lines run on the dropping thread, before the
+    // queue is closed, so the recorder on this thread sees them at DEBUG.
+    let lines = super::setup::tests::log_record::logged(|| drop(listening));
+    // A removal that succeeded is no event at all: neither the warning nor
+    // the quiet line for a device that went.
+    for (_, text) in &lines {
+        assert_ne!(text, "a Core Media I/O listener could not be removed");
+        assert_ne!(text, "a Core Media I/O listener went with its device");
+    }
+}
+
+fn never_asked() -> bool {
+    panic!("the identifier was read when it need not be")
+}
+
+fn never_read() -> DeviceAfterRemoval {
+    panic!("the device list was read when it need not be")
+}
+
+#[test]
+fn an_unreadable_device_list_says_unreadable() {
+    assert_eq!(
+        device_after_removal(None, 8, never_asked),
+        DeviceAfterRemoval::Unreadable
+    );
+}
+
+#[test]
+fn an_id_missing_from_the_list_is_absent() {
+    assert_eq!(
+        device_after_removal(Some(&[]), 8, never_asked),
+        DeviceAfterRemoval::Absent
+    );
+    assert_eq!(
+        device_after_removal(Some(&[7, 9]), 8, never_asked),
+        DeviceAfterRemoval::Absent
+    );
+}
+
+#[test]
+fn a_listed_id_that_answers_is_listed_answering() {
+    assert_eq!(
+        device_after_removal(Some(&[7, 8, 9]), 8, || true),
+        DeviceAfterRemoval::ListedAnswering
+    );
+}
+
+#[test]
+fn a_listed_id_that_does_not_answer_is_listed_silent() {
+    assert_eq!(
+        device_after_removal(Some(&[7, 8, 9]), 8, || false),
+        DeviceAfterRemoval::ListedSilent
+    );
+}
+
+#[test]
+fn bad_object_on_an_absent_device_went_with_the_device() {
+    assert!(removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::Absent
+    }));
+}
+
+#[test]
+fn bad_object_on_a_listed_device_that_no_longer_answers_went_with_the_device() {
+    assert!(removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::ListedSilent
+    }));
+}
+
+#[test]
+fn bad_object_with_the_list_unreadable_stays_a_warning() {
+    assert!(!removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::Unreadable
+    }));
+}
+
+#[test]
+fn bad_object_on_a_device_that_still_answers_stays_a_warning() {
+    assert!(!removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::ListedAnswering
+    }));
+}
+
+#[test]
+fn bad_object_on_the_system_object_stays_a_warning_and_reads_nothing() {
+    assert!(!removal_went_with_the_device(
+        kCMIOObjectSystemObject,
+        BAD_OBJECT,
+        never_read
+    ));
+}
+
+#[test]
+fn another_status_stays_a_warning_and_reads_nothing() {
+    let bad_device = i32::from_be_bytes(*b"!dev");
+    for status in [0, -1, bad_device, 1] {
+        assert!(
+            !removal_went_with_the_device(8, status, never_read),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn the_bad_object_status_is_the_headers_number() {
+    assert_eq!(BAD_OBJECT, 560_947_818);
+}
+
+/// An object id no device has: the test checks that it is not listed.
+const NO_SUCH_OBJECT: u32 = u32::MAX;
+
+#[test]
+fn removing_a_listener_from_an_object_that_does_not_exist_is_bad_object() {
+    let devices = read_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices).unwrap();
+    assert!(!devices.contains(&NO_SUCH_OBJECT));
+    assert_eq!(
+        read_u32(NO_SUCH_OBJECT, kCMIODevicePropertyDeviceIsAlive),
+        None
+    );
+    let queue = DispatchQueue::new("me.netwalk.garim.vcam.test", None);
+    let block: ListenerBlock = block2::RcBlock::new(|_: u32, _: *mut CMIOObjectPropertyAddress| {});
+    let address = address(kCMIODevicePropertyDeviceIsAlive);
+    // SAFETY: the address, queue and block are live locals for the call;
+    // nothing was registered, so nothing can call the block afterwards.
+    let status = unsafe {
+        CMIOObjectRemovePropertyListenerBlock(
+            NO_SUCH_OBJECT,
+            &address,
+            Some(&queue),
+            block2::RcBlock::as_ptr(&block),
+        )
+    };
+    assert_eq!(status, BAD_OBJECT);
+}
+
+#[test]
+fn an_id_that_does_not_exist_reads_as_absent() {
+    assert_eq!(
+        read_device_after_removal(NO_SUCH_OBJECT),
+        DeviceAfterRemoval::Absent
+    );
+}
+
+#[test]
+#[ignore = "needs the installed Garim Camera extension; opens no stream and no camera"]
+fn the_installed_garim_camera_reads_as_listed_answering() {
+    let device = find_device(super::GARIM_CAMERA_UID).unwrap().unwrap();
+    assert_eq!(
+        read_device_after_removal(device),
+        DeviceAfterRemoval::ListedAnswering
+    );
 }
 
 #[test]
