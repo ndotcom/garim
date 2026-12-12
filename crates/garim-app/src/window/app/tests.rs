@@ -12701,6 +12701,28 @@ fn the_same_result_after_another_check_is_another_node() {
     }
 }
 
+/// The result the visit began with, given again by another check with no
+/// press, is that check's result: its text is the same, and it is polite.
+#[test]
+fn the_entrys_result_again_after_an_unasked_check_is_polite() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let failed = UpdateState::Failed(FailureKind::Connect);
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        app.set_screen(&ctx, Screen::About);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, None, "{system:?}: the entry's");
+        script.set(UpdateState::Checking);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the next check's");
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
 /// Leaving About and coming back, and hiding and showing the window, each
 /// start a new visit, which begins with the result not announced.
 #[test]

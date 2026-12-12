@@ -361,7 +361,10 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
 /// focus stays on the button; otherwise (the result the visit to About
 /// began with) it carries no live property at all, as macOS announces a
 /// node added with a label unless it is live-off, and announces a change
-/// of a node's live setting too. Nothing for `Idle`.
+/// of a node's live setting too. A node without a live property takes its
+/// nearest live ancestor's, so the line is not live only while no node
+/// above it is: no ancestor of the result line may be given a live
+/// property. Nothing for `Idle`.
 fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
     let (key, line) = match &shown.look {
         UpdateLook::Idle => return,
