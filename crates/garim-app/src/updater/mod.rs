@@ -198,8 +198,15 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 type MakeGet = Box<dyn Fn() -> Box<dyn Get> + Send + Sync>;
 type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 
+/// The state and how many checks have ended in this run, kept under one
+/// lock so that no reader sees one changed without the other.
+struct Run {
+    state: UpdateState,
+    finished: u64,
+}
+
 struct Shared {
-    state: Mutex<UpdateState>,
+    run: Mutex<Run>,
     wake: Mutex<Option<Wake>>,
     keys: Vec<PublicKey>,
     running: String,
@@ -209,8 +216,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn set(&self, state: UpdateState) {
-        *lock(&self.state) = state;
+    /// Stores a check's final `state` and counts the check as ended, under
+    /// the one lock, then wakes.
+    fn finish(&self, state: UpdateState) {
+        {
+            let mut run = lock(&self.run);
+            run.state = state;
+            run.finished = run.finished.wrapping_add(1);
+        }
         self.wake();
     }
 
@@ -275,7 +288,7 @@ impl UpdateHandle {
             UpdateState::Idle
         };
         let shared = Shared {
-            state: Mutex::new(state),
+            run: Mutex::new(Run { state, finished: 0 }),
             wake: Mutex::new(None),
             keys,
             running: running.to_owned(),
@@ -290,7 +303,18 @@ impl UpdateHandle {
 
     /// The current state. Never blocks for long and never fails.
     pub fn state(&self) -> UpdateState {
-        lock(&self.shared.state).clone()
+        self.snapshot().0
+    }
+
+    /// The current state and the number of checks that have ended in this
+    /// run, of any outcome (zero when the handle is built; wraps after
+    /// `u64::MAX`), read together under one lock: a final state is never
+    /// seen with the count it had before it was stored, nor the reverse.
+    /// A check that starts does not count. Never blocks for long and never
+    /// fails.
+    pub fn snapshot(&self) -> (UpdateState, u64) {
+        let run = lock(&self.shared.run);
+        (run.state.clone(), run.finished)
     }
 
     /// Starts one check on a thread of its own and returns at once. Does
@@ -302,23 +326,23 @@ impl UpdateHandle {
             return;
         }
         {
-            let mut state = lock(&self.shared.state);
-            if matches!(*state, UpdateState::Checking | UpdateState::Unavailable) {
+            let mut run = lock(&self.shared.run);
+            if matches!(run.state, UpdateState::Checking | UpdateState::Unavailable) {
                 return;
             }
-            *state = UpdateState::Checking;
+            run.state = UpdateState::Checking;
         }
         self.shared.wake();
         let shared = Arc::clone(&self.shared);
         let job = Box::new(move || {
             let state = run_check(&shared);
             tracing::info!(outcome = outcome(&state), "update check finished");
-            shared.set(state);
+            shared.finish(state);
         });
         if (self.shared.spawn)(job).is_err() {
             let state = UpdateState::Failed(FailureKind::Spawn);
             tracing::info!(outcome = outcome(&state), "update check finished");
-            self.shared.set(state);
+            self.shared.finish(state);
         }
     }
 
