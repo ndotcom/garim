@@ -9,4 +9,5 @@ mod payload;
 mod reader;
 mod recorder;
 mod redirect;
+mod self_check;
 mod wire;

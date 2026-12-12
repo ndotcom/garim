@@ -155,6 +155,12 @@ fn open_window(
     let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
         garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
     );
+    // Decodes the compiled-in keys and nothing else: no client, no
+    // connection; About draws the row when the keys decode (ADR-0026).
+    let updates = garim_app::updater::UpdateHandle::new();
+    // Only a start that opens the window's loop reaches this, so a start by
+    // the camera that hands over never begins the check (ADR-0029).
+    garim_app::platform::start_self_check(updates.self_check());
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -164,9 +170,7 @@ fn open_window(
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
-        // Decodes the compiled-in keys and nothing else: no client, no
-        // connection; About draws the row when the keys decode (ADR-0026).
-        updates: garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),
+        updates: garim_app::window::UpdateSeam::of(updates),
         // The window releases and retakes the lock through it when Garim
         // restarts itself.
         restart: garim_app::window::RestartSeam::of(lock, marker),
@@ -667,6 +671,34 @@ mod tests {
         assert!(positions.iter().all(Option::is_some), "{body}");
         assert!(positions.is_sorted(), "{body}");
         assert!(!body.contains("/*"), "{body}");
+    }
+
+    /// The check at start is begun in `open_window`, once, with the holder
+    /// of the update handle the window is given, before the window's parts
+    /// are built. The names are assembled with `concat!` so this test's own
+    /// text names neither the handle nor the seam's constructor (the
+    /// updater's tests require that of `main.rs`'s tests).
+    #[test]
+    fn the_check_at_start_is_begun_with_the_update_handles_holder() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let start = file.find("fnopen_window(").unwrap();
+            let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+            let body = &file[start..end];
+            let bound = body.find(concat!(
+                "letupdates=garim_app::updater::Update",
+                "Handle::new();"
+            ));
+            let started = body.find("garim_app::platform::start_self_check(updates.self_check());");
+            let parts = body.find("letparts=garim_app::window::Parts{");
+            let seam = body.find(concat!(
+                "updates:garim_app::window::UpdateSeam",
+                "::of(updates),"
+            ));
+            let ordered = bound.is_some() && bound < started && started < parts && parts < seam;
+            assert!(ordered, "{ending:?}: {body}");
+            assert_eq!(file.matches("start_self_check(").count(), 1, "{file}");
+        }
     }
 
     /// The kinds a test can build (as `only_a_drawing_surface_never_made_is_told`

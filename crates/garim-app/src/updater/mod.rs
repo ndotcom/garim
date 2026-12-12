@@ -22,11 +22,13 @@ use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
 use manifest::{ReadError, Verdict};
+pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
 pub use version::Version;
 
 mod fetch;
 mod manifest;
 mod redirect;
+mod self_check;
 mod version;
 
 #[cfg(test)]
@@ -203,6 +205,7 @@ struct Shared {
     running: String,
     make_get: MakeGet,
     spawn: Spawn,
+    self_check: SelfCheck,
 }
 
 impl Shared {
@@ -278,6 +281,7 @@ impl UpdateHandle {
             running: running.to_owned(),
             make_get,
             spawn,
+            self_check: SelfCheck::default(),
         };
         UpdateHandle {
             shared: Arc::new(shared),
@@ -324,6 +328,13 @@ impl UpdateHandle {
     /// check without end; it must not.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.wake) = Some(wake);
+    }
+
+    /// The holder of the check at start's verdict: every handle cloned from
+    /// this one hands out the same holder. Nothing in the handle reads it
+    /// yet; it is pending until the check at start sets it.
+    pub fn self_check(&self) -> SelfCheck {
+        self.shared.self_check.clone()
     }
 }
 
