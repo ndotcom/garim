@@ -954,6 +954,25 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   item 9 names, by their safe API: no `unsafe`, no `codesign` spawn. The
   check runs on its own thread, off the start path; a failure, a panic
   inside it, or no verdict yet all read as "does not update itself".
+  AS BUILT (#696, 2026-12-12): the running code's path is first turned
+  into the bundle's path (the path itself if it ends in `.app`, else the
+  walk up from the executable), since no source says which of the two
+  the system returns for an app; "not a bundle" reads as off. The
+  verdict is pending, passed (carrying the team for the install's later
+  check; the team is never logged and its debug text is a fixed word) or
+  off with a kind; only "passed" permits anything; one log line, a fixed
+  word and a status code. Started from the window's start only; on
+  Windows and Linux nothing runs and the verdict stays pending. MEASURED
+  on the development Mac with a scratch probe on the installed 0.0.3
+  (68 MB, online): the static check passes in 260 to 400 ms in twelve
+  runs, a wrong team fails in about 90 ms, the four flags are accepted
+  together; NOT measured: the running code's passing check, the first
+  check after a restart of the Mac, and `notarized` with the network
+  off, which stay rehearsal rows. The licence auditor's note: the
+  `security-framework` crate says its DOCUMENTATION is adapted from
+  Apple's under APSL-2.0 (doc comments only; nothing of it is compiled
+  in); its declared licence, `MIT OR Apache-2.0`, is what `cargo deny`
+  and the licence page read.
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed
