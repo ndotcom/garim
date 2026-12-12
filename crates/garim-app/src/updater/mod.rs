@@ -28,6 +28,14 @@ pub use version::Version;
 mod fetch;
 mod manifest;
 mod redirect;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by the automatic update check, which is not built"
+    )
+)]
+mod schedule;
 mod self_check;
 mod version;
 
