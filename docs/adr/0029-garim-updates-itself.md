@@ -876,7 +876,7 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
-**Eight points of the app side, settled on 2026-12-12** (found by the UI
+**Nine points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
 
 - Section 7 lists "writable by the user" as a condition, and About tells
@@ -973,6 +973,27 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   Apple's under APSL-2.0 (doc comments only; nothing of it is compiled
   in); its declared licence, `MIT OR Apache-2.0`, is what `cargo deny`
   and the licence page read.
+- The schedule (section 6), as #698 built it (2026-12-12; the UI lane's
+  design, two red-team readings): the check 30 s after the scheduler is
+  made is day 1's; from then one check in each 24-hour window, at a
+  fraction of the window drawn once per window; a check that is due is
+  held until it is taken; a take sets the next one in the window after
+  the present. Nothing is stored, and a scheduler exists only while the
+  setting is on. A WAKE from sleep is a pass in which the wall clock has
+  run more than 1 s ahead of the monotonic clock (the amount Signal
+  Desktop's detector of a suspended process flags; Tailscale uses 150 %
+  of its tick; ordinary clock steps stay below it); a sleep that passes
+  several due moments gives one check, for the window that holds the
+  present. A STRETCHED pass, after which the idle time is counted anew,
+  is a monotonic gap above 5 s: a margin, not a measured threshold,
+  against a worst gap of 607 ms in 154,991 hidden passes over 21.6 hours
+  on the development Mac (median 502 ms). That run's limits: the Mac
+  was kept from sleeping, it was unattended, the host had a tray item,
+  and the monotonic clock would not show a sleep; a Mac that may
+  idle-sleep is a rehearsal row. The next due moment is computed with
+  checked arithmetic and "never due" is a state of its own: with
+  saturating arithmetic a check would have come due on every pass once
+  the values reached the type's limit.
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed
