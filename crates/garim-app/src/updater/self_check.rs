@@ -89,9 +89,11 @@ pub struct SelfCheck {
 }
 
 impl SelfCheck {
-    /// Sets the verdict. Only the check at start calls this: it is public
-    /// because the `platform` module writes it and the type crosses to the
-    /// binary, not for anything else to set.
+    /// Sets the verdict. Only the check at start may call this
+    /// (`platform/self_check.rs`, pinned by a source-text test). It is
+    /// exported because that check, in `platform`, writes it, and an item of
+    /// this file that only macOS reaches cannot be crate-private without
+    /// being unreached, and so warned of, on the other systems.
     pub fn set(&self, verdict: SelfVerdict) {
         *self.verdict.lock().unwrap_or_else(PoisonError::into_inner) = verdict;
     }

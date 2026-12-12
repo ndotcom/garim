@@ -540,6 +540,21 @@ pub(super) fn start_self_check(holder: SelfCheck) {
 /// `security-framework` and `core-foundation`. No path is logged or kept.
 struct System;
 
+/// The flags of the running code's check: strict validation (the system's
+/// strictest reading of the signature) and no network access (the check
+/// runs at every start and must not connect, for a revocation lookup or
+/// anything else). The dynamic check refuses the two static-only flags,
+/// "all architectures" and "nested code", with `errSecCSInvalidFlags`.
+const RUNNING_FLAGS: Flags = Flags::STRICT_VALIDATE.union(Flags::NO_NETWORK_ACCESS);
+
+/// The flags of the bundle-on-disk check, those of the install's check of
+/// a successor: every architecture of the universal binary, the nested
+/// code (the camera extension), strict validation, and no network access.
+const BUNDLE_FLAGS: Flags = Flags::CHECK_ALL_ARCHITECTURES
+    .union(Flags::CHECK_NESTED_CODE)
+    .union(Flags::STRICT_VALIDATE)
+    .union(Flags::NO_NETWORK_ACCESS);
+
 impl Signing for System {
     /// The bundle calls assert a non-null reference inside
     /// `core-foundation`; a panic there is caught by the check's boundary.
@@ -549,18 +564,18 @@ impl Signing for System {
         value.downcast::<CFString>().map(|text| text.to_string())
     }
 
-    /// The running code, strictly and without the network; the dynamic
-    /// check accepts neither "all architectures" nor "nested code".
+    /// The running code, with [`RUNNING_FLAGS`].
     fn check_running(&self, requirement: &str) -> Result<(), CheckError> {
         let requirement = parsed(requirement)?;
-        let flags = Flags::STRICT_VALIDATE | Flags::NO_NETWORK_ACCESS;
         SecCode::for_self(Flags::NONE)
-            .and_then(|code| code.check_validity(flags, &requirement))
+            .and_then(|code| code.check_validity(RUNNING_FLAGS, &requirement))
             .map_err(|error| CheckError::Status(error.code()))
     }
 
-    /// The running code's path, turned into its bundle's whatever form the
-    /// system returns (the bundle itself, or the executable inside it).
+    /// The running code's bundle on disk, found from the path the system
+    /// gives for the running code: that path is the bundle itself when it
+    /// ends in `.app`, else the executable inside it, whose bundle is found
+    /// by its layout.
     fn check_bundle(&self, requirement: &str) -> Result<(), CheckError> {
         let url = SecCode::for_self(Flags::NONE)
             .and_then(|code| code.path(Flags::NONE))
@@ -580,18 +595,13 @@ fn parsed(requirement: &str) -> Result<SecRequirement, CheckError> {
     SecRequirement::from_str(requirement).map_err(|_| CheckError::RequirementText)
 }
 
-/// The bundle at `bundle` on disk against `requirement`, with the four
-/// flags of the install's check of a successor: every architecture, the
-/// nested code (the camera extension), strict, and no network.
+/// The bundle at `bundle` on disk against `requirement`, with
+/// [`BUNDLE_FLAGS`].
 fn check_bundle_at(bundle: &std::path::Path, requirement: &str) -> Result<(), CheckError> {
     let requirement = parsed(requirement)?;
     let url = CFURL::from_path(bundle, true).ok_or(CheckError::NotABundle)?;
-    let flags = Flags::CHECK_ALL_ARCHITECTURES
-        | Flags::CHECK_NESTED_CODE
-        | Flags::STRICT_VALIDATE
-        | Flags::NO_NETWORK_ACCESS;
     SecStaticCode::from_path(&url, Flags::NONE)
-        .and_then(|code| code.check_validity(flags, &requirement))
+        .and_then(|code| code.check_validity(BUNDLE_FLAGS, &requirement))
         .map_err(|error| CheckError::Status(error.code()))
 }
 
@@ -952,6 +962,34 @@ mod tests {
             matches!(checked, Err(CheckError::Status(code)) if code != INVALID_FLAGS),
             "{checked:?}"
         );
+    }
+
+    /// Both checks run at every start: neither may reach the network, and
+    /// both validate strictly; the static one also covers every
+    /// architecture and the nested code.
+    #[test]
+    fn both_checks_are_made_without_the_network_and_strictly() {
+        assert_eq!(
+            RUNNING_FLAGS,
+            Flags::STRICT_VALIDATE | Flags::NO_NETWORK_ACCESS
+        );
+        assert_eq!(
+            BUNDLE_FLAGS,
+            Flags::CHECK_ALL_ARCHITECTURES
+                | Flags::CHECK_NESTED_CODE
+                | Flags::STRICT_VALIDATE
+                | Flags::NO_NETWORK_ACCESS
+        );
+    }
+
+    /// The path that passes: an Apple-signed system app satisfies
+    /// `anchor apple` under the four flags (no ticket and no network are
+    /// involved).
+    #[test]
+    fn the_static_check_passes_a_system_app_under_a_requirement_it_meets() {
+        let calculator = std::path::Path::new("/System/Applications/Calculator.app");
+        let checked = check_bundle_at(calculator, "anchor apple");
+        assert_eq!(checked, Ok(()));
     }
 
     #[test]
