@@ -1149,8 +1149,9 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   announced; one that arrives while About is open is announced politely.
   No "last checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
   Precedents (read by the UI lane for its design): the checking line
-  and the transient result with no last-checked time: Sparkle,
-  WinSparkle, KeePassXC and VS Code; the disabled trigger while a check
+  and a result with no last-checked time: Sparkle, WinSparkle, KeePassXC
+  and VS Code (they show the result only for the moment; Garim keeps it
+  for the run, by ADR-0029's section 8); the disabled trigger while a check
   runs: VS Code (the other three show a Cancel button, which Garim does
   not have: the check has one 30-second budget). They differ on the
   last control (WinSparkle a button, KeePassXC an inline
