@@ -110,6 +110,40 @@ fn the_next_check_is_at_the_fraction_of_the_next_window() {
 }
 
 #[test]
+fn a_check_taken_exactly_at_a_window_start_goes_to_the_next() {
+    let mut schedule = first_taken(0.0);
+    schedule.tick(pass(DAY));
+    assert!(schedule.due());
+    // Counted time is exactly window 2's start, which belongs to window 2.
+    schedule.taken(0.0);
+    assert_due_exactly_at(&mut schedule, window_start(2), window_start(3));
+}
+
+#[test]
+fn the_longest_awake_gap_is_just_under_two_days() {
+    let just_under_one = f64::from_bits(1.0f64.to_bits() - 1);
+    let mut schedule = first_taken(0.0);
+    let mut now = FIRST_CHECK;
+    let mut seen: Vec<Duration> = Vec::new();
+    while seen.len() < 2 {
+        schedule.tick(pass(HALF_SECOND));
+        now += HALF_SECOND;
+        if schedule.due() {
+            seen.push(now);
+            schedule.taken(just_under_one);
+        }
+    }
+    // The second check is seen at window 2's start; the third is due one
+    // nanosecond before window 4's start and seen at the pass that reaches
+    // it, which with passes of 500 ms is window 4's start: exactly two days.
+    assert_eq!(seen[0], window_start(2));
+    let gap = seen[1] - seen[0];
+    assert!(gap >= 2 * DAY - Duration::from_secs(1), "gap {gap:?}");
+    assert!(gap < 2 * DAY + HALF_SECOND, "gap {gap:?}");
+    assert_eq!(gap, 2 * DAY);
+}
+
+#[test]
 fn a_fraction_just_under_one_stays_inside_its_window() {
     let just_under_one = f64::from_bits(1.0f64.to_bits() - 1);
     let mut schedule = first_taken(just_under_one);
@@ -273,7 +307,7 @@ proptest! {
     #[test]
     fn while_awake_seen_checks_are_under_two_days_and_a_pass_apart(
         lengths in prop::collection::vec(500_000_000..=1_000_000_000u64, 1..50),
-        fractions in prop::collection::vec(0.0..1.0f64, 3),
+        fractions in prop::collection::vec(0.0..1.0f64, 2),
     ) {
         let longest = Duration::from_nanos(lengths.iter().copied().max().unwrap_or(0));
         let mut schedule = CheckSchedule::new();
@@ -281,13 +315,16 @@ proptest! {
         let mut seen: Vec<Duration> = Vec::new();
         for length in lengths.iter().cycle() {
             counted += Duration::from_nanos(*length);
+            // The third check falls in window 3 at the latest, which ends
+            // before four days: a schedule that stops becoming due fails here.
+            prop_assert!(counted < 4 * DAY, "no third check by {:?}", counted);
             schedule.tick(pass(Duration::from_nanos(*length)));
             if schedule.due() {
                 if let Some(last) = seen.last() {
                     prop_assert!(counted - *last < 2 * DAY + longest);
                 }
                 seen.push(counted);
-                if seen.len() == fractions.len() {
+                if seen.len() == fractions.len() + 1 {
                     break;
                 }
                 schedule.taken(fractions[seen.len() - 1]);
@@ -424,28 +461,59 @@ fn a_wall_jump_adds_nothing() {
     assert!(idle.tick(pass(HALF_SECOND), true));
 }
 
+/// Feeds `passes` (monotonic and wall gaps in nanoseconds, and `holds`) to
+/// a new count, checks each answer against the test's own sum of vouched
+/// time, and returns the answers.
+fn idle_against_own_sum(passes: &[(u64, u64, bool)]) -> Result<Vec<bool>, TestCaseError> {
+    let mut idle = IdleMinutes::new();
+    let mut vouched = Duration::ZERO;
+    let mut answers = Vec::with_capacity(passes.len());
+    for &(monotonic, wall, holds) in passes {
+        let (monotonic, wall) = (Duration::from_nanos(monotonic), Duration::from_nanos(wall));
+        let woke = wall > monotonic && wall - monotonic > Duration::from_secs(1);
+        if !holds || monotonic > Duration::from_secs(5) || woke {
+            vouched = Duration::ZERO;
+        } else {
+            vouched += monotonic;
+        }
+        let reached = idle.tick(Gaps { monotonic, wall }, holds);
+        prop_assert_eq!(reached, vouched >= Duration::from_secs(300));
+        answers.push(reached);
+    }
+    Ok(answers)
+}
+
+/// A pass: mostly an ordinary hidden one (400 to 600 ms, clocks agreeing,
+/// holding), rarely anything (a long or mismatched pass, or one that does
+/// not hold), so that runs of five minutes really happen.
+fn any_idle_pass() -> impl Strategy<Value = (u64, u64, bool)> {
+    prop_oneof![
+        999 => (400_000_000..=600_000_000u64).prop_map(|gap| (gap, gap, true)),
+        1 => (0..7_000_000_000u64, 0..9_000_000_000u64, any::<bool>()),
+    ]
+}
+
 proptest! {
     #[test]
     fn idle_is_never_reached_before_five_vouched_minutes(
-        passes in prop::collection::vec(
-            (0..7_000_000_000u64, 0..9_000_000_000u64, prop::bool::weighted(0.99)),
-            1..400,
-        ),
+        passes in prop::collection::vec(any_idle_pass(), 1..1500),
     ) {
-        let mut idle = IdleMinutes::new();
-        let mut vouched = Duration::ZERO;
-        for (monotonic, wall, holds) in passes {
-            let (monotonic, wall) = (Duration::from_nanos(monotonic), Duration::from_nanos(wall));
-            let woke = wall > monotonic && wall - monotonic > Duration::from_secs(1);
-            if !holds || monotonic > Duration::from_secs(5) || woke {
-                vouched = Duration::ZERO;
-            } else {
-                vouched += monotonic;
-            }
-            let reached = idle.tick(Gaps { monotonic, wall }, holds);
-            prop_assert_eq!(reached, vouched >= Duration::from_secs(300));
-        }
+        idle_against_own_sum(&passes)?;
     }
+}
+
+#[test]
+fn the_idle_property_sees_both_outcomes() {
+    let ordinary = (500_000_000, 500_000_000, true);
+    let disruption = (500_000_000, 500_000_000, false);
+    let mut passes = vec![ordinary; 300];
+    passes.push(disruption);
+    passes.extend([ordinary; 700]);
+    let answers = idle_against_own_sum(&passes).unwrap();
+    // 300 passes reach 150 s; the disruption restarts; the 600th pass after
+    // it reaches 300 s.
+    assert!(answers[..900].iter().all(|reached| !reached));
+    assert!(answers[900..].iter().all(|reached| *reached));
 }
 
 #[test]

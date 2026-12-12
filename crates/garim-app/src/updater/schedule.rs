@@ -3,8 +3,10 @@
 //! long enough to install (ADR-0029, sections 6 and 7).
 //!
 //! Pure values: the caller measures the gaps between its logic passes and
-//! hands them in; nothing here reads a clock, does I/O or logs. Arithmetic
-//! saturates, so no gap and no fraction can make it panic.
+//! hands them in; nothing here reads a clock, does I/O or logs. Counted and
+//! idle time saturate at `Duration::MAX`; the next due moment is built with
+//! checked arithmetic, and when it does not fit nothing is due again. So no
+//! gap and no fraction can make it panic.
 //!
 //! The check: the first is due 30 seconds of counted time after start; each
 //! later one at a drawn moment within the 24-hour window after the one that
@@ -43,7 +45,9 @@ const DAY_NANOS: u128 = DAY.as_nanos();
 /// from 1: window `n` is `[FIRST_CHECK + (n - 1) * DAY, FIRST_CHECK + n * DAY)`.
 pub(crate) struct CheckSchedule {
     counted: Duration,
-    /// `None` once the next due moment lies beyond `Duration::MAX`: then
+    /// `None` once the next window's start, counted from [`FIRST_CHECK`],
+    /// is more than `u64::MAX` nanoseconds (about 584 years of counted
+    /// time), since it is built through a `u64` of nanoseconds: then
     /// nothing is due again.
     due_at: Option<Duration>,
     waiting: bool,
@@ -92,9 +96,11 @@ impl CheckSchedule {
     }
 }
 
-/// Where in its window a check falls: `floor(fraction * DAY)` in whole
-/// nanoseconds, at most `DAY - 1 ns`. A NaN or a value below 0 counts as
-/// 0; a value of 1 or more counts as the largest allowed.
+/// Where in its window a check falls: `fraction * DAY` as a float product,
+/// truncated to whole nanoseconds (so it may differ from the exact product
+/// by a nanosecond), and capped at `DAY - 1 ns`, which keeps it inside its
+/// window. A NaN or a value below 0 counts as 0; a value of 1 or more
+/// counts as the largest allowed.
 pub(crate) fn offset(fraction: f64) -> Duration {
     let largest = DAY_NANOS - 1;
     let nanos = if fraction.is_nan() || fraction <= 0.0 {
@@ -102,8 +108,8 @@ pub(crate) fn offset(fraction: f64) -> Duration {
     } else if fraction >= 1.0 {
         largest
     } else {
-        // In [0, 1) the product lies within [0, DAY_NANOS], so the cast is exact
-        // to the floor and cannot saturate.
+        // In (0, 1) the float product lies within [0, DAY_NANOS] (rounding
+        // can reach the top), so the cast truncates and cannot saturate.
         ((fraction * DAY_NANOS as f64) as u128).min(largest)
     };
     // At most DAY's nanoseconds, which fit in a `u64`.
