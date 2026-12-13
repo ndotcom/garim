@@ -17,6 +17,7 @@ use garim_render::FrameCover;
 use crate::common::*;
 
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
 const FACE: PixelRect = PixelRect {
     x: 10,
     y: 8,
@@ -172,6 +173,19 @@ fn a_frame_sent_as_is_is_never_kept() {
         assert_camera(&out.unwrap(), &camera, whole(&camera));
         assert_solid(freeze(&mut cover, &camera, when(10)));
     }
+}
+
+#[test]
+fn a_not_covering_frame_is_never_kept() {
+    let camera = pattern(size(40, 30));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
+    let (out, _) = drawn(&mut cover, &camera, when(0), NOT_COVERING, &[]);
+    assert_camera(&out.unwrap(), &camera, whole(&camera));
+    assert_solid(freeze(&mut cover, &camera, when(10)));
+    // Nor does it replace a frame kept before it.
+    let (mut cover, kept) = kept_cover();
+    let _ = drawn(&mut cover, &other_camera(), when(10), NOT_COVERING, &[]);
+    assert_frozen(freeze(&mut cover, &other_camera(), when(20)), &kept);
 }
 
 #[test]

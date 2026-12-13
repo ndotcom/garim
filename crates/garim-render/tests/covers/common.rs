@@ -317,8 +317,9 @@ pub fn mean(buffer: &FrameBuffer, area: PixelRect) -> [u8; 4] {
     [channel(0), channel(1), channel(2), 0xFF]
 }
 
-/// The whole-frame and per-face policies, every face-lost setting included.
-pub fn every_policy() -> [PolicyOutput; 8] {
+/// The whole-frame and per-face policies, every face-lost setting and
+/// covering switched off included.
+pub fn every_policy() -> [PolicyOutput; 9] {
     use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
     use garim_core::WholeFrameFill::{Image, Solid};
     [
@@ -330,6 +331,7 @@ pub fn every_policy() -> [PolicyOutput; 8] {
         PolicyOutput::FaceNotFound(ShowAsIs),
         PolicyOutput::FaceNotFound(Freeze),
         PolicyOutput::NoPerson,
+        PolicyOutput::NotCovering,
     ]
 }
 

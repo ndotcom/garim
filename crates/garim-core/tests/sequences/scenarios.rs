@@ -13,8 +13,8 @@
 //! tracker would keep under the same id is marked from its first frame.
 
 use garim_core::{
-    CoverMargin, FaceLostSetting, FrameSize, PersonSignal, PixelRect, Recovery, Stage, StageError,
-    WholeFrameFill,
+    CoverMargin, Covering, FaceLostSetting, FrameSize, PersonSignal, PixelRect, Recovery, Stage,
+    StageError, WholeFrameFill,
 };
 
 use super::{FRAME_MS, Face, Script, Sequence};
@@ -564,6 +564,112 @@ pub fn a_confirmed_face_across_a_tracker_error(s: FaceLostSetting, m: CoverMargi
             ms(k),
             &[Face::unreported(1, one), Face::detected(2, 3, two)],
         );
+    }
+    script.build().unwrap()
+}
+
+// Covering switched off (ADR-0004, amendment of 2026-12-13). Not in `all`:
+// a run that begins with covering off is never covered within the grace.
+
+/// Covering off from the first frame: nobody for 1 s, then one face for 2 s.
+pub fn covering_off_from_the_start(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("covering_off_from_the_start", s, m);
+    script.covering(Covering::Off);
+    script.confirmed_from(1, ms(40));
+    for k in 0..90 {
+        let faces = if k < 30 {
+            vec![]
+        } else {
+            vec![Face::detected(1, 1, still())]
+        };
+        script.frame(ms(k), &faces);
+    }
+    script.build().unwrap()
+}
+
+/// Covering on for 1 s, off for 1 s, on again. The face turns away five
+/// frames before the switch back and is found again five frames after, so
+/// the first frame after the switch must hold it from what the records
+/// took in while covering was off.
+pub fn covering_on_off_on(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("covering_on_off_on", s, m);
+    script.confirmed_from(1, ms(10));
+    for k in 0..90 {
+        match k {
+            30 => script.covering(Covering::Off),
+            60 => script.covering(Covering::On),
+            _ => {}
+        }
+        let report = if (55..65).contains(&k) {
+            Face::lost(1, 1, Some(still()))
+        } else {
+            Face::detected(1, 1, still())
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// Covering off with nobody in the picture; a face appears while covering
+/// is off and is still there when covering is switched on again.
+pub fn a_face_appears_while_covering_is_off(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("a_face_appears_while_covering_is_off", s, m);
+    script.covering(Covering::Off);
+    script.confirmed_from(1, ms(50));
+    for k in 0..90 {
+        if k == 60 {
+            script.covering(Covering::On);
+        }
+        let faces = if k < 40 {
+            vec![]
+        } else {
+            vec![Face::detected(1, 1, still())]
+        };
+        script.frame(ms(k), &faces);
+    }
+    script.build().unwrap()
+}
+
+/// Covering off with a face; a capture error ends the run, which starts
+/// again with nobody and then the face.
+pub fn covering_off_with_a_capture_error(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("covering_off_with_a_capture_error", s, m);
+    script.covering(Covering::Off);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(70));
+    for k in 0..30 {
+        script.frame(ms(k), &[Face::detected(1, 1, still())]);
+    }
+    script.capture_error();
+    for k in 30..90 {
+        let faces = if k < 60 {
+            vec![]
+        } else {
+            vec![Face::detected(1, 2, still())]
+        };
+        script.frame(ms(k), &faces);
+    }
+    script.build().unwrap()
+}
+
+/// Covering off with a face; a device switch to a smaller camera, nobody,
+/// then the face again under a new track.
+pub fn covering_off_with_a_device_switch(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("covering_off_with_a_device_switch", s, m);
+    script.covering(Covering::Off);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(70));
+    for k in 0..30 {
+        script.frame(ms(k), &[Face::detected(1, 1, still())]);
+    }
+    script.new_generation(FrameSize::new(160, 90).unwrap());
+    for k in 30..90 {
+        let faces = if k < 60 {
+            vec![]
+        } else {
+            vec![Face::detected(1, 2, face(70, 35))]
+        };
+        script.frame(ms(k), &faces);
     }
     script.build().unwrap()
 }

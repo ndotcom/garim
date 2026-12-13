@@ -16,6 +16,21 @@ pub enum PersonSignal {
     Unknown,
 }
 
+/// Whether the user has covering switched on (ADR-0004, amendment of
+/// 2026-12-13). A separate switch beside the cover style, so the style
+/// always names a covering style and a plan with regions is always drawn
+/// covered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Covering {
+    /// Every found face is covered; the default, and what every start
+    /// begins with.
+    #[default]
+    On,
+    /// The user chose to cover no face: every output but `Neutral` becomes
+    /// [`PolicyOutput::NotCovering`].
+    Off,
+}
+
 /// What a whole-frame cover shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WholeFrameFill {
@@ -89,6 +104,11 @@ pub enum PolicyOutput {
     /// Nobody in the picture; the scene passes through with the background
     /// effect.
     NoPerson,
+    /// The user has switched covering off ([`Covering::Off`]): no face is
+    /// covered; the camera picture is sent with the background effect, if
+    /// one is chosen. Never carries a region and is never kept, held or
+    /// stood on.
+    NotCovering,
     /// The neutral frame: start-up, device or size change, wake, timeout or
     /// any error.
     Neutral,

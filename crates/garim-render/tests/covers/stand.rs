@@ -106,6 +106,27 @@ fn stand_uses_a_kept_frame_at_or_after_not_before_else_draws_live() {
     assert_live(&got, &other, at_ms(1100));
 }
 
+/// The frame a picture may stand on is never one drawn while covering was
+/// off: with only such a frame since the cover began, a request draws the
+/// plan live.
+#[test]
+fn a_not_covering_frame_is_never_kept_for_a_stand() {
+    let camera = camera();
+    let mut cover = cover(camera.size(), mask_hold());
+    let drawn = shot(
+        &mut cover,
+        &camera,
+        at_ms(1000),
+        PolicyOutput::NotCovering,
+        &[],
+        None,
+    );
+    assert_eq!((drawn.fallback, drawn.stood), (None, false));
+    let other = other_camera(camera.size());
+    let got = request(&mut cover, &other, at_ms(1100), time(0));
+    assert_live(&got, &other, at_ms(1100));
+}
+
 #[test]
 fn render_refuses_a_kept_frame_older_than_60_s() {
     let other = other_camera(camera().size());

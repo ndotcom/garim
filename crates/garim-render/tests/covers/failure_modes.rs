@@ -59,6 +59,7 @@ impl Pipeline {
             person: self.person,
             face_lost,
             margin: CoverMargin::Generous,
+            covering: garim_core::Covering::On,
         };
         let config = PolicyConfig::default();
         self.policy.update(&policy_input, &config, &mut self.plan);

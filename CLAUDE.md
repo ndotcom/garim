@@ -11,8 +11,8 @@ open (the preview), and sleeps afterwards.
 
 ## Non-negotiable invariants (privacy by design)
 
-1. **The cover does not come off by accident** (ADR-0004). While a face is
-   found it is covered; under the health-mask style that means its mask
+1. **The cover does not come off by accident** (ADR-0004). While covering is on and a face
+   is found it is covered; under the health-mask style that means its mask
    (nose and mouth, and the chin down to the mask's lower edge, which may
    leave the chin's lower end uncovered; the eyes are left uncovered,
    though the mask's upper edge can cover the inner corners of the eyes,
@@ -35,7 +35,12 @@ open (the preview), and sleeps afterwards.
    the whole frame is blurred or the picture alone is sent, and a fault of
    the background model alone does the same, never the raw frame. Nobody
    in the picture: the scene passes through. Start-up, device changes
-   and errors send a neutral frame; an error never falls through to the raw frame. Garim covers faces
+   and errors send a neutral frame; an error never falls through to the raw frame. Covering is off only
+   while the user has chosen 비활성 under 가리는 방식: then no face is
+   covered, the window and the tray say so for as long as it lasts (once the
+   window's control for it is built; nothing sets it before), and
+   start-up, device changes and errors still send the neutral frame.
+   Garim covers faces
    for appearance; it is not an anonymity tool and is never described as
    one.
 2. **No face recognition, ever.** We detect *where* a face is; we never
