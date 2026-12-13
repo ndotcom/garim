@@ -20,8 +20,9 @@ use super::{MATTE_FIXTURE, UNTOUCHED, allocations_in, mark_run, runtime, segment
 /// how it was made and its SHA-256
 /// (`95fbbd034abec1a7aee05f154cf6ab4a4e812af7d129ad576c4a910a299d883a`,
 /// provenance only: the tests check behaviour, not the hash). Encoded by
-/// hand in protobuf's wire format as the bytes the Python package `onnx`
-/// writes for this graph (opset 18, IR version 8):
+/// hand in protobuf's wire format, meant to equal what the Python package
+/// `onnx` would write for this graph (opset 18, IR version 8); that is not
+/// checked: the tests run the model and check its output.
 ///
 /// ```python
 /// from onnx import TensorProto, helper as h
@@ -125,6 +126,33 @@ fn the_fixture_multiclass_model_gives_the_expected_weights() {
         let want = 1.0 - f64::from(rgb[0]).exp() / (2.0 * exp.sum::<f64>());
         assert!((f64::from(*p) - want).abs() < 1e-6, "{p} against {want}");
     }
+}
+
+/// The background is the model's channel 0: a pixel of R = 1 gives the
+/// logits [1, 0, 0, 1, 0, 0] and one of G = 1 gives [0, 1, 0, 0, 1, 0],
+/// so a reduction that took channel 1, 2, 4 or 5 as background fails one
+/// of the two. Channel 3 cannot be told from channel 0 with this fixture:
+/// both are R.
+#[test]
+fn the_fixture_multiclass_weight_reads_channel_zero_as_background() {
+    let mut input = vec![0.0; INPUT_LEN];
+    input[0] = 1.0;
+    input[4] = 1.0;
+    let mut person = vec![UNTOUCHED; LEN];
+    segmenter().run(&input, &mut person).unwrap();
+    let e = std::f32::consts::E;
+    let red = 1.0 - e / (2.0 * e + 4.0);
+    let green = 1.0 - 1.0 / (2.0 * e + 4.0);
+    assert!(
+        (person[0] - red).abs() < 1e-6,
+        "R = 1: {} against {red}",
+        person[0]
+    );
+    assert!(
+        (person[1] - green).abs() < 1e-6,
+        "G = 1: {} against {green}",
+        person[1]
+    );
 }
 
 #[test]

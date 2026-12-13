@@ -256,8 +256,9 @@ encoded by hand in protobuf's wire format (ModelProto: `ir_version` 8, the
 graph, `opset_import` of the default domain at 18; one NodeProto with the
 two inputs, the output, `op_type` `Concat` and the INT attribute `axis` 3;
 the graph's name `multiclass_fixture`; the input's and the output's
-ValueInfoProto with element type FLOAT and the four fixed dimensions), as
-the bytes the package `onnx` writes for these lines:
+ValueInfoProto with element type FLOAT and the four fixed dimensions),
+meant to equal what the package `onnx` would write for these lines (not
+checked; the tests run the model and check its output):
 
 ```python
 from onnx import TensorProto, helper as h

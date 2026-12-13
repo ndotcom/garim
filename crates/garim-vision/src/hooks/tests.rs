@@ -270,8 +270,12 @@ fn off_grid() -> FrameBuffer {
     })
 }
 
-/// The landscape input's fingerprint on [`off_grid`], taken from the
-/// function as it was before the multiclass kind (origin/main 152650a).
+/// The landscape input's fingerprint on [`off_grid`] (1000 x 700, pixel
+/// (x, y) = R `7 x mod 256`, G `5 y mod 256`, B `(x + 3 y) mod 256`), taken
+/// from `segmenter_input` (here `matte_input`) as it is at commit 152650a,
+/// before the multiclass kind: this test's first assertion, added to that
+/// commit's tree with the constant set to 0, failed and printed the value
+/// as its `left`. To take it again: the same on that commit.
 const LANDSCAPE_FINGERPRINT: u64 = 1_790_374_650_153_906_962;
 
 #[test]
@@ -335,6 +339,19 @@ fn multiclass_input_is_minus_one_to_one_and_stretched() {
     let white = painted(64, 64, |_, _| [255, 255, 255]);
     assert!(segmenter_input_for(kind, &view(&white), &mut input));
     assert!(input.iter().all(|&v| v == 1.0), "white is 1");
+}
+
+#[test]
+fn multiclass_input_of_a_one_pixel_frame_is_that_pixel() {
+    let buffer = painted(1, 1, |_, _| [10, 128, 250]);
+    let kind = SegmenterKind::Multiclass;
+    let mut input = vec![-7.0; kind.input_len()];
+    assert!(segmenter_input_for(kind, &view(&buffer), &mut input));
+    let want = [10.0f32, 128.0, 250.0].map(|c| 2.0 * (c / 255.0) - 1.0);
+    for (k, rgb) in input.as_chunks::<3>().0.iter().enumerate() {
+        let close = rgb.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+        assert!(close, "pixel {k}: {rgb:?} against {want:?}");
+    }
 }
 
 #[test]

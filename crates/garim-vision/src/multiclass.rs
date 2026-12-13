@@ -328,6 +328,19 @@ mod tests {
         assert!((weight - 0.5).abs() < 1e-6, "{weight}");
     }
 
+    /// The largest finite logits do not overflow `exp` (the row's maximum
+    /// is subtracted first), equal logits split evenly, and a negative zero
+    /// is a finite logit.
+    #[test]
+    fn person_weight_is_finite_at_the_extremes() {
+        assert_eq!(weight_of([f32::MAX, -f32::MAX, 0.0, 0.0, 0.0, 0.0]), 0.0);
+        assert_eq!(weight_of([-f32::MAX, f32::MAX, 0.0, 0.0, 0.0, 0.0]), 1.0);
+        let even = weight_of([0.7; CLASSES]);
+        assert!((even - 5.0 / 6.0).abs() < 1e-6, "{even}");
+        let zero = weight_of([-0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!((zero - 5.0 / 6.0).abs() < 1e-6, "{zero}");
+    }
+
     #[test]
     fn a_non_finite_logit_is_refused_and_leaves_the_output() {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
