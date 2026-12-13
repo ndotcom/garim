@@ -78,8 +78,10 @@ impl DownloadError {
 /// `dir` and its parent are made when missing (the parent's parent must
 /// exist) and must be real, private directories of the user's
 /// (`platform::check_private_dir`). On any error no byte of the update is
-/// left anywhere. After any error but [`DownloadError::Directory`] no file
-/// of this call is left either; after that one an EMPTY `<file>.part`, and
+/// left anywhere, provided the removal of `<file>.part` succeeds (it is
+/// best effort, and its failure is not reported). After any error but
+/// [`DownloadError::Directory`] no file of this call is left either; after
+/// that one an EMPTY `<file>.part`, and
 /// the empty directories made for it, may remain where `dir` or its parent
 /// pointed, since nothing is removed by a path that may have been swapped. An
 /// existing `<file>.part` is never touched: the call fails with
@@ -171,16 +173,20 @@ fn receive(
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     loop {
+        // At the top of each turn, so a reader that answers `Interrupted`
+        // forever still ends at the deadline.
+        if now() >= deadline {
+            return Err(DownloadError::Fetch(FailureKind::Timeout));
+        }
         let read = match body.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(DownloadError::Fetch(fetch::body_error_kind(&error))),
         };
-        if now() >= deadline {
-            return Err(DownloadError::Fetch(FailureKind::Timeout));
-        }
-        let chunk = buffer.get(..read).ok_or(DownloadError::TooLong)?;
+        // A reader that claims more bytes than the buffer holds is a fault
+        // on this side, not a wrong file from the server.
+        let chunk = buffer.get(..read).ok_or(DownloadError::File)?;
         written = u64::try_from(read)
             .ok()
             .and_then(|read| written.checked_add(read))

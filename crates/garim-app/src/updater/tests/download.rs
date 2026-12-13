@@ -421,17 +421,21 @@ fn one_byte_past_the_signed_size_ends_it() {
     let fixture = Fixture::new("one-past");
     let bytes = body(1000);
     let signed = signed(&bytes);
-    let part = fixture.part();
+    // A second name for the `.part`, made before the excess byte is
+    // yielded, keeps the file after the call removes the `.part`, so its
+    // length shows whether that byte was ever written.
+    let (part, spy) = (fixture.part(), fixture.dir.join("spy"));
+    let link = spy.clone();
     let steps = vec![
         Step::Bytes(bytes.clone()),
-        Step::Check(Box::new(move || {
-            assert_eq!(fs::metadata(&part).unwrap().len(), 1000);
-        })),
+        Step::Check(Box::new(move || fs::hard_link(&part, &link).unwrap())),
         Step::Bytes(vec![0]),
         Step::Check(Box::new(|| panic!("read on after the byte past the size"))),
     ];
     let result = fixture.run(&wanted(NAME, &signed), vec![ok(Some(1000), steps)]);
     assert_eq!(result, Err(DownloadError::TooLong));
+    assert_eq!(fs::metadata(&spy).unwrap().len(), signed.size);
+    fs::remove_file(&spy).unwrap();
     assert!(fixture.entries().is_empty());
 }
 
@@ -507,6 +511,21 @@ fn the_deadline_passing_between_chunks_ends_it() {
 }
 
 #[test]
+fn endless_interrupted_reads_end_at_the_deadline() {
+    let fixture = Fixture::new("endless-interrupted");
+    let bytes = body(1000);
+    let signed = signed(&bytes);
+    let mut steps = vec![Step::Bytes(bytes[..500].to_vec()), Step::Advance(BUDGET)];
+    steps.extend((0..10_000).map(|_| Step::Fail(io::ErrorKind::Interrupted)));
+    steps.push(Step::Check(Box::new(|| {
+        panic!("10 000 interrupted reads past the deadline")
+    })));
+    let result = fixture.run(&wanted(NAME, &signed), vec![ok(Some(1000), steps)]);
+    assert_eq!(result, Err(DownloadError::Fetch(FailureKind::Timeout)));
+    assert!(fixture.entries().is_empty());
+}
+
+#[test]
 fn no_time_left_asks_nothing() {
     let fixture = Fixture::new("no-time");
     let bytes = body(10);
@@ -562,6 +581,178 @@ fn an_existing_final_file_is_replaced_only_by_a_verified_one() {
         .run(&wanted(NAME, &right), vec![served(&bytes)])
         .unwrap();
     assert_eq!(fs::read(fixture.target()).unwrap(), bytes);
+}
+
+#[test]
+fn a_rename_that_fails_removes_the_part() {
+    let fixture = Fixture::new("rename-fails");
+    crate::platform::make_private_dir(&fixture.dir).unwrap();
+    // A directory that is not empty cannot be renamed over, on Unix or
+    // Windows.
+    fs::create_dir(fixture.target()).unwrap();
+    fs::write(fixture.target().join("inside"), b"theirs").unwrap();
+    let bytes = body(1000);
+    let signed = signed(&bytes);
+    let result = fixture.run(&wanted(NAME, &signed), vec![served(&bytes)]);
+    assert_eq!(result, Err(DownloadError::File));
+    assert!(!fixture.part().exists());
+    assert_eq!(
+        fs::read(fixture.target().join("inside")).unwrap(),
+        b"theirs"
+    );
+    assert_eq!(fixture.entries(), [NAME]);
+}
+
+/// Nothing in the product calls the download or its seam yet: the library
+/// is built and tested ahead of the update's install, and until that
+/// install calls it, a caller that appears is a change nobody designed.
+/// This test goes when the update's install calls the library.
+#[test]
+fn nothing_in_the_product_calls_the_download() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&crate_dir.join("src"), "", &mut files);
+    rust_files(&crate_dir.join("examples"), "examples/", &mut files);
+    assert!(files.iter().any(|(name, _)| name == "updater/mod.rs"));
+    let found = callers(&files);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn the_scan_sees_a_caller() {
+    let call = "fn a() {\n    let _ = crate::updater::download::DownloadError::File;\n}\n";
+    let in_tests =
+        "fn x() {}\n#[cfg(test)]\nmod tests {\n    use crate::updater::download::Wanted;\n}\n";
+    let open =
+        "    fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind>;";
+    let seam = format!(
+        "mod fetch;\nmod download;\npub(crate) trait GetBody {{\n{open}\n}}\n\
+         pub(crate) struct Opened {{\n    pub(crate) body: Box<dyn io::Read>,\n}}\n\
+         fn after() -> Opened {{}}\n"
+    );
+    let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    let files: Vec<(String, String)> = [
+        ("settings.rs", call.to_owned()),
+        ("window/crlf.rs", crlf(call)),
+        (
+            "comment.rs",
+            "// download::download is not called here\n".to_owned(),
+        ),
+        ("in_tests.rs", in_tests.to_owned()),
+        ("in_tests_crlf.rs", crlf(in_tests)),
+        ("updater/mod.rs", seam.clone()),
+        ("updater/other.rs", crlf(&elsewhere)),
+        ("updater/download.rs", call.to_owned()),
+        ("updater/fetch.rs", seam.clone()),
+        ("platform/mod.rs", call.to_owned()),
+        ("updater/tests/wire.rs", call.to_owned()),
+        ("window/app/tests.rs", call.to_owned()),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_owned(), text))
+    .collect();
+    let caught = "let _ = crate::updater::download::DownloadError::File;";
+    assert_eq!(
+        callers(&files),
+        [
+            format!("settings.rs: {caught}"),
+            format!("window/crlf.rs: {caught}"),
+            "updater/mod.rs: fn after() -> Opened {}".to_owned(),
+            format!("updater/other.rs: {}", open.trim()),
+        ]
+    );
+}
+
+/// Every `.rs` file under `dir`, with its path below `dir` (separated by
+/// `/`, after `prefix`) and its text.
+fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = format!("{prefix}{}", path.file_name().unwrap().to_str().unwrap());
+        if path.is_dir() {
+            rust_files(&path, &format!("{name}/"), out);
+        } else if name.ends_with(".rs") {
+            out.push((name, fs::read_to_string(&path).unwrap()));
+        }
+    }
+}
+
+/// The lines of `files` (path, text) that name the download library, as
+/// `path: line`. Skipped: paths with a `tests` component or named
+/// `tests.rs`, the library's own three files, comment lines, and the rest
+/// of a file from a line `#[cfg(test)]` followed by `mod tests {`. In
+/// `updater/mod.rs` the declarations are allowed: the line `mod download;`
+/// and the blocks of `trait GetBody` and `struct Opened` to their closing
+/// `}`.
+fn callers(files: &[(String, String)]) -> Vec<String> {
+    const OWN: [&str; 3] = ["updater/download.rs", "updater/fetch.rs", "platform/mod.rs"];
+    let mut found = Vec::new();
+    for (name, text) in files {
+        let in_tests = name
+            .split('/')
+            .any(|part| part == "tests" || part == "tests.rs");
+        if in_tests || OWN.contains(&name.as_str()) {
+            continue;
+        }
+        let seam = name == "updater/mod.rs";
+        found.extend(
+            calling_lines(&text.replace("\r\n", "\n"), seam)
+                .into_iter()
+                .map(|line| format!("{name}: {line}")),
+        );
+    }
+    found
+}
+
+/// The trimmed lines of one file's `text` that name the library; `seam`
+/// allows the declarations of `updater/mod.rs`.
+fn calling_lines(text: &str, seam: bool) -> Vec<String> {
+    const NAMES: [&str; 8] = [
+        "download::",
+        "GetBody",
+        "Opened",
+        "make_private_dir",
+        "create_private_file",
+        "check_private_dir",
+        "DownloadError",
+        "Wanted",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut in_block = false;
+    for (at, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let test_module = *line == "#[cfg(test)]"
+            && lines
+                .get(at + 1)
+                .is_some_and(|next| next.trim() == "mod tests {");
+        if test_module {
+            break;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if seam && in_block {
+            in_block = trimmed != "}";
+            continue;
+        }
+        if seam && (trimmed.contains("trait GetBody") || trimmed.contains("struct Opened")) {
+            in_block = true;
+            continue;
+        }
+        if seam && trimmed.contains("mod download;") {
+            continue;
+        }
+        if NAMES.iter().any(|name| trimmed.contains(name)) {
+            found.push(trimmed.to_owned());
+        }
+    }
+    found
 }
 
 #[test]

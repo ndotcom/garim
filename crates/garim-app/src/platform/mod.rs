@@ -976,11 +976,13 @@ pub fn current_thread_class() -> ThreadClass {
 /// not recursively: the parent's parent must exist. Something already at
 /// either path is accepted here, whatever it is; [`check_private_dir`]
 /// judges it once a file is open in it (ADR-0029). Fails with the system's
-/// error when a directory cannot be made.
+/// error when a directory cannot be made, and with `InvalidInput` when
+/// `dir` has no last name (`/`, or a path ending in `..`).
 #[cfg(unix)]
 pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
-    for path in [dir.parent(), Some(dir)].into_iter().flatten() {
+    let (parent, named) = spelled_plainly(dir)?;
+    for path in [parent, named.as_path()] {
         match std::fs::DirBuilder::new().mode(0o700).create(path) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
             _ => {}
@@ -993,13 +995,29 @@ pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
 /// ADR-0029's download is macOS's; Windows' updater gets its own decision.
 #[cfg(not(unix))]
 pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
-    for path in [dir.parent(), Some(dir)].into_iter().flatten() {
+    let (parent, named) = spelled_plainly(dir)?;
+    for path in [parent, named.as_path()] {
         match std::fs::create_dir(path) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
             _ => {}
         }
     }
     Ok(())
+}
+
+/// `dir`'s parent, and `dir` spelled again as that parent joined with its
+/// last name. POSIX resolves a path that ends in a slash (or in `/.`)
+/// through a link, so a link at `dir` would pass for its target unless
+/// both the creation and the check use the plain spelling. `InvalidInput`
+/// when `dir` has no last name or no parent.
+fn spelled_plainly(dir: &Path) -> io::Result<(&Path, std::path::PathBuf)> {
+    match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent, parent.join(name))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a directory without a name",
+        )),
+    }
 }
 
 /// Creates `path` for writing, for the user only (mode 0600 on Unix). It
@@ -1031,21 +1049,21 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
 /// are owned by the owner of `made` (the user: this process created it),
 /// and `part` names `made` itself (same device and inode). Checked after
 /// the file is open, so a directory swapped for a link before the creation
-/// and back after it is caught by the file's identity. Any failure, a
+/// and back after it is caught by the file's identity. The check reads
+/// modes and owners, not access control lists. `dir` with no last name
+/// (`/`, or a path ending in `..`) is `InvalidInput`; any other failure, a
 /// metadata read's included, is `PermissionDenied` with a fixed message
 /// that names no path.
 #[cfg(unix)]
 pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (parent, named) = spelled_plainly(dir)?;
     let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "not a private directory");
-    let metadata = |path: Option<&Path>| {
-        path.and_then(|path| std::fs::symlink_metadata(path).ok())
-            .ok_or_else(refused)
-    };
+    let metadata = |path: &Path| std::fs::symlink_metadata(path).map_err(|_| refused());
     let file = made.metadata().map_err(|_| refused())?;
-    let at_part = metadata(Some(part))?;
-    let own = metadata(Some(dir))?;
-    let parent = metadata(dir.parent())?;
+    let at_part = metadata(part)?;
+    let own = metadata(&named)?;
+    let parent = metadata(parent)?;
     let real = own.file_type().is_dir() && parent.file_type().is_dir();
     let private = own.permissions().mode() & 0o077 == 0;
     let closed = parent.permissions().mode() & 0o022 == 0;
@@ -1061,15 +1079,17 @@ pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Res
 /// See the Unix arm. Here only that `dir` and its parent are real
 /// directories and that `part` is a regular file: no owner, no mode and no
 /// file identity are checked (`std` has no stable file id on Windows), and
-/// no product path calls it. Any failure is `PermissionDenied`.
+/// no product path calls it. `dir` with no last name is `InvalidInput`;
+/// any other failure is `PermissionDenied`.
 #[cfg(not(unix))]
 pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
     let _ = made;
-    let is = |path: Option<&Path>, dir: bool| {
-        path.and_then(|path| std::fs::symlink_metadata(path).ok())
-            .is_some_and(|meta| if dir { meta.is_dir() } else { meta.is_file() })
+    let (parent, named) = spelled_plainly(dir)?;
+    let is = |path: &Path, dir: bool| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| if dir { meta.is_dir() } else { meta.is_file() })
     };
-    if is(Some(dir), true) && is(dir.parent(), true) && is(Some(part), false) {
+    if is(&named, true) && is(parent, true) && is(part, false) {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -1122,10 +1142,28 @@ mod private_dir_tests {
         assert!(check_private_dir(&dir, &part, &made).is_err());
     }
 
+    #[test]
+    fn a_directory_without_a_name_is_refused() {
+        let (_scratch, root, _dir) = root_and_dir("no-name");
+        let part = root.join("x.zip.part");
+        let made = create_private_file(&part).unwrap();
+        let invalid = |result: io::Result<()>| matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput);
+        for dir in [PathBuf::from("/"), root.join("cache").join("..")] {
+            assert!(invalid(make_private_dir(&dir)), "{}", dir.display());
+            assert!(
+                invalid(check_private_dir(&dir, &part, &made)),
+                "{}",
+                dir.display()
+            );
+        }
+        assert!(!root.join("cache").exists());
+    }
+
     #[cfg(unix)]
     mod unix {
         use std::fs;
         use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::path::PathBuf;
 
         use super::super::*;
         use super::root_and_dir;
@@ -1161,6 +1199,29 @@ mod private_dir_tests {
             let part = dir.join("x.zip.part");
             let made = create_private_file(&part).unwrap();
             assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        /// POSIX resolves a path that ends in a slash, or in `/.`, through
+        /// a link, so such a spelling must not let a link pass as the
+        /// directory.
+        #[test]
+        fn a_directory_link_named_with_a_trailing_slash_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("trailing-slash");
+            let real = root.join("real");
+            make_private_dir(&real.join("update")).unwrap();
+            make_private_dir(&dir).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            symlink(real.join("update"), &dir).unwrap();
+            let spelled = [
+                PathBuf::from(format!("{}/", dir.display())),
+                PathBuf::from(format!("{}/.", dir.display())),
+            ];
+            for (at, dir) in spelled.iter().enumerate() {
+                let _ = make_private_dir(dir);
+                let part = dir.join(format!("x{at}.zip.part"));
+                let made = create_private_file(&part).unwrap();
+                assert!(refused(check_private_dir(dir, &part, &made)), "{dir:?}");
+            }
         }
 
         #[test]
