@@ -59,11 +59,15 @@
 //! file lacks newer keys, as LinuxBroadcast's `#[serde(default)]` allows);
 //! a value of the wrong type or an unknown name gives the default and one
 //! warning naming the key, never the value (Ruffle: "Default values are used
-//! wherever an unknown or invalid value is found"). One name is an
-//! exception: `style = "whole-face"`, a cover style Garim does not have,
-//! reads as `mosaic`, with one warning naming the key (`read_style`). A
-//! file that is not TOML, not UTF-8, or longer than 64 KiB gives every
-//! default but `auto-update`, which reads as `off`, and one warning. A
+//! wherever an unknown or invalid value is found"). Two keys are
+//! exceptions. `style = "whole-face"`, a cover style Garim does not have,
+//! reads as `mosaic`, with one warning naming the key (`read_style`). Any
+//! value of `auto-update` that is not `on` or `off` (another string, or not
+//! a string) reads as `off`, not as its default `on`, with one warning
+//! naming the key (`read_auto_update`), because an off-like hand edit must
+//! not let Garim connect. A file that is not TOML, not UTF-8, or longer
+//! than 64 KiB gives every default but `auto-update`, which reads as
+//! `off`, and one warning. A
 //! named pipe at the settings path would block
 //! `load`; that is not handled.
 //!
