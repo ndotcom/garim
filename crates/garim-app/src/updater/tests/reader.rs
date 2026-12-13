@@ -112,6 +112,42 @@ fn a_legacy_signature_is_refused() {
 }
 
 #[test]
+fn an_slh_dsa_signature_is_refused() {
+    // `GOOD`'s lines with line 2 replaced by an SLH-DSA signature line: `SL`,
+    // the test key's id and 7856 signature bytes (`U0z1` is `SL` plus the
+    // id's first byte; 10 472 `A`s are 7854 zero bytes). Assertions 1 and 2
+    // pin the behaviour of `minisign-verify` at the locked version.
+    let text = std::str::from_utf8(GOOD).unwrap();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let literal = "U0z10eSkoK0IxM5Z";
+    // The same key id as `GOOD`'s: only the tag's characters differ.
+    assert_eq!(&lines[1][4..16], &literal[4..16]);
+    let line_2 = format!("{literal}{}\n", "A".repeat(10472));
+    let signature_lines = [lines[0], &line_2, lines[2], lines[3]].concat();
+    let manifest = lines[4..].concat();
+    let body = [signature_lines.as_str(), &manifest].concat();
+
+    let signature = Signature::decode(&signature_lines).unwrap();
+    // For a signature that decoded as SLH-DSA this error comes only from the
+    // comparison of key and signature scheme (the crate also gives it for a
+    // legacy signature when legacy is not allowed, which is not this case).
+    for allow_legacy in [false, true] {
+        assert!(matches!(
+            test_key().verify(manifest.as_bytes(), &signature, allow_legacy),
+            Err(minisign_verify::Error::UnexpectedAlgorithm)
+        ));
+    }
+    // The reader refuses such a file for its size, before the signature
+    // step: the signature line alone is longer than `MAX_BODY`. A tripwire:
+    // with a body limit above about 11 KB this file would reach the
+    // signature step, and the answer expected there is `Signature`.
+    assert_eq!(
+        verify(body.as_bytes(), &[test_key()]),
+        Err(ReadError::TooLong)
+    );
+}
+
+#[test]
 fn no_keys_refuse_every_file() {
     assert_eq!(verify(GOOD, &[]), Err(ReadError::Signature));
 }
