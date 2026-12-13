@@ -381,7 +381,7 @@ impl ReadingSource {
                 Err(FATAL)
             },
             || -> Result<garim_vision::Segmenter, StageError> { Err(FATAL) },
-            pipeline::MaskReady::dental(),
+            pipeline::MaskReady::new(),
             move |render: garim_render::RenderSettings| {
                 *built.lock().map_err(|_| FATAL)? = render.picture;
                 Ok(Grey)

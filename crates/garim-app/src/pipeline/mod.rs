@@ -77,7 +77,7 @@ use garim_core::{
     FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint, Observation,
     PolicyConfig, Recovery, Stage, StageError,
 };
-use garim_render::{MaskShape, MaskTestPoints, RenderSettings};
+use garim_render::{MaskKind, MaskShape, MaskTestPoints, RenderSettings};
 use garim_vcam::VirtualCamera;
 use garim_vision::{Detection, LandmarkCrop, SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_WIDTH};
 
@@ -167,9 +167,12 @@ pub use garim_vision::Readiness;
 /// not this trait's.
 pub trait MaskGate {
     /// The answer for `track`, whose landmarks in this frame are `points`,
-    /// in a frame of `size`.
+    /// in a frame of `size`, under the mask shape `kind`: the kind of the
+    /// settings this frame is planned under, which the output then draws
+    /// the frame's masks with.
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -183,42 +186,61 @@ pub trait MaskGate {
 /// test refuses is answered not ready on both counts, so its mask neither
 /// starts nor stays: the face is blurred, or the picture stands; never bare.
 ///
-/// Without a shape (see [`MaskReady::dental`]) every face is answered not
-/// ready. Never an error and never a panic of its own: a pose that cannot
-/// be fitted, a predicted track and a mask that cannot be placed are each
-/// "not ready". Keeps nothing across frames, allocates nothing (the trust
-/// test's buffers, about 57 kB, live on the calling thread's stack) and
-/// logs nothing of what it is given.
+/// Without the shape of the kind asked for (see [`MaskReady::new`]) every
+/// face is answered not ready. Never an error and never a panic of its own:
+/// a pose that cannot be fitted, a predicted track and a mask that cannot
+/// be placed are each "not ready". Keeps nothing across frames, allocates
+/// nothing (the trust test's buffers, about 57 kB, live on the calling
+/// thread's stack) and logs nothing of what it is given.
 ///
 /// Public so that the crate's integration tests and the `replay_measure`
 /// example run the gate the product runs, not a copy of it (ADR-0025).
 pub struct MaskReady {
-    shape: Option<MaskShape>,
+    dental: Option<MaskShape>,
+    three_panel: Option<MaskShape>,
 }
 
 impl MaskReady {
-    /// The gate for the dental mask ([`MaskShape::dental`]). When that
-    /// shape cannot be built it logs one warning with a fixed message, and
-    /// the gate refuses every face. Never fails, never panics, reads no
+    /// The gate for both mask shapes, each built once here through
+    /// [`MaskShape::of`] (two values over tables compiled into
+    /// `garim-render`; nothing is built per frame). A shape that cannot be
+    /// built logs one warning with a fixed message, and faces asked about
+    /// under that kind are refused. Never fails, never panics, reads no
     /// file.
-    pub fn dental() -> MaskReady {
-        let shape = MaskShape::dental();
-        if shape.is_none() {
-            tracing::warn!("the mask's shape could not be built; every face is blurred");
+    #[expect(
+        clippy::new_without_default,
+        reason = "one constructor, so the one place that builds the product's gate is found by name"
+    )]
+    pub fn new() -> MaskReady {
+        let built = |kind| {
+            let shape = MaskShape::of(kind);
+            if shape.is_none() {
+                tracing::warn!("a mask's shape could not be built; faces under it are blurred");
+            }
+            shape
+        };
+        MaskReady {
+            dental: built(MaskKind::Dental),
+            three_panel: built(MaskKind::ThreePanel),
         }
-        MaskReady { shape }
     }
 
-    /// Whether the mask placed by the pose fitted to `points` covers the
-    /// detector's three points of this frame. False without a shape, on a
-    /// track with no detection this frame, and when no pose can be fitted.
+    /// Whether the mask of `kind` placed by the pose fitted to `points`
+    /// covers the detector's three points of this frame. False without
+    /// that shape, on a track with no detection this frame, and when no
+    /// pose can be fitted.
     fn covers(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
     ) -> bool {
-        let (Some(shape), Observation::Detected(five)) = (&self.shape, track.observation()) else {
+        let shape = match kind {
+            MaskKind::Dental => &self.dental,
+            MaskKind::ThreePanel => &self.three_panel,
+        };
+        let (Some(shape), Observation::Detected(five)) = (shape, track.observation()) else {
             return false;
         };
         garim_vision::face_pose(points, size)
@@ -229,6 +251,7 @@ impl MaskReady {
 impl MaskGate for MaskReady {
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -236,7 +259,7 @@ impl MaskGate for MaskReady {
         let base = garim_vision::mask_ready(track, points, size);
         // `&&` first: a face `mask_ready` refuses, the common case at a
         // distance, is not posed a second time.
-        let covered = base.ready && self.covers(track, points, size);
+        let covered = base.ready && self.covers(kind, track, points, size);
         Readiness {
             ready: covered,
             ready_to_start: base.ready_to_start && covered,
@@ -890,7 +913,7 @@ mod tests {
         FaceLandmarks, FacePose, FaceTrack, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint,
         Observation,
     };
-    use garim_render::{MaskShape, MaskTestPoints};
+    use garim_render::{MaskKind, MaskShape, MaskTestPoints};
     use garim_vision::hooks::{FaceSpec, plausible_face};
 
     use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, Shared, Slot};
@@ -1004,7 +1027,7 @@ mod tests {
     #[test]
     fn the_product_gate_is_mask_ready_and_the_nose_test() {
         let shape = MaskShape::dental().unwrap();
-        let gate = MaskReady::dental();
+        let gate = MaskReady::new();
         for (eye_distance, want) in [(20.0, READY), (16.2, KEEP), (14.0, REFUSED)] {
             let (points, track) = face(0.0, eye_distance);
             let base = garim_vision::mask_ready(&track, &points, size());
@@ -1016,7 +1039,7 @@ mod tests {
                     .all(|&p| clear_of_edge(&shape, &pose, p, true));
                 assert!(covered, "{eye_distance} px: premise, covered");
             }
-            let answer = gate.readiness(&track, &points, size());
+            let answer = gate.readiness(MaskKind::Dental, &track, &points, size());
             assert_eq!(answer, want, "{eye_distance} px");
         }
         let (points, track) = face(0.0, 20.0);
@@ -1024,7 +1047,10 @@ mod tests {
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
         let nose = detector_points(&track)[0];
         assert!(clear_of_edge(&shape, &pose(&points), nose, false));
-        assert_eq!(gate.readiness(&track, &points, size()), REFUSED);
+        assert_eq!(
+            gate.readiness(MaskKind::Dental, &track, &points, size()),
+            REFUSED
+        );
     }
 
     /// The gate tests the DETECTOR's points, not the landmarks': with one
@@ -1041,7 +1067,7 @@ mod tests {
             ("left corner", 2, |f| &mut f.mouth_left, MOUTH_LEFT_OUT),
         ];
         let shape = MaskShape::dental().unwrap();
-        let gate = MaskReady::dental();
+        let gate = MaskReady::new();
         let (points, track) = face(0.0, 20.0);
         let pose = pose(&points);
         let landmarks_under = [1, 61, 291]
@@ -1062,7 +1088,11 @@ mod tests {
                     "{name}: premise {k}"
                 );
             }
-            assert_eq!(gate.readiness(&track, &points, size()), REFUSED, "{name}");
+            assert_eq!(
+                gate.readiness(MaskKind::Dental, &track, &points, size()),
+                REFUSED,
+                "{name}"
+            );
         }
     }
 
@@ -1088,7 +1118,7 @@ mod tests {
             .all(|&p| clear_of_edge(&shape, &pose, p, true));
         assert!(covered, "premise: nose and mouth covered");
         assert_eq!(
-            MaskReady::dental().readiness(&track, &points, size()),
+            MaskReady::new().readiness(MaskKind::Dental, &track, &points, size()),
             READY
         );
     }
@@ -1099,8 +1129,86 @@ mod tests {
     fn a_gate_without_a_shape_is_never_ready() {
         let (points, track) = face(0.0, 20.0);
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
-        let gate = MaskReady { shape: None };
-        assert_eq!(gate.readiness(&track, &points, size()), REFUSED);
+        let gate = MaskReady {
+            dental: None,
+            three_panel: None,
+        };
+        for kind in [MaskKind::Dental, MaskKind::ThreePanel] {
+            assert_eq!(gate.readiness(kind, &track, &points, size()), REFUSED);
+        }
+    }
+
+    /// The frame of the telling face: the gate tests' 128x72 face (20 px
+    /// between the eyes) is too small for a point 3 px inside one outline
+    /// and 3 px outside the other (on its centre line the band one shape
+    /// covers and the other does not is 4 px tall above the nose, and
+    /// below the mouth it runs into the frame's edge), so the telling face
+    /// is twice that size in a frame twice as large.
+    fn telling_size() -> FrameSize {
+        FrameSize::new(256, 144).unwrap()
+    }
+
+    /// Whether `shape` answers `under` for `p`, all three tested points
+    /// set to it, and for `p` moved by every offset of up to 3 px in x and
+    /// y: the point is at least 3 px from that shape's outline.
+    fn clear_by_3px(shape: &MaskShape, pose: &FacePose, p: [f32; 2], under: bool) -> bool {
+        (-3..=3).all(|dx| {
+            (-3..=3).all(|dy| {
+                let at = [p[0] + dx as f32, p[1] + dy as f32];
+                let points = MaskTestPoints {
+                    nose_tip: at,
+                    mouth_right: at,
+                    mouth_left: at,
+                };
+                shape.covers(pose, telling_size(), &points) == under
+            })
+        })
+    }
+
+    /// The gate tests against the kind it is asked with. The telling face
+    /// is frontal, 40 px between the eyes, centred at (128, 60) in a 256x144
+    /// frame; its detector's nose point moved to (128, 40), 24 px up toward
+    /// the eyes, lies under the dental mask and outside the three-panel
+    /// one. Margins, measured as the largest r for which every offset of up
+    /// to r px in x and y keeps the shape's answer: 3 px to the dental
+    /// outline, 4 px to the three-panel one. `mask_ready` alone answers
+    /// ready to start for that track, so only the shape differs. A gate
+    /// that always reads either shape fails one of the two answers.
+    #[test]
+    fn the_gate_tests_against_the_frames_kind() {
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [128.0, 60.0],
+            eye_distance: 40.0,
+        };
+        let (points, track) = plausible_face(spec, telling_size()).unwrap();
+        let pose = garim_vision::face_pose(&points, telling_size()).unwrap();
+        let nose = detector_points(&track)[0];
+        let up = [0, 40 - nose[1] as i32];
+        assert_eq!(nose[0], 128.0, "premise: the nose is on the centre line");
+        let track = moved(&track, |f| &mut f.nose_tip, up);
+        let telling = detector_points(&track)[0];
+        assert_eq!(
+            garim_vision::mask_ready(&track, &points, telling_size()),
+            READY,
+            "premise: mask_ready alone"
+        );
+        let dental = MaskShape::dental().unwrap();
+        let three_panel = MaskShape::three_panel().unwrap();
+        assert!(
+            clear_by_3px(&dental, &pose, telling, true),
+            "premise: dental covers"
+        );
+        assert!(
+            clear_by_3px(&three_panel, &pose, telling, false),
+            "premise: three-panel does not"
+        );
+        let gate = MaskReady::new();
+        let answer = |kind| gate.readiness(kind, &track, &points, telling_size());
+        assert_eq!(answer(MaskKind::Dental), READY);
+        assert_eq!(answer(MaskKind::ThreePanel), REFUSED);
     }
 
     /// One gate keeps nothing between the faces it is asked about: the
@@ -1108,13 +1216,22 @@ mod tests {
     /// covered one again.
     #[test]
     fn one_gate_asked_about_two_faces_refuses_only_the_one_whose_nose_is_outside() {
-        let gate = MaskReady::dental();
+        let gate = MaskReady::new();
         let (points, track) = face(0.0, 20.0);
         let outside = moved(&track, |f| &mut f.nose_tip, NOSE_OUT);
         assert_eq!(garim_vision::mask_ready(&outside, &points, size()), READY);
-        assert_eq!(gate.readiness(&track, &points, size()), READY);
-        assert_eq!(gate.readiness(&outside, &points, size()), REFUSED);
-        assert_eq!(gate.readiness(&track, &points, size()), READY);
+        assert_eq!(
+            gate.readiness(MaskKind::Dental, &track, &points, size()),
+            READY
+        );
+        assert_eq!(
+            gate.readiness(MaskKind::Dental, &outside, &points, size()),
+            REFUSED
+        );
+        assert_eq!(
+            gate.readiness(MaskKind::Dental, &track, &points, size()),
+            READY
+        );
     }
 
     fn limits(output_limit: Duration) -> Limits {
@@ -1181,7 +1298,7 @@ mod tests {
             move || Err::<garim_vision::YunetDetector, _>(failed),
             move || Err::<garim_vision::Landmarker, _>(failed),
             move || Err::<garim_vision::Segmenter, _>(failed),
-            MaskReady::dental(),
+            MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             crate::settings::UserSettings::default().pipeline(false),
             limits,
@@ -1239,7 +1356,7 @@ mod tests {
             || Ok(NoFaces),
             move || Err::<garim_vision::Landmarker, _>(failed),
             make_segmenter,
-            MaskReady::dental(),
+            MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             settings,
             limits,

@@ -991,7 +991,7 @@ where
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
             segmenter_factory_or_none(self.segmenter.clone()),
-            pipeline::MaskReady::dental(),
+            pipeline::MaskReady::new(),
             cover_factory(self.artwork.clone(), size),
             settings,
             self.limits,

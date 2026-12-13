@@ -785,6 +785,7 @@ fn pipeline_settings_follow_the_user_settings() {
             background: BackgroundEffect::Blur,
             // The face-lost cover draws the picture, so it is named.
             picture: Some(BackgroundPicture::Studio.id()),
+            mask_kind: garim_render::MaskKind::Dental,
         }
     );
     for (face_lost, fill, expected) in [

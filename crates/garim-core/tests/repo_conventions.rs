@@ -6443,3 +6443,155 @@ fn the_runtime_rule_paths_exist() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+/// The files that may name a mask shape's own constructor in product code:
+/// the shape's module, where `MaskShape::of` turns a kind into a shape, and
+/// `hooks.rs`, built only under the `test-hooks` feature, whose
+/// `MaskBench::dental` and `three_panel` name a shape on purpose.
+const SHAPE_CONSTRUCTORS_ALLOWED_IN: [&str; 2] = [
+    "garim-render/src/mask_geometry/shape.rs",
+    "garim-render/src/hooks.rs",
+];
+
+/// The product lines of `text`, a source at `path` (relative to `crates/`),
+/// that break "one mask kind per frame" (ADR-0025, amendment of
+/// 2026-12-13): a shape's own constructor (`MaskShape::dental(`,
+/// `MaskShape::three_panel(`) in `garim-app/src` or `garim-render/src`
+/// outside [`SHAPE_CONSTRUCTORS_ALLOWED_IN`]; in `garim-app/src`,
+/// `MaskShape::of(` outside `pipeline/mod.rs` (where the gate builds its
+/// two shapes), `.with_mask(` anywhere (a cover gets its mask from its own
+/// settings' kind, `with_own_mask`), and `MaskReady::new(` outside
+/// `source.rs` (the one gate the product starts). Test module files and
+/// `#[cfg(test)]` items are not read; neither are other crates, tests,
+/// benches or examples. By text, one line at a time: a net for slips.
+fn one_mask_kind_violations(path: &str, text: &str) -> Vec<String> {
+    let app = path.starts_with("garim-app/src/");
+    if !(app || path.starts_with("garim-render/src/")) || is_test_module_file(path) {
+        return Vec::new();
+    }
+    product_lines(text)
+        .into_iter()
+        .filter(|line| {
+            let constructor = (line.contains("MaskShape::dental(")
+                || line.contains("MaskShape::three_panel("))
+                && !SHAPE_CONSTRUCTORS_ALLOWED_IN.contains(&path);
+            let of = line.contains("MaskShape::of(") && path != "garim-app/src/pipeline/mod.rs";
+            let gate = line.contains("MaskReady::new(") && path != "garim-app/src/source.rs";
+            constructor || (app && (of || line.contains(".with_mask(") || gate))
+        })
+        .map(|line| format!("{path}: {line}"))
+        .collect()
+}
+
+/// The product lines of `garim-app/src` that name `pattern`, as `path: line`.
+fn app_product_lines_naming(sources: &[(String, String)], pattern: &str) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| path.starts_with("garim-app/src/") && !is_test_module_file(path))
+        .flat_map(|(path, text)| {
+            product_lines(text)
+                .into_iter()
+                .filter(|line| line.contains(pattern))
+                .map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// One mask kind per frame, by text: the drawing and the trust test get
+/// their shape from the frame's kind, so no product line names a shape's
+/// own constructor or hands a cover a shape beside its settings; the gate
+/// builds its shapes once, in `MaskReady::new`, which the product calls
+/// once (ADR-0025, amendment of 2026-12-13).
+#[test]
+fn one_mask_kind_per_frame_by_text() -> Result<(), Box<dyn std::error::Error>> {
+    // Each pattern caught on a planted line, with LF and with CRLF.
+    let planted = [
+        ("garim-app/src/artwork.rs", "let s = MaskShape::dental();"),
+        (
+            "garim-render/src/frame_cover.rs",
+            "let s = MaskShape::three_panel()?;",
+        ),
+        (
+            "garim-app/src/pipeline/inference.rs",
+            "let s = MaskShape::of(kind);",
+        ),
+        (
+            "garim-app/src/artwork.rs",
+            "FrameCover::new(size, render, covers)?.with_mask(shape)",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let gate = pipeline::MaskReady::new();",
+        ),
+    ];
+    for (path, line) in planted {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{ending}{line}{ending}}}{ending}");
+            assert_eq!(
+                one_mask_kind_violations(path, &text).len(),
+                1,
+                "{path}: {line:?}"
+            );
+        }
+    }
+    // Allowed: the named places, comments, test items and test files, and
+    // the crates the rule does not cover.
+    let allowed = [
+        (
+            "garim-render/src/mask_geometry/shape.rs",
+            "MaskKind::Dental => MaskShape::dental(),",
+        ),
+        (
+            "garim-render/src/hooks.rs",
+            "MaskBench::with_shape(MaskShape::dental()?, frame)",
+        ),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "let shape = MaskShape::of(kind);",
+        ),
+        ("garim-app/src/source.rs", "pipeline::MaskReady::new(),"),
+        (
+            "garim-app/src/artwork.rs",
+            "// MaskShape::dental() is named in a comment",
+        ),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "#[cfg(test)]\nfn t() { MaskReady::new(); }",
+        ),
+        (
+            "garim-app/src/window/app/tests.rs",
+            "pipeline::MaskReady::new(),",
+        ),
+        (
+            "garim-app/tests/pipeline/support.rs",
+            "x.with_mask(MaskShape::dental())",
+        ),
+        (
+            "garim-render/benches/cover.rs",
+            "x.with_mask(MaskShape::dental())",
+        ),
+        ("garim-render/src/frame_cover.rs", "self.with_mask(shape)"),
+    ];
+    for (path, line) in allowed {
+        let text = format!("{line}\n");
+        let found = one_mask_kind_violations(path, &text);
+        assert!(found.is_empty(), "{path}: {found:?}");
+    }
+    let mut sources = crate_sources("garim-app")?;
+    sources.extend(crate_sources("garim-render")?);
+    let found: Vec<_> = sources
+        .iter()
+        .flat_map(|(path, text)| one_mask_kind_violations(path, text))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    // The gate builds its shapes in one line, and the product makes one gate.
+    let of = app_product_lines_naming(&sources, "MaskShape::of(");
+    let expected_of = ["garim-app/src/pipeline/mod.rs: let shape = MaskShape::of(kind);"];
+    assert_eq!(of, expected_of, "{of:?}");
+    let new = app_product_lines_naming(&sources, "MaskReady::new(");
+    assert_eq!(
+        new,
+        ["garim-app/src/source.rs: pipeline::MaskReady::new(),"],
+        "{new:?}"
+    );
+    Ok(())
+}

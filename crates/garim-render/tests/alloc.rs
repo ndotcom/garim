@@ -103,6 +103,7 @@ fn settings(style: CoverStyle) -> RenderSettings {
         mask_hold: false,
         background: garim_render::BackgroundEffect::None,
         picture: None,
+        mask_kind: garim_render::MaskKind::Dental,
     }
 }
 

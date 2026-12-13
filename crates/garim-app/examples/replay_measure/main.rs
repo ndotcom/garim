@@ -3,7 +3,7 @@
 //! prints what was sent: `Pipeline::start` with the fake capture
 //! (`garim_capture::fake`, whose delivery runs the product's newest-wins
 //! hand-off), the product's detector (`yunet_factory`), landmarker
-//! (`landmark_factory`), mask gate (`MaskReady::dental()`) and
+//! (`landmark_factory`), mask gate (`MaskReady::new()`) and
 //! cover (`artwork::cover_factory`), the product's limits, and the fake
 //! virtual camera (`garim_vcam::fake`). A feeder thread delivers each frame
 //! at its recorded time on the capture clock; a reader thread reads each
@@ -328,7 +328,7 @@ use export::{ExportResult, ExportSeen, Exporter, Finished, Offered, Writer, Writ
 use fault::{Fault, FaultPlan, FaultReport, Faults};
 use frames::{FrameCounts, FrameFacts};
 use garim_app::pipeline::Clock;
-use garim_render::RenderSettings;
+use garim_render::{MaskKind, RenderSettings};
 use lockstep::{OnPanic, Signals};
 use plan::{Calls, Composes, Crops, DetectTable, Detected, Detects, Runs, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
@@ -637,6 +637,7 @@ struct ReplayGate {
 impl MaskGate for ReplayGate {
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -647,7 +648,7 @@ impl MaskGate for ReplayGate {
         };
         // The product's answer first, then `mask_ready`'s, then every
         // count: a panic in either leaves the counts as they were.
-        let readiness = self.product.readiness(track, points, size);
+        let readiness = self.product.readiness(kind, track, points, size);
         let refused = nose_refused(garim_vision::mask_ready(track, points, size), readiness);
         bump(&self.counters.gate_calls, true);
         bump(&self.counters.gate_ready, readiness.ready);
@@ -1644,7 +1645,7 @@ where
         counters: Arc::clone(&recorders.counters),
         verdicts: Arc::clone(&recorders.verdicts),
         current: Arc::clone(&recorders.current),
-        product: MaskReady::dental(),
+        product: MaskReady::new(),
         signals: recorders.signals.clone(),
     };
     let wrapped = Stages {
@@ -3190,7 +3191,7 @@ mod tests {
             counters: Arc::clone(&recorders.counters),
             verdicts: Arc::clone(&recorders.verdicts),
             current: Arc::clone(&recorders.current),
-            product: MaskReady::dental(),
+            product: MaskReady::new(),
             signals: recorders.signals.clone(),
         };
         (detector, landmarker, gate)
@@ -3250,7 +3251,7 @@ mod tests {
             z: 0.0,
         };
         let size = FrameSize::new(10, 4).unwrap();
-        gate.readiness(track, &[origin; MESH_POINTS], size);
+        gate.readiness(MaskKind::Dental, track, &[origin; MESH_POINTS], size);
     }
 
     fn source_in(recorders: &Recorders, frame: u16, track: u32) -> Option<CropSource> {
@@ -3309,7 +3310,7 @@ mod tests {
         let recorders = test_recorders(8, 0);
         let (_, _, gate) = crop_stages(&recorders, Vec::new());
         recorders.current.store(0, Ordering::Relaxed);
-        let answer = gate.readiness(&track, &points, size);
+        let answer = gate.readiness(MaskKind::Dental, &track, &points, size);
         assert_eq!((answer.ready, answer.ready_to_start), (false, false));
         let counts = recorders.counters.snapshot();
         assert_eq!((counts.gate_calls, counts.gate_ready), (1, 0));

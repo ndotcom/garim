@@ -237,6 +237,9 @@ impl UserSettings {
                 mask_hold: self.style == CoverStyle::Mask,
                 background: self.background,
                 picture: if in_use { ready } else { None },
+                // No setting chooses the mask's shape yet: the product
+                // draws and tests the dental one.
+                mask_kind: garim_render::MaskKind::Dental,
             },
         }
     }
