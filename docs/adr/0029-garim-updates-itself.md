@@ -1099,6 +1099,50 @@ and NOT planned for 0.1.0: what macOS grants a bundle of another
 signer left at Garim's path (it needs such a bundle planted on the
 development Mac).
 
+### Amendment, 2026-12-14: what "it holds the running architecture" means, and how the unpacked bundle is read
+
+Entered by the coordinator from the UI lane's closed design of the
+checks on an unpacked bundle (slice G3, #733) and the macOS lane's
+change of the release checker (#730); wording to be reviewed by the
+maintainer.
+
+- **The architecture.** Section 7's "it holds the running architecture"
+  means: the bundle's main executable is a THIN Mach-O file for the
+  architecture this process was built for. A universal file is refused,
+  also one that holds exactly one slice: for a universal file the
+  kernel picks the best-graded slice of the family, not a named one, so
+  "holds a slice for this architecture" would not say which code runs.
+  The check reads the file's first bytes itself (the 64-bit
+  little-endian magic, the processor type, the file type "executable")
+  and also requires what the kernel requires of a main executable:
+  dynamic linking and position independence. It runs no `lipo`: on a
+  Mac without the developer tools that name is a stub that raises the
+  system's install dialog.
+- **The release side holds the same rule.** `check-bundle.sh`'s rule
+  `arch` refuses every Mach-O file that is not thin (#730), so that a
+  release the installed Garim would refuse does not pass the checker.
+- **The property list.** The keys the checks need from the bundle's
+  property list (its version and minimum system version among them)
+  are read by `/usr/bin/plutil` in the form the release scripts
+  already use (`-extract <key> xml1 -o -`, a five-line answer whose
+  shape is checked), because none of the crates this ADR names reads a
+  property list safely and a new dependency is not taken for a few keys.
+  A tool is run on a bundle whose signature and notarisation were
+  already checked (section 3 (b)), with a fixed path and fixed
+  arguments.
+- **One entry.** `platform::check_update_bundle_at(app, &UpdateExpected)`
+  is what the later slices call; nothing calls it yet.
+- **Where the bundle is unpacked.** The directory is `new/` under the
+  update's work directory (the amendment of 2026-12-12 says where that
+  is).
+
+New rehearsal rows: `plutil -extract … xml1` gives the same five-line
+answer on macOS 14 (not verified there); no tool the
+install path runs raises the developer-tools dialog on a Mac without
+them; `ditto` refuses or strips an archive entry whose path climbs out
+with `..`. The two macOS 14 rows need a machine that runs it; whether
+one exists is asked of the maintainer.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
