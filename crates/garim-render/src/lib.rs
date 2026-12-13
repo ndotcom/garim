@@ -36,5 +36,7 @@ pub use artwork::{Artwork, CoverArtwork};
 pub use composite::{MATTE_HEIGHT, MATTE_WIDTH};
 pub use frame_cover::FrameCover;
 pub use mask_geometry::{MaskShape, MaskTestPoints};
-pub use settings::{BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MosaicSize, RenderSettings};
+pub use settings::{
+    BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MaskKind, MosaicSize, RenderSettings,
+};
 pub use whole_frame::{CoverPicture, FittedPicture};

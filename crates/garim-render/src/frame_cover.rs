@@ -26,7 +26,7 @@ use crate::mask_draw::mask_colour;
 use crate::mosaic;
 use crate::placement::Slots;
 use crate::region_blur::RegionBlur;
-use crate::settings::{BackgroundEffect, RenderSettings};
+use crate::settings::{BackgroundEffect, MaskKind, RenderSettings};
 use masks::{MaskDrawing, Masks};
 
 /// A layout or index that `CoverPlan` and the size guard rule out; this
@@ -183,6 +183,9 @@ pub struct FrameCover {
     /// The health mask's shape and buffers; `None` until
     /// [`FrameCover::with_mask`] gives a shape.
     masks: Option<MaskDrawing>,
+    /// The settings' `mask_kind` when `masks` was given; while `masks` is
+    /// `Some` and the settings name another kind, every frame is refused.
+    mask_built_for: MaskKind,
     /// The background effect's buffers; `Some` when the cover was built
     /// with an effect. Taken out while covers are drawn over its composite
     /// and put back after, so a panic there leaves `None`, and every later
@@ -251,6 +254,7 @@ impl FrameCover {
             drew_live_for_a_stand: false,
             region_blur: RegionBlur::new(width, rows).ok_or(FATAL)?,
             masks: None,
+            mask_built_for: settings.mask_kind,
             background,
         })
     }
@@ -260,13 +264,32 @@ impl FrameCover {
     /// 2.25 MB at 1280x720 for the dental shape: 0.72 MB a slot, 0.82 MB
     /// the strip). `None`: every `Mask` region is blurred. `Err` (stage
     /// `Render`, `Fatal`) only when the strip's size for the cover's frame
-    /// size overflows.
+    /// size overflows. The shape is taken to be of the settings'
+    /// `mask_kind` at this call (see [`FrameCover::set_settings`]); the
+    /// product uses [`FrameCover::with_own_mask`], which cannot give
+    /// another, and this stays for tests and benches.
     pub fn with_mask(mut self, shape: Option<MaskShape>) -> Result<FrameCover, StageError> {
         self.masks = match shape {
             Some(shape) => Some(MaskDrawing::new(shape, self.size).ok_or(FATAL)?),
             None => None,
         };
+        self.mask_built_for = self.settings.mask_kind;
         Ok(self)
+    }
+
+    /// The health-mask shape this cover's own settings name
+    /// ([`MaskShape::of`] of `mask_kind`): built when `mask_hold` is on and
+    /// the style is [`CoverStyle::Mask`], none otherwise (every `Mask`
+    /// region then blurs, as when the shape cannot be built). The product's
+    /// only way to give a cover its mask, so the drawn shape cannot differ
+    /// from the settings' kind. `Err` as [`FrameCover::with_mask`].
+    pub fn with_own_mask(self) -> Result<FrameCover, StageError> {
+        let shape = if hold_switch(self.settings) {
+            MaskShape::of(self.settings.mask_kind)
+        } else {
+            None
+        };
+        self.with_mask(shape)
     }
 
     /// Replaces the settings; the next frame drawn uses them. A new colour
@@ -282,7 +305,11 @@ impl FrameCover {
     /// makes it refuse every frame (`Retry`) until a new cover is built:
     /// the effect's buffers are made only at construction, and the app
     /// rebuilds the cover on a change of effect, so this never draws the
-    /// camera picture without them. `picture` is not compared: a change of
+    /// camera picture without them. In the same way, a `mask_kind` other
+    /// than the one a built mask was given for makes the cover refuse every
+    /// frame (`Retry`) until the kind matches again or a new cover is built,
+    /// so a frame is never drawn with a shape its trust test did not read.
+    /// `picture` is not compared: a change of
     /// it alone keeps the kept frame and the picture the cover was built
     /// with, so a new picture needs a new cover (the caller builds one) for
     /// no stand to be made on a frame drawn with another picture.
@@ -332,6 +359,9 @@ impl FrameCover {
     fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<bool, StageError> {
         let frame = input.frame();
         if self.settings.background != BackgroundEffect::None && self.background.is_none() {
+            return Err(RETRY);
+        }
+        if self.masks.is_some() && self.settings.mask_kind != self.mask_built_for {
             return Err(RETRY);
         }
         let drawn = match input.policy() {
@@ -864,6 +894,7 @@ mod tests {
             mask_hold,
             background: crate::BackgroundEffect::None,
             picture: None,
+            mask_kind: crate::MaskKind::Dental,
         }
     }
 
@@ -1175,6 +1206,123 @@ mod tests {
             "the cover lost its masks after the error"
         );
         assert!(!slots_clear(&cover), "no mask drawn after the error");
+    }
+
+    fn one_pixel_artwork() -> CoverArtwork {
+        let picture = Arc::new(Artwork::new(1, vec![0; 4]).unwrap());
+        CoverArtwork {
+            mask: Arc::clone(&picture),
+            emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+            whole_frame: None,
+        }
+    }
+
+    /// The hold's settings with the mask shape `kind`.
+    fn hold_of(kind: crate::MaskKind) -> RenderSettings {
+        RenderSettings {
+            mask_kind: kind,
+            ..mask_hold()
+        }
+    }
+
+    /// A 160x90 cover of `settings` given its mask by `with_own_mask`.
+    fn own_mask_cover(settings: RenderSettings) -> FrameCover {
+        FrameCover::new(dental_size(), settings, one_pixel_artwork())
+            .unwrap()
+            .with_own_mask()
+            .unwrap()
+    }
+
+    /// A 160x90 cover of `settings` given `shape` by `with_mask`.
+    fn shape_cover(settings: RenderSettings, shape: Option<MaskShape>) -> FrameCover {
+        FrameCover::new(dental_size(), settings, one_pixel_artwork())
+            .unwrap()
+            .with_mask(shape)
+            .unwrap()
+    }
+
+    /// The pixels `cover` draws for the posed one-`Mask`-region plan over a
+    /// synthetic gradient.
+    fn drawn_masked(cover: &mut FrameCover) -> Vec<u8> {
+        use garim_core::test_support::{fixed_generation, run_cover};
+        let mut camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        for (k, byte) in camera.frame_mut().plane_mut().0.iter_mut().enumerate() {
+            *byte = (k % 251) as u8;
+        }
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let frame = camera.frame(fixed_generation(1), 0, time);
+        let mut out = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        run_cover(cover, frame, &masked_plan(frame, true), out.frame_mut()).unwrap();
+        out.frame_mut().plane_mut().0.to_vec()
+    }
+
+    /// Two covers whose settings differ only in the kind draw different
+    /// pixels for the same pose, each the pixels of its kind's shape.
+    #[test]
+    fn a_cover_draws_its_own_settings_kind() {
+        use crate::MaskKind::{Dental, ThreePanel};
+        let dental = drawn_masked(&mut own_mask_cover(hold_of(Dental)));
+        let three_panel = drawn_masked(&mut own_mask_cover(hold_of(ThreePanel)));
+        assert_ne!(dental, three_panel, "the kind changed nothing drawn");
+        let dental_shape = MaskShape::of(Dental);
+        let three_panel_shape = MaskShape::of(ThreePanel);
+        assert_eq!(
+            dental,
+            drawn_masked(&mut shape_cover(hold_of(Dental), dental_shape))
+        );
+        assert_eq!(
+            three_panel,
+            drawn_masked(&mut shape_cover(hold_of(ThreePanel), three_panel_shape))
+        );
+    }
+
+    /// Without the hold, or under another style, `with_own_mask` builds no
+    /// mask: a `Mask` region is drawn as by a cover given no shape.
+    #[test]
+    fn with_own_mask_builds_no_mask_without_the_hold_or_under_another_style() {
+        let no_hold = RenderSettings {
+            mask_hold: false,
+            ..mask_hold()
+        };
+        let other_style = RenderSettings {
+            style: CoverStyle::Mosaic,
+            ..mask_hold()
+        };
+        for settings in [no_hold, other_style] {
+            let mut own = own_mask_cover(settings);
+            assert!(own.masks.is_none(), "{settings:?}");
+            let mut none = shape_cover(settings, None);
+            assert_eq!(drawn_masked(&mut own), drawn_masked(&mut none));
+        }
+    }
+
+    /// A kind changed by `set_settings` under a built mask refuses every
+    /// frame with `Retry` (the caller sends the neutral frame) until the
+    /// kind matches the built mask again or a new cover is built.
+    #[test]
+    fn a_kind_changed_by_set_settings_is_refused_until_rebuilt() {
+        use crate::MaskKind::{Dental, ThreePanel};
+        use garim_core::test_support::{fixed_generation, run_cover};
+        let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        let mut out = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let frame = camera.frame(fixed_generation(1), 0, time);
+        let plan = masked_plan(frame, true);
+        let mut cover = own_mask_cover(hold_of(Dental));
+        cover.set_settings(hold_of(ThreePanel));
+        for _ in 0..2 {
+            assert_eq!(
+                run_cover(&mut cover, frame, &plan, out.frame_mut()),
+                Err(RETRY)
+            );
+        }
+        cover.set_settings(hold_of(Dental));
+        assert_eq!(run_cover(&mut cover, frame, &plan, out.frame_mut()), Ok(()));
+        let mut rebuilt = own_mask_cover(hold_of(ThreePanel));
+        assert_eq!(
+            run_cover(&mut rebuilt, frame, &plan, out.frame_mut()),
+            Ok(())
+        );
     }
 
     #[test]

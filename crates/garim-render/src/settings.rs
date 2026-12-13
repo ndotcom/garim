@@ -51,6 +51,22 @@ pub struct RenderSettings {
     /// settings so that asking for another picture is a change of settings,
     /// which the loop answers by building a cover with that picture.
     pub picture: Option<std::num::NonZeroU8>,
+    /// The mask's shape. Read by the trust test of the frame planned under
+    /// these settings and by the cover that draws that frame
+    /// ([`crate::FrameCover::with_own_mask`]), so the two use one shape.
+    pub mask_kind: MaskKind,
+}
+
+/// Which mask shape the health-mask style draws and its trust test reads
+/// (ADR-0025, amendment of 2026-12-13). [`crate::MaskShape::of`] is the one
+/// place a kind becomes a shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MaskKind {
+    /// The dental health mask ([`crate::MaskShape::dental`]); the default.
+    #[default]
+    Dental,
+    /// The three-panel folded mask ([`crate::MaskShape::three_panel`]).
+    ThreePanel,
 }
 
 /// 배경: 그대로, 흐림 or 이미지 (ADR-0028). With an effect, the camera
@@ -164,5 +180,15 @@ impl MosaicSize {
             MosaicSize::Medium => 8,
             MosaicSize::Coarse => 5,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_mask_kind_is_dental() {
+        assert_eq!(MaskKind::default(), MaskKind::Dental);
     }
 }

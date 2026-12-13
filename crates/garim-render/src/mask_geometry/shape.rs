@@ -15,7 +15,7 @@ use garim_core::{FacePose, FrameSize};
 
 use super::{Facing, HeadProxy, PosedBuffers, Snapped, pose_mask};
 use crate::mask_draw::MaskAsset;
-use crate::{dental_mask, three_panel_mask};
+use crate::{MaskKind, dental_mask, three_panel_mask};
 
 /// The most vertices a shape may have: the trust test's stack buffer.
 const GATE_VERTICES: usize = 4096;
@@ -98,6 +98,16 @@ impl MaskShape {
         MaskShape::new(three_panel_mask::asset()?, proxy)
     }
 
+    /// The shape of `kind`: [`MaskShape::dental`] or
+    /// [`MaskShape::three_panel`]. The one place a kind becomes a shape.
+    /// `None` exactly when that constructor gives `None`.
+    pub fn of(kind: MaskKind) -> Option<MaskShape> {
+        match kind {
+            MaskKind::Dental => MaskShape::dental(),
+            MaskKind::ThreePanel => MaskShape::three_panel(),
+        }
+    }
+
     /// Whether the mask placed by `pose` in a frame of `size` draws ALL four
     /// sub-samples of each pixel that holds one of `points` (the pixel by
     /// `f32::round`, ties away from zero): the drawing's own coverage, so
@@ -138,5 +148,29 @@ impl MaskShape {
             &mut opaque,
         );
         opaque.iter().all(|&o| o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vertices(shape: &MaskShape) -> usize {
+        shape.draw().mesh().positions.len()
+    }
+
+    /// Each kind gives its own module's mesh, and the two meshes differ.
+    #[test]
+    fn of_returns_each_kinds_shape() {
+        let dental = MaskShape::of(MaskKind::Dental).unwrap();
+        let three_panel = MaskShape::of(MaskKind::ThreePanel).unwrap();
+        let dental_asset = dental_mask::asset().unwrap();
+        let three_panel_asset = three_panel_mask::asset().unwrap();
+        assert_eq!(vertices(&dental), dental_asset.mesh().positions.len());
+        assert_eq!(
+            vertices(&three_panel),
+            three_panel_asset.mesh().positions.len()
+        );
+        assert_ne!(vertices(&dental), vertices(&three_panel));
     }
 }
