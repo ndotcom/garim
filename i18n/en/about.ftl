@@ -31,6 +31,13 @@ about-version = Version
 about-update-check = Check now
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-sentence = Pressing this asks GitHub once whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked.
+# The sentence while Garim also asks by itself (ADR-0029; macOS, the
+# setting on). It replaces the one above; keep it whole.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-update-sentence-automatic = Garim asks GitHub about once a day whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked. You can turn this off in Settings.
+# Information under the sentence when this copy does not check by itself.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-update-not-automatic = This copy of Garim does not check by itself.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = Checking for updates…
 # draft (ADR-0026): not yet confirmed by the maintainer

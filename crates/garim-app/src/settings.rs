@@ -43,6 +43,7 @@
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
 //! | `language` | `system`, `en`, `ko` |
+//! | `auto-update` | `on`, `off`; a missing key reads as `on`, any other value (another string, or not a string) as `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
@@ -58,11 +59,16 @@
 //! file lacks newer keys, as LinuxBroadcast's `#[serde(default)]` allows);
 //! a value of the wrong type or an unknown name gives the default and one
 //! warning naming the key, never the value (Ruffle: "Default values are used
-//! wherever an unknown or invalid value is found"). One name is an
-//! exception: `style = "whole-face"`, a cover style Garim does not have,
-//! reads as `mosaic`, with one warning naming the key (`read_style`). A
-//! file that is not TOML, not UTF-8, or longer than 64 KiB gives every
-//! default and one warning. A named pipe at the settings path would block
+//! wherever an unknown or invalid value is found"). Two keys are
+//! exceptions. `style = "whole-face"`, a cover style Garim does not have,
+//! reads as `mosaic`, with one warning naming the key (`read_style`). Any
+//! value of `auto-update` that is not `on` or `off` (another string, or not
+//! a string) reads as `off`, not as its default `on`, with one warning
+//! naming the key (`read_auto_update`), because an off-like hand edit must
+//! not let Garim connect. A file that is not TOML, not UTF-8, or longer
+//! than 64 KiB gives every default but `auto-update`, which reads as
+//! `off`, and one warning. A
+//! named pipe at the settings path would block
 //! `load`; that is not handled.
 //!
 //! Writing is atomic (cargo's `write_atomic`, Zed's `atomic_write`): the
@@ -151,6 +157,12 @@ pub struct UserSettings {
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,
+    /// 자동 업데이트: whether Garim asks about a newer version by itself.
+    /// Read and written on every system; shown and in effect on macOS only
+    /// (`platform::auto_update`). Not part of [`UserSettings::pipeline`].
+    /// A file without the key reads as on; a value that is not `on` or
+    /// `off` (any other string, or not a string) reads as off.
+    pub auto_update: AutoUpdate,
 }
 
 impl Default for UserSettings {
@@ -166,6 +178,7 @@ impl Default for UserSettings {
             background: BackgroundEffect::None,
             background_picture: BackgroundPicture::default(),
             language: LanguageChoice::default(),
+            auto_update: AutoUpdate::default(),
         }
     }
 }
@@ -244,6 +257,18 @@ pub enum FaceLost {
     AsIs,
 }
 
+/// The two choices of 자동 업데이트 (ADR-0029): whether Garim asks about a
+/// newer version by itself, about once a day. A press of the button in
+/// About asks under either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AutoUpdate {
+    /// 켜기, the default.
+    #[default]
+    On,
+    /// 끄기: nothing is asked without a press.
+    Off,
+}
+
 /// The six cover colours of ui-spec section 4, by name; their values are
 /// `design/tokens.json`'s `mask-*` tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,15 +320,25 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// The settings in the file at `path`. Never fails: see the module doc for
 /// what a missing, invalid or oversized file or value gives. Also removes,
-/// best effort, temp files other processes left beside it.
+/// best effort, temp files other processes left beside it. A file that
+/// exists but cannot be read as a table gives the defaults with
+/// [`AutoUpdate::Off`]: it may be the user's own off-like edit
+/// (`auto-update = off` without quotes is not TOML), which must not let
+/// Garim connect.
 pub fn load(path: &Path) -> UserSettings {
     remove_stale_temp_files(path);
     match read_table(path) {
         Ok(Some(table)) => settings_from(&table),
         Ok(None) => UserSettings::default(),
         Err(()) => {
-            tracing::warn!("the settings file could not be read; using the defaults");
-            UserSettings::default()
+            tracing::warn!(
+                "the settings file could not be read; using the defaults, \
+                 with the automatic update check off"
+            );
+            UserSettings {
+                auto_update: AutoUpdate::Off,
+                ..UserSettings::default()
+            }
         }
     }
 }
@@ -512,7 +547,31 @@ fn settings_from(table: &Table) -> UserSettings {
             language_name,
             defaults.language,
         ),
+        auto_update: read_auto_update(table, defaults.auto_update),
     }
+}
+
+/// 자동 업데이트 of `table`: `default` when the key is missing, and off,
+/// with one warning naming the key, when its value is not `on` or `off`.
+/// An unreadable value is off rather than the default because a hand-typed
+/// `false` or `no` must not let Garim connect.
+fn read_auto_update(table: &Table, default: AutoUpdate) -> AutoUpdate {
+    const KEY: &str = "auto-update";
+    let Some(value) = table.get(KEY) else {
+        return default;
+    };
+    let found = value.as_str().and_then(|text| {
+        ALL_AUTO_UPDATES
+            .into_iter()
+            .find(|it| auto_update_name(*it) == text)
+    });
+    found.unwrap_or_else(|| {
+        tracing::warn!(
+            key = KEY,
+            "a settings value was not recognised; the automatic update check is off"
+        );
+        AutoUpdate::Off
+    })
 }
 
 /// The cover style of `table`. A file that names [`WHOLE_FACE`] reads as the
@@ -583,6 +642,7 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
         ("background", background_name(settings.background)),
         ("background-picture", settings.background_picture.name()),
         ("language", language_name(settings.language)),
+        ("auto-update", auto_update_name(settings.auto_update)),
     ] {
         table.insert(key.to_owned(), Value::String(name.to_owned()));
     }
@@ -756,6 +816,15 @@ const fn language_name(language: LanguageChoice) -> &'static str {
         LanguageChoice::System => "system",
         LanguageChoice::En => "en",
         LanguageChoice::Ko => "ko",
+    }
+}
+
+const ALL_AUTO_UPDATES: [AutoUpdate; 2] = [AutoUpdate::On, AutoUpdate::Off];
+
+const fn auto_update_name(auto_update: AutoUpdate) -> &'static str {
+    match auto_update {
+        AutoUpdate::On => "on",
+        AutoUpdate::Off => "off",
     }
 }
 

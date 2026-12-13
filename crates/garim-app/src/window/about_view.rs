@@ -23,7 +23,8 @@
 //!   is live (not for the result a visit to About began with). Its
 //!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
 //!   view never asks for a check itself, and reports no press while a
-//!   check runs.
+//!   check runs. Its sentence says who asks ([`UpdateNote`]), as plain
+//!   text: no icon, badge or warning colour.
 
 use egui::accesskit::{Live, Role};
 use egui::{
@@ -59,6 +60,8 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     VERSION_ID,
     UPDATE_CHECK_ID,
     UPDATE_SENTENCE_ID,
+    UPDATE_SENTENCE_AUTOMATIC_ID,
+    UPDATE_NOT_AUTOMATIC_ID,
     UPDATE_CHECKING_ID,
     UPDATE_LATEST_ID,
     crate::i18n::UPDATE_NEWER_ID,
@@ -71,6 +74,8 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
 
 const UPDATE_CHECK_ID: &str = "about-update-check";
 const UPDATE_SENTENCE_ID: &str = "about-update-sentence";
+const UPDATE_SENTENCE_AUTOMATIC_ID: &str = "about-update-sentence-automatic";
+const UPDATE_NOT_AUTOMATIC_ID: &str = "about-update-not-automatic";
 const UPDATE_CHECKING_ID: &str = "about-update-checking";
 const UPDATE_LATEST_ID: &str = "about-update-latest";
 const UPDATE_FAILED_ID: &str = "about-update-failed";
@@ -119,6 +124,25 @@ pub(crate) struct ResultShown {
     /// Whether the result line's node is live: false for the result the
     /// visit to About began with, true for any other.
     pub(crate) live: bool,
+    /// What the sentence under the button says about who asks.
+    pub(crate) note: UpdateNote,
+}
+
+/// What About says about who asks for a check (ADR-0029): information, no
+/// reason, no warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateNote {
+    /// Only a press asks (not macOS, or the setting off): the sentence of
+    /// the press.
+    Pressed,
+    /// Garim also asks by itself, about once a day (macOS, the setting on,
+    /// the check at start passed or not yet finished): the automatic
+    /// sentence.
+    Automatic,
+    /// The setting is on but this copy does not check by itself (macOS,
+    /// the check at start said no): the sentence of the press, and under
+    /// it the line that says so.
+    NotByItself,
 }
 
 /// The releases page as shown, without its scheme. What is opened is
@@ -252,7 +276,9 @@ fn licences_row(ui: &mut Ui, strings: &Strings) {
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also
-/// the button's description), the result line ([`result_line`]), and with
+/// the button's description; which sentence, `shown.note` says), for
+/// [`UpdateNote::NotByItself`] a plain line under the sentence drawn as it
+/// is, the result line ([`result_line`]), and with
 /// a newer version the releases page's row (a link on macOS and Windows,
 /// plain text on Linux).
 /// The button is brought into view with its sentence when the keyboard
@@ -266,10 +292,11 @@ fn update_rows(
 ) -> Option<AboutAction> {
     let look = &shown.look;
     let enabled = *look != UpdateLook::Checking;
-    let (name, sentence) = (
-        strings.label(UPDATE_CHECK_ID),
-        strings.label(UPDATE_SENTENCE_ID),
-    );
+    let sentence_id = match shown.note {
+        UpdateNote::Pressed | UpdateNote::NotByItself => UPDATE_SENTENCE_ID,
+        UpdateNote::Automatic => UPDATE_SENTENCE_AUTOMATIC_ID,
+    };
+    let (name, sentence) = (strings.label(UPDATE_CHECK_ID), strings.label(sentence_id));
     let mut button = None;
     // As tall as the button, so the name is centred on its line as the
     // version and the button are.
@@ -282,6 +309,13 @@ fn update_rows(
         ui.set_width(ui.available_width());
         text(ui, &sentence, &tokens::T3_REGULAR, true);
     });
+    if shown.note == UpdateNote::NotByItself {
+        // Drawn exactly as the sentence: information, not a warning.
+        padded(ui, ROW, |ui| {
+            let line = strings.label(UPDATE_NOT_AUTOMATIC_ID);
+            text(ui, &line, &tokens::T3_REGULAR, true);
+        });
+    }
     let mut asked = None;
     if let Some((response, from_keyboard)) = button {
         if from_keyboard {

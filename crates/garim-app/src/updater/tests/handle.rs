@@ -14,8 +14,8 @@ use ureq::http::Uri;
 use super::fixtures::{GOOD, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
 use crate::updater::manifest::{ReadError, read};
 use crate::updater::{
-    FailureKind, Get, KEYS, QUIET_LOG_TARGETS, Reply, Trigger, UpdateHandle, UpdateState, Version,
-    may_check, product_keys,
+    Asked, Automatic, FailureKind, Get, KEYS, QUIET_LOG_TARGETS, Reply, SelfOff, SelfVerdict, Team,
+    Trigger, UpdateHandle, UpdateState, Version, may_check, product_keys,
 };
 
 /// Replies with `body` as a 200, after `gate` lets it go when there is one.
@@ -67,6 +67,7 @@ fn handle_with(
     let made = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&made);
     let handle = UpdateHandle::with(
+        true,
         keys,
         "0.1.0",
         Box::new(move || {
@@ -101,6 +102,7 @@ fn snapshots_on_wake(handle: &UpdateHandle) -> Receiver<(UpdateState, u64)> {
 /// A handle whose checks answer `body` at once, on a thread of their own.
 fn answering(body: &'static [u8], running: &str) -> UpdateHandle {
     UpdateHandle::with(
+        true,
         keys(),
         running,
         Box::new(move || Box::new(Answer { body, gate: None })),
@@ -112,6 +114,7 @@ fn answering(body: &'static [u8], running: &str) -> UpdateHandle {
 fn the_finished_count_starts_at_zero() {
     assert_eq!(answering(GOOD, "0.1.0").snapshot(), (UpdateState::Idle, 0));
     let none = UpdateHandle::with(
+        true,
         Vec::new(),
         "0.1.0",
         Box::new(|| Box::new(Panics)),
@@ -140,7 +143,7 @@ fn a_check_that_ends_counts_once() {
     ] {
         let handle = answering(body, running);
         let woken = snapshots_on_wake(&handle);
-        handle.check(Trigger::Press);
+        handle.check(Trigger::Press, true);
         assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
         assert_eq!(woken.recv().unwrap(), (ended.clone(), 1));
         assert_eq!(handle.snapshot(), (ended, 1));
@@ -151,11 +154,11 @@ fn a_check_that_ends_counts_once() {
 fn a_spawn_that_fails_counts() {
     let (handle, _) = handle_with(keys(), || Box::new(Panics), cannot_spawn);
     let woken = snapshots_on_wake(&handle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
     let failed = UpdateState::Failed(FailureKind::Spawn);
     assert_eq!(woken.recv().unwrap(), (failed.clone(), 1));
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 1));
     assert_eq!(woken.recv().unwrap(), (failed, 2));
 }
@@ -175,9 +178,9 @@ fn a_press_during_a_check_does_not_count_twice() {
         spawn_thread,
     );
     let woken = snapshots_on_wake(&handle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(handle.snapshot(), (UpdateState::Checking, 0));
     release.send(()).unwrap();
     let (state, finished) = woken.recv().unwrap();
@@ -201,7 +204,7 @@ fn checking_does_not_count() {
         spawn_thread,
     );
     let woken = snapshots_on_wake(&handle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
     assert_eq!(handle.snapshot(), (UpdateState::Checking, 0));
     release.send(()).unwrap();
@@ -276,16 +279,222 @@ fn the_state_and_the_count_change_together() {
     let woken = snapshots_on_wake(&handle);
     let reader = spin_on(handle.clone(), CHECKS);
     for check in 0..CHECKS {
-        handle.check(Trigger::Press);
+        handle.check(Trigger::Press, true);
         assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, check));
         assert_eq!(woken.recv().unwrap(), (ended_by(check + 1), check + 1));
     }
     reader.join().unwrap();
 }
 
+/// Every combination of the three conditions, with the gate's answer for
+/// the schedule: all three must hold.
+fn every_automatic() -> Vec<(Automatic, bool)> {
+    let mut all = Vec::new();
+    for offered in [false, true] {
+        for setting_on in [false, true] {
+            for passed in [false, true] {
+                let automatic = Automatic {
+                    offered,
+                    setting_on,
+                    passed,
+                };
+                all.push((automatic, offered && setting_on && passed));
+            }
+        }
+    }
+    all
+}
+
 #[test]
-fn only_a_press_may_check() {
-    assert!(may_check(Trigger::Press));
+fn a_press_may_always_check() {
+    let all = every_automatic();
+    assert_eq!(all.len(), 8);
+    for (automatic, _) in all {
+        assert!(may_check(Trigger::Press, automatic), "{automatic:?}");
+    }
+    assert!(Trigger::Press.is_press());
+    assert!(!Trigger::Schedule.is_press());
+}
+
+#[test]
+fn the_schedule_may_check_only_when_offered_on_and_passed() {
+    let all = every_automatic();
+    assert_eq!(all.iter().filter(|(_, may)| *may).count(), 1);
+    for (automatic, may) in all {
+        assert_eq!(
+            may_check(Trigger::Schedule, automatic),
+            may,
+            "{automatic:?}"
+        );
+    }
+}
+
+/// Records the address of every request and answers `GOOD` at once.
+struct Recorder {
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Get for Recorder {
+    fn get(&mut self, uri: &Uri, _remaining: Duration) -> Result<Reply, FailureKind> {
+        self.asked.lock().unwrap().push(uri.to_string());
+        Ok(Reply {
+            status: 200,
+            location: None,
+            body: GOOD.to_vec(),
+        })
+    }
+}
+
+/// A handle that is `offered` the automatic check, whose requests are
+/// recorded, the record and the count of checks made.
+fn recorded(offered: bool) -> (UpdateHandle, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&asked);
+    let made = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&made);
+    let handle = UpdateHandle::with(
+        offered,
+        keys(),
+        "0.1.0",
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::new(Recorder {
+                asked: Arc::clone(&record),
+            })
+        }),
+        spawn_thread,
+    );
+    (handle, asked, made)
+}
+
+/// The verdict that permits the automatic check. The holder is set here,
+/// in the updater's tests, where the guard on its setter does not look.
+fn passed() -> SelfVerdict {
+    SelfVerdict::Passed {
+        team: Team::parse("ABCDE12345").unwrap(),
+    }
+}
+
+/// Asks, waits for the check to end, and gives the record.
+fn record_of(trigger: Trigger) -> Vec<String> {
+    let (handle, asked, _) = recorded(true);
+    handle.self_check().set(passed());
+    let woken = snapshots_on_wake(&handle);
+    assert_eq!(handle.check(trigger, true), Asked::Started);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    assert_eq!(woken.recv().unwrap().1, 1);
+    asked.lock().unwrap().clone()
+}
+
+#[test]
+fn a_scheduled_check_sends_the_same_request_as_a_press() {
+    let pressed = record_of(Trigger::Press);
+    assert_eq!(pressed.len(), 1, "{pressed:?}");
+    assert_eq!(record_of(Trigger::Schedule), pressed);
+}
+
+/// A scheduled ask on `handle` with `setting_on` is refused: nothing is
+/// asked, the state and the count stay, and no wake comes.
+fn refused_and_silent(handle: &UpdateHandle, made: &AtomicUsize, setting_on: bool) {
+    let woken = snapshots_on_wake(handle);
+    assert_eq!(handle.check(Trigger::Schedule, setting_on), Asked::Refused);
+    assert_eq!(made.load(Ordering::SeqCst), 0);
+    assert_eq!(handle.snapshot(), (UpdateState::Idle, 0));
+    assert!(woken.try_recv().is_err());
+}
+
+#[test]
+fn a_scheduled_ask_with_the_setting_off_is_refused_and_sends_nothing() {
+    let (handle, asked, made) = recorded(true);
+    handle.self_check().set(passed());
+    refused_and_silent(&handle, &made, false);
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_scheduled_ask_where_not_offered_is_refused_and_sends_nothing() {
+    let (handle, asked, made) = recorded(false);
+    handle.self_check().set(passed());
+    refused_and_silent(&handle, &made, true);
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_scheduled_ask_while_the_verdict_is_pending_is_refused_and_sends_nothing() {
+    let (handle, asked, made) = recorded(true);
+    assert_eq!(handle.self_check().verdict(), SelfVerdict::Pending);
+    refused_and_silent(&handle, &made, true);
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_scheduled_ask_with_each_off_verdict_is_refused_and_sends_nothing() {
+    for off in [
+        SelfOff::NoTeamEntry,
+        SelfOff::BadTeamEntry,
+        SelfOff::RequirementText,
+        SelfOff::RunningCode(-67050),
+        SelfOff::NotABundle,
+        SelfOff::Bundle(-67062),
+        SelfOff::Panicked,
+        SelfOff::Spawn,
+    ] {
+        let (handle, asked, made) = recorded(true);
+        handle.self_check().set(SelfVerdict::Off(off));
+        refused_and_silent(&handle, &made, true);
+        assert!(asked.lock().unwrap().is_empty(), "{off:?}");
+    }
+}
+
+#[test]
+fn an_ask_during_a_check_is_in_flight() {
+    let (release, gate) = channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let (handle, made) = handle_with(
+        keys(),
+        move || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: Some(Arc::clone(&gate)),
+            })
+        },
+        spawn_thread,
+    );
+    handle.self_check().set(passed());
+    let woken = snapshots_on_wake(&handle);
+    assert_eq!(handle.check(Trigger::Press, true), Asked::Started);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    assert_eq!(handle.check(Trigger::Press, false), Asked::InFlight);
+    assert_eq!(handle.check(Trigger::Schedule, true), Asked::InFlight);
+    release.send(()).unwrap();
+    assert_eq!(woken.recv().unwrap().1, 1);
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_ask_on_an_unavailable_handle_says_so() {
+    let (handle, made) = handle_with(Vec::new(), || Box::new(Panics), spawn_thread);
+    handle.self_check().set(passed());
+    assert_eq!(handle.check(Trigger::Press, true), Asked::Unavailable);
+    assert_eq!(handle.check(Trigger::Schedule, true), Asked::Unavailable);
+    assert_eq!(handle.snapshot(), (UpdateState::Unavailable, 0));
+    assert_eq!(made.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_spawn_that_fails_is_started_and_ends_failed() {
+    let (handle, made) = handle_with(keys(), || Box::new(Panics), cannot_spawn);
+    handle.self_check().set(passed());
+    let woken = snapshots_on_wake(&handle);
+    for (trigger, finished) in [(Trigger::Press, 1), (Trigger::Schedule, 2)] {
+        assert_eq!(handle.check(trigger, true), Asked::Started);
+        assert_eq!(woken.recv().unwrap().0, UpdateState::Checking);
+        assert_eq!(
+            woken.recv().unwrap(),
+            (UpdateState::Failed(FailureKind::Spawn), finished)
+        );
+    }
+    assert_eq!(made.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -302,7 +511,7 @@ fn with_no_keys_the_state_is_unavailable_and_nothing_is_asked() {
     );
     let woken = states_on_wake(&handle);
     assert_eq!(handle.state(), UpdateState::Unavailable);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(handle.state(), UpdateState::Unavailable);
     assert_eq!(made.load(Ordering::SeqCst), 0);
     assert!(woken.try_recv().is_err());
@@ -322,7 +531,7 @@ fn the_wake_is_called_once_per_change_with_no_lock_held() {
     );
     let woken = states_on_wake(&handle);
     assert_eq!(handle.state(), UpdateState::Idle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
     let newer = UpdateState::Newer {
         version: Version::parse("0.1.1").unwrap(),
@@ -350,9 +559,9 @@ fn a_second_check_while_one_is_in_flight_does_nothing() {
         spawn_thread,
     );
     let woken = states_on_wake(&handle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     release.send(()).unwrap();
     assert!(matches!(woken.recv().unwrap(), UpdateState::Newer { .. }));
     assert_eq!(made.load(Ordering::SeqCst), 1);
@@ -363,7 +572,7 @@ fn a_second_check_while_one_is_in_flight_does_nothing() {
 fn a_panic_in_the_check_becomes_failed_panicked() {
     let (handle, _) = handle_with(keys(), || Box::new(Panics), spawn_thread);
     let woken = states_on_wake(&handle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
     assert_eq!(
         woken.recv().unwrap(),
@@ -384,7 +593,7 @@ fn a_thread_that_cannot_start_is_a_failure_not_a_stuck_check() {
         cannot_spawn,
     );
     let woken = states_on_wake(&handle);
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
     assert_eq!(
         woken.recv().unwrap(),
@@ -392,7 +601,7 @@ fn a_thread_that_cannot_start_is_a_failure_not_a_stuck_check() {
     );
     assert_eq!(made.load(Ordering::SeqCst), 0);
     // Not stuck: the next press starts a check again.
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
 }
 
@@ -410,7 +619,7 @@ fn a_failed_check_may_be_asked_again() {
     );
     let woken = states_on_wake(&handle);
     for _ in 0..2 {
-        handle.check(Trigger::Press);
+        handle.check(Trigger::Press, true);
         assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
         assert_eq!(
             woken.recv().unwrap(),
@@ -480,12 +689,14 @@ fn the_products_keys_refuse_what_the_test_key_signed() {
 /// handle cannot connect at all: its client and its thread start panic.
 #[test]
 fn the_products_handle_starts_idle() {
-    assert_eq!(UpdateHandle::new().state(), UpdateState::Idle);
+    for offered in [false, true] {
+        assert_eq!(UpdateHandle::new(offered).state(), UpdateState::Idle);
+    }
 }
 
 #[test]
 fn a_press_on_the_products_handle_in_a_test_panics() {
-    let pressed = std::panic::catch_unwind(|| UpdateHandle::new().check(Trigger::Press));
+    let pressed = std::panic::catch_unwind(|| UpdateHandle::new(false).check(Trigger::Press, true));
     let payload = pressed.expect_err("a press on the product's handle went on");
     assert_eq!(
         payload.downcast_ref::<&str>(),
@@ -494,9 +705,8 @@ fn a_press_on_the_products_handle_in_a_test_panics() {
 }
 
 /// Whether `text` names `UpdateHandle` anywhere, comments and strings
-/// included: read by lines, CRLF as LF.
-/// `UpdateSeam::of` is named too: `UpdateSeam::of(Default::default())`
-/// builds the product's handle without naming it.
+/// included, and whether it names `UpdateSeam::of`, which puts a handle in
+/// a window: read by lines, CRLF as LF.
 fn names_update_handle(text: &str) -> bool {
     text.replace("\r\n", "\n")
         .lines()
@@ -538,7 +748,7 @@ fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
 fn nothing_outside_the_crates_unit_tests_builds_the_products_handle() {
     assert!(names_update_handle("a\r\nlet h = UpdateHandle::new();\r\n"));
     assert!(names_update_handle("// UpdateHandle\n"));
-    assert!(names_update_handle("UpdateSeam::of(Default::default())\n"));
+    assert!(names_update_handle("UpdateSeam::of(handle)\n"));
     assert!(!names_update_handle(
         "UpdateSeam::unavailable()\nUpdateSeam::answering(Idle)\n"
     ));
@@ -562,7 +772,7 @@ fn nothing_outside_the_crates_unit_tests_builds_the_products_handle() {
         !tests.is_empty(),
         "main.rs's test module was not found: the split looks for a line that is exactly #[cfg(test)]"
     );
-    assert_eq!(product.matches("UpdateHandle::new()").count(), 1);
+    assert_eq!(product.matches("UpdateHandle::new(").count(), 1);
     assert!(!names_update_handle(&tests), "main.rs's tests");
 }
 
@@ -668,7 +878,7 @@ fn a_wake_that_panics_stops_neither_the_check_nor_the_next_press() {
         panic!("a wake that panics");
     }));
     for _ in 0..2 {
-        handle.check(Trigger::Press);
+        handle.check(Trigger::Press, true);
         assert_eq!(woken.recv().unwrap(), UpdateState::Checking);
         assert!(matches!(woken.recv().unwrap(), UpdateState::Newer { .. }));
     }
@@ -702,7 +912,7 @@ fn a_wake_may_read_the_state_and_replace_itself() {
             }));
         }
     }));
-    handle.check(Trigger::Press);
+    handle.check(Trigger::Press, true);
     assert_eq!(first.recv().unwrap(), UpdateState::Checking);
     assert!(matches!(second.recv().unwrap(), UpdateState::Newer { .. }));
     assert!(first.try_recv().is_err());

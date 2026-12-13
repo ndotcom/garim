@@ -876,7 +876,7 @@ that is about to be signed is started once and seen to process a frame.
   refuses a quarantined download (the research note, parts A, C and D,
   summed up in E).
 
-**Nine points of the app side, settled on 2026-12-12** (found by the UI
+**Ten points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
 
 - Section 7 lists "writable by the user" as a condition, and About tells
@@ -994,6 +994,22 @@ lane's fact check of its plan against this ADR; the coordinator's own):
   checked arithmetic and "never due" is a state of its own: with
   saturating arithmetic a check would have come due on every pass once
   the values reached the type's limit.
+- The automatic check as built (the UI lane's slice F2, 2026-12-13):
+  one in-memory schedule lives for the run on macOS; it is asked only
+  while the setting is on, the system is macOS and the check at start
+  has passed. Time spent with the setting off counts: an overdue check
+  runs soon after it is turned on, and the toggle never adds a check
+  inside an interval (Sparkle `SPUUpdater.m` l.505-512, 555-586,
+  985-1032; WinSparkle `updatechecker.cpp` l.307-331; Firefox's timer
+  manager: as the UI lane read them). A check that finishes while the
+  day's check is due takes it; a press earlier in the day does not move
+  the schedule (Firefox's timer ignores a check from About), so a day
+  can have one small request more: a stated limit. Nothing is stored,
+  so every start asks once, 30 seconds in. A failed scheduled check
+  waits for the next day. The rule sentences (invariant 3;
+  `privacy-invariants.md`) say the check only; the maintainer accepted
+  them on 2026-12-13 ("오케이"); the download and the install are added
+  to them, and shown again, with the install.
 - A compiled-in ceiling of 256 MiB on the signed size of the update
   file; above it Garim tells only. No full precedent: TUF clients
   compile in maxima for metadata only and bound a target by its signed

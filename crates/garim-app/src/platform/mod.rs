@@ -109,6 +109,15 @@ pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos)
 }
 
+/// Whether, on `system`, Garim offers to check for a newer version by
+/// itself (ADR-0029): the setting 자동 업데이트 is shown and the schedule
+/// runs. macOS: yes, the one system whose signature the check at start
+/// verifies. Windows and Linux: no; there only a press of the button in
+/// About asks. The window and `main` pass the answer on as a value.
+pub const fn auto_update(system: System) -> bool {
+    matches!(system, System::Macos)
+}
+
 /// How long a shown window may go without a drawn pass before the keeper
 /// takes it for gone, while its interface thread makes no pass at all (or
 /// only passes that draw nothing, a second or more apart), where the
@@ -1167,6 +1176,17 @@ mod tests {
             (System::Linux, false),
         ] {
             assert_eq!(reader_demand(system), on, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn only_macos_offers_the_automatic_update_check() {
+        for (system, on) in [
+            (System::Macos, true),
+            (System::Windows, false),
+            (System::Linux, false),
+        ] {
+            assert_eq!(auto_update(system), on, "{system:?}");
         }
     }
 

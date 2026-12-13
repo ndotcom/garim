@@ -1270,7 +1270,8 @@ mod tests {
 
     /// The Settings list's Korean is ui-spec 7's or the maintainer's
     /// accepted text (2026-12-02; the two notes, 2026-12-09; 가릴 화면 and
-    /// its two choices are ui-spec 7's own words), character
+    /// its two choices are ui-spec 7's own words; 자동 업데이트 and its two
+    /// choices, the coordinator's words of 2026-12-13), character
     /// for character, with no draft mark; every English line of it is a
     /// draft.
     #[test]
@@ -1308,6 +1309,9 @@ mod tests {
             ("settings-margin-snug", "딱 맞게"),
             ("settings-margin-very-generous", "아주 넉넉하게"),
             ("settings-about", "가림 정보"),
+            ("settings-auto-update", "자동 업데이트"),
+            ("settings-auto-update-on", "켜기"),
+            ("settings-auto-update-off", "끄기"),
         ] {
             assert_eq!(korean.label(id), text, "{id}");
             assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
@@ -1327,11 +1331,13 @@ mod tests {
     }
 
     /// The Korean About messages that are not the maintainer's own text:
-    /// the update check's (ADR-0026's draft wording) and the licences
-    /// row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 9] = [
+    /// the update check's (ADR-0026's and ADR-0029's draft wording) and the
+    /// licences row's name and sentence.
+    const KO_ABOUT_DRAFTS: [&str; 11] = [
         "about-update-check",
         "about-update-sentence",
+        "about-update-sentence-automatic",
+        "about-update-not-automatic",
         "about-update-checking",
         "about-update-latest",
         UPDATE_NEWER_ID,

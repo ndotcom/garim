@@ -22,6 +22,10 @@ about-version = 버전
 about-update-check = 지금 확인
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-sentence = 누르면 GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-update-sentence-automatic = 가림은 하루에 한 번쯤 GitHub에 새 버전이 있는지 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요. 설정에서 끌 수 있어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-update-not-automatic = 이 가림은 스스로 확인하지 않아요.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = 새 버전을 확인하고 있어요…
 # draft (ADR-0026): not yet confirmed by the maintainer

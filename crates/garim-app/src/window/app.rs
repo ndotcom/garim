@@ -124,17 +124,20 @@ use crate::platform::{
     self, Address, Frontmost, Launch, LockWatch, NoTray, ReopenHook, RestartMarker, SettingsLayout,
     Settled, System, TrayLabels,
 };
-use crate::settings::{self, FaceLost, UserSettings};
+use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
-use crate::updater::{Trigger, UpdateHandle, UpdateState};
+use crate::updater::schedule::{CheckSchedule, Gaps};
+use crate::updater::{Asked, SelfVerdict, Trigger, UpdateHandle, UpdateState};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, Restart,
     RestartFacts, SetupStep, window_view,
 };
-use crate::window::about_view::{self, AboutAction, ResultShown, UpdateLook, about_view};
+use crate::window::about_view::{
+    self, AboutAction, ResultShown, UpdateLook, UpdateNote, about_view,
+};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
@@ -511,16 +514,21 @@ impl RestartSeam {
 
 /// The update check as About reads and asks it (ADR-0026). A seam, as
 /// [`CameraAccess`] is, so the window's tests script the check. Every call
-/// returns at once. The window asks for a check from one place only, where
-/// a press of About's 지금 확인 is handled; nothing else (a pass, the
-/// focus, the wake, a timer, the start) asks.
+/// returns at once. The window asks for a check from two places only:
+/// where a press of About's 지금 확인 is handled, and the schedule's logic
+/// pass (`App::pass_schedule`, ADR-0029); nothing else (a drawn pass, the
+/// focus, the wake, the start) asks.
 pub struct UpdateSeam {
     /// The check's state now and how many checks have ended in this run
     /// (only a final answer counts; `Checking` does not), read together in
     /// one call: a short lock and a clone, once per drawn pass of About.
     pub(crate) snapshot: Box<dyn Fn() -> (UpdateState, u64)>,
-    /// Asks for one check with the trigger given.
-    pub(crate) ask_update: Box<dyn Fn(Trigger)>,
+    /// Asks for one check with the trigger given and the user's setting
+    /// 자동 업데이트 as it stands, and says what became of the ask.
+    pub(crate) ask_update: Box<dyn Fn(Trigger, bool) -> Asked>,
+    /// The check at start's verdict as it stands: the holder the handle's
+    /// gate reads.
+    pub(crate) verdict: Box<dyn Fn() -> SelfVerdict>,
     /// Gives the hook to call after a change of the state; the window's
     /// only asks for a pass.
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
@@ -529,25 +537,30 @@ pub struct UpdateSeam {
 impl UpdateSeam {
     /// No update check: for examples and tests, and what a key that does
     /// not decode gives. Always [`UpdateState::Unavailable`] with no check
-    /// ended, so About draws no row; asking and a wake do nothing. Never
-    /// fails.
+    /// ended, so About draws no row; an ask answers
+    /// [`Asked::Unavailable`], the verdict is pending, and a wake does
+    /// nothing. Never fails.
     pub fn unavailable() -> UpdateSeam {
         UpdateSeam {
             snapshot: Box::new(|| (UpdateState::Unavailable, 0)),
-            ask_update: Box::new(drop),
+            ask_update: Box::new(|_, _| Asked::Unavailable),
+            verdict: Box::new(SelfVerdict::default),
             set_wake: Box::new(drop),
         }
     }
 
     /// Over the product's handle: reads its snapshot
     /// ([`UpdateHandle::snapshot`]), forwards an ask to
-    /// [`UpdateHandle::check`] (which refuses while a check runs or when no
-    /// key decoded) and gives it the wake. Opens nothing itself. Never fails.
+    /// [`UpdateHandle::check`] (whose gate refuses what may not start, and
+    /// which refuses while a check runs or when no key decoded), reads the
+    /// verdict from the handle's own holder ([`UpdateHandle::self_check`])
+    /// and gives it the wake. Opens nothing itself. Never fails.
     pub fn of(handle: UpdateHandle) -> UpdateSeam {
-        let (asker, waker) = (handle.clone(), handle.clone());
+        let (asker, waker, holder) = (handle.clone(), handle.clone(), handle.self_check());
         UpdateSeam {
             snapshot: Box::new(move || handle.snapshot()),
-            ask_update: Box::new(move |trigger| asker.check(trigger)),
+            ask_update: Box::new(move |trigger, setting_on| asker.check(trigger, setting_on)),
+            verdict: Box::new(move || holder.verdict()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
         }
     }
@@ -555,8 +568,10 @@ impl UpdateSeam {
     /// For the examples, which show each look of the row without a key or
     /// a network: `Idle` (or `Checking` when `answer` is `Checking`) until
     /// asked, then `answer` at once, with the wake called; each ask counts
-    /// as a check that ended unless `answer` is `Checking`. Opens nothing
-    /// and asks nothing by itself. Never fails.
+    /// as a check that ended unless `answer` is `Checking`. Only a press is
+    /// answered: an ask of the schedule is refused and changes nothing, so
+    /// no window over this seam ever checks by itself; the verdict is
+    /// pending. Opens nothing and asks nothing by itself. Never fails.
     pub fn answering(answer: UpdateState) -> UpdateSeam {
         UpdateSeam::scripted(answer)
     }
@@ -591,7 +606,11 @@ impl UpdateSeam {
         let ends = u64::from(answer != UpdateState::Checking);
         UpdateSeam {
             snapshot: Box::new(move || shown.borrow().clone()),
-            ask_update: Box::new(move |_| {
+            ask_update: Box::new(move |trigger, _| {
+                // These seams never check by themselves: only a press.
+                if !trigger.is_press() {
+                    return Asked::Refused;
+                }
                 {
                     let mut now = now.borrow_mut();
                     now.0 = answer.clone();
@@ -601,7 +620,9 @@ impl UpdateSeam {
                 if let Some(wake) = wake {
                     wake();
                 }
+                Asked::Started
             }),
+            verdict: Box::new(SelfVerdict::default),
             set_wake: Box::new(move |wake| *given.borrow_mut() = Some(wake)),
         }
     }
@@ -731,10 +752,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
-            app.updates = parts.updates;
-            // The check's state is read on every drawn pass of About: its
-            // wake only asks for one.
-            (app.updates.set_wake)(Arc::from(waker(&cc.egui_ctx)));
+            // The check's state is read on every drawn pass of About and
+            // every logic pass: its wake only asks for one.
+            app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
@@ -1427,6 +1447,18 @@ struct App {
     /// line's node carries it, so the same result after another press is a
     /// new node, which screen readers announce again.
     update_presses: u64,
+    /// When the automatic update check is due (ADR-0029, section 6): one
+    /// for the run, made by [`App::take_updates`] only where the system
+    /// offers the check and the seam can check at all; `None` elsewhere.
+    schedule: Option<CheckSchedule>,
+    /// Both clocks as the last logic pass read them; `None` before the
+    /// first.
+    clocks: Option<(Instant, SystemTime)>,
+    /// The seam's count of checks ended as the last logic pass read it.
+    finished_seen: u64,
+    /// Where in its window the next check falls, drawn afresh each time a
+    /// check is taken ([`day_fraction`]; the tests give their own).
+    fraction: Box<dyn FnMut() -> f64>,
     /// [`Parts::restart`]; [`RestartSeam::never`] until [`run`] gives the
     /// parts'.
     restart_seam: RestartSeam,
@@ -1598,6 +1630,10 @@ impl App {
             updates: UpdateSeam::unavailable(),
             update_at_entry: None,
             update_presses: 0,
+            schedule: None,
+            clocks: None,
+            finished_seen: 0,
+            fraction: Box::new(day_fraction),
             restart_seam: RestartSeam::never(),
             attempt: Attempt::None,
             launch_deadline: None,
@@ -1624,6 +1660,68 @@ impl App {
             woken.store(true, Ordering::SeqCst);
             repaint();
         }));
+    }
+
+    /// Installs `updates`, gives it `wake`, and makes the run's one
+    /// schedule: only where the system offers the automatic check and the
+    /// seam's first state is not [`UpdateState::Unavailable`] (a seam
+    /// without keys never leaves that state, so nothing would ever be
+    /// asked). The checks already ended are counted as seen.
+    fn take_updates(&mut self, updates: UpdateSeam, wake: Wake) {
+        (updates.set_wake)(wake);
+        let (state, finished) = (updates.snapshot)();
+        self.finished_seen = finished;
+        let checks = state != UpdateState::Unavailable;
+        self.schedule = (platform::auto_update(self.system) && checks).then(CheckSchedule::new);
+        self.updates = updates;
+    }
+
+    /// Whether the automatic check is in effect: offered on this system and
+    /// the user's setting on.
+    fn auto_on(&self) -> bool {
+        platform::auto_update(self.system) && self.saved.user.auto_update == AutoUpdate::On
+    }
+
+    /// The one place a scheduled check is asked for, once per logic pass at
+    /// `now`. The schedule counts every pass, the setting on or off, so time
+    /// spent off counts and an overdue check is asked in the first pass
+    /// after the setting is turned on (as Sparkle and WinSparkle do; ADR-0029).
+    /// A check that ended while the day's check is due takes it, whoever
+    /// asked. Nothing is asked while the setting is off or the check at
+    /// start has not passed; an ask the seam does not start stays due.
+    fn pass_schedule(&mut self, now: (Instant, SystemTime)) {
+        let gaps = match self.clocks.replace(now) {
+            None => Gaps {
+                monotonic: Duration::ZERO,
+                wall: Duration::ZERO,
+            },
+            Some(before) => Gaps {
+                monotonic: now.0.saturating_duration_since(before.0),
+                wall: now.1.duration_since(before.1).unwrap_or_default(),
+            },
+        };
+        let (_, finished) = (self.updates.snapshot)();
+        let ended = finished != self.finished_seen;
+        self.finished_seen = finished;
+        let on = self.auto_on();
+        let passed = matches!((self.updates.verdict)(), SelfVerdict::Passed { .. });
+        let Some(schedule) = self.schedule.as_mut() else {
+            return;
+        };
+        schedule.tick(gaps);
+        if !schedule.due() {
+            return;
+        }
+        if ended {
+            schedule.taken((self.fraction)());
+            return;
+        }
+        if !on || !passed {
+            return;
+        }
+        if (self.updates.ask_update)(Trigger::Schedule, on) == Asked::Started {
+            schedule.taken((self.fraction)());
+        }
     }
 
     /// Shows `next`. Nothing keeps the keyboard focus across the change (no
@@ -2761,10 +2859,11 @@ impl App {
     fn take_about(&mut self, action: AboutAction) {
         match action {
             AboutAction::Open(address) => (self.open)(address),
-            // The one place a check is asked for: a press of 지금 확인.
+            // The place a press of 지금 확인 asks; it carries the setting
+            // as it stands, which a press does not need to pass the gate.
             AboutAction::CheckForUpdates => {
                 self.update_presses = self.update_presses.wrapping_add(1);
-                (self.updates.ask_update)(Trigger::Press);
+                (self.updates.ask_update)(Trigger::Press, self.auto_on());
             }
         }
     }
@@ -2800,7 +2899,22 @@ impl App {
             presses: self.update_presses,
             finished,
             live: key != entry,
+            note: self.update_note(),
         })
+    }
+
+    /// What About says about who asks: only a press where the automatic
+    /// check is not in effect; Garim itself while the check at start has
+    /// passed or not yet finished; and that this copy does not check by
+    /// itself when that check said no (a development build's says no).
+    fn update_note(&self) -> UpdateNote {
+        if !self.auto_on() {
+            return UpdateNote::Pressed;
+        }
+        match (self.updates.verdict)() {
+            SelfVerdict::Passed { .. } | SelfVerdict::Pending => UpdateNote::Automatic,
+            SelfVerdict::Off(_) => UpdateNote::NotByItself,
+        }
     }
 
     /// Whether the refused Quit's dialog or the confirmation is open.
@@ -3502,7 +3616,8 @@ fn paint_sub(
             ui.set_min_size(ui.available_size());
             match screen {
                 Screen::Settings => {
-                    let shown = (user, camera, fill);
+                    // The 자동 업데이트 group where the system offers it.
+                    let shown = (user, camera, fill, platform::auto_update(system));
                     let list = settings_view(ui, strings, shown, language, warning.as_deref());
                     (list, None)
                 }
@@ -3520,6 +3635,21 @@ fn paint_sub(
         })
         .inner;
     (bar, list, asked)
+}
+
+/// A fresh draw in `[0, 1)`: where in its 24-hour window the next update
+/// check falls (ADR-0029, section 6; Signal Desktop draws its moment
+/// uniformly and stores nothing, as this does). A fresh `RandomState` is
+/// enough: the standard library seeds its keys per thread from the system's
+/// randomness and adds a counter for each instance, and SipHash spreads
+/// them; nothing depends on the draw but the spread of a day's moment. The
+/// top 53 bits make the value, so it is exact in an `f64` and below 1.
+fn day_fraction() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// The fixed word the log gives the setup frame `setup`: one per step,
@@ -3579,7 +3709,9 @@ pub(super) fn paint_setup(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.on_logic(ctx, Instant::now());
+        let now = (Instant::now(), SystemTime::now());
+        self.on_logic(ctx, now.0);
+        self.pass_schedule(now);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
