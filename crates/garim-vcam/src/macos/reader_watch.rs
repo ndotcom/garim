@@ -2,26 +2,36 @@
 //! The reader watch of macOS (ADR-0012, amendment of 2026-12-02): Garim
 //! Camera's reader count kept current with no feed and no stream.
 //!
-//! Two private serial queues. Core Media I/O delivers the device-list
-//! notification on `notify`, whose block only enqueues a look on `work`;
-//! every look, the 5 s tick and the drop's clean-up run on `work`. So no
-//! Core Media I/O call is ever made from inside a block Core Media I/O
-//! delivered: whether a listener's removal waits for a block in flight is
-//! not documented (`tests.rs`, header), and neither queue waits on the
-//! other.
+//! Two private serial queues of the watch's own, and one per device
+//! followed. Core Media I/O delivers the device-list notification on
+//! `notify`, whose block only enqueues a look on `work`; it delivers the
+//! device's notifications on its listening's own queue, whose block only
+//! enqueues a read on `work`; every look, the 5 s tick and the drop's
+//! clean-up run on `work`. So no Core Media I/O call is ever made from
+//! inside a block Core Media I/O delivered: whether a listener's removal
+//! waits for a block in flight is not documented (`tests.rs`, header).
+//! `notify` and `work` never wait on each other; `work` waits on a
+//! listening's queue only when that listening is dropped, and that queue
+//! never waits on `work`.
 //!
 //! Invariants: the count reads `Unknown` while Garim Camera is not
 //! followed (absent, not alive, before the first look, after a panic), so
-//! a count that cannot be read never opens the camera; a count is never
-//! older than 10 s: 5 s between looks, each of which reads the count
-//! itself, and unknown once two looks were missed, even if `work` or the
-//! listening's queue stalls in a system call or no tick can be scheduled.
-//! The 10 s count the time the Mac is awake: `Instant` and dispatch timers
-//! both stop during sleep, so the count from before a sleep stands until
-//! the first look after wake. A look that itself takes longer than 5 s
-//! makes the count read `Unknown` for that gap, the safe direction: the
-//! camera is not opened. After the watch is dropped no look touches Core
-//! Media I/O or the count; no device name, UID or id is logged.
+//! a count that cannot be read never opens the camera; a known count was
+//! read at most 10 s ago: looks begin about 5 s apart, each reads the
+//! count itself on `work`, where every other read of it also runs, a look
+//! is dated by its beginning, and the count is unknown once two looks were
+//! missed, even if `work` stalls in a system call or no tick can be
+//! scheduled. A late tick only makes the count `Unknown` sooner. The cost:
+//! a notice's read waits behind a look in progress, so while a look is
+//! stalled in a system call the count stays as last read, a reader that
+//! joined or left meanwhile unseen, until it reads `Unknown` 10 s after
+//! that look began. The 10 s count the time the Mac is awake: `Instant`
+//! and dispatch timers both stop during sleep, so the count from before a
+//! sleep stands until the first look after wake. A look that itself takes
+//! longer than 5 s makes the count read `Unknown` for that gap, the safe
+//! direction: the camera is not opened. After the watch is dropped no look
+//! touches Core Media I/O or the count; no device name, UID or id is
+//! logged.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,12 +46,12 @@ use objc2_core_media_io::{
 };
 
 use super::GARIM_CAMERA_UID;
-use super::device::{self, BACKSTOP, Failed, ListenerBlock, Listening, Watch};
+use super::device::{self, BACKSTOP, Failed, ListenerBlock, Listening, Reads, Watch};
 use crate::camera::{ReaderCount, Signals};
 use crate::reader_watch::ReaderWatch;
 
-/// How old the last completed look may be before the count is `Unknown`:
-/// two missed looks. Published as
+/// How long ago the last completed look may have begun before the count is
+/// `Unknown`: two missed looks. Published as
 /// [`reader_count_stale_after`](crate::reader_count_stale_after).
 pub(crate) const STALE_AFTER: Duration = BACKSTOP.saturating_mul(2);
 
@@ -54,15 +64,19 @@ pub(super) type OnLook = Box<dyn Fn(bool) + Send + Sync>;
 /// Looks Garim Camera up and starts following it, writing its count into
 /// the signals given; `Ok(None)` when there is nothing to follow, `Err`
 /// when a system call failed. A seam: the tests give their own.
-pub(super) type Follow = Arc<dyn Fn(&Signals) -> Result<Option<Following>, Failed> + Send + Sync>;
+pub(super) type Follow = Arc<
+    dyn Fn(&Signals, &DispatchRetained<DispatchQueue>) -> Result<Option<Following>, Failed>
+        + Send
+        + Sync,
+>;
 
 /// This system's reader watch, always `Some` on macOS: it returns at once,
 /// having made two queues and enqueued the first look; the lookup and the
 /// listener registrations (the process's first Core Media I/O call, about
 /// 57-174 ms, ADR-0023) run on the watch's own queue, never on the
 /// caller's thread. Until that look has run, and whenever Garim Camera is
-/// absent or not alive, or no look has completed for 10 s,
-/// [`ReaderWatch::readers`] is `Unknown`. A device-list
+/// absent or not alive, or the last completed look began more than 10 s
+/// ago, [`ReaderWatch::readers`] is `Unknown`. A device-list
 /// listener that cannot be registered is logged once and tried again every
 /// 5 s; meanwhile the 5 s look still finds a device that appears.
 pub fn system_reader_watch() -> Option<ReaderWatch> {
@@ -97,7 +111,8 @@ pub(super) struct Shared {
     follow_logged: AtomicBool,
     /// What `looked` counts from.
     born: Instant,
-    /// Nanoseconds from `born` to the end of the last look, or [`NEVER`].
+    /// Nanoseconds from `born` to the beginning of the last completed look,
+    /// or [`NEVER`].
     looked: AtomicU64,
     /// The driver setup's "camera listed" (`Supervisor::on_look`); set once.
     on_look: OnceLock<OnLook>,
@@ -111,12 +126,14 @@ pub(super) struct Following {
 }
 
 // SAFETY: `Listening` is not `Send` only because `block2` cannot express
-// a thread-safe block. Its block captures only an `Arc<Watch>` (`Send +
-// Sync`); Rust never calls it (Core Media I/O does, on the listening's own
-// queue); the block runtime's retain and release are atomic, so the block
-// may be released on any thread. Its queue is `Send + Sync`, the rest
-// plain data, and `alive` is `Send`. Every access to a `Following` goes
-// through `Shared::current`'s mutex, so none is concurrent.
+// a thread-safe block. Its block captures an `Arc<Watch>` and the `work`
+// queue handle (both `Send + Sync`); Rust does not call it outside tests
+// (Core Media I/O does, on the listening's own queue, and the block only
+// enqueues a read on `work`); the block runtime's retain and release are
+// atomic, so the block may be released on any thread. Its queue is `Send +
+// Sync`, the rest plain data, and `alive` is `Send`. Every access to a
+// `Following` goes through `Shared::current`'s mutex, so none is
+// concurrent.
 unsafe impl Send for Following {}
 
 impl Following {
@@ -156,12 +173,14 @@ impl Shared {
     /// Runs on `work` only (tests aside). Called from dispatch blocks, which
     /// an unwind must not cross: a panic leaves nothing followed and the
     /// count `Unknown`, and the next look starts clean. Every look, a
-    /// panicking one too, records when it completed.
+    /// panicking one too, records when it began, once it has completed: a
+    /// count it leaves known was read after that instant.
     pub(super) fn look(self: &Arc<Shared>) {
+        let began = Instant::now();
         if catch_unwind(AssertUnwindSafe(|| self.look_once())).is_err() {
             self.lose(lock(&self.current).take());
         }
-        let since = Instant::now().saturating_duration_since(self.born);
+        let since = began.saturating_duration_since(self.born);
         let nanos = u64::try_from(since.as_nanos()).unwrap_or(NEVER - 1);
         self.looked.store(nanos, Ordering::Release);
         // No lock of the watch is held here: `look_once` has released
@@ -181,7 +200,7 @@ impl Shared {
         }
     }
 
-    /// When the last look completed; `None` before the first.
+    /// When the last completed look began; `None` before the first.
     pub(super) fn last_look(&self) -> Option<Instant> {
         match self.looked.load(Ordering::Acquire) {
             NEVER => None,
@@ -192,7 +211,7 @@ impl Shared {
     /// The device `follow` gave, or `None`; a failure is logged once until
     /// a follow succeeds again, with its status and fixed text only.
     fn follow_now(&self) -> Option<Following> {
-        match (self.follow)(&self.signals) {
+        match (self.follow)(&self.signals, &self.work) {
             Ok(following) => {
                 if following.is_some() {
                     self.follow_logged.store(false, Ordering::Release);
@@ -257,10 +276,9 @@ impl Supervisor {
     pub(super) fn start(follow: Follow) -> Supervisor {
         let shared = Arc::new(Shared::new(follow));
         let first = Arc::clone(&shared);
-        shared.work.exec_async(move || {
-            first.look();
-            schedule_tick(&first);
-        });
+        shared
+            .work
+            .exec_async(move || tick_once(&first, schedule_tick));
         Supervisor { shared }
     }
 
@@ -285,8 +303,8 @@ impl Supervisor {
     }
 
     /// [`Supervisor::readers`] as at `now`: `Unknown` when nothing is
-    /// followed or the last completed look is older than [`STALE_AFTER`],
-    /// so the bound holds even when `work` has stalled.
+    /// followed or the last completed look began more than [`STALE_AFTER`]
+    /// before `now`, so the bound holds even when `work` has stalled.
     pub(super) fn readers_at(&self, now: Instant) -> ReaderCount {
         let shared = &self.shared;
         let fresh = shared
@@ -314,9 +332,18 @@ impl Drop for Supervisor {
     }
 }
 
-/// Looks again after [`BACKSTOP`], then schedules itself, until the watch
-/// is closed or gone. It holds the watch weakly, so a dropped watch is
-/// freed at once rather than when the tick fires.
+/// One turn of the tick: arms the next, then looks, so looks begin about
+/// [`BACKSTOP`] apart (dispatch timers have leeway; a late tick only makes
+/// the count `Unknown` sooner).
+pub(super) fn tick_once(shared: &Arc<Shared>, arm: impl FnOnce(&Arc<Shared>)) {
+    arm(shared);
+    shared.look();
+}
+
+/// After [`BACKSTOP`], schedules itself again and then looks
+/// ([`tick_once`]), until the watch is closed or gone, so a slow look does
+/// not push the next one later. It holds the watch weakly, so a dropped
+/// watch is freed at once rather than when the tick fires.
 fn schedule_tick(shared: &Arc<Shared>) {
     let Ok(when) = DispatchTime::try_from(BACKSTOP) else {
         return;
@@ -327,8 +354,7 @@ fn schedule_tick(shared: &Arc<Shared>) {
         if shared.closed.load(Ordering::Acquire) {
             return;
         }
-        shared.look();
-        schedule_tick(&shared);
+        tick_once(&shared, schedule_tick);
     });
     if scheduled.is_err() {
         tracing::warn!("the reader watch's tick could not be scheduled");
@@ -405,15 +431,19 @@ impl Drop for DeviceListListener {
 /// The product's [`Follow`]: Garim Camera by its UID, its count and
 /// liveness listened to as the feed's are. Liveness is checked by the
 /// look, after the listeners are up, as `Feed::open` checks it, and that
-/// check reads the count again on `work`: so every completed look has read
-/// the count itself, and the 10 s bound holds even if the listening's own
-/// queue stalls.
-pub(super) fn follow_garim_camera(signals: &Signals) -> Result<Option<Following>, Failed> {
+/// check reads the count again. Every read of the device runs on `work`:
+/// the look's own through `alive`, which runs right after the follow, and
+/// the listener's, which only enqueues; so a look that leaves a known count
+/// read it after it began.
+pub(super) fn follow_garim_camera(
+    signals: &Signals,
+    work: &DispatchRetained<DispatchQueue>,
+) -> Result<Option<Following>, Failed> {
     let Some(device) = device::find_device(GARIM_CAMERA_UID)? else {
         return Ok(None);
     };
     let watch = Arc::new(Watch::new(signals.clone(), Some(device)));
-    let listening = Listening::start(&watch, device)?;
+    let listening = Listening::start(&watch, device, Reads::On(work.clone()))?;
     let for_look = Arc::clone(&watch);
     let alive = move || {
         for_look.refresh();

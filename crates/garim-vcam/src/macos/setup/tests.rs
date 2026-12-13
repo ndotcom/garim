@@ -2283,12 +2283,15 @@ fn follow_turns_each_look_into_listed() {
     use super::super::reader_watch::{Follow, Shared as WatchShared};
     use super::super::tests::{alive, following, look};
     use crate::camera::{ReaderCount, Signals};
+    use dispatch2::{DispatchQueue, DispatchRetained};
 
     let device = alive(true);
     let for_follow = Arc::clone(&device);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        Ok(Some(following(signals, ReaderCount::Known(0), &for_follow)))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            Ok(Some(following(signals, ReaderCount::Known(0), &for_follow)))
+        },
+    );
     // Built without `start`, so no look and no tick runs but the test's.
     let watch = Supervisor {
         shared: Arc::new(WatchShared::new(follow)),

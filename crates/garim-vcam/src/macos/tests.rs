@@ -36,7 +36,7 @@ use garim_core::{
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use std::ffi::c_void;
 
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2_core_media::{
     CMClock, CMSampleBuffer, CMSimpleQueue, CMVideoFormatDescriptionMatchesImageBuffer,
 };
@@ -56,11 +56,13 @@ use objc2_core_video::{
 
 use self::seams::AfterLookup;
 use super::device::{
-    BACKSTOP, BAD_OBJECT, DeviceAfterRemoval, ListenerBlock, Listening, Watch, address,
+    BACKSTOP, BAD_OBJECT, DeviceAfterRemoval, ListenerBlock, Listening, Reads, Watch, address,
     device_after_removal, find_device, read_device_after_removal, read_ids, read_u32, readers_for,
     readers_from, removal_went_with_the_device, take_object,
 };
-use super::reader_watch::{Follow, Following, Shared, Supervisor, follow_garim_camera};
+use super::reader_watch::{
+    Follow, Following, STALE_AFTER, Shared, Supervisor, follow_garim_camera, tick_once,
+};
 use super::sink::{self, HEIGHT, Locked, Output, ROW, WIDTH};
 use super::{Feed, SinkCamera};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera, Written};
@@ -889,7 +891,7 @@ fn a_refused_enqueue_releases_the_sample() {
 fn dropping_the_listeners_removes_them() {
     let watch = Arc::new(Watch::new(Signals::new(), None));
     let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-    let listening = Listening::over(&watch, &devices).unwrap();
+    let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
     // The test, the listening, its block and the pending backstop tick.
     assert_eq!(Arc::strong_count(&watch), 4);
     drop(listening);
@@ -902,7 +904,7 @@ fn dropping_the_listeners_removes_them() {
 fn dropping_listeners_that_were_removed_logs_nothing() {
     let watch = Arc::new(Watch::new(Signals::new(), None));
     let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-    let listening = Listening::over(&watch, &devices).unwrap();
+    let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
     // The removals and their lines run on the dropping thread, before the
     // queue is closed, so the recorder on this thread sees them at DEBUG.
     let lines = super::setup::tests::log_record::logged(|| drop(listening));
@@ -1508,7 +1510,7 @@ pub(super) fn following(
     signals.set_readers(readers);
     let watch = Arc::new(Watch::new(signals.clone(), None));
     let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-    let listening = Listening::over(&watch, &devices).unwrap();
+    let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
     let alive = Arc::clone(alive);
     Following::new(Box::new(move || alive.load(Ordering::Acquire)), listening)
 }
@@ -1543,22 +1545,24 @@ fn scripted(answers: Vec<Answer>) -> (Follow, Arc<Script>) {
         calls: AtomicUsize::new(0),
     });
     let for_follow = Arc::clone(&script);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        for_follow.calls.fetch_add(1, Ordering::AcqRel);
-        let answer = {
-            let mut answers = for_follow.answers.lock().unwrap();
-            if answers.len() > 1 {
-                answers.pop()
-            } else {
-                answers.last().cloned()
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            for_follow.calls.fetch_add(1, Ordering::AcqRel);
+            let answer = {
+                let mut answers = for_follow.answers.lock().unwrap();
+                if answers.len() > 1 {
+                    answers.pop()
+                } else {
+                    answers.last().cloned()
+                }
+            };
+            match answer.unwrap_or(Answer::Nothing) {
+                Answer::Nothing => Ok(None),
+                Answer::Device(readers, alive) => Ok(Some(following(signals, readers, &alive))),
+                Answer::Panic => panic!("a scripted follow panicked"),
             }
-        };
-        match answer.unwrap_or(Answer::Nothing) {
-            Answer::Nothing => Ok(None),
-            Answer::Device(readers, alive) => Ok(Some(following(signals, readers, &alive))),
-            Answer::Panic => panic!("a scripted follow panicked"),
-        }
-    });
+        },
+    );
     (follow, script)
 }
 
@@ -1604,11 +1608,13 @@ fn the_watch_finds_a_device_that_appears_after_start() {
     // make the device appear early.
     let appeared = Arc::new(AtomicBool::new(false));
     let for_follow = Arc::clone(&appeared);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        Ok(for_follow
-            .load(Ordering::Acquire)
-            .then(|| following(signals, ReaderCount::Known(1), &alive(true))))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            Ok(for_follow
+                .load(Ordering::Acquire)
+                .then(|| following(signals, ReaderCount::Known(1), &alive(true))))
+        },
+    );
     let watch = Supervisor::start(follow);
     drain(&watch);
     assert_eq!(watch.readers(), ReaderCount::Unknown);
@@ -1623,19 +1629,21 @@ fn the_watch_follows_a_replaced_device() {
     let at_second_call = Arc::new(Mutex::new(None));
     let calls = AtomicUsize::new(0);
     let (for_follow, seen) = (Arc::clone(&old), Arc::clone(&at_second_call));
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        if calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Ok(Some(following(signals, ReaderCount::Known(1), &for_follow)));
-        }
-        // The test, this closure and, unless it was dropped first, the old
-        // `Following`'s liveness check hold `old`.
-        *seen.lock().unwrap() = Some((signals.readers(), Arc::strong_count(&for_follow)));
-        Ok(Some(following(
-            signals,
-            ReaderCount::Known(3),
-            &alive(true),
-        )))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Ok(Some(following(signals, ReaderCount::Known(1), &for_follow)));
+            }
+            // The test, this closure and, unless it was dropped first, the old
+            // `Following`'s liveness check hold `old`.
+            *seen.lock().unwrap() = Some((signals.readers(), Arc::strong_count(&for_follow)));
+            Ok(Some(following(
+                signals,
+                ReaderCount::Known(3),
+                &alive(true),
+            )))
+        },
+    );
     let watch = Supervisor::start(follow);
     drain(&watch);
     assert_eq!(watch.readers(), ReaderCount::Known(1));
@@ -1691,7 +1699,7 @@ fn current_queue_label() -> String {
 fn a_notification_runs_the_look_on_the_work_queue() {
     let (sender, labels) = mpsc::channel();
     let sender = Mutex::new(sender);
-    let follow: Follow = Arc::new(move |_: &Signals| {
+    let follow: Follow = Arc::new(move |_: &Signals, _: &DispatchRetained<DispatchQueue>| {
         sender.lock().unwrap().send(current_queue_label()).unwrap();
         Ok(None)
     });
@@ -1718,6 +1726,129 @@ fn a_notification_runs_the_look_on_the_work_queue() {
         labels.recv_timeout(guard).unwrap(),
         work,
         "the notified look"
+    );
+}
+
+/// The label of the queue the reader-watch tests below hand a listening.
+const TEST_WORK: &str = "me.netwalk.garim.vcam.test-work";
+
+/// A watch with no device whose every read that is not refused sends the
+/// label of the queue it ran on.
+fn reporting_watch() -> (Arc<Watch>, mpsc::Receiver<String>) {
+    let (sender, labels) = mpsc::channel();
+    let sender = Mutex::new(sender);
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    watch.on_read(Box::new(move || {
+        let _ = sender.lock().unwrap().send(current_queue_label());
+    }));
+    (watch, labels)
+}
+
+/// Calls the listening's block by hand, as Core Media I/O delivers a notice.
+fn notify(listening: &Listening) {
+    let mut address = CMIOObjectPropertyAddress {
+        mSelector: kCMIODevicePropertyDeviceIsAlive,
+        mScope: 0,
+        mElement: 0,
+    };
+    listening.block().call((1, &raw mut address));
+}
+
+/// Holds `queue` busy until the returned sender is dropped (or for 5 s at
+/// most), so a block queued meanwhile waits behind it.
+fn hold(queue: &DispatchQueue) -> mpsc::Sender<()> {
+    let (release, released) = mpsc::channel::<()>();
+    queue.exec_async(move || {
+        let _ = released.recv_timeout(Duration::from_secs(5));
+    });
+    release
+}
+
+#[test]
+fn the_reader_watchs_listener_reads_on_the_work_queue() {
+    let (watch, labels) = reporting_watch();
+    let work = DispatchQueue::new(TEST_WORK, None);
+    // No property: nothing is registered, so only the test calls the block.
+    let listening = Listening::over(&watch, &[], Reads::On(work.clone())).unwrap();
+    assert_eq!(labels.try_recv().ok(), None, "no read when it is made");
+    let release = hold(&work);
+    notify(&listening);
+    assert_eq!(labels.try_recv().ok(), None, "the read is queued on work");
+    drop(release);
+    work.exec_sync(|| {});
+    assert_eq!(labels.try_recv().ok().as_deref(), Some(TEST_WORK));
+    assert_eq!(labels.try_recv().ok(), None, "exactly one read");
+    // Dropped on the test thread: `work` was drained, so nothing is queued.
+    drop(listening);
+}
+
+#[test]
+fn the_reader_watchs_listening_has_no_backstop() {
+    let on_work = Arc::new(Watch::new(Signals::new(), None));
+    let work = DispatchQueue::new(TEST_WORK, None);
+    let listening = Listening::over(&on_work, &[], Reads::On(work)).unwrap();
+    // The test, the listening and its block; no backstop tick.
+    assert_eq!(Arc::strong_count(&on_work), 3);
+    drop(listening);
+    let on_its_queue = Arc::new(Watch::new(Signals::new(), None));
+    let listening = Listening::over(&on_its_queue, &[], Reads::OnItsQueue).unwrap();
+    // The same, and the pending backstop tick.
+    assert_eq!(Arc::strong_count(&on_its_queue), 4);
+    drop(listening);
+}
+
+#[test]
+fn the_feeds_listener_still_reads_on_its_own_queue() {
+    let (watch, labels) = reporting_watch();
+    let listening = Listening::over(&watch, &[], Reads::OnItsQueue).unwrap();
+    assert_eq!(
+        labels.try_recv().ok().as_deref(),
+        Some("me.netwalk.garim.vcam"),
+        "the first read, on the listening's queue"
+    );
+    notify(&listening);
+    assert_eq!(
+        labels.try_recv().ok(),
+        Some(current_queue_label()),
+        "the block reads at once, where it is called"
+    );
+    drop(listening);
+}
+
+/// A watch with no device that counts its reads that are not refused.
+fn counting_watch() -> (Arc<Watch>, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let for_hook = Arc::clone(&reads);
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    watch.on_read(Box::new(move || {
+        for_hook.fetch_add(1, Ordering::AcqRel);
+    }));
+    (watch, reads)
+}
+
+#[test]
+fn a_read_handed_to_work_runs_unless_its_listening_was_dropped() {
+    let work = DispatchQueue::new(TEST_WORK, None);
+    // Control: a read handed over runs on `work`.
+    let (watch, reads) = counting_watch();
+    let listening = Listening::over(&watch, &[], Reads::On(work.clone())).unwrap();
+    notify(&listening);
+    work.exec_sync(|| {});
+    assert_eq!(reads.load(Ordering::Acquire), 1, "the read ran");
+    drop(listening);
+    // A read queued behind a busy `work`, its listening dropped meanwhile:
+    // the drop waits on the listening's own queue, not on `work`.
+    let (watch, reads) = counting_watch();
+    let listening = Listening::over(&watch, &[], Reads::On(work.clone())).unwrap();
+    let release = hold(&work);
+    notify(&listening);
+    drop(listening);
+    drop(release);
+    work.exec_sync(|| {});
+    assert_eq!(
+        reads.load(Ordering::Acquire),
+        0,
+        "the read ran after the close and was refused"
     );
 }
 
@@ -1913,18 +2044,20 @@ fn a_look_refreshes_the_followed_count() {
     // shows each look's liveness check reaches the watch's signals.
     let reads = Arc::new(AtomicUsize::new(0));
     let for_follow = Arc::clone(&reads);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        let watch = Arc::new(Watch::new(signals.clone(), None));
-        let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-        let listening = Listening::over(&watch, &devices).unwrap();
-        let (signals, reads) = (signals.clone(), Arc::clone(&for_follow));
-        let alive = move || {
-            let n = reads.fetch_add(1, Ordering::AcqRel) + 1;
-            signals.set_readers(ReaderCount::Known(u32::try_from(n).unwrap()));
-            true
-        };
-        Ok(Some(Following::new(Box::new(alive), listening)))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            let watch = Arc::new(Watch::new(signals.clone(), None));
+            let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+            let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
+            let (signals, reads) = (signals.clone(), Arc::clone(&for_follow));
+            let alive = move || {
+                let n = reads.fetch_add(1, Ordering::AcqRel) + 1;
+                signals.set_readers(ReaderCount::Known(u32::try_from(n).unwrap()));
+                true
+            };
+            Ok(Some(Following::new(Box::new(alive), listening)))
+        },
+    );
     let watch = Supervisor::start(follow);
     drain(&watch);
     let after_start = reads.load(Ordering::Acquire);
@@ -1935,4 +2068,228 @@ fn a_look_refreshes_the_followed_count() {
         watch.readers(),
         ReaderCount::Known(u32::try_from(after_look).unwrap())
     );
+}
+
+/// A follow that gives, once, a device whose count is 1 and whose liveness
+/// check is `alive`; later calls find nothing.
+fn follow_with(alive: impl Fn() -> bool + Send + 'static) -> Follow {
+    let alive: Mutex<Option<Box<dyn Fn() -> bool + Send>>> = Mutex::new(Some(Box::new(alive)));
+    Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            let Some(alive) = alive.lock().unwrap().take() else {
+                return Ok(None);
+            };
+            signals.set_readers(ReaderCount::Known(1));
+            let watch = Arc::new(Watch::new(signals.clone(), None));
+            let listening = Listening::over(&watch, &[], Reads::OnItsQueue).unwrap();
+            Ok(Some(Following::new(alive, listening)))
+        },
+    )
+}
+
+/// A liveness check that records when it ran into `inside`, then waits
+/// until the clock has moved past that instant, so whatever the look does
+/// after it is strictly later; then answers alive, or panics.
+fn timed_alive(
+    inside: &Arc<Mutex<Option<Instant>>>,
+    panics: bool,
+) -> impl Fn() -> bool + Send + 'static {
+    let inside = Arc::clone(inside);
+    move || {
+        let now = Instant::now();
+        *inside.lock().unwrap() = Some(now);
+        while Instant::now() <= now {}
+        if panics {
+            panic!("a liveness check panicked");
+        }
+        true
+    }
+}
+
+/// A watch built without `start`, so the only look is the test's.
+fn unstarted(follow: Follow) -> Supervisor {
+    Supervisor {
+        shared: Arc::new(Shared::new(follow)),
+    }
+}
+
+#[test]
+fn a_look_is_dated_by_its_beginning() {
+    let inside = Arc::new(Mutex::new(None));
+    let watch = unstarted(follow_with(timed_alive(&inside, false)));
+    let before = Instant::now();
+    look(&watch);
+    let inside = inside.lock().unwrap().unwrap();
+    let looked = last_look(&watch);
+    assert!(before <= looked, "dated no earlier than the look began");
+    assert!(looked <= inside, "dated no later than its own read");
+    assert_eq!(watch.readers_at(inside), ReaderCount::Known(1));
+    assert_eq!(
+        watch.readers_at(inside + STALE_AFTER + Duration::from_nanos(1)),
+        ReaderCount::Unknown
+    );
+}
+
+#[test]
+fn a_panicking_look_is_dated_by_its_beginning() {
+    let inside = Arc::new(Mutex::new(None));
+    let watch = unstarted(follow_with(timed_alive(&inside, true)));
+    look(&watch);
+    let inside = inside.lock().unwrap().unwrap();
+    assert!(last_look(&watch) <= inside);
+}
+
+#[test]
+fn an_unfinished_look_does_not_advance_last_look() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let watch = unstarted(follow_with(move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv_timeout(Duration::from_secs(5));
+        true
+    }));
+    let shared = Arc::clone(&watch.shared);
+    watch.shared.work.exec_async(move || shared.look());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(watch.shared.last_look(), None);
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    drop(release);
+    drain(&watch);
+    assert!(watch.shared.last_look().is_some());
+}
+
+#[test]
+fn the_next_tick_is_armed_before_the_look() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let for_follow = Arc::clone(&order);
+    let follow: Follow = Arc::new(move |_: &Signals, _: &DispatchRetained<DispatchQueue>| {
+        for_follow.lock().unwrap().push("looked");
+        Ok(None)
+    });
+    let shared = Arc::new(Shared::new(follow));
+    tick_once(&shared, |_| order.lock().unwrap().push("armed"));
+    assert_eq!(*order.lock().unwrap(), ["armed", "looked"]);
+}
+
+/// `text` read by lines and joined with LF, so a CRLF checkout reads the
+/// same.
+fn by_lines(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join("\n")
+}
+
+/// The part of `source` from the first `from` to the first `to` after it,
+/// or to the end.
+fn between<'s>(source: &'s str, from: &str, to: Option<&str>) -> &'s str {
+    let start = source.find(from).unwrap();
+    let rest = &source[start..];
+    to.map_or(rest, |to| &rest[..rest.find(to).unwrap()])
+}
+
+#[test]
+fn the_reader_watch_gives_its_work_queue_to_the_listening() {
+    let source = by_lines(include_str!("reader_watch.rs"));
+    let follow = between(&source, "pub(super) fn follow_garim_camera", None);
+    assert!(follow.contains("Reads::On(work.clone())"));
+}
+
+#[test]
+fn both_tick_sites_arm_before_they_look() {
+    let source = by_lines(include_str!("reader_watch.rs"));
+    for (site, call) in [
+        (
+            between(
+                &source,
+                "pub(super) fn start(follow",
+                Some("pub(super) fn on_look"),
+            ),
+            "tick_once(&first, schedule_tick)",
+        ),
+        (
+            between(
+                &source,
+                "fn schedule_tick(",
+                Some("pub(super) struct DeviceListListener"),
+            ),
+            "tick_once(&shared, schedule_tick)",
+        ),
+    ] {
+        assert!(site.contains(call), "{site}");
+        assert!(!site.contains(".look()"), "{site}");
+    }
+}
+
+#[test]
+fn the_feed_listens_on_its_own_queue() {
+    let source = by_lines(include_str!("mod.rs"));
+    assert!(source.contains("Listening::start(&feed.watch, device, Reads::OnItsQueue)"));
+}
+
+/// The reader watch's path end to end on its one `work` queue: a notice
+/// that arrives while a look is in progress is read only after that look
+/// has completed. The listening is made here, reading on the watch's
+/// `work`, and handed to the look inside its `Following`, which is how a
+/// follow hands one over; so the test keeps a clone of its block and
+/// delivers the notice from another thread while the look waits inside
+/// `alive`.
+#[test]
+fn a_read_queued_behind_a_look_waits_for_it() {
+    /// A `Following` and the queue its listening reads on.
+    type FollowingAndQueue = (Following, DispatchRetained<DispatchQueue>);
+    // What the follow hands the look, filled once the watch (and so its
+    // `work`) exists.
+    let handed: Arc<Mutex<Option<FollowingAndQueue>>> = Arc::new(Mutex::new(None));
+    let (given_tx, given) = mpsc::channel();
+    let given_tx = Mutex::new(given_tx);
+    let for_follow = Arc::clone(&handed);
+    let watch = unstarted(Arc::new(
+        move |_: &Signals, queue: &DispatchRetained<DispatchQueue>| {
+            let Some((following, reads_on)) = for_follow.lock().unwrap().take() else {
+                return Ok(None);
+            };
+            let _ = given_tx
+                .lock()
+                .unwrap()
+                .send(ptr::eq::<DispatchQueue>(&**queue, &*reads_on));
+            Ok(Some(following))
+        },
+    ));
+    let work = watch.shared.work.clone();
+    let (device, reads) = counting_watch();
+    let listening = Listening::over(&device, &[], Reads::On(work.clone())).unwrap();
+    let block = listening.block().clone();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let at_return = Arc::new(AtomicUsize::new(usize::MAX));
+    let (for_alive, seen) = (Arc::clone(&reads), Arc::clone(&at_return));
+    let alive = move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv_timeout(Duration::from_secs(5));
+        seen.store(for_alive.load(Ordering::Acquire), Ordering::Release);
+        true
+    };
+    *handed.lock().unwrap() = Some((Following::new(Box::new(alive), listening), work));
+    let shared = Arc::clone(&watch.shared);
+    watch.shared.work.exec_async(move || shared.look());
+    let guard = Duration::from_secs(5);
+    assert!(
+        given.recv_timeout(guard).unwrap(),
+        "the follow is given `work`"
+    );
+    entered.recv_timeout(guard).unwrap();
+    let mut address = CMIOObjectPropertyAddress {
+        mSelector: kCMIODevicePropertyDeviceIsAlive,
+        mScope: 0,
+        mElement: 0,
+    };
+    block.call((1, &raw mut address));
+    assert_eq!(reads.load(Ordering::Acquire), 0, "queued behind the look");
+    drop(release);
+    drain(&watch);
+    assert_eq!(
+        at_return.load(Ordering::Acquire),
+        0,
+        "not read during the look"
+    );
+    assert_eq!(reads.load(Ordering::Acquire), 1, "read once, after it");
+    assert!(watch.shared.last_look().is_some());
 }
