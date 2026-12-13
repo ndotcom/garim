@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The three controls under the preview (`docs/ui-spec.md` section 4):
-//! 가리는 방식, a segmented control of three (마스크, 모자이크, 이모지), below
-//! it the middle control the mode selects, in a slot of one fixed height
-//! (the six colour swatches (마스크 색), the three mosaic sizes, or the six
-//! emoji), and below the slot 배경, a segmented control of three (그대로,
-//! 흐림, 이미지).
+//! 가리는 방식, a segmented control of four (마스크, 모자이크, 이모지,
+//! 비활성), below it the middle control the mode selects, in a slot of one
+//! fixed height (the six colour swatches (마스크 색), the three mosaic
+//! sizes, the six emoji, or under 비활성 one sentence and no control), and
+//! below the slot 배경, a segmented control of three (그대로, 흐림, 이미지).
 //!
 //! Invariants:
-//! - These controls choose how a face is covered, never whether, and what
-//!   is drawn behind the person: they change only `style`, `colour`,
-//!   `mosaic`, `emoji` and `background`, and pass every other setting
-//!   through as it came.
+//! - These controls choose how a face is covered and what is drawn behind
+//!   the person: they change only `style`, `colour`, `mosaic`, `emoji` and
+//!   `background`, and pass every other setting through as it came. The
+//!   fourth segment, 비활성, is the one place in the program that switches
+//!   covering off: it is reported as [`ControlsOutput::covering`], never
+//!   stored in the settings, and any other style's segment switches it on
+//!   again.
 //! - Nothing outside the slot moves when the mode changes, and nothing
 //!   moves with the language: every rect comes from the tokens and the
 //!   width, never from a text's length. A segment's text too long for it
@@ -44,7 +47,7 @@ use egui::{
     Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, WidgetText,
     pos2, vec2,
 };
-use garim_core::CoverStyle;
+use garim_core::{CoverStyle, Covering};
 use garim_render::{BackgroundEffect, EmojiChoice, MosaicSize};
 
 use crate::i18n::Strings;
@@ -89,9 +92,11 @@ const fn max(a: f32, b: f32) -> f32 {
 #[cfg(test)]
 pub(crate) const CONTROLS_IDS: &[&str] = &[
     STYLE_ID,
-    STYLE_IDS[0],
-    STYLE_IDS[1],
-    STYLE_IDS[2],
+    SEGMENT_IDS[0],
+    SEGMENT_IDS[1],
+    SEGMENT_IDS[2],
+    SEGMENT_IDS[3],
+    OFF_NOTE_ID,
     "controls-mask-colour",
     "controls-mosaic-size",
     "controls-emoji",
@@ -157,6 +162,21 @@ const STYLE_IDS: [&str; 3] = [
     "controls-style-mosaic",
     "controls-style-emoji",
 ];
+
+/// The 가리는 방식 group's segments: the three styles, then 비활성, which
+/// switches covering off ([`OFF_SEGMENT`]).
+const SEGMENT_IDS: [&str; 4] = [
+    STYLE_IDS[0],
+    STYLE_IDS[1],
+    STYLE_IDS[2],
+    "controls-style-off",
+];
+
+/// The index of 비활성 in [`SEGMENT_IDS`]; it indexes no style.
+const OFF_SEGMENT: usize = 3;
+
+/// The sentence the middle slot holds under 비활성.
+const OFF_NOTE_ID: &str = "controls-off-note";
 
 const SWATCHES: [Swatch; 6] = [
     Swatch::White,
@@ -259,14 +279,20 @@ pub(crate) struct ControlsOutput {
     /// `user` with this pass's choice applied, when the user changed
     /// something.
     pub(crate) chosen: Option<UserSettings>,
+    /// Covering as this pass's press set it, when it changed: `Off` by a
+    /// press of 비활성, `On` by a press of any style's segment while it was
+    /// off (the stored style's own included, which changes no setting).
+    pub(crate) covering: Option<Covering>,
     /// The link 이미지 바꾸기 was activated (a primary click, or a first
     /// Enter or Space while it has the focus).
     pub(crate) change_picture: bool,
 }
 
 /// Draws the controls for one pass under what `ui` has placed, at the
-/// window's side margins, and says what the user did; never touches the
-/// settings it does not show. `has_segmenter` says whether the background
+/// window's side margins, showing `user` with covering as `covering` (under
+/// `Off` the 비활성 segment is chosen and the slot holds its sentence), and
+/// says what the user did; never touches the settings it does not show.
+/// `has_segmenter` says whether the background
 /// model is usable: without it 흐림 and 이미지 cannot be chosen.
 /// `can_pick` says whether a picture can be picked (the pictures loaded):
 /// only then, under 이미지 with the model, is the link 이미지 바꾸기 shown
@@ -276,7 +302,7 @@ pub(crate) struct ControlsOutput {
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
-    user: &UserSettings,
+    (user, covering): (&UserSettings, Covering),
     pictures: &mut EmojiPictures,
     has_segmenter: bool,
     can_pick: bool,
@@ -297,12 +323,18 @@ pub(crate) fn controls(
         vec2(inner.width(), SLOT_HEIGHT),
     );
     let mut next = *user;
-    if let Some(index) = style_control(ui, strings, style_row, user.style) {
-        next.style = OFFERED_STYLES[index];
+    let mut now_covering = covering;
+    if let Some(index) = style_control(ui, strings, style_row, (user.style, covering)) {
+        if index == OFF_SEGMENT {
+            now_covering = Covering::Off;
+        } else if let Some(style) = OFFERED_STYLES.get(index) {
+            next.style = *style;
+            now_covering = Covering::On;
+        }
     }
-    // From the style chosen in this very pass, so the slot never shows the
-    // old mode's control for a frame.
-    middle_control(ui, strings, slot, &mut next, pictures);
+    // From the style and covering chosen in this very pass, so the slot
+    // never shows the old mode's control for a frame.
+    middle_control(ui, strings, slot, (&mut next, now_covering), pictures);
     let background_row = Rect::from_min_size(
         pos2(inner.left(), slot.bottom() + space::X4),
         vec2(inner.width(), GROUP_HEIGHT),
@@ -328,6 +360,7 @@ pub(crate) fn controls(
     }
     ControlsOutput {
         chosen: (next != *user).then_some(next),
+        covering: (now_covering != covering).then_some(now_covering),
         change_picture: link.is_some_and(|(_, activated)| activated),
     }
 }
@@ -465,12 +498,23 @@ fn label_row_with_reason(ui: &Ui, area: Rect, label: &str, reason: &str) -> Rect
     Rect::from_min_max(pos2(area.left(), top), area.max)
 }
 
-/// 가리는 방식: its label row and its segmented control.
-fn style_control(ui: &mut Ui, strings: &Strings, row: Rect, style: CoverStyle) -> Option<usize> {
+/// 가리는 방식: its label row and its segmented control of four, 비활성
+/// chosen while covering is off, else the stored `style`. Returns the
+/// index of [`SEGMENT_IDS`] pressed in this pass, if it changed.
+fn style_control(
+    ui: &mut Ui,
+    strings: &Strings,
+    row: Rect,
+    (style, covering): (CoverStyle, Covering),
+) -> Option<usize> {
     let label = strings.label(STYLE_ID);
     let track = label_row(ui, row, &label, false);
-    let names = STYLE_IDS.map(|id| strings.label(id));
-    let chosen = index_of(&OFFERED_STYLES, style);
+    let names = SEGMENT_IDS.map(|id| strings.label(id));
+    let chosen = if covering == Covering::On {
+        index_of(&OFFERED_STYLES, style)
+    } else {
+        OFF_SEGMENT
+    };
     segmented(
         ui,
         Id::unique("garim-controls-style"),
@@ -483,14 +527,19 @@ fn style_control(ui: &mut Ui, strings: &Strings, row: Rect, style: CoverStyle) -
 }
 
 /// The middle control of `next`'s mode, in `slot`; writes its choice into
-/// `next`.
+/// `next`. While covering is off the slot holds only [`off_note`]: no
+/// swatch, size or emoji, since none of them is used then.
 fn middle_control(
     ui: &mut Ui,
     strings: &Strings,
     slot: Rect,
-    next: &mut UserSettings,
+    (next, covering): (&mut UserSettings, Covering),
     pictures: &mut EmojiPictures,
 ) {
+    if covering != Covering::On {
+        off_note(ui, slot, &strings.label(OFF_NOTE_ID));
+        return;
+    }
     match next.style {
         CoverStyle::Mask => {
             if let Some(index) = swatches(ui, strings, slot, next.colour) {
@@ -513,6 +562,17 @@ fn middle_control(
             }
         }
     }
+}
+
+/// The sentence of the slot under 비활성, at the label row's place in
+/// [`label_row`]'s look, as a label node so that a screen reader reaches
+/// it; it takes no focus and is no control. Its node's id is fixed, so the
+/// sentence is one node across passes.
+fn off_note(ui: &mut Ui, slot: Rect, text: &str) {
+    label_row(ui, slot, text, false);
+    let rect = Rect::from_min_size(slot.min, vec2(slot.width(), tokens::T4_MEDIUM.line_height));
+    let response = ui.interact(rect, Id::unique("garim-controls-off-note"), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
 }
 
 fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {

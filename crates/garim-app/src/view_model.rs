@@ -395,6 +395,8 @@ pub const STATE_IDS: &[&str] = &[
     "state-badge-check-camera",
     "state-badge-no-camera",
     "state-badge-chosen-camera-absent",
+    "state-badge-not-covering",
+    "state-badge-not-covering-with-app",
     "state-strip-normal-camera",
     "state-strip-face-lost-blurred",
     "state-strip-face-lost-solid",
@@ -412,6 +414,8 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-background-unavailable-solid",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
+    "state-strip-not-covering-sent",
+    "state-strip-not-covering-not-sent",
     "state-strip-stopped",
     "state-strip-stopped-cannot-cover",
     "state-strip-cannot-cover",
@@ -733,6 +737,15 @@ pub enum Row {
     /// The picture on screen, or the last composed one when none is, goes
     /// as it is, but no reader takes it.
     BareFaceShownHere,
+    /// Covering is off by the user's choice and the frames go to a reader of
+    /// the running loop.
+    NotCoveringSent,
+    /// The loop is not live, and a reader may still hold its last frame,
+    /// which went out with covering off.
+    NotCoveringLastSent,
+    /// Covering is off by the user's choice; the picture on screen, or the
+    /// last composed one when none is, goes as it is, but no reader takes it.
+    NotCoveringShownHere,
     /// A meeting app uses the normal camera.
     NormalCameraInUse,
     /// Camera permission is off.
@@ -910,14 +923,21 @@ pub struct StateView {
 }
 
 impl StateView {
-    /// The text that says a bare face is shown or may be held by a reader:
-    /// for the rows [`Row::BareFaceSent`], [`Row::BareFaceLastSent`] and
-    /// [`Row::BareFaceShownHere`] their strip, otherwise `None`. It is also
-    /// `None` for a view assembled by hand without a strip, since there is
-    /// then no text to show.
+    /// The text that says a bare face, or a frame planned with covering off,
+    /// is shown or may be held by a reader: for the rows
+    /// [`Row::BareFaceSent`], [`Row::BareFaceLastSent`],
+    /// [`Row::BareFaceShownHere`], [`Row::NotCoveringSent`],
+    /// [`Row::NotCoveringLastSent`] and [`Row::NotCoveringShownHere`] their
+    /// strip, otherwise `None`. It is also `None` for a view assembled by
+    /// hand without a strip, since there is then no text to show.
     pub fn bare_output_warning(&self) -> Option<&Message> {
         match self.row {
-            Row::BareFaceSent | Row::BareFaceLastSent | Row::BareFaceShownHere => self.strip(),
+            Row::BareFaceSent
+            | Row::BareFaceLastSent
+            | Row::BareFaceShownHere
+            | Row::NotCoveringSent
+            | Row::NotCoveringLastSent
+            | Row::NotCoveringShownHere => self.strip(),
             _ => None,
         }
     }
@@ -950,10 +970,14 @@ impl StateView {
 ///    [`Row::BareFaceSent`] while the loop is live, else
 ///    [`Row::BareFaceLastSent`]. It also holds for a frame an earlier loop
 ///    sent and under `SessionState::NotOwner`, where it may overstate for a
-///    moment, which is the safe side.
+///    moment, which is the safe side. Else, the same for a last frame
+///    planned with covering off (`PolicyOutput::NotCovering`):
+///    [`Row::NotCoveringSent`] or [`Row::NotCoveringLastSent`].
 /// 2. The picture on screen of a live loop is "as is":
-///    [`Row::BareFaceShownHere`]. A loop that is not live shows no picture,
-///    so it falls through to the rules below and says that Garim stopped.
+///    [`Row::BareFaceShownHere`]; else it was planned with covering off:
+///    [`Row::NotCoveringShownHere`]. A loop that is not live shows no
+///    picture, so it falls through to the rules below and says that Garim
+///    stopped.
 /// 3. A meeting app uses the normal camera.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win. While the system's prompt
@@ -1010,6 +1034,14 @@ impl StateView {
 ///   warning stays until a newer frame is sent or the reader count is known
 ///   to be zero. With `Readers::Unknown` that can be a lasting false alarm,
 ///   which is the safe side.
+/// - Covering switched off has rows of its own beside the bare-face rows,
+///   decided in the same two rules: both say that a face goes out
+///   uncovered, for different reasons. Inside each rule "as is" is read
+///   first, and both published checks come before both picture checks,
+///   since what a reader holds outranks what is only shown. The rows read
+///   the published and shown policy, never the window's switch, so after
+///   covering is switched on again they stay until a covered frame has
+///   been published.
 /// - Rules 3 and 4 follow ui-spec section 3's order ("Normal camera in use
 ///   > Setup needed").
 /// - Inside rule 4, a prompt still up reads 준비 중 with one sentence and no
@@ -1158,19 +1190,24 @@ impl StateView {
 pub fn window_row(facts: &Facts) -> Row {
     // A reader the keeper waits for may come back to what is being sent.
     let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
-    // Covering switched off reads as the bare-face case until the window
-    // has a row of its own for it: a bare face is sent or shown either way.
+    let live = facts.liveness == Liveness::Live;
     let not_covering = Some(PolicyOutput::NotCovering);
-    if (facts.published == Some(SHOW_AS_IS) || facts.published == not_covering) && reader_may_hold {
-        if facts.liveness == Liveness::Live {
+    if facts.published == Some(SHOW_AS_IS) && reader_may_hold {
+        if live {
             Row::BareFaceSent
         } else {
             Row::BareFaceLastSent
         }
-    } else if (facts.picture == Some(SHOW_AS_IS) || facts.picture == not_covering)
-        && facts.liveness == Liveness::Live
-    {
+    } else if facts.published == not_covering && reader_may_hold {
+        if live {
+            Row::NotCoveringSent
+        } else {
+            Row::NotCoveringLastSent
+        }
+    } else if facts.picture == Some(SHOW_AS_IS) && live {
         Row::BareFaceShownHere
+    } else if facts.picture == not_covering && live {
+        Row::NotCoveringShownHere
     } else if facts.normal_camera_in_use {
         Row::NormalCameraInUse
     } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
@@ -1261,9 +1298,7 @@ fn row_for_policy(policy: Option<PolicyOutput>) -> Row {
             Row::FaceNotFoundImage
         }
         Some(PolicyOutput::FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
-        // Covering switched off reads as the bare-face case until the
-        // window has a row of its own for it: it says a bare face is shown.
-        Some(PolicyOutput::NotCovering) => Row::BareFaceShownHere,
+        Some(PolicyOutput::NotCovering) => Row::NotCoveringShownHere,
         Some(PolicyOutput::FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
         Some(PolicyOutput::NoPerson) => Row::NoPerson,
         Some(PolicyOutput::Neutral) | None => Row::Preparing,
@@ -1323,6 +1358,13 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
         | Row::BareFaceSent => named(looking, "state-badge-looking-for-face-with-app", garim_app),
         // No app takes this loop's frames, so no app is named.
         Row::BareFaceShownHere => Message::plain(looking),
+        Row::NotCoveringSent => named(
+            "state-badge-not-covering",
+            "state-badge-not-covering-with-app",
+            garim_app,
+        ),
+        // No app takes this loop's frames, so no app is named.
+        Row::NotCoveringShownHere => Message::plain("state-badge-not-covering"),
         Row::NoPerson => named(
             "state-badge-no-person",
             "state-badge-no-person-with-app",
@@ -1337,7 +1379,9 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
         Row::CameraPermissionOff | Row::GarimCameraMissing => {
             Message::plain("state-badge-setup-needed")
         }
-        Row::Stopped | Row::BareFaceLastSent => Message::plain("state-badge-stopped"),
+        Row::Stopped | Row::BareFaceLastSent | Row::NotCoveringLastSent => {
+            Message::plain("state-badge-stopped")
+        }
         Row::OtherFeeder => Message::plain("state-badge-other-feeder"),
         // Nothing is connected, so no app is named.
         Row::NotFeeding => Message::plain("state-badge-not-connected"),
@@ -1362,6 +1406,9 @@ fn tone_for(row: Row) -> Tone {
         Row::BareFaceSent
         | Row::BareFaceLastSent
         | Row::BareFaceShownHere
+        | Row::NotCoveringSent
+        | Row::NotCoveringLastSent
+        | Row::NotCoveringShownHere
         | Row::NormalCameraInUse
         | Row::CameraPermissionOff
         | Row::Stopped
@@ -1393,7 +1440,9 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
             title: "state-panel-permission-title",
             body: "state-panel-permission-body",
         },
-        Row::BareFaceLastSent => Picture::Nothing {
+        // The sentence holds for a frame sent with covering off too: Garim
+        // stopped, and the app may still show the face uncovered.
+        Row::BareFaceLastSent | Row::NotCoveringLastSent => Picture::Nothing {
             strip: plain("state-strip-as-is-last-sent"),
         },
         Row::Stopped => Picture::Nothing {
@@ -1410,6 +1459,9 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
         },
         Row::BareFaceShownHere if facts.picture.is_none() => Picture::Nothing {
             strip: plain("state-strip-as-is-not-sent"),
+        },
+        Row::NotCoveringShownHere if facts.picture.is_none() => Picture::Nothing {
+            strip: plain("state-strip-not-covering-not-sent"),
         },
         // A loop that is not live has no picture to show: its last frame
         // must not stay on screen. The strip's text stays.
@@ -1430,7 +1482,7 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// one that ends the guide. The background note ([`Facts::background_note`])
 /// comes first on the three rows whose picture it describes,
 /// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
-/// and on no other: a bare-face row keeps its warning.
+/// and on no other: a bare-face or not-covering row keeps its warning.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let guide = || {
@@ -1455,6 +1507,8 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::FaceNotFoundFrozen => plain("state-strip-face-lost-frozen"),
         Row::BareFaceSent => plain("state-strip-face-lost-as-is"),
         Row::BareFaceShownHere => plain("state-strip-as-is-not-sent"),
+        Row::NotCoveringSent => plain("state-strip-not-covering-sent"),
+        Row::NotCoveringShownHere => plain("state-strip-not-covering-not-sent"),
         Row::OtherFeeder => plain("state-strip-other-feeder"),
         Row::NotFeeding => plain("state-strip-not-feeding"),
         Row::InferenceUnavailable => plain("state-strip-cannot-cover"),
@@ -1481,6 +1535,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::CameraPermissionOff
         | Row::CameraAccessAsking
         | Row::BareFaceLastSent
+        | Row::NotCoveringLastSent
         | Row::Stopped
         | Row::Starting => None,
     }
@@ -1951,6 +2006,7 @@ mod tests {
     const IMAGE: PolicyOutput =
         PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
     const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
     const READERS: [Readers; 3] = [Readers::NoReader, Readers::Reading, Readers::Unknown];
 
@@ -2091,6 +2147,21 @@ mod tests {
                 Facts {
                     picture: None,
                     composed: Some(AS_IS),
+                    ..base.clone()
+                },
+                Facts {
+                    published: Some(NOT_COVERING),
+                    ..base.clone()
+                },
+                Facts {
+                    published: Some(NOT_COVERING),
+                    liveness: Liveness::Stopped,
+                    ..base.clone()
+                },
+                Facts {
+                    picture: Some(NOT_COVERING),
+                    composed: Some(NOT_COVERING),
+                    readers: Readers::NoReader,
                     ..base.clone()
                 },
                 Facts {
@@ -2755,33 +2826,182 @@ mod tests {
         assert_eq!(view(&input).bare_output_warning(), None);
     }
 
-    /// Covering switched off stands in as the bare-face case until the
-    /// window has a row of its own for it: sent, last sent and shown here
-    /// split as for "show as is", never a covered or resting row.
+    // The not-covering rows: covering switched off by the user.
+
     #[test]
-    fn not_covering_reads_as_the_bare_face_rows() {
-        let not_covering = Some(PolicyOutput::NotCovering);
-        let sent = Facts {
-            published: not_covering,
-            ..facts()
+    fn a_not_covering_frame_published_to_a_reader_is_the_yellow_sent_row() {
+        let input = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(NOT_COVERING)
         };
-        assert_eq!(window_row(&sent), Row::BareFaceSent);
-        assert!(view(&sent).bare_output_warning().is_some());
-        let last_sent = Facts {
-            liveness: Liveness::Stopped,
-            picture: None,
-            ..sent
+        let expected = StateView {
+            row: Row::NotCoveringSent,
+            badge: with_app("state-badge-not-covering-with-app", "Zoom"),
+            tone: Tone::Warning,
+            picture: preview(Some("state-strip-not-covering-sent")),
+            action: None,
         };
-        assert_eq!(window_row(&last_sent), Row::BareFaceLastSent);
-        let shown_here = Facts {
-            picture: not_covering,
-            composed: not_covering,
-            published: COVERED,
+        assert_eq!(view(&input), expected);
+        let nameless = Facts {
+            garim_camera_app: None,
+            ..input
+        };
+        assert_eq!(
+            view(&nameless).badge,
+            Message::plain("state-badge-not-covering")
+        );
+        assert_eq!(
+            view(&nameless).bare_output_warning(),
+            Some(&Message::plain("state-strip-not-covering-sent"))
+        );
+    }
+
+    #[test]
+    fn a_not_covering_frame_last_sent_by_a_stopped_loop_is_the_yellow_last_sent_row() {
+        for readers in [Readers::Reading, Readers::Unknown] {
+            let input = Facts {
+                liveness: Liveness::Stopped,
+                picture: None,
+                published: Some(NOT_COVERING),
+                readers,
+                ..facts()
+            };
+            let expected = plain_view(
+                Row::NotCoveringLastSent,
+                "state-badge-stopped",
+                Tone::Warning,
+                nothing(Some("state-strip-as-is-last-sent")),
+            );
+            let shown = view(&input);
+            assert_eq!(shown, expected, "{readers:?}");
+            assert!(shown.bare_output_warning().is_some(), "{readers:?}");
+        }
+    }
+
+    #[test]
+    fn a_not_covering_picture_shown_here_with_no_reader_is_the_yellow_shown_here_row() {
+        let input = Facts {
             readers: Readers::NoReader,
+            ..showing(NOT_COVERING)
+        };
+        let expected = plain_view(
+            Row::NotCoveringShownHere,
+            "state-badge-not-covering",
+            Tone::Warning,
+            preview(Some("state-strip-not-covering-not-sent")),
+        );
+        assert_eq!(view(&input), expected);
+        assert!(view(&input).bare_output_warning().is_some());
+        assert_eq!(
+            row_for_policy(Some(NOT_COVERING)),
+            Row::NotCoveringShownHere
+        );
+        // No picture on screen, the last composed frame not covering: the
+        // row's strip on no picture, as the as-is case has it.
+        let composed_only = Facts {
+            picture: None,
+            composed: Some(NOT_COVERING),
+            ..input
+        };
+        let expected = StateView {
+            picture: nothing(Some("state-strip-not-covering-not-sent")),
+            ..expected
+        };
+        assert_eq!(view(&composed_only), expected);
+    }
+
+    /// The window never reads the switch: a frame published with covering
+    /// off keeps the row yellow whatever the picture on screen is, and a
+    /// covered frame published ends it.
+    #[test]
+    fn the_row_follows_the_published_policy_not_the_switch() {
+        let mut seen = 0_u64;
+        for input in every_facts() {
+            let reader = input.readers != Readers::NoReader || input.reader_lately;
+            if input.published != Some(NOT_COVERING) || !reader {
+                continue;
+            }
+            let expected = if input.liveness == Liveness::Live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            };
+            assert_eq!(window_row(&input), expected, "{input:?}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+        let covered_again = Facts {
+            published: COVERED,
             ..facts()
         };
-        assert_eq!(window_row(&shown_here), Row::BareFaceShownHere);
-        assert_eq!(row_for_policy(not_covering), Row::BareFaceShownHere);
+        assert_eq!(window_row(&covered_again), Row::FaceCovered);
+    }
+
+    /// Covering switched on again: the picture on screen is covered at
+    /// once, but the last frame a reader took was planned with covering
+    /// off, so the row stays yellow; the first covered frame published
+    /// turns it green.
+    #[test]
+    fn switching_back_on_stays_yellow_until_a_covered_frame_is_published() {
+        let off = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(NOT_COVERING)
+        };
+        assert_eq!(view(&off).tone, Tone::Warning);
+        let on_not_yet_published = Facts {
+            published: Some(NOT_COVERING),
+            ..facts()
+        };
+        let shown = view(&on_not_yet_published);
+        assert_eq!(shown.row, Row::NotCoveringSent);
+        assert_eq!(shown.tone, Tone::Warning);
+        let covered_published = facts();
+        assert_eq!(view(&covered_published).row, Row::FaceCovered);
+        assert_eq!(view(&covered_published).tone, Tone::Positive);
+    }
+
+    /// "Show as is" and covering switched off say different things, so the
+    /// one never reads as the other's row.
+    #[test]
+    fn as_is_and_not_covering_never_swap_rows() {
+        let sent = |policy| Facts {
+            published: Some(policy),
+            ..facts()
+        };
+        let last_sent = |policy| Facts {
+            published: Some(policy),
+            liveness: Liveness::Stopped,
+            ..facts()
+        };
+        let shown_here = |policy| Facts {
+            readers: Readers::NoReader,
+            ..showing(policy)
+        };
+        let rows =
+            |policy| [sent(policy), last_sent(policy), shown_here(policy)].map(|f| window_row(&f));
+        let bare = [
+            Row::BareFaceSent,
+            Row::BareFaceLastSent,
+            Row::BareFaceShownHere,
+        ];
+        let not_covering = [
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
+        ];
+        assert_eq!(rows(AS_IS), bare);
+        assert_eq!(rows(NOT_COVERING), not_covering);
+        // What a reader may hold outranks what is only shown.
+        let both = Facts {
+            published: Some(AS_IS),
+            ..showing(NOT_COVERING)
+        };
+        assert_eq!(window_row(&both), Row::BareFaceSent);
+        let both = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(AS_IS)
+        };
+        assert_eq!(window_row(&both), Row::NotCoveringSent);
     }
 
     #[test]
@@ -3588,6 +3808,17 @@ mod tests {
     }
 
     #[test]
+    fn the_not_covering_strips_have_no_close() {
+        for row in [
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
+        ] {
+            assert!(!strip_can_close(row), "{row:?}");
+        }
+    }
+
+    #[test]
     fn a_closed_strip_returns_after_another_app_used_the_camera() {
         let mut dismissed = Dismissed::default();
         let teams = normal_camera("Teams");
@@ -3942,7 +4173,7 @@ mod tests {
         chosen
     }
 
-    const POLICIES: [Option<PolicyOutput>; 10] = [
+    const POLICIES: [Option<PolicyOutput>; 11] = [
         None,
         COVERED,
         Some(PolicyOutput::Holding),
@@ -3951,6 +4182,7 @@ mod tests {
         Some(IMAGE),
         Some(FREEZE),
         Some(AS_IS),
+        Some(NOT_COVERING),
         Some(PolicyOutput::NoPerson),
         Some(PolicyOutput::Neutral),
     ];
@@ -3970,8 +4202,8 @@ mod tests {
         pairs
     }
 
-    /// The inputs of the exhaustive test: 3 liveness x 33 (picture,
-    /// composed) pairs x 3 published x 3 readers x 2 waited-for reader
+    /// The inputs of the exhaustive test: 3 liveness x 41 (picture,
+    /// composed) pairs x 4 published x 3 readers x 2 waited-for reader
     /// (`reader_lately`) x 6 sessions x 3 capture
     /// errors (none, permission, busy) x 2 inference x 2 start x 2 transport
     /// start x 2 normal camera x 2 name pairs. The transport's failed start
@@ -3991,7 +4223,7 @@ mod tests {
     fn every_facts() -> impl Iterator<Item = Facts> {
         let pairs = picture_pairs();
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
-        let published = [None, COVERED, Some(AS_IS)];
+        let published = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -4007,7 +4239,20 @@ mod tests {
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
         let access = [None, Some(Access::Pending)];
-        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4 * 2 * 2;
+        let count = 3
+            * pairs.len()
+            * published.len()
+            * 3
+            * sessions.len()
+            * 3
+            * 2
+            * 2
+            * 2
+            * 2
+            * 2
+            * 4
+            * 2
+            * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
@@ -4062,7 +4307,18 @@ mod tests {
     /// `window_row` disagrees with it.
     fn expected_row(f: &Facts) -> Row {
         let reader = f.readers != Readers::NoReader || f.reader_lately;
+        let live = f.liveness == Liveness::Live;
+        if f.published == Some(NOT_COVERING) && reader {
+            return if live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            };
+        }
         let sent_as_is = f.published == Some(AS_IS) && reader;
+        if !sent_as_is && f.picture == Some(NOT_COVERING) && live {
+            return Row::NotCoveringShownHere;
+        }
         let permission_off = f.capture_error == Some(CaptureErrorKind::Permission);
         match (
             sent_as_is,
@@ -4103,8 +4359,7 @@ mod tests {
             Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => Row::FaceNotFoundSolid,
             Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => Row::FaceNotFoundImage,
             Some(FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
-            // The bare-face case until the window has a row of its own for it.
-            Some(PolicyOutput::NotCovering) => Row::BareFaceShownHere,
+            Some(PolicyOutput::NotCovering) => Row::NotCoveringShownHere,
             Some(FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
             Some(NoPerson) => Row::NoPerson,
             Some(Neutral) | None => Row::Preparing,
@@ -4133,7 +4388,11 @@ mod tests {
             | Row::FaceNotFoundFrozen
             | Row::BareFaceSent => ("state-badge-looking-for-face", garim_app),
             Row::BareFaceShownHere => ("state-badge-looking-for-face", None),
-            Row::BareFaceLastSent | Row::Stopped => ("state-badge-stopped", None),
+            Row::NotCoveringSent => ("state-badge-not-covering", garim_app),
+            Row::NotCoveringShownHere => ("state-badge-not-covering", None),
+            Row::BareFaceLastSent | Row::NotCoveringLastSent | Row::Stopped => {
+                ("state-badge-stopped", None)
+            }
             Row::Starting | Row::CameraAccessAsking => ("state-badge-preparing", None),
             Row::Preparing => ("state-badge-preparing", garim_app),
             Row::NoPerson => ("state-badge-no-person", garim_app),
@@ -4190,13 +4449,16 @@ mod tests {
         }
     }
 
-    /// A bare face is on screen or may be held by a reader.
+    /// A bare face, or a frame planned with covering off, is on screen or
+    /// may be held by a reader.
     fn bare_face(input: &Facts, row: Row) -> bool {
         let reader = input.readers != Readers::NoReader || input.reader_lately;
         let rule_16_reached = expected_policy_row(input.composed) == row;
-        (input.published == Some(AS_IS) && reader)
-            || (input.picture == Some(AS_IS) && input.liveness == Liveness::Live)
-            || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_16_reached)
+        let uncovered =
+            |policy: Option<PolicyOutput>| policy == Some(AS_IS) || policy == Some(NOT_COVERING);
+        (uncovered(input.published) && reader)
+            || (uncovered(input.picture) && input.liveness == Liveness::Live)
+            || (input.picture.is_none() && uncovered(input.composed) && rule_16_reached)
     }
 
     /// The action the design gives `row` under `input`, written out again:
@@ -4235,9 +4497,14 @@ mod tests {
         let expect_nothing = !panel
             && (matches!(
                 row,
-                Row::BareFaceLastSent | Row::Stopped | Row::Starting | Row::CameraAccessAsking
+                Row::BareFaceLastSent
+                    | Row::NotCoveringLastSent
+                    | Row::Stopped
+                    | Row::Starting
+                    | Row::CameraAccessAsking
             ) || !live
-                || (row == Row::BareFaceShownHere && input.picture.is_none()));
+                || (matches!(row, Row::BareFaceShownHere | Row::NotCoveringShownHere)
+                    && input.picture.is_none()));
         assert_eq!(nothing, expect_nothing, "{input:?}");
         if row == Row::CameraAccessAsking {
             let asking = Some(Message::plain(ASKING));
@@ -4271,6 +4538,9 @@ mod tests {
             Row::BareFaceSent,
             Row::BareFaceLastSent,
             Row::BareFaceShownHere,
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
         ];
         let warned = shown.bare_output_warning().is_some();
         assert_eq!(warned, bare_rows.contains(&row), "{input:?}");
@@ -4306,7 +4576,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 2 * 4 * 2 * 287_712);
+        assert_eq!(count, 2 * 2 * 4 * 2 * 425_088);
         // The recovery rows' facts are swept on their own, below, with and
         // without the camera group shown.
         for input in recovery_facts(&facts()) {
@@ -4801,10 +5071,13 @@ mod tests {
     }
 
     /// Every row, in the order of [`Row`]'s declaration.
-    const ROWS: [Row; 24] = [
+    const ROWS: [Row; 27] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
+        Row::NotCoveringSent,
+        Row::NotCoveringLastSent,
+        Row::NotCoveringShownHere,
         Row::NormalCameraInUse,
         Row::CameraPermissionOff,
         Row::CameraAccessAsking,
@@ -5251,7 +5524,13 @@ mod tests {
     /// loop can reopen and is reopening.
     fn recovery_sweep() -> impl Iterator<Item = Facts> {
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
-        let policies = [None, Some(AS_IS), COVERED, Some(PolicyOutput::Neutral)];
+        let policies = [
+            None,
+            Some(AS_IS),
+            Some(NOT_COVERING),
+            COVERED,
+            Some(PolicyOutput::Neutral),
+        ];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -5273,7 +5552,7 @@ mod tests {
         // (`camera_unavailable`, `camera_silent`): the second only with the
         // first, as `window::pass::facts` sets them.
         let camera = [(false, false), (true, false), (true, true)];
-        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
+        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
@@ -5315,18 +5594,27 @@ mod tests {
     }
 
     /// The row the rules above the recovery rows give, from their own
-    /// conditions: the bare-face rows, the normal camera, the permission;
-    /// and the one bare-face row a rule below them gives.
+    /// conditions: the bare-face and not-covering rows, the normal camera,
+    /// the permission; and the two shown-here rows a rule below them gives.
     fn row_above_recovery(f: &Facts) -> Option<Row> {
         let live = f.liveness == Liveness::Live;
-        if f.published == Some(AS_IS) && (f.readers != Readers::NoReader || f.reader_lately) {
+        let reader = f.readers != Readers::NoReader || f.reader_lately;
+        if f.published == Some(AS_IS) && reader {
             Some(if live {
                 Row::BareFaceSent
             } else {
                 Row::BareFaceLastSent
             })
+        } else if f.published == Some(NOT_COVERING) && reader {
+            Some(if live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            })
         } else if f.picture == Some(AS_IS) && live {
             Some(Row::BareFaceShownHere)
+        } else if f.picture == Some(NOT_COVERING) && live {
+            Some(Row::NotCoveringShownHere)
         } else if f.normal_camera_in_use {
             Some(Row::NormalCameraInUse)
         } else if f.capture_error == Some(CaptureErrorKind::Permission) {
@@ -5334,6 +5622,9 @@ mod tests {
         } else if f.picture.is_none() && f.composed == Some(AS_IS) && reaches_rule_16(f) {
             // Rule 17: no picture on screen, the last composed frame as is.
             Some(Row::BareFaceShownHere)
+        } else if f.picture.is_none() && f.composed == Some(NOT_COVERING) && reaches_rule_16(f) {
+            // Rule 17 again, the last composed frame planned without covering.
+            Some(Row::NotCoveringShownHere)
         } else {
             None
         }
@@ -5342,8 +5633,8 @@ mod tests {
     /// Whether the sweep's facts pass rules 5 to 15 (the sweep never sets
     /// `inference_failed`): a live loop, no failed start, and the Garim
     /// Camera fed by Garim, or by another program while nothing reads it.
-    /// Rule 14 cannot apply here, since it is asked only with an as-is
-    /// composed frame.
+    /// Rule 14 cannot apply here, since it is asked only with an as-is or
+    /// not-covering composed frame.
     fn reaches_rule_16(f: &Facts) -> bool {
         let nobody_reads = f.readers == Readers::NoReader && !f.reader_lately;
         f.liveness == Liveness::Live
@@ -5407,6 +5698,9 @@ mod tests {
             Row::BareFaceSent,
             Row::BareFaceLastSent,
             Row::BareFaceShownHere,
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
             Row::NormalCameraInUse,
             Row::CameraPermissionOff,
         ];
@@ -5429,7 +5723,7 @@ mod tests {
             assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
-        assert_eq!(count, 3 * 4 * 2 * 276_480);
+        assert_eq!(count, 3 * 4 * 2 * 540_000);
     }
 
     /// The strip of a camera that gives no usable picture shows exactly on
@@ -6532,7 +6826,42 @@ mod tests {
             ),
             (Row::BareFaceShownHere, showing(AS_IS)),
         ];
-        for (row, input) in bare {
+        assert_background_note_changes_nothing(bare);
+    }
+
+    #[test]
+    fn a_background_note_never_replaces_a_not_covering_row() {
+        let not_covering = [
+            (
+                Row::NotCoveringSent,
+                Facts {
+                    published: Some(NOT_COVERING),
+                    ..showing(NOT_COVERING)
+                },
+            ),
+            (
+                Row::NotCoveringLastSent,
+                Facts {
+                    published: Some(NOT_COVERING),
+                    liveness: Liveness::Stopped,
+                    ..facts()
+                },
+            ),
+            (
+                Row::NotCoveringShownHere,
+                Facts {
+                    readers: Readers::NoReader,
+                    ..showing(NOT_COVERING)
+                },
+            ),
+        ];
+        assert_background_note_changes_nothing(not_covering);
+    }
+
+    /// Each background note leaves each `(row, facts)` view, its warning
+    /// included, as it is without the note.
+    fn assert_background_note_changes_nothing(cases: [(Row, Facts); 3]) {
+        for (row, input) in cases {
             let without = view(&input);
             assert_eq!(without.row, row);
             for (note, _) in BACKGROUND_NOTES {

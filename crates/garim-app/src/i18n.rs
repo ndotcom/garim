@@ -1200,6 +1200,88 @@ mod tests {
         assert_eq!(ko, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요");
     }
 
+    /// The strings of covering switched off (비활성), with their files and
+    /// texts in Korean and English, each a draft in both languages, marked
+    /// on the line directly above it. Read by lines from text with either
+    /// line ending, so a CRLF checkout reads the same.
+    const COVERING_OFF_STRINGS: [(&str, &str, &str); 6] = [
+        ("controls-style-off", "비활성", "Off"),
+        (
+            "controls-off-note",
+            "얼굴을 가리지 않아요",
+            "Faces are not covered",
+        ),
+        (
+            "state-badge-not-covering",
+            "얼굴 안 가리는 중",
+            "Not covering",
+        ),
+        (
+            "state-strip-not-covering-sent",
+            "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요",
+            "Cover style is Off, so faces are sent uncovered",
+        ),
+        (
+            "state-strip-not-covering-not-sent",
+            "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요",
+            "Cover style is Off. Faces are not covered",
+        ),
+        (
+            "settings-face-lost-off-note",
+            "가리는 방식이 비활성인 동안에는 쓰이지 않아요",
+            "Not used while Cover style is Off",
+        ),
+    ];
+
+    #[test]
+    fn the_covering_off_strings_are_drafts_and_exact_in_both_languages() {
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in COVERING_OFF_STRINGS {
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+        }
+        let with_app = "state-badge-not-covering-with-app";
+        for (source, expected) in [
+            (EN_STATE, "Not covering · Zoom"),
+            (KO_STATE, "얼굴 안 가리는 중 · Zoom"),
+        ] {
+            let (text, errors) = format_raw(source, with_app, Some("Zoom"), None);
+            assert_eq!(errors, 0);
+            assert_eq!(text.replace(['\u{2068}', '\u{2069}'], ""), expected);
+        }
+        let ids = COVERING_OFF_STRINGS.map(|(id, ..)| id);
+        let files = [
+            (EN_CONTROLS, KO_CONTROLS),
+            (EN_STATE, KO_STATE),
+            (EN_SETTINGS, KO_SETTINGS),
+        ];
+        for ending in ["\n", "\r\n"] {
+            for id in ids.into_iter().chain([with_app]) {
+                let (en, ko) = files
+                    .into_iter()
+                    .find(|(en, _)| ids_in(en).contains(id))
+                    .unwrap_or_else(|| panic!("{id} in no file"));
+                for (tag, source) in [("en", en), ("ko", ko)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    assert!(
+                        marked_covering_off_draft(&text, id),
+                        "{tag} {id} {ending:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the line directly above `id`'s entry in `source` is the
+    /// covering-off strings' draft mark.
+    fn marked_covering_off_draft(source: &str, id: &str) -> bool {
+        const MARK: &str = "# draft (covering off): not yet confirmed by the maintainer";
+        let lines: Vec<&str> = source.lines().collect();
+        let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+        let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+        mark == Some(MARK)
+    }
+
     /// The no-camera strip tells the user to press the button, so in each
     /// language it holds the button's label: a renamed label fails here,
     /// and whoever renames it rewrites the sentence. A label shortened to
@@ -1263,7 +1345,12 @@ mod tests {
             assert!(marked_draft(EN_CONTROLS, id), "en {id}");
             let draft_in_korean = id.starts_with("controls-emoji-")
                 || id.starts_with("picker-")
-                || *id == "controls-background-change";
+                || [
+                    "controls-background-change",
+                    "controls-style-off",
+                    "controls-off-note",
+                ]
+                .contains(id);
             assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");
         }
     }
@@ -1434,7 +1521,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 24] = [
+    const HELP_TEXT: [(&str, &str, &str); 26] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -1522,6 +1609,11 @@ mod tests {
             "If \"Show as is\" is chosen in Settings, the picture goes out uncovered while no face is found.",
         ),
         (
+            "help-bare-off",
+            "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 화면이 그대로 나가요.",
+            "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
+        ),
+        (
             "help-show-title",
             "일부러 얼굴을 보여 주려면",
             "Showing my face on purpose",
@@ -1530,6 +1622,11 @@ mod tests {
             "help-show-1",
             "회의 앱에서 원래 쓰던 카메라를 고르면 돼요.",
             "Choose your usual camera in the meeting app.",
+        ),
+        (
+            "help-show-off",
+            "가리는 방식에서 '비활성'을 고르면 다른 방식을 고르거나 가림을 다시 시작할 때까지 얼굴을 가리지 않아요.",
+            "Or choose \"Off\" as the cover style: faces stay uncovered until you choose a style again or restart Garim.",
         ),
         ("help-stop-title", "영상을 끄려면", "Stopping video"),
         (
@@ -1551,8 +1648,8 @@ mod tests {
 
     /// The labels Help quotes are the Settings strings they name, in each
     /// language: 영상에서 얼굴을 못 찾을 때 (the group), 그대로 보여주기
-    /// (its option) and 마스크 (the style). The Korean quotes with `'`,
-    /// the English with `"`.
+    /// (its option), 마스크 (the style) and 비활성 (covering switched off,
+    /// twice). The Korean quotes with `'`, the English with `"`.
     #[test]
     fn the_quoted_settings_labels_in_help_are_the_settings_strings() {
         for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
@@ -1561,6 +1658,8 @@ mod tests {
                 ("help-blurred-2", "settings-face-lost"),
                 ("help-bare-2", "settings-face-lost-as-is"),
                 ("help-mask-blur-2", "controls-style-mask"),
+                ("help-bare-off", "controls-style-off"),
+                ("help-show-off", "controls-style-off"),
             ] {
                 let text = strings.label(help);
                 let quoted: Vec<&str> = text.split(quote).collect();

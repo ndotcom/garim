@@ -158,7 +158,8 @@ fn english_start() -> StartLanguage {
 fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tree {
     let strings = Strings::for_system(locale, System::Macos);
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
-        settings_view(ui, &strings, (user, None, no_fill(), true), start, None);
+        let parts = (user, None, no_fill(), true, Covering::On);
+        settings_view(ui, &strings, parts, start, None);
     })
 }
 
@@ -204,7 +205,7 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
         let section = CameraSection { items, note };
         let user = UserSettings::default();
-        let parts = (&user, Some(section), no_fill(), true);
+        let parts = (&user, Some(section), no_fill(), true, Covering::On);
         settings_view(ui, &strings, parts, &english_start(), None);
     })
 }
@@ -586,6 +587,8 @@ struct Screen {
     ring: bool,
     /// Whether the 자동 업데이트 group is drawn (macOS's answer).
     auto_update: bool,
+    /// Covering as the App holds it.
+    covering: Covering,
     out: SettingsOutput,
 }
 
@@ -599,6 +602,7 @@ impl Screen {
             link: true,
             ring: true,
             auto_update: true,
+            covering: Covering::On,
             out: SettingsOutput::default(),
         }
     }
@@ -610,7 +614,7 @@ impl Screen {
             reveal: false,
             ring: self.ring,
         };
-        let parts = (&self.user, None, fill, self.auto_update);
+        let parts = (&self.user, None, fill, self.auto_update, self.covering);
         self.out = settings_view(ui, &self.strings, parts, &english_start(), None);
         if let Some(next) = self.out.chosen {
             self.user = next;
@@ -1181,6 +1185,42 @@ fn the_fill_block_fills_its_gap_exactly() {
                 assert_eq!(wraps, width == NARROW, "{context}");
             }
         }
+    }
+}
+
+/// While covering is off the face-lost rows say, in one note under them,
+/// that the setting is not used then; they stay editable, and the note is
+/// gone once covering is on.
+#[test]
+fn the_face_lost_rows_say_they_are_unused_while_covering_is_off() {
+    for locale in [Locale::En, Locale::Ko] {
+        let mut screen = Screen::new(locale, UserSettings::default());
+        let note = screen.strings.label("settings-face-lost-off-note");
+        let tree = screen.pass(Vec::new());
+        assert!(!tree.texts().contains(&note), "{locale:?}: shown while on");
+        screen.covering = Covering::Off;
+        let tree = screen.pass(Vec::new());
+        let shown: Vec<_> = tree
+            .nodes
+            .iter()
+            // The label's node, not the text run egui adds under it.
+            .filter(|node| node.role() == Role::Label && node.value() == Some(note.as_str()))
+            .collect();
+        let [node] = shown[..] else {
+            panic!("{locale:?}: the note shown {} times", shown.len());
+        };
+        let face_lost = screen.strings.label(FACE_LOST_ID);
+        let margin = screen.strings.label(MARGIN_ID);
+        let group = |name: &str| bounds(tree.named(name).expect("a group"));
+        let at = bounds(node);
+        assert!(at.top() >= group(&face_lost).bottom(), "{locale:?}: {at:?}");
+        assert!(at.bottom() <= group(&margin).top(), "{locale:?}: {at:?}");
+        // Still editable: a click chooses.
+        let freeze = screen.strings.label("settings-face-lost-freeze");
+        let row = tree.named(&freeze).expect("the freeze row");
+        assert!(!row.is_disabled(), "{locale:?}");
+        screen.click(bounds(row).center());
+        assert_eq!(screen.user.face_lost, FaceLost::Freeze, "{locale:?}");
     }
 }
 

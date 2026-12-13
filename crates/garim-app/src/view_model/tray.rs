@@ -8,8 +8,9 @@
 //! - The tray reads the same row as the window ([`window_view`]); its
 //!   states of its own are the two clauses of rule 4 of [`tray_view`]: the
 //!   resting rule, and "nobody reads" while the window shows a picture.
-//! - A bare face that is sent, may be held by a reader, or is shown never
-//!   gets a mask glyph, and its sentence is the window's bare-face warning.
+//! - A bare face, or a frame planned with covering off, that is sent, may
+//!   be held by a reader, or is shown never gets a mask glyph, and its
+//!   sentence is the window's bare-face warning.
 
 use garim_core::CaptureErrorKind;
 
@@ -51,8 +52,12 @@ pub struct TrayView {
 /// loop). Total; the first matching rule wins:
 ///
 /// 1. A bare-face row ([`Row::BareFaceSent`], [`Row::BareFaceLastSent`],
-///    [`Row::BareFaceShownHere`]): [`Glyph::Camera`], and the window's
-///    [`super::StateView::bare_output_warning`] as the sentence.
+///    [`Row::BareFaceShownHere`]) or a not-covering row
+///    ([`Row::NotCoveringSent`], [`Row::NotCoveringLastSent`],
+///    [`Row::NotCoveringShownHere`]): [`Glyph::Camera`], and the window's
+///    [`super::StateView::bare_output_warning`] as the sentence. The camera
+///    glyph already means that the picture goes out without the cover, which
+///    is what covering switched off does, so it has no glyph of its own.
 /// 2. [`Row::NormalCameraInUse`]: [`Glyph::Camera`], with the window's
 ///    strip as the sentence (ui-spec section 6: the tooltip carries the
 ///    same sentence), or its badge when no app name is known.
@@ -89,15 +94,20 @@ pub struct TrayView {
 /// safe because rule 1 counts an unknown count as a possible reader, so a
 /// bare face that may be held is said before rule 4 is reached.
 ///
-/// A bare-face row never gets a mask glyph and never reads covered or
-/// resting: with the window hidden, the tray is the status line that
-/// `privacy-invariants.md` asks for while a bare face goes out.
+/// A bare-face or not-covering row never gets a mask glyph and never reads
+/// covered or resting: with the window hidden, the tray is the status line
+/// that `privacy-invariants.md` asks for while a bare face goes out.
 pub fn tray_view(facts: &Facts, wanted: bool, setup: Option<SetupStep>) -> TrayView {
     // The tray offers no action, so whether the camera group would show
     // does not matter here.
     let view = window_view(facts, false);
     let (glyph, sentence) = match view.row {
-        Row::BareFaceSent | Row::BareFaceLastSent | Row::BareFaceShownHere => {
+        Row::BareFaceSent
+        | Row::BareFaceLastSent
+        | Row::BareFaceShownHere
+        | Row::NotCoveringSent
+        | Row::NotCoveringLastSent
+        | Row::NotCoveringShownHere => {
             // `window_view` always gives these rows their warning; the
             // badge only keeps the function total.
             let warning = view.bare_output_warning().unwrap_or(&view.badge);
@@ -180,7 +190,10 @@ fn glyph_for(row: Row) -> Glyph {
         Row::NormalCameraInUse
         | Row::BareFaceSent
         | Row::BareFaceLastSent
-        | Row::BareFaceShownHere => Glyph::Camera,
+        | Row::BareFaceShownHere
+        | Row::NotCoveringSent
+        | Row::NotCoveringLastSent
+        | Row::NotCoveringShownHere => Glyph::Camera,
         Row::CameraPermissionOff
         | Row::GarimCameraMissing
         | Row::NotFeeding
@@ -274,6 +287,7 @@ mod tests {
     const IMAGE: PolicyOutput =
         PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
     const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
     const READERS: [Readers; 3] = [Readers::NoReader, Readers::Reading, Readers::Unknown];
     const LIVENESS: [Liveness; 3] = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
@@ -281,6 +295,11 @@ mod tests {
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
+    ];
+    const NOT_COVERING_ROWS: [Row; 3] = [
+        Row::NotCoveringSent,
+        Row::NotCoveringLastSent,
+        Row::NotCoveringShownHere,
     ];
     const RESTING: &str = "state-badge-resting";
 
@@ -348,7 +367,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 25] = [
+    const ALL_ROWS: [Row; 28] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -374,6 +393,9 @@ mod tests {
         Row::CameraAccessAsking,
         Row::NoCamera,
         Row::ChosenCameraAbsent,
+        Row::NotCoveringSent,
+        Row::NotCoveringLastSent,
+        Row::NotCoveringShownHere,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -404,6 +426,9 @@ mod tests {
             Row::CameraAccessAsking => 22,
             Row::NoCamera => 23,
             Row::ChosenCameraAbsent => 24,
+            Row::NotCoveringSent => 25,
+            Row::NotCoveringLastSent => 26,
+            Row::NotCoveringShownHere => 27,
         }
     }
 
@@ -428,6 +453,19 @@ mod tests {
                 ..facts()
             },
             Row::BareFaceShownHere => showing(AS_IS),
+            Row::NotCoveringSent => Facts {
+                published: Some(NOT_COVERING),
+                ..showing(NOT_COVERING)
+            },
+            Row::NotCoveringLastSent => Facts {
+                liveness: Liveness::Stopped,
+                published: Some(NOT_COVERING),
+                ..facts()
+            },
+            Row::NotCoveringShownHere => Facts {
+                readers: Readers::NoReader,
+                ..showing(NOT_COVERING)
+            },
             Row::NormalCameraInUse => Facts {
                 normal_camera_in_use: true,
                 ..facts()
@@ -490,6 +528,9 @@ mod tests {
             Row::BareFaceSent
             | Row::BareFaceLastSent
             | Row::BareFaceShownHere
+            | Row::NotCoveringSent
+            | Row::NotCoveringLastSent
+            | Row::NotCoveringShownHere
             | Row::NormalCameraInUse => Glyph::Camera,
             Row::CameraPermissionOff
             | Row::GarimCameraMissing
@@ -757,10 +798,11 @@ mod tests {
             Some(IMAGE),
             Some(FREEZE),
             Some(AS_IS),
+            Some(NOT_COVERING),
             Some(PolicyOutput::NoPerson),
             Some(PolicyOutput::Neutral),
         ];
-        let published = [None, COVERED, Some(AS_IS)];
+        let published = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -781,7 +823,7 @@ mod tests {
         let count = 3
             * pictures.len()
             * pictures.len()
-            * 3
+            * published.len()
             * 3
             * sessions.len()
             * 3
@@ -919,7 +961,7 @@ mod tests {
 
     #[test]
     fn a_bare_face_tray_is_unchanged_by_a_background_note() {
-        for row in BARE_ROWS {
+        for row in BARE_ROWS.into_iter().chain(NOT_COVERING_ROWS) {
             let input = facts_for(row);
             for note in every_note() {
                 let with = Facts {
@@ -1029,6 +1071,7 @@ mod tests {
                 && input.readers != Readers::Reading
                 && !input.reader_lately
                 && !BARE_ROWS.contains(&row)
+                && !NOT_COVERING_ROWS.contains(&row)
                 && row != Row::NormalCameraInUse;
             if !applies {
                 continue;
@@ -1181,12 +1224,12 @@ mod tests {
         }
     }
 
-    /// The bare-face rows of every input, with the window's view and the
-    /// tray's.
-    fn bare_face_inputs() -> impl Iterator<Item = (Facts, StateView, TrayView)> {
-        every_input().filter_map(|(input, wanted)| {
+    /// The inputs of every input whose row is one of `rows`, with the
+    /// window's view and the tray's.
+    fn inputs_on(rows: [Row; 3]) -> impl Iterator<Item = (Facts, StateView, TrayView)> {
+        every_input().filter_map(move |(input, wanted)| {
             let view = window_view(&input, false);
-            BARE_ROWS.contains(&view.row).then(|| {
+            rows.contains(&view.row).then(|| {
                 let shown = tray_view(&input, wanted, None);
                 (input, view, shown)
             })
@@ -1195,16 +1238,40 @@ mod tests {
 
     #[test]
     fn a_bare_face_row_never_has_a_mask_glyph() {
+        assert_never_a_mask_glyph(BARE_ROWS);
+    }
+
+    #[test]
+    fn a_not_covering_row_never_has_a_mask_glyph() {
+        assert_never_a_mask_glyph(NOT_COVERING_ROWS);
+    }
+
+    /// Every input on `rows` gives the camera glyph, and the sweep reaches
+    /// each of the rows.
+    fn assert_never_a_mask_glyph(rows: [Row; 3]) {
         let mut seen = [false; 3];
-        for (input, view, shown) in bare_face_inputs() {
+        for (input, view, shown) in inputs_on(rows) {
             assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
-            seen[index(view.row)] = true;
+            if let Some(position) = rows.iter().position(|row| *row == view.row) {
+                seen[position] = true;
+            }
         }
         assert_eq!(seen, [true; 3]);
     }
 
     #[test]
     fn a_bare_face_row_never_reads_covered_or_resting() {
+        assert_never_covered_or_resting(BARE_ROWS);
+    }
+
+    #[test]
+    fn a_not_covering_row_never_reads_covered_or_resting() {
+        assert_never_covered_or_resting(NOT_COVERING_ROWS);
+    }
+
+    /// Every input on `rows` says the window's warning in the tray, never a
+    /// covered, resting or face-lost sentence.
+    fn assert_never_covered_or_resting(rows: [Row; 3]) {
         let forbidden = [
             "state-badge-face-covered",
             "state-badge-face-covered-with-app",
@@ -1212,11 +1279,52 @@ mod tests {
             "state-badge-looking-for-face",
             "state-badge-looking-for-face-with-app",
         ];
-        for (input, view, shown) in bare_face_inputs() {
+        for (input, view, shown) in inputs_on(rows) {
             let warning = view.bare_output_warning();
             assert!(warning.is_some(), "{input:?}");
             assert_eq!(Some(&shown.sentence), warning, "{input:?}");
             assert!(!forbidden.contains(&shown.sentence.id()), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_not_covering_row_puts_its_warning_in_the_sentence() {
+        let expected = [
+            "state-strip-not-covering-sent",
+            "state-strip-as-is-last-sent",
+            "state-strip-not-covering-not-sent",
+        ];
+        for (row, id) in NOT_COVERING_ROWS.into_iter().zip(expected) {
+            let input = facts_for(row);
+            for wanted in [false, true] {
+                let shown = tray_view(&input, wanted, None);
+                assert_eq!(shown.glyph, Glyph::Camera, "{row:?}");
+                assert_eq!(shown.sentence.id(), id, "{row:?}");
+            }
+        }
+    }
+
+    /// With the window hidden the tray is the status line: a frame planned
+    /// with covering off that a reader takes, or may still hold after the
+    /// loop stopped, is said there.
+    #[test]
+    fn a_not_covering_frame_sent_while_hidden_is_said_by_the_tray() {
+        let sent = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(NOT_COVERING)
+        };
+        let last_sent = Facts {
+            liveness: Liveness::Stopped,
+            published: Some(NOT_COVERING),
+            ..idle()
+        };
+        for (input, id) in [
+            (sent, "state-strip-not-covering-sent"),
+            (last_sent, "state-strip-as-is-last-sent"),
+        ] {
+            let shown = tray_view(&input, false, None);
+            assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
+            assert_eq!(shown.sentence, Message::plain(id), "{input:?}");
         }
     }
 
@@ -1368,8 +1476,9 @@ mod tests {
     /// While the keeper waits for a reader that left (a known zero) or
     /// cannot be counted (unknown), with the window not shown (no picture),
     /// the row and the tray say what they said while the reader was there,
-    /// never "resting"; "show as is" still warns of the bare frame, and a
-    /// loop another host feeds still reads as such.
+    /// never "resting"; "show as is" and covering switched off still warn of
+    /// the uncovered frame, and a loop another host feeds still reads as
+    /// such.
     #[test]
     fn the_row_and_the_tray_during_the_wait_say_what_is_sent() {
         // `Stopped`: a running loop whose last composed frame is stale.
@@ -1379,7 +1488,14 @@ mod tests {
                 [SessionState::Owner, SessionState::NotOwner].map(|s| (liveness, s))
             });
         for (liveness, session) in cases {
-            for policy in [PolicyOutput::Covered, BLUR, SOLID, FREEZE, AS_IS] {
+            for policy in [
+                PolicyOutput::Covered,
+                BLUR,
+                SOLID,
+                FREEZE,
+                AS_IS,
+                NOT_COVERING,
+            ] {
                 let with_reader = Facts {
                     liveness,
                     picture: None,
@@ -1415,8 +1531,8 @@ mod tests {
     }
 
     /// Once the reader is known to be gone, the window's row is the
-    /// policy's, and the tray rests, but for "as is", whose bare frame the
-    /// tray still warns of.
+    /// policy's, and the tray rests, but for "as is" and covering switched
+    /// off, whose uncovered frame the tray still warns of.
     fn assert_gone_reader_reads_the_policy(gone: &Facts, policy: PolicyOutput) {
         assert_eq!(
             window_view(gone, false).row,
@@ -1424,10 +1540,14 @@ mod tests {
             "{policy:?}"
         );
         let tray = tray_view(gone, false, None);
-        if policy == AS_IS {
+        let warning = match policy {
+            AS_IS => Some("state-strip-as-is-not-sent"),
+            NOT_COVERING => Some("state-strip-not-covering-not-sent"),
+            _ => None,
+        };
+        if let Some(warning) = warning {
             assert_eq!(tray.glyph, Glyph::Camera, "{policy:?}");
-            let warning = Message::plain("state-strip-as-is-not-sent");
-            assert_eq!(tray.sentence, warning, "{policy:?}");
+            assert_eq!(tray.sentence, Message::plain(warning), "{policy:?}");
         } else {
             assert_eq!(tray.glyph, Glyph::HollowMask, "{policy:?}");
             assert_eq!(tray.sentence, Message::plain(RESTING), "{policy:?}");
@@ -1443,9 +1563,7 @@ mod tests {
             IMAGE => Row::FaceNotFoundImage,
             FREEZE => Row::FaceNotFoundFrozen,
             AS_IS => Row::BareFaceShownHere,
-            // The bare-face case, with the camera glyph, until the window
-            // has a row of its own for covering switched off.
-            PolicyOutput::NotCovering => Row::BareFaceShownHere,
+            NOT_COVERING => Row::NotCoveringShownHere,
             PolicyOutput::NoPerson => Row::NoPerson,
             PolicyOutput::Neutral => Row::Preparing,
         }
@@ -1566,7 +1684,8 @@ mod tests {
 
     #[test]
     fn a_bare_face_or_normal_camera_row_outranks_the_setup_step_in_the_tray() {
-        for row in BARE_ROWS.into_iter().chain([Row::NormalCameraInUse]) {
+        let rows = BARE_ROWS.into_iter().chain(NOT_COVERING_ROWS);
+        for row in rows.chain([Row::NormalCameraInUse]) {
             let input = facts_for(row);
             assert_eq!(window_row(&input), row, "premise");
             for wanted in [true, false] {
@@ -1676,10 +1795,11 @@ mod tests {
     }
 
     /// The one class of input whose tray is not the tray of the rule below:
-    /// no picture held, a composed frame that goes as is, nobody reads.
+    /// no picture held, a composed frame that goes as is (by "show as is" or
+    /// with covering off), nobody reads.
     fn as_is_composed_with_no_picture_nobody_reads(f: &Facts) -> bool {
         f.picture.is_none()
-            && f.composed == Some(AS_IS)
+            && (f.composed == Some(AS_IS) || f.composed == Some(NOT_COVERING))
             && f.readers == Readers::NoReader
             && !f.reader_lately
     }
@@ -1721,7 +1841,11 @@ mod tests {
             let before = tray_with_the_resting_rule(&input, wanted, None);
             if as_is_composed_with_no_picture_nobody_reads(&input) && shown != before {
                 assert_eq!(shown.glyph, Glyph::Camera, "{input:?} {wanted}");
-                let warning = Message::plain("state-strip-as-is-not-sent");
+                let warning = Message::plain(if input.composed == Some(AS_IS) {
+                    "state-strip-as-is-not-sent"
+                } else {
+                    "state-strip-not-covering-not-sent"
+                });
                 assert_eq!(shown.sentence, warning, "{input:?} {wanted}");
                 exempt += 1;
                 continue;
@@ -1755,14 +1879,23 @@ mod tests {
     /// reader, and none the keeper waits for, read [`Row::Resting`].
     fn window_row_with_the_resting_rule(facts: &Facts) -> Row {
         let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
+        let live = facts.liveness == Liveness::Live;
         if facts.published == Some(AS_IS) && reader_may_hold {
-            if facts.liveness == Liveness::Live {
+            if live {
                 Row::BareFaceSent
             } else {
                 Row::BareFaceLastSent
             }
-        } else if facts.picture == Some(AS_IS) && facts.liveness == Liveness::Live {
+        } else if facts.published == Some(NOT_COVERING) && reader_may_hold {
+            if live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            }
+        } else if facts.picture == Some(AS_IS) && live {
             Row::BareFaceShownHere
+        } else if facts.picture == Some(NOT_COVERING) && live {
+            Row::NotCoveringShownHere
         } else if facts.normal_camera_in_use {
             Row::NormalCameraInUse
         } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
@@ -1826,7 +1959,12 @@ mod tests {
             action: None,
         };
         let (glyph, sentence) = match view.row {
-            Row::BareFaceSent | Row::BareFaceLastSent | Row::BareFaceShownHere => {
+            Row::BareFaceSent
+            | Row::BareFaceLastSent
+            | Row::BareFaceShownHere
+            | Row::NotCoveringSent
+            | Row::NotCoveringLastSent
+            | Row::NotCoveringShownHere => {
                 let warning = view.bare_output_warning().unwrap_or(&view.badge);
                 (Glyph::Camera, warning.clone())
             }

@@ -41,15 +41,66 @@ fn draw_with(
     pictures: &mut EmojiPictures,
     events: Vec<egui::Event>,
 ) -> (Tree, Option<UserSettings>, Rect) {
-    let mut chosen = None;
+    let (tree, output, rect) = draw_covering(
+        ctx,
+        (strings, user, Covering::On),
+        has_segmenter,
+        pictures,
+        events,
+    );
+    (tree, output.chosen, rect)
+}
+
+/// One pass of the controls with `events` and covering as `covering`, the
+/// background model usable when `has_segmenter`; the tree, the whole
+/// output and the controls' rect.
+fn draw_covering(
+    ctx: &egui::Context,
+    (strings, user, covering): (&Strings, &UserSettings, Covering),
+    has_segmenter: bool,
+    pictures: &mut EmojiPictures,
+    events: Vec<egui::Event>,
+) -> (Tree, ControlsOutput, Rect) {
+    let mut output = ControlsOutput::default();
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
+        let choices = (user, covering);
         let scope =
-            ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, false, true));
-        chosen = scope.inner.chosen;
+            ui.scope(|ui| controls(ui, strings, choices, pictures, has_segmenter, false, true));
+        output = scope.inner;
         rect = scope.response.rect;
     });
-    (tree, chosen, rect)
+    (tree, output, rect)
+}
+
+/// A click on the item named `name` with covering as `covering`; the
+/// output of the pass that took the click.
+fn click_covering(
+    strings: &Strings,
+    user: &UserSettings,
+    covering: Covering,
+    name: &str,
+) -> ControlsOutput {
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let shown = (strings, user, covering);
+    let (tree, _, _) = draw_covering(&ctx, shown, true, &mut pictures, Vec::new());
+    let at = bounds(item(&tree, name)).center();
+    let mut output = ControlsOutput::default();
+    click(&ctx, at, |ui| {
+        let pass = controls(
+            ui,
+            strings,
+            (user, covering),
+            &mut pictures,
+            true,
+            false,
+            true,
+        );
+        output.chosen = output.chosen.or(pass.chosen);
+        output.covering = output.covering.or(pass.covering);
+    });
+    output
 }
 
 fn shown(strings: &Strings, user: &UserSettings) -> (Tree, Rect) {
@@ -65,7 +116,8 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let at = bounds(item(&tree, name)).center();
     let mut chosen = None;
     click(&ctx, at, |ui| {
-        chosen = chosen.or(controls(ui, strings, user, &mut pictures, true, false, true).chosen);
+        let choices = (user, Covering::On);
+        chosen = chosen.or(controls(ui, strings, choices, &mut pictures, true, false, true).chosen);
     });
     chosen
 }
@@ -179,15 +231,15 @@ fn the_middle_control_follows_the_mode() {
             .into_iter()
             .map(|node| node.label().unwrap_or_default())
             .collect();
-        assert_eq!(segments, ["Mask", "Mosaic", "Emoji"]);
+        assert_eq!(segments, ["Mask", "Mosaic", "Emoji", "Off"]);
     }
 }
 
 #[test]
-fn the_style_group_has_three_segments() {
+fn the_style_group_has_four_segments() {
     for (locale, names) in [
-        (Locale::Ko, ["마스크", "모자이크", "이모지"]),
-        (Locale::En, ["Mask", "Mosaic", "Emoji"]),
+        (Locale::Ko, ["마스크", "모자이크", "이모지", "비활성"]),
+        (Locale::En, ["Mask", "Mosaic", "Emoji", "Off"]),
     ] {
         let (tree, _) = shown(&Strings::new(locale), &user(CoverStyle::Mask));
         let segments: Vec<_> = children(&tree, groups(&tree)[0])
@@ -196,6 +248,118 @@ fn the_style_group_has_three_segments() {
             .collect();
         assert_eq!(segments, names, "{locale:?}");
     }
+}
+
+// The fourth segment: covering switched off (비활성).
+
+/// The controls drawn with covering as `covering`; the tree and the rect.
+fn shown_covering(strings: &Strings, user: &UserSettings, covering: Covering) -> (Tree, Rect) {
+    let shown = (strings, user, covering);
+    let mut pictures = EmojiPictures::new();
+    let (tree, _, rect) = draw_covering(&themed(), shown, true, &mut pictures, Vec::new());
+    (tree, rect)
+}
+
+#[test]
+fn the_fourth_segment_sets_covering_off_and_leaves_the_style() {
+    let start = UserSettings {
+        colour: Swatch::Sky,
+        ..user(CoverStyle::Mosaic)
+    };
+    let output = click_covering(&english(), &start, Covering::On, "Off");
+    assert_eq!(output.covering, Some(Covering::Off));
+    assert_eq!(output.chosen, None, "a stored value changed");
+}
+
+#[test]
+fn a_style_segment_pressed_while_off_sets_covering_on() {
+    let strings = english();
+    let start = user(CoverStyle::Mask);
+    let other = click_covering(&strings, &start, Covering::Off, "Mosaic");
+    assert_eq!(other.covering, Some(Covering::On));
+    let mosaic = UserSettings {
+        style: CoverStyle::Mosaic,
+        ..start
+    };
+    assert_eq!(other.chosen, Some(mosaic));
+    // The stored style's own segment: nothing stored changes, and covering
+    // comes back on all the same.
+    let own = click_covering(&strings, &start, Covering::Off, "Mask");
+    assert_eq!(own.covering, Some(Covering::On));
+    assert_eq!(own.chosen, None);
+}
+
+#[test]
+fn the_current_style_pressed_while_on_gives_no_covering_change() {
+    let output = click_covering(&english(), &user(CoverStyle::Mask), Covering::On, "Mask");
+    assert_eq!(output, ControlsOutput::default());
+}
+
+#[test]
+fn the_fourth_segment_shows_chosen_while_covering_is_off() {
+    let strings = english();
+    for style in OFFERED_STYLES {
+        let (tree, _) = shown_covering(&strings, &user(style), Covering::Off);
+        assert_eq!(toggled(&tree, groups(&tree)[0]), ["Off"], "{style:?}");
+        let (tree, _) = shown_covering(&strings, &user(style), Covering::On);
+        assert_ne!(toggled(&tree, groups(&tree)[0]), ["Off"], "{style:?}");
+    }
+}
+
+/// Under 비활성 the slot holds one sentence, a label node a screen reader
+/// reaches, at the label row's place, and no control; nothing outside the
+/// slot moves.
+#[test]
+fn the_middle_slot_says_faces_are_not_covered_and_keeps_its_height() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let note = strings.label("controls-off-note");
+        let start = user(CoverStyle::Emoji);
+        let (tree, whole) = shown_covering(&strings, &start, Covering::Off);
+        let groups = groups(&tree);
+        assert_eq!(groups.len(), 2, "{locale:?}: a middle control is shown");
+        let labels: Vec<&Node> = tree
+            .nodes
+            .iter()
+            // A label node carries its text as its value.
+            .filter(|node| node.role() == Role::Label && node.value() == Some(note.as_str()))
+            .collect();
+        let [label] = labels[..] else {
+            panic!("{locale:?}: {} notes", labels.len());
+        };
+        let at = bounds(label);
+        assert!(at.top() >= bounds(groups[0]).bottom(), "{locale:?} {at:?}");
+        assert!(at.bottom() <= bounds(groups[1]).top(), "{locale:?} {at:?}");
+        let painted = painted_texts(&tree, &note);
+        let [text] = painted[..] else {
+            panic!("{locale:?}: painted {} times", painted.len());
+        };
+        assert!(!text.galley.elided, "{locale:?}: cut");
+        let (on, on_whole) = shown_covering(&strings, &start, Covering::On);
+        assert_eq!(
+            rects_outside_the_slot(&tree, whole),
+            rects_outside_the_slot(&on, on_whole),
+            "{locale:?}"
+        );
+    }
+}
+
+#[test]
+fn the_fourth_segment_is_reached_and_chosen_by_the_keyboard() {
+    use crate::window::test_support::key;
+    use egui::Key;
+    let strings = english();
+    let start = user(CoverStyle::Emoji);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let mut covering = None;
+    for events in [Vec::new(), key(Key::Tab), key(Key::ArrowRight)] {
+        let shown = (&strings, &start, Covering::On);
+        let (_, output, _) = draw_covering(&ctx, shown, true, &mut pictures, events);
+        covering = covering.or(output.covering);
+        assert_eq!(output.chosen, None);
+    }
+    assert_eq!(covering, Some(Covering::Off));
 }
 
 /// The swatch row, labelled 마스크 색, shows under 마스크 and under no other
@@ -229,7 +393,15 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
     let (tree, _, _) = draw(&ctx, strings, user, &mut pictures);
     let at = bounds(item(&tree, name)).center();
     click(&ctx, at, |ui| {
-        controls(ui, strings, user, &mut pictures, true, false, true);
+        controls(
+            ui,
+            strings,
+            (user, Covering::On),
+            &mut pictures,
+            true,
+            false,
+            true,
+        );
     })
 }
 
@@ -325,7 +497,8 @@ fn changing_the_mode_keeps_the_mosaic_size_and_the_emoji() {
 fn rects_outside_the_slot(tree: &Tree, whole: Rect) -> Vec<Rect> {
     let groups = groups(tree);
     let mut rects = vec![whole];
-    for group in [groups[0], groups[2]] {
+    // The first and the last: under 비활성 the slot holds no group.
+    for group in [groups[0], groups[groups.len() - 1]] {
         rects.push(bounds(group));
         rects.extend(children(tree, group).into_iter().map(bounds));
     }
@@ -344,6 +517,12 @@ fn nothing_outside_the_slot_moves_between_modes() {
     }
     for (style, rects) in &seen[1..] {
         assert_eq!(rects, &seen[0].1, "{style:?} moved something");
+    }
+    // The fourth mode, covering switched off, under each stored style.
+    for style in OFFERED_STYLES {
+        let (tree, whole) = shown_covering(&strings, &user(style), Covering::Off);
+        let rects = rects_outside_the_slot(&tree, whole);
+        assert_eq!(rects, seen[0].1, "off over {style:?} moved something");
     }
     // Room for the 배경 row below the slot: one more control's height.
     let (tree, whole) = shown(&strings, &user(CoverStyle::Mosaic));
@@ -543,7 +722,7 @@ fn every_segment_label_fits_uncut_in_english_and_korean() {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
         let segments = segment_texts(&tree);
-        assert_eq!(segments.len(), 9, "{locale:?}");
+        assert_eq!(segments.len(), 10, "{locale:?}");
         for (name, room) in segments {
             let painted = painted_texts(&tree, &name);
             let [text] = painted[..] else {
@@ -728,8 +907,9 @@ fn without_the_model_only_none_can_be_chosen() {
         let at = bounds(item(&tree, name)).center();
         let mut chosen = None;
         click(&ctx, at, |ui| {
-            chosen =
-                chosen.or(controls(ui, &strings, &user, &mut pictures, false, false, true).chosen);
+            let choices = (&user, Covering::On);
+            chosen = chosen
+                .or(controls(ui, &strings, choices, &mut pictures, false, false, true).chosen);
         });
         assert_eq!(chosen, None, "{name}");
     }
@@ -1013,8 +1193,17 @@ fn draw_picking(
     let mut output = ControlsOutput::default();
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
-        let scope =
-            ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, can_pick, true));
+        let scope = ui.scope(|ui| {
+            controls(
+                ui,
+                strings,
+                (user, Covering::On),
+                pictures,
+                has_segmenter,
+                can_pick,
+                true,
+            )
+        });
         output = scope.inner;
         rect = scope.response.rect;
     });
@@ -1104,7 +1293,8 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
     let mut opened = false;
     click(&ctx, rect.center(), |ui| {
-        opened |= controls(ui, &strings, &user, &mut pictures, true, true, true).change_picture;
+        let choices = (&user, Covering::On);
+        opened |= controls(ui, &strings, choices, &mut pictures, true, true, true).change_picture;
     });
     assert!(opened, "a click did not open");
 
@@ -1233,7 +1423,8 @@ fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Image")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let output = controls(ui, &strings, &user, &mut pictures, true, true, true);
+        let choices = (&user, Covering::On);
+        let output = controls(ui, &strings, choices, &mut pictures, true, true, true);
         chosen = chosen.or(output.chosen);
     });
     assert_eq!(
@@ -1295,7 +1486,15 @@ fn a_focused_link_draws_its_ring_only_when_told() {
     let mut pictures = EmojiPictures::new();
     let mut pass = |events, ring| {
         frame(&ctx, events, |ui| {
-            controls(ui, &strings, &user, &mut pictures, true, true, ring);
+            controls(
+                ui,
+                &strings,
+                (&user, Covering::On),
+                &mut pictures,
+                true,
+                true,
+                ring,
+            );
         })
     };
     pass(vec![], true);
@@ -1322,7 +1521,8 @@ fn choosing_away_stops_painting_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Blur")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let output = controls(ui, &strings, &user, &mut pictures, true, true, true);
+        let choices = (&user, Covering::On);
+        let output = controls(ui, &strings, choices, &mut pictures, true, true, true);
         chosen = chosen.or(output.chosen);
     });
     assert_eq!(chosen.map(|it| it.background), Some(BackgroundEffect::Blur));

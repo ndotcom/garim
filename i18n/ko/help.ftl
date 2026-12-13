@@ -40,9 +40,13 @@ help-bare-1 = 회의 앱이 Garim Camera가 아닌 다른 카메라를 쓰고 �
 # draft (help): not yet confirmed by the maintainer
 help-bare-2 = 설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 화면이 가려지지 않고 그대로 나가요.
 # draft (help): not yet confirmed by the maintainer
+help-bare-off = 가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 화면이 그대로 나가요.
+# draft (help): not yet confirmed by the maintainer
 help-show-title = 일부러 얼굴을 보여 주려면
 # draft (help): not yet confirmed by the maintainer
 help-show-1 = 회의 앱에서 원래 쓰던 카메라를 고르면 돼요.
+# draft (help): not yet confirmed by the maintainer
+help-show-off = 가리는 방식에서 '비활성'을 고르면 다른 방식을 고르거나 가림을 다시 시작할 때까지 얼굴을 가리지 않아요.
 # draft (help): not yet confirmed by the maintainer
 help-stop-title = 영상을 끄려면
 # draft (help): not yet confirmed by the maintainer

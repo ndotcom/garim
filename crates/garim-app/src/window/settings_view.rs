@@ -42,7 +42,7 @@ use egui::{
     Color32, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Sense, Stroke,
     TextureHandle, Ui, UiBuilder, WidgetInfo, WidgetText, pos2, vec2,
 };
-use garim_core::{CoverMargin, WholeFrameFill};
+use garim_core::{CoverMargin, Covering, WholeFrameFill};
 
 use crate::artwork::BackgroundPicture;
 use crate::i18n::{LanguageChoice, Locale, Strings, resolve};
@@ -85,6 +85,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     FILL[0].label_id,
     FILL[1].label_id,
     FACE_LOST_NOTE_ID,
+    FACE_LOST_OFF_NOTE_ID,
     MASK_NOTE_ID,
     FREEZE_DETAIL_ID,
     AS_IS_DETAIL_ID,
@@ -116,6 +117,9 @@ const CAMERA_ABSENT_ID: &str = "settings-camera-absent";
 const CAMERA_NOTE_ID: &str = "settings-camera-note-in-use";
 const FACE_LOST_ID: &str = "settings-face-lost";
 const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
+/// Under the face-lost rows while covering is off: the setting is kept and
+/// used again once covering is on.
+const FACE_LOST_OFF_NOTE_ID: &str = "settings-face-lost-off-note";
 /// 가릴 화면, the header of the whole-frame cover's fill.
 const FILL_ID: &str = "settings-face-lost-fill";
 /// The picture line's way to the picker: the main view's link text.
@@ -344,13 +348,15 @@ pub(crate) struct SettingsOutput {
 }
 
 /// The parts of the settings the list shows: the stored settings, the
-/// 카메라 group when it is shown, what the 가릴 화면 block needs, and
-/// whether the 자동 업데이트 group is shown (`platform::auto_update`).
+/// 카메라 group when it is shown, what the 가릴 화면 block needs, whether
+/// the 자동 업데이트 group is shown (`platform::auto_update`), and covering
+/// as the App holds it (the face-lost rows carry a note while it is off).
 type Shown<'a> = (
     &'a UserSettings,
     Option<CameraSection<'a>>,
     FillSection<'a>,
     bool,
+    Covering,
 );
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
@@ -380,7 +386,9 @@ pub(crate) fn settings_view(
 }
 
 /// The rows, top to bottom: 카메라 and its note while it applies (when
-/// the group is shown), 영상에서 얼굴을 못 찾을 때 and its note,
+/// the group is shown), 영상에서 얼굴을 못 찾을 때 and its notes (one more
+/// while covering is off: the rows stay editable, the choice is kept and
+/// used once covering is on, and Settings disables no row),
 /// 가리는 범위, 언어 and its note while it applies, 자동 업데이트 where the
 /// system offers it, 가림 정보. The camera
 /// comes first because every other setting acts on its picture, as OBS's
@@ -390,7 +398,7 @@ pub(crate) fn settings_view(
 fn list(
     ui: &mut Ui,
     strings: &Strings,
-    (user, camera, fill, auto_update): Shown<'_>,
+    (user, camera, fill, auto_update, covering): Shown<'_>,
     language: &StartLanguage,
 ) -> SettingsOutput {
     // The rows carry their own padding, as the CSS's do.
@@ -404,6 +412,9 @@ fn list(
     }
     let mut next = *user;
     face_lost_rows(ui, strings, (user, &fill), &mut next, &mut out);
+    if covering != Covering::On {
+        note(ui, &strings.label(FACE_LOST_OFF_NOTE_ID));
+    }
     note(ui, &strings.label(FACE_LOST_NOTE_ID));
     // Shown whatever the style: the sentence names the style it is about.
     note(ui, &strings.label(MASK_NOTE_ID));
