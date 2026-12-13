@@ -33,6 +33,9 @@
 //! `NO_AT_BRIDGE=1`. The task that first starts a child must give it its
 //! own environment or start it through the portal.
 
+use std::fs::File;
+use std::io;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -966,6 +969,329 @@ pub fn current_thread_class() -> ThreadClass {
 #[cfg(not(target_os = "macos"))]
 pub fn current_thread_class() -> ThreadClass {
     ThreadClass
+}
+
+/// Creates the update directory `dir` and its parent when missing, each
+/// for the user only (mode 0700 on Unix; plain directories elsewhere), and
+/// not recursively: the parent's parent must exist. Something already at
+/// either path is accepted here, whatever it is; [`check_private_dir`]
+/// judges it once a file is open in it (ADR-0029). Fails with the system's
+/// error when a directory cannot be made, and with `InvalidInput` when
+/// `dir` has no last name (`/`, or a path ending in `..`).
+#[cfg(unix)]
+pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let (parent, named) = spelled_plainly(dir)?;
+    for path in [parent, named.as_path()] {
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// See the Unix arm. No mode is set and no product path calls it here:
+/// ADR-0029's download is macOS's; Windows' updater gets its own decision.
+#[cfg(not(unix))]
+pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
+    let (parent, named) = spelled_plainly(dir)?;
+    for path in [parent, named.as_path()] {
+        match std::fs::create_dir(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `dir`'s parent, and `dir` spelled again as that parent joined with its
+/// last name. POSIX resolves a path that ends in a slash (or in `/.`)
+/// through a link, so a link at `dir` would pass for its target unless
+/// both the creation and the check use the plain spelling. `InvalidInput`
+/// when `dir` has no last name or no parent.
+fn spelled_plainly(dir: &Path) -> io::Result<(&Path, std::path::PathBuf)> {
+    match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent, parent.join(name))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a directory without a name",
+        )),
+    }
+}
+
+/// Creates `path` for writing, for the user only (mode 0600 on Unix). It
+/// fails when anything is at `path`, a link included (exclusive creation,
+/// which does not follow a link), and with the system's error otherwise.
+#[cfg(unix)]
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// See the Unix arm; no mode is set here.
+#[cfg(not(unix))]
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Whether `dir` and its parent are what an update may be written into
+/// (ADR-0029), judged against `made`, the open file just created at `part`
+/// in `dir`. On Unix: both are real directories (a link is not), `dir` has
+/// no group or other bit, the parent no group or other write bit, both
+/// are owned by the owner of `made` (the user: this process created it),
+/// and `part` names `made` itself (same device and inode). Checked after
+/// the file is open, so a directory swapped for a link before the creation
+/// and back after it is caught by the file's identity. The check reads
+/// modes and owners, not access control lists. `dir` with no last name
+/// (`/`, or a path ending in `..`) is `InvalidInput`; any other failure, a
+/// metadata read's included, is `PermissionDenied` with a fixed message
+/// that names no path.
+#[cfg(unix)]
+pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (parent, named) = spelled_plainly(dir)?;
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "not a private directory");
+    let metadata = |path: &Path| std::fs::symlink_metadata(path).map_err(|_| refused());
+    let file = made.metadata().map_err(|_| refused())?;
+    let at_part = metadata(part)?;
+    let own = metadata(&named)?;
+    let parent = metadata(parent)?;
+    let real = own.file_type().is_dir() && parent.file_type().is_dir();
+    let private = own.permissions().mode() & 0o077 == 0;
+    let closed = parent.permissions().mode() & 0o022 == 0;
+    let owned = own.uid() == file.uid() && parent.uid() == file.uid();
+    let same = at_part.dev() == file.dev() && at_part.ino() == file.ino();
+    if real && private && closed && owned && same {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
+/// See the Unix arm. Here only that `dir` and its parent are real
+/// directories and that `part` is a regular file: no owner, no mode and no
+/// file identity are checked (`std` has no stable file id on Windows), and
+/// no product path calls it. `dir` with no last name is `InvalidInput`;
+/// any other failure is `PermissionDenied`.
+#[cfg(not(unix))]
+pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
+    let _ = made;
+    let (parent, named) = spelled_plainly(dir)?;
+    let is = |path: &Path, dir: bool| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| if dir { meta.is_dir() } else { meta.is_file() })
+    };
+    if is(&named, true) && is(parent, true) && is(part, false) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a private directory",
+        ))
+    }
+}
+
+/// The update directory's three functions, on a scratch directory of each
+/// test's own under the temporary directory.
+#[cfg(test)]
+mod private_dir_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::instance::tests::Scratch;
+
+    /// A scratch root that exists, and the update directory two levels
+    /// below it, which does not.
+    fn root_and_dir(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let scratch = Scratch::new(name);
+        let root = scratch.dir();
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join("cache").join("update");
+        (scratch, root, dir)
+    }
+
+    #[test]
+    fn what_make_and_create_produce_passes_the_check() {
+        let (_scratch, _root, dir) = root_and_dir("passes");
+        make_private_dir(&dir).unwrap();
+        make_private_dir(&dir).unwrap();
+        let part = dir.join("x.zip.part");
+        let made = create_private_file(&part).unwrap();
+        check_private_dir(&dir, &part, &made).unwrap();
+    }
+
+    #[test]
+    fn a_file_where_the_directory_should_be_is_refused() {
+        let (_scratch, root, dir) = root_and_dir("file-for-dir");
+        make_private_dir(&dir).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, b"").unwrap();
+        let part = dir.join("x.zip.part");
+        assert!(create_private_file(&part).is_err());
+        let elsewhere = root.join("x.zip.part");
+        let made = create_private_file(&elsewhere).unwrap();
+        assert!(check_private_dir(&dir, &part, &made).is_err());
+    }
+
+    #[test]
+    fn a_directory_without_a_name_is_refused() {
+        let (_scratch, root, _dir) = root_and_dir("no-name");
+        let part = root.join("x.zip.part");
+        let made = create_private_file(&part).unwrap();
+        let invalid = |result: io::Result<()>| matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput);
+        for dir in [PathBuf::from("/"), root.join("cache").join("..")] {
+            assert!(invalid(make_private_dir(&dir)), "{}", dir.display());
+            assert!(
+                invalid(check_private_dir(&dir, &part, &made)),
+                "{}",
+                dir.display()
+            );
+        }
+        assert!(!root.join("cache").exists());
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::path::PathBuf;
+
+        use super::super::*;
+        use super::root_and_dir;
+
+        fn mode(path: &Path) -> u32 {
+            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn refused(result: io::Result<()>) -> bool {
+            matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        }
+
+        #[test]
+        fn make_private_dir_makes_both_for_the_user_only() {
+            let (_scratch, _root, dir) = root_and_dir("modes");
+            make_private_dir(&dir).unwrap();
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(dir.parent().unwrap()), 0o700);
+        }
+
+        #[test]
+        fn a_directory_that_is_a_link_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("dir-link");
+            let other = root.join("other").join("update");
+            make_private_dir(&other).unwrap();
+            make_private_dir(&dir).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            symlink(&other, &dir).unwrap();
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        /// POSIX resolves a path that ends in a slash, or in `/.`, through
+        /// a link, so such a spelling must not let a link pass as the
+        /// directory.
+        #[test]
+        fn a_directory_link_named_with_a_trailing_slash_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("trailing-slash");
+            let real = root.join("real");
+            make_private_dir(&real.join("update")).unwrap();
+            make_private_dir(&dir).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            symlink(real.join("update"), &dir).unwrap();
+            let spelled = [
+                PathBuf::from(format!("{}/", dir.display())),
+                PathBuf::from(format!("{}/.", dir.display())),
+            ];
+            for (at, dir) in spelled.iter().enumerate() {
+                let _ = make_private_dir(dir);
+                let part = dir.join(format!("x{at}.zip.part"));
+                let made = create_private_file(&part).unwrap();
+                assert!(refused(check_private_dir(dir, &part, &made)), "{dir:?}");
+            }
+        }
+
+        #[test]
+        fn a_parent_that_is_a_link_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("parent-link");
+            let real = root.join("real").join("update");
+            make_private_dir(&real).unwrap();
+            symlink(root.join("real"), dir.parent().unwrap()).unwrap();
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        #[test]
+        fn a_directory_open_to_others_is_refused() {
+            let (_scratch, _root, dir) = root_and_dir("dir-open");
+            make_private_dir(&dir).unwrap();
+            set_mode(&dir, 0o755);
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        #[test]
+        fn a_parent_writable_by_others_is_refused() {
+            let (_scratch, _root, dir) = root_and_dir("parent-open");
+            make_private_dir(&dir).unwrap();
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            let parent = dir.parent().unwrap();
+            set_mode(parent, 0o777);
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+            set_mode(parent, 0o755);
+            check_private_dir(&dir, &part, &made).unwrap();
+        }
+
+        #[test]
+        fn create_private_file_refuses_what_is_there() {
+            let (_scratch, root, dir) = root_and_dir("create");
+            make_private_dir(&dir).unwrap();
+            let fresh = dir.join("fresh.zip.part");
+            drop(create_private_file(&fresh).unwrap());
+            assert_eq!(mode(&fresh), 0o600);
+            assert!(create_private_file(&fresh).is_err());
+            let target = root.join("target");
+            fs::write(&target, b"theirs").unwrap();
+            let linked = dir.join("linked.zip.part");
+            symlink(&target, &linked).unwrap();
+            assert!(create_private_file(&linked).is_err());
+            let dangling = dir.join("dangling.zip.part");
+            symlink(root.join("nothing"), &dangling).unwrap();
+            assert!(create_private_file(&dangling).is_err());
+            assert!(!root.join("nothing").exists());
+            assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        }
+
+        #[test]
+        fn a_file_not_at_the_checked_path_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("identity");
+            make_private_dir(&dir).unwrap();
+            let other = root.join("other").join("update");
+            make_private_dir(&other).unwrap();
+            let part = dir.join("x.zip.part");
+            let made_elsewhere = create_private_file(&other.join("x.zip.part")).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made_elsewhere)));
+            fs::write(&part, b"not this call's").unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made_elsewhere)));
+            assert_eq!(fs::read(&part).unwrap(), b"not this call's");
+        }
+    }
 }
 
 #[cfg(test)]

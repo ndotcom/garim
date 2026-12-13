@@ -29,6 +29,11 @@ use manifest::{ReadError, Verdict};
 pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
 pub use version::Version;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+mod download;
 mod fetch;
 mod manifest;
 mod redirect;
@@ -95,6 +100,35 @@ pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) location: Option<String>,
     pub(crate) body: Vec<u8>,
+}
+
+/// One GET whose body the caller reads: the update's download (ADR-0029),
+/// which needs the declared length and a stream rather than a bounded body
+/// in memory.
+pub(crate) trait GetBody {
+    /// Sends one GET of `uri`, following no redirect, and returns once the
+    /// headers are in; a non-200 status is returned, not an error. The
+    /// whole exchange, the body's reading included, ends within
+    /// `remaining`: a read past it fails with an error that
+    /// `fetch::body_error_kind` maps to [`FailureKind::Timeout`]. Fails with
+    /// the kind of a connection, TLS or deadline failure before the headers.
+    fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind>;
+}
+
+/// What [`GetBody::open`] returned.
+pub(crate) struct Opened {
+    /// The response's status code.
+    pub(crate) status: u16,
+    /// The `Location` header when it is present and visible ASCII; not
+    /// checked here (the caller passes it through `redirect::next_uri`).
+    pub(crate) location: Option<String>,
+    /// The `Content-Length` the server declared; `None` when it declared
+    /// none (a chunked body).
+    pub(crate) length: Option<u64>,
+    /// The body, not decoded and not limited: the reader bounds it. A body
+    /// with a declared length ends there, and a connection that closes
+    /// before it is a read error, never a short end.
+    pub(crate) body: Box<dyn io::Read>,
 }
 
 /// One check: asks [`redirect::FIRST`], follows at most [`MAX_REDIRECTS`]
