@@ -388,9 +388,15 @@ impl ReadingSource {
             },
             settings,
             // Tests here read `composed_frames` growing as "a new frame was
-            // composed". That holds only because under this long limit no
+            // composed". That holds only because under these long limits no
             // frame is sent again inside a test (a resend raises that count
-            // too); do not shorten it without revisiting those waits.
+            // too; it comes 27 s, `Limits::refresh`, after the last attempt),
+            // no capture timeout is handed over as a pair (30 s without a
+            // frame) and no neutral frame is sent at the output limit (60 s);
+            // do not shorten them without revisiting those waits. The one
+            // other frame composed is the start-up neutral frame, which the
+            // output thread sends as it starts: `deliver_and_pass_until`'s
+            // callers wait for it first (`startup_settled`).
             Limits {
                 capture_timeout: Duration::from_secs(30),
                 output_limit: Duration::from_secs(60),
@@ -2985,17 +2991,24 @@ fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing()
     assert!(told.borrow().is_empty(), "{:?}", told.borrow());
 }
 
-/// Delivers a frame, waits until the loop has composed it, and runs a pass,
-/// from `from` ms on, 300 ms apart, until the pass shows every text of
-/// `texts`; the time to deliver the next frame at. Panics after 40 tries.
+/// Delivers a frame, waits until the loop has composed a frame after it
+/// ([`composed_at`]), and runs a pass, from `from` ms on, 300 ms apart,
+/// until the pass shows every text of `texts`; the time to deliver the next
+/// frame at. Panics after 40 tries, and as [`composed_at`] does when the
+/// loop composes nothing after a delivery.
 ///
-/// The wait leaves no frame in flight when this returns, provided none was
-/// when it began: under the rig's long limits the output thread composes
-/// only frames delivered to it (no send again, no neutral frame at the
-/// limit), so each wait for a compose after a delivery is met by that
-/// frame. A caller may then change a setting knowing that every frame it
-/// delivered was planned under the setting before the change; a frame
-/// still in flight would be planned under the new one.
+/// When this returns no frame it delivered is in flight, provided that
+/// when it began nothing was in flight and the start-up neutral frame had
+/// been composed ([`startup_settled`]), and that no frame it delivers is
+/// skipped uncounted. Under the rig's limits (`ReadingSource::start_loop`)
+/// the only frames composed are then those delivered here, so each wait is
+/// met by its own frame. A frame planned with covering off and taken after the loop has
+/// read covering on is skipped without being counted as composed: so the
+/// covering a frame is planned under must not change while it is in
+/// flight, which the callers make sure of by waiting for a keeper turn
+/// after each press of the control. A caller may then change a setting
+/// knowing that every frame it delivered was planned before the change; a
+/// frame still in flight could be planned under the new one.
 fn deliver_and_pass_until(run: &mut Reading, from: u64, texts: &[String]) -> u64 {
     for step in 0..40 {
         let millis = from + step * 300;
@@ -3015,6 +3028,33 @@ fn reading_one_face() -> Reading {
     reading_stored(styled(CoverStyle::Mosaic), false)
 }
 
+/// Waits until the loop's output thread has composed its start-up neutral
+/// frame, which it sends as it starts with no frame delivered and no pass
+/// (`pipeline::output::run`), on its own thread: until then a compose
+/// [`composed_at`] waits for may be that frame and not the one delivered.
+fn startup_settled(run: &Reading) {
+    let seen = run
+        .app
+        .keeper
+        .wait_for_view(|view| composed_frames(view) >= 1, 50);
+    assert!(
+        seen.is_some(),
+        "the start-up neutral frame was not composed"
+    );
+}
+
+/// Presses the 가리는 방식 segment `name`, then waits for a keeper turn:
+/// the press only stores the settings for the keeper
+/// (`Keeper::set_settings`), which hands them to the running loop at the
+/// end of a turn. A frame planned with covering off and taken after the
+/// loop has covering on is skipped without being counted as composed, so
+/// no frame is delivered before the loop has the new covering.
+fn press_and_hand_over(run: &mut Reading, name: &str) {
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, name);
+    assert!(run.app.keeper.wait_for_turn(GUARD), "no keeper turn");
+}
+
 /// The badge and the strip of the not-covering row sent to a reader.
 fn not_covering_sent_texts(app: &App) -> [String; 2] {
     [
@@ -3026,33 +3066,37 @@ fn not_covering_sent_texts(app: &App) -> [String; 2] {
 #[test]
 fn pressing_off_with_a_reader_turns_the_main_row_yellow() {
     let mut run = reading_one_face();
+    startup_settled(&run);
     let covered = [run.app.strings.label("state-badge-face-covered")];
     let next = deliver_and_pass_until(&mut run, 0, &covered);
-    let ctx = run.ctx.clone();
-    press_segment(&ctx, &mut run.app, "Off");
+    press_and_hand_over(&mut run, "Off");
     // The badge and the strip of `Row::NotCoveringSent`, and no other row's:
     // shown only once a frame planned with covering off was published.
     let texts = not_covering_sent_texts(&run.app);
     deliver_and_pass_until(&mut run, next, &texts);
-    let shown = pass_of(&ctx, &mut run.app).texts();
+    let shown = pass_of(&run.ctx, &mut run.app).texts();
     assert!(!shown.contains(&covered[0]), "{shown:?}");
 }
 
 #[test]
 fn switching_back_on_in_the_window_stays_yellow_until_a_covered_frame_is_published() {
     let mut run = reading_one_face();
+    startup_settled(&run);
     let covered = [run.app.strings.label("state-badge-face-covered")];
     let next = deliver_and_pass_until(&mut run, 0, &covered);
-    let ctx = run.ctx.clone();
-    press_segment(&ctx, &mut run.app, "Off");
+    press_and_hand_over(&mut run, "Off");
     let texts = not_covering_sent_texts(&run.app);
     let next = deliver_and_pass_until(&mut run, next, &texts);
-    // The helper waited for each frame it delivered to be composed, so no
-    // frame is left in flight: none can be planned with covering on after
-    // the press below and be published covered before the pass after it.
-    press_segment(&ctx, &mut run.app, "Mosaic");
+    // The helper saw each frame it delivered composed, so none is in
+    // flight: none can be planned with covering on after the press below
+    // and be published covered before the pass after it. The press's keeper
+    // turn hands covering on to the loop before the next frame is delivered.
+    press_and_hand_over(&mut run, "Mosaic");
     assert_eq!(run.app.covering, Covering::On);
-    // One pass with no frame delivered: nothing covered is published yet.
+    // One pass with no frame delivered since the press: the loop has
+    // published nothing new, so the last frame a reader took is still the
+    // one planned with covering off.
+    let ctx = run.ctx.clone();
     let tree = pass_of(&ctx, &mut run.app);
     let shown = tree.texts();
     assert!(texts.iter().all(|text| shown.contains(text)), "{shown:?}");
