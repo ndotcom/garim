@@ -1143,6 +1143,68 @@ them; `ditto` refuses or strips an archive entry whose path climbs out
 with `..`. The two macOS 14 rows need a machine that runs it; whether
 one exists is asked of the maintainer.
 
+### Amendment, 2026-12-14 (second): after a put-back; two stated limits; one rehearsal row
+
+Entered by the coordinator as this ADR's owner, on questions from the
+UI lane's design of the swap (slice G4); the coordinator's own, wording
+to be reviewed by the maintainer.
+
+- **"Not trying again in that run" (R3) means nothing more is installed
+  in that run.** After a put-back (the second rename failed and the old
+  bundle was renamed back, or the check in place refused the new bundle
+  and it was moved out) the process installs nothing more until it is
+  started again: no later release found in the same run and no pressed
+  install; About says that the next start tries again. Why: a process
+  that has just seen its own swap fail, or a bundle change between two
+  checks, stops installing; and it is the smaller mechanism (what could
+  not be tidied in the update directory needs no report, since the next
+  start's sweep clears `new/`, `old/` and `refused/`).
+  This DEPARTS from the four updaters read, none of which records "do
+  not try again" (read at source by the UI lane; where a copy's commit
+  could not be confirmed it is said): Sparkle drops the resumable
+  update and schedules its next check as usual
+  (`Sparkle/SPUCoreBasedUpdateDriver.m` l.243-247, l.353, l.388 and
+  `SPUInstallerDriver.m:148` at ab7d71291238; `SPUUpdater.m:872,
+  888-889`, commit of the copy not confirmed; `Autoupdate/AppInstaller.m`
+  not read); Squirrel.Mac goes back to idle and its check loop goes on
+  (`Squirrel/SQRLUpdater.m` l.396-399, l.409-413, l.454-456, l.534-539
+  at 4ad097499fab; its replacement runs after the app has quit, so it
+  cannot fail in the same run); Tauri's plugin keeps no failure state
+  and leaves a retry to the host app (`plugins/updater/src/updater.rs`
+  l.921-925, l.933-941, commit of the copy not confirmed); Chromium's
+  `keystone_install.sh` has failure exit codes and one unused code "try
+  installation again later" (l.31-54, revision of the copy unknown).
+  Garim follows none of them here, for the reason above.
+- **A stated limit: a stop between the refusal in place and the
+  moving out.** If the process is killed or the power fails after the
+  check in place has refused the new bundle and before that bundle is
+  moved out, the refused bundle stays at `/Applications/Garim.app` and
+  the old one in `old/`. If the refused bundle can start (a refusal for
+  a file with more than one link, or for a version that is not the
+  release's, leaves a validly signed Garim), it runs, and its sweep at
+  start-up deletes the parked old bundle. It needs a bundle that passed
+  every check before the swap and is refused in place, and a stop
+  within that moment; where a program did the changing it is the limit
+  about a program running as the user, stated above. No marker is added
+  for it.
+- **A stated limit: refused in place and not movable.** If the bundle
+  is refused in place and cannot be moved out (the update directory
+  became unwritable between two steps, or `refused/` could not be made),
+  the outcome is R4's "no app in place" with the refused bundle still
+  at the path and the good one in `old/`: the old process shows its
+  window and exits. If the user then starts what is at the path and it
+  starts, its sweep deletes the parked old bundle. No mechanism is added.
+- **A rehearsal row:** the check in place, run by the old process on
+  its own former path after the swap, passes a good bundle and refuses
+  a changed one. None of the four updaters checks after its swap, and
+  nothing read says whether the system's signature check answers from
+  the files now at the path or from the running program. What is at
+  stake: the process holds only the team; an answer from the old
+  running bundle (the same team, valid) would be a FALSE PASS of the
+  signature step. Until the row is measured, the swap's design says
+  that it assumes the files at the path are read, and its tests cannot
+  prove that part.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
