@@ -234,9 +234,14 @@ fn past_marked_item(code: &[(char, bool)], marked_from: usize) -> usize {
                 Some(group_end) => at = group_end,
                 None => return marked_from,
             },
+            // A qualifier is stepped over. An ABI string after `extern`
+            // is not (a literal is no word, so no keyword follows): an
+            // `extern "C" fn`, with or without `unsafe` or `const` before
+            // it, is not measured and the marked thing is kept as product
+            // code.
             "pub" | "unsafe" | "async" | "extern" => at = end,
             // `const` as a qualifier of a function: `const fn`, `const
-            // unsafe fn`, `const async fn`, `const extern "C" fn`.
+            // unsafe fn`, `const async fn`, `const extern fn`.
             "const" if matches!(next.as_str(), "fn" | "unsafe" | "async" | "extern") => at = end,
             // An inline `const { … }` block is a statement, not an item.
             "const" if code.get(skip_whitespace(code, end)) == Some(&('{', false)) => {
