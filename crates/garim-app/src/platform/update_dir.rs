@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Garim's update directory: `<the user's cache directory>/<bundle
 /// identifier>/update` (on macOS `~/Library/Caches/me.netwalk.garim/update`).
@@ -25,16 +25,19 @@ pub(crate) enum Swept {
     Absent,
     /// The directory or the two above it are not what a sweep may delete
     /// in (a link, not a directory, open to others, of more than one owner),
-    /// or the directory cannot be listed: nothing was touched.
+    /// or the path names a `..`: nothing was touched. Or its listing
+    /// failed, at the start or partway: what a sweep had already removed
+    /// stays removed.
     Refused,
     /// The known names were looked for.
     Done {
         /// Entries removed.
         removed: u32,
-        /// Entries of a known name that are still there: a removal failed
-        /// or the entry is a directory under a zip's name.
+        /// Entries of a known name that are still there: a removal failed,
+        /// the entry is a directory under a zip's name, or it vanished or
+        /// could not be read between the listing and its removal.
         stuck: u32,
-        /// Entries of other names, and entries that could not be read,
+        /// Entries of other names (a name that is not text among them),
         /// left alone.
         foreign: u32,
     },
@@ -46,13 +49,21 @@ pub(crate) enum Swept {
 /// `OLD` as the `old` an install's rename would meet) with what they hold,
 /// and every file whose name `is_zip_name` (the signed name's rule)
 /// accepts, with or without `.part` appended. A link at such a name is
-/// unlinked itself, never followed. Before anything is read in `dir`,
-/// `dir`, its parent and the directory above that must pass the directory
-/// check (`sweepable`); else, and when `dir` has no name, no parent's
-/// parent or cannot be listed, the answer is [`Swept::Refused`] and
-/// nothing was touched. A missing `dir` is [`Swept::Absent`]. Creates and
-/// writes nothing, logs nothing, never panics.
+/// unlinked itself, never followed. A `dir` with a `..` component is
+/// [`Swept::Refused`] before anything is read: the parent and the
+/// directory above it that the check reads would not be the two above the
+/// update directory. Before anything is read in `dir`, `dir`, its parent
+/// and the directory above that must pass the directory check
+/// (`sweepable`); else, and when `dir` has no name, no parent's parent or
+/// cannot be listed, the answer is [`Swept::Refused`] and nothing was
+/// touched. A listing that fails partway is [`Swept::Refused`] too, with
+/// what was removed before it removed (`remove_left_overs`). A missing
+/// `dir` is [`Swept::Absent`]. Creates and writes nothing, logs nothing,
+/// never panics.
 pub(crate) fn sweep(dir: &Path, is_zip_name: fn(&str) -> bool) -> Swept {
+    if dir.components().any(|part| part == Component::ParentDir) {
+        return Swept::Refused;
+    }
     let Ok((parent, dir)) = super::spelled_plainly(dir) else {
         return Swept::Refused;
     };
@@ -98,18 +109,23 @@ fn known(name: &str, is_zip_name: fn(&str) -> bool) -> Option<Known> {
 }
 
 /// Removes the entries of `entries` that have a known name. Every path
-/// removed is the listed directory joined with one entry's own name.
+/// removed is the listed directory joined with one entry's own name. The
+/// standard library ends a listing at its first error, so the entries
+/// after it are never seen: such an error makes the answer
+/// [`Swept::Refused`], with what was removed before it removed. No test
+/// produces that error, since none can make a listing fail partway on
+/// purpose.
 fn remove_left_overs(entries: fs::ReadDir, is_zip_name: fn(&str) -> bool) -> Swept {
     let (mut removed, mut stuck, mut foreign) = (0_u32, 0_u32, 0_u32);
     for entry in entries {
-        let kind = entry.as_ref().ok().and_then(|entry| {
-            let name = entry.file_name();
-            name.to_str().and_then(|name| known(name, is_zip_name))
-        });
-        let gone = match (entry, kind) {
-            (Ok(entry), Some(Known::Directory)) => remove_left_over_dir(&entry.path()),
-            (Ok(entry), Some(Known::Zip)) => remove_left_over_file(&entry.path()),
-            _ => {
+        let Ok(entry) = entry else {
+            return Swept::Refused;
+        };
+        let name = entry.file_name();
+        let gone = match name.to_str().and_then(|name| known(name, is_zip_name)) {
+            Some(Known::Directory) => remove_left_over_dir(&entry.path()),
+            Some(Known::Zip) => remove_left_over_file(&entry.path()),
+            None => {
                 foreign = foreign.saturating_add(1);
                 continue;
             }
@@ -324,6 +340,28 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_named_like_a_part_file_is_left_and_counted_stuck() {
+        let (_scratch, dir) = update_dir_in("part-dir");
+        fs::create_dir(dir.join("x.zip.part")).unwrap();
+        assert_eq!(swept(&dir), done(0, 1, 0));
+        assert!(dir.join("x.zip.part").is_dir());
+    }
+
+    /// With `..` the parent and grandparent the check reads are not the
+    /// two directories above the update directory: `<id>/x/..` and
+    /// `<id>/x` stand where `<id>` and `caches` should.
+    #[test]
+    fn a_path_with_a_parent_component_is_refused() {
+        let (_scratch, dir) = update_dir_in("parent-component");
+        let parent = dir.parent().unwrap();
+        fs::create_dir(parent.join("x")).unwrap();
+        fs::create_dir(dir.join("old")).unwrap();
+        let spelled = parent.join("x").join("..").join("update");
+        assert_eq!(swept(&spelled), Swept::Refused);
+        assert!(dir.join("old").is_dir());
+    }
+
+    #[test]
     fn an_empty_update_directory_is_done_with_nothing() {
         let (_scratch, dir) = update_dir_in("empty");
         assert_eq!(swept(&dir), done(0, 0, 0));
@@ -438,6 +476,17 @@ mod tests {
             assert!(names(&dir).is_empty());
             assert!(outside.join("kept").is_file());
             assert!(outside_file.is_file());
+        }
+
+        #[test]
+        fn a_link_named_refused_to_a_file_outside_is_unlinked_and_the_file_kept() {
+            let (scratch, dir) = update_dir_in("link-refused");
+            let outside = scratch.dir().join("outside");
+            fs::write(&outside, b"x").unwrap();
+            symlink(&outside, dir.join("refused")).unwrap();
+            assert_eq!(swept(&dir), done(1, 0, 0));
+            assert!(names(&dir).is_empty());
+            assert!(outside.is_file());
         }
 
         #[test]

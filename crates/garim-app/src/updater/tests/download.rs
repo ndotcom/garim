@@ -677,6 +677,7 @@ fn the_scan_sees_a_caller() {
     let helper = "fn e() {\n    if !may_sweep(grandparent, parent, &dir) {}\n}\n";
     let dir = "fn f() {\n    let dir = update_dir();\n}\n";
     let rule = "fn g() {\n    let rule = crate::updater::is_update_file_name;\n}\n";
+    let imported = "use super::update_dir::{sweep, Swept};\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
@@ -690,6 +691,7 @@ fn the_scan_sees_a_caller() {
         ("start.rs", helper.to_owned()),
         ("start.rs", dir.to_owned()),
         ("start.rs", rule.to_owned()),
+        ("platform/macos.rs", imported.to_owned()),
         ("platform/update_dir.rs", swept.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
@@ -720,6 +722,7 @@ fn the_scan_sees_a_caller() {
             "start.rs: let swept = crate::platform::sweep(&dir, rule);".to_owned(),
             "start.rs: let dir = update_dir();".to_owned(),
             "start.rs: let rule = crate::updater::is_update_file_name;".to_owned(),
+            "platform/macos.rs: use super::update_dir::{sweep, Swept};".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -794,7 +797,7 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
     // caller, and a path to the sweep names it after `::`.
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 20] = [
         "download::",
         "GetBody",
         "Opened",
@@ -812,6 +815,7 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "update_offered",
         "readers_taken",
         "update_dir(",
+        "update_dir::",
         "::sweep",
         "is_update_file_name",
     ];
