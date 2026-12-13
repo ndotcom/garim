@@ -78,6 +78,10 @@ exe "$bin/main-x86-10.13" x86_64 10.13
 exe "$bin/main-x86-15" x86_64 15.0
 lipo -create "$bin/main" "$bin/main-x86-10.13" -output "$bin/main-fat-old"
 lipo -create "$bin/main" "$bin/main-x86-15" -output "$bin/main-fat-high"
+# Universal files that hold one arm64 slice: lipo -archs prints "arm64" for
+# them as for a thin file.
+lipo "$bin/main" -create -output "$bin/main-fat-one"
+lipo "$bin/main" -create -fat64 -output "$bin/main-fat64-one"
 exe "$bin/main-swift" arm64 13.0 -L"$(xcrun --show-sdk-path)/usr/lib/swift" -lswiftCore
 exe "$bin/main-foreign-rpath" arm64 13.0 -Wl,-rpath,/opt/fixture/lib
 xcrun vtool -set-build-version macos 15.0 15.0 -replace -output "$bin/ext-15" "$bin/main" 2>/dev/null
@@ -86,6 +90,10 @@ dylib "$bin/runtime" @rpath/libonnxruntime.1.dylib 13.0
 dylib "$bin/runtime-14" @rpath/libonnxruntime.1.dylib 14.0
 xcrun vtool -remove-build-version macos -output "$bin/runtime-unreadable" "$bin/runtime" 2>/dev/null
 dylib "$bin/runtime-x86" @rpath/libonnxruntime.1.dylib 13.0 -arch x86_64
+lipo "$bin/runtime" -create -output "$bin/runtime-fat-one"
+# A static archive of arm64 objects, which lipo reads as well.
+xcrun clang -arch arm64 -mmacosx-version-min=13.0 -c "$bin/lib.c" -o "$bin/lib.o"
+xcrun libtool -static "$bin/lib.o" -o "$bin/libfixture.a"
 dylib "$bin/libfixture.dylib" /usr/local/lib/libfixture.dylib 13.0
 dylib "$bin/libextra.dylib" @rpath/libextra.dylib 13.0
 dylib "$bin/runtime-foreign" @rpath/libonnxruntime.1.dylib 13.0 "$bin/libfixture.dylib"
@@ -634,6 +642,40 @@ fresh an_x86_64_slice_in_the_runtime_fails
 cp "$bin/runtime-x86" "$app/Contents/Frameworks/libonnxruntime.dylib"
 run_check
 verdict an_x86_64_slice_in_the_runtime_fails 1 'check-bundle: arch:'
+
+# A universal file with one arm64 slice: lipo calls it "arm64", only its
+# first bytes tell it from a thin file.
+thin_magic='does not begin with the thin 64-bit Mach-O magic'
+
+fresh a_universal_host_executable_with_one_arm64_slice_fails
+cp "$bin/main-fat-one" "$app/Contents/MacOS/Garim"
+run_check
+verdict a_universal_host_executable_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh a_universal_64_host_executable_with_one_arm64_slice_fails
+cp "$bin/main-fat64-one" "$app/Contents/MacOS/Garim"
+run_check
+verdict a_universal_64_host_executable_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh a_universal_runtime_with_one_arm64_slice_fails
+cp "$bin/runtime-fat-one" "$app/Contents/Frameworks/libonnxruntime.dylib"
+run_check
+verdict a_universal_runtime_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh a_universal_extension_executable_with_one_arm64_slice_fails
+cp "$bin/main-fat-one" "$ext/Contents/MacOS/$extension_name"
+run_check
+verdict a_universal_extension_executable_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh an_arm64_static_archive_fails_arch
+cp "$bin/libfixture.a" "$app/Contents/Resources/fixture"
+run_check
+verdict an_arm64_static_archive_fails_arch 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:' '!check-bundle: minimum'
 
 fresh a_higher_minimum_fails
 cp "$bin/runtime-14" "$app/Contents/Frameworks/libonnxruntime.dylib"
