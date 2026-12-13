@@ -1138,15 +1138,20 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   the user sees where they are sent before leaving Garim; it hands the
   constant `https://github.com/ndotcom/garim/releases/latest` to the
   browser and nothing taken from the file (on Linux the address is plain
-  text, as for the other rows). A result is shown only during a visit
-  to About in which the check was asked or was seen running; an answer
-  that arrived while the user was elsewhere is not shown on return, and
-  a check still running is shown as running (a dialog over About does
-  not end the visit; leaving About or hiding the window does). No "last
-  checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
+  text, as for the other rows). Whenever About is open the row
+  shows this run's last check: nothing if none was made; checking, while
+  one runs; up to date; a newer version with its date and the releases
+  row; or that it could not check. It is this RUN's: nothing is stored,
+  and after a new start the row shows nothing until a check is made.
+  Leaving About, a dialog over it, or hiding the window do not forget
+  it (ADR-0029, section 8). For a screen reader, a result that is
+  already there when About is opened is part of the page and is not
+  announced; one that arrives while About is open is announced politely.
+  No "last checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
   Precedents (read by the UI lane for its design): the checking line
-  and the transient result with no last-checked time: Sparkle,
-  WinSparkle, KeePassXC and VS Code; the disabled trigger while a check
+  and a result with no last-checked time: Sparkle, WinSparkle, KeePassXC
+  and VS Code (they show the result only for the moment; Garim keeps it
+  for the run, by ADR-0029's section 8); the disabled trigger while a check
   runs: VS Code (the other three show a Cancel button, which Garim does
   not have: the check has one 30-second budget). They differ on the
   last control (WinSparkle a button, KeePassXC an inline

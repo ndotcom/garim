@@ -18,7 +18,9 @@
 //! - No text here is selectable: with eframe's clipboard off, a copy
 //!   would reach only egui's own clipboard, never another program.
 //! - The update check's row (ADR-0026) is drawn only when the caller
-//!   gives a look, which it does only when a key is compiled in. Its
+//!   gives it ([`ResultShown`]), which it does only when a key is compiled
+//!   in: the state of this run's last check, and whether its result node
+//!   is live (not for the result a visit to About began with). Its
 //!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
 //!   view never asks for a check itself, and reports no press while a
 //!   check runs.
@@ -83,9 +85,8 @@ pub(crate) enum AboutAction {
     CheckForUpdates,
 }
 
-/// What the update check's row shows in one pass. A result is given only
-/// during the visit to About in which the check was asked or seen running
-/// (the caller decides); otherwise the row looks idle.
+/// What the update check's row shows in one pass: the state of this run's
+/// last check, whenever it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateLook {
     /// The sentence and the button; no result line.
@@ -104,6 +105,20 @@ pub(crate) enum UpdateLook {
     },
     /// The check gave no answer; its kind is the log's, never shown.
     Failed,
+}
+
+/// The update row as the caller gives it for one pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResultShown {
+    /// What the row shows.
+    pub(crate) look: UpdateLook,
+    /// How many presses of 지금 확인 the window has handled.
+    pub(crate) presses: u64,
+    /// How many checks have ended in this run.
+    pub(crate) finished: u64,
+    /// Whether the result line's node is live: false for the result the
+    /// visit to About began with, true for any other.
+    pub(crate) live: bool,
 }
 
 /// The releases page as shown, without its scheme. What is opened is
@@ -137,9 +152,8 @@ const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 
 /// Draws the About body into `ui` as laid out on `system`: `warning`,
 /// when given, as a strip at the top that stays put, then the scrolling
-/// text, with the update check's row when `update` is given: its look, and
-/// how many presses the window has handled (the result line's node is new
-/// for each). Returns what was asked in this pass: the address whose row
+/// text, with the update check's row when `update` is given (see
+/// [`ResultShown`]). Returns what was asked in this pass: the address whose row
 /// was activated (never on Linux, where the addresses are plain text), or
 /// a press of 지금 확인 (never while the look is `Checking`). Never fails.
 pub(crate) fn about_view(
@@ -147,7 +161,7 @@ pub(crate) fn about_view(
     strings: &Strings,
     system: System,
     warning: Option<&str>,
-    update: Option<(&UpdateLook, u64)>,
+    update: Option<&ResultShown>,
 ) -> Option<AboutAction> {
     if let Some(text) = warning {
         warning_strip(ui, text);
@@ -171,7 +185,7 @@ fn body(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
-    update: Option<(&UpdateLook, u64)>,
+    update: Option<&ResultShown>,
 ) -> Option<AboutAction> {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -238,9 +252,9 @@ fn licences_row(ui: &mut Ui, strings: &Strings) {
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also
-/// the button's description), the result line for `look` (its node new
-/// after each of the window's `presses`), and with a newer version the
-/// releases page's row (a link on macOS and Windows, plain text on Linux).
+/// the button's description), the result line ([`result_line`]), and with
+/// a newer version the releases page's row (a link on macOS and Windows,
+/// plain text on Linux).
 /// The button is brought into view with its sentence when the keyboard
 /// gives it the focus. What was asked: the press of the button (never
 /// while checking), or the releases page.
@@ -248,8 +262,9 @@ fn update_rows(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
-    (look, presses): (&UpdateLook, u64),
+    shown: &ResultShown,
 ) -> Option<AboutAction> {
+    let look = &shown.look;
     let enabled = *look != UpdateLook::Checking;
     let (name, sentence) = (
         strings.label(UPDATE_CHECK_ID),
@@ -276,7 +291,7 @@ fn update_rows(
             asked = Some(AboutAction::CheckForUpdates);
         }
     }
-    result_line(ui, strings, look, presses);
+    result_line(ui, strings, shown);
     if matches!(look, UpdateLook::Newer { .. }) {
         let name = strings.label(UPDATE_RELEASES_ID);
         if system == System::Linux {
@@ -337,13 +352,21 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
     (response, from_keyboard)
 }
 
-/// The result line of `look`, `t4-regular`, padded as a row: a polite live
-/// node of its own per look and per count of `presses` (its id names
-/// both), so every change of look, and the same result after another
-/// press, removes one node and adds another, which screen readers announce
-/// while the focus stays on the button. Nothing for `Idle`.
-fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook, presses: u64) {
-    let (key, line) = match look {
+/// The result line of `shown`'s look, `t4-regular`, padded as a row: a
+/// node of its own per look, per count of presses and per count of checks
+/// ended (its id names all three), so every change of look, and the same
+/// result after another press or another check, removes one node and adds
+/// another. A node's live setting never changes during its life: when
+/// `shown.live` it is polite, so screen readers announce it while the
+/// focus stays on the button; otherwise (the result the visit to About
+/// began with) it carries no live property at all, as macOS announces a
+/// node added with a label unless it is live-off, and announces a change
+/// of a node's live setting too. A node without a live property takes its
+/// nearest live ancestor's, so the line is not live only while no node
+/// above it is: no ancestor of the result line may be given a live
+/// property. Nothing for `Idle`.
+fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
+    let (key, line) = match &shown.look {
         UpdateLook::Idle => return,
         UpdateLook::Checking => ("checking", strings.label(UPDATE_CHECKING_ID)),
         UpdateLook::UpToDate => ("latest", strings.label(UPDATE_LATEST_ID)),
@@ -361,12 +384,14 @@ fn result_line(ui: &mut Ui, strings: &Strings, look: &UpdateLook, presses: u64) 
             .galley(rect.left_top(), galley, Color32::PLACEHOLDER);
         let response = ui.interact(
             rect,
-            Id::unique(("garim-update-result", key, presses)),
+            Id::unique(("garim-update-result", key, shown.presses, shown.finished)),
             Sense::hover(),
         );
         response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &line));
-        ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
+        if shown.live {
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
+        }
     });
 }
 

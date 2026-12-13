@@ -88,6 +88,201 @@ fn states_on_wake(handle: &UpdateHandle) -> Receiver<UpdateState> {
     receive
 }
 
+/// Sends the snapshot the wake reads on every wake.
+fn snapshots_on_wake(handle: &UpdateHandle) -> Receiver<(UpdateState, u64)> {
+    let (send, receive) = channel();
+    let reader = handle.clone();
+    handle.set_wake(Arc::new(move || {
+        let _ = send.send(reader.snapshot());
+    }));
+    receive
+}
+
+/// A handle whose checks answer `body` at once, on a thread of their own.
+fn answering(body: &'static [u8], running: &str) -> UpdateHandle {
+    UpdateHandle::with(
+        keys(),
+        running,
+        Box::new(move || Box::new(Answer { body, gate: None })),
+        spawn_thread,
+    )
+}
+
+#[test]
+fn the_finished_count_starts_at_zero() {
+    assert_eq!(answering(GOOD, "0.1.0").snapshot(), (UpdateState::Idle, 0));
+    let none = UpdateHandle::with(
+        Vec::new(),
+        "0.1.0",
+        Box::new(|| Box::new(Panics)),
+        spawn_thread,
+    );
+    assert_eq!(none.snapshot(), (UpdateState::Unavailable, 0));
+}
+
+#[test]
+fn a_check_that_ends_counts_once() {
+    for (body, running, ended) in [
+        (GOOD, "9.0.0", UpdateState::UpToDate),
+        (
+            GOOD,
+            "0.1.0",
+            UpdateState::Newer {
+                version: Version::parse("0.1.1").unwrap(),
+                released: "2026-12-08".to_owned(),
+            },
+        ),
+        (
+            &b""[..],
+            "0.1.0",
+            UpdateState::Failed(FailureKind::Malformed),
+        ),
+    ] {
+        let handle = answering(body, running);
+        let woken = snapshots_on_wake(&handle);
+        handle.check(Trigger::Press);
+        assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+        assert_eq!(woken.recv().unwrap(), (ended.clone(), 1));
+        assert_eq!(handle.snapshot(), (ended, 1));
+    }
+}
+
+#[test]
+fn a_spawn_that_fails_counts() {
+    let (handle, _) = handle_with(keys(), || Box::new(Panics), cannot_spawn);
+    let woken = snapshots_on_wake(&handle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    let failed = UpdateState::Failed(FailureKind::Spawn);
+    assert_eq!(woken.recv().unwrap(), (failed.clone(), 1));
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 1));
+    assert_eq!(woken.recv().unwrap(), (failed, 2));
+}
+
+#[test]
+fn a_press_during_a_check_does_not_count_twice() {
+    let (release, gate) = channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let (handle, _) = handle_with(
+        keys(),
+        move || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: Some(Arc::clone(&gate)),
+            })
+        },
+        spawn_thread,
+    );
+    let woken = snapshots_on_wake(&handle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    handle.check(Trigger::Press);
+    assert_eq!(handle.snapshot(), (UpdateState::Checking, 0));
+    release.send(()).unwrap();
+    let (state, finished) = woken.recv().unwrap();
+    assert!(matches!(state, UpdateState::Newer { .. }));
+    assert_eq!(finished, 1);
+    assert!(woken.try_recv().is_err());
+}
+
+#[test]
+fn checking_does_not_count() {
+    let (release, gate) = channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let (handle, _) = handle_with(
+        keys(),
+        move || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: Some(Arc::clone(&gate)),
+            })
+        },
+        spawn_thread,
+    );
+    let woken = snapshots_on_wake(&handle);
+    handle.check(Trigger::Press);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    assert_eq!(handle.snapshot(), (UpdateState::Checking, 0));
+    release.send(()).unwrap();
+    assert_eq!(woken.recv().unwrap().1, 1);
+}
+
+/// Checks that alternate: an odd-numbered check ends newer, an even one
+/// fails, so a final state names the count it must come with.
+fn alternating() -> UpdateHandle {
+    let made = AtomicUsize::new(0);
+    let (handle, _) = handle_with(
+        keys(),
+        move || {
+            let body = if made.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                GOOD
+            } else {
+                b""
+            };
+            Box::new(Answer { body, gate: None })
+        },
+        spawn_thread,
+    );
+    handle
+}
+
+/// The final state check number `finished` ends with.
+fn ended_by(finished: u64) -> UpdateState {
+    if finished % 2 == 1 {
+        UpdateState::Newer {
+            version: Version::parse("0.1.1").unwrap(),
+            released: "2026-12-08".to_owned(),
+        }
+    } else {
+        UpdateState::Failed(FailureKind::Malformed)
+    }
+}
+
+/// Reads snapshots until one shows `checks` ended; every final state's
+/// count is above every "checking" count seen before it, and every
+/// "checking" count is at least every final count seen before it.
+fn spin_on(handle: UpdateHandle, checks: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut last_checking, mut last_final) = (None::<u64>, 0);
+        loop {
+            let (state, finished) = handle.snapshot();
+            match state {
+                UpdateState::Idle => assert_eq!(finished, 0),
+                UpdateState::Checking => {
+                    assert!(finished >= last_final, "checking at {finished}");
+                    last_checking = Some(finished);
+                }
+                ended => {
+                    assert!(
+                        last_checking.is_none_or(|n| finished > n),
+                        "{ended:?} at {finished}"
+                    );
+                    assert_eq!(ended, ended_by(finished));
+                    last_final = finished;
+                    if finished == checks {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn the_state_and_the_count_change_together() {
+    const CHECKS: u64 = 200;
+    let handle = alternating();
+    let woken = snapshots_on_wake(&handle);
+    let reader = spin_on(handle.clone(), CHECKS);
+    for check in 0..CHECKS {
+        handle.check(Trigger::Press);
+        assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, check));
+        assert_eq!(woken.recv().unwrap(), (ended_by(check + 1), check + 1));
+    }
+    reader.join().unwrap();
+}
+
 #[test]
 fn only_a_press_may_check() {
     assert!(may_check(Trigger::Press));

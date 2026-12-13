@@ -134,7 +134,7 @@ use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, Restart,
     RestartFacts, SetupStep, window_view,
 };
-use crate::window::about_view::{self, AboutAction, UpdateLook, about_view};
+use crate::window::about_view::{self, AboutAction, ResultShown, UpdateLook, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
@@ -515,9 +515,10 @@ impl RestartSeam {
 /// a press of About's 지금 확인 is handled; nothing else (a pass, the
 /// focus, the wake, a timer, the start) asks.
 pub struct UpdateSeam {
-    /// The check's state now; a short lock and a clone, read once per
-    /// drawn pass of About.
-    pub(crate) state: Box<dyn Fn() -> UpdateState>,
+    /// The check's state now and how many checks have ended in this run
+    /// (only a final answer counts; `Checking` does not), read together in
+    /// one call: a short lock and a clone, once per drawn pass of About.
+    pub(crate) snapshot: Box<dyn Fn() -> (UpdateState, u64)>,
     /// Asks for one check with the trigger given.
     pub(crate) ask_update: Box<dyn Fn(Trigger)>,
     /// Gives the hook to call after a change of the state; the window's
@@ -527,23 +528,25 @@ pub struct UpdateSeam {
 
 impl UpdateSeam {
     /// No update check: for examples and tests, and what a key that does
-    /// not decode gives. Always [`UpdateState::Unavailable`], so About
-    /// draws no row; asking and a wake do nothing. Never fails.
+    /// not decode gives. Always [`UpdateState::Unavailable`] with no check
+    /// ended, so About draws no row; asking and a wake do nothing. Never
+    /// fails.
     pub fn unavailable() -> UpdateSeam {
         UpdateSeam {
-            state: Box::new(|| UpdateState::Unavailable),
+            snapshot: Box::new(|| (UpdateState::Unavailable, 0)),
             ask_update: Box::new(drop),
             set_wake: Box::new(drop),
         }
     }
 
-    /// Over the product's handle: reads its state, forwards an ask to
+    /// Over the product's handle: reads its snapshot
+    /// ([`UpdateHandle::snapshot`]), forwards an ask to
     /// [`UpdateHandle::check`] (which refuses while a check runs or when no
     /// key decoded) and gives it the wake. Opens nothing itself. Never fails.
     pub fn of(handle: UpdateHandle) -> UpdateSeam {
         let (asker, waker) = (handle.clone(), handle.clone());
         UpdateSeam {
-            state: Box::new(move || handle.state()),
+            snapshot: Box::new(move || handle.snapshot()),
             ask_update: Box::new(move |trigger| asker.check(trigger)),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
         }
@@ -551,7 +554,8 @@ impl UpdateSeam {
 
     /// For the examples, which show each look of the row without a key or
     /// a network: `Idle` (or `Checking` when `answer` is `Checking`) until
-    /// asked, then `answer` at once, with the wake called. Opens nothing
+    /// asked, then `answer` at once, with the wake called; each ask counts
+    /// as a check that ended unless `answer` is `Checking`. Opens nothing
     /// and asks nothing by itself. Never fails.
     pub fn answering(answer: UpdateState) -> UpdateSeam {
         UpdateSeam::scripted(answer)
@@ -580,13 +584,19 @@ impl UpdateSeam {
         } else {
             UpdateState::Idle
         };
-        let now = Rc::new(RefCell::new(first));
+        // The state and the count in one cell, as the handle keeps them.
+        let now = Rc::new(RefCell::new((first, 0)));
         let wake: Rc<RefCell<Option<Wake>>> = Rc::default();
         let (shown, given, kept) = (Rc::clone(&now), Rc::clone(&wake), wake);
+        let ends = u64::from(answer != UpdateState::Checking);
         UpdateSeam {
-            state: Box::new(move || shown.borrow().clone()),
+            snapshot: Box::new(move || shown.borrow().clone()),
             ask_update: Box::new(move |_| {
-                *now.borrow_mut() = answer.clone();
+                {
+                    let mut now = now.borrow_mut();
+                    now.0 = answer.clone();
+                    now.1 = now.1.wrapping_add(ends);
+                }
                 let wake = kept.borrow().clone();
                 if let Some(wake) = wake {
                     wake();
@@ -595,6 +605,39 @@ impl UpdateSeam {
             set_wake: Box::new(move |wake| *given.borrow_mut() = Some(wake)),
         }
     }
+}
+
+/// The kind of look the update row has, without its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookKind {
+    Idle,
+    Checking,
+    UpToDate,
+    Newer,
+    Failed,
+}
+
+impl LookKind {
+    fn of(look: &UpdateLook) -> LookKind {
+        match look {
+            UpdateLook::Idle => LookKind::Idle,
+            UpdateLook::Checking => LookKind::Checking,
+            UpdateLook::UpToDate => LookKind::UpToDate,
+            UpdateLook::Newer { .. } => LookKind::Newer,
+            UpdateLook::Failed => LookKind::Failed,
+        }
+    }
+}
+
+/// What names the result About shows: its kind, the presses of 지금 확인
+/// handled and the checks that have ended. Within one visit both counts
+/// only rise, so once the key has moved off the key the visit began with
+/// it never returns to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResultKey {
+    kind: LookKind,
+    presses: u64,
+    finished: u64,
 }
 
 /// What the window asks of the system it runs on: which system it is, for
@@ -1374,12 +1417,12 @@ struct App {
     layout: SettingsLayout,
     /// [`Parts::updates`]; unavailable until [`run`] gives the parts'.
     updates: UpdateSeam,
-    /// During this visit to About the user pressed 지금 확인 or a pass saw a
-    /// check running: only then is a result shown, so an answer that came
-    /// while the user was elsewhere, or a stale one, is never shown.
+    /// The key of the result the visit to About began with (read in the
+    /// visit's first drawn pass of About); `None` while About is not being
+    /// visited. A result with this key is not announced; any other is.
     /// Cleared when About is left and when the window is hidden; a dialog
-    /// over About does not clear it.
-    update_shown_this_visit: bool,
+    /// over About does not clear it, as About stays drawn under it.
+    update_at_entry: Option<ResultKey>,
     /// How many presses of 지금 확인 the window has handled. The result
     /// line's node carries it, so the same result after another press is a
     /// new node, which screen readers announce again.
@@ -1553,7 +1596,7 @@ impl App {
             open_after_request: None,
             layout: platform::settings_layout(),
             updates: UpdateSeam::unavailable(),
-            update_shown_this_visit: false,
+            update_at_entry: None,
             update_presses: 0,
             restart_seam: RestartSeam::never(),
             attempt: Attempt::None,
@@ -1604,7 +1647,7 @@ impl App {
             self.open_after_request = None;
         }
         if self.screen == Screen::About && next != Screen::About {
-            self.update_shown_this_visit = false;
+            self.update_at_entry = None;
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -2641,7 +2684,7 @@ impl App {
             screen,
             &facts,
             shown,
-            update.as_ref().map(|look| (look, self.update_presses)),
+            update.as_ref(),
         );
         self.take_focus_wishes(ui.ctx(), items.is_some());
         let blocked = self.dialog_open();
@@ -2712,43 +2755,51 @@ impl App {
     }
 
     /// Takes what was asked on About: an address goes to the opener; a
-    /// press of 지금 확인 marks the visit, is counted, and asks for one
-    /// check. Taken before the bar's Back in the same pass, so a press in
-    /// the pass that goes back belongs to the visit that Back then ends.
+    /// press of 지금 확인 is counted and asks for one check. Taken before
+    /// the bar's Back in the same pass, so a press in the pass that goes
+    /// back is not lost.
     fn take_about(&mut self, action: AboutAction) {
         match action {
             AboutAction::Open(address) => (self.open)(address),
             // The one place a check is asked for: a press of 지금 확인.
             AboutAction::CheckForUpdates => {
-                self.update_shown_this_visit = true;
                 self.update_presses = self.update_presses.wrapping_add(1);
                 (self.updates.ask_update)(Trigger::Press);
             }
         }
     }
 
-    /// The update check's look for this pass of About, from one read of
-    /// the seam's state; `None` (no row) off About and while the state is
-    /// [`UpdateState::Unavailable`].
-    /// A check seen running marks the visit, so its answer is shown when it
-    /// comes; a result is shown only in a marked visit, else the row looks
-    /// idle.
-    fn update_look(&mut self) -> Option<UpdateLook> {
+    /// The update row for this pass of About, from one read of the seam's
+    /// snapshot: the look of this run's last check, whatever visit it came
+    /// in, and whether its result node is live. `None` (no row) off About
+    /// and while the state is [`UpdateState::Unavailable`], which never
+    /// changes once the handle is built.
+    /// The first pass of a visit keeps the key of what it shows; a result
+    /// with that key is not announced, any other is.
+    fn update_look(&mut self) -> Option<ResultShown> {
         if self.screen != Screen::About {
             return None;
         }
-        let state = (self.updates.state)();
-        if state == UpdateState::Checking {
-            self.update_shown_this_visit = true;
-        }
-        Some(match state {
+        let (state, finished) = (self.updates.snapshot)();
+        let look = match state {
             UpdateState::Unavailable => return None,
-            UpdateState::Checking => UpdateLook::Checking,
-            _ if !self.update_shown_this_visit => UpdateLook::Idle,
             UpdateState::Idle => UpdateLook::Idle,
+            UpdateState::Checking => UpdateLook::Checking,
             UpdateState::UpToDate => UpdateLook::UpToDate,
             UpdateState::Newer { version, released } => UpdateLook::Newer { version, released },
             UpdateState::Failed(_) => UpdateLook::Failed,
+        };
+        let key = ResultKey {
+            kind: LookKind::of(&look),
+            presses: self.update_presses,
+            finished,
+        };
+        let entry = *self.update_at_entry.get_or_insert(key);
+        Some(ResultShown {
+            look,
+            presses: self.update_presses,
+            finished,
+            live: key != entry,
         })
     }
 
@@ -2863,7 +2914,7 @@ impl App {
         self.focus_fill_link = false;
         self.reveal_face_lost = false;
         self.open_after_request = None;
-        self.update_shown_this_visit = false;
+        self.update_at_entry = None;
         self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -3410,8 +3461,8 @@ fn take_command_w(ui: &Ui) -> bool {
 /// the facts' row is one of the three that say a bare face is sent or
 /// shown (the sentence the main view's strip has for that row); Settings
 /// shows `user`, with the 언어 note decided against `language`; About
-/// shows the update check's row when `update` (its look and the presses
-/// handled) is given.
+/// shows the update check's row when `update` (its look, the presses
+/// handled, the checks ended and whether its node is live) is given.
 /// Returns what the user did in the bar, in the Settings list (nothing on
 /// About), and what was asked on About (nothing on Settings).
 /// Settings shows the camera group first when `camera` is given, and the
@@ -3425,7 +3476,7 @@ fn paint_sub(
     screen: Screen,
     facts: &Facts,
     (user, camera, fill): (&UserSettings, Option<CameraSection<'_>>, FillSection<'_>),
-    update: Option<(&UpdateLook, u64)>,
+    update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
     let title_id = match screen {

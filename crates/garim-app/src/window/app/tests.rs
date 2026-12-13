@@ -11751,12 +11751,13 @@ fn the_block_keeps_the_windows_bottom_corners() {
 
 // The update check's row on About (ADR-0026).
 
-/// A scripted update check: the state the test sets, every trigger the
+/// A scripted update check: the state the test sets with the count of
+/// checks ended, in one cell as the handle keeps them, every trigger the
 /// window asked with, and the wake the window gave. An ask moves the state
 /// to `Checking`, as the handle's `check` does on the caller's thread.
 #[derive(Clone)]
 struct ScriptedUpdates {
-    state: Rc<RefCell<UpdateState>>,
+    run: Rc<RefCell<(UpdateState, u64)>>,
     asked: Rc<RefCell<Vec<Trigger>>>,
     wake: Rc<RefCell<Option<Wake>>>,
 }
@@ -11764,7 +11765,7 @@ struct ScriptedUpdates {
 impl ScriptedUpdates {
     fn new(state: UpdateState) -> ScriptedUpdates {
         ScriptedUpdates {
-            state: Rc::new(RefCell::new(state)),
+            run: Rc::new(RefCell::new((state, 0))),
             asked: Rc::default(),
             wake: Rc::default(),
         }
@@ -11772,20 +11773,28 @@ impl ScriptedUpdates {
 
     /// The window's seam over this script.
     fn seam(&self) -> UpdateSeam {
-        let (state, asked) = (Rc::clone(&self.state), Rc::clone(&self.asked));
-        let (now, wake) = (Rc::clone(&self.state), Rc::clone(&self.wake));
+        let (run, asked) = (Rc::clone(&self.run), Rc::clone(&self.asked));
+        let (now, wake) = (Rc::clone(&self.run), Rc::clone(&self.wake));
         UpdateSeam {
-            state: Box::new(move || now.borrow().clone()),
+            snapshot: Box::new(move || now.borrow().clone()),
             ask_update: Box::new(move |trigger| {
                 asked.borrow_mut().push(trigger);
-                *state.borrow_mut() = UpdateState::Checking;
+                run.borrow_mut().0 = UpdateState::Checking;
             }),
             set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
         }
     }
 
+    /// Sets the state and leaves the count of checks ended as it is.
     fn set(&self, state: UpdateState) {
-        *self.state.borrow_mut() = state;
+        self.run.borrow_mut().0 = state;
+    }
+
+    /// A check ends with `state`: the state and the count change together.
+    fn finish(&self, state: UpdateState) {
+        let mut run = self.run.borrow_mut();
+        run.0 = state;
+        run.1 += 1;
     }
 
     /// How many times the window asked.
@@ -12448,6 +12457,18 @@ fn a_press_while_a_result_is_shown_goes_to_checking() {
     }
 }
 
+/// The one result line that `state` shows in `tree`: its id and its live
+/// setting (`None`: no live property at all).
+fn the_line(tree: &Tree, app: &App, state: &UpdateState) -> (NodeId, Option<Live>) {
+    let text = result_text(app, state).expect("a line");
+    let [(id, node)] = lines_showing(tree, &text)[..] else {
+        panic!("{state:?}: not one line");
+    };
+    (id, node.live())
+}
+
+/// The check the visit returns to is not announced again; its answer,
+/// which comes during the visit, is.
 #[test]
 fn a_check_in_flight_on_return_shows_checking_then_its_answer() {
     for system in SYSTEMS {
@@ -12456,73 +12477,286 @@ fn a_check_in_flight_on_return_shows_checking_then_its_answer() {
         app.go_back(&ctx);
         pass_of(&ctx, &mut app);
         app.set_screen(&ctx, Screen::About);
-        let checking = app.strings.label("about-update-checking");
-        assert_eq!(lines_showing(&pass_of(&ctx, &mut app), &checking).len(), 1);
-        script.set(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
+        assert_eq!(live, None, "{system:?}: checking");
+        script.finish(UpdateState::UpToDate);
         script.wake();
-        let latest = app.strings.label("about-update-latest");
-        assert_eq!(lines_showing(&pass_of(&ctx, &mut app), &latest).len(), 1);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the answer");
     }
 }
 
+/// An answer that came while the user was elsewhere is shown when About is
+/// opened again, and not announced: the visit began with it.
 #[test]
-fn an_answer_that_arrived_while_away_is_not_shown_on_return() {
+fn an_answer_that_arrived_while_away_is_shown_on_return() {
     for system in SYSTEMS {
         let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         app.go_back(&ctx);
         pass_of(&ctx, &mut app);
-        script.set(UpdateState::UpToDate);
+        script.finish(UpdateState::UpToDate);
         script.wake();
         pass_of(&ctx, &mut app);
         app.set_screen(&ctx, Screen::About);
         let tree = pass_of(&ctx, &mut app);
-        for text in every_result_text(&app) {
-            assert!(!tree.texts().contains(&text), "{system:?} {text}");
-        }
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, None, "{system:?}");
         let (_, button) = check_button(&tree, &app);
         assert!(!button.is_disabled(), "{system:?}");
         assert_eq!(script.asks(), 1, "{system:?}");
     }
 }
 
+/// Under the refused Quit's dialog About stays drawn: the result stays, and
+/// no pass changes its node or its live setting.
 #[test]
-fn a_dialog_over_about_does_not_end_the_visit() {
+fn a_result_stays_under_a_dialog() {
     let mut run = reading();
     let script = ScriptedUpdates::new(UpdateState::Idle);
     run.app.updates = script.seam();
     run.app.set_screen(&run.ctx, Screen::About);
     click_check(&run.ctx, &mut run.app);
-    script.set(UpdateState::UpToDate);
-    let latest = run.app.strings.label("about-update-latest");
+    script.finish(UpdateState::UpToDate);
+    let latest = UpdateState::UpToDate;
+    let before = the_line(&pass_of(&run.ctx, &mut run.app), &run.app, &latest);
+    assert_eq!(before.1, Some(Live::Polite));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     assert!(run.app.refusal.is_some(), "the Quit was not refused");
-    assert_eq!(lines_showing(&tree, &latest).len(), 1, "under the dialog");
+    assert_eq!(
+        the_line(&tree, &run.app, &latest),
+        before,
+        "under the dialog"
+    );
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert_eq!(
+        the_line(&tree, &run.app, &latest),
+        before,
+        "under the dialog"
+    );
     run.app.refusal = None;
     let tree = pass_of(&run.ctx, &mut run.app);
-    assert_eq!(lines_showing(&tree, &latest).len(), 1, "after the dialog");
+    assert_eq!(
+        the_line(&tree, &run.app, &latest),
+        before,
+        "after the dialog"
+    );
 }
 
-/// Hiding the window ends the visit; the wake that arrives while it is
+/// A result survives hiding and showing the window; shown again it is a
+/// new visit's, not announced. The wake that arrives while the window is
 /// hidden only asks for a pass.
 #[test]
-fn hiding_the_window_ends_the_visit() {
+fn a_result_survives_hiding_the_window() {
     for system in SYSTEMS {
         let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
         let seen = repaints(&ctx);
         click_check(&ctx, &mut app);
         app.hide(&ctx);
-        script.set(UpdateState::UpToDate);
+        script.finish(UpdateState::UpToDate);
         script.wake();
         assert!(!seen.lock().expect("the list").is_empty(), "{system:?}");
         pass_of(&ctx, &mut app);
         assert_eq!(script.asks(), 1, "{system:?}");
         app.show_window(&ctx);
         let tree = pass_of(&ctx, &mut app);
-        let latest = app.strings.label("about-update-latest");
-        assert!(lines_showing(&tree, &latest).is_empty(), "{system:?}");
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, None, "{system:?}");
         assert!(!check_button(&tree, &app).1.is_disabled(), "{system:?}");
+    }
+}
+
+/// When About opens on a result, the result's node has no live property
+/// in the visit's first pass nor in later ones, and keeps its id.
+#[test]
+fn a_result_present_when_about_opens_is_never_live() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        script.finish(newer());
+        app.set_screen(&ctx, Screen::About);
+        let (first, live) = the_line(&pass_of(&ctx, &mut app), &app, &newer());
+        assert_eq!(live, None, "{system:?}: the first pass");
+        for pass in 0..3 {
+            script.wake();
+            let seen = the_line(&pass_of(&ctx, &mut app), &app, &newer());
+            assert_eq!(seen, (first, None), "{system:?}: pass {pass}");
+        }
+    }
+}
+
+/// A node that is not live carries no live property, not `Off`: the bar's
+/// title is then the only node with one.
+#[test]
+fn a_node_that_is_not_live_has_no_live_property() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        let script = ScriptedUpdates::new(UpdateState::Idle);
+        script.finish(UpdateState::Failed(FailureKind::Timeout));
+        app.updates = script.seam();
+        app.set_screen(&ctx, Screen::About);
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(about_view::TITLE_ID);
+        let live: Vec<Option<&str>> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.live().is_some())
+            .map(|node| node.label().or(node.value()))
+            .collect();
+        assert_eq!(live, [Some(title.as_str())], "{system:?}");
+        let failed = UpdateState::Failed(FailureKind::Timeout);
+        assert_eq!(the_line(&tree, &app, &failed).1, None, "{system:?}");
+    }
+}
+
+/// The ids of the Label nodes in `tree` that show any result line.
+fn result_ids(tree: &Tree, app: &App) -> Vec<NodeId> {
+    every_result_text(app)
+        .iter()
+        .flat_map(|text| lines_showing(tree, text))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// About opened while a check runs: its "checking" node is the entry's,
+/// not announced, and the answer adds one polite node; no other result
+/// node appears in any pass.
+#[test]
+fn a_result_that_arrives_while_a_check_is_seen_running_adds_no_second_checking_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Checking);
+        let (checking, live) = the_line(&pass_of(&ctx, &mut app), &app, &UpdateState::Checking);
+        assert_eq!(live, None, "{system:?}");
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            script.wake();
+            seen.extend(result_ids(&pass_of(&ctx, &mut app), &app));
+        }
+        script.finish(UpdateState::UpToDate);
+        script.wake();
+        let tree = pass_of(&ctx, &mut app);
+        let (answer, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}");
+        seen.extend(result_ids(&tree, &app));
+        seen.extend(result_ids(&pass_of(&ctx, &mut app), &app));
+        assert!(
+            seen.iter().all(|id| *id == checking || *id == answer),
+            "{system:?}: {seen:?}"
+        );
+    }
+}
+
+/// A result that comes while About is open, without a press of this visit,
+/// is a polite node.
+#[test]
+fn a_result_that_arrives_while_about_is_open_is_a_polite_live_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        script.finish(UpdateState::UpToDate);
+        script.wake();
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}");
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+/// A pressed check's "checking" and then its result are polite.
+#[test]
+fn a_pressed_checks_nodes_are_polite() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: checking");
+        script.finish(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the result");
+    }
+}
+
+/// The same result after another check, with no press, is another node:
+/// its id names the count of checks ended.
+#[test]
+fn the_same_result_after_another_check_is_another_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let failed = UpdateState::Failed(FailureKind::Connect);
+        script.finish(failed.clone());
+        let (first, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the first");
+        script.set(UpdateState::Checking);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        let (second, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the second");
+        assert_ne!(first, second, "{system:?}");
+    }
+}
+
+/// The result the visit began with, given again by another check with no
+/// press, is that check's result: its text is the same, and it is polite.
+#[test]
+fn the_entrys_result_again_after_an_unasked_check_is_polite() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let failed = UpdateState::Failed(FailureKind::Connect);
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        app.set_screen(&ctx, Screen::About);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, None, "{system:?}: the entry's");
+        script.set(UpdateState::Checking);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the next check's");
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+/// Leaving About and coming back, and hiding and showing the window, each
+/// start a new visit, which begins with the result not announced.
+#[test]
+fn a_new_visit_starts_not_live_again() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        script.finish(UpdateState::UpToDate);
+        let latest = UpdateState::UpToDate;
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: in the visit");
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        app.set_screen(&ctx, Screen::About);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
+        assert_eq!(live, None, "{system:?}: back on About");
+        app.hide(&ctx);
+        pass_of(&ctx, &mut app);
+        app.show_window(&ctx);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
+        assert_eq!(live, None, "{system:?}: shown again");
+    }
+}
+
+/// The idle row draws no result node, in the first pass and later ones.
+#[test]
+fn the_idle_row_has_no_result_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        for _ in 0..3 {
+            script.wake();
+            let tree = pass_of(&ctx, &mut app);
+            assert!(result_ids(&tree, &app).is_empty(), "{system:?}");
+        }
     }
 }
 
@@ -12618,15 +12852,16 @@ fn a_second_identical_result_is_a_new_live_node() {
     }
 }
 
-/// A press of 지금 확인 and the bar's Back in one pass: the press is a
-/// press of this visit (one ask), and Back ends the visit, so the answer,
-/// arriving while the user is on Settings, is not shown on the next visit.
+/// A press of 지금 확인 and the bar's Back in one pass: the press is not
+/// swallowed (one ask), and the answer, arriving while the user is on
+/// Settings, is shown on the next visit, which begins with it and so does
+/// not announce it.
 /// The press is an assistive client's click: a pointer press on Back in
 /// the same pass takes the keyboard focus from the button before its Enter
 /// is read (egui drops the focus on a press elsewhere), so Enter cannot
 /// land in that pass, while a client's click needs no focus.
 #[test]
-fn a_press_in_the_pass_that_goes_back_does_not_carry_the_visit() {
+fn a_press_in_the_pass_that_goes_back_is_shown_on_return() {
     for system in SYSTEMS {
         let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
         let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
@@ -12657,13 +12892,12 @@ fn a_press_in_the_pass_that_goes_back_does_not_carry_the_visit() {
         );
         // The press is not swallowed: it asked once.
         assert_eq!(script.asks(), 1, "{system:?}");
-        script.set(UpdateState::UpToDate);
+        script.finish(UpdateState::UpToDate);
         pass_of(&ctx, &mut app);
         app.set_screen(&ctx, Screen::About);
         let tree = pass_of(&ctx, &mut app);
-        for text in every_result_text(&app) {
-            assert!(!tree.texts().contains(&text), "{system:?} {text}");
-        }
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, None, "{system:?}");
     }
 }
 
@@ -12829,14 +13063,17 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
         (seam.set_wake)(Arc::new(move || {
             count.fetch_add(1, Ordering::SeqCst);
         }));
-        assert_eq!((seam.state)(), UpdateState::Idle);
+        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
         let before = woken.load(Ordering::SeqCst);
         (seam.ask_update)(Trigger::Press);
-        assert_eq!((seam.state)(), answer);
+        assert_eq!((seam.snapshot)(), (answer, 1));
         assert_eq!(woken.load(Ordering::SeqCst), before + 1);
     }
+    // An answer of `Checking` is not a check that ended: it does not count.
     let checking = UpdateSeam::answering(UpdateState::Checking);
-    assert_eq!((checking.state)(), UpdateState::Checking);
+    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0));
+    (checking.ask_update)(Trigger::Press);
+    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0));
 }
 
 /// The examples' newer answer parses its version and takes the date as
@@ -12844,9 +13081,9 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
 #[test]
 fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
     let seam = UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam");
-    assert_eq!((seam.state)(), UpdateState::Idle);
+    assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
     (seam.ask_update)(Trigger::Press);
-    assert_eq!((seam.state)(), newer());
+    assert_eq!((seam.snapshot)(), (newer(), 1));
     for refused in ["0.2", "v0.2.0", "", "0.02.0"] {
         assert!(
             UpdateSeam::answering_newer(refused, "2026-12-31").is_none(),
@@ -13036,20 +13273,21 @@ fn tray_help_while_hidden_shows_the_window_on_help() {
     assert_eq!(starts.load(Ordering::SeqCst), 1, "a loop for Help");
 }
 
-/// The tray's Help from About ends About's visit (its update result is not
-/// kept for a later visit), and Back from Help goes to the main screen.
+/// The tray's Help from About ends About's visit (what the visit began with
+/// is dropped), and Back from Help goes to the main screen.
 #[test]
 fn tray_help_from_about_then_back_goes_to_main() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let record = tray_on(&mut app);
+    app.updates = ScriptedUpdates::new(UpdateState::Idle).seam();
     app.set_screen(&ctx, Screen::About);
-    app.update_shown_this_visit = true;
     pass_of(&ctx, &mut app);
+    assert!(app.update_at_entry.is_some(), "no visit began");
     record.borrow_mut().queued.push(TrayEvent::Help);
     pass_of(&ctx, &mut app);
     assert_eq!(app.screen, Screen::Help);
-    assert!(!app.update_shown_this_visit);
+    assert!(app.update_at_entry.is_none());
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Main);
 }
