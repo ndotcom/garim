@@ -188,6 +188,24 @@ impl fmt::Debug for CoverRegion {
 /// ```
 ///
 /// ```compile_fail
+/// use garim_core::{CaptureGeneration, CaptureTime, CoverPlan, FrameBuffer, FrameSize, PixelFormat, PolicyOutput};
+/// let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
+/// let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+/// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
+/// let mut plan = CoverPlan::new();
+/// plan.begin(stamp, PolicyOutput::NotCovering);
+/// ```
+///
+/// ```
+/// use garim_core::{CaptureGeneration, CaptureTime, CoverPlan, FrameBuffer, FrameSize, PixelFormat, PolicyOutput};
+/// let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
+/// let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+/// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
+/// let mut plan = CoverPlan::new();
+/// let _ = (&mut plan, stamp, PolicyOutput::NotCovering);
+/// ```
+///
+/// ```compile_fail
 /// use garim_core::{CoverPlan, CoverRegion, PixelRect};
 /// let rect = PixelRect { x: 0, y: 0, width: 2, height: 2 };
 /// let region = CoverRegion::new(rect, None, None).unwrap();
@@ -300,13 +318,17 @@ impl CoverPlan {
     }
 
     /// Adds `region`, clipped to the stamped frame. Returns `false`, storing
-    /// nothing, when the plan was never begun or no part of the region lies
-    /// inside the frame. Never drops a region for lack of room: past the
-    /// capacity it grows, which allocates.
+    /// nothing, when the plan was never begun, is a `NotCovering` plan
+    /// (which never carries a region), or no part of the region lies inside
+    /// the frame. Never drops a region for lack of room: past the capacity
+    /// it grows, which allocates.
     pub(crate) fn push(&mut self, region: CoverRegion) -> bool {
         let Some(stamp) = self.stamp else {
             return false;
         };
+        if self.policy == PolicyOutput::NotCovering {
+            return false;
+        }
         let Some(rect) = region.rect.clamped_to(stamp.size()) else {
             return false;
         };
@@ -532,6 +554,21 @@ mod tests {
         for number in ["12.5", "37.25", "61.75", "1.875", "0.6", "0.8", "FacePose"] {
             assert!(!printed.contains(number), "{number} in {printed}");
         }
+    }
+
+    #[test]
+    fn a_region_pushed_into_a_not_covering_plan_is_refused() {
+        let mut plan = CoverPlan::new();
+        plan.begin(stamp(), PolicyOutput::NotCovering);
+        assert!(!plan.push(region(rect(0, 0, 2, 2))));
+        assert!(plan.regions().is_empty());
+        plan.request_stand(StandRequest {
+            not_before: CaptureTime::from_duration(Duration::ZERO),
+        });
+        assert_eq!(plan.stand(), None);
+        // The same buffer begun again under another output takes regions.
+        plan.begin(stamp(), PolicyOutput::NoPerson);
+        assert!(plan.push(region(rect(0, 0, 2, 2))));
     }
 
     #[test]

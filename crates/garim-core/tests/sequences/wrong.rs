@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use garim_core::test_support::{fake_plan, fake_plan_standing, region_drawn};
 use garim_core::{
-    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion,
+    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion, Covering,
     FaceLostSetting, FaceTrack, Frame, MaskReadiness, Observation, PersonSignal, PixelRect,
     PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError,
     TrackId,
@@ -1193,5 +1193,58 @@ impl Rewrite for ReTrustsARefusedFaceOnReadyAlone {
             let stand = plan.stand().map(|s| s.not_before);
             rebuild(plan, &regions, stand);
         }
+    }
+}
+
+/// Plans every frame with covering off, whatever the input says.
+#[derive(Default)]
+pub struct GoesNotCoveringWhileOn {
+    inner: CoverPolicy,
+}
+
+impl Policy for GoesNotCoveringWhileOn {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        let input = PolicyInput {
+            covering: Covering::Off,
+            ..*input
+        };
+        self.inner.update(&input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
+}
+
+/// Stops its analysis while covering is off, as an effect that is only an
+/// extra may (the precedents of ADR-0004's amendment of 2026-12-13): the
+/// frames planned with covering off are never shown to its policy, so the
+/// faces seen meanwhile are unknown to it at the switch back. Its plans
+/// while off are made through `test_support`, since the real policy fed
+/// nothing makes none.
+#[derive(Default)]
+pub struct ForgetsItsFacesWhileOff {
+    inner: CoverPolicy,
+}
+
+impl Policy for ForgetsItsFacesWhileOff {
+    fn update(&mut self, frame: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        if input.covering == Covering::Off && input.inference.is_ok() {
+            *plan = fake_plan(frame.stamp(), PolicyOutput::NotCovering, &[]);
+            return;
+        }
+        self.inner.update(input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }

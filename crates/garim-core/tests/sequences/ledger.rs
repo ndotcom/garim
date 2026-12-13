@@ -55,6 +55,13 @@
 //! neutral too; its detections are recorded, as the policy records them in
 //! its first phase.
 //!
+//! A frame whose input says the user switched covering off (ADR-0004,
+//! amendment of 2026-12-13) and that no rule above makes neutral must be
+//! exactly `NotCovering`, and only such a frame may be: there every face may
+//! show camera pixels. Its detections are recorded as on any other frame,
+//! so the faces go on across the switch and the frame after the switch back
+//! is judged against them.
+//!
 //! A face is confirmed when its latest detection was reported on a confirmed
 //! track, when it took the confirmation over (its detection lies within the
 //! held reach of a confirmed remembered face's last reported box, itself
@@ -78,7 +85,7 @@
 use std::collections::BTreeMap;
 
 use garim_core::{
-    FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
+    Covering, FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
 };
 
 use super::builder::{grown, reach};
@@ -307,6 +314,17 @@ impl Ledger {
         let started = self.run.and_then(|run| run.started).unwrap_or(step.at_ms);
         if !detected && !held && step.at_ms - started <= GRACE_MS {
             return must_be_neutral(observed, "start-up with no face detected or held");
+        }
+        if step.covering == Covering::Off {
+            // The faces were taken in above, as under `On`: the frame after
+            // the switch back is judged against them.
+            if observed.policy != PolicyOutput::NotCovering {
+                return Err(format!(
+                    "covering off requires NotCovering, got {:?}",
+                    observed.policy
+                ));
+            }
+            return Ok(());
         }
         check_state(step, observed.policy, detected, held)?;
         check_required_faces(step, observed, &faces, detected || held)?;

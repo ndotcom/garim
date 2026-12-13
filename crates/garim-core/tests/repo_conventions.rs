@@ -6628,3 +6628,172 @@ fn one_mask_kind_per_frame_by_text() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+/// The product lines of `text`, a source at `path` (relative to `crates/`),
+/// that could switch covering off (ADR-0004, amendment of 2026-12-13):
+/// in `garim-app/src`, a line naming `Covering::Off`, a glob or group
+/// import of `Covering`'s variants or an alias of it (`Covering::*`,
+/// `Covering::{`, `Covering as`), and a line that gives a `covering:` field
+/// any value but `Covering::On` or another value's field
+/// (`<ident>.covering`, the snapshot handed on). A declaration
+/// (`covering: Covering,`, a parameter `covering: Covering)`) gives no
+/// value; a comparison with `Covering::On` names no field. Test module
+/// files and `#[cfg(test)]` items are not read; neither are other crates,
+/// tests or examples. By text, one line at a time: a net for slips. The
+/// window's slice replaces it with "only the window's control sets it".
+fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
+    if !path.starts_with("garim-app/src/") || is_test_module_file(path) {
+        return Vec::new();
+    }
+    product_lines(text)
+        .into_iter()
+        .filter(|line| {
+            let named = ["Covering::Off", "Covering::*", "Covering::{", "Covering as"]
+                .iter()
+                .any(|pattern| line.contains(pattern));
+            // The field itself, not one whose name ends in it
+            // (`skipped_not_covering:`).
+            let field = line.match_indices("covering:").any(|(at, found)| {
+                let before = line[..at].chars().next_back();
+                let own = !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                own && gives_another_value(&line[at + found.len()..])
+            });
+            named || field
+        })
+        .map(|line| format!("{path}: {line}"))
+        .collect()
+}
+
+/// Whether `rest`, what follows a `covering:` on a line, gives the field a
+/// value other than `Covering::On` or `<ident>.covering`; the type alone
+/// (`Covering` not followed by `::`) is a declaration and gives none.
+fn gives_another_value(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    if rest.starts_with("Covering") && !rest.starts_with("Covering::") {
+        return false;
+    }
+    let value = rest
+        .split(|c: char| c == ',' || c == '}' || c == ')' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    let snapshot = value.strip_suffix(".covering").is_some_and(|ident| {
+        !ident.is_empty()
+            && ident
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    });
+    value != "Covering::On" && !snapshot
+}
+
+/// Nothing in the product switches covering off yet: the switch exists in
+/// the core and the pipeline, and the window's control that sets it is a
+/// later slice (ADR-0004, amendment of 2026-12-13).
+#[test]
+fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::error::Error>> {
+    // Each pattern caught on a planted line, with LF and with CRLF.
+    let planted = [
+        (
+            "garim-app/src/window/app.rs",
+            "settings.covering = Covering::Off;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "use garim_core::Covering::*;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "use garim_core::Covering::{Off, On};",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "use garim_core::Covering as C;",
+        ),
+        ("garim-app/src/settings.rs", "covering: Covering::Off,"),
+        ("garim-app/src/settings.rs", "covering: off,"),
+        (
+            "garim-app/src/keeper.rs",
+            "let s = Settings { covering: Default::default(), ..s };",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "covering: if off { a } else { b },",
+        ),
+    ];
+    for (path, line) in planted {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{ending}{line}{ending}}}{ending}");
+            assert_eq!(
+                covering_off_violations(path, &text).len(),
+                1,
+                "{path}: {line:?}"
+            );
+        }
+    }
+    // Allowed: `On`, the snapshot handed on, declarations, comparisons,
+    // comments, test items and test files, and the places the rule does
+    // not cover.
+    let allowed = [
+        ("garim-app/src/settings.rs", "covering: Covering::On,"),
+        (
+            "garim-app/src/pipeline/inference.rs",
+            "covering: settings.covering,",
+        ),
+        ("garim-app/src/pipeline/mod.rs", "pub covering: Covering,"),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering",
+        ),
+        (
+            "garim-app/src/settings.rs",
+            "// covering: Covering::Off in a comment",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "#[cfg(test)]\nfn t() { let s = Settings { covering: Covering::Off, ..s }; }",
+        ),
+        (
+            "garim-app/src/window/app/tests.rs",
+            "covering: Covering::Off,",
+        ),
+        ("garim-app/tests/pipeline.rs", "covering: Covering::Off,"),
+        ("garim-app/examples/demo.rs", "covering: Covering::Off,"),
+        ("garim-core/src/policy.rs", "covering: Covering::Off,"),
+        (
+            "garim-app/src/pipeline/status.rs",
+            "skipped_not_covering: 0,",
+        ),
+    ];
+    for (path, line) in allowed {
+        let text = format!("{line}\n");
+        let found = covering_off_violations(path, &text);
+        assert!(found.is_empty(), "{path}: {found:?}");
+    }
+    let sources = crate_sources("garim-app")?;
+    let found: Vec<_> = sources
+        .iter()
+        .flat_map(|(path, text)| covering_off_violations(path, text))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    // The field is given a value in two product lines: `On` where the
+    // settings are made, and the frame's snapshot handed to the policy.
+    let given = app_product_lines_naming(&sources, "covering: ");
+    let mut values: Vec<_> = given
+        .iter()
+        .filter(|line| {
+            !line.contains("covering: Covering,")
+                && !line.contains("covering: Covering)")
+                && !line.contains("_covering: ")
+        })
+        .collect();
+    values.sort();
+    let expected = [
+        "garim-app/src/pipeline/inference.rs: covering: settings.covering,",
+        "garim-app/src/settings.rs: covering: Covering::On,",
+    ];
+    assert_eq!(values, expected, "{values:?}");
+    Ok(())
+}

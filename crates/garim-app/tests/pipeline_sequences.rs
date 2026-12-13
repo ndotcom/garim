@@ -41,8 +41,8 @@ use std::sync::Arc;
 use garim_app::pipeline::{Detect, Settings};
 use garim_capture::{ColourRange, Plane, SourcePicture, SourcePlanes};
 use garim_core::{
-    CaptureErrorKind, CoverMargin, FaceLostSetting, Frame, FrameSize, PersonSignal, PixelRect,
-    PolicyOutput, Recovery, Stage, StageError,
+    CaptureErrorKind, CoverMargin, Covering, FaceLostSetting, Frame, FrameSize, PersonSignal,
+    PixelRect, PolicyOutput, Recovery, Stage, StageError,
 };
 use garim_vcam::fake::Sent;
 use garim_vision::Detection;
@@ -183,6 +183,7 @@ fn settings(face_lost: FaceLostSetting, margin: CoverMargin) -> Settings {
         face_lost,
         margin,
         render: render(COLOUR),
+        covering: Covering::On,
     }
 }
 

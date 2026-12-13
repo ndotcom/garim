@@ -94,6 +94,7 @@ struct Rig {
     person: PersonSignal,
     face_lost: FaceLostSetting,
     margin: CoverMargin,
+    covering: Covering,
 }
 
 impl Rig {
@@ -112,6 +113,7 @@ impl Rig {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
+            covering: Covering::On,
         }
     }
 
@@ -135,6 +137,7 @@ impl Rig {
             person: self.person,
             face_lost: self.face_lost,
             margin: self.margin,
+            covering: self.covering,
         };
         let output = self
             .policy
@@ -1368,6 +1371,7 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             person,
             face_lost,
             margin,
+            covering: Covering::On,
         };
         let output = policy.update(&input, &PolicyConfig::default(), &mut plan);
         assert_eq!(output, plan.policy());
@@ -1595,6 +1599,7 @@ fn a_neutral_window_that_would_overflow_the_time_stays_neutral() {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::ShowAsIs,
             margin: CoverMargin::Generous,
+            covering: Covering::On,
         };
         let config = PolicyConfig::default();
         let output = rig.policy.update(&input, &config, &mut rig.plan);
@@ -2652,6 +2657,141 @@ fn capture_silence_keeps_confirmation() {
     assert_eq!(rig.step(100, &tracks), PolicyOutput::Covered);
     assert_eq!(rig.step(700, &[steady()]), PolicyOutput::Covered);
     assert!(has_remembered_region_of(&rig, face_at(50)));
+}
+
+// ---------------------------------------------------------------------------
+// Covering switched off (ADR-0004, amendment of 2026-12-13).
+
+/// Runs `script` on two fresh rigs, its last frame under `On` and under
+/// `Off` (`script` sets `rig.covering` from its argument before that frame),
+/// and returns both outputs; a `NotCovering` plan is checked to carry no
+/// region and no stand.
+fn on_and_off(script: impl Fn(&mut Rig, Covering) -> PolicyOutput) -> (PolicyOutput, PolicyOutput) {
+    let on = script(&mut Rig::new(), Covering::On);
+    let mut rig = Rig::new();
+    let off = script(&mut rig, Covering::Off);
+    if off == PolicyOutput::NotCovering {
+        assert!(
+            rig.plan.regions().is_empty(),
+            "a not-covering plan with regions"
+        );
+        assert_eq!(rig.plan.stand(), None);
+    }
+    (on, off)
+}
+
+#[test]
+fn covering_off_replaces_every_output_but_neutral() {
+    let face = seen(1, face_at(100));
+    let covered = |rig: &mut Rig, covering| {
+        rig.covering = covering;
+        rig.step(0, &[face])
+    };
+    let holding = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.covering = covering;
+        rig.step(100, &[])
+    };
+    let no_person = |rig: &mut Rig, covering| {
+        rig.step(0, &[]);
+        rig.person = PersonSignal::Absent;
+        rig.covering = covering;
+        rig.step(GRACE + 1, &[])
+    };
+    let mut replaced = vec![
+        (on_and_off(covered), PolicyOutput::Covered),
+        (on_and_off(holding), PolicyOutput::Holding),
+        (on_and_off(no_person), PolicyOutput::NoPerson),
+    ];
+    for setting in SETTINGS {
+        let lost = move |rig: &mut Rig, covering| {
+            rig.face_lost = setting;
+            rig.step(0, &[]);
+            rig.covering = covering;
+            rig.step(GRACE + 1, &[])
+        };
+        replaced.push((on_and_off(lost), PolicyOutput::FaceNotFound(setting)));
+    }
+    for ((on, off), expected) in replaced {
+        assert_eq!(on, expected, "the premise");
+        assert_eq!(off, PolicyOutput::NotCovering, "{expected:?}");
+    }
+
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let crowd: Vec<_> = (0..=CoverPolicy::MAX_FACES)
+        .map(|i| {
+            seen(
+                u32::try_from(i).unwrap(),
+                face_at(10 * i32::try_from(i).unwrap()),
+            )
+        })
+        .collect();
+    let inference_error = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.covering = covering;
+        rig.feed(33, Err(detect_error))
+    };
+    let too_many = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.covering = covering;
+        rig.step(33, &crowd)
+    };
+    let earlier_time = |rig: &mut Rig, covering| {
+        rig.step(100, &[face]);
+        rig.covering = covering;
+        rig.step(50, &[face])
+    };
+    let neutral_window = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.step(33, &crowd);
+        rig.covering = covering;
+        rig.step(66, &[face])
+    };
+    let start_up = |rig: &mut Rig, covering| {
+        rig.covering = covering;
+        rig.step(0, &[])
+    };
+    for (name, kept) in [
+        ("inference error", on_and_off(inference_error)),
+        ("too many tracks", on_and_off(too_many)),
+        ("an earlier capture time", on_and_off(earlier_time)),
+        ("the neutral window", on_and_off(neutral_window)),
+        ("start-up with no face", on_and_off(start_up)),
+    ] {
+        assert_eq!(
+            kept,
+            (PolicyOutput::Neutral, PolicyOutput::Neutral),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_not_covering_plan_carries_no_region_and_no_stand() {
+    let mut rig = Rig::new();
+    rig.covering = Covering::Off;
+    let faces = [seen(1, face_at(100)), seen(2, face_at(300))];
+    assert_eq!(rig.step(0, &faces), PolicyOutput::NotCovering);
+    assert!(rig.rects().is_empty());
+    assert_eq!(rig.plan.stand(), None);
+    assert_eq!(rig.step(100, &faces[..1]), PolicyOutput::NotCovering);
+    assert!(rig.rects().is_empty());
+    // R10 under `Off`: a face wholly outside the frame. Under `On` its plan
+    // has no region left and is `Neutral`; under `Off` no region is made, so
+    // the frame is `NotCovering`: the one case in which `Off` gives
+    // `NotCovering` where `On` gives `Neutral`.
+    let outside = [seen(3, rect(-400, 100, 40, 40))];
+    let (on, off) = on_and_off(|rig, covering| {
+        rig.covering = covering;
+        rig.step(0, &outside)
+    });
+    assert_eq!(
+        (on, off),
+        (PolicyOutput::Neutral, PolicyOutput::NotCovering)
+    );
 }
 
 mod hold;

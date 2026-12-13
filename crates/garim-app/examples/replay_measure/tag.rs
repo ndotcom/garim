@@ -162,7 +162,10 @@ pub(crate) fn copy_tags(bytes: &[u8], width: usize, height: usize) -> Option<Tag
 /// cover and the neutral frame hold no camera pixel.
 pub(crate) fn keeps_tag(policy: PolicyOutput) -> bool {
     match policy {
-        PolicyOutput::Covered | PolicyOutput::Holding | PolicyOutput::NoPerson => true,
+        PolicyOutput::Covered
+        | PolicyOutput::Holding
+        | PolicyOutput::NoPerson
+        | PolicyOutput::NotCovering => true,
         PolicyOutput::FaceNotFound(setting) => match setting {
             FaceLostSetting::ShowAsIs | FaceLostSetting::Freeze => true,
             FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover(_) => false,

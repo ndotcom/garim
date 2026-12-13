@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use garim_capture::PooledFrame;
 use garim_core::{
-    CaptureErrorKind, CaptureGeneration, CaptureTime, Cover, CoverInput, CoverStyle,
+    CaptureErrorKind, CaptureGeneration, CaptureTime, Cover, CoverInput, CoverStyle, Covering,
     FaceLostSetting, Fallback, FrameMut, Matte, OutputFrame, PolicyOutput, Published, Recovery,
     RegionDraw, Stage, StageError, compose_with_matte,
 };
@@ -41,7 +41,7 @@ use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 
 use super::handoff::Pair;
 use super::preview::{MaskHint, PreviewTap};
-use super::status::{InferenceState, NeutralCause, Timing};
+use super::status::{InferenceState, NeutralCause, Status, Timing};
 use super::{Context, HOLD_BOUND, Limits, Settings, catch};
 
 /// What a sent frame was published as, read from its proof.
@@ -279,6 +279,15 @@ fn held_to_output_limit(pair: &Pair, current: Settings) -> bool {
     pair.plan.policy() == FROZEN || pair.plan.stand().is_some() || pair.settings != current
 }
 
+/// Whether `pair` was planned with covering off while `covering`, the
+/// settings this thread just read, says it is on: such a pair is skipped,
+/// never sent (ADR-0004, amendment of 2026-12-13). A pair planned with
+/// regions is drawn covered whatever is current, so the reverse needs no
+/// check.
+fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {
+    covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering
+}
+
 /// The name of every bare neutral frame sent for a pair whose frame is a
 /// capture error, whichever branch sends it (an owed neutral frame, a cover
 /// that cannot be built, or the composed frame): the capture's answer is
@@ -494,6 +503,10 @@ struct Output<V, C, F> {
     /// The last composed frame showed a face masked (`Seen::masked`), for
     /// the edge [`Output::note_mask`] logs. A bit, no geometry.
     mask_shown: bool,
+    /// The last pair taken was skipped as planned with covering off after
+    /// covering was read on again, for the one line
+    /// [`Output::note_not_covering_skip`] logs per run of skips. A bit.
+    skipping: bool,
     /// The output's own copy of its pair's matte (ADR-0028): stamped only
     /// between a pair composed with a matte and the next attempt to send;
     /// all zero whenever unstamped.
@@ -604,6 +617,7 @@ where
             held: None,
             last_attempt: None,
             mask_shown: false,
+            skipping: false,
             matte,
             matte_clock: None,
             matte_generation: None,
@@ -799,6 +813,17 @@ where
             self.send_neutral(context, capture.unwrap_or(owed));
             return;
         }
+        // Check 1 of 2: once this thread has read covering on, a pair
+        // planned with it off is not composed, previewed, sent or held; the
+        // next pair planned with it on is sent (ADR-0004, amendment of
+        // 2026-12-13). After the two branches above, so a skip never puts
+        // off an owed neutral frame.
+        if planned_bare_after_switch_back(pair, current.covering) {
+            self.note_matte(effect_on, pair, false);
+            self.note_not_covering_skip(context);
+            return;
+        }
+        self.skipping = false;
         let taken = Taken {
             now,
             late: late_at_take && !immediate,
@@ -818,7 +843,7 @@ where
             ..current.render
         };
         match self.compose_and_send(context, pair, render, now, limit, had) {
-            Some(Ok((result, seen))) => {
+            Some(Ok((result, seen, skipped))) => {
                 // A capture error, a neutral plan (a new generation's first
                 // frames among them) and a frame `compose` refused all come
                 // out neutral here; with nothing published the cover's last
@@ -828,7 +853,12 @@ where
                 }
                 self.note_mask(seen.is_some_and(|seen| seen.masked));
                 self.note_matte(effect_on, pair, seen.is_some_and(|seen| seen.matte));
+                // A pair refused by check 2 is counted as composed and not
+                // sent, and leaves the published state as it was.
                 self.note_sent(context, pair, taken, result, seen);
+                if skipped {
+                    self.note_not_covering_skip(context);
+                }
             }
             Some(Err(error)) => {
                 context
@@ -886,7 +916,13 @@ where
     /// Composes `pair` with its own plan under `render`, with the matte copy
     /// when `had`, and hands it to the transport, inside the panic
     /// boundary: `None` after a panic, an `Err` when the cover cannot be
-    /// built.
+    /// built. The flag is check 2 of the covering rule: the shared settings
+    /// are read again after the draw, and a pair planned with covering off
+    /// is not offered to the preview or published once they say covering is
+    /// on (the transport then has nothing of it to send again). The attempt
+    /// was noted before the draw, so the neutral frame's deadline then
+    /// counts from that skip, within the output limit. A change that lands
+    /// after this read lets that one frame out.
     #[expect(
         clippy::type_complexity,
         reason = "the outcome of one boundary, read once by the caller"
@@ -899,7 +935,7 @@ where
         now: CaptureTime,
         limit: Duration,
         had: bool,
-    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>), StageError>> {
+    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>, bool), StageError>> {
         let wait = context.limits.capture_timeout;
         catch(|| {
             let cover = self.covers.cover_for(render, now, wait)?;
@@ -909,7 +945,7 @@ where
                 captured: pair.captured,
                 limit,
             };
-            let mut seen = None;
+            let (mut seen, mut skipped) = (None, false);
             let preview = &mut self.preview;
             let matte = had.then_some(&self.matte);
             note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
@@ -927,6 +963,11 @@ where
                     ),
                     Err(_) => OutputFrame::neutral(loan),
                 };
+                let covering = context.shared.settings().covering;
+                if planned_bare_after_switch_back(pair, covering) {
+                    skipped = true;
+                    return None;
+                }
                 if let Some(tap) = preview {
                     tap.offer(&frame, mask_hint(&frame, pair, render, had));
                 }
@@ -936,8 +977,20 @@ where
                 seen = Some(Seen::of(&proof, mask_blurred, masked, had));
                 Some(proof)
             });
-            Ok((result, seen))
+            Ok((result, seen, skipped))
         })
+    }
+
+    /// Counts a pair skipped by either check of the covering rule, and logs
+    /// once per run of skips, never per frame.
+    fn note_not_covering_skip(&mut self, context: &Context) {
+        if !self.skipping {
+            tracing::debug!("covering is on again: pairs planned without it are not sent");
+        }
+        self.skipping = true;
+        context
+            .shared
+            .update_status(Status::count_not_covering_skip);
     }
 
     /// Logs "a mask started" when this composed frame shows a face masked
@@ -1538,6 +1591,28 @@ mod tests {
             ..live
         };
         assert_eq!(age_limit(limits, &frozen, settings()), limits.output_limit);
+    }
+
+    /// The covering switch is part of the settings both checks compare
+    /// whole: a frame held under one value is not sent again under the
+    /// other, and a pair made under the other value is held to the output
+    /// limit, as for any other change of settings.
+    #[test]
+    fn settings_with_another_covering_are_other_settings() {
+        let (held, current) = (held(), settings());
+        assert_eq!(current.covering, garim_core::Covering::On);
+        let off = Settings {
+            covering: garim_core::Covering::Off,
+            ..current
+        };
+        assert!(may_hold(&held, current, 3, false, false), "the premise");
+        assert!(!may_hold(&held, off, 3, false, false));
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let limits = &context.limits;
+        let live = pair_of(&mut Frames::new(size), RegionDraw::AsStyle, false);
+        assert_eq!(age_limit(limits, &live, current), limits.hold_bound());
+        assert_eq!(age_limit(limits, &live, off), limits.output_limit);
     }
 
     /// The output for `context`, with the neutral frame sent after its
