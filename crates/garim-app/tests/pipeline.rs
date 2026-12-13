@@ -7458,16 +7458,25 @@ fn sent_bare(sent: &Sent, n: u32) -> bool {
 /// A harness with covering off, the preview on, frames 1 to `held - 1`
 /// sent bare and the preview drained.
 fn off_until(cover: Script<CoverStep>, held: u32) -> Harness {
+    off_until_under(cover, held, PACED)
+}
+
+/// As [`off_until`] under `limits`, with no capture timeout unless a test
+/// publishes one. Frames sent again under short limits are passed over.
+fn off_until_under(cover: Script<CoverStep>, held: u32, limits: Limits) -> Harness {
     let mut harness = Setup {
         settings: covering(Covering::Off),
         cover,
         preview: Preview::On,
+        limits,
+        frame_wait: FrameWait::Quiet,
         ..Setup::default()
     }
     .start();
     assert!(is_neutral(&harness.next()));
     for n in 1..held {
-        let sent = harness.send(n, time_of(n));
+        harness.deliver(n, time_of(n));
+        let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n));
         assert!(sent_bare(&sent, n), "premise, frame {n}: {sent:?}");
     }
     assert!(harness.take_preview().is_some(), "premise: a picture");
@@ -7480,6 +7489,11 @@ fn off_until(cover: Script<CoverStep>, held: u32) -> Harness {
 /// the cover released. Deterministic: frame `K + 1` is delivered only by
 /// the test, after this returns.
 fn switched_on_while_frame_k_waits() -> Harness {
+    switched_on_while_frame_k_waits_under(PACED)
+}
+
+/// As [`switched_on_while_frame_k_waits`] under `limits`.
+fn switched_on_while_frame_k_waits_under(limits: Limits) -> Harness {
     let hold = script(|n| {
         if n == K - 1 {
             CoverStep::Hold
@@ -7487,7 +7501,7 @@ fn switched_on_while_frame_k_waits() -> Harness {
             CoverStep::Draw
         }
     });
-    let mut harness = off_until(hold, K - 1);
+    let mut harness = off_until_under(hold, K - 1, limits);
     harness.deliver(K - 1, time_of(K - 1));
     harness.cover.wait_held(1);
     harness.deliver(K, time_of(K));
@@ -7570,6 +7584,31 @@ fn a_bare_frame_held_before_the_switch_back_is_not_sent_again() {
         (next, resent) = harness.next_resent();
     }
     assert!(!resent && is_neutral(&next), "{next:?}");
+}
+
+/// After the skips, with no new pair, the output holds nothing and waits
+/// the output limit from the last skip before it sends the neutral frame
+/// itself (`output.rs`, the wait after every `send_pair`): the next frame
+/// sent is that neutral frame, not a bare one sent again. Its arrival time
+/// after the skips is printed for the record; the frame's cause is the
+/// test's check.
+#[test]
+fn after_a_skip_with_no_new_pair_the_neutral_frame_comes_at_the_output_limit() {
+    let mut harness = switched_on_while_frame_k_waits_under(WATCHDOG);
+    harness.wait_status(|status| status.timing.skipped_not_covering == 2);
+    let skipped = Instant::now();
+    let before = harness.status_now().sent;
+    let (sent, resent) = harness.next_resent();
+    let waited = skipped.elapsed();
+    assert!(is_neutral(&sent) && !resent, "{sent:?}");
+    let status = harness.wait_status(|status| status.sent > before);
+    assert_eq!(status.neutral_cause, Some(NeutralCause::NoPairInTime));
+    assert_eq!(status.timing.skipped_not_covering, 2);
+    eprintln!(
+        "neutral frame {waited:?} after the skips; output limit {:?}, refresh {:?}",
+        WATCHDOG.output_limit,
+        WATCHDOG.refresh()
+    );
 }
 
 #[test]

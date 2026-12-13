@@ -2279,6 +2279,49 @@ fn the_suite_rejects_a_policy_that_forgets_its_faces_while_off() {
     assert!(why.contains("state FaceNotFound"), "{why}");
 }
 
+/// Under the mask style: face 1 masked for 1 s, then covering off for
+/// 1 s, in which the face is lost for five frames and found again, then
+/// covering on with the face still there. It is masked again in the first
+/// frame after the switch, and when its mask lapses two frames later the
+/// picture may stand only on a frame from after the switch: nothing shown
+/// masked before covering was off may stand after it. The pixel ledger
+/// judges the off frames by its rule for covering off; the mask ledger
+/// forgets what was shown at a `NotCovering` plan, as at a `Neutral` one.
+#[test]
+fn covering_on_off_on_under_the_mask_style_passes_the_mask_ledger() {
+    let mut script = mask::masked("covering_on_off_on_under_the_mask_style");
+    script.confirmed_from(1, 0);
+    let seen = || Face::detected(1, 1, mask::place(1));
+    for k in 0..90 {
+        match k {
+            30 => script.covering(Covering::Off),
+            60 => script.covering(Covering::On),
+            _ => {}
+        }
+        let face = match k {
+            40..45 => Face::lost(1, 1, Some(mask::place(1))),
+            62..66 => seen(),
+            _ => seen().ready(),
+        };
+        script.frame(ms(k), &[face]);
+    }
+    let outcome = mask_passes(&script.build().unwrap());
+    for k in 30..60 {
+        let plan = outcome.plan_at(ms(k));
+        assert_eq!(plan.policy, PolicyOutput::NotCovering, "frame {k}");
+    }
+    assert_eq!(live_at(&outcome, 60).draw_of(1), Some(FIRST));
+    let switch_back = CaptureTime::from_duration(Duration::from_millis(CLOCK_START_MS + ms(60)));
+    let requests: Vec<_> = outcome.plans.iter().filter_map(|p| p.stand).collect();
+    assert!(
+        !requests.is_empty(),
+        "premise: the lapse at frame 62 stands"
+    );
+    for request in requests {
+        assert!(request.not_before >= switch_back, "{request:?}");
+    }
+}
+
 #[test]
 fn ledger_rejects_not_covering_while_the_input_says_on_and_accepts_it_while_off() {
     let mut script = Script::new("ledger_not_covering", DEFAULT.0, DEFAULT.1);

@@ -919,10 +919,19 @@ where
     /// built. The flag is check 2 of the covering rule: the shared settings
     /// are read again after the draw, and a pair planned with covering off
     /// is not offered to the preview or published once they say covering is
-    /// on (the transport then has nothing of it to send again). The attempt
-    /// was noted before the draw, so the neutral frame's deadline then
-    /// counts from that skip, within the output limit. A change that lands
-    /// after this read lets that one frame out.
+    /// on (the transport then has nothing of it to send again). A change
+    /// that lands after this read lets that one frame out.
+    ///
+    /// The neutral frame's deadline after a skip, by either check: the
+    /// loop sets its real waiting time back to zero after every
+    /// `send_pair`, skipped or not, and with nothing held it then waits the
+    /// whole output limit before it sends the neutral frame, so the
+    /// deadline counts from the skip. Skips cannot put it off for long:
+    /// only pairs planned before the inference thread read covering on are
+    /// skipped, and at most three can be: the one being drawn, the one in
+    /// the hand-off's slot and the one the inference thread was planning
+    /// from its earlier snapshot. The capture-time `last_attempt`, moved
+    /// before the draw, feeds only `Timing::late_sends`.
     #[expect(
         clippy::type_complexity,
         reason = "the outcome of one boundary, read once by the caller"

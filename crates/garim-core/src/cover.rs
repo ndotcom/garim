@@ -188,24 +188,6 @@ impl fmt::Debug for CoverRegion {
 /// ```
 ///
 /// ```compile_fail
-/// use garim_core::{CaptureGeneration, CaptureTime, CoverPlan, FrameBuffer, FrameSize, PixelFormat, PolicyOutput};
-/// let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-/// let time = CaptureTime::from_duration(std::time::Duration::ZERO);
-/// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
-/// let mut plan = CoverPlan::new();
-/// plan.begin(stamp, PolicyOutput::NotCovering);
-/// ```
-///
-/// ```
-/// use garim_core::{CaptureGeneration, CaptureTime, CoverPlan, FrameBuffer, FrameSize, PixelFormat, PolicyOutput};
-/// let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-/// let time = CaptureTime::from_duration(std::time::Duration::ZERO);
-/// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
-/// let mut plan = CoverPlan::new();
-/// let _ = (&mut plan, stamp, PolicyOutput::NotCovering);
-/// ```
-///
-/// ```compile_fail
 /// use garim_core::{CoverPlan, CoverRegion, PixelRect};
 /// let rect = PixelRect { x: 0, y: 0, width: 2, height: 2 };
 /// let region = CoverRegion::new(rect, None, None).unwrap();
