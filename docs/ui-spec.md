@@ -331,7 +331,7 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 | Covering off (비활성), the picture going out | yellow, "얼굴 안 가리는 중 · Zoom" | live picture with the strip: "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요" (said of covering, not of a face being seen: it holds for a frame with nobody in it and for one blurred whole for want of a matte); the tray shows the camera glyph with this sentence |
 | Covering off (비활성), nothing being sent | yellow, "얼굴 안 가리는 중" | the picture (or none) with the strip: "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요" |
-| Garim stopped while an application may still hold a picture sent with covering off | yellow, "멈춤" | as the row "Garim stopped while an application may still hold an as-is picture" below, which it follows in every respect |
+| Garim stopped while an application may still hold a picture sent with covering off | yellow, "멈춤" | as the row "Garim stopped while an application may still hold an as-is picture" below, which it follows in every respect; 다시 시도 there starts the loop with 비활성 still chosen, so the picture goes out uncovered again (비활성 lasts until Garim quits) |
 | Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
 | Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |
