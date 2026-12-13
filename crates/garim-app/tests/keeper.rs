@@ -3524,6 +3524,111 @@ fn the_views_count_with_a_loop_is_the_keepers_copy_with_the_session_overrides() 
     }
 }
 
+// The time the keeper copied the count, for the update's install
+// (ADR-0029): the turn's own clock, never the time the system measured it.
+
+#[test]
+fn the_count_carries_the_turn_it_was_copied_on() {
+    let rig = reader_rig(ReaderCount::Known(0));
+    rig.wait_turn();
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(rig.now()))
+    );
+}
+
+#[test]
+fn the_time_moves_with_each_turn_that_copies() {
+    let rig = reader_rig(ReaderCount::Known(0));
+    rig.wait_turn();
+    let first = rig.now();
+    rig.advance(Duration::from_secs(3));
+    rig.wait_turn();
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(first + Duration::from_secs(3)))
+    );
+}
+
+#[test]
+fn an_idle_turn_copies_the_count_and_its_time() {
+    let rig = reader_rig_attempting(Arc::new(|_| Attempt::Fail(ABSENT)), ReaderCount::Known(2));
+    rig.wait(|view| view.start_error.is_some());
+    rig.advance(Duration::from_secs(5));
+    rig.readers_now(ReaderCount::Known(0));
+    assert_eq!(rig.view().phase, Phase::Idle);
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(rig.now()))
+    );
+}
+
+#[test]
+fn a_running_loops_turn_copies_the_count_and_its_time() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    for _ in 0..2 {
+        rig.advance(Duration::from_secs(2));
+        rig.wait_turn();
+        let view = rig.view();
+        assert_eq!(view.phase, Phase::Running);
+        assert_eq!(view.readers, ReaderCount::Known(1));
+        assert_eq!(
+            rig.keeper().readers_taken(),
+            (view.readers, Some(rig.now()))
+        );
+    }
+}
+
+/// A source that answered a count and then answers none: the old count
+/// stays with the time it was copied, and so ages.
+#[test]
+fn a_turn_without_a_count_leaves_the_old_time_to_age() {
+    let withheld = Arc::new(AtomicBool::new(false));
+    let rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+        Faults {
+            demand_withheld: Some(Arc::clone(&withheld)),
+            ..Faults::default()
+        },
+    );
+    rig.wait_turn();
+    let copied = rig.now();
+    withheld.store(true, Ordering::SeqCst);
+    rig.advance(Duration::from_secs(3));
+    rig.turns(3);
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(copied))
+    );
+}
+
+/// The loop's signals know a count, but the source answers none: the
+/// keeper made no copy, and nothing falls back to the signals.
+#[test]
+fn no_copy_gives_unknown_and_no_time() {
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    assert_eq!(rig.keeper().readers_taken(), (ReaderCount::Unknown, None));
+}
+
+#[test]
+fn a_source_without_a_count_leaves_no_time() {
+    let rig = rig();
+    rig.turns(3);
+    assert_eq!(rig.keeper().readers_taken(), (ReaderCount::Unknown, None));
+}
+
 /// The log line is pinned by a unit test in `keeper.rs`, on the calling
 /// thread; here, that the keeper reads it as unknown and lives.
 #[test]
