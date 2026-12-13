@@ -749,8 +749,7 @@ be reviewed by them.** It changes decisions of section 7 that were the
 coordinator's own, not the maintainer's ten items.
 
 Why. The macOS lane planned the path from a checked update file to a
-running new version (four drafts, three red-team readings; the notes
-`macos-update-install-path-draft.md` and `-research.md` of 2026-12-12).
+running new version (four drafts, three red-team readings, 2026-12-12).
 The roll-back that R4 to R7 described was the source of the plan's
 worst failures: an old process that retakes the lock in the gap of the
 new version's restart moves the new bundle out and finds the old one
@@ -763,11 +762,11 @@ its `Documentation/Installation.md:117` says "The target application is
 not ever relaunched on failure."; Squirrel.Mac logs "Could not launch
 application at %@: %@" and exits with success
 (`Squirrel/ShipIt-main.m:303`, `:308`); Tauri logs "failed to restart
-app" (`crates/tauri/src/process.rs:152`); the one Firefox file read
+app" (`crates/tauri/src/process.rs:152`, in tauri-apps/tauri); the one Firefox file read
 (`toolkit/mozapps/update/updater/launchchild_osx.mm:183`) logs "Failed
 to run application" and does no more. Every restore they have is for a
-failed swap, which is kept here and tightened. (Commits: the research
-note, parts G2 and J.)
+failed swap, which is kept here and tightened. (Each file at the commit
+of its project in the table of sources below.)
 
 What is lost, stated: after a hand-over that fails, no Garim runs until
 the user starts it, and it is then the new version; a release that
@@ -786,9 +785,7 @@ that is about to be signed is started once and seen to process a frame.
   outranks an unattended install. Precedent: Firefox cancels its
   unattended restart when a window opens
   (`toolkit/mozapps/update/UpdateService.sys.mjs:7640-7643`: "Window
-  opened. Cancelling"); Sparkle's silent updates are "installed after
-  the app terminates" (`documentation/gentle-reminders/index.md:22`, in
-  Sparkle's documentation repository, not its source tree);
+  opened. Cancelling");
   Squirrel aborts when the app runs again
   (`Squirrel/SQRLInstaller.m:369`). Sparkle and Squirrel wait for a
   quit, which a tray app that lives for weeks cannot follow; Garim
@@ -873,8 +870,24 @@ that is about to be signed is started once and seen to process a frame.
 - **Quarantine (correction 4 of 2026-12-11 left it to the design):
   removed, then proved absent, and the update refused only if it is
   still carried.** Sparkle, Squirrel.Mac and Firefox remove it; none
-  refuses a quarantined download (the research note, parts A, C and D,
-  summed up in E).
+  refuses a quarantined download. Sparkle removes the attribute from
+  the root and every item without following links and goes on after a
+  failure (`SUFileManager.m:120-164`), its caller only logging one:
+  "Not big enough of a deal to fail the entire installation"
+  (`SUPlainInstaller.m:48-53`). Squirrel.Mac removes it from every item
+  before its second signature check, and an error other than "no such
+  attribute" fails the install (`Squirrel/SQRLInstaller.m:655-695`,
+  called at `:257`). Firefox runs `/usr/bin/xattr -dr
+  com.apple.quarantine` on the installed bundle just before the
+  relaunch and ignores the result
+  (`toolkit/mozapps/update/updater/launchchild_osx.mm:76-81`, called at
+  `:159`). They differ in when (before the swap, before the check,
+  after the swap) and in whether a failed removal matters. Proving the
+  attribute absent and refusing only an update that still carries it is
+  stricter than all three and is Garim's own choice, with no precedent
+  of its own. (Each file at its project's commit in the table of
+  sources below; the two Sparkle files were read by name and line, the
+  directory not recorded.)
 
 **Ten points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
@@ -1153,6 +1166,7 @@ decisions lean on, at these commits:
 | [Sparkle's documentation](https://github.com/sparkle-project/sparkle-project.github.io/tree/961b2683a383) | 961b2683a383 | (not recorded) | 5, 6, 7 |
 | [Squirrel/Squirrel.Mac](https://github.com/Squirrel/Squirrel.Mac/tree/4ad097499fab) | 4ad097499fab | MIT | 3 (b), 5, R1, R3, 8 |
 | [tauri-apps/plugins-workspace](https://github.com/tauri-apps/plugins-workspace/tree/dbddc283052e) | dbddc283052e | MIT/Apache-2.0 | 3 (a), 5, R1, R3, 9 |
+| [tauri-apps/tauri](https://github.com/tauri-apps/tauri/tree/96a0dd931573) | 96a0dd931573 | MIT/Apache-2.0 | R4, R6 (the amendment of 2026-12-12) |
 | [mozilla-firefox/firefox](https://github.com/mozilla-firefox/firefox/tree/c2d0c09e1578) | c2d0c09e1578 | MPL-2.0 (ideas only) | 3 (a), 6, 7, R3, R5, 8 |
 | [signalapp/Signal-Desktop](https://github.com/signalapp/Signal-Desktop/tree/9ba3cfacff19) | 9ba3cfacff19 | AGPL-3.0 (ideas only) | 3 (a), 6, 8, 9 |
 | [chromium/chromium](https://github.com/chromium/chromium/tree/7de1c8e612b0) | 7de1c8e612b0 | BSD-3-Clause | 6 |
