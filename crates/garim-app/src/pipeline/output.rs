@@ -347,10 +347,10 @@ where
     /// The error that keeps a cover from being drawn, from what the last
     /// builds left, whatever settings they were tried with (a pair is drawn
     /// under its own mask kind, so they need not be the current ones):
-    /// `None` while a cover is held; else a failed build in back-off, the
-    /// more recent failure when a `Fatal` one stands too; else
-    /// `COVER_FATAL` when a build failed with `Fatal`; else `None`. Builds
-    /// nothing.
+    /// `None` while a cover is held; else the most recent failure: a failed
+    /// build in back-off (a `Fatal` build clears the back-off, so one that
+    /// stands beside a `Fatal` is the newer), else `COVER_FATAL` when a
+    /// build failed with `Fatal`; else `None`. Builds nothing.
     fn standing_error(&self) -> Option<StageError> {
         if self.cover.is_some() {
             return None;
@@ -384,7 +384,9 @@ where
             }
             Err(error) => {
                 if error.recovery == Recovery::Fatal {
-                    self.fatal = Some(render);
+                    // The newer failure replaces a back-off's, so the
+                    // standing error is always the most recent one.
+                    (self.fatal, self.backoff) = (Some(render), None);
                 } else {
                     self.backoff = Some((now, error));
                 }
@@ -1189,6 +1191,30 @@ mod tests {
         assert_eq!(covers.standing_error(), Some(BUILD_RESTART));
         assert!(covers.cover_for(three_panel, at(100), wait).is_ok());
         assert_eq!(covers.standing_error(), None, "a cover is held");
+    }
+
+    /// The other order: a back-off, then a `Fatal` build for another kind
+    /// once the back-off allows a try. The `Fatal` failure is the more
+    /// recent one and is what stands, not the back-off before it.
+    #[test]
+    fn standing_error_reports_a_fatal_build_that_follows_a_back_off() {
+        let dental = settings().render;
+        let three_panel = RenderSettings {
+            mask_kind: garim_render::MaskKind::ThreePanel,
+            ..dental
+        };
+        let mut answers = [Err(BUILD_RESTART), Err(COVER_FATAL)].into_iter();
+        let mut covers = Covers {
+            make_cover: move |_| answers.next().unwrap_or(Ok(())),
+            cover: None,
+            fatal: None,
+            backoff: None,
+        };
+        let wait = ms(100);
+        assert!(covers.cover_for(dental, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(BUILD_RESTART));
+        assert!(covers.cover_for(three_panel, at(100), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(COVER_FATAL));
     }
 
     #[test]

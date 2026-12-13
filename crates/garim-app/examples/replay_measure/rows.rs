@@ -2716,6 +2716,7 @@ pub(crate) mod tests {
             mode: crate::args::Mode::Paced,
             matte: None,
             background: None,
+            mask_kind: garim_render::MaskKind::Dental,
         }
     }
 

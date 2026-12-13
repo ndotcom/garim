@@ -931,6 +931,9 @@ mod tests {
         ready_to_start: false,
     };
 
+    /// Both mask kinds, for the tests of the gate's rules.
+    const KINDS: [MaskKind; 2] = [MaskKind::Dental, MaskKind::ThreePanel];
+
     /// How far the detector's nose point is moved up, in pixels, to leave
     /// the mask on the 20 px face: measured on the shipped shape, the point
     /// is uncovered from 14 px on, and 16 keeps it 1 px clear. The
@@ -1023,50 +1026,64 @@ mod tests {
     /// answer (the first two covered), and the 20 px face with its
     /// detector's nose moved off the mask, which `mask_ready` still lets
     /// start a mask, is refused on both counts. Fails on an OR, on a test
-    /// that clears only one fact, and on no test.
+    /// that clears only one fact, and on no test. Under each kind, each
+    /// premise asserted on that kind's shape.
     #[test]
     fn the_product_gate_is_mask_ready_and_the_nose_test() {
-        let shape = MaskShape::dental().unwrap();
+        for kind in KINDS {
+            the_product_gate_is_mask_ready_and_the_nose_test_under(kind);
+        }
+    }
+
+    fn the_product_gate_is_mask_ready_and_the_nose_test_under(kind: MaskKind) {
+        let shape = MaskShape::of(kind).unwrap();
         let gate = MaskReady::new();
         for (eye_distance, want) in [(20.0, READY), (16.2, KEEP), (14.0, REFUSED)] {
             let (points, track) = face(0.0, eye_distance);
             let base = garim_vision::mask_ready(&track, &points, size());
-            assert_eq!(base, want, "{eye_distance} px: premise");
+            assert_eq!(base, want, "{kind:?}, {eye_distance} px: premise");
             if want.ready {
                 let pose = pose(&points);
                 let covered = detector_points(&track)
                     .iter()
                     .all(|&p| clear_of_edge(&shape, &pose, p, true));
-                assert!(covered, "{eye_distance} px: premise, covered");
+                assert!(covered, "{kind:?}, {eye_distance} px: premise, covered");
             }
-            let answer = gate.readiness(MaskKind::Dental, &track, &points, size());
-            assert_eq!(answer, want, "{eye_distance} px");
+            let answer = gate.readiness(kind, &track, &points, size());
+            assert_eq!(answer, want, "{kind:?}, {eye_distance} px");
         }
         let (points, track) = face(0.0, 20.0);
         let track = moved(&track, |f| &mut f.nose_tip, NOSE_OUT);
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
         let nose = detector_points(&track)[0];
-        assert!(clear_of_edge(&shape, &pose(&points), nose, false));
-        assert_eq!(
-            gate.readiness(MaskKind::Dental, &track, &points, size()),
-            REFUSED
+        assert!(
+            clear_of_edge(&shape, &pose(&points), nose, false),
+            "{kind:?}: premise, the nose is off the mask"
         );
+        assert_eq!(gate.readiness(kind, &track, &points, size()), REFUSED);
     }
 
     /// The gate tests the DETECTOR's points, not the landmarks': with one
     /// of the detector's three points moved off the mask while the
     /// landmarks' nose tip (1) and mouth corners (61, 291) stay under it,
     /// the face is refused. One case per point, so a point left out or
-    /// read twice fails one of them.
+    /// read twice fails one of them. Under each kind, each premise asserted
+    /// on that kind's shape.
     #[test]
     fn the_product_gate_reads_the_detectors_points() {
+        for kind in KINDS {
+            the_product_gate_reads_the_detectors_points_under(kind);
+        }
+    }
+
+    fn the_product_gate_reads_the_detectors_points_under(kind: MaskKind) {
         type Pick = fn(&mut FaceLandmarks) -> &mut LandmarkPoint;
         let cases: [(&str, usize, Pick, [i32; 2]); 3] = [
             ("nose", 0, |f| &mut f.nose_tip, NOSE_OUT),
             ("right corner", 1, |f| &mut f.mouth_right, MOUTH_RIGHT_OUT),
             ("left corner", 2, |f| &mut f.mouth_left, MOUTH_LEFT_OUT),
         ];
-        let shape = MaskShape::dental().unwrap();
+        let shape = MaskShape::of(kind).unwrap();
         let gate = MaskReady::new();
         let (points, track) = face(0.0, 20.0);
         let pose = pose(&points);
@@ -1075,23 +1092,23 @@ mod tests {
             .all(|&id| clear_of_edge(&shape, &pose, landmark(&points, id), true));
         assert!(
             landmarks_under,
-            "premise: the landmarks' points are covered"
+            "{kind:?}: premise: the landmarks' points are covered"
         );
         for (name, index, point, by) in cases {
             let track = moved(&track, point, by);
             let base = garim_vision::mask_ready(&track, &points, size());
-            assert_eq!(base, READY, "{name}: premise");
+            assert_eq!(base, READY, "{kind:?}, {name}: premise");
             for (k, p) in detector_points(&track).into_iter().enumerate() {
                 let under = k != index;
                 assert!(
                     clear_of_edge(&shape, &pose, p, under),
-                    "{name}: premise {k}"
+                    "{kind:?}, {name}: premise {k}"
                 );
             }
             assert_eq!(
-                gate.readiness(MaskKind::Dental, &track, &points, size()),
+                gate.readiness(kind, &track, &points, size()),
                 REFUSED,
-                "{name}"
+                "{kind:?}, {name}"
             );
         }
     }
@@ -1099,27 +1116,34 @@ mod tests {
     /// The gate does not check the eyes (ADR-0025 section 4): a face with
     /// its chin raised, whose landmarks' inner right eye corner (133) and
     /// detector's right eye point both lie under the mask, is answered as
-    /// any covered face. Fails if a check on an eye point returns.
+    /// any covered face. Fails if a check on an eye point returns. Dental
+    /// only: on this face the three-panel mask does not reach the
+    /// detector's eye point, so it has no face to show the rule on.
     #[test]
     fn the_product_gate_answers_alike_when_an_eye_corner_is_under_the_mask() {
-        let shape = MaskShape::dental().unwrap();
+        let kind = MaskKind::Dental;
+        let shape = MaskShape::of(kind).unwrap();
         let (points, track) = face(30.0, 28.0);
         let pose = pose(&points);
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
         let corner = landmark(&points, 133);
         assert!(
             clear_of_edge(&shape, &pose, corner, true),
-            "premise: corner"
+            "{kind:?}: premise: corner"
         );
         let eye = pixel(five(&track).right_eye);
-        assert!(clear_of_edge(&shape, &pose, eye, true), "premise: eye");
+        assert!(
+            clear_of_edge(&shape, &pose, eye, true),
+            "{kind:?}: premise: eye"
+        );
         let covered = detector_points(&track)
             .iter()
             .all(|&p| clear_of_edge(&shape, &pose, p, true));
-        assert!(covered, "premise: nose and mouth covered");
+        assert!(covered, "{kind:?}: premise: nose and mouth covered");
         assert_eq!(
-            MaskReady::new().readiness(MaskKind::Dental, &track, &points, size()),
-            READY
+            MaskReady::new().readiness(kind, &track, &points, size()),
+            READY,
+            "{kind:?}"
         );
     }
 
@@ -1133,27 +1157,29 @@ mod tests {
             dental: None,
             three_panel: None,
         };
-        for kind in [MaskKind::Dental, MaskKind::ThreePanel] {
+        for kind in KINDS {
             assert_eq!(gate.readiness(kind, &track, &points, size()), REFUSED);
         }
     }
 
     /// The frame of the telling face: the gate tests' 128x72 face (20 px
-    /// between the eyes) is too small for a point 3 px inside one outline
-    /// and 3 px outside the other (on its centre line the band one shape
+    /// between the eyes) is too small for a point well inside one outline
+    /// and well outside the other (on its centre line the band one shape
     /// covers and the other does not is 4 px tall above the nose, and
     /// below the mouth it runs into the frame's edge), so the telling face
-    /// is twice that size in a frame twice as large.
+    /// is four times that size in a frame four times as large: large
+    /// enough for 5 px to both outlines with a pixel to spare, so a
+    /// resampled outline that moves by a pixel keeps the premise.
     fn telling_size() -> FrameSize {
-        FrameSize::new(256, 144).unwrap()
+        FrameSize::new(512, 288).unwrap()
     }
 
     /// Whether `shape` answers `under` for `p`, all three tested points
-    /// set to it, and for `p` moved by every offset of up to 3 px in x and
-    /// y: the point is at least 3 px from that shape's outline.
-    fn clear_by_3px(shape: &MaskShape, pose: &FacePose, p: [f32; 2], under: bool) -> bool {
-        (-3..=3).all(|dx| {
-            (-3..=3).all(|dy| {
+    /// set to it, and for `p` moved by every offset of up to 5 px in x and
+    /// y: the point is at least 5 px from that shape's outline.
+    fn clear_by_5px(shape: &MaskShape, pose: &FacePose, p: [f32; 2], under: bool) -> bool {
+        (-5..=5).all(|dx| {
+            (-5..=5).all(|dy| {
                 let at = [p[0] + dx as f32, p[1] + dy as f32];
                 let points = MaskTestPoints {
                     nose_tip: at,
@@ -1166,29 +1192,29 @@ mod tests {
     }
 
     /// The gate tests against the kind it is asked with. The telling face
-    /// is frontal, 40 px between the eyes, centred at (128, 60) in a 256x144
-    /// frame; its detector's nose point moved to (128, 40), 24 px up toward
-    /// the eyes, lies under the dental mask and outside the three-panel
-    /// one. Margins, measured as the largest r for which every offset of up
-    /// to r px in x and y keeps the shape's answer: 3 px to the dental
-    /// outline, 4 px to the three-panel one. `mask_ready` alone answers
-    /// ready to start for that track, so only the shape differs. A gate
-    /// that always reads either shape fails one of the two answers.
+    /// is frontal, 80 px between the eyes, centred at (256, 120) in a
+    /// 512x288 frame; its detector's nose point (257, 128) moved to
+    /// (257, 80), 48 px up toward the eyes, lies under the dental mask and
+    /// outside the three-panel one. Margins, measured as the largest r for
+    /// which every offset of up to r px in x and y keeps the shape's
+    /// answer: 6 px to the dental outline, 7 px to the three-panel one;
+    /// 5 px is asserted. `mask_ready` alone answers ready to start for
+    /// that track, so only the shape differs. A gate that always reads
+    /// either shape fails one of the two answers.
     #[test]
     fn the_gate_tests_against_the_frames_kind() {
         let spec = FaceSpec {
             yaw: 0.0,
             pitch: 0.0,
             roll: 0.0,
-            centre: [128.0, 60.0],
-            eye_distance: 40.0,
+            centre: [256.0, 120.0],
+            eye_distance: 80.0,
         };
         let (points, track) = plausible_face(spec, telling_size()).unwrap();
         let pose = garim_vision::face_pose(&points, telling_size()).unwrap();
         let nose = detector_points(&track)[0];
-        let up = [0, 40 - nose[1] as i32];
-        assert_eq!(nose[0], 128.0, "premise: the nose is on the centre line");
-        let track = moved(&track, |f| &mut f.nose_tip, up);
+        assert_eq!(nose, [257.0, 128.0], "premise: the detector's nose");
+        let track = moved(&track, |f| &mut f.nose_tip, [0, -48]);
         let telling = detector_points(&track)[0];
         assert_eq!(
             garim_vision::mask_ready(&track, &points, telling_size()),
@@ -1198,11 +1224,11 @@ mod tests {
         let dental = MaskShape::dental().unwrap();
         let three_panel = MaskShape::three_panel().unwrap();
         assert!(
-            clear_by_3px(&dental, &pose, telling, true),
+            clear_by_5px(&dental, &pose, telling, true),
             "premise: dental covers"
         );
         assert!(
-            clear_by_3px(&three_panel, &pose, telling, false),
+            clear_by_5px(&three_panel, &pose, telling, false),
             "premise: three-panel does not"
         );
         let gate = MaskReady::new();
@@ -1213,25 +1239,20 @@ mod tests {
 
     /// One gate keeps nothing between the faces it is asked about: the
     /// covered face, then the one whose nose is off the mask, then the
-    /// covered one again.
+    /// covered one again. Under each kind (the two faces' premises under
+    /// each shape are asserted in `the_product_gate_is_mask_ready_and_the_nose_test`).
     #[test]
     fn one_gate_asked_about_two_faces_refuses_only_the_one_whose_nose_is_outside() {
         let gate = MaskReady::new();
         let (points, track) = face(0.0, 20.0);
         let outside = moved(&track, |f| &mut f.nose_tip, NOSE_OUT);
         assert_eq!(garim_vision::mask_ready(&outside, &points, size()), READY);
-        assert_eq!(
-            gate.readiness(MaskKind::Dental, &track, &points, size()),
-            READY
-        );
-        assert_eq!(
-            gate.readiness(MaskKind::Dental, &outside, &points, size()),
-            REFUSED
-        );
-        assert_eq!(
-            gate.readiness(MaskKind::Dental, &track, &points, size()),
-            READY
-        );
+        for kind in KINDS {
+            let answer = |track: &FaceTrack| gate.readiness(kind, track, &points, size());
+            assert_eq!(answer(&track), READY, "{kind:?}");
+            assert_eq!(answer(&outside), REFUSED, "{kind:?}");
+            assert_eq!(answer(&track), READY, "{kind:?}");
+        }
     }
 
     fn limits(output_limit: Duration) -> Limits {

@@ -2751,31 +2751,25 @@ mod tests {
         assert!(points.copied().all(|point| point == ZERO_POINT));
     }
 
-    /// A landmark model that, on each run, switches the SHARED settings'
-    /// mask kind to the other one: after the frame's one read of the
-    /// settings and before the gate is asked about that face.
+    /// A detector that finds face 1 and, on each run, switches the SHARED
+    /// settings' mask kind to the other one: right after the frame's one
+    /// read of the settings (made before detection), so any later read of
+    /// the kind on the way to the gate sees the other one.
     struct KindSwitcher {
         shared: Arc<Shared>,
-        inner: Marks,
+        found: Vec<Detection>,
     }
 
-    impl Landmarks for KindSwitcher {
-        fn landmarks(
-            &mut self,
-            frame: &Frame<'_>,
-            crop: LandmarkCrop,
-            out: &mut [MeshPoint; MESH_POINTS],
-        ) -> Result<f32, StageError> {
+    impl Detect for KindSwitcher {
+        fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
             let mut settings = lock(&self.shared.settings);
             settings.render.mask_kind = match settings.render.mask_kind {
                 MaskKind::Dental => MaskKind::ThreePanel,
                 MaskKind::ThreePanel => MaskKind::Dental,
             };
             drop(settings);
-            self.inner.landmarks(frame, crop, out)
+            Ok(&self.found)
         }
-
-        fn frame_done(&mut self) {}
     }
 
     /// A gate that notes the kind of every call and answers not ready.
@@ -2793,9 +2787,9 @@ mod tests {
     }
 
     /// Every gate call of a frame is made with the kind of the settings the
-    /// frame's pair carries, though the landmark run switches the shared
-    /// kind during the frame: a path that reads the shared settings again
-    /// on the way to the gate fails.
+    /// frame's pair carries, though the detector switches the shared kind
+    /// during the frame: a path that reads the shared settings again
+    /// anywhere from detection to the gate fails.
     #[test]
     fn the_gate_is_asked_with_the_kind_of_the_frames_settings() {
         let size = FrameSize::new(128, 72).unwrap();
@@ -2809,13 +2803,13 @@ mod tests {
         styled.render.style = CoverStyle::Mask;
         *lock(&context.shared.settings) = styled;
         let shared = Arc::clone(&context.shared);
-        let make_detector = || Ok(Faces(vec![detection(face(FACE_1))]));
-        let make_landmarker = move || {
+        let make_detector = move || {
             Ok(KindSwitcher {
                 shared: Arc::clone(&shared),
-                inner: Marks::default(),
+                found: vec![detection(face(FACE_1))],
             })
         };
+        let make_landmarker = || Ok(Marks::default());
         let seen = KindsSeen::default();
         let calls = Arc::clone(&seen.0);
         let mut stages = Stages::new(make_detector, make_landmarker, seen, segment_box());

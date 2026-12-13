@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use garim_app::settings::FaceLost;
 use garim_core::{FrameSize, Recovery};
-use garim_render::BackgroundEffect;
+use garim_render::{BackgroundEffect, MaskKind};
 
 use crate::Failure;
 use crate::delay::{Delay, Delays, MOST_JITTER};
@@ -61,6 +61,9 @@ pub(crate) struct Options {
     pub(crate) matte: Option<MatteAsk>,
     /// `--background` and `--segmenter`; `None` unless both given.
     pub(crate) background: Option<BackgroundAsk>,
+    /// `--mask-kind`: the mask shape the run's gate tests and its cover
+    /// draws; the dental one unless asked.
+    pub(crate) mask_kind: MaskKind,
 }
 
 /// What `--background` and `--segmenter` asked: the product's background
@@ -498,7 +501,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         mut times,
         mut list,
     ] = [const { None }; 7];
-    let [mut start_at, mut face_lost] = [const { None }; 2];
+    let [mut start_at, mut face_lost, mut mask_kind] = [const { None }; 3];
     let [mut export_dir, mut export_max] = [const { None }; 2];
     let [mut background, mut segmenter] = [const { None }; 2];
     let mut paths = Vec::new();
@@ -530,6 +533,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--list" => &mut list,
             "--start-at" => &mut start_at,
             "--face-lost" => &mut face_lost,
+            "--mask-kind" => &mut mask_kind,
             "--export-dir" => &mut export_dir,
             "--export-max-frames" => &mut export_max,
             "--background" => &mut background,
@@ -592,6 +596,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         },
         matte,
         background,
+        mask_kind: mask_kind.map_or(Ok(MaskKind::Dental), |word| parse_mask_kind(&word))?,
     })
 }
 
@@ -647,6 +652,16 @@ fn parse_face_lost(word: &str) -> Result<FaceLost, String> {
         "show" => Ok(FaceLost::AsIs),
         _ => Err(format!(
             "--face-lost must be blur, freeze, cover or show, not {word:?}"
+        )),
+    }
+}
+
+fn parse_mask_kind(word: &str) -> Result<MaskKind, String> {
+    match word {
+        "dental" => Ok(MaskKind::Dental),
+        "three-panel" => Ok(MaskKind::ThreePanel),
+        _ => Err(format!(
+            "--mask-kind must be dental or three-panel, not {word:?}"
         )),
     }
 }
@@ -764,6 +779,28 @@ mod tests {
         for refused in ["--face-lost mosaic", "--start-at -1", "--pixels yes"] {
             let line = format!("{MODELS} --size 1280x720 --fps 30 {refused} a");
             assert!(parse_args(&args(&line)).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_mask_kind_option_is_read_and_an_unknown_value_refused() {
+        let base = format!("{MODELS} --size 1280x720 --fps 30");
+        let kind = |flags: &str| parse_args(&args(&format!("{base} {flags} a")));
+        assert_eq!(kind("").unwrap().mask_kind, MaskKind::Dental);
+        assert_eq!(
+            kind("--mask-kind dental").unwrap().mask_kind,
+            MaskKind::Dental
+        );
+        assert_eq!(
+            kind("--mask-kind three-panel").unwrap().mask_kind,
+            MaskKind::ThreePanel
+        );
+        for refused in [
+            "--mask-kind three_panel",
+            "--mask-kind",
+            "--mask-kind dental --mask-kind dental",
+        ] {
+            assert!(kind(refused).is_err(), "{refused}");
         }
     }
 

@@ -7041,6 +7041,7 @@ fn landmarks_absent_while_masked_follow_the_cover_policy() {
         }
     }
 }
+
 // One mask kind per frame (ADR-0025, amendment of 2026-12-13): the gate
 // tests the kind of the settings a frame is planned under, and the output
 // draws that pair with a cover of the same kind, whatever kind is current
@@ -7259,49 +7260,30 @@ fn a_change_of_kind_ends_the_freeze_as_a_colour_change_does() {
     }
 }
 
-/// The log lines the loop writes from here on, collected by a subscriber
-/// for the whole test process (nextest runs each test in its own).
-#[derive(Clone, Default)]
-struct LogLines(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogLines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogLines {
-    fn collect() -> LogLines {
-        let lines = LogLines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
-        lines
-    }
-
-    fn count(&self, line: &str) -> usize {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .matches(line)
-            .count()
-    }
+/// Whether frame `n`, just sent as `sent` with `status` counting it, shows
+/// a face masked by the facts the output's "a mask started" line is
+/// decided from (`mask_drawn` in `pipeline/output.rs`): it covers and did
+/// not stand, its plan draws a `Mask` region, and the cover did not blur
+/// it. The line is logged on each frame of this kind that follows one
+/// that is not.
+fn shows_a_mask(harness: &Harness, sent: &Sent, n: u32, status: &Status) -> bool {
+    matches!(sent.policy, PolicyOutput::Covered | PolicyOutput::Holding)
+        && !status.published_stood
+        && !status.published_mask_blurred
+        && harness
+            .cover
+            .draws(n)
+            .iter()
+            .any(|draw| matches!(draw, RegionDraw::Mask(_)))
 }
 
 /// A face shown masked, which the gate then answers keep-only under both
 /// kinds (it could not start a mask again): a change of kind keeps it
 /// masked, drawn by a cover of the new kind, with no stand, no blur hint
-/// and no second "a mask started".
+/// and one mask episode only (so one "a mask started"), counted from the
+/// probe and the status rather than from the log.
 #[test]
 fn a_change_of_kind_does_not_clear_the_hold() {
-    let log = LogLines::collect();
     let track = READY_FACE.generate().1;
     let mut harness = Setup {
         verdicts: script(|n| {
@@ -7319,6 +7301,7 @@ fn a_change_of_kind_does_not_clear_the_hold() {
     .start();
     hinted_start(&mut harness);
     let change = FIRST_RUN + 2;
+    let (mut shown, mut starts) = (false, 0);
     for n in 1..=REAL_LAST {
         if n == change {
             harness
@@ -7326,6 +7309,10 @@ fn a_change_of_kind_does_not_clear_the_hold() {
                 .set_settings(hold_of(MaskKind::ThreePanel));
         }
         let (sent, hint) = send_hinted(&mut harness, n, time_of(n));
+        let status = status_of_frame(&harness, n);
+        let masked = shows_a_mask(&harness, &sent, n, &status);
+        starts += usize::from(masked && !shown);
+        shown = masked;
         // Before its first landmark run the face is blurred, and the hint
         // says so; from that run on it is masked.
         if n >= FIRST_RUN {
@@ -7336,10 +7323,10 @@ fn a_change_of_kind_does_not_clear_the_hold() {
                 MaskKind::ThreePanel
             };
             masked_by(&harness, &sent, n, &track, kind);
-            assert!(!harness.status_now().published_stood, "frame {n}");
+            assert!(masked, "frame {n}: no mask shown");
         }
     }
-    assert_eq!(log.count("a mask started"), 1);
+    assert_eq!(starts, 1, "mask episodes");
 }
 
 const RENDER_FATAL: StageError = StageError {
@@ -7393,4 +7380,51 @@ fn a_failed_build_for_a_pairs_kind_is_reported_and_cleared() {
         harness.cover.built_kinds(),
         [MaskKind::Dental, MaskKind::ThreePanel]
     );
+}
+/// The ready face with its detector's nose point moved 11 px up toward the
+/// eyes, to (64, 27): measured on the shipped shapes at the face's fitted
+/// pose, the dental mask covers that point (2 px inside its outline) and
+/// the three-panel mask does not (1 px outside), as the largest r for
+/// which every offset of up to r px in x and y keeps the answer; the mouth
+/// corners stay under both. `mask_ready` alone still lets it start.
+const NOSE_UP_FACE: GeneratedFace = GeneratedFace {
+    nose_shift: [0, -11],
+    ..READY_FACE
+};
+
+/// The whole loop with the product's gate (`GateStep::Real`) under each
+/// kind of the shared settings, on a face only the dental mask covers:
+/// masked under the dental kind, blurred under the three-panel kind, and
+/// every sent frame covered in both.
+#[test]
+fn a_face_only_the_dental_mask_covers_is_masked_under_dental_and_blurred_under_three_panel() {
+    let faces = [&NOSE_UP_FACE];
+    let track = NOSE_UP_FACE.generate().1;
+    let cases = [
+        (MaskKind::Dental, RegionDraw::Mask(Slot::First)),
+        (MaskKind::ThreePanel, RegionDraw::Blur),
+    ];
+    for (kind, draw) in cases {
+        let mut harness = Setup {
+            settings: hold_of(kind),
+            ..real_gate_setup(&faces, |_| 0)
+        }
+        .start();
+        harness.next();
+        for n in 1..=REAL_LAST {
+            let sent = harness.send(n, time_of(n));
+            assert!(!is_neutral(&sent), "{kind:?}, frame {n}");
+            if n < FIRST_RUN || draw == RegionDraw::Blur {
+                let rect = NOSE_UP_FACE.rect;
+                assert!(covered(&sent, n, rect), "{kind:?}, frame {n}: {sent:?}");
+            } else {
+                assert!(masked(&sent, n, &track), "{kind:?}, frame {n}: {sent:?}");
+                let status = status_of_frame(&harness, n);
+                assert!(!status.published_mask_blurred, "{kind:?}, frame {n}");
+            }
+            if n >= FIRST_RUN {
+                assert_eq!(harness.cover.draws(n), [draw], "{kind:?}, frame {n}");
+            }
+        }
+    }
 }

@@ -3,7 +3,7 @@
 //! prints what was sent: `Pipeline::start` with the fake capture
 //! (`garim_capture::fake`, whose delivery runs the product's newest-wins
 //! hand-off), the product's detector (`yunet_factory`), landmarker
-//! (`landmark_factory`), mask gate (`MaskReady::new()`) and
+//! (`landmark_factory`), mask gate (`MaskReady::new()`, under the run's mask kind) and
 //! cover (`artwork::cover_factory`), the product's limits, and the fake
 //! virtual camera (`garim_vcam::fake`). A feeder thread delivers each frame
 //! at its recorded time on the capture clock; a reader thread reads each
@@ -338,6 +338,7 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          (--fps <f64> | --times <file, one time in seconds per frame>)
          (<frame path>... | --list <file, one frame path per line>)
          [--start-at <clip frame index>] [--face-lost blur|freeze|cover|show]
+         [--mask-kind dental|three-panel]
          [--frames] [--detect-delay <ms>] [--detect-jitter <ms>]
          [--landmark-delay <ms>] [--landmark-jitter <ms>]
          [--cover-delay <ms>] [--cover-jitter <ms>] [--seed <u64>]
@@ -1084,6 +1085,17 @@ fn settings(face_lost: FaceLost, artwork: &BundledArtwork) -> Settings {
     }
     .pipeline(artwork.has_background());
     settings.render.mask_hold = true;
+    settings
+}
+
+/// The settings a run starts the pipeline with: [`settings`] for its
+/// `--face-lost`, with its `--background` effect and its `--mask-kind`.
+fn run_settings(options: &Options, artwork: &BundledArtwork) -> Settings {
+    let mut settings = settings(options.face_lost, artwork);
+    if let Some(ask) = &options.background {
+        settings.render.background = ask.effect;
+    }
+    settings.render.mask_kind = options.mask_kind;
     settings
 }
 
@@ -1866,6 +1878,11 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             clip_gaps: lockstep::clip_gaps(&measured.targets, LIMITS.capture_timeout),
         },
     );
+    // Only a kind other than the default is named, so a default run's
+    // report is what it was before the option existed.
+    if options.mask_kind == MaskKind::ThreePanel {
+        text.push_str("# mask kind: three-panel\n");
+    }
     let records = &measured.readings.records;
     let plans = Plans {
         composes: measured.composes.calls(),
@@ -2183,10 +2200,7 @@ fn replay(
         ))
     })?;
     let (detector, landmarks, background_model) = sources(options);
-    let mut settings = settings(options.face_lost, &artwork);
-    if let Some(ask) = &options.background {
-        settings.render.background = ask.effect;
-    }
+    let settings = run_settings(options, &artwork);
     // Made before the start with room for one run per replayed frame, so a
     // run on the matte thread never grows it (`TimedSegmenter`).
     let runs = Arc::new(Mutex::new(Vec::with_capacity(offsets.len())));
@@ -3280,6 +3294,62 @@ mod tests {
         assert!(!nose_refused(start, keep));
     }
 
+    /// `--mask-kind three-panel` reaches the settings the pipeline runs
+    /// with (the pipeline hands the gate the kind of the settings each
+    /// frame is planned under: `garim-app`'s inference tests), and the
+    /// tool's gate asks the product's under the kind it is given. The
+    /// face is the gate's telling face (`pipeline::tests`, frontal, 80 px
+    /// between the eyes, centred at (256, 120) in a 512x288 frame, its
+    /// detector's nose moved to (257, 80)): under the dental mask and
+    /// outside the three-panel one, so it is ready under the first and
+    /// refused, counted as a nose refusal, under the second.
+    #[test]
+    fn the_mask_kind_option_reaches_the_gate() {
+        use garim_render::MaskKind;
+        use garim_vision::hooks::{FaceSpec, plausible_face};
+        let artwork = artwork::load().unwrap();
+        let options = |flags: &str| {
+            let line = format!(
+                "--onnxruntime /o --model m --landmarks l --size 1280x720 --fps 30 {flags} a"
+            );
+            let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            args::parse_args(&words).unwrap()
+        };
+        let default = run_settings(&options(""), &artwork).render.mask_kind;
+        assert_eq!(default, MaskKind::Dental);
+        let kind = run_settings(&options("--mask-kind three-panel"), &artwork)
+            .render
+            .mask_kind;
+        assert_eq!(kind, MaskKind::ThreePanel);
+        let size = FrameSize::new(512, 288).unwrap();
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [256.0, 120.0],
+            eye_distance: 80.0,
+        };
+        let (points, track) = plausible_face(spec, size).unwrap();
+        let garim_core::Observation::Detected(mut five) = track.observation() else {
+            panic!("a generated track is detected");
+        };
+        five.nose_tip.y = 80;
+        let observation = garim_core::Observation::Detected(five);
+        let track = FaceTrack::new(track.id(), track.rect(), track.score(), observation).unwrap();
+        let recorders = test_recorders(8, 0);
+        let (_, _, gate) = crop_stages(&recorders, Vec::new());
+        recorders.current.store(0, Ordering::Relaxed);
+        let dental = gate.readiness(MaskKind::Dental, &track, &points, size);
+        assert_eq!((dental.ready, dental.ready_to_start), (true, true));
+        assert_eq!(recorders.counters.snapshot().gate_nose_refused, 0);
+        let three_panel = gate.readiness(kind, &track, &points, size);
+        assert_eq!(
+            (three_panel.ready, three_panel.ready_to_start),
+            (false, false)
+        );
+        assert_eq!(recorders.counters.snapshot().gate_nose_refused, 1);
+    }
+
     /// The tool's gate asks the product's: the 20 px face of the generator
     /// in a 128x72 frame with its detector's nose moved 16 px up, off the
     /// shipped mask (`garim_vision::mask_ready` alone lets it start), is
@@ -4147,6 +4217,7 @@ mod tests {
             mode: args::Mode::Paced,
             matte: None,
             background: None,
+            mask_kind: MaskKind::Dental,
         }
     }
 
