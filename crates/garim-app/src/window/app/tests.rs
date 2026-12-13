@@ -3620,6 +3620,16 @@ fn back_to_main_shows_no_picture_taken_before_settings() {
     run.app.set_screen(&run.ctx, Screen::Main);
     pass_of(&run.ctx, &mut run.app);
     assert_eq!(run.app.preview.picture_policy(), None, "an old picture");
+    // A keeper turn that read "not shown" while Settings was open may still
+    // end the preview's demand after the pass above asked again. The wait
+    // returns only when a turn that began after this call has ended; that
+    // turn read "shown", and every older turn has ended with it. So the
+    // pass below asks for pictures after the last possible stop. The window
+    // has the same order: after coming back from Settings the preview may
+    // show up to one pass late, and nothing stale is shown.
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(run.app.preview.picture_policy(), None, "an old picture");
     deliver(&run, 900);
     pass_of(&run.ctx, &mut run.app);
     assert!(run.app.preview.picture_policy().is_some(), "no new picture");
