@@ -28,6 +28,7 @@
 //! `NSAppleEventManager` and removed again before it is released.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, mpsc};
 
@@ -282,6 +283,58 @@ pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Sen
     configuration.setCreatesNewApplicationInstance(true);
     configuration.setActivates(activate);
     configuration.setEnvironment(&environment);
+    // Called on a thread of the system's choosing. Neither pointer is
+    // dereferenced: only the error's absence is read.
+    let handler = block2::RcBlock::new(
+        move |_app: *mut NSRunningApplication, error: *mut NSError| {
+            done(if error.is_null() {
+                Launch::Launched
+            } else {
+                Launch::Refused
+            });
+        },
+    );
+    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+        &url,
+        &configuration,
+        Some(&handler),
+    );
+}
+
+/// Asks Launch Services for a new instance of the bundle at
+/// `/Applications/Garim.app` with `environment` as its environment. The
+/// path is the installed one and never this process's own bundle, which
+/// lies elsewhere once the update's swap has moved it aside; no caller
+/// can name another.
+#[expect(
+    dead_code,
+    reason = "called by the update's install, which is not built"
+)]
+pub(super) fn launch_installed_bundle(
+    environment: Vec<(String, String)>,
+    activate: bool,
+    done: Box<dyn Fn(Launch) + Send + Sync>,
+) {
+    let Some(url) = NSURL::from_directory_path(Path::new(super::INSTALLED_BUNDLE)) else {
+        done(Launch::Refused);
+        return;
+    };
+    let names: Vec<Retained<NSString>> = environment
+        .iter()
+        .map(|(n, _)| NSString::from_str(n))
+        .collect();
+    let values: Vec<Retained<NSString>> = environment
+        .iter()
+        .map(|(_, v)| NSString::from_str(v))
+        .collect();
+    let name_refs: Vec<&NSString> = names.iter().map(|n| &**n).collect();
+    let value_refs: Vec<&NSString> = values.iter().map(|v| &**v).collect();
+    let dictionary = NSDictionary::from_slices(&name_refs, &value_refs);
+    let configuration = NSWorkspaceOpenConfiguration::configuration();
+    // A new instance: the process that launches it still runs.
+    configuration.setCreatesNewApplicationInstance(true);
+    configuration.setActivates(activate);
+    configuration.setEnvironment(&dictionary);
     // Called on a thread of the system's choosing. Neither pointer is
     // dereferenced: only the error's absence is read.
     let handler = block2::RcBlock::new(
