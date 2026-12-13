@@ -41,7 +41,11 @@ that weakens one needs an ADR and explicit user approval.
   of the loop keeps it, and Garim never starts in it. Detection, tracking
   and the policy's records go on meanwhile, so that the first frame
   planned after covering is switched on again is covered. Every cause of
-  `Neutral` below still gives the neutral frame.
+  `Neutral` below still gives the neutral frame. (Nothing in the
+  product sets 비활성 until the window's control is built; the status
+  row of its own and the keeping of the switch across a restart of the
+  loop come with that control. Until then a frame planned so reads in
+  the window and the tray as a bare face shown does.)
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
@@ -92,9 +96,11 @@ that weakens one needs an ADR and explicit user approval.
   is" while a face is not found, and 비활성.
   On Windows, while Garim's window is not shown (hidden to the tray, or
   minimised: the keeper's "not shown" counts both today; a design will
-  define it), a loop sends no bare face under this setting: it sends
+  define it), a loop sends no bare face under "show as is": it sends
   what the default setting would, until the window is shown again; the
-  same while the tray's presence is lost. There Garim cannot know that
+  same while the tray's presence is lost. (Whether 비활성 is bound by the
+  same rule on Windows is decided with its control there; nothing sets
+  it before.) There Garim cannot know that
   a surface which says so is visible (a new tray icon sits in the
   notification area's overflow by default on Windows 11) (the
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
