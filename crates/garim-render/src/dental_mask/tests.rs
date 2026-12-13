@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 // are hashed with LF line ends (a Windows checkout may turn them to CRLF);
 // the raw maps and the canonical face are hashed as bytes (`.gitattributes`
 // keeps `assets/covers/**` unconverted).
-const MESH_RS_SHA256: &str = "637f9c98144e9547400d11e859b6a8d72214850e30b2a7c0d9129e1d8de953e9";
-const MASKGEN_PY_SHA256: &str = "cd73938704dc92f841144171548e2b86f92e2f27c3d9e96f5593ccd8d443dcfe";
+const MESH_RS_SHA256: &str = "84ed958f12ea28c4ed9088ff0accca7820bce393ca677116e59f90b266e2a194";
+const MASKGEN_PY_SHA256: &str = "04fd3cf1aa1c705a53726e97bdeecf7ec3c576e5e83105bca38c8e0ae4b2a60e";
 const DETAIL_SHA256: &str = "5a74dc7d2e907dbe480de65af4404a61e2c639902836d908cd54bfb21f22290e";
 const HORIZON_SHA256: &str = "ea023196352f6a937794fc9b4ddf9e513481e684d27e74ebbbbfe067e1001d20";
 const ALBEDO_SHA256: &str = "b9ac4c74223156e31e47fd030a79628892d91d79315b43cfae1d71a2a2a2e0f2";
@@ -97,8 +97,39 @@ fn the_committed_asset_has_the_pinned_hashes() {
 }
 
 #[test]
-fn the_mesh_has_2415_vertices_and_4624_triangles() {
-    assert_eq!((VERTEX_COUNT, TRIANGLE_COUNT), (2415, 4624));
+fn the_mesh_has_475_vertices_and_864_triangles() {
+    assert_eq!((VERTEX_COUNT, TRIANGLE_COUNT), (475, 864));
+}
+
+// The SHA-256 of the frozen file of the resampling the maintainer chose
+// (`V4.bin`, kept outside the repository with the search that made it;
+// SOURCES.md, "The resampling"), recorded before the mesh was regenerated.
+// The full computed grid is not in the repository, so this hash is the one
+// proof that the committed mesh is that subset, vertex for vertex and
+// triangle for triangle.
+const FROZEN_RESAMPLING_SHA256: &str =
+    "96ad2ba4ed19659b70c14e6bc8dfec83c500f8ea543f1c4bef2e58bb85b77541";
+
+#[test]
+fn the_mesh_is_the_frozen_resampling() {
+    // The frozen file's layout, little-endian, no padding: u32 vertex
+    // count, u32 triangle count, then positions, normals, tangents, map
+    // coordinates and occlusion as f32, then the triangles as u16.
+    let mut bytes = Vec::new();
+    for count in [VERTEX_COUNT, TRIANGLE_COUNT] {
+        bytes.extend(u32::try_from(count).unwrap().to_le_bytes());
+    }
+    let floats = POSITIONS
+        .iter()
+        .chain(&NORMALS)
+        .chain(&TANGENTS)
+        .flatten()
+        .chain(UVS.iter().flatten())
+        .chain(&OCCLUSION);
+    bytes.extend(floats.flat_map(|x| x.to_le_bytes()));
+    bytes.extend(TRIANGLES.iter().flatten().flat_map(|i| i.to_le_bytes()));
+    assert_eq!(bytes.len(), 27_992);
+    assert_eq!(sha256_hex(&bytes), FROZEN_RESAMPLING_SHA256);
 }
 
 #[test]
@@ -133,7 +164,7 @@ fn map_coordinates_lie_on_the_maps() {
     );
 }
 
-// Largest deviations in the committed file: |n| - 1 6.0e-8, |t| - 1 1.2e-7,
+// Largest deviations in the committed file: |n| - 1 6.0e-8, |t| - 1 6.0e-8,
 // n . t 8.9e-8 (f32 rounding of unit vectors); 1e-6 leaves room for that
 // and nothing more.
 #[test]
@@ -149,7 +180,7 @@ fn normals_and_tangents_are_unit_and_orthogonal() {
     }
 }
 
-// The smallest triangle of the committed mesh is 4.8e-4 cm^2; 1e-5 cm^2
+// The smallest triangle of the committed mesh is 3.6e-3 cm^2; 1e-5 cm^2
 // (a square of 0.03 mm) would be a sliver no rasteriser could draw.
 #[test]
 fn no_triangle_is_degenerate_in_the_canonical_frame() {
