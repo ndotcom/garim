@@ -291,9 +291,17 @@ pub struct Parts {
     /// Where a choice is saved; `None` saves nothing (no configuration
     /// directory, or a run that must not write).
     pub save_path: Option<PathBuf>,
-    /// The theme used only when the system reports none; where it reports
-    /// one (macOS and Windows, through winit), the system's theme wins.
+    /// The theme used only when the system reports none and none is forced;
+    /// where the system reports one (macOS and Windows, through winit), the
+    /// system's theme wins unless [`Parts::forced_theme`] is set.
     pub fallback_theme: egui::Theme,
+    /// A theme the window is drawn in whatever the system's is. The product
+    /// passes `None` (the system's theme); the development example sets it
+    /// to show the other theme without changing the system's.
+    pub forced_theme: Option<egui::Theme>,
+    /// The screen the window opens on. The product passes
+    /// [`StartScreen::Main`]; the development example names another.
+    pub start: StartScreen,
     /// Whether the source's covers can draw the background picture at
     /// start (`Source::has_whole_frame_picture`): the stored picture is
     /// then the ready one, which every `UserSettings::pipeline_with` call is
@@ -330,6 +338,23 @@ pub struct Parts {
     /// What eframe runs while it builds the event loop
     /// (`platform::event_loop_hook`); `None` leaves eframe's default.
     pub event_loop_hook: Option<eframe::EventLoopBuilderHook>,
+}
+
+/// The screen the window opens on. The product opens on the main screen;
+/// the development example names another to show it without a click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartScreen {
+    /// The preview and the controls.
+    Main,
+    /// Settings, as the title bar's Settings button opens it.
+    Settings,
+    /// The background picker, as the main screen's link opens it: its
+    /// Back returns to the main screen.
+    Picker,
+    /// About, as Settings' list opens it: its Back returns to Settings.
+    About,
+    /// Help, as the title bar's Help button opens it.
+    Help,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -732,6 +757,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 running: parts.strings.locale(),
                 system: parts.system_languages,
             };
+            let start = parts.start;
             let mut app = App::new(
                 keeper,
                 parts.strings,
@@ -759,6 +785,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
             app.animate_window = Box::new(platform::window_animation);
+            // Last, so the screen is entered with every seam in place, as
+            // a user's click would find them.
+            app.open_on(&cc.egui_ctx, start);
             Ok(Box::new(app))
         }),
     )
@@ -845,9 +874,9 @@ fn mark_opened(opened: &Cell<bool>) {
 }
 
 /// Installs Garim's theme into the window's context, with the fallback
-/// theme `parts` carries.
+/// and forced themes `parts` carries.
 fn install_theme(ctx: &egui::Context, parts: &Parts) {
-    theme::apply(ctx, parts.fallback_theme);
+    theme::apply(ctx, parts.fallback_theme, parts.forced_theme);
 }
 
 /// eframe's options for the window on `system`.
@@ -1787,6 +1816,24 @@ impl App {
             }
         });
         self.focused_at_end = None;
+    }
+
+    /// Opens the window on `start` by what the user's own way there runs:
+    /// nothing for the main screen (a change to it would give up the focus
+    /// and clear the focus wishes), the title bar's button for Settings and
+    /// Help, the main screen's link for the picker, and Settings' list
+    /// after Settings for About, so each Back goes where the user's would.
+    fn open_on(&mut self, ctx: &egui::Context, start: StartScreen) {
+        match start {
+            StartScreen::Main => {}
+            StartScreen::Settings => self.set_screen(ctx, Screen::Settings),
+            StartScreen::Picker => self.set_screen(ctx, Screen::Picker),
+            StartScreen::Help => self.set_screen(ctx, Screen::Help),
+            StartScreen::About => {
+                self.set_screen(ctx, Screen::Settings);
+                self.set_screen(ctx, Screen::About);
+            }
+        }
     }
 
     /// One full pass at `now`: the preview's pass, the window painted from
