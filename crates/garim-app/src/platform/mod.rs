@@ -1099,6 +1099,360 @@ pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Res
     }
 }
 
+/// The bundle the update replaces (ADR-0029).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+const INSTALLED_BUNDLE: &str = "/Applications/Garim.app";
+
+/// Whether `exe`, a canonical path, lies in `/Applications/Garim.app`:
+/// a file directly under its `Contents/MacOS` (exactly one more component;
+/// a file in a subdirectory of it is not an executable of the bundle),
+/// compared component by component, so `/Applications/Garim.app.evil/…` is
+/// not it. Pure. A renamed bundle or another folder is not in Applications.
+/// The caller passes the canonical path: a path with `..` or a link in it
+/// is not resolved here, and the system does not fold the spelling
+/// `/System/Volumes/Data/Applications/…` back to `/Applications`, so a
+/// Garim started through it is not in Applications.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+pub(crate) fn in_applications(exe: &Path) -> bool {
+    let executables = Path::new(INSTALLED_BUNDLE).join("Contents").join("MacOS");
+    exe.strip_prefix(executables).is_ok_and(|rest| {
+        let mut parts = rest.components();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    })
+}
+
+/// Whether `a` and `b` lie on one volume (the same device of their
+/// metadata, links followed); `None` when either cannot be read, and on
+/// every system but Unix.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.dev());
+    Some(device(a)? == device(b)?)
+}
+
+/// See the Unix arm: `None` here.
+#[cfg(not(unix))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
+    let _ = (a, b);
+    None
+}
+
+/// Whether the system says the user may write `path`, from permissions,
+/// the user's groups and access lists (macOS: `NSFileManager`'s
+/// `isWritableFileAtPath:`, for the real user and group ids). Not a
+/// privacy restriction the system applies only when a change is tried:
+/// the install's own rename is still the test. `false` for a path that is
+/// missing or not UTF-8, and on every system but macOS.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+pub(crate) fn user_may_write(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::user_may_write(path);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// [`in_applications`], [`same_volume`] and [`user_may_write`] as one
+/// value for the bundle `/Applications/Garim.app`. The update directory
+/// may not exist yet, so its nearest existing ancestor stands for it: a
+/// directory made later under it lies on its volume unless a mount point
+/// is put in between, which the install checks again at its rename.
+/// Writable means both `/Applications` and the bundle. Reads the file
+/// system; call it off the main thread. Tests read [`place_for`] on
+/// scratch directories instead, so a host without an installed Garim
+/// still tells a wrong implementation apart.
+#[expect(dead_code, reason = "read by the update's install, which is not built")]
+pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::conditions::Place {
+    place_for(
+        Path::new(INSTALLED_BUNDLE),
+        Path::new(APPLICATIONS),
+        exe,
+        update_dir,
+    )
+}
+
+/// The folder the installed bundle lies in.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+const APPLICATIONS: &str = "/Applications";
+
+/// [`install_place`] for a `bundle` in `applications`, so tests can give
+/// both as scratch directories; `in_applications` is read from `exe` alone.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+fn place_for(
+    bundle: &Path,
+    applications: &Path,
+    exe: &Path,
+    update_dir: &Path,
+) -> crate::updater::conditions::Place {
+    crate::updater::conditions::Place {
+        in_applications: in_applications(exe),
+        same_volume: nearest_existing(update_dir).and_then(|dir| same_volume(bundle, dir)),
+        writable: user_may_write(applications) && user_may_write(bundle),
+    }
+}
+
+/// `path` or its nearest ancestor that exists; `None` when none does.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+fn nearest_existing(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+}
+
+/// Whether, on `system`, this build may install an update itself: macOS
+/// on Apple silicon (ADR-0029). An x86-64 build, under Rosetta too, is
+/// not offered.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+pub(crate) fn update_offered(system: System) -> bool {
+    auto_update(system) && cfg!(target_arch = "aarch64")
+}
+
+/// The update's install place, on a scratch directory of each test's own
+/// under the temporary directory.
+#[cfg(test)]
+mod install_place_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::instance::tests::Scratch;
+
+    #[test]
+    fn the_installed_bundle_lies_in_the_applications_folder() {
+        assert_eq!(Path::new(APPLICATIONS), Path::new("/Applications"));
+        assert_eq!(
+            Path::new(INSTALLED_BUNDLE),
+            Path::new("/Applications/Garim.app")
+        );
+        assert_eq!(
+            Path::new(INSTALLED_BUNDLE).parent(),
+            Some(Path::new(APPLICATIONS))
+        );
+    }
+
+    #[test]
+    fn the_real_layout_is_in_applications() {
+        let exe = Path::new("/Applications/Garim.app/Contents/MacOS/garim-app");
+        assert!(in_applications(exe));
+    }
+
+    #[test]
+    fn look_alikes_other_folders_and_the_bundle_itself_are_not() {
+        for exe in [
+            "/Applications/Garim.app.evil/Contents/MacOS/garim-app",
+            "/Applications/Garim.apps/Contents/MacOS/garim-app",
+            "/Applications/Other.app/Contents/MacOS/garim-app",
+            "/Users/someone/Applications/Garim.app/Contents/MacOS/garim-app",
+            "/Volumes/Garim/Garim.app/Contents/MacOS/garim-app",
+            "/Applications/Garim.app/Contents/garim-app",
+            "Applications/Garim.app/Contents/MacOS/garim-app",
+            "/Applications/Garim.app/Contents/MacOS",
+            "/Applications/Garim.app",
+            "",
+        ] {
+            assert!(!in_applications(Path::new(exe)), "{exe}");
+        }
+    }
+
+    /// A made scratch directory and a file in it.
+    fn dir_and_file(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let scratch = Scratch::new(name);
+        let dir = scratch.dir();
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        fs::write(&file, b"").unwrap();
+        (scratch, dir, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_and_a_file_in_it_are_on_one_volume() {
+        let (_scratch, dir, file) = dir_and_file("same-volume");
+        assert_eq!(same_volume(&dir, &dir), Some(true));
+        assert_eq!(same_volume(&dir, &file), Some(true));
+    }
+
+    /// `/dev` is a file system of its own on macOS and Linux.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_device_directory_is_another_volume() {
+        let (_scratch, dir, _file) = dir_and_file("other-volume");
+        assert_eq!(same_volume(&dir, Path::new("/dev")), Some(false));
+    }
+
+    #[test]
+    fn a_missing_path_has_no_volume_answer() {
+        let (_scratch, dir, _file) = dir_and_file("missing-volume");
+        let missing = dir.join("missing");
+        assert_eq!(same_volume(&dir, &missing), None);
+        assert_eq!(same_volume(&missing, &dir), None);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn no_volume_is_read_off_unix() {
+        let (_scratch, dir, file) = dir_and_file("no-volume");
+        assert_eq!(same_volume(&dir, &file), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_user_may_write_a_scratch_directory() {
+        let (_scratch, dir, _file) = dir_and_file("writable");
+        assert!(user_may_write(&dir));
+    }
+
+    /// Does not hold for root, whom the system lets write anything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_directory_at_mode_0500_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_scratch, dir, _file) = dir_and_file("read-only");
+        let closed = dir.join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = user_may_write(&closed);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!writable);
+    }
+
+    #[test]
+    fn a_missing_path_is_not_writable() {
+        let (_scratch, dir, _file) = dir_and_file("missing-writable");
+        assert!(!user_may_write(&dir.join("missing")));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nothing_is_writable_off_macos() {
+        let (_scratch, dir, _file) = dir_and_file("not-asked");
+        assert!(!user_may_write(&dir));
+    }
+
+    #[test]
+    fn the_nearest_existing_ancestor_stands_for_a_missing_directory() {
+        let (_scratch, dir, file) = dir_and_file("ancestor");
+        let deep = dir.join("cache").join("update");
+        assert_eq!(nearest_existing(&deep), Some(dir.as_path()));
+        assert_eq!(nearest_existing(&dir), Some(dir.as_path()));
+        assert_eq!(nearest_existing(&file), Some(file.as_path()));
+        assert_eq!(nearest_existing(Path::new("")), None);
+    }
+
+    /// A scratch "Applications" folder with a "bundle" directory in it.
+    fn applications_and_bundle(name: &str) -> (Scratch, PathBuf, PathBuf, PathBuf) {
+        let (scratch, dir, file) = dir_and_file(name);
+        let applications = dir.join("Applications");
+        let bundle = applications.join("Garim.app");
+        fs::create_dir_all(&bundle).unwrap();
+        (scratch, applications, bundle, file)
+    }
+
+    /// The update directory and its parent do not exist yet: the scratch
+    /// directory above them stands for them, on the bundle's volume.
+    #[cfg(unix)]
+    #[test]
+    fn the_place_reads_the_nearest_existing_ancestor_of_a_missing_update_dir() {
+        let (_scratch, applications, bundle, file) = applications_and_bundle("place-volume");
+        let update_dir = applications.join("cache").join("update");
+        let place = place_for(&bundle, &applications, &file, &update_dir);
+        assert_eq!(place.same_volume, Some(true));
+    }
+
+    /// Does not hold for root, whom the system lets write anything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_needs_both_the_applications_folder_and_the_bundle() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_scratch, applications, bundle, file) = applications_and_bundle("place-writable");
+        let writable_with = |closed: &Path| {
+            fs::set_permissions(closed, fs::Permissions::from_mode(0o500)).unwrap();
+            let place = place_for(&bundle, &applications, &file, &applications);
+            fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+            place.writable
+        };
+        assert!(place_for(&bundle, &applications, &file, &applications).writable);
+        assert!(!writable_with(&applications), "applications closed");
+        assert!(!writable_with(&bundle), "bundle closed");
+    }
+
+    #[test]
+    fn in_applications_is_read_from_the_executable() {
+        let (_scratch, applications, bundle, file) = applications_and_bundle("place-exe");
+        let installed = Path::new("/Applications/Garim.app/Contents/MacOS/garim-app");
+        let place = |exe: &Path| place_for(&bundle, &applications, exe, &applications);
+        assert!(place(installed).in_applications);
+        assert!(!place(&file).in_applications);
+    }
+
+    #[test]
+    fn a_path_below_a_subdirectory_of_macos_is_not_in_applications() {
+        let exe = Path::new("/Applications/Garim.app/Contents/MacOS/sub/x");
+        assert!(!in_applications(exe));
+    }
+
+    /// The system does not fold this spelling back to `/Applications`.
+    #[test]
+    fn the_data_volume_spelling_is_not_in_applications() {
+        let exe = Path::new("/System/Volumes/Data/Applications/Garim.app/Contents/MacOS/Garim");
+        assert!(!in_applications(exe));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn on_apple_silicon_only_macos_is_offered_the_update() {
+        for (system, on) in [
+            (System::Macos, true),
+            (System::Windows, false),
+            (System::Linux, false),
+        ] {
+            assert_eq!(update_offered(system), on, "{system:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn on_any_other_architecture_no_system_is_offered_the_update() {
+        for system in [System::Macos, System::Windows, System::Linux] {
+            assert!(!update_offered(system), "{system:?}");
+        }
+    }
+}
+
 /// The update directory's three functions, on a scratch directory of each
 /// test's own under the temporary directory.
 #[cfg(test)]
