@@ -196,8 +196,8 @@ const ROWS: &[Row] = &[
         BLOCK,
         Text,
         "chrome::title; settings_view::text; about_view::text; controls::chosen_name; the \
-         icons of chrome's Painted::button, settings_view::about_row and about_view::link_row \
-         (marks, held to the text's 4.5)",
+         icons of chrome's Painted::button, settings_view::about_row and about_view::link_row, \
+         and controls::shape_outline (marks, held to the text's 4.5)",
     ),
     pair(
         "fg-neutral",
@@ -607,7 +607,11 @@ const OWN_TEST: &[(&str, &str)] = &[
 /// Drawn tokens that no threshold applies to. The setup screen's mask
 /// picture (`setup_view::mask`, `bg-brand-solid` on the block) is
 /// decoration too, but its token is placed by other rows, so this list
-/// cannot hold it.
+/// cannot hold it. So is the mask-shape buttons' round edge
+/// (`controls::shape_group`, `stroke-neutral-weak` on the block): each
+/// button is identified by its outline in `fg-neutral`, which meets the
+/// text's 4.5 on the block, and WCAG's Understanding of 1.4.11 asks no 3:1
+/// of a boundary where the control is identified by its icon.
 const DECORATION: &[(&str, &str)] = &[
     (
         "palette-gray-300",

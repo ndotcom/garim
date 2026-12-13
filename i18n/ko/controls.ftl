@@ -13,6 +13,12 @@ controls-style-emoji = 이모지
 controls-style-off = 비활성
 # draft (covering off): not yet confirmed by the maintainer
 controls-off-note = 얼굴을 가리지 않아요
+# draft (mask shape): not yet confirmed by the maintainer
+controls-mask-shape = 마스크 모양
+# draft (mask shape): not yet confirmed by the maintainer
+controls-mask-shape-first = 첫 번째
+# draft (mask shape): not yet confirmed by the maintainer
+controls-mask-shape-second = 두 번째
 controls-mask-colour = 마스크 색
 controls-mosaic-size = 모자이크 크기
 controls-emoji = 이모지

@@ -16,6 +16,12 @@ controls-style-emoji = Emoji
 controls-style-off = Off
 # draft (covering off): not yet confirmed by the maintainer
 controls-off-note = Faces are not covered
+# draft (mask shape): not yet confirmed by the maintainer
+controls-mask-shape = Mask shape
+# draft (mask shape): not yet confirmed by the maintainer
+controls-mask-shape-first = First
+# draft (mask shape): not yet confirmed by the maintainer
+controls-mask-shape-second = Second
 # draft (A4-5): not yet confirmed by the maintainer
 controls-mask-colour = Mask colour
 # draft (A4-5): not yet confirmed by the maintainer

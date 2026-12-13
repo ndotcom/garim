@@ -198,8 +198,9 @@ resizable in height only. From top to bottom:
 - **Three controls** directly under the preview, on the same surface with no
   divider between them:
   - 가리는 방식: 마스크 / 모자이크 / 이모지 / 비활성
-  - 마스크 색: six round swatches, with the selected colour's name
-    at the right end of the label row
+  - 마스크 색: two shape buttons, a 1 px divider, then six round
+    swatches, all of a swatch's 32 px and at the swatches' 16 px gaps;
+    the selected colour's name at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
   The 배경 row came with the background effect (#676; maintainer,
   2026-12-02, on the layout leaving room for it).
@@ -211,7 +212,7 @@ so changing the mode never moves the other controls or resizes the window.
 
 | 가리는 방식 | Middle control |
 | --- | --- |
-| 마스크 | 마스크 색: six swatches, colour name on the right |
+| 마스크 | 마스크 색: two shape buttons, a divider, six swatches; colour name on the right |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six choices, name on the right |
 | 비활성 | no control: one sentence, "얼굴을 가리지 않아요" |
@@ -244,12 +245,44 @@ that stands in for "the last covered frame held still", under every
 style, and of the corner fallback of 모자이크; there is no second place to
 choose it.
 
+THE MASK'S SHAPE (maintainer, 2026-12-13: "UI에서 마스크 선택기능도
+추가해야 하잖아", sketched as "ㅇㅇ|ㅇㅇㅇㅇㅇ": the shape first, the
+colours after). The mask has two shapes, chosen by the two buttons at the
+start of the 마스크 색 row. A shape has NO NAME anywhere a user reads:
+nothing is painted for the chosen shape and no visible string changes
+with it (maintainer, 2026-12-13: "마스크 디자인 명칭 따로 부르지 말고
+첫번째 두번째 그냥 선택되겠금 하자"). Each button shows a small outline
+of its shape, painted by the control (no asset file). Each shape
+button is round, a swatch's size, with the swatch's 1 px
+`stroke-neutral-weak` edge, on both buttons whether chosen or not
+(maintainer, 2026-12-14: "버튼에 동그라미 회색 테두리 넣자"); the edge
+is not a mark of choice and not the focus ring, which is round here as
+a swatch's. The drawing inside identifies the button and stays clear of
+the tick badge; the edge is decoration. For a screen
+reader the two buttons are a group of their own, "마스크 모양" / "Mask
+shape", with the items "첫 번째" / "두 번째" ("First" / "Second"); the
+swatches' group keeps "마스크 색". The cost of no names, stated: a
+screen-reader user learns that there are two shapes and which is chosen,
+not what either looks like; a sighted user gets the tick and the preview,
+no text. The label 마스크 색 stands above a row that begins with the shape
+buttons. The choice is stored (`mask-shape` = `first` | `second`: the
+file's words are ordinals too; a file without the key, or with another
+value, reads as the first, the shape every Garim drew before the choice
+existed; an unknown value gives one warning that names the key and not
+the value). Changing the shape while Garim sends rebuilds the cover as a
+colour change does: no frame goes out bare and none is neutral for it; a
+standing picture ends and a held frame is dropped (ADR-0025's amendment
+"one shape per frame"). The buttons do not wrap focus at the group's
+end and have no tooltip (the window has none). (Strings and outlines
+are drafts; wording to be reviewed by the maintainer.)
+
 The chosen item is marked with a tick and never with a ring, the same way
 everywhere:
 
 - a colour swatch has the tick in its centre (dark on light colours, white
   on 블루 and 블랙);
-- an emoji tile and a background picture have an orange tick badge
+- an emoji tile, a mask-shape button and a background picture have an
+  orange tick badge
   (`bg-brand-solid`, white tick) on the top right corner, with a 2px white
   edge so the badge stays readable on any photograph.
 
@@ -1284,7 +1317,8 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   that came from the keyboard; a click chooses an item without showing
   the ring, and does not take focus away from a control that had it.
   Each item has a name and a selected state; the control has the label
-  as its name; the name shown at the right of the label row is not a
+  as its name (a group with no visible label, the mask's shape buttons,
+  has a name of its own); the name shown at the right of the label row is not a
   separate element (maintainer, 2026-12-02).
 - Text follows display scaling and a high-contrast theme exists (not in
   0.1.0: 0.1.0 has neither). What 0.1.0 has: every control shows a

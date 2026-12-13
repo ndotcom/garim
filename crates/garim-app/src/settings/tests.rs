@@ -87,6 +87,7 @@ fn all_changed() -> UserSettings {
         background_picture: BackgroundPicture::Studio,
         language: LanguageChoice::Ko,
         auto_update: AutoUpdate::Off,
+        mask_shape: MaskKind::ThreePanel,
     }
 }
 
@@ -117,6 +118,7 @@ fn the_defaults_are_the_ones_the_spec_names() {
     assert_eq!(defaults.margin, CoverMargin::Generous);
     assert_eq!(defaults.background, BackgroundEffect::None);
     assert_eq!(defaults.language, LanguageChoice::System);
+    assert_eq!(defaults.mask_shape, MaskKind::Dental);
 }
 
 #[test]
@@ -162,7 +164,7 @@ fn a_stored_whole_face_reads_as_mosaic_with_one_warning() {
         "style = \"whole-face\"\ncolour = \"blue\"\nmosaic = \"coarse\"\n\
          emoji = \"panda\"\nface-lost = \"cover\"\nface-lost-fill = \"image\"\n\
          margin = \"very-generous\"\nbackground = \"blur\"\nbackground-picture = \"studio\"\n\
-         language = \"ko\"\nauto-update = \"off\"\n",
+         language = \"ko\"\nauto-update = \"off\"\nmask-shape = \"second\"\n",
     )
     .unwrap();
     let (settings, warnings) = warnings_during(|| load(&scratch.file()));
@@ -253,7 +255,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
     let scratch = Scratch::new("unparseable");
     fs::write(scratch.file(), "not toml [[").unwrap();
     save(&scratch.file(), &all_changed()).unwrap();
-    assert_eq!(table_of(&scratch.file()).len(), 11);
+    assert_eq!(table_of(&scratch.file()).len(), 12);
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -261,7 +263,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
 /// variant does not compile here until its count is raised, and then
 /// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
 /// in `settings.rs` lists it too, so no variant can load as the default.
-fn variant_counts() -> [(usize, usize); 13] {
+fn variant_counts() -> [(usize, usize); 14] {
     let style = |it: CoverStyle| match it {
         CoverStyle::Mask | CoverStyle::Mosaic | CoverStyle::Emoji => 3,
     };
@@ -316,6 +318,9 @@ fn variant_counts() -> [(usize, usize); 13] {
     let auto_update = |it: AutoUpdate| match it {
         AutoUpdate::On | AutoUpdate::Off => 2,
     };
+    let mask_shape = |it: MaskKind| match it {
+        MaskKind::Dental | MaskKind::ThreePanel => 2,
+    };
     // `FaceLostSetting` is not stored, but `pipeline()` maps `FaceLost` onto
     // it, so a new face-lost variant in the core must be mapped there too.
     let face_lost_setting = |it: FaceLostSetting| match it {
@@ -340,6 +345,7 @@ fn variant_counts() -> [(usize, usize); 13] {
         (language(ALL_LANGUAGES[0]), ALL_LANGUAGES.len()),
         (guide(ALL_GUIDES[0]), ALL_GUIDES.len()),
         (auto_update(ALL_AUTO_UPDATES[0]), ALL_AUTO_UPDATES.len()),
+        (mask_shape(ALL_MASK_SHAPES[0]), ALL_MASK_SHAPES.len()),
         (
             face_lost_setting(FaceLostSetting::StrongBlur),
             ALL_FACE_LOST.len(),
@@ -370,12 +376,14 @@ fn every_type_lists_all_its_variants() {
     assert!(distinct(&ALL_LANGUAGES));
     assert!(distinct(&ALL_GUIDES));
     assert!(distinct(&ALL_AUTO_UPDATES));
+    assert!(distinct(&ALL_MASK_SHAPES));
 }
 
 /// Every combination of every key's values (the styles a file may name),
-/// with the background picture at its default: each key is written and read
-/// on its own, so the nine pictures are not multiplied in;
-/// `every_background_picture_round_trips` takes each of them alone.
+/// with the background picture and the mask shape at their defaults: each
+/// key is written and read on its own, so neither is multiplied in;
+/// `every_background_picture_round_trips` and
+/// `the_mask_shape_round_trips_through_the_file` take each value alone.
 fn every_combination() -> Vec<UserSettings> {
     let mut all = Vec::new();
     for style in OFFERED_STYLES {
@@ -400,6 +408,7 @@ fn every_combination() -> Vec<UserSettings> {
                                                 background_picture: BackgroundPicture::default(),
                                                 language,
                                                 auto_update,
+                                                mask_shape: MaskKind::default(),
                                             });
                                         }
                                     }
@@ -440,6 +449,7 @@ fn every_value_round_trips() {
             background_picture: BackgroundPicture::ALL[step],
             language: ALL_LANGUAGES[step % ALL_LANGUAGES.len()],
             auto_update: ALL_AUTO_UPDATES[step % ALL_AUTO_UPDATES.len()],
+            mask_shape: ALL_MASK_SHAPES[step % ALL_MASK_SHAPES.len()],
         };
         save(&scratch.file(), &settings).unwrap();
         assert_eq!(load(&scratch.file()), settings);
@@ -540,7 +550,15 @@ fn file_names_match_the_module_doc() {
         background_picture,
         ..UserSettings::default()
     });
-    for settings in every_combination().into_iter().chain(each_picture) {
+    let each_shape = ALL_MASK_SHAPES.map(|mask_shape| UserSettings {
+        mask_shape,
+        ..UserSettings::default()
+    });
+    for settings in every_combination()
+        .into_iter()
+        .chain(each_picture)
+        .chain(each_shape)
+    {
         for (key, value) in text_form(&settings) {
             let pair = (key, value.as_str().unwrap().to_owned());
             if !seen.contains(&pair) {
@@ -588,6 +606,8 @@ fn file_names_match_the_module_doc() {
         ("margin", "generous"),
         ("margin", "snug"),
         ("margin", "very-generous"),
+        ("mask-shape", "first"),
+        ("mask-shape", "second"),
         ("mosaic", "coarse"),
         ("mosaic", "fine"),
         ("mosaic", "medium"),
@@ -785,7 +805,7 @@ fn pipeline_settings_follow_the_user_settings() {
             background: BackgroundEffect::Blur,
             // The face-lost cover draws the picture, so it is named.
             picture: Some(BackgroundPicture::Studio.id()),
-            mask_kind: garim_render::MaskKind::Dental,
+            mask_kind: MaskKind::ThreePanel,
         }
     );
     for (face_lost, fill, expected) in [
@@ -954,6 +974,7 @@ fn the_hold_is_on_exactly_under_the_mask_style() {
                                         background_picture: BackgroundPicture::default(),
                                         language,
                                         auto_update: AutoUpdate::On,
+                                        mask_shape: MaskKind::Dental,
                                     };
                                     for picture in [true, false] {
                                         let render = settings.pipeline(picture).render;
@@ -1340,6 +1361,104 @@ fn an_unknown_background_picture_reads_the_first_default_with_one_warning() {
             "{value}: {warnings:?}"
         );
         assert!(!warnings[0].contains("bookshelf"), "{warnings:?}");
+    }
+}
+
+// The mask shape's key (`mask-shape`).
+
+/// The file's words are positions: an installed user's `first` must stay
+/// the shape drawn today, so the pairs are written out here and not taken
+/// from `ALL_MASK_SHAPES`.
+#[test]
+fn the_files_first_is_the_shape_every_installed_garim_draws() {
+    assert_eq!(MaskKind::default(), MaskKind::Dental);
+    assert_eq!(mask_shape_name(MaskKind::Dental), "first");
+    assert_eq!(mask_shape_name(MaskKind::ThreePanel), "second");
+    assert_eq!(ALL_MASK_SHAPES[0], MaskKind::default());
+    let scratch = Scratch::new("mask-shape-positions");
+    for (word, kind) in [
+        ("first", MaskKind::Dental),
+        ("second", MaskKind::ThreePanel),
+    ] {
+        fs::write(scratch.file(), format!("mask-shape = \"{word}\"\n")).unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(settings.mask_shape, kind, "{word}");
+        assert!(warnings.is_empty(), "{word}: {warnings:?}");
+    }
+}
+
+#[test]
+fn the_mask_shape_round_trips_through_the_file() {
+    let scratch = Scratch::new("mask-shape");
+    for (mask_shape, word) in [
+        (MaskKind::Dental, "first"),
+        (MaskKind::ThreePanel, "second"),
+    ] {
+        let settings = UserSettings {
+            mask_shape,
+            ..UserSettings::default()
+        };
+        save(&scratch.file(), &settings).unwrap();
+        assert_eq!(
+            table_of(&scratch.file())["mask-shape"].as_str(),
+            Some(word),
+            "{mask_shape:?}"
+        );
+        let (loaded, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(loaded, settings, "{mask_shape:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+#[test]
+fn an_unknown_mask_shape_reads_the_first_with_one_warning_naming_the_key() {
+    let scratch = Scratch::new("mask-shape-unknown");
+    for value in [
+        "\"secret-shape-5d\"",
+        "\"Dental\"",
+        "3",
+        "\"\"",
+        "\"dental\"",
+        "\"three-panel\"",
+    ] {
+        fs::write(
+            scratch.file(),
+            format!("mask-shape = {value}\nmargin = \"snug\"\n"),
+        )
+        .unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(settings.mask_shape, MaskKind::Dental, "{value}");
+        assert_eq!(settings.margin, CoverMargin::Snug, "{value}");
+        assert_eq!(warnings.len(), 1, "{value}: {warnings:?}");
+        assert!(warnings[0].contains("mask-shape"), "{value}: {warnings:?}");
+        assert!(!warnings[0].contains("secret-shape-5d"), "{warnings:?}");
+    }
+}
+
+#[test]
+fn a_file_without_the_mask_shape_reads_the_first_with_no_warning() {
+    let scratch = Scratch::new("mask-shape-missing");
+    fs::write(scratch.file(), "margin = \"snug\"\n").unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.mask_shape, MaskKind::Dental);
+    assert_eq!(settings.margin, CoverMargin::Snug);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn the_pipeline_gets_the_stored_mask_shape() {
+    for mask_shape in ALL_MASK_SHAPES {
+        for style in OFFERED_STYLES {
+            let settings = UserSettings {
+                style,
+                mask_shape,
+                ..UserSettings::default()
+            };
+            for ready in [None, Some(BackgroundPicture::Sea.id())] {
+                let render = settings.pipeline_with(ready).render;
+                assert_eq!(render.mask_kind, mask_shape, "{style:?} {ready:?}");
+            }
+        }
     }
 }
 
