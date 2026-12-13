@@ -6652,21 +6652,23 @@ fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `line` names `Covering::Off` other than by reading it: a
-/// comparison (`== Covering::Off`, `!= Covering::Off`), `matches!` or a
-/// `match` arm (`Covering::Off =>`). Any other mention gives a field, a
-/// binding or an argument the value. For every crate's product code.
+/// Whether `line` names `Covering::Off` other than by reading it (a
+/// comparison, `== Covering::Off` or `!= Covering::Off`, or a `match` arm,
+/// `Covering::Off =>`), or brings `Covering`'s variants into scope
+/// (`Covering::*`, `Covering::{`), after which a bare `Off` could give the
+/// value unseen. Any other mention gives a field, a binding or an argument
+/// the value. For every crate's product code.
 fn gives_off(line: &str) -> bool {
     let reads = |at: usize| {
         let before = line[..at].trim_end();
         let after = line[at + "Covering::Off".len()..].trim_start();
-        before.ends_with("==")
-            || before.ends_with("!=")
-            || after.starts_with("=>")
-            || line.contains("matches!(")
+        before.ends_with("==") || before.ends_with("!=") || after.starts_with("=>")
     };
-    line.match_indices("Covering::Off")
-        .any(|(at, _)| !reads(at))
+    let variants = line.contains("Covering::*") || line.contains("Covering::{");
+    variants
+        || line
+            .match_indices("Covering::Off")
+            .any(|(at, _)| !reads(at))
 }
 
 /// Whether `line`, product code of `garim-app/src`, could set covering
@@ -6811,6 +6813,25 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
             "garim-app/src/pipeline/mod.rs",
             "pub(crate) use garim_core::{Covering, PolicyOutput};",
         ),
+        // `matches!` on the line does not make `Covering::Off` a read.
+        (
+            "garim-core/src/policy.rs",
+            "let c = matches!(a, B).then_some(Covering::Off);",
+        ),
+        // `Covering`'s variants brought into scope in any crate, after
+        // which a bare `Off` could give the value unseen.
+        (
+            "garim-render/src/frame_cover.rs",
+            "use garim_core::Covering::*;",
+        ),
+        (
+            "garim-vision/src/lib.rs",
+            "use garim_core::Covering::{Off, On};",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "use crate::signal::Covering::{Off};",
+        ),
     ];
     for (path, line) in planted {
         for ending in ["\n", "\r\n"] {
@@ -6900,10 +6921,6 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
         ),
         (
             "garim-core/src/policy.rs",
-            "let off = matches!(input.covering, Covering::Off);",
-        ),
-        (
-            "garim-core/src/policy.rs",
             "Covering::Off => PolicyOutput::NotCovering,",
         ),
         (
@@ -6919,9 +6936,11 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
         ),
     ];
     for (path, line) in allowed {
-        let text = format!("{line}\n");
-        let found = covering_off_violations(path, &text);
-        assert!(found.is_empty(), "{path}: {found:?}");
+        for ending in ["\n", "\r\n"] {
+            let text = format!("{line}{ending}");
+            let found = covering_off_violations(path, &text);
+            assert!(found.is_empty(), "{path}: {found:?}");
+        }
     }
     let crates = [
         "garim-app",
