@@ -252,7 +252,13 @@ start of the 마스크 색 row. A shape has NO NAME anywhere a user reads:
 nothing is painted for the chosen shape and no visible string changes
 with it (maintainer, 2026-12-13: "마스크 디자인 명칭 따로 부르지 말고
 첫번째 두번째 그냥 선택되겠금 하자"). Each button shows a small outline
-of its shape, painted by the control (no asset file). For a screen
+of its shape, painted by the control (no asset file). Each shape
+button is round, a swatch's size, with the swatch's 1 px
+`stroke-neutral-weak` edge, on both buttons whether chosen or not
+(maintainer, 2026-12-14: "버튼에 동그라미 회색 테두리 넣자"); the edge
+is not a mark of choice and not the focus ring, which is round here as
+a swatch's. The drawing inside identifies the button and stays clear of
+the tick badge; the edge is decoration. For a screen
 reader the two buttons are a group of their own, "마스크 모양" / "Mask
 shape", with the items "첫 번째" / "두 번째" ("First" / "Second"); the
 swatches' group keeps "마스크 색". The cost of no names, stated: a
