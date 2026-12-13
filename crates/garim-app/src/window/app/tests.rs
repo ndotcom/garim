@@ -381,7 +381,7 @@ impl ReadingSource {
                 Err(FATAL)
             },
             || -> Result<garim_vision::Segmenter, StageError> { Err(FATAL) },
-            pipeline::MaskReady::dental(),
+            pipeline::MaskReady::new(),
             move |render: garim_render::RenderSettings| {
                 *built.lock().map_err(|_| FATAL)? = render.picture;
                 Ok(Grey)
@@ -888,7 +888,15 @@ fn commands(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Vec<Viewp
 
 #[test]
 fn the_window_installs_the_theme_its_parts_carry() {
-    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+    // The fallback and the forced theme differ (or no theme is forced), so an
+    // `install_theme` that passed one for the other would fail here.
+    let pairs = [
+        (egui::Theme::Light, Some(egui::Theme::Dark)),
+        (egui::Theme::Dark, Some(egui::Theme::Light)),
+        (egui::Theme::Light, None),
+        (egui::Theme::Dark, None),
+    ];
+    for (fallback, forced) in pairs {
         let parts = Parts {
             strings: Strings::for_system(Locale::En, System::Linux),
             system_languages: Vec::new(),
@@ -899,7 +907,9 @@ fn the_window_installs_the_theme_its_parts_carry() {
             user: UserSettings::default(),
             camera: CameraChoice::Automatic,
             save_path: None,
-            fallback_theme: theme,
+            fallback_theme: fallback,
+            forced_theme: forced,
+            start: StartScreen::Main,
             whole_frame_picture: false,
             backgrounds: None,
             has_segmenter: false,
@@ -912,7 +922,9 @@ fn the_window_installs_the_theme_its_parts_carry() {
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
-        assert_eq!(ctx.options(|o| o.fallback_theme), theme);
+        assert_eq!(ctx.options(|o| o.fallback_theme), fallback);
+        let preference = forced.map_or(egui::ThemePreference::System, egui::ThemePreference::from);
+        assert_eq!(ctx.options(|o| o.theme_preference), preference);
     }
 }
 
@@ -13341,6 +13353,26 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
     }
 }
 
+/// `run` opens the window on the parts' start screen once, as its last
+/// step before handing the app to eframe, after every seam is installed.
+/// Read by lines, for either line ending.
+#[test]
+fn run_opens_the_window_on_the_start_screen_last() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        assert!(body.contains("letstart=parts.start;"), "{body}");
+        assert_eq!(body.matches("open_on(").count(), 1, "{body}");
+        assert!(body.ends_with("app.open_on(&cc.egui_ctx,start);"), "{body}");
+        let taken = body.find("app.take_updates(").expect(body);
+        let opened = body.find("app.open_on(").expect(body);
+        assert!(taken < opened, "{body}");
+    }
+}
+
 // The automatic update check's schedule (ADR-0029, section 6).
 
 /// The verdict that permits the automatic check.
@@ -17272,6 +17304,165 @@ fn back_returns_to_the_main_screen() {
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Main);
     assert!(!app.left_main, "the main screen's demand was ended");
+}
+
+// Opening on a named screen (`App::open_on`).
+
+/// What a way to a screen leaves in the app: compared between the user's
+/// own path and [`App::open_on`].
+#[derive(Debug, PartialEq)]
+struct Arrival {
+    screen: Screen,
+    picker_from: PickerFrom,
+    back: Option<Screen>,
+    left_main: bool,
+    entry_value_set: bool,
+}
+
+fn arrival(app: &App) -> Arrival {
+    Arrival {
+        screen: app.screen,
+        picker_from: app.picker_from,
+        back: app.back_target(),
+        left_main: app.left_main,
+        entry_value_set: app.update_at_entry.is_some(),
+    }
+}
+
+/// The listings the keeper has made once its thread finished two turns
+/// begun after this call, so a list asked for before it has been served.
+fn listed(app: &App) -> u64 {
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    app.keeper.view().cameras_listed
+}
+
+/// Passes `app` on the main screen until the window has seen its loop's
+/// start fail (the rig's source always fails) and the list that failure
+/// asks for is made; returns the listings then, so a later count above it
+/// holds only what a way to a screen asked for.
+fn settled_on_main(ctx: &egui::Context, app: &mut App) -> u64 {
+    for _ in 0..50 {
+        pass_of(ctx, app);
+        if app.start_failed_seen {
+            return listed(app);
+        }
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    panic!("the start never failed");
+}
+
+/// A rig for opening on `start`: pictures for the picker, and an update
+/// check that answers, so About's entry value can be set.
+fn rig_for(start: StartScreen) -> App {
+    let mut app = app(System::Macos);
+    if start == StartScreen::Picker {
+        give_pictures(&mut app);
+    }
+    app.updates = ScriptedUpdates::new(UpdateState::Idle).seam();
+    app
+}
+
+/// The user's own way to `start`, from the main screen.
+fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
+    match start {
+        StartScreen::Main => {}
+        StartScreen::Settings => press(ctx, app, "window-settings"),
+        StartScreen::Help => press(ctx, app, "window-help"),
+        StartScreen::Picker => press(ctx, app, LINK_ID),
+        StartScreen::About => {
+            press(ctx, app, "window-settings");
+            // The link sits below the window's first size: a mouse user
+            // scrolls to it first.
+            let name = app.strings.label("settings-about");
+            wheel_until_inside(ctx, app, &name);
+            press(ctx, app, "settings-about");
+        }
+    }
+}
+
+#[test]
+fn open_on_shows_the_named_screen() {
+    for (start, screen, left_main, lists) in [
+        (StartScreen::Settings, Screen::Settings, true, 1),
+        (StartScreen::Help, Screen::Help, true, 0),
+        (StartScreen::Picker, Screen::Picker, false, 0),
+        (StartScreen::About, Screen::About, true, 1),
+    ] {
+        let (walked_ctx, opened_ctx) = (themed(), themed());
+        let mut walked = rig_for(start);
+        let walked_base = settled_on_main(&walked_ctx, &mut walked);
+        walk_to(&walked_ctx, &mut walked, start);
+        let mut opened = rig_for(start);
+        let opened_base = settled_on_main(&opened_ctx, &mut opened);
+        opened.open_on(&opened_ctx, start);
+        // Before the opened app's next drawn pass, which ends a demand. The
+        // user's way to About drew Settings, whose pass already ended it;
+        // the opened app's flag is checked against the table instead, and
+        // both are compared again after the pass.
+        let mut walked_now = arrival(&walked);
+        if start == StartScreen::About {
+            walked_now.left_main = opened.left_main;
+        }
+        assert_eq!(arrival(&opened), walked_now, "{start:?}");
+        assert_eq!(opened.screen, screen, "{start:?}");
+        assert_eq!(opened.left_main, left_main, "{start:?}");
+        assert_eq!(listed(&opened) - opened_base, lists, "{start:?}: opened");
+        assert_eq!(listed(&walked) - walked_base, lists, "{start:?}: walked");
+        let walked_tree = pass_of(&walked_ctx, &mut walked);
+        let opened_tree = pass_of(&opened_ctx, &mut opened);
+        assert_eq!(arrival(&opened), arrival(&walked), "{start:?}: drawn");
+        let focus = (focused_name(&opened_tree), focused_name(&walked_tree));
+        assert_eq!(focus.0, focus.1, "{start:?}");
+    }
+    let ctx = themed();
+    let mut about = rig_for(StartScreen::About);
+    about.open_on(&ctx, StartScreen::About);
+    pass_of(&ctx, &mut about);
+    assert!(
+        about.update_at_entry.is_some(),
+        "About's visit did not begin"
+    );
+}
+
+#[test]
+fn opening_on_main_changes_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let base = settled_on_main(&ctx, &mut app);
+    let held = egui::Id::unique("held");
+    ctx.memory_mut(|memory| memory.request_focus(held));
+    let wish = Some(ReturnWish {
+        to: PickerFrom::Main,
+        ring: true,
+    });
+    app.return_wish = wish;
+    app.open_on(&ctx, StartScreen::Main);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(held));
+    assert_eq!(app.return_wish, wish);
+    assert_eq!(app.screen, Screen::Main);
+    assert!(!app.left_main);
+    assert_eq!(listed(&app), base);
+}
+
+#[test]
+fn back_from_a_picker_opened_at_start_returns_to_main() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    app.open_on(&ctx, StartScreen::Picker);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn back_from_about_opened_at_start_returns_to_settings() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::About);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings);
 }
 
 #[test]

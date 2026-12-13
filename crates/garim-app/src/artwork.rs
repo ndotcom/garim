@@ -18,10 +18,9 @@ use std::fmt;
 use std::num::NonZeroU8;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use garim_core::{CoverStyle, FrameSize, Recovery, Stage, StageError};
+use garim_core::{FrameSize, Recovery, Stage, StageError};
 use garim_render::{
-    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
-    RenderSettings,
+    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, RenderSettings,
 };
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -569,19 +568,21 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 ///
 /// A cover built while the hold's switch is on (`mask_hold` under the
 /// health-mask style, the condition under which the landmark stage runs)
-/// gets the dental mask's shape, whose slots and strip it allocates at
-/// build (about 1.1 MB at 1280x720), never per frame; any other cover gets
+/// gets the shape of its settings' mask kind
+/// ([`FrameCover::with_own_mask`]), whose slots and strip it allocates at
+/// build (about 1.1 MB for the dental shape and about 1.2 MB for the
+/// three-panel one at 1280x720), never per frame; any other cover gets
 /// none, so the other styles pay nothing for it. The loop builds a
 /// new cover whenever the render settings change, so turning the hold on
 /// builds one with the shape. Should the compiled shape fail its own checks
-/// (`MaskShape::dental` is `None`), every `Mask` region is blurred and
+/// (`MaskShape::of` is `None`), every `Mask` region is blurred and
 /// reported; the gate, built from the same statics, then refuses every
-/// face anyway.
+/// face of that kind anyway.
 ///
 /// When `artwork` is an error (what [`load`] returned), or the fit fails
 /// (only for a size whose byte count overflows), every build fails with
 /// that error, so the loop sends the neutral frame. Otherwise a build
-/// fails only as [`FrameCover::new`] and [`FrameCover::with_mask`] do
+/// fails only as [`FrameCover::new`] and [`FrameCover::with_own_mask`] do
 /// (the latter, `Fatal`, only when the mask's buffers' size overflows).
 pub fn cover_factory(
     artwork: Result<BundledArtwork, StageError>,
@@ -594,16 +595,11 @@ pub fn cover_factory(
     move |render| {
         let (covers, backgrounds, own) = made.as_mut().map_err(|error| *error)?;
         let whole_frame = picture_for(render.picture, own, backgrounds, size);
-        let shape = if render.mask_hold && render.style == CoverStyle::Mask {
-            MaskShape::dental()
-        } else {
-            None
-        };
         let covers = CoverArtwork {
             whole_frame,
             ..covers.clone()
         };
-        FrameCover::new(size, render, covers)?.with_mask(shape)
+        FrameCover::new(size, render, covers)?.with_own_mask()
     }
 }
 
@@ -1056,6 +1052,30 @@ mod tests {
         );
     }
 
+    /// The factory's cover draws the mask of its settings' kind: the same
+    /// pose drawn under each kind gives different pixels, each a mask (not
+    /// blurred).
+    #[test]
+    fn cover_factory_draws_the_settings_mask_kind() {
+        let size = FrameSize::new(128, 72).unwrap();
+        let mut make = cover_factory(load(), size);
+        let mut drawn = |mask_kind| {
+            let mut cover = make(RenderSettings {
+                mask_hold: true,
+                mask_kind,
+                ..render(CoverStyle::Mask)
+            })
+            .unwrap();
+            let (policy, blurred, pixels, _) = drawn_with_a_pose(&mut cover);
+            assert_eq!(policy, PolicyOutput::Covered, "{mask_kind:?}");
+            assert!(!blurred, "{mask_kind:?}: the mask was blurred");
+            pixels
+        };
+        let dental = drawn(garim_render::MaskKind::Dental);
+        let three_panel = drawn(garim_render::MaskKind::ThreePanel);
+        assert!(dental != three_panel, "the kind changed nothing drawn");
+    }
+
     /// With the hold off the factory's cover draws a `Mask` region (which
     /// the policy never plans then) as the style's own cover: a fill and
     /// the artwork over the whole region, nothing reported, not neutral.
@@ -1313,6 +1333,7 @@ mod tests {
             mask_hold: false,
             background: BackgroundEffect::None,
             picture: None,
+            mask_kind: garim_render::MaskKind::Dental,
         }
     }
 }

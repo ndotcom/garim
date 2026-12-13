@@ -36,30 +36,57 @@
 //! 흐림 and 이미지 and the strip says what is sent, and the loop's
 //! segmenter fails to build, as the product's does without its file. With
 //! `--model present` the scripted segmenter calls every pixel the person,
-//! so no background shows; 이미지 has no picture here and would draw the
-//! solid colour. Any other
+//! so no background shows. The bundled background pictures are offered:
+//! the main screen's link 이미지 바꾸기 shows with `--background image
+//! --model present`, and Settings has its picture line. A picture picked
+//! is stored for the run and shown as chosen, but the demo's synthetic
+//! preview does not draw it.
+//!
+//! `--screen main | settings | picker | about | help` opens the window on
+//! that screen, entered as the user's own way there enters it: the picker
+//! as from the main screen's link (its Back returns there), About as from
+//! Settings (its Back returns to Settings). `--screen picker` needs
+//! `--background image --model present`, where the main screen draws the
+//! link; a `--screen` other than `main` is refused beside `--setup`, whose
+//! screen stands in place of the main screen and the picker. `--theme
+//! light | dark` draws the window in that theme whatever the system's is;
+//! the tray keeps the system's look. `--face square | generated` chooses
+//! what the detector reports (below). Any other
 //! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
 //!
 //! It opens no camera and loads no model. The frame loop is the pipeline
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
-//! a scripted detector that reports a "face" where a coloured square moves
-//! across a checkerboard, the real cover drawn over it, and the fake
-//! virtual camera. Under `mask` the demo's moving face is shown blurred,
-//! with the note that it is not masked yet: the mask is drawn only on a
-//! real face's points, and the demo's scripted landmarks are not a real
-//! face's. To see the mask, use a build of the app with a camera. A
-//! feeder thread delivers about 30 synthetic frames a
+//! a scripted detector, the real cover drawn over its faces, and the fake
+//! virtual camera. With `--face square` (the default) the detector
+//! reports a "face" where a coloured square moves across a checkerboard;
+//! under `mask` that face is shown blurred, with the note that it is not
+//! masked yet: the mask is drawn only on a real face's points, and the
+//! scripted landmarks are not a real face's. With `--face generated` the
+//! detector and the landmarker report a generated face's points (built
+//! once at start, one set per pixel of the face's centre across the
+//! frame, each kept only where the product's mask gate says it may start
+//! a mask), at the set nearest to the square's centre, under the
+//! product's own gate: under `mask` the real mask is drawn by the pose
+//! fitted to those points and moves with the square, stopping near the
+//! frame's edges where the square runs on. The picture still shows the
+//! square, not a face, so this shows the mask's shape, colour, shading
+//! and movement, not how it sits on a person. About every 36 minutes the
+//! frame counter wraps and the face jumps once; while its new track
+//! settles it is covered for a moment by what the hold falls back to (a
+//! blur, or the picture standing). A feeder thread delivers about 30
+//! synthetic frames a
 //! second to whichever loop the keeper started; the loop stops and starts
 //! with the window as the real one does.
 //!
 //! Not product code: start-up failures end it with `expect` and a message
 //! (the harness itself uses `unwrap`). It sets no environment
 //! variable, so the ONNX Runtime switches of `main` do not matter here: no
-//! runtime is loaded. Where the system reports no theme, the window is
-//! light. It is the real window, so on macOS and Windows a click on an
-//! address in About hands it to the system's browser or mail client.
+//! runtime is loaded. Where the system reports no theme and none is
+//! forced, the window is light. It is the real window, so on macOS and
+//! Windows a click on an address in About hands it to the system's browser
+//! or mail client.
 
 #![expect(
     clippy::unwrap_used,
@@ -76,18 +103,24 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use garim_app::artwork::Backgrounds;
 use garim_app::i18n::{self, LanguageChoice, Strings};
+use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
 use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_app::updater::{FailureKind, UpdateState};
-use garim_app::window::{CameraAccess, DriverSetupSeam, UpdateSeam};
+use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
 use garim_capture::Access;
 use garim_capture::fake::FakeCapture;
-use garim_core::{CaptureErrorKind, CoverStyle, StageError};
+use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, StageError};
 use garim_render::{BackgroundEffect, EmojiChoice};
 use garim_vcam::{DriverSetup, SetupFailure};
-use support::{Feed, FeedSource, SEGMENT_FATAL, SegmentBuild, Setup, moving_face, one, script};
+use garim_vision::hooks::{FaceSpec, plausible_face};
+use support::{
+    Feed, FeedSource, GateStep, LandmarkStep, PointSets, SEGMENT_FATAL, SegmentBuild, Setup,
+    detected, moving_face, one, script,
+};
 
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
@@ -95,7 +128,138 @@ const FRAME: Duration = Duration::from_millis(33);
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
-    [--background none | blur | image] [--model present | missing]";
+    [--background none | blur | image] [--model present | missing] \
+    [--screen main | settings | picker | about | help] [--theme light | dark] \
+    [--face square | generated]";
+
+/// What the detector reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    /// The moving square's box, with the harness's scripted landmarks.
+    Square,
+    /// A generated face's detection and points, following the square.
+    Generated,
+}
+
+/// The generated face's centre takes one position per whole pixel from
+/// here to [`LAST_CENTRE`] of the frame's 128: the face then moves one
+/// pixel a frame with the square, its box inside the frame.
+const FIRST_CENTRE: u32 = 27;
+const LAST_CENTRE: u32 = 101;
+
+/// The generated face at one centre.
+struct Position {
+    /// The centre's x the face was generated at.
+    x: i32,
+    /// Its detection, which the detector reports.
+    track: FaceTrack,
+}
+
+/// Every kept position, and their points for the scripted landmarker in
+/// the same order.
+struct GeneratedFaces {
+    positions: Vec<Position>,
+    points: PointSets,
+}
+
+impl GeneratedFaces {
+    /// The position shown in frame `n`: the one nearest to the centre of
+    /// the moving square, so the face walks with it and stands at the
+    /// ends of the kept range while the square runs on.
+    fn nearest(&self, n: u32) -> usize {
+        let square = moving_face(n);
+        let centre = square.x + i32::try_from(square.width / 2).unwrap_or(0);
+        let distance = |position: &Position| (position.x - centre).abs();
+        let nearest = self
+            .positions
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| distance(p));
+        nearest.map_or(0, |(k, _)| k)
+    }
+}
+
+/// The generated face at every centre from [`FIRST_CENTRE`] to
+/// [`LAST_CENTRE`], at the frame's vertical middle, looking at the camera
+/// with eyes 20 pixels apart; a position is kept only where the generator
+/// gives a face and the product's mask gate says it may keep and start a
+/// mask. Empty when none is kept.
+fn generated_faces() -> GeneratedFaces {
+    let size = support::size();
+    let (mut positions, mut points) = (Vec::new(), Vec::new());
+    for x in FIRST_CENTRE..=LAST_CENTRE {
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [x as f32, (support::HEIGHT / 2) as f32],
+            eye_distance: 20.0,
+        };
+        let Some((set, track)) = plausible_face(spec, size) else {
+            continue;
+        };
+        let readiness =
+            MaskReady::new().readiness(garim_render::MaskKind::Dental, &track, &set, size);
+        if !(readiness.ready && readiness.ready_to_start) {
+            continue;
+        }
+        let x = i32::try_from(x).expect("a centre inside the frame");
+        positions.push(Position { x, track });
+        points.push(set);
+    }
+    GeneratedFaces {
+        positions,
+        points: Arc::new(points),
+    }
+}
+
+/// A loop's setup for the moving square.
+fn square_setup(model: Model) -> Setup {
+    Setup {
+        detect: script(|n| one(moving_face(n))),
+        segmenter_builds: script(move |_| segmenter_build(model)),
+        ..Setup::default()
+    }
+}
+
+/// A loop's setup for the generated face: frame `n` shows
+/// [`GeneratedFaces::nearest`]'s position to the detector and the
+/// landmarker, and the product's gate judges it.
+fn generated_setup(faces: &Arc<GeneratedFaces>, model: Model) -> Setup {
+    let (detect, landmarks) = (Arc::clone(faces), Arc::clone(faces));
+    Setup {
+        detect: script(move |n| detected(&detect.positions[detect.nearest(n)].track)),
+        landmarks: script(move |n| LandmarkStep::Generated(landmarks.nearest(n))),
+        generated: Arc::clone(&faces.points),
+        verdicts: script(|_| [GateStep::Real; 2]),
+        segmenter_builds: script(move |_| segmenter_build(model)),
+        ..Setup::default()
+    }
+}
+
+/// The setup every loop the keeper starts is given for `face`; `None` when
+/// `--face generated` keeps no position, which `main` reports instead of
+/// showing a blur under an option that promises a mask.
+fn loop_setups(face: Face, model: Model) -> Option<Arc<dyn Fn(u64) -> Setup + Send + Sync>> {
+    match face {
+        Face::Square => Some(Arc::new(move |_| square_setup(model))),
+        Face::Generated => {
+            let faces = Arc::new(generated_faces());
+            if faces.positions.is_empty() {
+                return None;
+            }
+            Some(Arc::new(move |_| generated_setup(&faces, model)))
+        }
+    }
+}
+
+/// The bundled background pictures, as the product decodes them; `None`
+/// if they do not decode.
+fn demo_backgrounds() -> Option<Backgrounds> {
+    garim_app::artwork::load()
+        .ok()
+        .map(|artwork| artwork.backgrounds)
+}
 
 /// Whether the window is told the background model is usable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +340,11 @@ struct Options {
     /// without a key.
     update: Option<Answer>,
     model: Model,
+    /// The screen the window opens on.
+    start: StartScreen,
+    /// The theme the window is drawn in; `None` follows the system.
+    theme: Option<egui::Theme>,
+    face: Face,
 }
 
 /// The command line's options, in any order, each at most once; `None`
@@ -183,9 +352,13 @@ struct Options {
 fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
     let (mut background, mut model) = (None, None);
+    let (mut start, mut theme, mut face) = (None, None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
+            "--screen" if start.is_none() => start = Some(start_named(&arguments.next()?)?),
+            "--theme" if theme.is_none() => theme = Some(theme_named(&arguments.next()?)?),
+            "--face" if face.is_none() => face = Some(face_named(&arguments.next()?)?),
             "--update" if update.is_none() => update = Some(answer_named(&arguments.next()?)?),
             "--language" if language.is_none() => {
                 language = Some(match arguments.next()?.as_str() {
@@ -209,7 +382,8 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                     _ => return None,
                 });
             }
-            "--setup" | "--language" | "--update" | "--background" | "--model" => return None,
+            "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
+            | "--theme" | "--face" => return None,
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
@@ -218,15 +392,64 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     // and judged by `starting_settings`, the one judge of it; a second such
     // word was refused in the loop above.
     let user = starting_settings(style.as_deref())?;
+    let (background, model) = (
+        background.unwrap_or_default(),
+        model.unwrap_or(Model::Missing),
+    );
+    let start = start.unwrap_or(StartScreen::Main);
+    // A setup step draws its own screen in place of the main screen and
+    // the picker, so another start screen would be lost under it.
+    if setup.is_some() && start != StartScreen::Main {
+        return None;
+    }
+    // The product reaches the picker only by the main screen's link, which
+    // is drawn for a stored 이미지 with the background model usable.
+    let link_drawn = background == BackgroundEffect::Picture && model == Model::Present;
+    if start == StartScreen::Picker && !link_drawn {
+        return None;
+    }
     Some(Options {
         user: UserSettings {
             language: language.unwrap_or_default(),
-            background: background.unwrap_or_default(),
+            background,
             ..user
         },
         setup,
         update,
-        model: model.unwrap_or(Model::Missing),
+        model,
+        start,
+        theme,
+        face: face.unwrap_or(Face::Square),
+    })
+}
+
+/// The window's start screen for `--screen`'s value.
+fn start_named(name: &str) -> Option<StartScreen> {
+    Some(match name {
+        "main" => StartScreen::Main,
+        "settings" => StartScreen::Settings,
+        "picker" => StartScreen::Picker,
+        "about" => StartScreen::About,
+        "help" => StartScreen::Help,
+        _ => return None,
+    })
+}
+
+/// The forced theme for `--theme`'s value.
+fn theme_named(name: &str) -> Option<egui::Theme> {
+    Some(match name {
+        "light" => egui::Theme::Light,
+        "dark" => egui::Theme::Dark,
+        _ => return None,
+    })
+}
+
+/// What the detector reports for `--face`'s value.
+fn face_named(name: &str) -> Option<Face> {
+    Some(match name {
+        "square" => Face::Square,
+        "generated" => Face::Generated,
+        _ => return None,
     })
 }
 
@@ -337,7 +560,13 @@ fn main() -> ExitCode {
     let (
         updates,
         Options {
-            user, setup, model, ..
+            user,
+            setup,
+            model,
+            start,
+            theme,
+            face,
+            ..
         },
     ) = match parsed {
         Some(parsed) => parsed,
@@ -347,6 +576,13 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "{USAGE}");
             return ExitCode::from(2);
         }
+    };
+    let Some(setups) = loop_setups(face, model) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fake_video: no generated face passes the mask gate; {USAGE}"
+        );
+        return ExitCode::from(2);
     };
     // The logger starts no thread, so the settling below still runs before
     // any thread exists, as ADR-0010 needs on Linux.
@@ -360,11 +596,7 @@ fn main() -> ExitCode {
     };
     let (feeds, received) = mpsc::channel();
     let source = FeedSource {
-        setups: Arc::new(move |_| Setup {
-            detect: script(|n| one(moving_face(n))),
-            segmenter_builds: script(move |_| segmenter_build(model)),
-            ..Setup::default()
-        }),
+        setups,
         feeds,
         started: 0,
     };
@@ -386,10 +618,13 @@ fn main() -> ExitCode {
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,
+        forced_theme: theme,
+        start,
         // The scripted covers (`pipeline/support.rs`) hold no picture.
         whole_frame_picture: false,
-        // No picture can be picked: the scripted covers draw none.
-        backgrounds: None,
+        // Offered so the link, Settings' line and the picker show; a pick
+        // is installed here, which the scripted covers never read.
+        backgrounds: demo_backgrounds(),
         // `--model` decides whether the window offers the background
         // effects or refuses them.
         has_segmenter: has_segmenter(model),
@@ -440,6 +675,17 @@ fn feed(received: &mpsc::Receiver<Feed>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use garim_core::PixelRect;
+
+    /// How many centres the generated face is tried at.
+    const POSITIONS: u32 = LAST_CENTRE - FIRST_CENTRE + 1;
+
+    /// The most the generated face's centre may move between two frames.
+    /// The tracker keeps a track only while consecutive boxes overlap by an
+    /// IoU of 0.3 or more (`garim-vision`'s tracker), and a new track is
+    /// masked only after its warm-up: for a box at least 38 pixels wide, a
+    /// move of 20 keeps the IoU above 0.3.
+    const MOST_STEP: i32 = 20;
 
     fn parsed(arguments: &[&str]) -> Option<Options> {
         parse(arguments.iter().map(|&a| a.to_owned()))
@@ -568,7 +814,15 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 23] = [
+        let refused: [&[&str]; 31] = [
+            &["--screen", "nope"],
+            &["--screen"],
+            &["--screen", "settings", "--screen", "help"],
+            &["--screen=about"],
+            &["--theme", "blue"],
+            &["--theme"],
+            &["--theme", "dark", "--theme", "light"],
+            &["--theme", "system"],
             &["--model", "--background", "blur"],
             &["--background", "green"],
             &["--background"],
@@ -596,6 +850,178 @@ mod tests {
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");
         }
+    }
+
+    /// The arguments under which the picker may be opened at start: where
+    /// the main screen draws the link to it.
+    const PICKER: [&str; 6] = [
+        "--screen",
+        "picker",
+        "--background",
+        "image",
+        "--model",
+        "present",
+    ];
+
+    #[test]
+    fn the_screen_option_names_each_screen_and_defaults_to_main() {
+        assert_eq!(parsed(&[]).unwrap().start, StartScreen::Main);
+        let names = [
+            ("main", StartScreen::Main),
+            ("settings", StartScreen::Settings),
+            ("about", StartScreen::About),
+            ("help", StartScreen::Help),
+        ];
+        for (name, start) in names {
+            let options = parsed(&["emoji", "--screen", name]).unwrap();
+            assert_eq!(options.start, start, "{name}");
+            assert_eq!(options.user.style, CoverStyle::Emoji, "{name}");
+        }
+        assert_eq!(parsed(&PICKER).unwrap().start, StartScreen::Picker);
+    }
+
+    #[test]
+    fn the_picker_is_opened_only_where_the_main_screen_draws_its_link() {
+        let options = parsed(&PICKER).unwrap();
+        assert_eq!(options.user.background, BackgroundEffect::Picture);
+        assert_eq!(options.model, Model::Present);
+        let refused: [&[&str]; 3] = [
+            &["--screen", "picker"],
+            &["--screen", "picker", "--background", "image"],
+            &["--screen", "picker", "--model", "present"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn a_setup_screen_is_refused_beside_another_start_screen() {
+        let setup = parsed(&["--setup", "install", "--screen", "main"]).unwrap();
+        assert_eq!(setup.setup, Some(Screen::Install));
+        assert_eq!(setup.start, StartScreen::Main);
+        for start in ["settings", "about", "help"] {
+            let arguments = ["--setup", "install", "--screen", start];
+            assert_eq!(parsed(&arguments), None, "{start}");
+        }
+        let mut picker = PICKER.to_vec();
+        picker.extend(["--setup", "install"]);
+        assert_eq!(parsed(&picker), None);
+    }
+
+    #[test]
+    fn the_theme_option_forces_a_theme_and_defaults_to_the_systems() {
+        assert_eq!(parsed(&[]).unwrap().theme, None);
+        let names = [("light", egui::Theme::Light), ("dark", egui::Theme::Dark)];
+        for (name, theme) in names {
+            let options = parsed(&["--theme", name, "mosaic"]).unwrap();
+            assert_eq!(options.theme, Some(theme), "{name}");
+            assert_eq!(options.user.style, CoverStyle::Mosaic, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_face_option_names_each_face_and_defaults_to_the_square() {
+        assert_eq!(parsed(&[]).unwrap().face, Face::Square);
+        for (name, face) in [("square", Face::Square), ("generated", Face::Generated)] {
+            assert_eq!(parsed(&["--face", name]).unwrap().face, face, "{name}");
+        }
+        let refused: [&[&str]; 4] = [
+            &["--face", "round"],
+            &["--face"],
+            &["--face", "square", "--face", "generated"],
+            &["--face=generated"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// The centre of a box, in whole pixels.
+    fn centre_x(rect: PixelRect) -> i32 {
+        rect.x + i32::try_from(rect.width / 2).unwrap()
+    }
+
+    #[test]
+    fn the_generated_face_gives_a_ready_setup_at_every_kept_position() {
+        let faces = generated_faces();
+        let kept = faces.positions.len();
+        assert!(kept >= 3, "{kept} positions kept");
+        assert_eq!(faces.points.len(), kept);
+        let mut widest = 0;
+        for pair in faces.positions.windows(2) {
+            widest = widest.max(pair[1].x - pair[0].x);
+        }
+        assert!(widest <= MOST_STEP, "widest gap {widest}");
+        for (position, points) in faces.positions.iter().zip(faces.points.iter()) {
+            let readiness = MaskReady::new().readiness(
+                garim_render::MaskKind::Dental,
+                &position.track,
+                points,
+                support::size(),
+            );
+            let at = position.x;
+            assert!(readiness.ready && readiness.ready_to_start, "x {at}");
+            assert!(position.track.rect().width >= 38, "x {at}");
+        }
+        // Reported by the run that shows the positions.
+        println!("kept {kept} of {POSITIONS} positions; widest gap {widest} px");
+    }
+
+    #[test]
+    fn between_two_frames_the_generated_face_moves_at_most_its_bound() {
+        let faces = generated_faces();
+        let centre = |n| centre_x(faces.positions[faces.nearest(n)].track.rect());
+        // Two whole walks of the square, both reversals among them.
+        for n in 0..2 * 2 * (support::WIDTH - 16) {
+            let step = (centre(n + 1) - centre(n)).abs();
+            assert!(step <= MOST_STEP, "frame {n}: {step} px");
+        }
+    }
+
+    /// The first frame whose generated face stands elsewhere than the
+    /// frame's before it: where the face leaves the clamp at the walk's
+    /// left end.
+    fn first_move(faces: &GeneratedFaces) -> u32 {
+        (1..support::WIDTH)
+            .find(|&n| faces.nearest(n) != faces.nearest(n - 1))
+            .unwrap()
+    }
+
+    /// The demo's generated setup run through the harness under 마스크 (the
+    /// window's settings with the mask's hold on): over 30 frames in which
+    /// the face moves, each is published masked, never blurred instead.
+    #[test]
+    fn a_generated_face_is_published_masked_not_blurred() {
+        let faces = Arc::new(generated_faces());
+        let from = first_move(&faces);
+        let mut harness = Setup {
+            settings: support::mask_hold_settings(),
+            ..generated_setup(&faces, Model::Missing)
+        }
+        .start();
+        // The start-up frame.
+        harness.next();
+        let mut moves = 0;
+        for n in 1..from + 30 {
+            let sent = harness.send(n, 100 * u64::from(n));
+            let status = harness.wait_status(|status| status.sent > u64::from(n));
+            assert_eq!(status.sent, u64::from(n) + 1, "frame {n}: another frame");
+            if n < from {
+                continue;
+            }
+            let track = &faces.positions[faces.nearest(n)].track;
+            assert!(support::masked(&sent, n, track), "frame {n}: {sent:?}");
+            assert!(!status.published_mask_blurred, "frame {n}: blurred");
+            let previous = faces.positions[faces.nearest(n - 1)].track.rect();
+            moves += usize::from(centre_x(track.rect()) != centre_x(previous));
+        }
+        assert!(moves >= 20, "the face moved in {moves} frames");
+    }
+
+    #[test]
+    fn the_demo_offers_the_bundled_pictures() {
+        assert!(demo_backgrounds().is_some());
     }
 
     #[test]
