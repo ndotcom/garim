@@ -1417,8 +1417,8 @@ fn the_dental_mask_is_drawn_opaque_exactly_where_the_trust_test_says() {
     // zero tolerance. At every pixel full coverage equals `opaque_at`, the
     // trust test's rule (all four sub-samples); the raster's coverage
     // equals the point query's at every seventh pixel (the query walks all
-    // 4,624 triangles per sample, too slow for every pixel in a debug
-    // build); and at every 29th pixel `covers` itself, asked with that
+    // 864 triangles per sample, too slow for every pixel in a debug build);
+    // and at every 29th pixel `covers` itself, asked with that
     // pixel as all three points, agrees.
     let (opaque_seen, outside) =
         drawn_opaque_exactly_where_the_trust_test_says(&MaskShape::dental().unwrap());
@@ -1728,7 +1728,7 @@ fn the_tone_index_is_the_table_entry() {
     }
 }
 
-// --- the three-panel mask's pinholes ---
+// --- the masks' pinholes ---
 
 /// sin and cos of 20 and 40 degrees, as `f32` (the nearest values to the
 /// `f64` results), written out so that no trigonometry runs: which pixels
@@ -1883,6 +1883,22 @@ fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
 }
 
 #[test]
+fn the_dental_mask_has_no_pinhole_at_fourteen_poses() {
+    // The three-panel test above on `MaskShape::dental()`: its mesh is one
+    // regular grid with no seam, resampled to kept grid lines.
+    let frame = size(1280, 720);
+    let shape = MaskShape::dental().unwrap();
+    let mut slot = MaskSlot::new(shape.draw());
+    for (k, p) in fourteen_poses().iter().enumerate() {
+        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let open = not_fully_covered(&prepared);
+        let opaque = open.iter().filter(|o| !**o).count();
+        assert!(opaque > 10_000, "pose {k}: {opaque}");
+        assert_eq!(pinholes(prepared.area, &open), 0, "pose {k}");
+    }
+}
+
+#[test]
 fn the_fold_opens_at_one_known_pose() {
     // At `fold_pose` the mask lies in the left half of the frame, cut by its
     // bottom edge. There the fold between the middle and the upper panel
@@ -2015,6 +2031,257 @@ fn the_cords_take_no_pixel_from_the_mask_at_the_close_yaw_40_and_pitches() {
 fn the_cords_take_no_pixel_from_the_mask_at_the_fold_pose() {
     cords_take_no_pixel_from_the_mask(&[fold_pose()], &FOLD_CORD_PIXELS);
 }
+
+// --- the dental mask's cords where they meet the mask ---
+
+/// sin 45 = cos 45 as `f32` (the nearest value to the `f64` result).
+const SIN_45: f32 = 0.707_106_77;
+
+/// The poses of the dental cords' test: `fourteen_poses`, then the face at
+/// 36.5 cm turned 45 and 90 degrees.
+fn dental_cord_poses() -> Vec<FacePose> {
+    let mut poses = fourteen_poses();
+    for turn in [yawed_by((SIN_45, SIN_45)), yawed_by((1.0, 0.0))] {
+        poses.push(pose(turn, [0.0, 0.0, -BENCH_NEAR_CM], 1.0));
+    }
+    poses
+}
+
+/// The dental mesh with `cords` as its cord table, built as
+/// `MaskShape::dental()` builds the shipped one.
+fn dental_with_cords(cords: &'static [[[f32; 3]; CORD_POINTS]]) -> MaskShape {
+    let proxy = HeadProxy::new(
+        crate::dental_mask::HEAD_PROXY_CENTRE,
+        crate::dental_mask::HEAD_PROXY_RADII,
+    )
+    .unwrap();
+    MaskShape::new(crate::dental_mask::asset_with_cords(cords).unwrap(), proxy).unwrap()
+}
+
+/// The dental mesh with the cord table `cords` drawn in White on black at
+/// `p`, 1280x720, as bytes.
+fn dental_drawn_on_black(cords: &'static [[[f32; 3]; CORD_POINTS]], p: &FacePose) -> Vec<u8> {
+    let frame = size(1280, 720);
+    let shape = dental_with_cords(cords);
+    let mut slot = MaskSlot::new(shape.draw());
+    let mut strip = MaskStrip::new(frame).unwrap();
+    let mut out = uniform(frame, [0, 0, 0, 0xFF]);
+    let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+    draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut()).unwrap();
+    bytes(&mut out)
+}
+
+/// The gap between the pixels `cord` names (indices into a frame `width`
+/// wide, none of them covered) and the mask: the smallest Chebyshev
+/// distance from one of them to a pixel whose `coverage` is above 0, minus 1.
+/// Searched ring by ring outward from all of them at once, so a cord that
+/// touches the mask costs one ring; `None` if no pixel is covered or `cord`
+/// is empty.
+fn gap_to_the_mask(coverage: &[u8], width: usize, cord: &[usize]) -> Option<u32> {
+    let height = coverage.len() / width;
+    let covered = |x: usize, y: usize| coverage[y * width + x] > 0;
+    (1..width.max(height)).find_map(|r| {
+        let touches = cord.iter().any(|&i| {
+            let (x, y) = (i % width, i / width);
+            let (x0, x1) = (x.saturating_sub(r), (x + r).min(width - 1));
+            let (y0, y1) = (y.saturating_sub(r), (y + r).min(height - 1));
+            (y0..=y1).any(|yy| {
+                (x0..=x1).any(|xx| (xx.abs_diff(x) == r || yy.abs_diff(y) == r) && covered(xx, yy))
+            })
+        });
+        touches.then(|| u32::try_from(r - 1).unwrap())
+    })
+}
+
+/// What the dental cords' test measures at one pose.
+#[derive(Debug)]
+struct CordFigures {
+    /// The pixels (x, y) the mask's raster covers, fully or partly, that the
+    /// shape with all its cords draws otherwise than the shape with none: a
+    /// cord drawn over the cloth.
+    over_the_cloth: Vec<(usize, usize)>,
+    /// Per cord, the gap where it meets the outline: of the pixels with
+    /// raster coverage 0 that the shape with that cord alone draws otherwise
+    /// than the shape with none, the smallest Chebyshev distance to a pixel
+    /// with coverage above 0, minus 1 (0 when the cord touches the mask);
+    /// `None` when the cord draws no such pixel.
+    gaps: [Option<u32>; 4],
+}
+
+/// The dental shape drawn at `p` with all its cords, with none and with each
+/// cord alone (six draws), compared as [`CordFigures`] says.
+fn dental_cord_figures(p: &FacePose) -> CordFigures {
+    let cords = &crate::dental_mask::CORDS;
+    let tables: [&'static [[[f32; 3]; CORD_POINTS]]; 6] = [
+        &[],
+        cords,
+        &cords[0..1],
+        &cords[1..2],
+        &cords[2..3],
+        &cords[3..4],
+    ];
+    // The six shaded draws run side by side: at the close poses each takes
+    // seconds in a debug build.
+    let (coverage, pictures) = std::thread::scope(|scope| {
+        let draws = tables.map(|table| scope.spawn(move || dental_drawn_on_black(table, p)));
+        let bare = dental_with_cords(&[]);
+        let mut slot = MaskSlot::new(bare.draw());
+        let prepared = prepare_mask(&bare, p, size(1280, 720), &mut slot).unwrap();
+        (
+            raster_coverage(&prepared),
+            draws.map(|draw| draw.join().unwrap()),
+        )
+    });
+    let [none, all, alone @ ..] = &pictures;
+    let differs = |picture: &[u8], i: usize| picture[4 * i..4 * i + 4] != none[4 * i..4 * i + 4];
+    let over_the_cloth = (0..coverage.len())
+        .filter(|&i| coverage[i] > 0 && differs(all, i))
+        .map(|i| (i % 1280, i / 1280))
+        .collect();
+    let gaps = alone.each_ref().map(|picture| {
+        let cord: Vec<usize> = (0..coverage.len())
+            .filter(|&i| coverage[i] == 0 && differs(picture, i))
+            .collect();
+        gap_to_the_mask(&coverage, 1280, &cord)
+    });
+    CordFigures {
+        over_the_cloth,
+        gaps,
+    }
+}
+
+/// Measures `dental_cord_poses` from `first` on, one per entry of `today`,
+/// and asserts that each is no worse than `today`'s (cord pixels over the
+/// cloth, then per cord its gap); a cord no longer drawn where it was fails
+/// too, unless `DENTAL_CORDS_NOW_HIDDEN` lists it with at most
+/// `HIDDEN_CORD_ALLOWANCE` pixels drawn today. A cord now drawn beside the
+/// mask at a pose where today it was hidden (the resampled outline is
+/// slightly smaller, so a little more of a cord shows beside it) passes when
+/// it touches the mask, gap 0; its pixels over the cloth count in the first
+/// figure. Every message carries the figures of all the poses measured.
+fn assert_dental_cords_no_worse(first: usize, today: &[(usize, [Option<u32>; 4])]) {
+    let poses = dental_cord_poses();
+    let measured: Vec<CordFigures> = poses[first..first + today.len()]
+        .iter()
+        .map(dental_cord_figures)
+        .collect();
+    let all: Vec<_> = measured
+        .iter()
+        .map(|m| (m.over_the_cloth.len(), m.gaps))
+        .collect();
+    for (j, (m, (over, gaps))) in measured.iter().zip(today).enumerate() {
+        let k = first + j;
+        assert!(
+            m.over_the_cloth.len() <= *over,
+            "pose {k}: over the cloth at {:?} (today {over}); measured {all:?}",
+            m.over_the_cloth
+        );
+        for (c, (now, was)) in m.gaps.iter().zip(gaps).enumerate() {
+            match (now, was) {
+                (None, None) => {}
+                (Some(now), Some(was)) => assert!(
+                    now <= was,
+                    "pose {k}, cord {c}: gap {now} (today {was}); measured {all:?}"
+                ),
+                (Some(now), None) => assert!(
+                    *now == 0,
+                    "pose {k}, cord {c}: gap {now} (today not drawn); measured {all:?}"
+                ),
+                (None, Some(_)) if hidden_within_allowance(k, c) => {}
+                (None, Some(_)) => {
+                    panic!("pose {k}, cord {c}: {now:?} (today {was:?}); measured {all:?}")
+                }
+            }
+        }
+    }
+}
+
+// The cords the shipped asset no longer draws outside the mask at a pose
+// where the asset of 2,415 vertices drew them, as (pose, cord, the pixels
+// that cord alone drew outside the mask's raster then), measured on
+// 2026-12-13. At pose 5 (36.5 cm, pitch -20) cord 1 (+x upper) drew 2
+// pixels and is now hidden; cord 3 (-x upper) drew 0 then and is hidden
+// now too. The tabs lie 0.15 cm deeper behind the sheet than they did
+// (`TAB_BEHIND` in `tools/maskgen.py`), so a cord is hidden a moment
+// earlier as the head bows.
+const DENTAL_CORDS_NOW_HIDDEN: [(usize, usize, usize); 1] = [(5, 1, 2)];
+/// The most pixels a cord may have drawn outside the mask at a pose for its
+/// vanishing there to pass: the count measured at pose 5.
+const HIDDEN_CORD_ALLOWANCE: usize = 2;
+
+/// Whether cord `cord`, no longer drawn outside the mask at pose `pose`, is
+/// listed in `DENTAL_CORDS_NOW_HIDDEN` with at most `HIDDEN_CORD_ALLOWANCE`
+/// pixels drawn there before; a cord not listed showed an unmeasured count
+/// and fails.
+fn hidden_within_allowance(pose: usize, cord: usize) -> bool {
+    DENTAL_CORDS_NOW_HIDDEN
+        .iter()
+        .any(|&(p, c, pixels)| (p, c) == (pose, cord) && pixels <= HIDDEN_CORD_ALLOWANCE)
+}
+
+// The figures of the dental mesh of 2,415 vertices and 4,624 triangles (the
+// full computed grid, before the resampling), measured on 2026-12-13, per
+// pose of `dental_cord_poses`: the cord pixels over the cloth, then the gap
+// of each cord in the order of `CORDS` (+x lower, +x upper, -x lower, -x
+// upper; `None` where that cord draws no pixel outside the mask's raster).
+const DENTAL_CORDS_TODAY: [(usize, [Option<u32>; 4]); 16] = {
+    const C: Option<u32> = Some(0);
+    const N: Option<u32> = None;
+    [
+        (4, [C, C, C, C]),
+        (4, [C, C, N, N]),
+        (1, [C, C, N, N]),
+        (3, [N, N, C, C]),
+        (4, [N, N, C, C]),
+        (2, [C, C, C, N]),
+        (3, [C, C, C, C]),
+        (0, [N, N, N, C]),
+        (7, [C, C, N, N]),
+        (2, [C, C, N, N]),
+        (1, [N, N, C, C]),
+        (7, [N, N, C, C]),
+        (0, [N, N, N, N]),
+        (0, [N, C, N, C]),
+        (6, [N, N, C, C]),
+        (11, [N, N, C, C]),
+    ]
+};
+
+#[test]
+fn the_dental_cords_meet_the_mask_no_worse_at_the_near_poses() {
+    // `dental_cord_poses` 0 to 6 (36.5 cm).
+    assert_dental_cords_no_worse(0, &DENTAL_CORDS_TODAY[..7]);
+}
+
+// The close poses are split two by two so that each test stays near 10 s
+// alone in a debug build (about 4 s a close pose with its six draws side by
+// side).
+
+#[test]
+fn the_dental_cords_meet_the_mask_no_worse_at_the_close_frontal_and_yaw_minus_40() {
+    // `dental_cord_poses` 7 and 8 (16 cm).
+    assert_dental_cords_no_worse(7, &DENTAL_CORDS_TODAY[7..9]);
+}
+
+#[test]
+fn the_dental_cords_meet_the_mask_no_worse_at_the_close_yaws_minus_20_and_20() {
+    // `dental_cord_poses` 9 and 10 (16 cm).
+    assert_dental_cords_no_worse(9, &DENTAL_CORDS_TODAY[9..11]);
+}
+
+#[test]
+fn the_dental_cords_meet_the_mask_no_worse_at_the_close_yaw_40_and_pitch_minus_20() {
+    // `dental_cord_poses` 11 and 12 (16 cm).
+    assert_dental_cords_no_worse(11, &DENTAL_CORDS_TODAY[11..13]);
+}
+
+#[test]
+fn the_dental_cords_meet_the_mask_no_worse_at_the_close_pitch_20_and_at_45_and_90_degrees() {
+    // `dental_cord_poses` 13 (16 cm, pitch 20), 14 and 15 (36.5 cm, yaw 45
+    // and 90).
+    assert_dental_cords_no_worse(13, &DENTAL_CORDS_TODAY[13..]);
+}
+
 // --- the source and the emulation ---
 
 /// The module's run-time code, comment lines removed, by lines (LF or
