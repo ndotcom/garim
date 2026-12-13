@@ -46,7 +46,9 @@ use objc2_app_kit::{
     NSApplication, NSRunningApplication, NSWindowAnimationBehavior, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceOpenConfiguration,
 };
-use objc2_foundation::{NSDictionary, NSError, NSProcessInfo, NSString, NSThread, NSURL};
+use objc2_foundation::{
+    NSDictionary, NSError, NSFileManager, NSProcessInfo, NSString, NSThread, NSURL,
+};
 
 use super::self_check::{self, CheckError, Signing};
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
@@ -319,6 +321,23 @@ pub(super) fn major_version() -> isize {
     NSProcessInfo::processInfo()
         .operatingSystemVersion()
         .majorVersion
+}
+
+/// Whether the system says the user may write `path`: `NSFileManager`'s
+/// `isWritableFileAtPath:`, which answers for the real user and group ids,
+/// asked inside an autorelease pool (the default manager may be used from
+/// any thread). A path that is not UTF-8 is `false`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+pub(super) fn user_may_write(path: &std::path::Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    autoreleasepool(|_| {
+        NSFileManager::defaultManager().isWritableFileAtPath(&NSString::from_str(text))
+    })
 }
 
 /// The class for each role. Output presents a frame every tick and does

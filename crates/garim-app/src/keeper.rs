@@ -983,6 +983,9 @@ struct State {
     /// it (`copy_readers`); `None` on a source that answers `None`, whose
     /// view asks the loop's signals.
     readers_copy: Option<ReaderCount>,
+    /// The keeper's clock at the turn that wrote `readers_copy`, written
+    /// with it in one critical section (`copy_readers`).
+    readers_copy_at: Option<Instant>,
     /// The keeper's clock at the last turn on which a reader was known to
     /// keep the running loop, or at the return of a start made for a
     /// reader; `None` with no loop and for a loop no reader was known for.
@@ -1725,6 +1728,19 @@ impl Keeper {
         self.shared.lock().cameras.clone()
     }
 
+    /// The keeper's copy of the reader count and the keeper's clock at the
+    /// turn that COPIED it (not when the system measured it; ADR-0029, the
+    /// update's install asks how old the count is). `(Unknown, None)` when
+    /// there is no copy: before the first turn, and on a source that
+    /// answers no count. Never asks the loop's signals. A short lock.
+    pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {
+        let state = self.shared.lock();
+        match (state.readers_copy, state.readers_copy_at) {
+            (Some(count), at) => (count, at),
+            (None, _) => (ReaderCount::Unknown, None),
+        }
+    }
+
     /// What the window needs for one pass. Never waits behind a start, a
     /// stop or a join: the status, the signals and the loop's `reopening`
     /// are read after the lock is released.
@@ -1884,6 +1900,7 @@ impl State {
             last_published: None,
             start_error: None,
             readers_copy: None,
+            readers_copy_at: None,
             reader_last_known: None,
             access: None,
             camera: CameraChoice::Automatic,
@@ -2275,7 +2292,7 @@ fn look_at_running(
     count: Option<ReaderCount>,
 ) -> (bool, Option<Failed>) {
     let Some(running) = turn.current.take() else {
-        copy_readers(shared, count, None, None);
+        copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     };
     let status = running.handle.status();
@@ -2307,7 +2324,7 @@ fn look_at_running(
     {
         // Not a failure: this turn's step starts the stored choice.
         stop(shared, running);
-        copy_readers(shared, count, None, None);
+        copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     }
     *turn.current = Some(running);
@@ -2463,7 +2480,7 @@ fn ended_by_itself(
         None,
         None,
     );
-    copy_readers(shared, count, None, None);
+    copy_readers(shared, count, None, None, look.now);
     failed
 }
 
@@ -2588,6 +2605,7 @@ fn reader_keeps(
         Some(count),
         Some(session),
         wants.then_some(look.now),
+        look.now,
     );
     Some(wants)
 }
@@ -2608,7 +2626,7 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
         None,
         None,
     );
-    copy_readers(shared, Some(count), None, None);
+    copy_readers(shared, Some(count), None, None, look.now);
     failed
 }
 
@@ -2619,11 +2637,13 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
 /// missing" row; a loop that feeds nothing reads as unknown. With
 /// `reader_known_at` (a running loop a reader keeps on this turn), writes
 /// it as the last turn a reader was known, in the same critical section.
+/// `now` is the turn's clock, kept with the copy as the time it was taken.
 fn copy_readers(
     shared: &Shared,
     count: Option<ReaderCount>,
     session: Option<SessionState>,
     reader_known_at: Option<Instant>,
+    now: Instant,
 ) {
     let Some(count) = count else {
         return;
@@ -2635,6 +2655,7 @@ fn copy_readers(
     };
     let mut state = shared.lock();
     state.readers_copy = Some(shown);
+    state.readers_copy_at = Some(now);
     if reader_known_at.is_some() {
         state.reader_last_known = reader_known_at;
     }

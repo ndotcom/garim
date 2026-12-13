@@ -636,12 +636,13 @@ fn a_rename_that_fails_removes_the_part() {
     assert_eq!(fixture.entries(), [NAME]);
 }
 
-/// Nothing in the product calls the download or its seam yet: the library
-/// is built and tested ahead of the update's install, and until that
-/// install calls it, a caller that appears is a change nobody designed.
-/// This test goes when the update's install calls the library.
+/// Nothing in the product calls the download, its seam, or the install's
+/// conditions and reads yet: they are built and tested ahead of the
+/// update's install, and until that install calls them, a caller that
+/// appears is a change nobody designed. This test goes when the update's
+/// install calls them.
 #[test]
-fn nothing_in_the_product_calls_the_download() {
+fn nothing_in_the_product_calls_the_updates_install_parts() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&crate_dir.join("src"), "", &mut files);
@@ -665,11 +666,18 @@ fn the_scan_sees_a_caller() {
          fn through() {{\n    let opened = fetch.open(&uri, left)?;\n}}\n"
     );
     let opens_a_file = "fn read() {\n    let file = options.open(path)?;\n}\n";
+    let place = "fn b() {\n    let place = crate::platform::install_place(&exe, &dir);\n}\n";
+    let taken = "fn c() {\n    let (count, at) = keeper.readers_taken();\n}\n";
+    let defined =
+        "    pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {\n        x\n    }\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
         ("settings.rs", call.to_owned()),
         ("settings.rs", opens_a_file.to_owned()),
+        ("window/app.rs", place.to_owned()),
+        ("window/app.rs", taken.to_owned()),
+        ("keeper.rs", defined.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -693,6 +701,8 @@ fn the_scan_sees_a_caller() {
         callers(&files),
         [
             format!("settings.rs: {caught}"),
+            "window/app.rs: let place = crate::platform::install_place(&exe, &dir);".to_owned(),
+            "window/app.rs: let (count, at) = keeper.readers_taken();".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -719,15 +729,21 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The lines of `files` (path, text) that name the download library, or
-/// under `updater/` call `.open(`, as `path: line`. Skipped: paths with a `tests` component or named
-/// `tests.rs`, the library's own three files, comment lines, and the rest
-/// of a file from a line `#[cfg(test)]` followed by `mod tests {`. In
-/// `updater/mod.rs` the declarations are allowed: the line `mod download;`
-/// and the blocks of `trait GetBody` and `struct Opened` to their closing
-/// `}`.
+/// The lines of `files` (path, text) that name the download library or the
+/// install's conditions and reads, or under `updater/` call `.open(`, as
+/// `path: line`. Skipped: paths with a `tests` component or named
+/// `tests.rs`, the libraries' own four files, comment lines, lines that
+/// only define a name (`calling_lines`), and the rest of a file from a
+/// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
+/// declarations are allowed: the line `mod download;` and the blocks of
+/// `trait GetBody` and `struct Opened` to their closing `}`.
 fn callers(files: &[(String, String)]) -> Vec<String> {
-    const OWN: [&str; 3] = ["updater/download.rs", "updater/fetch.rs", "platform/mod.rs"];
+    const OWN: [&str; 4] = [
+        "updater/download.rs",
+        "updater/fetch.rs",
+        "updater/conditions.rs",
+        "platform/mod.rs",
+    ];
     let mut found = Vec::new();
     for (name, text) in files {
         let in_tests = name
@@ -751,8 +767,13 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 /// allows the declarations of `updater/mod.rs`. In a file of the updater
 /// (`updater`), where a `Fetch` is in reach, a call `.open(` is one too:
 /// a call through the seam need not name any of the library's items.
+/// A line that holds `fn <name>(` for the name it matched defines that
+/// name, and is not a call: the readers this scan guards live in files
+/// it must still read for callers (`keeper.rs`, `platform/macos.rs`), so
+/// those files cannot be skipped whole. A line that also names another of
+/// the names without defining it is still a call.
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 16] = [
         "download::",
         "GetBody",
         "Opened",
@@ -761,6 +782,14 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "check_private_dir",
         "DownloadError",
         "Wanted",
+        "conditions::",
+        "standing(",
+        "install_place",
+        "user_may_write",
+        "same_volume",
+        "in_applications",
+        "update_offered",
+        "readers_taken",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -789,7 +818,11 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
             continue;
         }
         let opens = updater && trimmed.contains(".open(");
-        if opens || NAMES.iter().any(|name| trimmed.contains(name)) {
+        let calls = |name: &&str| {
+            let defines = format!("fn {}(", name.trim_end_matches('('));
+            trimmed.contains(*name) && !trimmed.contains(&defines)
+        };
+        if opens || NAMES.iter().any(calls) {
             found.push(trimmed.to_owned());
         }
     }

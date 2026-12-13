@@ -33,6 +33,11 @@ pub use version::Version;
     not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
+pub(crate) mod conditions;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
 mod download;
 mod fetch;
 mod manifest;
