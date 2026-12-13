@@ -173,11 +173,12 @@ const QUARANTINE: &str = "com.apple.quarantine";
 /// a link itself, never its target), then `-r -s` lists every attribute
 /// name of every item as `<path>: <name>` lines. Both must end by
 /// themselves with status 0, the listing's error output must be empty, and
-/// no line of the listing may name the attribute. Other attributes are
-/// expected (every unpacked item carries `com.apple.provenance`) and are
-/// not this step's to judge. Observed on macOS 26.6.2: neither run walks
-/// into a directory through a link, and the root is listed with its path;
-/// tests pin both. Output is looked at here and dropped.
+/// no line of the listing may name the attribute. Other attributes may be
+/// present (some machines set `com.apple.provenance` on unpacked items,
+/// others set none) and are not this step's to judge. Observed on macOS
+/// 26.6.2: neither run walks into a directory through a link, and a root
+/// that carries an attribute is listed with its path; tests pin both.
+/// Output is looked at here and dropped.
 fn quarantine_removed(app: &Path, tools: &mut dyn RunTool) -> bool {
     let xattr = Path::new(XATTR);
     let flag = OsStr::new;
@@ -305,7 +306,8 @@ mod tests {
         ]
     }
 
-    /// A listing as `xattr -r -s` gives it for a clean unpacked bundle.
+    /// A listing as `xattr -r -s` gives it for a clean unpacked bundle on a
+    /// machine that sets `com.apple.provenance`.
     const PROVENANCE: &[u8] =
         b"/u/new/Garim.app: com.apple.provenance\n/u/new/Garim.app/Contents: com.apple.provenance\n";
 
@@ -568,15 +570,10 @@ mod tests {
             SystemTools.run(Path::new(program), &args).unwrap()
         }
 
-        /// Runs `program` and asserts that it exited 0.
+        /// Runs `program` and asserts that it exited 0. A failure names the
+        /// program only, never what it wrote.
         pub(super) fn tool_ok(program: &str, args: &[&Path]) {
-            let output = tool(program, args);
-            assert_eq!(
-                output.status,
-                Some(0),
-                "{program}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(tool(program, args).status, Some(0), "{program}");
         }
 
         /// Packs the bundle `app` into `zip` as a release is packed.
@@ -612,6 +609,13 @@ mod tests {
             let name = Path::new(QUARANTINE);
             let value = Path::new("0081;00000000;Test;");
             tool_ok(XATTR, &[Path::new("-w"), name, value, path]);
+        }
+
+        /// Writes the attribute `name` on `path` itself, as
+        /// [`write_quarantine`] writes.
+        fn write_attribute(path: &Path, name: &str) {
+            let value = Path::new("1");
+            tool_ok(XATTR, &[Path::new("-w"), Path::new(name), value, path]);
         }
 
         fn clear_quarantine(path: &Path) {
@@ -728,11 +732,30 @@ mod tests {
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
             assert!(carries(&outside));
             assert!(carries(&outside.join("f")));
+            // The two `carries` above prove that neither run walked through
+            // the link. This holds too on a machine where no item carries
+            // any attribute and the listing is empty.
             let listing = String::from_utf8(tools.proof).unwrap();
             let below_link = format!("{}/", link.display());
             assert!(!listing.lines().any(|line| line.starts_with(&below_link)));
-            let root = format!("{}: ", app.display());
-            assert!(listing.lines().any(|line| line.starts_with(&root)));
+        }
+
+        /// When the root carries an attribute, the listing names it with
+        /// the root's path, not as a bare name. The attribute is the
+        /// test's own: whether the system sets any differs by machine.
+        #[test]
+        fn the_listing_names_the_root_with_its_path() {
+            let scratch = Scratch::new("real-root-listed");
+            let root = scratch.dir().join("Garim.app");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("f"), b"f").unwrap();
+            write_attribute(&root, "garim.test");
+            let flags = ["-r", "-s"].map(Path::new);
+            let listing = tool(XATTR, &[flags[0], flags[1], &root]);
+            assert_eq!(listing.status, Some(0));
+            let listing = String::from_utf8(listing.stdout).unwrap();
+            let expected = format!("{}: garim.test", root.display());
+            assert!(listing.lines().any(|line| line == expected));
         }
 
         /// CRC-32 (the zip format's, polynomial 0xEDB88320), bit by bit.
