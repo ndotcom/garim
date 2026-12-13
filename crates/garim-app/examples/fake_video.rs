@@ -198,7 +198,8 @@ fn generated_faces() -> GeneratedFaces {
         let Some((set, track)) = plausible_face(spec, size) else {
             continue;
         };
-        let readiness = MaskReady::dental().readiness(&track, &set, size);
+        let readiness =
+            MaskReady::new().readiness(garim_render::MaskKind::Dental, &track, &set, size);
         if !(readiness.ready && readiness.ready_to_start) {
             continue;
         }
@@ -953,7 +954,12 @@ mod tests {
         }
         assert!(widest <= MOST_STEP, "widest gap {widest}");
         for (position, points) in faces.positions.iter().zip(faces.points.iter()) {
-            let readiness = MaskReady::dental().readiness(&position.track, points, support::size());
+            let readiness = MaskReady::new().readiness(
+                garim_render::MaskKind::Dental,
+                &position.track,
+                points,
+                support::size(),
+            );
             let at = position.x;
             assert!(readiness.ready && readiness.ready_to_start, "x {at}");
             assert!(position.track.rect().width >= 38, "x {at}");

@@ -31,7 +31,7 @@ use garim_core::{
     FaceTrack, Frame, FrameSize, FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint,
     Observed, PersonSignal, PolicyConfig, PolicyInput, Recovery, Stage, StageError, TrackId,
 };
-use garim_render::BackgroundEffect;
+use garim_render::{BackgroundEffect, MaskKind};
 use garim_vision::{FaceTracker, Followed, LandmarkFollower};
 
 use super::handoff::Pair;
@@ -850,6 +850,7 @@ where
                     view: &view,
                     timeout,
                     gate: &self.gate,
+                    kind: settings.render.mask_kind,
                 };
                 plan_under_the_style(&mut self.policy, &mut self.landmarks, ready, &frame, plan)
             }
@@ -1146,14 +1147,17 @@ where
 
 /// What a frame under the style is planned from besides its policy and the
 /// landmark stage: the policy's input (with the tracks), its configuration,
-/// the frame itself, the capture timeout (the gap rule's bound) and the
-/// gate that answers for each face with landmarks.
+/// the frame itself, the capture timeout (the gap rule's bound), the gate
+/// that answers for each face with landmarks, and the mask kind of the
+/// settings the frame is planned under (the gate tests that shape; the
+/// pair carries the same settings, so the output draws that shape).
 struct TrackedFrame<'f, M> {
     input: &'f PolicyInput<'f>,
     config: &'f PolicyConfig,
     view: &'f Frame<'f>,
     timeout: Duration,
     gate: &'f M,
+    kind: MaskKind,
 }
 
 /// Plans a frame under the style whose detector ran: with the landmark
@@ -1274,7 +1278,8 @@ fn landmark_frame<L: Landmarks, M: MaskGate>(
         let results = follower.follow(frame.input.stamp, targets, run, &mut *points);
         landmarker.frame_done();
         results.map(|results| {
-            let (answers, poses) = answers(frame.gate, &listed, ids, &results, points, size);
+            let (answers, poses) =
+                answers(frame.gate, frame.kind, &listed, ids, &results, points, size);
             (answers, poses, results)
         })
     });
@@ -1352,8 +1357,10 @@ fn tracks_for(ids: [Option<TrackId>; 2], tracks: &[FaceTrack]) -> Result<Listed<
 /// slot is `slot_of[i]`. A face the model gave landmarks for is put to the
 /// gate and gets an entry at its slot with the gate's verdict; `NotPresent`
 /// or `None` gets no call and no entry, which the policy draws blurred.
+/// Every call asks under `kind`, the kind of the frame's settings.
 fn answers<M: MaskGate>(
     gate: &M,
+    kind: MaskKind,
     listed: &Listed<'_>,
     ids: [Option<TrackId>; 2],
     results: &[Option<Followed>; 2],
@@ -1373,7 +1380,7 @@ fn answers<M: MaskGate>(
         if let (Some(Some(id)), Some(out), Some(pose)) =
             (ids.get(slot), targets.get_mut(slot), poses.get_mut(slot))
         {
-            let verdict = gate.readiness(track, points, size);
+            let verdict = gate.readiness(kind, track, points, size);
             *out = Some(LandmarkTarget {
                 track: *id,
                 ready: verdict.ready,
@@ -1410,6 +1417,7 @@ mod tests {
         MaskReadiness, MeshPoint, Observation, PixelPoint, PixelRect, PolicyConfig, PolicyOutput,
         Recovery, RegionDraw, Stage, StageError, TrackId,
     };
+    use garim_render::MaskKind;
     use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
     use super::{
@@ -1912,7 +1920,7 @@ mod tests {
     }
 
     impl MaskGate for Verdicts {
-        fn readiness(&self, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
+        fn readiness(&self, _: MaskKind, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
             assert!(!self.panic, "scripted panic in the gate");
             Readiness {
                 ready: false,
@@ -2012,7 +2020,13 @@ mod tests {
     }
 
     impl MaskGate for ByTrack {
-        fn readiness(&self, track: &FaceTrack, points: &Points, _: FrameSize) -> Readiness {
+        fn readiness(
+            &self,
+            _: MaskKind,
+            track: &FaceTrack,
+            points: &Points,
+            _: FrameSize,
+        ) -> Readiness {
             self.calls.borrow_mut().push((track.id(), points[0].x));
             Readiness {
                 ready: true,
@@ -2046,6 +2060,7 @@ mod tests {
         let listed = ([Some(&one), Some(&two)], [0, 1], 2);
         let both = answers(
             &gate,
+            MaskKind::Dental,
             &listed,
             [Some(a), Some(b)],
             &[present; 2],
@@ -2063,6 +2078,7 @@ mod tests {
         let listed = ([Some(&two), None], [1, 0], 1);
         let second = answers(
             &gate,
+            MaskKind::Dental,
             &listed,
             [None, Some(b)],
             &[present, None],
@@ -2077,7 +2093,16 @@ mod tests {
         let points = [points_at(1.0), points_at(2.0)];
         let listed = ([Some(&one), Some(&two)], [0, 1], 2);
         let results = [Some(Followed::NotPresent), present];
-        let one_absent = answers(&gate, &listed, [Some(a), Some(b)], &results, &points, size).0;
+        let one_absent = answers(
+            &gate,
+            MaskKind::Dental,
+            &listed,
+            [Some(a), Some(b)],
+            &results,
+            &points,
+            size,
+        )
+        .0;
         assert_eq!(one_absent.targets, [None, entry(b, false)]);
         assert_eq!(*gate.calls.borrow(), [(b, 2.0)]);
     }
@@ -2086,7 +2111,7 @@ mod tests {
     struct Refuses;
 
     impl MaskGate for Refuses {
-        fn readiness(&self, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
+        fn readiness(&self, _: MaskKind, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
             Readiness {
                 ready: false,
                 ready_to_start: false,
@@ -2127,6 +2152,7 @@ mod tests {
         let present = Some(Followed::Landmarks(CropSource::Detection));
         let (readiness, poses) = answers(
             &ByTrack::default(),
+            MaskKind::Dental,
             &listed,
             [None, Some(TrackId(2))],
             &[present, None],
@@ -2152,6 +2178,7 @@ mod tests {
         let present = Some(Followed::Landmarks(CropSource::Detection));
         let (_, poses) = answers(
             &ByTrack::default(),
+            MaskKind::Dental,
             &listed,
             [None, Some(TrackId(2))],
             &[present, None],
@@ -2169,6 +2196,7 @@ mod tests {
         let present = Some(Followed::Landmarks(CropSource::Detection));
         let (readiness, poses) = answers(
             &Refuses,
+            MaskKind::Dental,
             &listed,
             [Some(TrackId(1)), Some(TrackId(2))],
             &[present; 2],
@@ -2189,6 +2217,7 @@ mod tests {
         let present = Some(Followed::Landmarks(CropSource::Detection));
         let (readiness, poses) = answers(
             &ByTrack::default(),
+            MaskKind::Dental,
             &listed,
             [Some(TrackId(2)), None],
             &[present, None],
@@ -2720,6 +2749,103 @@ mod tests {
         assert!(!landmarks.following.holds);
         let points = landmarks.points.iter().flatten();
         assert!(points.copied().all(|point| point == ZERO_POINT));
+    }
+
+    /// A detector that finds face 1 and, on each run, switches the SHARED
+    /// settings' mask kind to the other one: right after the frame's one
+    /// read of the settings (made before detection), so any later read of
+    /// the kind on the way to the gate sees the other one.
+    struct KindSwitcher {
+        shared: Arc<Shared>,
+        found: Vec<Detection>,
+    }
+
+    impl Detect for KindSwitcher {
+        fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+            let mut settings = lock(&self.shared.settings);
+            settings.render.mask_kind = match settings.render.mask_kind {
+                MaskKind::Dental => MaskKind::ThreePanel,
+                MaskKind::ThreePanel => MaskKind::Dental,
+            };
+            drop(settings);
+            Ok(&self.found)
+        }
+    }
+
+    /// A gate that notes the kind of every call and answers not ready.
+    #[derive(Default)]
+    struct KindsSeen(Arc<std::sync::Mutex<Vec<MaskKind>>>);
+
+    impl MaskGate for KindsSeen {
+        fn readiness(&self, kind: MaskKind, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
+            lock(&self.0).push(kind);
+            Readiness {
+                ready: false,
+                ready_to_start: false,
+            }
+        }
+    }
+
+    /// Every gate call of a frame is made with the kind of the settings the
+    /// frame's pair carries, though the detector switches the shared kind
+    /// during the frame: a path that reads the shared settings again
+    /// anywhere from detection to the gate fails.
+    #[test]
+    fn the_gate_is_asked_with_the_kind_of_the_frames_settings() {
+        let size = FrameSize::new(128, 72).unwrap();
+        let capture = FakeCapture::new();
+        let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+        let mut context = context(size);
+        context.limits.capture_timeout = Duration::from_secs(5);
+        context.frame_wait = Duration::from_secs(5);
+        let mut styled = settings();
+        styled.render.mask_hold = true;
+        styled.render.style = CoverStyle::Mask;
+        *lock(&context.shared.settings) = styled;
+        let shared = Arc::clone(&context.shared);
+        let make_detector = move || {
+            Ok(KindSwitcher {
+                shared: Arc::clone(&shared),
+                found: vec![detection(face(FACE_1))],
+            })
+        };
+        let make_landmarker = || Ok(Marks::default());
+        let seen = KindsSeen::default();
+        let calls = Arc::clone(&seen.0);
+        let mut stages = Stages::new(make_detector, make_landmarker, seen, segment_box());
+        let picture = FakePicture::marker(Layout::Bgra, size);
+        let receiver = receivers.remove(0);
+        let mut frames = Vec::new();
+        std::thread::scope(|scope| {
+            let (context, stages) = (&context, &mut stages);
+            scope.spawn(move || run_stages(context, receiver, stages, CoverPlan::new()));
+            let stop = AtomicBool::new(false);
+            for millis in (0..10).map(|k| k * 100) {
+                let time = CaptureTime::from_duration(Duration::from_millis(millis));
+                camera.deliver(&picture.picture(), time);
+                let pair = context.shared.slot.take(Duration::from_secs(5), &stop);
+                let pair = pair.unwrap();
+                let asked = mem::take(&mut *lock(&calls));
+                frames.push((pair.settings.render.mask_kind, asked));
+                context.shared.slot.shelve(pair.plan);
+            }
+            context.shared.request_stop();
+            drop(camera);
+        });
+        let asked: Vec<_> = frames
+            .iter()
+            .filter(|(_, asked)| !asked.is_empty())
+            .collect();
+        assert!(
+            asked.len() >= 4,
+            "too few frames reached the gate: {frames:?}"
+        );
+        for (kind, calls) in &asked {
+            assert!(calls.iter().all(|call| call == kind), "{frames:?}");
+        }
+        let kinds = asked.iter().map(|(kind, _)| *kind);
+        assert!(kinds.clone().any(|kind| kind == MaskKind::Dental));
+        assert!(kinds.into_iter().any(|kind| kind == MaskKind::ThreePanel));
     }
 
     // The detector given up for good.

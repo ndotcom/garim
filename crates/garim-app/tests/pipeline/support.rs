@@ -36,7 +36,7 @@ use garim_core::{
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
-    FrameCover, MaskShape, MosaicSize, RenderSettings,
+    FrameCover, MaskKind, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
@@ -144,6 +144,7 @@ pub fn render(colour: Bgr) -> RenderSettings {
         mask_hold: false,
         background: BackgroundEffect::None,
         picture: None,
+        mask_kind: garim_render::MaskKind::Dental,
     }
 }
 
@@ -523,6 +524,41 @@ pub struct Probe {
     /// scripted cover was handed: x, y, width and height, 16 bits each
     /// (0: no region; a region is never empty).
     rects: [AtomicU64; 64],
+    /// Per build of the scripted cover's factory (the first 16), the mask
+    /// kind of the render settings it was asked for ([`kind_code`]; 0:
+    /// no such build).
+    built_kinds: [AtomicU8; 16],
+}
+
+/// A mask kind as one byte for [`Probe::built_kinds`] and the stamp of
+/// [`Setup::stamp_kind`]; 0 is none.
+fn kind_code(kind: MaskKind) -> u8 {
+    match kind {
+        MaskKind::Dental => 1,
+        MaskKind::ThreePanel => 2,
+    }
+}
+
+fn kind_of(code: u8) -> Option<MaskKind> {
+    match code {
+        1 => Some(MaskKind::Dental),
+        2 => Some(MaskKind::ThreePanel),
+        _ => None,
+    }
+}
+
+/// The two bytes after the kind's code in the stamp of
+/// [`Setup::stamp_kind`]: no camera pixel and no neutral frame has them.
+const STAMP: [u8; 2] = [0x5A, 0xA5];
+
+/// The mask kind of the cover that drew `sent`, from the stamp a cover
+/// started under [`Setup::stamp_kind`] writes at pixel (1, 0); `None`
+/// without one.
+pub fn stamped_kind(sent: &Sent) -> Option<MaskKind> {
+    match sent.bytes.get(4..8)? {
+        [code, a, b, 0xFF] if [*a, *b] == STAMP => kind_of(*code),
+        _ => None,
+    }
 }
 
 /// A draw choice as one byte for [`Probe::draws`]; 0 is no region.
@@ -591,7 +627,18 @@ impl Probe {
             tracks: std::array::from_fn(|_| AtomicU64::new(0)),
             forgets: AtomicU64::new(0),
             rects: std::array::from_fn(|_| AtomicU64::new(0)),
+            built_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
         })
+    }
+
+    /// The mask kind of each build of the scripted cover's factory, in
+    /// order, failed builds included.
+    pub fn built_kinds(&self) -> Vec<MaskKind> {
+        let codes = self
+            .built_kinds
+            .iter()
+            .map(|code| code.load(Ordering::SeqCst));
+        codes.map_while(kind_of).collect()
     }
 
     /// The rectangle of the first region of frame `n`'s plan a scripted
@@ -838,6 +885,9 @@ pub struct ScriptedCover<C = FrameCover> {
     inner: C,
     script: Script<CoverStep>,
     probe: Arc<Probe>,
+    /// When set, the kind of the settings this cover was built for, which
+    /// it stamps at pixel (1, 0) of every frame it draws ([`stamped_kind`]).
+    stamp: Option<MaskKind>,
 }
 
 impl<C> ScriptedCover<C> {
@@ -849,11 +899,21 @@ impl<C> ScriptedCover<C> {
             inner,
             script: script(|_| CoverStep::Draw),
             probe,
+            stamp: None,
         }
     }
 
     pub fn probe(&self) -> &Arc<Probe> {
         &self.probe
+    }
+
+    /// Writes the stamp of [`ScriptedCover::stamp`] at pixel (1, 0).
+    fn stamp(&self, out: &mut FrameMut<'_>) {
+        if let (Some(kind), Some(row)) = (self.stamp, out.row_mut(0))
+            && let Some(pixel) = row.get_mut(4..8)
+        {
+            pixel.copy_from_slice(&[kind_code(kind), STAMP[0], STAMP[1], 0xFF]);
+        }
     }
 }
 
@@ -871,12 +931,15 @@ impl<C: Cover> Cover for ScriptedCover<C> {
                 return Err(error);
             }
             CoverStep::BlursMask => {
-                self.inner.cover(input, out)?;
+                self.inner.cover(input, out.reborrow())?;
                 input.blurred_instead_of_mask();
+                self.stamp(&mut out);
                 return Ok(());
             }
         }
-        self.inner.cover(input, out)
+        self.inner.cover(input, out.reborrow())?;
+        self.stamp(&mut out);
+        Ok(())
     }
 
     fn forget_mask_poses(&mut self) {
@@ -1038,9 +1101,9 @@ pub enum GateStep {
     Ready,
     /// `ready` alone: a mask already shown stays, none starts.
     Keep,
-    /// The product's gate's answer for the face: `MaskReady::dental()`,
-    /// `garim_vision::mask_ready` and the nose-and-mouth test on the
-    /// shipped mask.
+    /// The product's gate's answer for the face (`MaskReady`) under the
+    /// kind it is asked with: `garim_vision::mask_ready` and the
+    /// nose-and-mouth test on that kind's mask.
     Real,
     Panic,
 }
@@ -1172,7 +1235,7 @@ impl Default for ScriptedGate {
             verdicts: script(|_| [GateStep::NotReady; 2]),
             landmarker: Probe::new(None),
             record: GateRecord::new(),
-            product: MaskReady::dental(),
+            product: MaskReady::new(),
         }
     }
 }
@@ -1180,6 +1243,7 @@ impl Default for ScriptedGate {
 impl MaskGate for ScriptedGate {
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -1192,7 +1256,7 @@ impl MaskGate for ScriptedGate {
             GateStep::Ready => (true, true),
             GateStep::Keep => (true, false),
             GateStep::Real => {
-                let answer = self.product.readiness(track, points, size);
+                let answer = self.product.readiness(kind, track, points, size);
                 (answer.ready, answer.ready_to_start)
             }
             GateStep::Panic => panic!("scripted gate panic"),
@@ -1218,7 +1282,7 @@ pub struct GeneratedFace {
     pub smaller_eye_distance: f32,
     /// `garim_vision::mask_ready`'s verdict.
     pub verdict: Verdict,
-    /// The product's gate's verdict (`MaskReady::dental()`).
+    /// The product's gate's verdict under the dental kind (`MaskReady`).
     pub product_verdict: Verdict,
     /// How far the detector's nose point is moved from where the generator
     /// puts it, in whole pixels, in the detection the loop is handed.
@@ -1299,7 +1363,7 @@ impl GeneratedFace {
         let at = self.eye_distance;
         let verdict = Verdict::of(garim_vision::mask_ready(&track, &points, size()));
         assert_eq!(verdict, self.verdict, "{at} px");
-        let product = MaskReady::dental().readiness(&track, &points, size());
+        let product = MaskReady::new().readiness(MaskKind::Dental, &track, &points, size());
         assert_eq!(Verdict::of(product), self.product_verdict, "{at} px");
         let (detector, landmarks) = eye_distances(&track, &points).expect("eye distances");
         let smaller = detector.min(landmarks);
@@ -1480,6 +1544,10 @@ pub struct Setup {
     /// A whole-frame picture of this colour in the artwork: the picture
     /// background's backdrop, told apart from the cover's colour.
     pub whole_frame: Option<[u8; 4]>,
+    /// The scripted cover stamps the mask kind it was built for at pixel
+    /// (1, 0) of every frame it draws ([`stamped_kind`]); off by default,
+    /// so no other test's pixels change.
+    pub stamp_kind: bool,
 }
 
 impl Default for Setup {
@@ -1496,6 +1564,7 @@ impl Default for Setup {
             segment: script(|_| SegmentStep::Probabilities(1.0)),
             segmenter_builds: script(|_| SegmentBuild::Ok),
             whole_frame: None,
+            stamp_kind: false,
             detector_builds: script(|_| None),
             cover_builds: script(|_| None),
             camera_fails: None,
@@ -1550,7 +1619,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            (self.size, self.whole_frame),
+            (self.size, self.whole_frame, self.stamp_kind),
         );
         let landmarker = self.scripted_landmarker();
         let segmenter = self.scripted_segmenter();
@@ -1581,7 +1650,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            (self.size, self.whole_frame),
+            (self.size, self.whole_frame, self.stamp_kind),
         );
         let landmarker = (Probe::new(self.counter), make_landmarker);
         let segmenter = self.scripted_segmenter();
@@ -1655,7 +1724,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            (self.size, self.whole_frame),
+            (self.size, self.whole_frame, self.stamp_kind),
         );
         let landmarker = self.scripted_landmarker();
         let probe = Probe::new(self.counter);
@@ -1713,7 +1782,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            (self.size, self.whole_frame),
+            (self.size, self.whole_frame, self.stamp_kind),
         );
         let landmarker = self.scripted_landmarker();
         let segmenter = self.scripted_segmenter();
@@ -1874,7 +1943,7 @@ fn scripted_gate(
         verdicts,
         landmarker: Arc::clone(landmarker),
         record: Arc::clone(&record),
-        product: MaskReady::dental(),
+        product: MaskReady::new(),
     };
     (gate, record)
 }
@@ -2082,7 +2151,7 @@ impl Setup {
             &cover,
             Arc::clone(&self.cover),
             Arc::clone(&self.cover_builds),
-            (self.size, self.whole_frame),
+            (self.size, self.whole_frame, self.stamp_kind),
         );
         // The keeper's loops run with the hold off, so this is not built
         // and the gate is not asked.
@@ -2411,11 +2480,14 @@ pub fn segmenter_factory(
     }
 }
 
+/// The scripted cover's factory: records each build's mask kind in the
+/// probe ([`Probe::built_kinds`]) and, with `stamp_kind`, has the cover
+/// stamp that kind on what it draws ([`stamped_kind`]).
 fn cover_factory(
     probe: &Arc<Probe>,
     script: Script<CoverStep>,
     builds: Script<Option<StageError>>,
-    (size, whole_frame): (FrameSize, Option<[u8; 4]>),
+    (size, whole_frame, stamp_kind): (FrameSize, Option<[u8; 4]>, bool),
 ) -> impl FnMut(RenderSettings) -> Result<ScriptedCover, StageError> + Send + 'static {
     let probe = Arc::clone(probe);
     move |render| {
@@ -2424,35 +2496,28 @@ fn cover_factory(
             build = state.builds;
             state.builds += 1;
         });
+        if let Some(slot) = probe.built_kinds.get(build as usize) {
+            slot.store(kind_code(render.mask_kind), Ordering::SeqCst);
+        }
         if let Some(error) = builds(u32::try_from(build).unwrap()) {
             return Err(error);
         }
         probe.change(|state| state.alive += 1);
-        let inner = FrameCover::new(size, render, artwork_for(size, whole_frame))?
-            .with_mask(mask_shape_for(render))?;
+        let inner =
+            FrameCover::new(size, render, artwork_for(size, whole_frame))?.with_own_mask()?;
         Ok(ScriptedCover {
             inner,
             script: Arc::clone(&script),
             probe: Arc::clone(&probe),
+            stamp: stamp_kind.then_some(render.mask_kind),
         })
     }
 }
 
-/// The shape the product's cover factory gives a cover built for
-/// `render`: the dental mask while the hold's switch is on (the hold under
-/// the health-mask style), none otherwise.
-pub fn mask_shape_for(render: RenderSettings) -> Option<MaskShape> {
-    if render.mask_hold && render.style == CoverStyle::Mask {
-        MaskShape::dental()
-    } else {
-        None
-    }
-}
-
 /// The real cover of `size` for `render`, with the harness's artwork and
-/// the shape [`mask_shape_for`] gives, as the product's factory builds it.
+/// its own settings' mask, as the product's factory builds it.
 pub fn real_cover_of(size: FrameSize, render: RenderSettings) -> Result<FrameCover, StageError> {
-    FrameCover::new(size, render, artwork())?.with_mask(mask_shape_for(render))
+    FrameCover::new(size, render, artwork())?.with_own_mask()
 }
 
 impl Harness {

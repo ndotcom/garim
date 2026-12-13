@@ -344,22 +344,20 @@ where
             .ok_or(COVER_FATAL)
     }
 
-    /// The error that keeps the cover for `render` from being drawn, from
-    /// what the last build left (a cover failed with `Fatal` for these
-    /// settings, or a failed build in back-off); `None` while a cover for
-    /// `render` exists or none has failed. Builds nothing.
-    fn standing_error(&self, render: RenderSettings) -> Option<StageError> {
-        if self
-            .cover
-            .as_ref()
-            .is_some_and(|(built, _)| *built == render)
-        {
+    /// The error that keeps a cover from being drawn, from what the last
+    /// builds left, whatever settings they were tried with (a pair is drawn
+    /// under its own mask kind, so they need not be the current ones):
+    /// `None` while a cover is held; else the most recent failure: a failed
+    /// build in back-off (a `Fatal` build clears the back-off, so one that
+    /// stands beside a `Fatal` is the newer), else `COVER_FATAL` when a
+    /// build failed with `Fatal`; else `None`. Builds nothing.
+    fn standing_error(&self) -> Option<StageError> {
+        if self.cover.is_some() {
             return None;
         }
-        if self.fatal == Some(render) {
-            return Some(COVER_FATAL);
-        }
-        self.backoff.map(|(_, error)| error)
+        self.backoff
+            .map(|(_, error)| error)
+            .or(self.fatal.map(|_| COVER_FATAL))
     }
 
     fn build(
@@ -386,7 +384,9 @@ where
             }
             Err(error) => {
                 if error.recovery == Recovery::Fatal {
-                    self.fatal = Some(render);
+                    // The newer failure replaces a back-off's, so the
+                    // standing error is always the most recent one.
+                    (self.fatal, self.backoff) = (Some(render), None);
                 } else {
                     self.backoff = Some((now, error));
                 }
@@ -676,8 +676,7 @@ where
     /// The start's error goes from the status in one update. The cover's
     /// own failure, if it stands, is again what makes the picture neutral.
     fn clear_start_error(&self, context: &Context, failed: StageError) {
-        let render = context.shared.settings().render;
-        let standing = self.covers.standing_error(render);
+        let standing = self.covers.standing_error();
         context.shared.update_status(|status| {
             status.transport_start = None;
             if status.output == Some(failed) {
@@ -811,7 +810,14 @@ where
         let store = &context.shared.background.store;
         let had = effect_on
             && matches!(&pair.frame, Ok(frame) if store.copy_for(frame.stamp(), &mut self.matte));
-        match self.compose_and_send(context, pair, current.render, now, limit, had) {
+        // The kind is the one render field the pair's trust test read, so
+        // the pair is drawn with a cover of its own kind; every other field
+        // is the current style, so a colour click shows on the next frame.
+        let render = RenderSettings {
+            mask_kind: pair.settings.render.mask_kind,
+            ..current.render
+        };
+        match self.compose_and_send(context, pair, render, now, limit, had) {
             Some(Ok((result, seen))) => {
                 // A capture error, a neutral plan (a new generation's first
                 // frames among them) and a frame `compose` refused all come
@@ -1118,8 +1124,8 @@ mod tests {
     use garim_vcam::fake::FakeCamera;
 
     use super::{
-        Counts, Held, LATE, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt,
-        on_timeout, too_old,
+        COVER_FATAL, Counts, Covers, Held, LATE, Output, Timeout, age_limit, gap, may_hold,
+        next_wait, note_attempt, on_timeout, too_old,
     };
     use crate::pipeline::handoff::{Pair, Slot};
     use crate::pipeline::preview::{self, MaskHint, PreviewReader, PreviewTap};
@@ -1151,6 +1157,64 @@ mod tests {
             epoch: 3,
             stood: false,
         }
+    }
+
+    const BUILD_RESTART: StageError = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Restart,
+    };
+
+    /// The error a cover build stands on is found without the settings it
+    /// was tried with: a `Fatal` build for one kind with no cover held is
+    /// `COVER_FATAL`; a back-off that follows it, for another kind, is the
+    /// more recent failure and is what stands; a cover held stands on
+    /// nothing.
+    #[test]
+    fn standing_error_reports_a_back_off_that_follows_a_fatal_build() {
+        let dental = settings().render;
+        let three_panel = RenderSettings {
+            mask_kind: garim_render::MaskKind::ThreePanel,
+            ..dental
+        };
+        let mut answers = [Err(COVER_FATAL), Err(BUILD_RESTART), Ok(())].into_iter();
+        let mut covers = Covers {
+            make_cover: move |_| answers.next().unwrap_or(Ok(())),
+            cover: None,
+            fatal: None,
+            backoff: None,
+        };
+        let wait = ms(100);
+        assert_eq!(covers.standing_error(), None, "nothing failed yet");
+        assert!(covers.cover_for(dental, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(COVER_FATAL));
+        assert!(covers.cover_for(three_panel, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(BUILD_RESTART));
+        assert!(covers.cover_for(three_panel, at(100), wait).is_ok());
+        assert_eq!(covers.standing_error(), None, "a cover is held");
+    }
+
+    /// The other order: a back-off, then a `Fatal` build for another kind
+    /// once the back-off allows a try. The `Fatal` failure is the more
+    /// recent one and is what stands, not the back-off before it.
+    #[test]
+    fn standing_error_reports_a_fatal_build_that_follows_a_back_off() {
+        let dental = settings().render;
+        let three_panel = RenderSettings {
+            mask_kind: garim_render::MaskKind::ThreePanel,
+            ..dental
+        };
+        let mut answers = [Err(BUILD_RESTART), Err(COVER_FATAL)].into_iter();
+        let mut covers = Covers {
+            make_cover: move |_| answers.next().unwrap_or(Ok(())),
+            cover: None,
+            fatal: None,
+            backoff: None,
+        };
+        let wait = ms(100);
+        assert!(covers.cover_for(dental, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(BUILD_RESTART));
+        assert!(covers.cover_for(three_panel, at(100), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(COVER_FATAL));
     }
 
     #[test]
