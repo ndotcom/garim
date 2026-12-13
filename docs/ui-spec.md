@@ -252,7 +252,10 @@ on a light swatch is the same dark in both themes (maintainer,
 
 When 배경 is 이미지, the right end of its label row shows "이미지 바꾸기",
 which opens the background picker (4.4). The first time, the first default
-image is used at once; after that the last choice is reused.
+image is used at once; after that the last choice is reused. The picker
+opened from here returns here with the keyboard focus on that link, by the
+same rule as on Settings (section 7, the picture line: when the ring is
+drawn, and when nothing is focused).
 
 The 배경 row as first built (ADR-0028; entered by the coordinator on
 2026-12-12 from the UI lane's closed design; wording to be reviewed by
@@ -1026,8 +1029,24 @@ strings are drafts for the maintainer's wording pass: 가릴 화면 / 단색 /
   English living-room names do).
 - The link is not offered when the pictures did not load, or while a
   setup step is pending.
-- The picker opened from here returns here, with the keyboard focus on
-  that link and the link brought into view.
+- The picker opened from here returns here, with the link brought into
+  view. Every return from the picker (Escape; Back pressed with Enter or
+  Space; an assistive technology's click on Back; a pointer click on
+  Back) puts the keyboard focus on the link that opened it, in the first
+  pass that draws this screen. The focus ring is drawn unless the return
+  was a pointer click on Back; then the link has the focus (the next Tab
+  goes on from it) with no ring, and the ring appears at the next key
+  press or typed text while the link still has the focus, or once the
+  link loses the focus and gets it again. Where the link is not drawn
+  when the screen comes back (배경 is not 이미지, no background model or
+  no pictures, a setup step pending, the refused-Quit dialog open, the
+  window hidden meanwhile) nothing is focused. Two consequences, stated
+  so that they are not taken for faults: Enter or Space after a pointer
+  return opens the picker again (the focus is real; only its ring is
+  withheld); and on Settings, after a pointer return, the first Escape
+  gives up that unseen focus and the second goes back. (Entered by the
+  coordinator on 2026-12-13 from the UI lane's built and tested
+  behaviour; wording to be reviewed by the maintainer.)
 - Dependent rows appear one pass (about 16 ms) after the choice, not in
   the same pass: the toolkit sizes its scroll area from the frame
   before.
