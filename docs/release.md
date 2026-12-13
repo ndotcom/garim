@@ -263,6 +263,11 @@ first rehearsal.)
 
 ## Before a tag
 
+- No tag is cut between the merge of the automatic update check (the
+  setting 자동 업데이트, on by default) and the merge of the install
+  (ADR-0029's install slice): a release in between would ship a switch
+  named for updating that only checks, against the maintainer's scope
+  for 0.1.0 (ADR-0029, "The maintainer's word", item 2).
 - No tag is cut until the licence of the default background photographs
   that are compiled into the binary has been read at its source: the
   archived Unsplash licence page of 2017-05-02

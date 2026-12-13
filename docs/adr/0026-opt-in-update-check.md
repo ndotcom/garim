@@ -6,6 +6,12 @@ consulted: [research note updater-precedents-2026-12-08 (~/.garim-notes), ADR-00
 informed: [contributors]
 ---
 
+> **Amended by ADR-0029 (2026-12-11) as built on 2026-12-13:** on macOS
+> Garim also checks by itself, about once a day, while the setting
+> 자동 업데이트 is on (on by default). "Never checks by itself" below is
+> true of Windows and Linux, and of macOS with the setting off. Nothing
+> is downloaded or installed until ADR-0029's install is built.
+
 # A manual update check that only tells: one signed file from GitHub Releases, and the releases page opened by the user
 
 ## Context and Problem Statement

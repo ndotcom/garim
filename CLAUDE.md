@@ -41,11 +41,14 @@ open (the preview), and sleeps afterwards.
 2. **No face recognition, ever.** We detect *where* a face is; we never
    compute, store, compare or transmit identity embeddings or biometric
    templates. Do not add such features, dependencies or "nice to have" APIs.
-3. **No network except the opt-in update check.** Frames, crops, landmarks,
+3. **No network except the update check.** Frames, crops, landmarks,
    and logs never leave the machine. Only the updater module may open IP
-   connections (local IPC is allowed in the forms ADR-0010 names),
-   it is off until the user enables it, and release metadata is
-   signature-verified (minisign) before use. Telemetry does not exist.
+   connections (local IPC is allowed in the forms ADR-0010 names). On
+   macOS Garim asks by itself about once a day whether a newer version
+   exists, unless the user turns that off in Settings; on Windows and
+   Linux only when the user presses the button (ADR-0029). It downloads
+   and installs nothing. Release metadata is signature-verified
+   (minisign) before use. Telemetry does not exist.
    One more connection, outside the app: the Windows setup program may
    fetch Microsoft's C++ runtime from Microsoft when it is missing and
    the user presses the button for it (ADR-0010's amendment of

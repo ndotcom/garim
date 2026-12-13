@@ -944,6 +944,7 @@ operating-system notification needs a permission and can be switched off.
 | 언어 | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
+| 자동 업데이트 (macOS only; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS only. Until the install is built it checks and tells only. (Entered by the coordinator on 2026-12-13; wording to be reviewed by the maintainer.) |
 | 가림 정보 | version; opens About (7.1) |
 
 Settings is a list in the same window: one row per setting, grouped in
@@ -1115,8 +1116,10 @@ Opened from the last row of Settings, in the same window. Top to bottom:
    year numbers"), together with the macOS bundle's line. 문제 진단 is
    not in 0.1.0.
 
-- The update check (ADR-0026; Garim never checks by itself, and never
-  downloads or installs). At the end of the 버전 row stands one button,
+- The update check (ADR-0026, ADR-0029; Garim downloads and installs
+  nothing; on macOS it also checks by itself about once a day while the
+  setting 자동 업데이트 is on, see below; on Windows and Linux only a press
+  checks). At the end of the 버전 row stands one button,
   지금 확인 ("Check now"); one press makes one check. Under the row, the
   sentence that is also the button's accessible description: "누르면
   GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해
@@ -1124,7 +1127,25 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   묻는지를 알 수 있어요." ("Pressing this asks GitHub once whether a newer
   version exists. GitHub and the services that vouch for its certificate
   can see this computer's IP address, and the network's name service can
-  see which site is asked.") Under it one result line, announced politely:
+  see which site is asked.") On macOS, while 자동 업데이트 is on and the
+  check of Garim's own signature at start has passed or is still
+  pending, the sentence is instead: "가림은 하루에 한 번쯤 GitHub에 새
+  버전이 있는지 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이
+  컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알
+  수 있어요. 설정에서 끌 수 있어요." ("Garim asks GitHub about once a day
+  whether a newer version exists. GitHub and the services that vouch for
+  its certificate can see this computer's IP address, and the network's
+  name service can see which site is asked. You can turn this off in
+  Settings."). While it is on and that check did not pass (every
+  development build), the first sentence stands and under it one plain
+  line, information and not a warning (no colour, no badge): "이 가림은
+  스스로 확인하지 않아요." ("This copy of Garim does not check by
+  itself."). The check by itself: 30 seconds after Garim starts, then
+  once in each 24 hours; nothing is stored, so every start asks once; a
+  press does not move it; a failed one waits for the next day; turning
+  the setting off stops it at once, and turning it on again adds no
+  check inside a day (ADR-0029). (Entered by the coordinator on
+  2026-12-13; drafts for the maintainer's wording pass.) Under it one result line, announced politely:
   while the check runs "새 버전을 확인하고 있어요…" ("Checking for
   updates…"), the button disabled, no cancel; then "최신 버전이에요"
   ("You have the latest version"), or "새 버전이 나왔어요: <x.y.z>
