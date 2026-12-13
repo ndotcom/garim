@@ -143,16 +143,65 @@ fn remove_left_overs(entries: fs::ReadDir, is_zip_name: fn(&str) -> bool) -> Swe
     }
 }
 
-/// `new`, `old` or `refused`: a real directory with its tree (the standard
-/// library's `remove_dir_all` does not follow links in it), anything else
-/// unlinked itself. Whether it is gone.
+/// `new`, `old` or `refused`: a real directory with its tree
+/// ([`remove_tree`], which follows no link in it), anything else unlinked
+/// itself. Whether it is gone.
 fn remove_left_over_dir(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).is_ok(),
+        Ok(meta) if meta.is_dir() => remove_tree(path),
         Ok(_) => fs::remove_file(path).is_ok(),
         Err(_) => false,
     }
 }
+
+/// Removes the real directory at `path` with its tree, following no link,
+/// and answers whether that removal succeeded. When the first
+/// `remove_dir_all` fails, every real directory of the tree, `path`'s own
+/// included, is given mode 0700 (Unix) and the removal is tried once more:
+/// an unpacked archive keeps the modes it carries, so a crafted one can hold
+/// a directory nobody may list or change, and such a tree would otherwise
+/// stay and block every later unpack and sweep (ADR-0029). The mode is set
+/// only on what `symlink_metadata` calls a directory, never on a link, so
+/// nothing outside the tree changes. Call it only on a path whose place a
+/// caller has checked (`new`, `old` or `refused` in the update directory).
+/// The second pass reopens mode bits only: what an access control list or
+/// a file flag forbids stays forbidden, and the tree is then left (the
+/// sweep counts it stuck; a later unpack finds `new` and refuses). Such a
+/// tree can come only from an archive that passed the release's signature
+/// and hash checks, or from the user's own processes. Best effort: a
+/// failure of the second pass is the answer `false`; never panics, logs
+/// nothing.
+pub(crate) fn remove_tree(path: &Path) -> bool {
+    if fs::remove_dir_all(path).is_ok() {
+        return true;
+    }
+    reopen_tree(path);
+    fs::remove_dir_all(path).is_ok()
+}
+
+/// Gives every real directory of the tree at `root` mode 0700, each before
+/// it is listed, with a stack of its own (no recursion, so no depth can
+/// exhaust the thread's stack). Links and files are left alone: setting a
+/// mode follows a link. Every failure is skipped.
+#[cfg(unix)]
+fn reopen_tree(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir());
+        if !is_dir {
+            continue;
+        }
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(&path) {
+            stack.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+}
+
+/// No mode bars an owner's removal here; nothing to reopen.
+#[cfg(not(unix))]
+fn reopen_tree(_: &Path) {}
 
 /// A zip's name: unlinked when it is not a directory (a signed zip is a
 /// file and nothing of Garim's makes a directory of that name, so such a
@@ -582,18 +631,58 @@ mod tests {
             assert!(kept.is_file());
         }
 
-        /// Does not hold for the superuser, who can empty any directory.
+        /// Gives every directory in `dirs` that still exists mode 0700, so
+        /// that a failed test leaves no scratch directory its drop cannot
+        /// remove.
+        fn reopen(dirs: &[&Path]) {
+            for dir in dirs {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+
         #[test]
-        fn a_left_over_that_cannot_be_removed_is_counted_stuck() {
-            let (_scratch, dir) = update_dir_in("stuck");
-            let closed = dir.join("old").join("closed");
-            fs::create_dir_all(&closed).unwrap();
-            fs::write(closed.join("x"), b"x").unwrap();
-            set_mode(&closed, 0o500);
+        fn a_closed_left_over_is_removed_by_the_second_pass() {
+            let (_scratch, dir) = update_dir_in("closed-left-over");
+            let old = dir.join("old");
+            let read_only = old.join("read-only");
+            let shut = old.join("shut");
+            for closed in [&read_only, &shut] {
+                fs::create_dir_all(closed).unwrap();
+                fs::write(closed.join("x"), b"x").unwrap();
+            }
+            set_mode(&read_only, 0o500);
+            set_mode(&shut, 0o000);
             let result = swept(&dir);
-            set_mode(&closed, 0o700);
-            assert_eq!(result, done(0, 1, 0));
-            assert!(closed.join("x").is_file());
+            reopen(&[&read_only, &shut]);
+            assert_eq!(result, done(1, 0, 0));
+            assert!(names(&dir).is_empty());
+        }
+
+        #[test]
+        fn a_tree_with_closed_directories_is_still_removed() {
+            let (scratch, dir) = update_dir_in("closed-tree");
+            let outside = scratch.dir().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("kept"), b"x").unwrap();
+            set_mode(&outside, 0o750);
+            let root = dir.join("new");
+            let shut = root.join("shut");
+            let read_only = root.join("a").join("read-only");
+            for closed in [&shut, &read_only] {
+                fs::create_dir_all(closed).unwrap();
+                fs::write(closed.join("x"), b"x").unwrap();
+            }
+            symlink(&outside, read_only.join("link")).unwrap();
+            set_mode(&shut, 0o000);
+            set_mode(&read_only, 0o500);
+            set_mode(&root, 0o000);
+            let gone = super::super::remove_tree(&root);
+            reopen(&[&root, &shut, &read_only]);
+            assert!(gone);
+            assert!(fs::symlink_metadata(&root).is_err());
+            assert!(outside.join("kept").is_file());
+            let mode = fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o750);
         }
 
         /// APFS refuses a file name that is not UTF-8, so this runs on the
