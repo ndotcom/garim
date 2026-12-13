@@ -2705,7 +2705,8 @@ mod tests {
     use garim_render::BackgroundEffect;
 
     /// What a [`Records`] cover was offered, per draw: the matte's frame
-    /// sequence and first weight, or `None` for no matte.
+    /// sequence and the marker in its `offset` plane (the tests' mattes have
+    /// no slope), or `None` for no matte.
     type Offered = Arc<std::sync::Mutex<Vec<Option<(u64, u8)>>>>;
 
     /// Draws nothing and records which matte each draw was offered
@@ -2714,9 +2715,13 @@ mod tests {
 
     impl Cover for Records {
         fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
-            let offered = input
-                .matte()
-                .map(|m| (m.stamp().map_or(0, FrameStamp::sequence), m.alpha()[0]));
+            let offered = input.matte().map(|m| {
+                assert!(m.slope().iter().all(|&s| s == 0.0), "a marker matte");
+                (
+                    m.stamp().map_or(0, FrameStamp::sequence),
+                    m.offset()[0] as u8,
+                )
+            });
             lock(&self.0).push(offered);
             Ok(())
         }
@@ -2783,10 +2788,11 @@ mod tests {
             }
         }
 
-        /// Stores a matte of `value` for `stamp`.
+        /// Stores a matte for `stamp` with no slope and `value` in its
+        /// `offset` plane, the marker `Records` reads back.
         fn put(&self, stamp: FrameStamp, value: u8) {
             let mut matte = matte();
-            matte.alpha_mut().fill(value);
+            matte.planes_mut().1.fill(f32::from(value));
             matte.commit(stamp);
             let store = &self.context.shared.background.store;
             assert!(store.put(&matte, store.count()), "premise: stored");
@@ -2828,7 +2834,12 @@ mod tests {
         let second = rig.pair(33, PolicyOutput::Covered);
         output.send_pair(&rig.context, &second);
         assert_eq!(output.matte.stamp(), None);
-        assert!(output.matte.alpha().iter().all(|&a| a == 0));
+        let m = &output.matte;
+        assert!(
+            [m.slope(), m.offset(), m.plain()]
+                .iter()
+                .all(|p| p.iter().all(|&v| v == 0.0))
+        );
         assert!(!rig.status().matte_available);
     }
 
@@ -2858,7 +2869,12 @@ mod tests {
                 assert_eq!(rig.last_offered(), None);
             }
             assert_eq!(output.matte.stamp(), None, "{errors_only}");
-            assert!(output.matte.alpha().iter().all(|&a| a == 0));
+            let m = &output.matte;
+            assert!(
+                [m.slope(), m.offset(), m.plain()]
+                    .iter()
+                    .all(|p| p.iter().all(|&v| v == 0.0))
+            );
         }
     }
 

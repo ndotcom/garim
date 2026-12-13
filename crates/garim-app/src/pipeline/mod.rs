@@ -1427,7 +1427,7 @@ mod tests {
         let mut matte =
             garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
                 .unwrap();
-        matte.alpha_mut().fill(9);
+        matte.planes_mut().1.fill(1.0);
         matte.commit(stamp);
         assert!(link.store.put(&matte, link.store.count()));
         shared.request_stop();

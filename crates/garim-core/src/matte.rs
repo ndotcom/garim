@@ -3,9 +3,10 @@
 //! the bound on how old a matte may be for the frame it is used with.
 //!
 //! Invariants: a matte is usable only once it is stamped, and writing its
-//! weights clears the stamp first, so a half-written matte is never used; it
+//! planes clears the stamp first, so a half-written matte is never used; it
 //! is used for a frame only within [`MATTE_AGE_BOUND`] of the same capture
-//! generation. The weights live in memory only and are never logged, written
+//! generation. The planes are derived from a camera picture (its outline and
+//! its brightness); they live in memory only and are never logged, written
 //! or compared ([`Matte`]'s `Debug` prints its size and stamp, never them).
 
 use std::fmt;
@@ -19,34 +20,47 @@ use crate::frame::FrameStamp;
 /// the person was.
 pub const MATTE_AGE_BOUND: u64 = 1;
 
-/// A person matte: one weight per matte pixel, rows tightly packed, 0 for
-/// background and 255 for the person; and the stamp of the frame it was run
-/// on, if it is complete. Its size is the model's, not the frame's: the
-/// compositor scales it and checks its size where it uses it.
+/// A person matte at the model's resolution, as the two coefficient planes
+/// of a guided filter (ADR-0028): for a picture pixel of grey `y` (0..=1) at
+/// a matte position, the person's weight before the compositor's edge curve
+/// is `slope * y + offset` (0 background, 1 person). `plain` is the weight
+/// with no picture in it (what a flat picture gives), used where the
+/// picture shown is not the camera's. Each plane holds one f32 per matte
+/// pixel, rows tightly packed. Stamped with the frame it was run on, if it
+/// is complete. Its size is the model's, not the frame's: the compositor
+/// scales it and checks its size where it uses it. The planes are derived
+/// from that frame's picture: they are zeroed with the matte and never
+/// logged, written or compared.
 pub struct Matte {
     width: usize,
     height: usize,
     stamp: Option<FrameStamp>,
-    alpha: Box<[u8]>,
+    slope: Box<[f32]>,
+    offset: Box<[f32]>,
+    plain: Box<[f32]>,
 }
 
 impl Matte {
-    /// An empty, unstamped matte of `width` x `height`, all background. The
-    /// only allocation of this type; a holder makes one and reuses it.
+    /// An empty, unstamped matte of `width` x `height`, all background (the
+    /// three planes zero). The only allocations of this type; a holder makes
+    /// one and reuses it.
     ///
-    /// `None` when a side is zero or the number of weights cannot be
-    /// addressed (`width * height` overflows or exceeds `isize::MAX`). A
-    /// size the system cannot allocate aborts, as every allocation does.
+    /// `None` when a side is zero or a plane's length in bytes cannot be
+    /// addressed (`width * height * 4` overflows or exceeds `isize::MAX`).
+    /// A size the system cannot allocate aborts, as every allocation does.
     pub fn new(width: usize, height: usize) -> Option<Matte> {
         let len = width.checked_mul(height)?;
-        if len == 0 || len > isize::MAX as usize {
+        if len == 0 || len.checked_mul(size_of::<f32>())? > isize::MAX as usize {
             return None;
         }
+        let zero = || vec![0.0; len].into_boxed_slice();
         Some(Matte {
             width,
             height,
             stamp: None,
-            alpha: vec![0; len].into_boxed_slice(),
+            slope: zero(),
+            offset: zero(),
+            plain: zero(),
         })
     }
 
@@ -66,45 +80,65 @@ impl Matte {
         self.stamp
     }
 
-    /// The weights, `width * height` of them, row by row. They mean nothing
-    /// while the matte is unstamped (being written, or left half-written);
-    /// a cover gets a matte only through `CoverInput::matte`, which hands
-    /// out only stamped mattes within the bound.
-    pub fn alpha(&self) -> &[u8] {
-        &self.alpha
+    /// The slope plane, `width * height` values row by row: how much the
+    /// picture's grey moves the weight. Like the other planes it means
+    /// nothing while the matte is unstamped (being written, or left
+    /// half-written); a cover gets a matte only through
+    /// `CoverInput::matte`, which hands out only stamped mattes within the
+    /// bound.
+    pub fn slope(&self) -> &[f32] {
+        &self.slope
     }
 
-    /// The weights to write. Clears the stamp first, so the matte is not
-    /// usable until [`Matte::commit`] stamps it after the write: a write
-    /// that stops half-way (an error, a panic) leaves no usable matte.
-    pub fn alpha_mut(&mut self) -> &mut [u8] {
+    /// The offset plane, `width * height` values row by row: the weight at
+    /// a grey of 0.
+    pub fn offset(&self) -> &[f32] {
+        &self.offset
+    }
+
+    /// The plain plane, `width * height` values row by row: the weight with
+    /// no picture in it, for a person drawn from another picture than the
+    /// camera's.
+    pub fn plain(&self) -> &[f32] {
+        &self.plain
+    }
+
+    /// The three planes to write, as (slope, offset, plain). Clears the
+    /// stamp first, so the matte is not usable until [`Matte::commit`]
+    /// stamps it after the write: a write that stops half-way (an error, a
+    /// panic, a refusal) leaves no usable matte.
+    pub fn planes_mut(&mut self) -> (&mut [f32], &mut [f32], &mut [f32]) {
         self.stamp = None;
-        &mut self.alpha
+        (&mut self.slope, &mut self.offset, &mut self.plain)
     }
 
-    /// Stamps the matte as run on the frame of `stamp`, after its weights
+    /// Stamps the matte as run on the frame of `stamp`, after its planes
     /// were written.
     pub fn commit(&mut self, stamp: FrameStamp) {
         self.stamp = Some(stamp);
     }
 
-    /// Copies `other`'s weights and stamp into this matte, allocating
+    /// Copies `other`'s three planes and stamp into this matte, allocating
     /// nothing. False, and this matte cleared, when the sizes differ.
     pub fn copy_from(&mut self, other: &Matte) -> bool {
         if (self.width, self.height) != (other.width, other.height) {
             self.clear();
             return false;
         }
-        self.alpha.copy_from_slice(&other.alpha);
+        self.slope.copy_from_slice(&other.slope);
+        self.offset.copy_from_slice(&other.offset);
+        self.plain.copy_from_slice(&other.plain);
         self.stamp = other.stamp;
         true
     }
 
-    /// Unstamps the matte and sets every weight to background, so nothing of
-    /// an earlier picture's outline stays in it.
+    /// Unstamps the matte and fills the three planes with zero (all
+    /// background), so nothing of an earlier picture stays in it.
     pub fn clear(&mut self) {
         self.stamp = None;
-        self.alpha.fill(0);
+        self.slope.fill(0.0);
+        self.offset.fill(0.0);
+        self.plain.fill(0.0);
     }
 
     /// Whether this matte may be used for the frame of `frame`: it is
@@ -122,7 +156,7 @@ impl Matte {
     }
 }
 
-/// Prints the size and the stamp, never a weight.
+/// Prints the size and the stamp, never a plane.
 impl fmt::Debug for Matte {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Matte")
@@ -151,11 +185,20 @@ mod tests {
             .stamp()
     }
 
+    /// A matte of 4 x 3 whose three planes hold different values (slope
+    /// 0.25, offset 0.5, plain 0.75), stamped as run on that frame.
     fn matte_of(generation: u64, sequence: u64) -> Matte {
         let mut matte = Matte::new(4, 3).unwrap();
-        matte.alpha_mut().fill(200);
+        let (slope, offset, plain) = matte.planes_mut();
+        slope.fill(0.25);
+        offset.fill(0.5);
+        plain.fill(0.75);
         matte.commit(stamp(generation, sequence));
         matte
+    }
+
+    fn all(plane: &[f32], value: f32) -> bool {
+        plane.iter().all(|&v| v == value)
     }
 
     #[test]
@@ -164,10 +207,16 @@ mod tests {
         assert!(Matte::new(5, 0).is_none());
         assert!(Matte::new(usize::MAX, 2).is_none());
         assert!(Matte::new(1, isize::MAX as usize + 1).is_none());
+    }
+
+    #[test]
+    fn a_new_matte_has_three_zero_planes_and_no_stamp() {
         let matte = Matte::new(256, 144).unwrap();
         assert_eq!((matte.width(), matte.height()), (256, 144));
-        assert_eq!(matte.alpha().len(), 256 * 144);
-        assert!(matte.alpha().iter().all(|&a| a == 0));
+        for plane in [matte.slope(), matte.offset(), matte.plain()] {
+            assert_eq!(plane.len(), 256 * 144);
+            assert!(all(plane, 0.0));
+        }
         assert_eq!(matte.stamp(), None);
     }
 
@@ -223,41 +272,54 @@ mod tests {
         let mut cleared = matte_of(1, 7);
         cleared.clear();
         assert_eq!(cleared.stamp(), None);
-        assert!(cleared.alpha().iter().all(|&a| a == 0));
         assert!(!cleared.usable_for(stamp(1, 7)));
     }
 
     #[test]
-    fn writing_alpha_clears_the_stamp() {
+    fn clear_zeroes_the_three_planes() {
         let mut matte = matte_of(1, 7);
-        matte.alpha_mut()[0] = 9;
+        matte.clear();
+        assert_eq!(matte.stamp(), None);
+        assert!(all(matte.slope(), 0.0));
+        assert!(all(matte.offset(), 0.0));
+        assert!(all(matte.plain(), 0.0));
+    }
+
+    #[test]
+    fn planes_mut_clears_the_stamp() {
+        let mut matte = matte_of(1, 7);
+        matte.planes_mut().2[0] = 0.125;
         assert_eq!(matte.stamp(), None);
         assert!(!matte.usable_for(stamp(1, 7)));
         matte.commit(stamp(1, 8));
         assert_eq!(matte.stamp(), Some(stamp(1, 8)));
-        assert_eq!(matte.alpha()[..2], [9, 200]);
+        assert_eq!(matte.plain()[..2], [0.125, 0.75]);
+        assert_eq!(matte.slope()[0], 0.25);
+        assert_eq!(matte.offset()[0], 0.5);
     }
 
     #[test]
-    fn copy_from_copies_weights_and_stamp_of_the_same_size_only() {
+    fn copy_from_copies_the_three_planes_and_the_stamp_and_refuses_another_size() {
         let source = matte_of(1, 7);
         let mut copy = Matte::new(4, 3).unwrap();
         assert!(copy.copy_from(&source));
-        assert_eq!(
-            (copy.stamp(), copy.alpha()),
-            (source.stamp(), source.alpha())
-        );
+        assert_eq!(copy.stamp(), source.stamp());
+        assert!(all(copy.slope(), 0.25));
+        assert!(all(copy.offset(), 0.5));
+        assert!(all(copy.plain(), 0.75));
         let mut other = Matte::new(3, 4).unwrap();
+        other.planes_mut().1.fill(0.5);
         other.commit(stamp(1, 7));
         assert!(!other.copy_from(&source));
         assert_eq!(other.stamp(), None);
+        assert!(all(other.offset(), 0.0), "a refused copy clears the matte");
     }
 
     #[test]
     fn debug_prints_no_weight() {
         let text = format!("{:?}", matte_of(1, 7));
         assert!(text.contains("width: 4") && text.contains("stamp: Some"));
-        assert!(!text.contains("200"), "{text}");
+        assert!(!text.contains("0.25") && !text.contains("0.75"), "{text}");
     }
 
     proptest! {

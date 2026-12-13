@@ -323,32 +323,35 @@ impl MaskBench {
 
 /// A synthetic person matte of the model's size (256 x 144), unstamped:
 /// an ellipse about (128, 84) with radii 56 and 72 (it runs off the
-/// bottom), 255 inside, 0 outside, ramped over about a seventh of its
-/// radius. No outline of a person.
+/// bottom), weight 1 inside, 0 outside, ramped over about a seventh of its
+/// radius. No slope: the weight is the offset and the plain plane, so the
+/// picture does not move its edge. No outline of a person.
 pub fn soft_edge_matte() -> Matte {
     let mut matte = flat_matte(0);
-    let rows = matte
-        .alpha_mut()
-        .as_chunks_mut::<256>()
-        .0
-        .iter_mut()
-        .enumerate();
+    let (_, offset, plain) = matte.planes_mut();
+    let rows = offset.as_chunks_mut::<256>().0.iter_mut().enumerate();
     for (y, row) in rows {
         for (x, weight) in row.iter_mut().enumerate() {
             let dx = (x as f64 - 128.0) / 56.0;
             let dy = (y as f64 - 84.0) / 72.0;
             let inside = (1.0 - (dx * dx + dy * dy).sqrt()) * 7.0;
-            *weight = (inside.clamp(0.0, 1.0) * 255.0).round() as u8;
+            *weight = inside.clamp(0.0, 1.0) as f32;
         }
     }
+    plain.copy_from_slice(offset);
     matte
 }
 
-/// A matte of the model's size with every weight `value`, unstamped.
+/// A matte of the model's size with every weight `value` 255ths, as the
+/// offset and the plain plane with no slope, unstamped. The compositor's
+/// edge curve maps it back to `value` in 255ths before its curve
+/// (`round(value / 255 * 255) = value`).
 pub fn flat_matte(value: u8) -> Matte {
     let Some(mut matte) = Matte::new(256, 144) else {
         unreachable!("a fixed nonzero size");
     };
-    matte.alpha_mut().fill(value);
+    let (_, offset, plain) = matte.planes_mut();
+    offset.fill(f32::from(value) / 255.0);
+    plain.fill(f32::from(value) / 255.0);
     matte
 }

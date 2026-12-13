@@ -426,6 +426,24 @@ pub fn solid_picture(n: u32, value: u8) -> FakePicture {
     })
 }
 
+/// Frame `n` at the default size with a vertical grey edge: every pixel
+/// left of column `edge` 230 in its three colour bytes, from it on 140,
+/// except the top-left one, which keeps the frame number (so the scripts
+/// read it as [`picture`]'s).
+pub fn edge_picture(n: u32, edge: u32) -> FakePicture {
+    FakePicture::from_fn(Layout::Bgra, size(), move |_, row, column| {
+        let (x, channel) = (column as u32 / 4, column % 4);
+        if (x, row as u32) == (0, 0) {
+            return camera_pixel(n, 0, 0)[channel];
+        }
+        match (channel, x < edge) {
+            (3, _) => 0xFF,
+            (_, true) => 230,
+            (_, false) => 140,
+        }
+    })
+}
+
 /// Whether `sent` is the neutral frame, every pixel of it.
 pub fn is_neutral(sent: &Sent) -> bool {
     sent.policy == garim_core::PolicyOutput::Neutral
@@ -2342,6 +2360,10 @@ fn landmarker_factory(
 pub enum SegmentStep {
     /// Answer with every probability this value.
     Probabilities(f32),
+    /// Answer with a step: probability 1 at the model columns before this
+    /// one, 0 from it on, so the matte has a slope where the picture has
+    /// an edge near the step.
+    Stepped(usize),
     Fail(StageError),
     Panic,
     /// Wait until released (one of the probe's holds), then answer 1.0.
@@ -2401,6 +2423,11 @@ impl Segment for ScriptedSegmenter {
         self.probe.enter(n);
         match (self.script)(n) {
             SegmentStep::Probabilities(p) => probabilities.fill(p),
+            SegmentStep::Stepped(column) => {
+                for (i, p) in probabilities.iter_mut().enumerate() {
+                    *p = f32::from(u8::from(i % garim_vision::SEGMENT_WIDTH < column));
+                }
+            }
             SegmentStep::Fail(error) => return Err(error),
             SegmentStep::Panic => panic!("scripted segmenter panic on frame {n}"),
             SegmentStep::Hold => {

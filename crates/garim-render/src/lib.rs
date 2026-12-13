@@ -19,6 +19,7 @@ mod blur;
 mod composite;
 mod dental_mask;
 mod frame_cover;
+mod guided;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod hooks;
@@ -35,6 +36,7 @@ mod whole_frame;
 pub use artwork::{Artwork, CoverArtwork};
 pub use composite::{MATTE_HEIGHT, MATTE_WIDTH};
 pub use frame_cover::FrameCover;
+pub use guided::{GuideScratch, coefficients};
 pub use mask_geometry::{MaskShape, MaskTestPoints};
 pub use settings::{
     BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MaskKind, MosaicSize, RenderSettings,

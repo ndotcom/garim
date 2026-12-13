@@ -3659,7 +3659,7 @@ mod tests {
 
     fn matte_for(stamp: FrameStamp) -> Matte {
         let mut matte = empty_matte();
-        matte.alpha_mut().fill(200);
+        matte.planes_mut().1.fill(1.0);
         matte.commit(stamp);
         matte
     }
@@ -3707,7 +3707,9 @@ mod tests {
         p.off();
         assert!(!p.link.store.copy_for(n, &mut out));
         assert_eq!(out.stamp(), None);
-        assert!(out.alpha().iter().all(|&a| a == 0));
+        assert!(out.slope().iter().all(|&s| s == 0.0));
+        assert!(out.offset().iter().all(|&o| o == 0.0));
+        assert!(out.plain().iter().all(|&p| p == 0.0));
     }
 
     /// A frame that is both a new capture generation and the switch-off
