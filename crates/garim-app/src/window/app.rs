@@ -1838,13 +1838,9 @@ impl App {
         // end of a pass), and the tray's Quit opens it in this pass's
         // `logic`, so the app's own state decides.
         let free = self.refusal.is_none();
-        // Before the paint, so the link gains the focus in this very pass;
-        // from the stored effect, which the link's node is made from.
-        let link = controls::background_link();
-        let background = self.saved.user.background;
-        let drawn = controls::link_drawn(background, self.has_segmenter, can_pick) && free;
-        self.grant_return(ui.ctx(), PickerFrom::Main, link, drawn);
-        let ring = self.ring_withheld != Some(link);
+        // Before the paint, so the link gains the focus in this very pass.
+        self.grant_main_return(ui.ctx(), can_pick, free);
+        let ring = self.ring_withheld != Some(controls::background_link());
         let choices = (&self.saved.user, &mut self.pictures);
         let flags = (self.has_segmenter, can_pick, ring);
         let (bar, main, output) = paint(ui, self.system, &self.strings, shown, choices, flags);
@@ -2626,6 +2622,15 @@ impl App {
             ctx.memory_mut(|memory| memory.request_focus(id));
             self.ring_withheld = (!wish.ring).then_some(id);
         }
+    }
+
+    /// [`App::grant_return`] for the main screen's link, drawn as the
+    /// controls draw it from the stored effect (what the link's node is
+    /// made from) with `can_pick`, and only when `free` (no dialog open).
+    fn grant_main_return(&mut self, ctx: &egui::Context, can_pick: bool, free: bool) {
+        let background = self.saved.user.background;
+        let drawn = controls::link_drawn(background, self.has_segmenter, can_pick) && free;
+        self.grant_return(ctx, PickerFrom::Main, controls::background_link(), drawn);
     }
 
     /// Shows a withheld ring again once its link has lost the focus or

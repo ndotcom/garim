@@ -18049,24 +18049,34 @@ fn returning_from_the_picker_focuses_the_main_link() {
     }
 }
 
-#[test]
-fn a_return_by_the_pointer_shows_no_ring_and_any_other_return_does() {
+/// Every kind of return to the picker's origin (Settings when `settings`)
+/// on every system: the link has the focus, with the ring unless the
+/// return was made with the pointer, and keeps both in the pass after.
+fn assert_ring_only_without_the_pointer(settings: bool) {
     for system in SYSTEMS {
-        for settings in [false, true] {
-            for how in RETURNS {
-                let case = format!("{system:?} {settings} {how:?}");
-                let (ctx, mut app) = picker_on(system, settings);
-                return_by(&ctx, &mut app, how);
-                let tree = pass_of(&ctx, &mut app);
-                let (focused, ring) = link_focus_and_ring(&tree, &app);
-                assert!(focused, "{case}");
-                assert_eq!(ring, how != Return::PointerBack, "{case}");
-                // And in the passes after, while nothing is pressed.
-                let tree = pass_of(&ctx, &mut app);
-                assert_eq!(link_focus_and_ring(&tree, &app), (true, ring), "{case}");
-            }
+        for how in RETURNS {
+            let case = format!("{system:?} {settings} {how:?}");
+            let (ctx, mut app) = picker_on(system, settings);
+            return_by(&ctx, &mut app, how);
+            let tree = pass_of(&ctx, &mut app);
+            let (focused, ring) = link_focus_and_ring(&tree, &app);
+            assert!(focused, "{case}");
+            assert_eq!(ring, how != Return::PointerBack, "{case}");
+            // And in the passes after, while nothing is pressed.
+            let tree = pass_of(&ctx, &mut app);
+            assert_eq!(link_focus_and_ring(&tree, &app), (true, ring), "{case}");
         }
     }
+}
+
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer() {
+    assert_ring_only_without_the_pointer(false);
+}
+
+#[test]
+fn a_return_to_settings_shows_no_ring_only_after_the_pointer() {
+    assert_ring_only_without_the_pointer(true);
 }
 
 #[test]
@@ -18242,6 +18252,117 @@ fn a_picker_closed_by_a_setup_step_focuses_nothing() {
         pass_of(&ctx, &mut app);
         let tree = pass_of(&ctx, &mut app);
         assert_eq!(focus_of(&tree), None, "{system:?}");
+    }
+}
+
+/// Back from About (by the pointer, and by Tab and Enter) is not a return
+/// from the picker: no wish, and nothing focused on Settings, which shows
+/// the picture line's link.
+#[test]
+fn back_from_about_makes_no_wish() {
+    for system in SYSTEMS {
+        for how in [Return::PointerBack, Return::KeyboardBack] {
+            let case = format!("{system:?} {how:?}");
+            let ctx = themed();
+            let mut app = with_pictures(system);
+            let user = covering_with(WholeFrameFill::Image);
+            app.saved = Saved::new(user, CameraChoice::Automatic, None);
+            app.set_screen(&ctx, Screen::Settings);
+            pass_of(&ctx, &mut app);
+            app.set_screen(&ctx, Screen::About);
+            pass_of(&ctx, &mut app);
+            return_by(&ctx, &mut app, how);
+            assert_eq!(app.screen, Screen::Settings, "{case}");
+            assert!(app.return_wish.is_none(), "{case}");
+            let tree = pass_of(&ctx, &mut app);
+            let link = app.strings.label(LINK_ID);
+            assert!(
+                node_of(&tree, Role::Link, &link).is_some(),
+                "{case}: no link"
+            );
+            assert_eq!(focus_of(&tree), None, "{case}");
+            assert!(app.return_wish.is_none(), "{case}");
+        }
+    }
+}
+
+/// Escape from a picker opened from Settings while a setup step is
+/// pending lands on Settings without its link (no way to the picker under
+/// a step): the wish is dropped then, and when the step ends the link is
+/// drawn again and not focused.
+#[test]
+fn a_return_to_settings_under_a_setup_step_focuses_nothing_when_it_ends() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = picker_on(system, true);
+        step_pending(&mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+        assert!(app.return_wish.is_none(), "{system:?}");
+        for _ in 0..3 {
+            pass_of(&ctx, &mut app);
+        }
+        app.access_now = Some(Access::Granted);
+        assert!(app.setup().is_none(), "{system:?}: still a step");
+        pass_of(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let link = app.strings.label(LINK_ID);
+        assert!(node_of(&tree, Role::Link, &link).is_some(), "{system:?}");
+        assert_eq!(focus_of(&tree), None, "{system:?}");
+        assert!(app.return_wish.is_none(), "{system:?}");
+    }
+}
+
+/// After a pointer return, a pointer click on empty space beside the link
+/// (the left of its label row) takes the focus from the link at the click,
+/// as egui gives up the focus on a click that lands elsewhere (its default
+/// `SurrenderFocusOn`); no ring is drawn in the click's passes, the press's
+/// (the link still focused) among them, or in the two after.
+#[test]
+fn the_link_shows_no_ring_after_a_pointer_click_elsewhere() {
+    for system in SYSTEMS {
+        for settings in [false, true] {
+            let case = format!("{system:?} {settings}");
+            let (ctx, mut app) = picker_on(system, settings);
+            return_by(&ctx, &mut app, Return::PointerBack);
+            let tree = pass_of(&ctx, &mut app);
+            assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+            let link = app.strings.label(LINK_ID);
+            let (_, node) = node_of(&tree, Role::Link, &link).expect("no link");
+            let rect = bounds(node);
+            let at = pos2(rect.left() - 8.0, rect.center().y);
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let steps = [
+                vec![Event::PointerMoved(at)],
+                vec![button(true)],
+                vec![button(false)],
+            ];
+            let mut seen = Vec::new();
+            for events in steps {
+                seen.push(link_focus_and_ring(
+                    &frame(&ctx, events, |ui| app.both(ui)),
+                    &app,
+                ));
+            }
+            for _ in 0..2 {
+                seen.push(link_focus_and_ring(&pass_of(&ctx, &mut app), &app));
+            }
+            // Focused through the press, unfocused from the click (the
+            // release) on; never a ring, the press's pass included.
+            let expected = [
+                (true, false),
+                (true, false),
+                (false, false),
+                (false, false),
+                (false, false),
+            ];
+            assert_eq!(seen, expected, "{case}");
+            assert_eq!(ctx.memory(|memory| memory.focused()), None, "{case}");
+        }
     }
 }
 
