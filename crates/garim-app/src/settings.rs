@@ -63,7 +63,8 @@
 //! exception: `style = "whole-face"`, a cover style Garim does not have,
 //! reads as `mosaic`, with one warning naming the key (`read_style`). A
 //! file that is not TOML, not UTF-8, or longer than 64 KiB gives every
-//! default and one warning. A named pipe at the settings path would block
+//! default but `auto-update`, which reads as `off`, and one warning. A
+//! named pipe at the settings path would block
 //! `load`; that is not handled.
 //!
 //! Writing is atomic (cargo's `write_atomic`, Zed's `atomic_write`): the
@@ -315,15 +316,25 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// The settings in the file at `path`. Never fails: see the module doc for
 /// what a missing, invalid or oversized file or value gives. Also removes,
-/// best effort, temp files other processes left beside it.
+/// best effort, temp files other processes left beside it. A file that
+/// exists but cannot be read as a table gives the defaults with
+/// [`AutoUpdate::Off`]: it may be the user's own off-like edit
+/// (`auto-update = off` without quotes is not TOML), which must not let
+/// Garim connect.
 pub fn load(path: &Path) -> UserSettings {
     remove_stale_temp_files(path);
     match read_table(path) {
         Ok(Some(table)) => settings_from(&table),
         Ok(None) => UserSettings::default(),
         Err(()) => {
-            tracing::warn!("the settings file could not be read; using the defaults");
-            UserSettings::default()
+            tracing::warn!(
+                "the settings file could not be read; using the defaults, \
+                 with the automatic update check off"
+            );
+            UserSettings {
+                auto_update: AutoUpdate::Off,
+                ..UserSettings::default()
+            }
         }
     }
 }
@@ -537,20 +548,26 @@ fn settings_from(table: &Table) -> UserSettings {
 }
 
 /// 자동 업데이트 of `table`: `default` when the key is missing, and off,
-/// with `read_key`'s warning, when its value is not `on` or `off`. An
-/// unreadable value is off rather than the default because a hand-typed
+/// with one warning naming the key, when its value is not `on` or `off`.
+/// An unreadable value is off rather than the default because a hand-typed
 /// `false` or `no` must not let Garim connect.
 fn read_auto_update(table: &Table, default: AutoUpdate) -> AutoUpdate {
-    if !table.contains_key("auto-update") {
+    const KEY: &str = "auto-update";
+    let Some(value) = table.get(KEY) else {
         return default;
-    }
-    read_key(
-        table,
-        "auto-update",
-        &ALL_AUTO_UPDATES,
-        auto_update_name,
-        AutoUpdate::Off,
-    )
+    };
+    let found = value.as_str().and_then(|text| {
+        ALL_AUTO_UPDATES
+            .into_iter()
+            .find(|it| auto_update_name(*it) == text)
+    });
+    found.unwrap_or_else(|| {
+        tracing::warn!(
+            key = KEY,
+            "a settings value was not recognised; the automatic update check is off"
+        );
+        AutoUpdate::Off
+    })
 }
 
 /// The cover style of `table`. A file that names [`WHOLE_FACE`] reads as the

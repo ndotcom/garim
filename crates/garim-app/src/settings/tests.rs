@@ -124,7 +124,7 @@ fn invalid_toml_gives_defaults_and_one_warning() {
     let scratch = Scratch::new("invalid-toml");
     fs::write(scratch.file(), "style = \"emoji\"\nthis is not toml [[").unwrap();
     let (settings, warnings) = warnings_during(|| load(&scratch.file()));
-    assert_eq!(settings, UserSettings::default());
+    assert_eq!(settings, unreadable_file_settings());
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 }
 
@@ -135,7 +135,7 @@ fn an_oversized_file_gives_defaults() {
     let text = format!("style = \"emoji\"\n# {}\n", "x".repeat(64 * 1024));
     fs::write(scratch.file(), text).unwrap();
     let (settings, warnings) = warnings_during(|| load(&scratch.file()));
-    assert_eq!(settings, UserSettings::default());
+    assert_eq!(settings, unreadable_file_settings());
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 }
 
@@ -1053,6 +1053,11 @@ fn an_unreadable_auto_update_reads_as_off() {
         "\"\"",
         "false",
         "0",
+        "\"On\"",
+        "\" on\"",
+        "\"on \"",
+        "{}",
+        "[\"on\"]",
     ] {
         fs::write(
             scratch.file(),
@@ -1063,7 +1068,62 @@ fn an_unreadable_auto_update_reads_as_off() {
         assert_eq!(settings.auto_update, AutoUpdate::Off, "{unreadable}");
         assert_eq!(settings.margin, CoverMargin::Snug, "{unreadable}");
         assert_eq!(warnings.len(), 1, "{unreadable}: {warnings:?}");
+        assert!(warnings[0].contains("auto-update"), "{warnings:?}");
+        // Off is used, not the default (on): the line must not say otherwise.
+        assert!(!warnings[0].contains("default"), "{warnings:?}");
     }
+}
+
+/// The settings `load` gives for a file it cannot read as a table: the
+/// defaults with the automatic update check off.
+fn unreadable_file_settings() -> UserSettings {
+    UserSettings {
+        auto_update: AutoUpdate::Off,
+        ..UserSettings::default()
+    }
+}
+
+/// A file that exists but cannot be read as a table may be the user's own
+/// off-like edit (`auto-update = off` without quotes is not TOML), so the
+/// automatic update check reads as off; every other key is its default.
+#[test]
+fn an_unparseable_file_reads_auto_update_as_off() {
+    let scratch = Scratch::new("auto-update-unparseable");
+    let oversized = "#".repeat(65 * 1024).into_bytes();
+    let not_utf8 = b"margin = \"snug\"\n# \xff\xfe\n".to_vec();
+    for (case, bytes) in [
+        ("unquoted off", b"auto-update = off\n".to_vec()),
+        ("oversized", oversized),
+        ("not UTF-8", not_utf8),
+    ] {
+        fs::write(scratch.file(), bytes).unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(settings, unreadable_file_settings(), "{case}");
+        assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
+    }
+}
+
+#[test]
+fn no_file_reads_auto_update_as_on() {
+    let scratch = Scratch::new("auto-update-no-file");
+    assert_eq!(load(&scratch.file()).auto_update, AutoUpdate::On);
+}
+
+/// What `load` gave for an unparseable file, saved, reads back as off: the
+/// user's off-like edit is not turned into `on`.
+#[test]
+fn a_save_after_an_unparseable_file_keeps_auto_update_off() {
+    let scratch = Scratch::new("auto-update-unparseable-save");
+    fs::write(scratch.file(), "auto-update = off\n").unwrap();
+    let loaded = load(&scratch.file());
+    save(&scratch.file(), &loaded).unwrap();
+    assert_eq!(
+        table_of(&scratch.file())
+            .get("auto-update")
+            .and_then(|v| v.as_str()),
+        Some("off")
+    );
+    assert_eq!(load(&scratch.file()), unreadable_file_settings());
 }
 
 #[test]
