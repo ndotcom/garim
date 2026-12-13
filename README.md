@@ -1,7 +1,20 @@
 # 가림 (Garim)
 
-> 단체 화상회의·온라인 강의에서 얼굴을 드러내고 싶지 않은 사람을 위한 무료 오픈소스 캠 필터.
-> A free, open-source webcam filter that covers your face for people who do not want to show it bare in group video calls and online lectures.
+## 가림을 만든 이야기
+
+소개팅에서 만난 분이 있는데, 저에게는 꼭 잘되고 싶은 소중한 분입니다. 얼마 전 하루에 일곱 시간씩 화상 수업을 들으면서 마스크를 계속 쓰고 있어야 해서 피부가 자꾸 상한다는 얘기를 들었어요.
+
+해줄 수 있는 게 뭐가 있을까 고민하다가, 제가 할 줄 아는 건 결국 코드 짜는 일뿐이라 직접 만들게 되었습니다. 마스크를 쓰지 않아도 화면에서는 쓴 것처럼 보이면 조금이나마 편하시지 않을까 싶었거든요.
+
+비슷한 고민을 하시는 분들도 많을 것 같아 누구나 무료로 쓰실 수 있게 열어두었습니다. 이용료 대신, 이 프로그램이 조금이라도 도움이 되셨다면 제가 그분과 예쁘게 잘될 수 있도록 잠시만 빌어주세요. 편하게 써 주시면 좋겠습니다.
+
+## The Story Behind Garim
+
+I recently went on a blind date with someone special—someone I really hope things work out with. Not long ago, she mentioned that wearing a mask through seven hours of video classes every day was really taking a toll on her skin.
+
+I kept wondering what I could do to help. Since writing code is pretty much the only thing I’m good at, I decided to build this myself. I figured it might make things a little easier if it looked like you were wearing a mask on screen without actually having to put one on.
+
+Knowing there are probably others dealing with the same problem, I decided to make it free for everyone. Instead of paying a fee, if this tool helps you out even a little, please take a moment to wish us luck. Enjoy!
 
 **Status: in development; no release yet.** Garim builds and runs from source on macOS (Apple silicon), and signed test builds have been rehearsed there. The first release, 0.1.0, is for macOS. Windows follows it: its code and checks are in this repository. Linux work is paused; its code stays and keeps building.
 
