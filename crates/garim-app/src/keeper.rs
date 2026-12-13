@@ -1731,8 +1731,8 @@ impl Keeper {
     /// The keeper's copy of the reader count and the keeper's clock at the
     /// turn that COPIED it (not when the system measured it; ADR-0029, the
     /// update's install asks how old the count is). `(Unknown, None)` when
-    /// there is no copy: before the first turn, and on a source that
-    /// answers no count. Never asks the loop's signals. A short lock.
+    /// there is no copy: before the first turn, and on a source that has
+    /// never answered a count. Never asks the loop's signals. A short lock.
     ///
     /// The clock does not advance while the machine sleeps, so in the first
     /// turn after a wake the pair can be a count from before the sleep with

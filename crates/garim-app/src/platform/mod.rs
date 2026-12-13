@@ -1195,7 +1195,10 @@ pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::co
 }
 
 /// The folder the installed bundle lies in.
-#[expect(dead_code, reason = "read by the update's install, which is not built")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
 const APPLICATIONS: &str = "/Applications";
 
 /// [`install_place`] for a `bundle` in `applications`, so tests can give
@@ -1247,6 +1250,19 @@ mod install_place_tests {
 
     use super::*;
     use crate::instance::tests::Scratch;
+
+    #[test]
+    fn the_installed_bundle_lies_in_the_applications_folder() {
+        assert_eq!(Path::new(APPLICATIONS), Path::new("/Applications"));
+        assert_eq!(
+            Path::new(INSTALLED_BUNDLE),
+            Path::new("/Applications/Garim.app")
+        );
+        assert_eq!(
+            Path::new(INSTALLED_BUNDLE).parent(),
+            Some(Path::new(APPLICATIONS))
+        );
+    }
 
     #[test]
     fn the_real_layout_is_in_applications() {
