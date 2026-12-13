@@ -415,7 +415,12 @@ mod tests {
                 2 => (&mut slope[..], &mut offset[..], &mut plain[1..]),
                 _ => (&mut slope[..], &mut offset[..], &mut plain[..]),
             };
-            coefficients(&mut scratch, w, h, rgb, weights, s, o, p)
+            let ran = coefficients(&mut scratch, w, h, rgb, weights, s, o, p);
+            assert!(
+                scratch.is_clear(),
+                "a refused call leaves the scratch clear"
+            );
+            ran
         };
         assert!(!try_with(W, H, &rgb[1..], &weights, 3));
         assert!(!try_with(W, H, &rgb, &weights[1..], 3));

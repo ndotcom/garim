@@ -1220,6 +1220,18 @@ mod tests {
         matte
     }
 
+    /// A matte whose three planes hold distinct non-zero values (slope
+    /// 0.3, offset 0.5, plain 0.7), stamped, for the tests of zeroing.
+    fn full_matte(generation: u64, sequence: u64) -> Matte {
+        let mut matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).unwrap();
+        let (slope, offset, plain) = matte.planes_mut();
+        slope.fill(0.3);
+        offset.fill(0.5);
+        plain.fill(0.7);
+        matte.commit(stamp(generation, sequence));
+        matte
+    }
+
     /// Whether all three planes of `matte` are zero.
     fn planes_zero(matte: &Matte) -> bool {
         all(matte.slope(), 0.0) && all(matte.offset(), 0.0) && all(matte.plain(), 0.0)
@@ -1254,7 +1266,7 @@ mod tests {
             panic!("poisoning the store");
         }));
         assert!(poison.is_err(), "premise: poisoned");
-        let mut out = matte_of(1, 5, 9);
+        let mut out = full_matte(1, 5);
         assert!(!store.copy_for(stamp(1, 5), &mut out));
         assert_eq!(out.stamp(), None);
         assert!(planes_zero(&out));
@@ -1288,10 +1300,26 @@ mod tests {
         assert_eq!(given_for(&store, stamp(1, 4)), Some((4, 40)));
     }
 
+    /// A clear leaves no plane of any slot holding anything.
+    #[test]
+    fn a_clear_zeroes_the_three_planes_of_every_slot() {
+        let store = MatteStore::new().unwrap();
+        for sequence in 1..=4 {
+            assert!(store.put(&full_matte(1, sequence), store.count()));
+        }
+        store.clear();
+        let slots = store.slots.lock().unwrap();
+        assert!(
+            slots
+                .iter()
+                .all(|slot| slot.stamp().is_none() && planes_zero(slot))
+        );
+    }
+
     #[test]
     fn copy_for_clears_its_destination_when_it_finds_none() {
         let store = MatteStore::new().unwrap();
-        let mut out = matte_of(1, 5, 9);
+        let mut out = full_matte(1, 5);
         assert!(!store.copy_for(stamp(1, 5), &mut out));
         assert_eq!(out.stamp(), None);
         assert!(planes_zero(&out));

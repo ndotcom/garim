@@ -3659,7 +3659,10 @@ mod tests {
 
     fn matte_for(stamp: FrameStamp) -> Matte {
         let mut matte = empty_matte();
-        matte.planes_mut().1.fill(1.0);
+        let (slope, offset, plain) = matte.planes_mut();
+        slope.fill(0.3);
+        offset.fill(0.5);
+        plain.fill(0.7);
         matte.commit(stamp);
         matte
     }

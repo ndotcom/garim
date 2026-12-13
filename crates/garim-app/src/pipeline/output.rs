@@ -2705,8 +2705,9 @@ mod tests {
     use garim_render::BackgroundEffect;
 
     /// What a [`Records`] cover was offered, per draw: the matte's frame
-    /// sequence and the marker in its `offset` plane (the tests' mattes have
-    /// no slope), or `None` for no matte.
+    /// sequence and the marker in its `offset` plane, or `None` for no
+    /// matte. A marker matte (`MatteRig::put`) has no slope and no plain
+    /// plane; a full one (`MatteRig::put_full`) has all three planes set.
     type Offered = Arc<std::sync::Mutex<Vec<Option<(u64, u8)>>>>;
 
     /// Draws nothing and records which matte each draw was offered
@@ -2716,7 +2717,9 @@ mod tests {
     impl Cover for Records {
         fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
             let offered = input.matte().map(|m| {
-                assert!(m.slope().iter().all(|&s| s == 0.0), "a marker matte");
+                if m.plain().iter().all(|&p| p == 0.0) {
+                    assert!(m.slope().iter().all(|&s| s == 0.0), "a marker matte");
+                }
                 (
                     m.stamp().map_or(0, FrameStamp::sequence),
                     m.offset()[0] as u8,
@@ -2798,6 +2801,20 @@ mod tests {
             assert!(store.put(&matte, store.count()), "premise: stored");
         }
 
+        /// Stores a matte for `stamp` whose three planes hold distinct
+        /// non-zero values (slope 0.3, offset 0.5, plain 0.7), for the tests
+        /// that the copy is zeroed.
+        fn put_full(&self, stamp: FrameStamp) {
+            let mut matte = matte();
+            let (slope, offset, plain) = matte.planes_mut();
+            slope.fill(0.3);
+            offset.fill(0.5);
+            plain.fill(0.7);
+            matte.commit(stamp);
+            let store = &self.context.shared.background.store;
+            assert!(store.put(&matte, store.count()), "premise: stored");
+        }
+
         fn last_offered(&self) -> Option<(u64, u8)> {
             lock(&self.offered).last().copied().flatten()
         }
@@ -2826,7 +2843,7 @@ mod tests {
         let context = rig.context.clone();
         let mut output = records_output(&context, Arc::clone(&rig.offered));
         let first = rig.pair(0, PolicyOutput::Covered);
-        rig.put(stamp_of(&first), 200);
+        rig.put_full(stamp_of(&first));
         output.send_pair(&rig.context, &first);
         assert!(output.matte.stamp().is_some(), "premise: a copy");
         assert!(rig.status().matte_available);
@@ -2852,7 +2869,7 @@ mod tests {
             let context = rig.context.clone();
             let mut output = records_output(&context, Arc::clone(&rig.offered));
             let first = rig.pair(0, PolicyOutput::Covered);
-            rig.put(stamp_of(&first), 200);
+            rig.put_full(stamp_of(&first));
             output.send_pair(&rig.context, &first);
             assert!(output.matte.stamp().is_some(), "premise: a copy");
             if errors_only {

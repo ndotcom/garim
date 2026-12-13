@@ -343,9 +343,10 @@ pub fn soft_edge_matte() -> Matte {
 }
 
 /// A matte of the model's size with every weight `value` 255ths, as the
-/// offset and the plain plane with no slope, unstamped. The compositor's
-/// edge curve maps it back to `value` in 255ths before its curve
-/// (`round(value / 255 * 255) = value`).
+/// offset and the plain plane with no slope, unstamped. The compositor
+/// reads it as the entry `value` of its edge curve
+/// (`round(value / 255 * 255) = value`), so the blend's weight is
+/// `curve[value]`: 0 for 0, 255 for 255, 129 for 128.
 pub fn flat_matte(value: u8) -> Matte {
     let Some(mut matte) = Matte::new(256, 144) else {
         unreachable!("a fixed nonzero size");

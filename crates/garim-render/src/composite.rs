@@ -198,10 +198,19 @@ impl Mixer {
                 *px = pixel;
             }
         }
-        for y in 0..out.size().height() {
-            self.blend_row(y, (person, backdrop), frame, matte, out)?;
-        }
-        Ok(())
+        let drawn = (0..out.size().height())
+            .try_for_each(|y| self.blend_row(y, (person, backdrop), frame, matte, out));
+        self.clear_rows();
+        drawn
+    }
+
+    /// Zeroes the rows of the matte's planes scaled for the last frame row,
+    /// so the compositor keeps nothing derived from a picture between
+    /// frames.
+    fn clear_rows(&mut self) {
+        self.slope_row.fill(0.0);
+        self.offset_row.fill(0.0);
+        self.plain_row.fill(0.0);
     }
 
     /// The backdrop alone over every pixel of `out`.
@@ -616,9 +625,9 @@ mod tests {
         assert!(flat.abs() <= 0.3, "flat {flat}");
     }
 
-    /// The present upsampler's 0.5 crossing on the step matte (255 / 0 at
-    /// matte column 128): fixed-point taps and `(a (256 - w) + b w + 128)
-    /// >> 8`, the mapping `u = x 256 / W`.
+    /// The 0.5 crossing of a u8 fixed-point bilinear reference (the mapping
+    /// `u = x * 256 / W`) on the step matte (255 / 0 at matte column 128):
+    /// fixed-point taps and `(a (256 - w) + b w + 128) >> 8`.
     fn upsampler_crossing(width: usize) -> f64 {
         let weights: Vec<u8> = taps(width, MATTE_WIDTH)
             .iter()
@@ -635,7 +644,8 @@ mod tests {
 
     /// The pixel convention: with a FLAT guide nothing but the planes'
     /// registration places the edge, so the composite's 0.5 crossing on a
-    /// step matte equals the present upsampler's within 0.5 px, at 720p and
+    /// step matte equals that of a u8 fixed-point bilinear reference (the
+    /// mapping `u = x * 256 / W`) within 0.5 px, at 720p and
     /// at 1080p (a 2-px misregistration fails). The step (about 637 and 956
     /// px in) is farther than 40 px from every border.
     #[test]
@@ -711,9 +721,10 @@ mod tests {
             (i0 + 1).min(MATTE_WIDTH - 1),
             (j0 + 1).min(MATTE_HEIGHT - 1),
         );
-        let top = lerp(at(i0, j0), at(i1, j0), column);
-        let bottom = lerp(at(i0, j1), at(i1, j1), column);
-        lerp(top, bottom, row)
+        // Rows first, then columns, as the composite scales the planes.
+        let left = lerp(at(i0, j0), at(i0, j1), row);
+        let right = lerp(at(i1, j0), at(i1, j1), row);
+        lerp(left, right, column)
     }
 
     /// Under `Person::Blurred` no picture is read: two camera rows that
@@ -788,5 +799,52 @@ mod tests {
         assert_eq!(index(f32::NAN), 0);
         assert_eq!(index(-1.0), 0);
         assert_eq!(index(7.0), 255);
+    }
+
+    /// After a draw the rows of the matte's planes are zero, for the
+    /// camera person and the blurred one: the compositor keeps nothing
+    /// derived from a picture between frames.
+    #[test]
+    fn a_draw_leaves_no_scaled_row_of_the_matte() {
+        use garim_core::test_support::fixed_generation;
+        use garim_core::{CaptureTime, FrameBuffer};
+        let (width, height) = (1280_u32, 720_u32);
+        let size = FrameSize::new(width, height).unwrap();
+        let guide = guide_step(Some(6));
+        let mut matte = chain::matte(width as usize, &guide, &step_at_128(0.0));
+        assert!(
+            matte.slope().iter().any(|s| s.abs() > 0.5),
+            "a matte with a slope"
+        );
+        let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let row = chain::row(width as usize, &guide);
+        for y in 0..height {
+            camera.frame_mut().row_mut(y).unwrap().copy_from_slice(&row);
+        }
+        let frame = camera.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Default::default()),
+        );
+        matte.commit(frame.stamp());
+        let mut composite = Composite::new(size).unwrap();
+        let mut blur = StrongBlur::new(width as usize, height as usize).unwrap();
+        let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        for person in [Person::Camera, Person::Blurred] {
+            let layers = (person, Backdrop::Solid([0, 0, 0, 0xFF]));
+            composite
+                .draw(
+                    layers,
+                    &frame,
+                    Some(&matte),
+                    &mut blur,
+                    &mut out.frame_mut(),
+                )
+                .unwrap();
+            let mixer = &composite.mixer;
+            for plane in [&mixer.slope_row, &mixer.offset_row, &mixer.plain_row] {
+                assert!(plane.iter().all(|&v| v == 0.0), "{person:?}");
+            }
+        }
     }
 }

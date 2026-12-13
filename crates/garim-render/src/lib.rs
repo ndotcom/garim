@@ -6,7 +6,8 @@
 //! [`FrameCover::new`]); a render error is returned as `Err`, which
 //! `garim_core::compose` turns into the neutral frame, never the raw frame
 //! (ADR-0004). Integer arithmetic, and in the artwork and the mask's
-//! geometry `f32` with IEEE basic operations and square root only, so the
+//! geometry `f32`, and in the background matte's edge filter and composite
+//! `f32` and `f64`, with IEEE basic operations and square root only, so the
 //! output is the same on every platform. A mosaic or a blur reduces detail;
 //! Garim covers faces with them and makes no further claim about what they
 //! hide.
