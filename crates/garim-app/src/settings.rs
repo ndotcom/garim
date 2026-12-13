@@ -106,7 +106,7 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
-use garim_core::{CoverMargin, CoverStyle, FaceLostSetting, WholeFrameFill};
+use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};
 use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
@@ -241,6 +241,7 @@ impl UserSettings {
                 // and tests the dental one.
                 mask_kind: garim_render::MaskKind::Dental,
             },
+            covering: Covering::On,
         }
     }
 }

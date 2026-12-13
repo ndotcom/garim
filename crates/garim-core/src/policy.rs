@@ -15,7 +15,8 @@
 //!   stays covered under every face-lost setting; once no face is detected
 //!   or held, the setting decides the whole frame.
 //! - Camera pixels pass through (`NoPerson`, `FaceNotFound(ShowAsIs)`) only
-//!   while no face is detected or held.
+//!   while no face is detected or held, or as `NotCovering` only while the
+//!   input says the user switched covering off.
 //! - Every error, every input that breaks the tracker's contract and every
 //!   frame the table cannot hold gives `Neutral`, never the raw frame.
 //! - Time comes only from the frames' stamps (ADR-0017); nothing here reads a
@@ -31,7 +32,7 @@ use crate::cover::{CoverMargin, CoverPlan, CoverRegion};
 use crate::error::{Stage, StageError};
 use crate::frame::{CaptureGeneration, CaptureTime, FrameStamp};
 use crate::geometry::PixelRect;
-use crate::signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
+use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
 use crate::track::{FaceTrack, Observation, TrackId};
 
 mod hold;
@@ -85,6 +86,10 @@ pub struct PolicyInput<'a> {
     pub face_lost: FaceLostSetting,
     /// How far the cover reaches beyond each face box.
     pub margin: CoverMargin,
+    /// The user's switch for this frame. `Off` replaces every output but
+    /// `Neutral` by `NotCovering`; the records (and the health-mask style's
+    /// landmark targets aside, its hold) are kept exactly as under `On`.
+    pub covering: Covering,
 }
 
 /// The cover-policy state machine. One lives on the inference thread and is
@@ -354,6 +359,10 @@ impl CoverPolicy {
     /// it is held for the rest of that grace. Plans without the health-mask
     /// style (every region [`RegionDraw::AsStyle`](crate::RegionDraw::AsStyle), no stand request) and
     /// forgets that style's hold, if [`CoverPolicy::observe`] began one.
+    /// With [`Covering::Off`] every output these rules decide other than
+    /// `Neutral` becomes `NotCovering`, a plan with no region, while the
+    /// records advance exactly as with `On`; a frame whose regions would
+    /// all fall outside the frame is then `NotCovering`, not `Neutral`.
     /// Never panics and, with a plan of `MAX_REGIONS` capacity, never
     /// allocates.
     pub fn update(
@@ -379,6 +388,11 @@ impl CoverPolicy {
             return neutral(input.stamp, plan);
         }
         let output = self.decide(tracks, input, grace);
+        // After `decide`, so every Neutral cause above and the start-up wait
+        // keep their meaning and the records advance as under `On`.
+        if input.covering == Covering::Off && output != PolicyOutput::Neutral {
+            return not_covering(input.stamp, plan);
+        }
         self.fill(tracks, input, grace, output, plan)
     }
 
@@ -918,6 +932,12 @@ fn clear_mask(holding: bool, masks: &mut [MaskState; RECORDS], at: usize) {
 fn neutral(stamp: FrameStamp, plan: &mut CoverPlan) -> PolicyOutput {
     plan.begin(stamp, PolicyOutput::Neutral);
     PolicyOutput::Neutral
+}
+
+/// Begins `plan` as `NotCovering` for `stamp`'s frame: no region, no stand.
+fn not_covering(stamp: FrameStamp, plan: &mut CoverPlan) -> PolicyOutput {
+    plan.begin(stamp, PolicyOutput::NotCovering);
+    PolicyOutput::NotCovering
 }
 
 /// Pushes `region` if it covers anything. An empty region or one wholly

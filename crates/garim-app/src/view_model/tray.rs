@@ -1443,6 +1443,9 @@ mod tests {
             IMAGE => Row::FaceNotFoundImage,
             FREEZE => Row::FaceNotFoundFrozen,
             AS_IS => Row::BareFaceShownHere,
+            // The bare-face case, with the camera glyph, until the window
+            // has a row of its own for covering switched off.
+            PolicyOutput::NotCovering => Row::BareFaceShownHere,
             PolicyOutput::NoPerson => Row::NoPerson,
             PolicyOutput::Neutral => Row::Preparing,
         }

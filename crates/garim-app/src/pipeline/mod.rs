@@ -73,9 +73,9 @@ use std::time::Duration;
 
 use garim_capture::FrameReceiver;
 use garim_core::{
-    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting,
-    FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint, Observation,
-    PolicyConfig, Recovery, Stage, StageError,
+    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
+    FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint,
+    Observation, PolicyConfig, Recovery, Stage, StageError,
 };
 use garim_render::{MaskKind, MaskShape, MaskTestPoints, RenderSettings};
 use garim_vcam::VirtualCamera;
@@ -293,6 +293,12 @@ pub struct Settings {
     /// How the cover draws; a change rebuilds the cover through the
     /// factory given to [`Pipeline::start`].
     pub render: RenderSettings,
+    /// The user's switch for covering (비활성 is `Off`), handed to the cover
+    /// policy with each frame. Not stored in the settings file:
+    /// `UserSettings::pipeline_with` always gives `On`, and only the window
+    /// sets it for a run. A pair planned with it `Off` is never sent once
+    /// the output has read it `On` again (`output.rs`, `send_pair`).
+    pub covering: Covering,
 }
 
 /// The loop's two time limits, both in real waiting time except where said.

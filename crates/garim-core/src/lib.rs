@@ -42,7 +42,8 @@ pub use pose::{
     CAMERA_NEAR_CM, CAMERA_TAN_HALF_FOV, FacePose, MESH_POINTS, MeshPoint, Projected, project,
 };
 pub use signal::{
-    FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill,
+    Covering, FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput,
+    WholeFrameFill,
 };
 pub use track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
 

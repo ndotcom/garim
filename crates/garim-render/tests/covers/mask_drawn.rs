@@ -276,6 +276,7 @@ fn mask_draw_sends_neutral_frame_when_model_errors_or_times_out() {
         person: PersonSignal::Present,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: garim_core::Covering::On,
     };
     let config = PolicyConfig::default();
     let token = policy.observe(&policy_input, &config, &mut plan);

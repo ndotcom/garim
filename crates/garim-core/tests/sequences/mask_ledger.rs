@@ -138,7 +138,12 @@ impl MaskLedger {
         if plan.stand.is_some() && !covering {
             return Err(format!("a stand request on a {:?} plan", plan.policy));
         }
-        if plan.policy == PolicyOutput::Neutral {
+        // Covering off shows no face masked, so nothing shown before it may
+        // stand after it, as after a Neutral plan.
+        if matches!(
+            plan.policy,
+            PolicyOutput::Neutral | PolicyOutput::NotCovering
+        ) {
             self.forget();
             return Ok(());
         }

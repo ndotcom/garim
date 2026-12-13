@@ -36,8 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use garim_core::{
-    CoverMargin, FaceLandmarks, FaceLostSetting, FaceTrack, FrameSize, LandmarkPoint, Observation,
-    PersonSignal, PixelRect, Stage, StageError, TrackId,
+    CoverMargin, Covering, FaceLandmarks, FaceLostSetting, FaceTrack, FrameSize, LandmarkPoint,
+    Observation, PersonSignal, PixelRect, Stage, StageError, TrackId,
 };
 
 use super::{CLOCK_START_MS, FaceAt, FrameStep, MAX_FACES, Sequence, Step};
@@ -173,6 +173,7 @@ pub struct Script {
     confirmed_from: BTreeMap<u32, u64>,
     mask_hold: bool,
     landmarks: Landmarks,
+    covering: Covering,
     entries: Vec<Entry>,
 }
 
@@ -192,6 +193,7 @@ struct RawFrame {
     margin: CoverMargin,
     mask_hold: bool,
     landmarks: Landmarks,
+    covering: Covering,
 }
 
 impl Script {
@@ -218,6 +220,7 @@ impl Script {
             confirmed_from: BTreeMap::new(),
             mask_hold: false,
             landmarks: Landmarks::Answer,
+            covering: Covering::On,
             entries: Vec::new(),
         }
     }
@@ -232,6 +235,11 @@ impl Script {
     /// style is switched off.
     pub fn style_off(&mut self) {
         self.mask_hold = false;
+    }
+
+    /// The user's covering switch for the frames added from now on.
+    pub fn covering(&mut self, covering: Covering) {
+        self.covering = covering;
     }
 
     /// What the landmark side answers on the frames added from now on.
@@ -284,6 +292,7 @@ impl Script {
             margin: self.margin,
             mask_hold: self.mask_hold,
             landmarks: self.landmarks,
+            covering: self.covering,
         }));
     }
 
@@ -498,6 +507,7 @@ impl<'a> Checker<'a> {
             neighbour_hits,
             mask_hold: raw.mask_hold,
             landmarks: raw.landmarks,
+            covering: raw.covering,
         })
     }
 

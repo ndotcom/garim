@@ -806,6 +806,7 @@ where
             person: PersonSignal::Unknown,
             face_lost: settings.face_lost,
             margin: settings.margin,
+            covering: settings.covering,
         };
         let view = frame.frame();
         let ready = match self.ready_to_detect(context, settings, &view) {

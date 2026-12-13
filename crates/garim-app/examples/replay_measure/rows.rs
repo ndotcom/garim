@@ -352,6 +352,7 @@ pub(crate) fn policy_word(policy: PolicyOutput) -> &'static str {
         PolicyOutput::Covered => "covered",
         PolicyOutput::Holding => "holding",
         PolicyOutput::NoPerson => "no-person",
+        PolicyOutput::NotCovering => "not-covering",
         PolicyOutput::Neutral => "neutral",
         PolicyOutput::FaceNotFound(setting) => match setting {
             FaceLostSetting::StrongBlur => "face-not-found/blur",

@@ -55,10 +55,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use garim_core::{
-    CaptureGeneration, CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting,
-    FaceTrack, Frame, FrameBuffer, FrameSize, LandmarkTarget, MaskReadiness, OutputFrame,
-    OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput,
-    Recovery, RegionDraw, Stage, StageError, TrackId, compose,
+    CaptureGeneration, CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, Covering,
+    FaceLostSetting, FaceTrack, Frame, FrameBuffer, FrameSize, LandmarkTarget, MaskReadiness,
+    OutputFrame, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput,
+    PolicyOutput, Recovery, RegionDraw, Stage, StageError, TrackId, compose,
 };
 
 pub use builder::{Face, Landmarks, Refusal, Script, jitter, jittered};
@@ -119,6 +119,8 @@ pub struct FrameStep {
     pub mask_hold: bool,
     /// What the landmark side answers, under the style.
     pub landmarks: Landmarks,
+    /// The user's covering switch in force.
+    pub covering: Covering,
 }
 
 /// One face on one frame, by its ground-truth identity.
@@ -411,6 +413,7 @@ pub fn run_masked(
                     person: frame_step.person,
                     face_lost: frame_step.face_lost,
                     margin: frame_step.margin,
+                    covering: frame_step.covering,
                 };
                 if frame_step.mask_hold {
                     let landmarks = |targets| answer(frame_step, targets);

@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks,
+    CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
     FaceLostSetting, FacePose, FaceTrack, Fallback, FrameBuffer, FrameMut, FrameSize, FrameStamp,
     LandmarkPoint, LandmarkTarget, MaskReadiness, Matte, Observation, OutputLoan, PersonSignal,
     PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError,
@@ -339,6 +339,7 @@ fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
                 person: step.person,
                 face_lost: step.face_lost,
                 margin: CoverMargin::Generous,
+                covering: Covering::On,
             };
             let output = policy.update(&input, &config, &mut plan);
             *result = (output, plan.regions().len());
@@ -375,6 +376,7 @@ fn compose_with_fake_cover_allocates_nothing() {
         person: PersonSignal::Unknown,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: Covering::On,
     };
     let mut covered = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     assert_eq!(
@@ -439,6 +441,7 @@ fn compose_with_a_matte_allocates_nothing() {
         person: PersonSignal::Unknown,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: Covering::On,
     };
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let covered = CoverPolicy::new().update(&face, &config, &mut plan);
@@ -592,6 +595,7 @@ fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::StrongBlur,
             margin: CoverMargin::Generous,
+            covering: Covering::On,
         })
         .collect();
     let after = PolicyInput {

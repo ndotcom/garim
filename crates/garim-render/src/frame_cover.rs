@@ -378,9 +378,11 @@ impl FrameCover {
             PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(choice)) => {
                 self.draw_whole_frame(choice, out)
             }
-            PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs) | PolicyOutput::NoPerson => {
-                self.draw_through(&frame, input, out)
-            }
+            // Covering switched off is drawn as the scene with nobody is:
+            // the camera picture with the background effect, no region.
+            PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs)
+            | PolicyOutput::NoPerson
+            | PolicyOutput::NotCovering => self.draw_through(&frame, input, out),
             PolicyOutput::FaceNotFound(FaceLostSetting::Freeze) => self.draw_freeze(input, out),
             // `compose` never calls a cover for it.
             PolicyOutput::Neutral => Err(RETRY),

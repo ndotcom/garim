@@ -30,9 +30,10 @@ use garim_capture::fake::{
     FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout, open_fake,
 };
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLandmarks, FaceLostSetting,
-    FaceTrack, Frame, FrameMut, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, Observation,
-    PixelRect, PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError,
+    CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, Covering, FaceLandmarks,
+    FaceLostSetting, FaceTrack, Frame, FrameMut, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint,
+    Observation, PixelRect, PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage,
+    StageError,
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
@@ -269,6 +270,7 @@ pub fn settings(face_lost: FaceLostSetting) -> Settings {
         face_lost,
         margin: CoverMargin::Generous,
         render: render(COLOUR),
+        covering: Covering::On,
     }
 }
 
@@ -880,7 +882,9 @@ impl Drop for ScriptedDetector {
 
 /// A cover scripted by frame number over `inner` (the real `FrameCover`
 /// unless a test needs another), counting `forget_mask_poses` and passing
-/// it on.
+/// it on. The real cover draws a `NotCovering` plan (covering switched
+/// off) as the camera picture unchanged when no background effect is
+/// chosen, so the covering tests can see a bare frame.
 pub struct ScriptedCover<C = FrameCover> {
     inner: C,
     script: Script<CoverStep>,
