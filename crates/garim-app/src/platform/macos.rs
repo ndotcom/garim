@@ -323,6 +323,29 @@ pub(super) fn major_version() -> isize {
         .majorVersion
 }
 
+/// The running system's version as major, minor and patch (the same
+/// `NSProcessInfo` call as [`major_version`]); a component outside `u32`
+/// reads as 0. For the update bundle's minimum-system check: a
+/// compatibility version (the system reporting an older number to a
+/// process) can only make the system look older, so that check then
+/// refuses, which fails closed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+pub(super) fn system_version() -> [u32; 3] {
+    let version = NSProcessInfo::processInfo().operatingSystemVersion();
+    [
+        version.majorVersion,
+        version.minorVersion,
+        version.patchVersion,
+    ]
+    .map(|part| u32::try_from(part).unwrap_or(0))
+}
+
 /// Whether the system says the user may write `path`: `NSFileManager`'s
 /// `isWritableFileAtPath:`, which answers for the real user and group ids,
 /// asked inside an autorelease pool (the default manager may be used from
@@ -616,7 +639,10 @@ fn parsed(requirement: &str) -> Result<SecRequirement, CheckError> {
 
 /// The bundle at `bundle` on disk against `requirement`, with
 /// [`BUNDLE_FLAGS`].
-fn check_bundle_at(bundle: &std::path::Path, requirement: &str) -> Result<(), CheckError> {
+pub(super) fn check_bundle_at(
+    bundle: &std::path::Path,
+    requirement: &str,
+) -> Result<(), CheckError> {
     let requirement = parsed(requirement)?;
     let url = CFURL::from_path(bundle, true).ok_or(CheckError::NotABundle)?;
     SecStaticCode::from_path(&url, Flags::NONE)
@@ -1009,6 +1035,12 @@ mod tests {
         let calculator = std::path::Path::new("/System/Applications/Calculator.app");
         let checked = check_bundle_at(calculator, "anchor apple");
         assert_eq!(checked, Ok(()));
+    }
+
+    #[test]
+    fn system_version_starts_with_the_major_version() {
+        let major = u32::try_from(major_version()).unwrap();
+        assert_eq!(system_version()[0], major);
     }
 
     #[test]

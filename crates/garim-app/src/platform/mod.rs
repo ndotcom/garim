@@ -59,6 +59,14 @@ mod self_check;
 mod tray_menu;
 #[cfg_attr(
     not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+mod update_bundle;
+#[cfg_attr(
+    not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 mod update_dir;
@@ -78,6 +86,7 @@ mod update_unpack;
 mod windows;
 
 pub use lock_watch::LockWatch;
+pub(crate) use update_bundle::{BundleRefusal, UpdateExpected};
 
 /// The system this build runs on, for what differs by system in the
 /// window: its frame and some wording.
@@ -1252,6 +1261,123 @@ fn nearest_existing(path: &Path) -> Option<&Path> {
 )]
 pub(crate) fn update_offered(system: System) -> bool {
     auto_update(system) && cfg!(target_arch = "aarch64")
+}
+
+/// The product's check of an unpacked or installed update bundle `app`
+/// against `expected` (ADR-0029): on macOS `update_bundle`'s check with
+/// the real signature check (`macos::check_bundle_at`), the running
+/// system's version (`macos::system_version()`), this process's
+/// architecture (an architecture Garim does not build for is
+/// [`BundleRefusal::Architecture`]) and the system's tools; on every other
+/// system [`BundleRefusal::Signature`] (there is no check to run, and
+/// nothing installs there). Blocks while the tools and the signature check
+/// run: call it off the window's thread. Writes, removes and logs nothing.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+pub(crate) fn check_update_bundle_at(
+    app: &Path,
+    expected: &UpdateExpected<'_>,
+) -> Result<(), BundleRefusal> {
+    #[cfg(target_os = "macos")]
+    {
+        let wanted =
+            update_bundle::running(std::env::consts::ARCH).ok_or(BundleRefusal::Architecture)?;
+        update_bundle::check_update_bundle(
+            app,
+            expected,
+            (macos::system_version(), wanted),
+            &mut update_unpack::SystemTools,
+            &macos::check_bundle_at,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, expected);
+        Err(BundleRefusal::Signature)
+    }
+}
+
+/// The entry of the update bundle's check, on a scratch directory of each
+/// test's own under the temporary directory.
+#[cfg(test)]
+mod update_bundle_tests {
+    use super::*;
+    use crate::updater::{SelfVerdict, Team, Version};
+
+    /// The entry's verdict on `app` for a made-up team and version.
+    fn entry_on(app: &Path) -> Result<(), BundleRefusal> {
+        let verdict = SelfVerdict::Passed {
+            team: Team::parse("ABCDE12345").unwrap(),
+        };
+        let version = Version::parse("1.2.3").unwrap();
+        let expected = UpdateExpected::held(&verdict, &version).unwrap();
+        check_update_bundle_at(app, &expected)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_entry_refuses_where_no_check_exists() {
+        let scratch = crate::instance::tests::Scratch::new("entry-elsewhere");
+        let app = scratch.dir().join("Garim.app");
+        assert_eq!(entry_on(&app), Err(BundleRefusal::Signature));
+    }
+
+    /// The real signature check returns at once on an unsigned directory,
+    /// without the network (its flags say so).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_entry_refuses_a_bundle_that_is_not_signed() {
+        let scratch = crate::instance::tests::Scratch::new("entry-unsigned");
+        let app = scratch.dir().join("Garim.app");
+        std::fs::create_dir_all(app.join("Contents").join("MacOS")).unwrap();
+        assert_eq!(entry_on(&app), Err(BundleRefusal::Signature));
+    }
+
+    /// The macOS arm's code lines, from the entry's signature to the other
+    /// arm's attribute, comment lines skipped, in `text`, which is read by
+    /// lines after CRLF is turned into LF (a Windows checkout has CRLF).
+    fn macos_arm(text: &str) -> Vec<String> {
+        let text = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("pub(crate) fn check_update_bundle_at("))
+            .expect("the entry");
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| line.trim() == "#[cfg(not(target_os = \"macos\"))]")
+                .expect("the other arm");
+        lines[start..end]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// What no behaviour test can tell on a machine without a signed
+    /// Garim: that the product hands the check the running system's
+    /// version and the real signature check, not a constant or a stand-in.
+    /// The file is read in both line endings, each through the same
+    /// reading, as the update scan's tests feed it CRLF forms.
+    #[test]
+    fn the_entry_hands_the_real_system_version_and_signature_check_to_the_check() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
+        let lf = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for text in [lf, crlf] {
+            let arm = macos_arm(&text);
+            for name in ["macos::system_version()", "macos::check_bundle_at"] {
+                assert!(arm.iter().any(|line| line.contains(name)), "{name}");
+            }
+        }
+    }
 }
 
 /// The update's install place, on a scratch directory of each test's own
