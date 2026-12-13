@@ -238,3 +238,44 @@ data = model.SerializeToString()
 SHA-256 of the bytes, as provenance only (no test checks it; the tests
 check that the model loads and returns the red channel):
 `2ac25146acfeb385033c48215d0c693c2f0a2e031c9317733566fa8441fa2ca2`.
+
+## The synthetic multiclass model (`tests/matte_hook/multiclass.rs`, `MULTICLASS_FIXTURE`)
+
+A 160-byte ONNX model with exactly the multiclass segmenter's input and
+output names and shapes (`input_29` f32 `[1, 256, 256, 3]`, `Identity` f32
+`[1, 256, 256, 6]`): one `Concat` node of the input with itself on axis 3,
+so the six logits of a pixel are its R, G, B, R, G, B, known values for
+the person-weight test. It has no weights and no constants. It is not a
+model of anything and is not bundled (nothing under `models/`). Garim's
+own work, made on 2026-12-14, under the repository's licence
+(GPL-3.0-or-later).
+
+Its bytes are a constant in the test, with no copy on disk, as the matte
+fixture's are. Unlike that fixture it was not written by Python: it was
+encoded by hand in protobuf's wire format (ModelProto: `ir_version` 8, the
+graph, `opset_import` of the default domain at 18; one NodeProto with the
+two inputs, the output, `op_type` `Concat` and the INT attribute `axis` 3;
+the graph's name `multiclass_fixture`; the input's and the output's
+ValueInfoProto with element type FLOAT and the four fixed dimensions), as
+the bytes the package `onnx` writes for these lines:
+
+```python
+from onnx import TensorProto, helper as h
+graph = h.make_graph(
+    [h.make_node("Concat", ["input_29", "input_29"], ["Identity"], axis=3)],
+    "multiclass_fixture",
+    [h.make_tensor_value_info("input_29", TensorProto.FLOAT, [1, 256, 256, 3])],
+    [h.make_tensor_value_info("Identity", TensorProto.FLOAT, [1, 256, 256, 6])])
+model = h.make_model(graph, opset_imports=[h.make_opsetid("", 18)], ir_version=8)
+```
+
+That the bytes are this model is shown by the tests, not by a comparison
+with Python's output: ONNX Runtime loads them, reports the names and
+shapes the segmenter checks, and returns the input twice
+(`the_fixture_multiclass_model_gives_the_expected_weights`). The refusal
+test changes single bytes of the constant (the output's channel count, and
+the input's and the output's height) to make models of other shapes; each
+change is checked against the byte it replaces.
+
+SHA-256 of the bytes, as provenance only (no test checks it):
+`95fbbd034abec1a7aee05f154cf6ab4a4e812af7d129ad576c4a910a299d883a`.

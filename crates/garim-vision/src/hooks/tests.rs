@@ -11,7 +11,10 @@ use super::{
     FRONTAL, FaceSpec, MATTE_HEIGHT, MATTE_INPUT_LEN, MATTE_LEN, MATTE_WIDTH, matte_input,
     parse_landmarks, plausible_face,
 };
-use crate::{eye_distance_px, face_pose, five_point_error, yaw_against_ray};
+use crate::{
+    SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SegmenterKind, eye_distance_px, face_pose,
+    five_point_error, segmenter_input_for, yaw_against_ray,
+};
 
 fn size() -> FrameSize {
     FrameSize::new(1280, 720).unwrap()
@@ -242,5 +245,115 @@ fn matte_input_refuses_a_buffer_of_another_length() {
     for len in [0, MATTE_INPUT_LEN - 1, MATTE_INPUT_LEN + 1, MATTE_LEN] {
         let mut input = vec![0.0; len];
         assert!(!matte_input(&view(&buffer), &mut input), "length {len}");
+    }
+}
+
+/// FNV-1a over the bits of `values`: a fingerprint that changes when any
+/// value changes in any bit.
+fn fingerprint(values: &[f32]) -> u64 {
+    values.iter().fold(0xcbf2_9ce4_8422_2325, |hash, v| {
+        v.to_bits().to_le_bytes().iter().fold(hash, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    })
+}
+
+/// A frame whose sample positions fall between pixels on both axes, so the
+/// landscape input's fingerprint covers the bilinear sample and the rounding.
+fn off_grid() -> FrameBuffer {
+    painted(1000, 700, |x, y| {
+        [
+            (x * 7 % 256) as u8,
+            (y * 5 % 256) as u8,
+            ((x + 3 * y) % 256) as u8,
+        ]
+    })
+}
+
+/// The landscape input's fingerprint on [`off_grid`], taken from the
+/// function as it was before the multiclass kind (origin/main 152650a).
+const LANDSCAPE_FINGERPRINT: u64 = 1_790_374_650_153_906_962;
+
+#[test]
+fn the_landscape_input_is_unchanged() {
+    let buffer = off_grid();
+    let mut input = vec![-1.0; MATTE_INPUT_LEN];
+    assert!(matte_input(&view(&buffer), &mut input));
+    assert_eq!(fingerprint(&input), LANDSCAPE_FINGERPRINT, "matte_input");
+    let mut larger = vec![-1.0; SEGMENT_MAX_INPUT_LEN];
+    assert!(segmenter_input_for(
+        SegmenterKind::Landscape,
+        &view(&buffer),
+        &mut larger
+    ));
+    assert_eq!(
+        fingerprint(&larger[..MATTE_INPUT_LEN]),
+        LANDSCAPE_FINGERPRINT,
+        "segmenter_input_for"
+    );
+}
+
+#[test]
+fn the_kinds_have_the_models_sizes() {
+    use SegmenterKind::{Landscape, Multiclass};
+    let sizes = [Landscape, Multiclass].map(|k| (k.width(), k.height(), k.len(), k.input_len()));
+    assert_eq!(
+        sizes,
+        [
+            (MATTE_WIDTH, MATTE_HEIGHT, MATTE_LEN, MATTE_INPUT_LEN),
+            (256, 256, 65_536, 196_608)
+        ]
+    );
+    assert_eq!(
+        (SEGMENT_MAX_LEN, SEGMENT_MAX_INPUT_LEN),
+        (Multiclass.len(), Multiclass.input_len())
+    );
+}
+
+#[test]
+fn multiclass_input_is_minus_one_to_one_and_stretched() {
+    // At 1280 x 1024 every position x = 5 i, y = 4 j falls on a pixel; the
+    // corner mapping is the landscape input's, with 256 rows.
+    let colour = |x: u32, y: u32| [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8];
+    let buffer = painted(1280, 1024, colour);
+    let kind = SegmenterKind::Multiclass;
+    let mut input = vec![-7.0; kind.input_len()];
+    assert!(segmenter_input_for(kind, &view(&buffer), &mut input));
+    for j in 0..kind.height() {
+        for i in 0..kind.width() {
+            let k = 3 * (j * kind.width() + i);
+            let want =
+                colour(5 * i as u32, 4 * j as u32).map(|c| 2.0 * (f32::from(c) / 255.0) - 1.0);
+            let got = [input[k], input[k + 1], input[k + 2]];
+            let close = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+            assert!(close, "({i}, {j}): {got:?} against {want:?}");
+        }
+    }
+    let black = painted(64, 64, |_, _| [0, 0, 0]);
+    assert!(segmenter_input_for(kind, &view(&black), &mut input));
+    assert!(input.iter().all(|&v| v == -1.0), "black is -1");
+    let white = painted(64, 64, |_, _| [255, 255, 255]);
+    assert!(segmenter_input_for(kind, &view(&white), &mut input));
+    assert!(input.iter().all(|&v| v == 1.0), "white is 1");
+}
+
+#[test]
+fn an_input_box_longer_than_the_kind_is_left_alone_past_its_length() {
+    const UNTOUCHED: f32 = -7.0;
+    let buffer = off_grid();
+    for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+        let mut input = vec![UNTOUCHED; SEGMENT_MAX_INPUT_LEN + 5];
+        assert!(
+            segmenter_input_for(kind, &view(&buffer), &mut input),
+            "{kind:?}"
+        );
+        let (written, past) = input.split_at(kind.input_len());
+        assert!(written.iter().all(|&v| v != UNTOUCHED), "{kind:?} written");
+        assert!(past.iter().all(|&v| v == UNTOUCHED), "{kind:?} past");
+        let mut short = vec![UNTOUCHED; kind.input_len() - 1];
+        assert!(
+            !segmenter_input_for(kind, &view(&buffer), &mut short),
+            "{kind:?} short"
+        );
     }
 }
