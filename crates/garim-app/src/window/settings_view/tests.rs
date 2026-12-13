@@ -5,6 +5,7 @@
 use super::*;
 use crate::i18n::{LanguageChoice, Locale};
 use crate::platform::System;
+use crate::settings::AutoUpdate;
 use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use egui::Key;
 use egui::accesskit::{Role, Toggled};
@@ -155,7 +156,7 @@ fn english_start() -> StartLanguage {
 fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tree {
     let strings = Strings::for_system(locale, System::Macos);
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
-        settings_view(ui, &strings, (user, None, no_fill()), start, None);
+        settings_view(ui, &strings, (user, None, no_fill(), true), start, None);
     })
 }
 
@@ -200,7 +201,7 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
         let section = CameraSection { items, note };
         let user = UserSettings::default();
-        let parts = (&user, Some(section), no_fill());
+        let parts = (&user, Some(section), no_fill(), true);
         settings_view(ui, &strings, parts, &english_start(), None);
     })
 }
@@ -481,6 +482,92 @@ fn the_language_note_follows_the_system_list_against_the_running_locale() {
     }
 }
 
+// 자동 업데이트 (ADR-0029).
+
+/// Whether `tree` holds the radio group named `group`.
+fn has_group(tree: &Tree, group: &str) -> bool {
+    tree.nodes
+        .iter()
+        .any(|node| node.role() == Role::RadioGroup && node.label() == Some(group))
+}
+
+/// The group is drawn exactly when the caller says the system offers the
+/// check, with 켜기 and 끄기 in that order and the stored one chosen.
+#[test]
+fn the_auto_update_group_is_drawn_only_when_offered() {
+    for locale in [Locale::En, Locale::Ko] {
+        for (offered, stored) in [
+            (true, AutoUpdate::On),
+            (true, AutoUpdate::Off),
+            (false, AutoUpdate::On),
+        ] {
+            let user = UserSettings {
+                auto_update: stored,
+                ..UserSettings::default()
+            };
+            let mut screen = Screen::new(locale, user);
+            screen.auto_update = offered;
+            let tree = screen.pass(Vec::new());
+            let group = screen.label("settings-auto-update");
+            assert_eq!(has_group(&tree, &group), offered, "{locale:?} {offered}");
+            if offered {
+                let on = (
+                    screen.label("settings-auto-update-on"),
+                    stored == AutoUpdate::On,
+                );
+                let off = (
+                    screen.label("settings-auto-update-off"),
+                    stored == AutoUpdate::Off,
+                );
+                assert_eq!(items_of(&tree, &group), [on, off], "{locale:?}");
+            }
+        }
+    }
+}
+
+/// A click on 끄기 returns the settings with the setting off and nothing
+/// else changed; 켜기 turns it back on.
+#[test]
+fn choosing_off_writes_the_setting() {
+    for locale in [Locale::En, Locale::Ko] {
+        let mut screen = Screen::new(locale, UserSettings::default());
+        let tree = screen.pass(Vec::new());
+        let off = screen.label("settings-auto-update-off");
+        let (outputs, _) = screen.click(rect_of(&tree, &off).center());
+        let expected = UserSettings {
+            auto_update: AutoUpdate::Off,
+            ..UserSettings::default()
+        };
+        assert_eq!(outputs[1].chosen, Some(expected), "{locale:?}");
+        assert_eq!(screen.user, expected, "{locale:?}");
+        let tree = screen.pass(Vec::new());
+        let on = screen.label("settings-auto-update-on");
+        screen.click(rect_of(&tree, &on).center());
+        assert_eq!(screen.user, UserSettings::default(), "{locale:?}");
+    }
+}
+
+/// The group stands after 언어 and its note, before 가림 정보.
+#[test]
+fn the_auto_update_group_sits_after_the_language_group() {
+    for locale in [Locale::En, Locale::Ko] {
+        let user = UserSettings {
+            language: LanguageChoice::Ko,
+            ..UserSettings::default()
+        };
+        let mut screen = Screen::new(locale, user);
+        let tree = screen.pass(Vec::new());
+        let note = screen.label("settings-language-note");
+        let note = bounds(showing(&tree, &note).expect("the language note"));
+        let language = rect_of(&tree, &screen.label("settings-language"));
+        let group = rect_of(&tree, &screen.label("settings-auto-update"));
+        let about = rect_of(&tree, &screen.label("settings-about"));
+        assert!(language.bottom() <= group.top(), "{locale:?}");
+        assert!(note.bottom() <= group.top(), "{locale:?}: under the note");
+        assert!(group.bottom() <= about.top(), "{locale:?}: above 가림 정보");
+    }
+}
+
 // 가릴 화면: the fill block under 화면 전체를 가리기, and its picture line.
 
 /// A Settings screen whose choices are stored at once, as the App's
@@ -492,6 +579,8 @@ struct Screen {
     user: UserSettings,
     thumb: Option<egui::TextureHandle>,
     link: bool,
+    /// Whether the 자동 업데이트 group is drawn (macOS's answer).
+    auto_update: bool,
     out: SettingsOutput,
 }
 
@@ -503,6 +592,7 @@ impl Screen {
             user,
             thumb: None,
             link: true,
+            auto_update: true,
             out: SettingsOutput::default(),
         }
     }
@@ -513,7 +603,7 @@ impl Screen {
             link: self.link,
             reveal: false,
         };
-        let parts = (&self.user, None, fill);
+        let parts = (&self.user, None, fill, self.auto_update);
         self.out = settings_view(ui, &self.strings, parts, &english_start(), None);
         if let Some(next) = self.out.chosen {
             self.user = next;

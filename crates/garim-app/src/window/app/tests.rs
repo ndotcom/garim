@@ -12,7 +12,7 @@ use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
 use crate::theme::contrast::ratio;
-use crate::updater::{FailureKind, Version};
+use crate::updater::{FailureKind, SelfOff, SelfVerdict, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{
@@ -4718,13 +4718,28 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
     wheel_until_node_inside(ctx, app, Role::RadioButton, &name);
+    // egui spreads a wheel's scroll over the passes after it: let the list
+    // come to rest, or the click falls where the row was a pass before.
+    let mut last = None;
+    for _ in 0..60 {
+        let tree = pass_of(ctx, app);
+        let (_, node) = node_of(&tree, Role::RadioButton, &name).expect("no item");
+        let now = bounds(node);
+        if last == Some(now) {
+            break;
+        }
+        last = Some(now);
+    }
     choose_item(ctx, app, id);
 }
 
-/// Every name and value in a pass of `app`, sorted.
+/// Every name and value in a pass of `app`, sorted, each once: a label in
+/// view carries its text as its name and its value, one scrolled out of
+/// view as one of them.
 fn sorted_texts(ctx: &egui::Context, app: &mut App) -> Vec<String> {
     let mut texts = pass_of(ctx, app).texts();
     texts.sort();
+    texts.dedup();
     texts
 }
 
@@ -11752,37 +11767,91 @@ fn the_block_keeps_the_windows_bottom_corners() {
 // The update check's row on About (ADR-0026).
 
 /// A scripted update check: the state the test sets with the count of
-/// checks ended, in one cell as the handle keeps them, every trigger the
-/// window asked with, and the wake the window gave. An ask moves the state
-/// to `Checking`, as the handle's `check` does on the caller's thread.
+/// checks ended, in one cell as the handle keeps them, every ask that
+/// reached it (the trigger and the setting it carried), and the wake the
+/// window gave. It answers an ask as the product's handle does: through
+/// the gate with its own `offered` and verdict, then by the state; an ask
+/// it starts moves the state to `Checking`, as the handle's `check` does on
+/// the caller's thread.
 #[derive(Clone)]
 struct ScriptedUpdates {
     run: Rc<RefCell<(UpdateState, u64)>>,
-    asked: Rc<RefCell<Vec<Trigger>>>,
+    asked: Rc<RefCell<Vec<(Trigger, bool)>>>,
     wake: Rc<RefCell<Option<Wake>>>,
+    offered: Rc<Cell<bool>>,
+    verdict: Rc<RefCell<SelfVerdict>>,
 }
 
 impl ScriptedUpdates {
+    /// Offered the automatic check, its verdict pending.
     fn new(state: UpdateState) -> ScriptedUpdates {
         ScriptedUpdates {
             run: Rc::new(RefCell::new((state, 0))),
             asked: Rc::default(),
             wake: Rc::default(),
+            offered: Rc::new(Cell::new(true)),
+            verdict: Rc::default(),
         }
     }
 
     /// The window's seam over this script.
     fn seam(&self) -> UpdateSeam {
-        let (run, asked) = (Rc::clone(&self.run), Rc::clone(&self.asked));
+        let script = self.clone();
         let (now, wake) = (Rc::clone(&self.run), Rc::clone(&self.wake));
+        let verdict = Rc::clone(&self.verdict);
         UpdateSeam {
             snapshot: Box::new(move || now.borrow().clone()),
-            ask_update: Box::new(move |trigger| {
-                asked.borrow_mut().push(trigger);
-                run.borrow_mut().0 = UpdateState::Checking;
-            }),
+            ask_update: Box::new(move |trigger, setting_on| script.answer(trigger, setting_on)),
+            verdict: Box::new(move || verdict.borrow().clone()),
             set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
         }
+    }
+
+    /// Records the ask and answers it as the handle would.
+    fn answer(&self, trigger: Trigger, setting_on: bool) -> crate::updater::Asked {
+        use crate::updater::{Asked, Automatic, may_check};
+        self.asked.borrow_mut().push((trigger, setting_on));
+        let automatic = Automatic {
+            offered: self.offered.get(),
+            setting_on,
+            passed: matches!(*self.verdict.borrow(), SelfVerdict::Passed { .. }),
+        };
+        if !may_check(trigger, automatic) {
+            return Asked::Refused;
+        }
+        let mut run = self.run.borrow_mut();
+        match run.0 {
+            UpdateState::Unavailable => Asked::Unavailable,
+            UpdateState::Checking => Asked::InFlight,
+            _ => {
+                run.0 = UpdateState::Checking;
+                Asked::Started
+            }
+        }
+    }
+
+    /// The check at start's verdict as the seam reports it.
+    fn set_verdict(&self, verdict: SelfVerdict) {
+        *self.verdict.borrow_mut() = verdict;
+    }
+
+    /// The state the seam reports.
+    fn snapshot_state(&self) -> UpdateState {
+        self.run.borrow().0.clone()
+    }
+
+    /// The triggers of every ask that reached the seam, in order.
+    fn triggers(&self) -> Vec<Trigger> {
+        self.asked
+            .borrow()
+            .iter()
+            .map(|(trigger, _)| *trigger)
+            .collect()
+    }
+
+    /// How many asks of the schedule reached the seam.
+    fn scheduled_asks(&self) -> usize {
+        self.triggers().iter().filter(|it| !it.is_press()).count()
     }
 
     /// Sets the state and leaves the count of checks ended as it is.
@@ -11857,9 +11926,11 @@ const FAILURE_KINDS: [FailureKind; 12] = [
 ];
 
 /// The messages of the row, the newer-version sentence aside.
-const UPDATE_IDS: [&str; 6] = [
+const UPDATE_IDS: [&str; 8] = [
     "about-update-check",
     "about-update-sentence",
+    "about-update-sentence-automatic",
+    "about-update-not-automatic",
     "about-update-checking",
     "about-update-latest",
     "about-update-failed",
@@ -11982,7 +12053,7 @@ fn about_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app) = on_about(system, locale);
-            app.updates = UpdateSeam::of(UpdateHandle::new());
+            app.updates = UpdateSeam::of(UpdateHandle::new(false));
             let product = pass_of(&ctx, &mut app);
             check_button(&product, &app);
             for text in every_result_text(&app) {
@@ -12054,7 +12125,7 @@ fn the_idle_row_shows_the_sentence_and_an_enabled_button_and_no_result() {
         let tree = pass_of(&ctx, &mut app);
         let (_, button) = check_button(&tree, &app);
         assert!(!button.is_disabled(), "{system:?}");
-        let sentence = app.strings.label("about-update-sentence");
+        let sentence = shown_sentence(&app);
         assert_eq!(lines_showing(&tree, &sentence).len(), 1, "{system:?}");
         for text in every_result_text(&app) {
             assert!(!tree.texts().contains(&text), "{system:?} {text}");
@@ -12088,7 +12159,7 @@ fn the_version_rows_label_shares_its_values_centre() {
             let label = label_bounds(&tree, &name);
             let value = label_bounds(&tree, env!("CARGO_PKG_VERSION"));
             let button = bounds_of(&tree, Role::Button, &check_name(&app));
-            let sentence = label_bounds(&tree, &app.strings.label("about-update-sentence"));
+            let sentence = label_bounds(&tree, &shown_sentence(&app));
             let small = tokens::size::BUTTON_SMALL;
             assert!((button.height() - small).abs() < 0.5, "{case}: {button:?}");
             let centre = button.center().y;
@@ -12121,7 +12192,7 @@ fn the_check_button_is_described_by_what_a_press_reveals() {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
-            let sentence = app.strings.label("about-update-sentence");
+            let sentence = shown_sentence(&app);
             let (_, button) = check_button(&tree, &app);
             assert_eq!(button.description(), Some(sentence.as_str()), "{locale:?}");
         }
@@ -12133,7 +12204,7 @@ fn a_click_on_check_now_asks_once() {
     for system in SYSTEMS {
         let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
-        assert_eq!(*script.asked.borrow(), [Trigger::Press], "{system:?}");
+        assert_eq!(script.triggers(), [Trigger::Press], "{system:?}");
         shown_twice(&ctx, |ui| app.both(ui));
         assert_eq!(script.asks(), 1, "{system:?}");
         assert_eq!(app.screen, Screen::About, "{system:?}");
@@ -12183,7 +12254,7 @@ fn an_accessibility_click_asks_once() {
         let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
         accessibility_click(&ctx, &mut app, target);
         shown_twice(&ctx, |ui| app.both(ui));
-        assert_eq!(*script.asked.borrow(), [Trigger::Press], "{system:?}");
+        assert_eq!(script.triggers(), [Trigger::Press], "{system:?}");
     }
 }
 
@@ -12349,7 +12420,7 @@ fn the_licences_row_follows_the_update_block() {
             }
             let note = app.strings.label("about-licences-note");
             let top = bounds(lines_showing(&tree, &note)[0].1).top();
-            let sentence = app.strings.label("about-update-sentence");
+            let sentence = shown_sentence(&app);
             let [(_, update)] = lines_showing(&tree, &sentence)[..] else {
                 panic!("{case}: the update sentence is not one Label");
             };
@@ -12994,7 +13065,7 @@ fn focusing_the_check_button_brings_its_sentence_into_view() {
     for system in SYSTEMS {
         let (ctx, mut app, _) = about_updating(system, Locale::Pseudo, UpdateState::Idle);
         let name = check_name(&app);
-        let sentence = app.strings.label("about-update-sentence");
+        let sentence = shown_sentence(&app);
         let rects = |tree: &Tree| {
             let [(_, line)] = lines_showing(tree, &sentence)[..] else {
                 panic!("not one sentence");
@@ -13013,15 +13084,32 @@ fn focusing_the_check_button_brings_its_sentence_into_view() {
     }
 }
 
+/// The three notes About can be in, as the setting and the verdict give
+/// them on macOS: the setting off (today's sentence), on with a pending
+/// verdict (the automatic sentence), on with an off verdict (today's
+/// sentence and the line under it).
+fn every_note() -> [(AutoUpdate, SelfVerdict); 3] {
+    [
+        (AutoUpdate::Off, SelfVerdict::Pending),
+        (AutoUpdate::On, SelfVerdict::Pending),
+        (AutoUpdate::On, SelfVerdict::Off(SelfOff::NoTeamEntry)),
+    ]
+}
+
 /// Every look fits the window's width in English, Korean and the pseudo
-/// locale: the button, the version beside it and the result line, and the
-/// version is not drawn under the button.
+/// locale, under every note: the button, the version beside it and the
+/// result line, and the version is not drawn under the button.
 #[test]
 fn every_update_state_fits_in_every_language() {
     let width = tokens::size::WINDOW_WIDTH + 0.5;
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        for (locale, (setting, verdict)) in [Locale::En, Locale::Ko, Locale::Pseudo]
+            .into_iter()
+            .flat_map(|locale| every_note().map(|note| (locale, note)))
+        {
             let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+            app.saved.user.auto_update = setting;
+            script.set_verdict(verdict);
             click_check(&ctx, &mut app);
             let version = env!("CARGO_PKG_VERSION");
             for answer in [UpdateState::Checking, UpdateState::UpToDate, newer()] {
@@ -13048,6 +13136,132 @@ fn every_update_state_fits_in_every_language() {
     }
 }
 
+/// The sentence under 지금 확인 that `app` shows over a rig whose verdict
+/// is pending: the automatic one on macOS with the setting on.
+fn shown_sentence(app: &App) -> String {
+    let automatic = app.system == System::Macos && app.saved.user.auto_update == AutoUpdate::On;
+    app.strings.label(if automatic {
+        "about-update-sentence-automatic"
+    } else {
+        "about-update-sentence"
+    })
+}
+
+/// About's sentence and the line under it: the automatic sentence on macOS
+/// with the setting on and a verdict passed or pending; today's sentence
+/// otherwise, with the line "does not check by itself" under it on macOS
+/// with the setting on and a verdict off. The button is described by the
+/// sentence shown.
+#[test]
+fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
+    let verdicts = [
+        SelfVerdict::Pending,
+        passed_verdict(),
+        SelfVerdict::Off(SelfOff::NoTeamEntry),
+        SelfVerdict::Off(SelfOff::Bundle(-67062)),
+    ];
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            for setting in [AutoUpdate::On, AutoUpdate::Off] {
+                for verdict in &verdicts {
+                    let case = format!("{system:?} {locale:?} {setting:?} {verdict:?}");
+                    let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+                    app.saved.user.auto_update = setting;
+                    script.set_verdict(verdict.clone());
+                    let tree = pass_of(&ctx, &mut app);
+                    let on = system == System::Macos && setting == AutoUpdate::On;
+                    let off = matches!(verdict, SelfVerdict::Off(_));
+                    let (sentence, other) = if on && !off {
+                        ("about-update-sentence-automatic", "about-update-sentence")
+                    } else {
+                        ("about-update-sentence", "about-update-sentence-automatic")
+                    };
+                    let (sentence, other) = (app.strings.label(sentence), app.strings.label(other));
+                    assert_eq!(lines_showing(&tree, &sentence).len(), 1, "{case}");
+                    assert!(!tree.texts().contains(&other), "{case}");
+                    let (_, button) = check_button(&tree, &app);
+                    assert_eq!(button.description(), Some(sentence.as_str()), "{case}");
+                    let line = app.strings.label("about-update-not-automatic");
+                    let lines = lines_showing(&tree, &line).len();
+                    assert_eq!(lines, usize::from(on && off), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The one painted text that shows exactly `text` in `tree`.
+fn painted_text<'t>(tree: &'t Tree, text: &str) -> &'t TextShape {
+    let [found] = painted_texts(tree, text)[..] else {
+        panic!("{text}: not painted once");
+    };
+    found
+}
+
+/// The line "does not check by itself" is information: a plain label with
+/// no live property, under the sentence and drawn exactly as it is (the
+/// same font and colour), with nothing else painted for it.
+#[test]
+fn the_not_automatic_line_is_plain() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app, script) = about_updating(System::Macos, locale, UpdateState::Idle);
+        script.set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
+        let line = app.strings.label("about-update-not-automatic");
+        let sentence = app.strings.label("about-update-sentence");
+        // Painted only once in view.
+        let mut tree = pass_of(&ctx, &mut app);
+        for _ in 0..20 {
+            let rect = label_bounds(&tree, &line);
+            if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+                break;
+            }
+            frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+            tree = pass_of(&ctx, &mut app);
+        }
+        let [(_, node)] = lines_showing(&tree, &line)[..] else {
+            panic!("{locale:?}: not one line");
+        };
+        assert_eq!(node.role(), Role::Label, "{locale:?}");
+        assert_eq!(node.live(), None, "{locale:?}");
+        let [(_, above)] = lines_showing(&tree, &sentence)[..] else {
+            panic!("{locale:?}: not one sentence");
+        };
+        assert!(bounds(node).top() >= bounds(above).bottom(), "{locale:?}");
+        let (drawn, model) = (painted_text(&tree, &line), painted_text(&tree, &sentence));
+        assert_eq!(painted_colours(drawn), painted_colours(model), "{locale:?}");
+        let font = |shape: &TextShape| shape.galley.job.sections[0].format.font_id.clone();
+        assert_eq!(font(drawn), font(model), "{locale:?}");
+        let live = tree
+            .nodes
+            .iter()
+            .filter(|node| node.live().is_some())
+            .count();
+        assert_eq!(live, 1, "{locale:?}: only the bar's title is live");
+    }
+}
+
+/// A check the schedule started while About is open ends in a new polite
+/// node, as a pressed one does: the window counts the checks ended.
+#[test]
+fn a_scheduled_result_while_about_is_open_is_a_new_polite_node() {
+    let (ctx, mut app, script) = about_updating(System::Macos, Locale::En, UpdateState::Idle);
+    script.set_verdict(passed_verdict());
+    app.take_updates(script.seam(), Arc::from(waker(&ctx)));
+    let mut clocks = Clocks::new();
+    schedule_at(&mut app, clocks.now);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    let tree = pass_of(&ctx, &mut app);
+    let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
+    assert_eq!(live, Some(Live::Polite), "checking");
+    script.finish(UpdateState::UpToDate);
+    script.wake();
+    let tree = pass_of(&ctx, &mut app);
+    let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+    assert_eq!(live, Some(Live::Polite), "the result");
+    assert_eq!(script.triggers(), [Trigger::Schedule]);
+}
+
 /// The examples' seam is `Idle` (or `Checking`) until it is asked, then
 /// shows its answer and wakes the window; it asks nothing by itself.
 #[test]
@@ -13065,14 +13279,14 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
         }));
         assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
         let before = woken.load(Ordering::SeqCst);
-        (seam.ask_update)(Trigger::Press);
+        (seam.ask_update)(Trigger::Press, true);
         assert_eq!((seam.snapshot)(), (answer, 1));
         assert_eq!(woken.load(Ordering::SeqCst), before + 1);
     }
     // An answer of `Checking` is not a check that ended: it does not count.
     let checking = UpdateSeam::answering(UpdateState::Checking);
     assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0));
-    (checking.ask_update)(Trigger::Press);
+    (checking.ask_update)(Trigger::Press, true);
     assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0));
 }
 
@@ -13082,7 +13296,7 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
 fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
     let seam = UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam");
     assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
-    (seam.ask_update)(Trigger::Press);
+    (seam.ask_update)(Trigger::Press, true);
     assert_eq!((seam.snapshot)(), (newer(), 1));
     for refused in ["0.2", "v0.2.0", "", "0.02.0"] {
         assert!(
@@ -13092,9 +13306,9 @@ fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
     }
 }
 
-/// `run` gives the window the parts' update seam and wires its wake to the
-/// context's repaint; `main` builds it over the product's handle. Read by
-/// lines, for either line ending.
+/// `run` gives the window the parts' update seam with the context's
+/// repaint as its wake, once, through `take_updates`; `main` builds it
+/// over the product's handle. Read by lines, for either line ending.
 #[test]
 fn run_gives_the_window_its_update_seam_and_the_wake() {
     for ending in ["\n", "\r\n"] {
@@ -13104,16 +13318,459 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
         let body = &file[start..];
         let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
         let made = body.find("letmutapp=App::new(").expect(body);
-        let given = body.find("app.updates=parts.updates;").expect(body);
-        let wired = body
-            .find("(app.updates.set_wake)(Arc::from(waker(&cc.egui_ctx)));")
+        let taken = body
+            .find("app.take_updates(parts.updates,Arc::from(waker(&cc.egui_ctx)));")
             .expect(body);
-        assert!(made < given && given < wired, "{body}");
+        assert!(made < taken, "{body}");
+        assert_eq!(body.matches("take_updates(").count(), 1, "{body}");
+        assert!(!body.contains("app.updates="), "{body}");
         let main = compact_outside_tests(&with(include_str!("../../main.rs")));
         let start = main.find("fnopen_window(").expect("open_window");
-        let made = main[start..].find("letupdates=garim_app::updater::UpdateHandle::new();");
+        let made = main[start..].find(
+            "letupdates=garim_app::updater::UpdateHandle::new(garim_app::platform::auto_update(",
+        );
         let built = main[start..].find("updates:garim_app::window::UpdateSeam::of(updates),");
         assert!(made.is_some() && made < built, "{}", &main[start..]);
+    }
+}
+
+// The automatic update check's schedule (ADR-0029, section 6).
+
+/// The verdict that permits the automatic check.
+fn passed_verdict() -> SelfVerdict {
+    SelfVerdict::Passed {
+        team: crate::updater::Team::parse("ABCDE12345").expect("a team"),
+    }
+}
+
+/// Every reason a run does not update itself.
+const SELF_OFFS: [SelfOff; 8] = [
+    SelfOff::NoTeamEntry,
+    SelfOff::BadTeamEntry,
+    SelfOff::RequirementText,
+    SelfOff::RunningCode(-67050),
+    SelfOff::NotABundle,
+    SelfOff::Bundle(-67062),
+    SelfOff::Panicked,
+    SelfOff::Spawn,
+];
+
+/// The two clocks a logic pass reads, stepped together or apart.
+struct Clocks {
+    now: (Instant, SystemTime),
+}
+
+impl Clocks {
+    fn new() -> Clocks {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        Clocks {
+            now: (Instant::now(), wall),
+        }
+    }
+}
+
+/// One logic pass's schedule at `now`, as `logic` makes it.
+fn schedule_at(app: &mut App, now: (Instant, SystemTime)) {
+    app.pass_schedule(now);
+}
+
+/// Passes `count` times, each `period` later on both clocks.
+fn logic_passes(app: &mut App, clocks: &mut Clocks, count: u32, period: Duration) {
+    for _ in 0..count {
+        clocks.now.0 += period;
+        clocks.now.1 += period;
+        schedule_at(app, clocks.now);
+    }
+}
+
+const HALF_SECOND: Duration = Duration::from_millis(500);
+const MINUTE: Duration = Duration::from_secs(60);
+/// Minutes in a day.
+const DAY_MINUTES: u32 = 24 * 60;
+
+fn auto_update(on: bool) -> AutoUpdate {
+    if on { AutoUpdate::On } else { AutoUpdate::Off }
+}
+
+/// An app on `system` with 자동 업데이트 `on`, over a rig that is offered
+/// the check with a passed verdict, so only the app keeps an ask from
+/// reaching it; its updates taken as `run` takes them, the day's fraction
+/// 0.5, and its first logic pass made at the clocks' start.
+fn scheduled(system: System, on: bool) -> (App, ScriptedUpdates, Clocks) {
+    let mut app = app(system);
+    app.saved.user.auto_update = auto_update(on);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(passed_verdict());
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.fraction = Box::new(|| 0.5);
+    let clocks = Clocks::new();
+    schedule_at(&mut app, clocks.now);
+    (app, script, clocks)
+}
+
+/// From the first check, taken at 30 s, to the second at the fraction 0.5
+/// of the next window, in minutes.
+const TO_SECOND_CHECK: u32 = DAY_MINUTES + DAY_MINUTES / 2;
+
+#[test]
+fn the_first_scheduled_ask_is_thirty_seconds_after_start_and_not_before() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 59, HALF_SECOND);
+    assert_eq!(script.asks(), 0, "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn one_ask_per_day_at_the_drawn_moment() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1, "before the drawn moment");
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, DAY_MINUTES - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2, "a second in the same day");
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 3);
+}
+
+#[test]
+fn no_scheduled_ask_reaches_the_seam_while_the_setting_is_off() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 0);
+}
+
+#[test]
+fn no_scheduled_ask_reaches_the_seam_off_macos() {
+    for system in [System::Windows, System::Linux] {
+        let (mut app, script, mut clocks) = scheduled(system, true);
+        assert!(app.schedule.is_none(), "{system:?}: a schedule");
+        logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+#[test]
+fn a_pending_verdict_holds_the_first_check_and_does_not_lose_it() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    script.set_verdict(SelfVerdict::Pending);
+    logic_passes(&mut app, &mut clocks, 10, MINUTE);
+    assert_eq!(script.asks(), 0, "asked while pending");
+    script.set_verdict(passed_verdict());
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn an_off_verdict_asks_nothing() {
+    for off in SELF_OFFS {
+        let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+        script.set_verdict(SelfVerdict::Off(off));
+        logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+        assert_eq!(script.asks(), 0, "{off:?}");
+    }
+}
+
+#[test]
+fn a_scheduled_check_due_while_one_is_in_flight_is_not_started_and_stays_due() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    // A press's check, still running at 30 s.
+    script.set(UpdateState::Checking);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1, "not asked at 30 s");
+    logic_passes(&mut app, &mut clocks, 2, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 3, "not asked again while due");
+    // That check finishes while the day's check is due: it takes it.
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 3, "asked after the check ended");
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 4, "the next window's check");
+}
+
+#[test]
+fn a_pressed_check_that_finishes_while_one_is_due_takes_it() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    script.set_verdict(SelfVerdict::Pending);
+    logic_passes(&mut app, &mut clocks, 80, HALF_SECOND);
+    app.take_about(AboutAction::CheckForUpdates);
+    script.finish(UpdateState::UpToDate);
+    script.set_verdict(passed_verdict());
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.triggers(), [Trigger::Press]);
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1, "the next window's check");
+}
+
+#[test]
+fn a_press_finishing_while_off_takes_the_due_check() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 120, HALF_SECOND);
+    app.take_about(AboutAction::CheckForUpdates);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 2, MINUTE);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Press, false)]);
+    logic_passes(&mut app, &mut clocks, 2, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1, "the next window's check");
+}
+
+#[test]
+fn a_press_before_the_due_moment_does_not_move_the_schedule() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 20, HALF_SECOND);
+    app.take_about(AboutAction::CheckForUpdates);
+    logic_passes(&mut app, &mut clocks, 37, HALF_SECOND);
+    // The press's check finishes at 29 s.
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.triggers(), [Trigger::Press], "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.triggers(), [Trigger::Press, Trigger::Schedule]);
+}
+
+#[test]
+fn a_failed_scheduled_check_is_not_asked_again_before_the_next_day() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::Failed(FailureKind::Connect));
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1);
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+}
+
+#[test]
+fn a_refused_scheduled_ask_is_not_taken() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    script.offered.set(false);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    logic_passes(&mut app, &mut clocks, 3, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 4, "taken though refused");
+    assert_eq!(script.snapshot_state(), UpdateState::Idle);
+}
+
+#[test]
+fn turning_the_setting_off_stops_the_asks_at_once() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 1);
+}
+
+#[test]
+fn turning_off_during_a_scheduled_check_lets_it_finish_and_asks_nothing_more() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.snapshot_state(), UpdateState::Checking);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    logic_passes(&mut app, &mut clocks, 10, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 1);
+    assert_eq!(script.snapshot_state(), UpdateState::UpToDate);
+}
+
+#[test]
+fn time_spent_off_counts_and_an_overdue_check_is_asked_when_turned_on() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 10, MINUTE);
+    assert_eq!(script.asks(), 0);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn a_week_off_asks_once_when_turned_on() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 7 * DAY_MINUTES, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1);
+}
+
+#[test]
+fn off_and_on_again_within_a_day_asks_nothing_more() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 121, MINUTE);
+    assert_eq!(script.asks(), 1);
+}
+
+#[test]
+fn turned_on_before_the_due_moment_waits_out_the_rest() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 20, HALF_SECOND);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, 39, HALF_SECOND);
+    assert_eq!(script.asks(), 0, "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn a_sleep_of_days_asks_once() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    // Asleep: the wall clock runs on, the monotonic one stands.
+    clocks.now.1 += Duration::from_secs(3 * 24 * 60 * 60);
+    schedule_at(&mut app, clocks.now);
+    assert_eq!(script.scheduled_asks(), 2);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+}
+
+#[test]
+fn a_wall_clock_set_back_does_not_stall_the_asks() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    clocks.now.1 -= Duration::from_secs(24 * 60 * 60);
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 61, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1);
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+}
+
+#[test]
+fn the_wake_never_asks() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    for _ in 0..50 {
+        script.wake();
+    }
+    logic_passes(&mut app, &mut clocks, 59, HALF_SECOND);
+    for _ in 0..50 {
+        script.wake();
+    }
+    assert_eq!(script.asks(), 0);
+}
+
+#[test]
+fn the_scripted_seams_refuse_the_schedule() {
+    use crate::updater::Asked as Answer;
+    let seams = [
+        UpdateSeam::answering(UpdateState::UpToDate),
+        UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam"),
+    ];
+    for seam in seams {
+        let woken = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&woken);
+        (seam.set_wake)(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        for setting_on in [false, true] {
+            assert_eq!(
+                (seam.ask_update)(Trigger::Schedule, setting_on),
+                Answer::Refused
+            );
+        }
+        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        assert_eq!((seam.verdict)(), SelfVerdict::Pending);
+        assert_eq!((seam.ask_update)(Trigger::Press, true), Answer::Started);
+    }
+    let none = UpdateSeam::unavailable();
+    assert_eq!(
+        (none.ask_update)(Trigger::Schedule, true),
+        Answer::Unavailable
+    );
+    assert_eq!((none.verdict)(), SelfVerdict::Pending);
+}
+
+#[test]
+fn a_press_passes_the_live_setting() {
+    for system in SYSTEMS {
+        let (mut app, script, _) = scheduled(system, true);
+        app.take_about(AboutAction::CheckForUpdates);
+        script.finish(UpdateState::UpToDate);
+        app.saved.user.auto_update = AutoUpdate::Off;
+        app.take_about(AboutAction::CheckForUpdates);
+        let macos = system == System::Macos;
+        let expected = [(Trigger::Press, macos), (Trigger::Press, false)];
+        assert_eq!(*script.asked.borrow(), expected, "{system:?}");
+    }
+}
+
+#[test]
+fn choosing_on_off_macos_changes_nothing_but_the_stored_setting() {
+    for system in [System::Windows, System::Linux] {
+        let (mut app, script, mut clocks) = scheduled(system, false);
+        for on in [true, false, true] {
+            app.saved.user.auto_update = auto_update(on);
+            logic_passes(&mut app, &mut clocks, DAY_MINUTES, MINUTE);
+            assert!(app.schedule.is_none(), "{system:?}");
+        }
+        assert_eq!(script.asks(), 0, "{system:?}");
+        assert_eq!(app.saved.user.auto_update, AutoUpdate::On, "{system:?}");
+    }
+}
+
+#[test]
+fn take_updates_makes_a_schedule_only_where_offered() {
+    for system in SYSTEMS {
+        let mut app = app(system);
+        assert!(app.schedule.is_none(), "{system:?} before");
+        let script = ScriptedUpdates::new(UpdateState::Idle);
+        app.take_updates(script.seam(), Arc::new(|| {}));
+        assert_eq!(
+            app.schedule.is_some(),
+            system == System::Macos,
+            "{system:?}"
+        );
+    }
+}
+
+#[test]
+fn take_updates_makes_none_over_an_unavailable_seam() {
+    let mut app = app(System::Macos);
+    app.take_updates(UpdateSeam::unavailable(), Arc::new(|| {}));
+    assert!(app.schedule.is_none());
+    let script = ScriptedUpdates::new(UpdateState::Unavailable);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    assert!(app.schedule.is_none());
+}
+
+/// Settings draws the 자동 업데이트 group on macOS only, whatever is stored.
+#[test]
+fn the_auto_update_group_shows_on_macos_only() {
+    for system in SYSTEMS {
+        for stored in [AutoUpdate::On, AutoUpdate::Off] {
+            let ctx = themed();
+            let mut app = app(system);
+            app.saved.user.auto_update = stored;
+            app.set_screen(&ctx, Screen::Settings);
+            let tree = pass_of(&ctx, &mut app);
+            let group = app.strings.label("settings-auto-update");
+            let shown = tree
+                .nodes
+                .iter()
+                .any(|node| node.role() == Role::RadioGroup && node.label() == Some(&group));
+            assert_eq!(shown, system == System::Macos, "{system:?} {stored:?}");
+        }
     }
 }
 

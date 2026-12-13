@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The opt-in update check (ADR-0026): one signed file asked for when the
-//! user presses a button, and nothing else.
+//! The update check (ADR-0026, ADR-0029): one signed file asked for when
+//! the user presses a button, or when the window's schedule says the day's
+//! check is due, and nothing else. Nothing is downloaded or installed.
 //!
 //! Invariant: nothing here connects unless [`UpdateHandle::check`] is
 //! called with a trigger [`may_check`] allows, and only after the key list
-//! holds keys; there is no timer, no setting and no "last checked". A
-//! check sends one GET of a fixed address (no version, no id) and follows
+//! holds keys. A press always may; the schedule only where the system
+//! offers the automatic check, while the user's setting is on and the
+//! check at start has passed. Nothing about a check is stored. A
+//! check sends one GET of a fixed address (no version, no id), the same
+//! for a press and the schedule, and follows
 //! redirects only to GitHub's hosts; the file is verified with a
 //! compiled-in minisign key before anything of it is parsed. The module
 //! reaches nothing of the camera, frames or landmarks; what a check logs is
@@ -28,14 +32,7 @@ pub use version::Version;
 mod fetch;
 mod manifest;
 mod redirect;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the automatic update check, which is not built"
-    )
-)]
-mod schedule;
+pub(crate) mod schedule;
 mod self_check;
 mod version;
 
@@ -155,18 +152,57 @@ pub const QUIET_LOG_TARGETS: &[&str] =
 /// How long one check may take, redirects included.
 const CHECK_BUDGET: Duration = Duration::from_secs(30);
 
-/// What asked for a check. One variant: nothing but a press may ask
-/// (ADR-0026).
+/// What asked for a check: a press (ADR-0026) or the schedule (ADR-0029).
+/// Both send the same one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
     /// The user pressed the button that asks.
     Press,
+    /// The schedule says the day's check is due.
+    Schedule,
+}
+
+impl Trigger {
+    /// Whether the user pressed for this check.
+    pub fn is_press(self) -> bool {
+        matches!(self, Trigger::Press)
+    }
+}
+
+/// What the gate needs to know for a check nobody pressed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Automatic {
+    /// Whether this system offers the automatic check
+    /// (`platform::auto_update`).
+    pub offered: bool,
+    /// Whether the user's setting 자동 업데이트 is on, as it stands at the ask.
+    pub setting_on: bool,
+    /// Whether the check at start has passed ([`SelfVerdict::Passed`]).
+    pub passed: bool,
 }
 
 /// Whether `trigger` may start a check. Every attempt passes this one
-/// function.
-pub fn may_check(trigger: Trigger) -> bool {
-    matches!(trigger, Trigger::Press)
+/// function. A press always may; the schedule only when all three of
+/// `automatic`'s conditions hold.
+pub fn may_check(trigger: Trigger, automatic: Automatic) -> bool {
+    match trigger {
+        Trigger::Press => true,
+        Trigger::Schedule => automatic.offered && automatic.setting_on && automatic.passed,
+    }
+}
+
+/// What became of an ask of [`UpdateHandle::check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// A check began: its thread started, or its start failed and the
+    /// check ended at once as [`FailureKind::Spawn`].
+    Started,
+    /// [`may_check`] said no; nothing changed.
+    Refused,
+    /// A check is in flight; nothing changed.
+    InFlight,
+    /// The state is [`UpdateState::Unavailable`]; nothing is ever asked.
+    Unavailable,
 }
 
 /// What the window shows about updates.
@@ -221,6 +257,8 @@ struct Shared {
     make_get: MakeGet,
     spawn: Spawn,
     self_check: SelfCheck,
+    /// Whether this system offers the automatic check; fixed for the run.
+    offered: bool,
 }
 
 impl Shared {
@@ -256,21 +294,18 @@ pub struct UpdateHandle {
     shared: Arc<Shared>,
 }
 
-impl Default for UpdateHandle {
-    fn default() -> Self {
-        UpdateHandle::new()
-    }
-}
-
 impl UpdateHandle {
     /// The product's handle: its compiled-in keys, this build's version and
-    /// the real client. Decodes the keys and nothing else: no client,
-    /// provider or verifier is built until a check runs. A key that does
-    /// not decode makes the handle [`UpdateState::Unavailable`]. In the
-    /// crate's own test build its client and its thread start panic, so no
-    /// unit test can reach the network through it.
-    pub fn new() -> UpdateHandle {
+    /// the real client; `offered` says whether this system offers the
+    /// automatic check (`platform::auto_update`). Decodes the keys and
+    /// nothing else: no client, provider or verifier is built until a check
+    /// runs. A key that does not decode makes the handle
+    /// [`UpdateState::Unavailable`]. In the crate's own test build its
+    /// client and its thread start panic, so no unit test can reach the
+    /// network through it.
+    pub fn new(offered: bool) -> UpdateHandle {
         UpdateHandle::build(
+            offered,
             product_keys(),
             env!("CARGO_PKG_VERSION"),
             product_make_get(),
@@ -281,15 +316,22 @@ impl UpdateHandle {
     /// A handle over scripted requests and a scripted thread start.
     #[cfg(test)]
     pub(crate) fn with(
+        offered: bool,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
         spawn: Spawn,
     ) -> UpdateHandle {
-        UpdateHandle::build(keys, running, make_get, spawn)
+        UpdateHandle::build(offered, keys, running, make_get, spawn)
     }
 
-    fn build(keys: Vec<PublicKey>, running: &str, make_get: MakeGet, spawn: Spawn) -> UpdateHandle {
+    fn build(
+        offered: bool,
+        keys: Vec<PublicKey>,
+        running: &str,
+        make_get: MakeGet,
+        spawn: Spawn,
+    ) -> UpdateHandle {
         let state = if keys.is_empty() {
             UpdateState::Unavailable
         } else {
@@ -303,6 +345,7 @@ impl UpdateHandle {
             make_get,
             spawn,
             self_check: SelfCheck::default(),
+            offered,
         };
         UpdateHandle {
             shared: Arc::new(shared),
@@ -325,20 +368,29 @@ impl UpdateHandle {
         (run.state.clone(), run.finished)
     }
 
-    /// Starts one check on a thread of its own and returns at once. Does
-    /// nothing when [`may_check`] says no, while a check is in flight, or
-    /// when the state is [`UpdateState::Unavailable`]. A check in flight at
-    /// quit is abandoned, never joined.
-    pub fn check(&self, trigger: Trigger) {
-        if !may_check(trigger) {
-            return;
+    /// Starts one check on a thread of its own and returns at once.
+    /// `setting_on` is the user's setting 자동 업데이트 as it stands at this
+    /// ask; the handle keeps no copy of it. Does nothing, and says why,
+    /// when [`may_check`] says no (with this handle's `offered`, the
+    /// setting and the check at start's verdict), when the state is
+    /// [`UpdateState::Unavailable`], or while a check is in flight. A check
+    /// in flight at quit is abandoned, never joined.
+    pub fn check(&self, trigger: Trigger, setting_on: bool) -> Asked {
+        let automatic = Automatic {
+            offered: self.shared.offered,
+            setting_on,
+            passed: matches!(self.shared.self_check.verdict(), SelfVerdict::Passed { .. }),
+        };
+        if !may_check(trigger, automatic) {
+            return Asked::Refused;
         }
         {
             let mut run = lock(&self.shared.run);
-            if matches!(run.state, UpdateState::Checking | UpdateState::Unavailable) {
-                return;
+            match run.state {
+                UpdateState::Unavailable => return Asked::Unavailable,
+                UpdateState::Checking => return Asked::InFlight,
+                _ => run.state = UpdateState::Checking,
             }
-            run.state = UpdateState::Checking;
         }
         self.shared.wake();
         let shared = Arc::clone(&self.shared);
@@ -352,6 +404,7 @@ impl UpdateHandle {
             tracing::info!(outcome = outcome(&state), "update check finished");
             self.shared.finish(state);
         }
+        Asked::Started
     }
 
     /// `wake` is called once per change of state, from any thread, with no
@@ -363,8 +416,9 @@ impl UpdateHandle {
     }
 
     /// The holder of the check at start's verdict: every handle cloned from
-    /// this one hands out the same holder. Nothing in the handle reads it
-    /// yet; it is pending until the check at start sets it.
+    /// this one hands out the same holder, the one [`UpdateHandle::check`]
+    /// reads for the schedule's gate. It is pending until the check at
+    /// start sets it.
     pub fn self_check(&self) -> SelfCheck {
         self.shared.self_check.clone()
     }

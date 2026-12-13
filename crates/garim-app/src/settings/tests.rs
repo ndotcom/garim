@@ -86,6 +86,7 @@ fn all_changed() -> UserSettings {
         background: BackgroundEffect::Blur,
         background_picture: BackgroundPicture::Studio,
         language: LanguageChoice::Ko,
+        auto_update: AutoUpdate::Off,
     }
 }
 
@@ -161,7 +162,7 @@ fn a_stored_whole_face_reads_as_mosaic_with_one_warning() {
         "style = \"whole-face\"\ncolour = \"blue\"\nmosaic = \"coarse\"\n\
          emoji = \"panda\"\nface-lost = \"cover\"\nface-lost-fill = \"image\"\n\
          margin = \"very-generous\"\nbackground = \"blur\"\nbackground-picture = \"studio\"\n\
-         language = \"ko\"\n",
+         language = \"ko\"\nauto-update = \"off\"\n",
     )
     .unwrap();
     let (settings, warnings) = warnings_during(|| load(&scratch.file()));
@@ -252,7 +253,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
     let scratch = Scratch::new("unparseable");
     fs::write(scratch.file(), "not toml [[").unwrap();
     save(&scratch.file(), &all_changed()).unwrap();
-    assert_eq!(table_of(&scratch.file()).len(), 10);
+    assert_eq!(table_of(&scratch.file()).len(), 11);
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -260,7 +261,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
 /// variant does not compile here until its count is raised, and then
 /// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
 /// in `settings.rs` lists it too, so no variant can load as the default.
-fn variant_counts() -> [(usize, usize); 12] {
+fn variant_counts() -> [(usize, usize); 13] {
     let style = |it: CoverStyle| match it {
         CoverStyle::Mask | CoverStyle::Mosaic | CoverStyle::Emoji => 3,
     };
@@ -312,6 +313,9 @@ fn variant_counts() -> [(usize, usize); 12] {
     let guide = |it: Guide| match it {
         Guide::Pending | Guide::Done => 2,
     };
+    let auto_update = |it: AutoUpdate| match it {
+        AutoUpdate::On | AutoUpdate::Off => 2,
+    };
     // `FaceLostSetting` is not stored, but `pipeline()` maps `FaceLost` onto
     // it, so a new face-lost variant in the core must be mapped there too.
     let face_lost_setting = |it: FaceLostSetting| match it {
@@ -335,6 +339,7 @@ fn variant_counts() -> [(usize, usize); 12] {
         ),
         (language(ALL_LANGUAGES[0]), ALL_LANGUAGES.len()),
         (guide(ALL_GUIDES[0]), ALL_GUIDES.len()),
+        (auto_update(ALL_AUTO_UPDATES[0]), ALL_AUTO_UPDATES.len()),
         (
             face_lost_setting(FaceLostSetting::StrongBlur),
             ALL_FACE_LOST.len(),
@@ -364,6 +369,7 @@ fn every_type_lists_all_its_variants() {
     assert!(distinct(&BackgroundPicture::ALL));
     assert!(distinct(&ALL_LANGUAGES));
     assert!(distinct(&ALL_GUIDES));
+    assert!(distinct(&ALL_AUTO_UPDATES));
 }
 
 /// Every combination of every key's values (the styles a file may name),
@@ -381,18 +387,21 @@ fn every_combination() -> Vec<UserSettings> {
                             for margin in ALL_MARGINS {
                                 for background in ALL_BACKGROUNDS {
                                     for language in ALL_LANGUAGES {
-                                        all.push(UserSettings {
-                                            style,
-                                            colour,
-                                            mosaic,
-                                            emoji,
-                                            face_lost,
-                                            face_lost_fill,
-                                            margin,
-                                            background,
-                                            background_picture: BackgroundPicture::default(),
-                                            language,
-                                        });
+                                        for auto_update in ALL_AUTO_UPDATES {
+                                            all.push(UserSettings {
+                                                style,
+                                                colour,
+                                                mosaic,
+                                                emoji,
+                                                face_lost,
+                                                face_lost_fill,
+                                                margin,
+                                                background,
+                                                background_picture: BackgroundPicture::default(),
+                                                language,
+                                                auto_update,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -408,9 +417,9 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 69984 takes minutes on macOS.
+    // syncs to disk, which for all 139968 takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 3 * 6 * 3 * 6 * 4 * 2 * 3 * 3 * 3);
+    assert_eq!(all.len(), 3 * 6 * 3 * 6 * 4 * 2 * 3 * 3 * 3 * 2);
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
@@ -430,6 +439,7 @@ fn every_value_round_trips() {
             background: ALL_BACKGROUNDS[step % ALL_BACKGROUNDS.len()],
             background_picture: BackgroundPicture::ALL[step],
             language: ALL_LANGUAGES[step % ALL_LANGUAGES.len()],
+            auto_update: ALL_AUTO_UPDATES[step % ALL_AUTO_UPDATES.len()],
         };
         save(&scratch.file(), &settings).unwrap();
         assert_eq!(load(&scratch.file()), settings);
@@ -540,6 +550,8 @@ fn file_names_match_the_module_doc() {
     }
     seen.sort();
     let expected: Vec<(String, String)> = [
+        ("auto-update", "off"),
+        ("auto-update", "on"),
         ("background", "blur"),
         ("background", "image"),
         ("background", "none"),
@@ -940,6 +952,7 @@ fn the_hold_is_on_exactly_under_the_mask_style() {
                                         background: BackgroundEffect::None,
                                         background_picture: BackgroundPicture::default(),
                                         language,
+                                        auto_update: AutoUpdate::On,
                                     };
                                     for picture in [true, false] {
                                         let render = settings.pipeline(picture).render;
@@ -1004,6 +1017,63 @@ fn the_language_is_not_a_pipeline_setting() {
                 ..all_changed()
             };
             assert_eq!(settings.pipeline(picture), base, "{language:?}");
+        }
+    }
+}
+
+#[test]
+fn auto_update_round_trips_and_an_unknown_value_is_on() {
+    let scratch = Scratch::new("auto-update");
+    for auto_update in [AutoUpdate::On, AutoUpdate::Off] {
+        let settings = UserSettings {
+            auto_update,
+            ..UserSettings::default()
+        };
+        save(&scratch.file(), &settings).unwrap();
+        assert_eq!(load(&scratch.file()), settings, "{auto_update:?}");
+    }
+    assert_eq!(
+        table_of(&scratch.file())
+            .get("auto-update")
+            .and_then(|v| v.as_str()),
+        Some("off")
+    );
+    for unknown in ["\"no\"", "\"OFF\"", "\"\"", "false", "0"] {
+        fs::write(
+            scratch.file(),
+            format!("auto-update = {unknown}\nmargin = \"snug\"\n"),
+        )
+        .unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(settings.auto_update, AutoUpdate::On, "{unknown}");
+        assert_eq!(settings.margin, CoverMargin::Snug, "{unknown}");
+        assert_eq!(warnings.len(), 1, "{unknown}: {warnings:?}");
+    }
+}
+
+#[test]
+fn a_file_without_the_key_reads_as_on() {
+    let scratch = Scratch::new("auto-update-missing");
+    fs::write(scratch.file(), "margin = \"snug\"\n").unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.auto_update, AutoUpdate::On);
+    assert_eq!(settings.margin, CoverMargin::Snug);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(UserSettings::default().auto_update, AutoUpdate::On);
+}
+
+/// The automatic update check is the window's business: the running loop's
+/// settings do not depend on it.
+#[test]
+fn auto_update_is_not_a_pipeline_setting() {
+    for picture in [true, false] {
+        let base = all_changed().pipeline(picture);
+        for auto_update in [AutoUpdate::On, AutoUpdate::Off] {
+            let settings = UserSettings {
+                auto_update,
+                ..all_changed()
+            };
+            assert_eq!(settings.pipeline(picture), base, "{auto_update:?}");
         }
     }
 }

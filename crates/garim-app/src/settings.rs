@@ -43,6 +43,7 @@
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
 //! | `language` | `system`, `en`, `ko` |
+//! | `auto-update` | `on`, `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
@@ -151,6 +152,10 @@ pub struct UserSettings {
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,
+    /// 자동 업데이트: whether Garim asks about a newer version by itself.
+    /// Read and written on every system; shown and in effect on macOS only
+    /// (`platform::auto_update`). Not part of [`UserSettings::pipeline`].
+    pub auto_update: AutoUpdate,
 }
 
 impl Default for UserSettings {
@@ -166,6 +171,7 @@ impl Default for UserSettings {
             background: BackgroundEffect::None,
             background_picture: BackgroundPicture::default(),
             language: LanguageChoice::default(),
+            auto_update: AutoUpdate::default(),
         }
     }
 }
@@ -242,6 +248,18 @@ pub enum FaceLost {
     Freeze,
     /// 그대로 보여주기.
     AsIs,
+}
+
+/// The two choices of 자동 업데이트 (ADR-0029): whether Garim asks about a
+/// newer version by itself, about once a day. A press of the button in
+/// About asks under either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AutoUpdate {
+    /// 켜기, the default.
+    #[default]
+    On,
+    /// 끄기: nothing is asked without a press.
+    Off,
 }
 
 /// The six cover colours of ui-spec section 4, by name; their values are
@@ -512,6 +530,13 @@ fn settings_from(table: &Table) -> UserSettings {
             language_name,
             defaults.language,
         ),
+        auto_update: read_key(
+            table,
+            "auto-update",
+            &ALL_AUTO_UPDATES,
+            auto_update_name,
+            defaults.auto_update,
+        ),
     }
 }
 
@@ -583,6 +608,7 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
         ("background", background_name(settings.background)),
         ("background-picture", settings.background_picture.name()),
         ("language", language_name(settings.language)),
+        ("auto-update", auto_update_name(settings.auto_update)),
     ] {
         table.insert(key.to_owned(), Value::String(name.to_owned()));
     }
@@ -756,6 +782,15 @@ const fn language_name(language: LanguageChoice) -> &'static str {
         LanguageChoice::System => "system",
         LanguageChoice::En => "en",
         LanguageChoice::Ko => "ko",
+    }
+}
+
+const ALL_AUTO_UPDATES: [AutoUpdate; 2] = [AutoUpdate::On, AutoUpdate::Off];
+
+const fn auto_update_name(auto_update: AutoUpdate) -> &'static str {
+    match auto_update {
+        AutoUpdate::On => "on",
+        AutoUpdate::Off => "off",
     }
 }
 

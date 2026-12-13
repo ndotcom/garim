@@ -42,4 +42,8 @@ language-name-en = English
 language-name-ko = 한국어
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = 다음에 가림을 열 때 바뀌어요.
+# 자동 업데이트 (ADR-0029), shown on macOS only.
+settings-auto-update = 자동 업데이트
+settings-auto-update-on = 켜기
+settings-auto-update-off = 끄기
 settings-about = 가림 정보

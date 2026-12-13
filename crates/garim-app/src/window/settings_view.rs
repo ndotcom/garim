@@ -2,7 +2,8 @@
 //! The body of the Settings screen, which replaces the main view in the
 //! same window under a top bar with a back button (`docs/ui-spec.md`
 //! section 7): a scrolling list of 영상에서 얼굴을 못 찾을 때, 가리는 범위,
-//! 언어 and the 가림 정보 row that opens About. The other rows of ui-spec 7
+//! 언어, 자동 업데이트 (where the system offers the automatic update check)
+//! and the 가림 정보 row that opens About. The other rows of ui-spec 7
 //! come with later steps.
 //!
 //! Invariants:
@@ -46,7 +47,7 @@ use garim_core::{CoverMargin, WholeFrameFill};
 use crate::artwork::BackgroundPicture;
 use crate::i18n::{LanguageChoice, Locale, Strings, resolve};
 use crate::keeper::{CameraChoice, CameraList};
-use crate::settings::{FaceLost, UserSettings};
+use crate::settings::{AutoUpdate, FaceLost, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{self, CameraItems};
@@ -100,6 +101,9 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     LANGUAGES[1].label_id,
     LANGUAGES[2].label_id,
     LANGUAGE_NOTE_ID,
+    AUTO_UPDATE_ID,
+    AUTO_UPDATES[0].label_id,
+    AUTO_UPDATES[1].label_id,
     ABOUT_ID,
 ];
 
@@ -122,6 +126,7 @@ const FREEZE_DETAIL_ID: &str = "settings-freeze-detail";
 const MARGIN_ID: &str = "settings-margin";
 const LANGUAGE_ID: &str = "settings-language";
 const LANGUAGE_NOTE_ID: &str = "settings-language-note";
+const AUTO_UPDATE_ID: &str = "settings-auto-update";
 const ABOUT_ID: &str = "settings-about";
 
 /// The confirmation shown before 그대로 보여주기 is stored: its title, its
@@ -236,6 +241,23 @@ const LANGUAGES: &[Choice<LanguageChoice>] = &[
     },
 ];
 
+/// 자동 업데이트 (ADR-0029): 켜기, the default, then 끄기; nothing asks
+/// (turning it off lowers no protection, and a press still asks).
+const AUTO_UPDATES: &[Choice<AutoUpdate>] = &[
+    Choice {
+        value: AutoUpdate::On,
+        label_id: "settings-auto-update-on",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: AutoUpdate::Off,
+        label_id: "settings-auto-update-off",
+        asks_first: false,
+        detail_id: None,
+    },
+];
+
 /// What the 언어 note compares a stored choice with: the locale this run
 /// uses and the system's languages, both as they were at start. The
 /// window's strings never change while it runs, so the note says when the
@@ -318,8 +340,14 @@ pub(crate) struct SettingsOutput {
 }
 
 /// The parts of the settings the list shows: the stored settings, the
-/// 카메라 group when it is shown, and what the 가릴 화면 block needs.
-type Shown<'a> = (&'a UserSettings, Option<CameraSection<'a>>, FillSection<'a>);
+/// 카메라 group when it is shown, what the 가릴 화면 block needs, and
+/// whether the 자동 업데이트 group is shown (`platform::auto_update`).
+type Shown<'a> = (
+    &'a UserSettings,
+    Option<CameraSection<'a>>,
+    FillSection<'a>,
+    bool,
+);
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
 /// the top, then the list showing `user`, with the 언어 note decided
@@ -329,7 +357,7 @@ type Shown<'a> = (&'a UserSettings, Option<CameraSection<'a>>, FillSection<'a>);
 pub(crate) fn settings_view(
     ui: &mut Ui,
     strings: &Strings,
-    (user, camera, fill): Shown<'_>,
+    shown: Shown<'_>,
     language: &StartLanguage,
     warning: Option<&str>,
 ) -> SettingsOutput {
@@ -343,13 +371,14 @@ pub(crate) fn settings_view(
         // a focused control's scroll one pass later, so the ring would be
         // drawn off-screen for a frame.
         .animated(false)
-        .show(ui, |ui| list(ui, strings, (user, camera, fill), language))
+        .show(ui, |ui| list(ui, strings, shown, language))
         .inner
 }
 
 /// The rows, top to bottom: 카메라 and its note while it applies (when
 /// the group is shown), 영상에서 얼굴을 못 찾을 때 and its note,
-/// 가리는 범위, 언어 and its note while it applies, 가림 정보. The camera
+/// 가리는 범위, 언어 and its note while it applies, 자동 업데이트 where the
+/// system offers it, 가림 정보. The camera
 /// comes first because every other setting acts on its picture, as OBS's
 /// capture source lists its device first, Chromium's camera page its
 /// device list above the rest, and Signal's devices section its camera
@@ -357,7 +386,7 @@ pub(crate) fn settings_view(
 fn list(
     ui: &mut Ui,
     strings: &Strings,
-    (user, camera, fill): Shown<'_>,
+    (user, camera, fill, auto_update): Shown<'_>,
     language: &StartLanguage,
 ) -> SettingsOutput {
     // The rows carry their own padding, as the CSS's do.
@@ -385,6 +414,14 @@ fn list(
     // From this pass's choice, so the note never lags the radio mark.
     if language.changes_at_next_start(next.language) {
         note(ui, &strings.label(LANGUAGE_NOTE_ID));
+    }
+    if auto_update {
+        let group = Id::unique("garim-settings-auto-update");
+        let current = user.auto_update;
+        if let Some(choice) = choice_rows(ui, strings, group, AUTO_UPDATE_ID, AUTO_UPDATES, current)
+        {
+            next.auto_update = choice.value;
+        }
     }
     out.chosen = (next != *user).then_some(next);
     ui.add_space(space::X4);
