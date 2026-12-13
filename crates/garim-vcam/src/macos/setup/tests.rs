@@ -9,6 +9,7 @@
 //! the channel waits of the `Blocking` system (`HOLD`, 300 ms), which a
 //! passing run ends as soon as the other side sends.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
@@ -4175,4 +4176,510 @@ fn the_loss_check_is_stale_after_completed() {
     step_on(&mut machine, Event::Timer(Timer::LostCheck(lost)));
     step_on(&mut machine, Event::Listed(false));
     assert_ne!(machine.face().0, DriverSetup::ApprovedNotVisible);
+}
+
+// --- activations from an ended launch ----------------------------------------
+
+/// The kind of an event, one per `Event` variant and one per `Timer`
+/// variant, so a test can say which kinds it stepped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EventKind {
+    Start,
+    Found,
+    Failed,
+    Finished,
+    NeedsApproval,
+    ReplacementCancelled,
+    Replacing,
+    NotSubmitted,
+    Listed,
+    Request,
+    Refresh,
+    Observed,
+    ReadBound,
+    Cap,
+    Settle,
+    Burst,
+    Retry,
+    Confirm,
+    FindingEnd,
+    ReplacedWindow,
+    LostCheck,
+    Stayed,
+}
+
+const EVENT_KINDS: [EventKind; 22] = [
+    EventKind::Start,
+    EventKind::Found,
+    EventKind::Failed,
+    EventKind::Finished,
+    EventKind::NeedsApproval,
+    EventKind::ReplacementCancelled,
+    EventKind::Replacing,
+    EventKind::NotSubmitted,
+    EventKind::Listed,
+    EventKind::Request,
+    EventKind::Refresh,
+    EventKind::Observed,
+    EventKind::ReadBound,
+    EventKind::Cap,
+    EventKind::Settle,
+    EventKind::Burst,
+    EventKind::Retry,
+    EventKind::Confirm,
+    EventKind::FindingEnd,
+    EventKind::ReplacedWindow,
+    EventKind::LostCheck,
+    EventKind::Stayed,
+];
+
+/// Each kind's position in `EVENT_KINDS`. No wildcard arm, so a new
+/// `EventKind` does not compile until it has a position;
+/// `the_kind_list_holds_each_kind_at_its_position` then checks that every
+/// list entry sits at its kind's position. A kind given a position past the
+/// list's end is not caught by either.
+fn kind_index(kind: EventKind) -> usize {
+    match kind {
+        EventKind::Start => 0,
+        EventKind::Found => 1,
+        EventKind::Failed => 2,
+        EventKind::Finished => 3,
+        EventKind::NeedsApproval => 4,
+        EventKind::ReplacementCancelled => 5,
+        EventKind::Replacing => 6,
+        EventKind::NotSubmitted => 7,
+        EventKind::Listed => 8,
+        EventKind::Request => 9,
+        EventKind::Refresh => 10,
+        EventKind::Observed => 11,
+        EventKind::ReadBound => 12,
+        EventKind::Cap => 13,
+        EventKind::Settle => 14,
+        EventKind::Burst => 15,
+        EventKind::Retry => 16,
+        EventKind::Confirm => 17,
+        EventKind::FindingEnd => 18,
+        EventKind::ReplacedWindow => 19,
+        EventKind::LostCheck => 20,
+        EventKind::Stayed => 21,
+    }
+}
+
+/// Every list entry sits at its kind's position, so no kind is listed
+/// twice or out of place.
+fn the_kind_list_holds_each_kind_at_its_position() {
+    for (i, kind) in EVENT_KINDS.into_iter().enumerate() {
+        assert_eq!(kind_index(kind), i, "{kind:?}");
+    }
+}
+
+/// No wildcard arm, so a new `Event` or `Timer` variant does not compile
+/// here until it has a kind.
+fn event_kind(event: &Event) -> EventKind {
+    match *event {
+        Event::Start { .. } => EventKind::Start,
+        Event::Found { .. } => EventKind::Found,
+        Event::Failed { .. } => EventKind::Failed,
+        Event::Finished { .. } => EventKind::Finished,
+        Event::NeedsApproval { .. } => EventKind::NeedsApproval,
+        Event::ReplacementCancelled { .. } => EventKind::ReplacementCancelled,
+        Event::Replacing { .. } => EventKind::Replacing,
+        Event::NotSubmitted { .. } => EventKind::NotSubmitted,
+        Event::Listed(_) => EventKind::Listed,
+        Event::Request => EventKind::Request,
+        Event::Refresh => EventKind::Refresh,
+        Event::Observed => EventKind::Observed,
+        Event::Timer(timer) => match timer {
+            Timer::ReadBound(_) => EventKind::ReadBound,
+            Timer::Cap(_) => EventKind::Cap,
+            Timer::Settle(_) => EventKind::Settle,
+            Timer::Burst(_) => EventKind::Burst,
+            Timer::Retry(_) => EventKind::Retry,
+            Timer::Confirm(_) => EventKind::Confirm,
+            Timer::FindingEnd(_) => EventKind::FindingEnd,
+            Timer::ReplacedWindow(_) => EventKind::ReplacedWindow,
+            Timer::LostCheck(_) => EventKind::LostCheck,
+            Timer::Stayed(_) => EventKind::Stayed,
+        },
+    }
+}
+
+/// Steps a machine whose launch has ended and checks the statement the
+/// tests below pin: no activation is submitted unless the event is
+/// `Request`, and then at most one. `history` collects every event stepped,
+/// for the panic message.
+fn step_quiet(machine: &mut Machine, event: Event, history: &mut Vec<Event>) -> Vec<Effect> {
+    assert_eq!(machine.phase, Phase::Ended, "the launch has not ended");
+    let request = event == Event::Request;
+    history.push(event.clone());
+    let effects = machine.step(event);
+    let activations = activations_in(&effects);
+    let allowed = usize::from(request);
+    assert!(
+        activations.len() <= allowed,
+        "activations {activations:?} after {history:?}"
+    );
+    effects
+}
+
+/// The machine and the effects of each step that built it, for the timers
+/// those steps armed.
+type Built = (Machine, Vec<Vec<Effect>>);
+
+/// As `launched(&[ON])`: read 1, activation 2, re-read 3; nothing alive.
+fn at_rest() -> Built {
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    let steps = vec![
+        machine.step(Event::Start { installed: true }),
+        machine.step(found(1, &[ON])),
+        machine.step(completed(2)),
+        machine.step(found(3, &[ON])),
+    ];
+    assert_eq!(machine.phase, Phase::Ended);
+    assert_eq!((machine.read_alive, machine.request_alive), (None, None));
+    (machine, steps)
+}
+
+/// The launch request 2 answered only "replacement cancelled", which ends
+/// the launch and keeps the request alive; its re-read 3 is in flight and
+/// the camera is listed.
+fn at_rest_with_a_request_in_flight() -> Built {
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    let steps = vec![
+        machine.step(Event::Start { installed: true }),
+        machine.step(found(1, &[ON])),
+        machine.step(Event::ReplacementCancelled { id: 2 }),
+        machine.step(Event::Listed(true)),
+    ];
+    assert_eq!(machine.phase, Phase::Ended);
+    assert_eq!(machine.face().0, DriverSetup::Approved);
+    assert_eq!(machine.request_alive, Some(2));
+    (machine, steps)
+}
+
+/// `at_rest`, then the button's request 4, unanswered.
+fn with_an_unanswered_request() -> Built {
+    let (mut machine, mut steps) = at_rest();
+    steps.push(machine.step(Event::Request));
+    assert_eq!(machine.request_alive, Some(4));
+    (machine, steps)
+}
+
+/// `at_rest`, then the button's request 4 answered "replace" and completed.
+fn after_a_replacement() -> Built {
+    let (mut machine, mut steps) = at_rest();
+    steps.push(machine.step(Event::Request));
+    steps.push(machine.step(Event::Replacing { id: 4 }));
+    steps.push(machine.step(completed(4)));
+    assert_eq!(machine.replaced, Replaced::Open(4));
+    (machine, steps)
+}
+
+/// As `launched(&[])`: the launch read found no entry, so nothing was
+/// submitted.
+fn ended_with_no_entry() -> Built {
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    let steps = vec![
+        machine.step(Event::Start { installed: true }),
+        machine.step(found(1, &[])),
+    ];
+    assert_eq!(machine.phase, Phase::Ended);
+    (machine, steps)
+}
+
+/// Every event that carries the id of a request, for `id`.
+fn id_samples(id: u64) -> Vec<Event> {
+    let finishes = [Finish::Completed, Finish::AfterReboot, Finish::Unknown(1)];
+    let mut samples = vec![
+        found(id, &[ON]),
+        failed(id, 1),
+        Event::NeedsApproval { id },
+        Event::ReplacementCancelled { id },
+        Event::Replacing { id },
+        Event::NotSubmitted { id },
+        Event::Timer(Timer::ReadBound(id)),
+        Event::Timer(Timer::Cap(id)),
+        Event::Timer(Timer::Retry(id)),
+        Event::Timer(Timer::Confirm(id)),
+        Event::Timer(Timer::ReplacedWindow(id)),
+    ];
+    samples.extend(finishes.map(|result| Event::Finished { id, result }));
+    samples
+}
+
+/// Every timer that carries a count, for `n`.
+fn counter_samples(n: u64) -> Vec<Event> {
+    [
+        Timer::Settle(n),
+        Timer::FindingEnd(n),
+        Timer::LostCheck(n),
+        Timer::Stayed(n),
+    ]
+    .map(Event::Timer)
+    .to_vec()
+}
+
+/// From an ended launch, a step submits an activation only if its event is
+/// `Request`, and then at most one. It holds because `submit_activation`
+/// has two callers: the `Request` arm of `apply`, and `decide`, which runs
+/// only while the phase is `Reading`, which only `start` sets, once.
+/// Part 1 steps every kind of event; part 2 steps each timer while it is
+/// live; part 3 shows that `Request` does submit, so the check is not vacuous.
+#[test]
+fn an_ended_launch_submits_an_activation_only_on_request() {
+    every_kind_but_request_submits_nothing();
+    every_timer_while_live_submits_nothing();
+    a_request_submits_when_no_request_is_alive();
+}
+
+/// `Request` submits one activation when no request is alive, none while
+/// one is, and one again once it has ended (answered, or capped).
+fn a_request_submits_when_no_request_is_alive() {
+    let mut history = Vec::new();
+    let (mut machine, _) = at_rest();
+    let effects = step_quiet(&mut machine, Event::Request, &mut history);
+    assert_eq!(activations_in(&effects).len(), 1, "{history:?}");
+
+    let mut history = Vec::new();
+    let (mut machine, _) = at_rest_with_a_request_in_flight();
+    let effects = step_quiet(&mut machine, Event::Request, &mut history);
+    assert_eq!(activations_in(&effects), [] as [u64; 0], "{history:?}");
+    step_quiet(&mut machine, completed(2), &mut history);
+    let effects = step_quiet(&mut machine, Event::Request, &mut history);
+    assert_eq!(activations_in(&effects).len(), 1, "{history:?}");
+
+    let mut history = Vec::new();
+    let (mut machine, _) = with_an_unanswered_request();
+    let effects = step_quiet(&mut machine, Event::Request, &mut history);
+    assert_eq!(activations_in(&effects), [] as [u64; 0], "{history:?}");
+    let effects = step_quiet(&mut machine, Event::Timer(Timer::Cap(4)), &mut history);
+    assert_eq!(reads_in(&effects).len(), 1, "{history:?}");
+    assert_eq!(activations_in(&effects), [] as [u64; 0], "{history:?}");
+    let effects = step_quiet(&mut machine, Event::Request, &mut history);
+    assert!(one(activations_in(&effects)) > 4, "{history:?}");
+}
+
+/// The timer the step's effects arm, of the kind `kind`; panics if that
+/// step armed none, since the sequence then no longer reaches the timer.
+fn armed(effects: &[Effect], kind: EventKind) -> Event {
+    effects
+        .iter()
+        .find_map(|e| match *e {
+            Effect::After(timer, _) if event_kind(&Event::Timer(timer)) == kind => {
+                Some(Event::Timer(timer))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {kind:?} armed in {effects:?}"))
+}
+
+/// Steps `timer` with `step_quiet`, and checks that its live arm in
+/// `Machine::timer` ran: `fired` is false before the step and true after,
+/// which a stale timer (whose arm changes nothing) cannot make true.
+fn fire_live(machine: &mut Machine, timer: Event, history: &mut Vec<Event>, fired: Fired) {
+    assert!(!fired(machine), "already as if fired: {history:?}");
+    let label = format!("{timer:?}");
+    step_quiet(machine, timer, history);
+    assert!(fired(machine), "{label} was not live after {history:?}");
+}
+
+/// What a timer's live arm changes, read from the machine.
+type Fired = fn(&Machine) -> bool;
+
+/// Steps `arming` on the machine, then at once fires the timer of `kind`
+/// that the last of those steps armed, checked with `fired`.
+fn arm_and_fire(mut built: Built, arming: &[Event], kind: EventKind, fired: Fired) {
+    let machine = &mut built.0;
+    let mut history = Vec::new();
+    let mut effects = Vec::new();
+    for event in arming {
+        effects = step_quiet(machine, event.clone(), &mut history);
+    }
+    let timer = armed(&effects, kind);
+    fire_live(machine, timer, &mut history, fired);
+}
+
+/// Fires the timer of `kind` that the builder's last step armed, checked
+/// with `fired`.
+fn fire_from_last_step(built: Built, kind: EventKind, fired: Fired) {
+    let (mut machine, steps) = built;
+    let timer = armed(steps.last().map_or(&[][..], Vec::as_slice), kind);
+    fire_live(&mut machine, timer, &mut Vec::new(), fired);
+}
+
+/// Each `Timer` variant, taken from the effects of the step that armed it
+/// and stepped next; each fire is checked to have run the timer's live arm.
+fn every_timer_while_live_submits_nothing() {
+    let refresh_read = 4;
+    arm_and_fire(at_rest(), &[Event::Refresh], EventKind::ReadBound, |m| {
+        !m.is_read(4)
+    });
+    arm_and_fire(
+        at_rest(),
+        &[Event::Refresh, failed(refresh_read, 1)],
+        EventKind::Retry,
+        |m| m.retry_alive.is_none(),
+    );
+    fire_from_last_step(with_an_unanswered_request(), EventKind::Cap, |m| {
+        m.request_alive.is_none()
+    });
+    // `Burst` has no guard, so it is always live; this checks its arm ran.
+    arm_and_fire(at_rest(), &[Event::Observed], EventKind::Burst, |m| {
+        m.reread
+    });
+    arm_and_fire(
+        at_rest(),
+        &[Event::Listed(true), Event::Listed(false)],
+        EventKind::Settle,
+        |m| matches!(m.settle, Settle::Passed(_)),
+    );
+    fire_from_last_step(after_a_replacement(), EventKind::Confirm, |m| {
+        m.confirming.is_none()
+    });
+    fire_from_last_step(after_a_replacement(), EventKind::ReplacedWindow, |m| {
+        m.replaced == Replaced::Closed
+    });
+    arm_and_fire(
+        after_a_replacement(),
+        &[Event::Listed(true)],
+        EventKind::Stayed,
+        |m| m.stayed,
+    );
+    arm_and_fire(
+        after_a_replacement(),
+        &[Event::Listed(false)],
+        EventKind::LostCheck,
+        |m| m.check_fired,
+    );
+    let no_entry_reread = 2;
+    arm_and_fire(
+        ended_with_no_entry(),
+        &[Event::Refresh, found(no_entry_reread, &[ON])],
+        EventKind::FindingEnd,
+        |m| m.finding_until.is_none(),
+    );
+}
+
+/// Every kind but `Request`, with the ids that are live in some builder
+/// (2, 3, 4) and a stale one, on a fresh machine each time. Pins coverage
+/// of kinds, not that each event was live.
+fn every_kind_but_request_submits_nothing() {
+    the_kind_list_holds_each_kind_at_its_position();
+    let mut samples = vec![
+        Event::Start { installed: true },
+        Event::Listed(true),
+        Event::Listed(false),
+        Event::Refresh,
+        Event::Observed,
+        Event::Timer(Timer::Burst(1)),
+        Event::Timer(Timer::Burst(2)),
+    ];
+    for id in [2, 3, 4, 999] {
+        samples.extend(id_samples(id));
+    }
+    for n in [1, 999] {
+        samples.extend(counter_samples(n));
+    }
+    let builders: [fn() -> Built; 3] = [
+        at_rest,
+        at_rest_with_a_request_in_flight,
+        with_an_unanswered_request,
+    ];
+    let mut stepped = BTreeSet::new();
+    for build in builders {
+        for event in &samples {
+            let (mut machine, _) = build();
+            stepped.insert(event_kind(event));
+            step_quiet(&mut machine, event.clone(), &mut Vec::new());
+        }
+    }
+    for kind in EVENT_KINDS {
+        assert!(
+            kind == EventKind::Request || stepped.contains(&kind),
+            "{kind:?} was not stepped"
+        );
+    }
+}
+
+/// Adds to the walk's pool what a step's effects make possible next: each
+/// armed timer, each answer of a submitted read or activation.
+fn feed(pool: &mut Vec<Event>, effects: &[Effect]) {
+    for effect in effects {
+        match *effect {
+            Effect::After(timer, _) => pool.push(Event::Timer(timer)),
+            Effect::SubmitRead(id) => pool.extend([
+                found(id, &[ON]),
+                found(id, &[]),
+                failed(id, 1),
+                Event::NotSubmitted { id },
+            ]),
+            Effect::SubmitActivation(id) => {
+                pool.extend([
+                    Event::NeedsApproval { id },
+                    Event::Replacing { id },
+                    Event::ReplacementCancelled { id },
+                    failed(id, 1),
+                    Event::NotSubmitted { id },
+                ]);
+                let finishes = [Finish::Completed, Finish::AfterReboot, Finish::Unknown(1)];
+                pool.extend(finishes.map(|result| Event::Finished { id, result }));
+            }
+            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe => {}
+        }
+    }
+}
+
+/// One walk from the builder `start`: each pick takes an event from the
+/// pool, from its last 12 entries when the pick's flag is set (so the
+/// answers and timers the last steps made are often taken soon), else from
+/// all of it.
+fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
+    let builders: [fn() -> Built; 5] = [
+        at_rest,
+        at_rest_with_a_request_in_flight,
+        with_an_unanswered_request,
+        after_a_replacement,
+        ended_with_no_entry,
+    ];
+    let (mut machine, steps) = builders[start]();
+    let mut pool = vec![
+        Event::Request,
+        Event::Refresh,
+        Event::Observed,
+        Event::Listed(true),
+        Event::Listed(false),
+    ];
+    pool.extend(id_samples(999));
+    for effects in &steps {
+        feed(&mut pool, effects);
+    }
+    let mut history = Vec::new();
+    for (recent, index) in picks {
+        let from = if *recent {
+            pool.len().saturating_sub(12)
+        } else {
+            0
+        };
+        let event = pool[from + index.index(pool.len() - from)].clone();
+        let effects = step_quiet(&mut machine, event, &mut history);
+        feed(&mut pool, &effects);
+    }
+}
+
+proptest::proptest! {
+    /// No walk of up to 40 steps from an ended launch submits an activation
+    /// on any event but `Request`, nor more than one on a `Request`. Adds
+    /// breadth to `an_ended_launch_submits_an_activation_only_on_request`
+    /// and claims no coverage; `step_quiet` prints the events of a failing
+    /// walk.
+    #[test]
+    fn no_walk_from_an_ended_launch_submits_an_activation_except_on_request(
+        start in 0..5usize,
+        picks in proptest::collection::vec(
+            (proptest::bool::ANY, proptest::arbitrary::any::<proptest::sample::Index>()),
+            0..=40,
+        ),
+    ) {
+        walk(start, &picks);
+    }
 }

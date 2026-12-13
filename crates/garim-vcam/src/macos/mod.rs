@@ -41,6 +41,7 @@ use crate::copy::copy_rows;
 use crate::sealed::Sealed;
 use crate::taken::Taken;
 
+pub(crate) use self::reader_watch::STALE_AFTER;
 pub(crate) use self::reader_watch::Supervisor;
 pub use self::reader_watch::system_reader_watch;
 pub use self::usage::SystemUsage;

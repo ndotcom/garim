@@ -1861,6 +1861,26 @@ fn a_count_older_than_two_backstops_reads_unknown() {
     assert_eq!(watch.readers_at(stale), ReaderCount::Unknown);
 }
 
+/// The bound the crate publishes is the one the watch applies: a look of
+/// exactly that age still gives the count, a nanosecond later `Unknown`.
+#[test]
+fn the_published_bound_is_the_one_the_watch_judges_by() {
+    let (follow, _) = scripted(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    // Built without `start`, so the only look is the test's.
+    let watch = Supervisor {
+        shared: Arc::new(Shared::new(follow)),
+    };
+    look(&watch);
+    let looked = last_look(&watch);
+    assert_eq!(crate::reader_count_stale_after(), Some(2 * BACKSTOP));
+    let bound = crate::reader_count_stale_after().unwrap();
+    assert_eq!(watch.readers_at(looked + bound), ReaderCount::Known(2));
+    assert_eq!(
+        watch.readers_at(looked + bound + Duration::from_nanos(1)),
+        ReaderCount::Unknown
+    );
+}
+
 #[test]
 fn a_fresh_look_makes_the_count_known_again() {
     let (watch, _) = started(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
