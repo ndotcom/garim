@@ -37,8 +37,7 @@ open (the preview), and sleeps afterwards.
    in the picture: the scene passes through. Start-up, device changes
    and errors send a neutral frame; an error never falls through to the raw frame. Covering is off only
    while the user has chosen 비활성 under 가리는 방식: then no face is
-   covered, the window and the tray say so for as long as it lasts (once the
-   window's control for it is built; nothing sets it before), and
+   covered, the window and the tray say so for as long as it lasts, and
    start-up, device changes and errors still send the neutral frame.
    Garim covers faces
    for appearance; it is not an anonymity tool and is never described as

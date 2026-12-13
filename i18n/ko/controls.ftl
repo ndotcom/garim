@@ -9,6 +9,10 @@ controls-style = 가리는 방식
 controls-style-mask = 마스크
 controls-style-mosaic = 모자이크
 controls-style-emoji = 이모지
+# draft (covering off): not yet confirmed by the maintainer
+controls-style-off = 비활성
+# draft (covering off): not yet confirmed by the maintainer
+controls-off-note = 얼굴을 가리지 않아요
 controls-mask-colour = 마스크 색
 controls-mosaic-size = 모자이크 크기
 controls-emoji = 이모지

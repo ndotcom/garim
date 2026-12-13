@@ -388,9 +388,15 @@ impl ReadingSource {
             },
             settings,
             // Tests here read `composed_frames` growing as "a new frame was
-            // composed". That holds only because under this long limit no
+            // composed". That holds only because under these long limits no
             // frame is sent again inside a test (a resend raises that count
-            // too); do not shorten it without revisiting those waits.
+            // too; it comes 27 s, `Limits::refresh`, after the last attempt),
+            // no capture timeout is handed over as a pair (30 s without a
+            // frame) and no neutral frame is sent at the output limit (60 s);
+            // do not shorten them without revisiting those waits. The one
+            // other frame composed is the start-up neutral frame, which the
+            // output thread sends as it starts: `deliver_and_pass_until`'s
+            // callers wait for it first (`startup_settled`).
             Limits {
                 capture_timeout: Duration::from_secs(30),
                 output_limit: Duration::from_secs(60),
@@ -1134,7 +1140,7 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
                 system,
                 &strings,
                 &shown,
-                (&user, &mut pictures),
+                ((&user, Covering::On), &mut pictures),
                 (false, false, true),
             );
         });
@@ -2189,7 +2195,7 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     let warning = bare.view.bare_output_warning().expect("a bare-face row");
     let warning = app.strings.text(warning);
     let tree = shown_twice(&themed(), |ui| {
-        let choices = (&app.saved.user, &mut app.pictures);
+        let choices = ((&app.saved.user, Covering::On), &mut app.pictures);
         let flags = (app.has_segmenter, false, true);
         paint(ui, System::Macos, &app.strings, &bare, choices, flags);
         app.refusal_dialog(ui.ctx());
@@ -2310,7 +2316,7 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
                 true,
             );
             let tree = frame(&themed(), Vec::new(), |ui| {
-                let choices = (&app.saved.user, &mut app.pictures);
+                let choices = ((&app.saved.user, Covering::On), &mut app.pictures);
                 let flags = (app.has_segmenter, false, true);
                 paint(ui, system, &app.strings, &feeder, choices, flags);
             });
@@ -2842,6 +2848,349 @@ fn a_choice_reaches_the_keeper_in_the_same_pass() {
     );
 }
 
+// Covering switched off (비활성): held in memory by the App, sent to the
+// keeper with every settings snapshot, never written.
+
+/// Every settings snapshot `app` sends to the keeper from now on, in order.
+fn told_settings(app: &mut App) -> Rc<RefCell<Vec<pipeline::Settings>>> {
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let list = Rc::clone(&told);
+    app.told_settings = Some(Box::new(move |sent| list.borrow_mut().push(sent)));
+    told
+}
+
+/// `user`'s snapshot as `app` would send it, with covering as `covering`.
+fn sent_as(app: &App, user: UserSettings, covering: Covering) -> pipeline::Settings {
+    pipeline::Settings {
+        covering,
+        ..user.pipeline_with(app.ready)
+    }
+}
+
+/// Clicks the 가리는 방식 segment named `name` in a pass of `app`.
+fn press_segment(ctx: &egui::Context, app: &mut App, name: &str) {
+    let at = item_at(ctx, app, name);
+    click(ctx, at, |ui| app.both(ui));
+}
+
+#[test]
+fn choosing_off_sends_covering_off_to_the_keeper_once() {
+    let ctx = themed();
+    let mut app = saving(styled(CoverStyle::Mosaic), None);
+    item_at(&ctx, &mut app, "Off");
+    let told = told_settings(&mut app);
+    press_segment(&ctx, &mut app, "Off");
+    let off = sent_as(&app, styled(CoverStyle::Mosaic), Covering::Off);
+    assert_eq!(*told.borrow(), [off]);
+    assert_eq!(app.covering, Covering::Off);
+    assert_eq!(
+        app.saved.user,
+        styled(CoverStyle::Mosaic),
+        "a stored value changed"
+    );
+    assert!(!app.saved.unsaved && app.saved.due.is_none());
+}
+
+#[test]
+fn a_style_press_while_off_sends_once_with_covering_on() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    press_segment(&ctx, &mut app, "Off");
+    let told = told_settings(&mut app);
+    press_segment(&ctx, &mut app, "Mosaic");
+    let mosaic = sent_as(&app, styled(CoverStyle::Mosaic), Covering::On);
+    assert_eq!(*told.borrow(), [mosaic]);
+    assert_eq!(app.covering, Covering::On);
+    // The stored style's own segment while off: nothing stored changes,
+    // and covering comes on with one send all the same.
+    press_segment(&ctx, &mut app, "Off");
+    told.borrow_mut().clear();
+    press_segment(&ctx, &mut app, "Mosaic");
+    assert_eq!(*told.borrow(), [mosaic]);
+    assert_eq!(app.covering, Covering::On);
+}
+
+#[test]
+fn the_current_style_pressed_while_on_sends_nothing() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    item_at(&ctx, &mut app, "Mask");
+    let told = told_settings(&mut app);
+    press_segment(&ctx, &mut app, "Mask");
+    assert!(told.borrow().is_empty(), "{:?}", told.borrow());
+    assert_eq!(app.covering, Covering::On);
+}
+
+/// A colour, a background or a picture chosen while covering is off keeps
+/// it off: through the controls, through `choose` and through the picture
+/// installed by `drain_picks`.
+#[test]
+fn a_colour_or_background_change_while_off_keeps_covering_off() {
+    let mut run = picking(|_| None);
+    // The background model is usable, so 흐림 can be pressed.
+    run.app.has_segmenter = true;
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, "Off");
+    let told = told_settings(&mut run.app);
+    press_segment(&ctx, &mut run.app, "Blur");
+    let colour = UserSettings {
+        colour: crate::settings::Swatch::Pink,
+        ..run.app.saved.user
+    };
+    run.app.choose(colour, Instant::now());
+    run.pick(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::Sea);
+    run.logic();
+    assert_eq!(
+        run.app.ready,
+        Some(BackgroundPicture::Sea.id()),
+        "not installed"
+    );
+    let sent = told.borrow().clone();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(
+        sent.iter().all(|it| it.covering == Covering::Off),
+        "{sent:?}"
+    );
+    assert_eq!(
+        sent[3],
+        sent_as(&run.app, run.app.saved.user, Covering::Off)
+    );
+    assert_eq!(next_start(&run.app, &run.seen).covering, Covering::Off);
+}
+
+#[test]
+fn a_choice_made_in_settings_while_off_keeps_covering_off() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    app.set_screen(&ctx, Screen::Main);
+    press_segment(&ctx, &mut app, "Off");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    // As `a_setting_chosen_with_no_loop_running_reaches_the_next_loop`: a
+    // mouse user scrolls to the item first.
+    let name = app.strings.label("settings-margin-very-generous");
+    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
+    let told = told_settings(&mut app);
+    choose_item(&ctx, &mut app, "settings-margin-very-generous");
+    let chosen = sent_as(&app, margin(CoverMargin::VeryGenerous), Covering::Off);
+    assert_eq!(*told.borrow(), [chosen]);
+    assert_eq!(next_start(&app, &seen), chosen);
+}
+
+#[test]
+fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing() {
+    let mut run = reading();
+    let off = item_at(&run.ctx, &mut run.app, "Off");
+    let told = told_settings(&mut run.app);
+    // The refused Quit opens the dialog in the very pass of the press.
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    click(&run.ctx, off, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    click(&run.ctx, off, |ui| run.app.both(ui));
+    assert_eq!(run.app.covering, Covering::On);
+    assert!(told.borrow().is_empty(), "{:?}", told.borrow());
+}
+
+/// Delivers a frame, waits until the loop has composed a frame after it
+/// ([`composed_at`]), and runs a pass, from `from` ms on, 300 ms apart,
+/// until the pass shows every text of `texts`; the time to deliver the next
+/// frame at. Panics after 40 tries, and as [`composed_at`] does when the
+/// loop composes nothing after a delivery.
+///
+/// When this returns no frame it delivered is in flight, provided that
+/// when it began nothing was in flight and the start-up neutral frame had
+/// been composed ([`startup_settled`]), and that no frame it delivers is
+/// skipped uncounted. Under the rig's limits (`ReadingSource::start_loop`)
+/// the only frames composed are then those delivered here, so each wait is
+/// met by its own frame. A frame planned with covering off and taken after
+/// the loop has read covering on is skipped without being counted as
+/// composed: so the covering a frame is planned under must not change
+/// while it is in flight, which the callers make sure of by waiting for a
+/// keeper turn after each press of the control. A caller may then change a
+/// setting knowing that every frame it delivered was planned before the
+/// change; a frame still in flight could be planned under the new one.
+fn deliver_and_pass_until(run: &mut Reading, from: u64, texts: &[String]) -> u64 {
+    for step in 0..40 {
+        let millis = from + step * 300;
+        composed_at(run, millis);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        let shown = tree.texts();
+        if texts.iter().all(|text| shown.contains(text)) {
+            return millis + 300;
+        }
+    }
+    panic!("the window never showed {texts:?}");
+}
+
+/// A shown app whose loop finds one face and has a reader, covering by
+/// mosaic (a style that asks for no landmarks).
+fn reading_one_face() -> Reading {
+    reading_stored(styled(CoverStyle::Mosaic), false)
+}
+
+/// Waits until the loop's output thread has composed its start-up neutral
+/// frame, which it sends as it starts with no frame delivered and no pass
+/// (`pipeline::output::run`), on its own thread: until then a compose
+/// [`composed_at`] waits for may be that frame and not the one delivered.
+fn startup_settled(run: &Reading) {
+    let seen = run
+        .app
+        .keeper
+        .wait_for_view(|view| composed_frames(view) >= 1, 50);
+    assert!(
+        seen.is_some(),
+        "the start-up neutral frame was not composed"
+    );
+}
+
+/// Presses the 가리는 방식 segment `name`, then waits for a keeper turn:
+/// the press only stores the settings for the keeper
+/// (`Keeper::set_settings`), which hands them to the running loop at the
+/// end of a turn. A frame planned with covering off and taken after the
+/// loop has covering on is skipped without being counted as composed, so
+/// no frame is delivered before the loop has the new covering.
+fn press_and_hand_over(run: &mut Reading, name: &str) {
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, name);
+    assert!(run.app.keeper.wait_for_turn(GUARD), "no keeper turn");
+}
+
+/// The badge and the strip of the not-covering row sent to a reader.
+fn not_covering_sent_texts(app: &App) -> [String; 2] {
+    [
+        app.strings.label("state-badge-not-covering"),
+        app.strings.label("state-strip-not-covering-sent"),
+    ]
+}
+
+#[test]
+fn pressing_off_with_a_reader_turns_the_main_row_yellow() {
+    let mut run = reading_one_face();
+    startup_settled(&run);
+    let covered = [run.app.strings.label("state-badge-face-covered")];
+    let next = deliver_and_pass_until(&mut run, 0, &covered);
+    press_and_hand_over(&mut run, "Off");
+    // The badge and the strip of `Row::NotCoveringSent`, and no other row's:
+    // shown only once a frame planned with covering off was published.
+    let texts = not_covering_sent_texts(&run.app);
+    // The row follows what was published, not the switch: nothing is in
+    // flight and the last frame published is still the covered one.
+    let shown = pass_of(&run.ctx, &mut run.app).texts();
+    assert!(!texts.iter().any(|text| shown.contains(text)), "{shown:?}");
+    deliver_and_pass_until(&mut run, next, &texts);
+    let shown = pass_of(&run.ctx, &mut run.app).texts();
+    assert!(!shown.contains(&covered[0]), "{shown:?}");
+}
+
+#[test]
+fn switching_back_on_in_the_window_stays_yellow_until_a_covered_frame_is_published() {
+    let mut run = reading_one_face();
+    startup_settled(&run);
+    let covered = [run.app.strings.label("state-badge-face-covered")];
+    let next = deliver_and_pass_until(&mut run, 0, &covered);
+    press_and_hand_over(&mut run, "Off");
+    let texts = not_covering_sent_texts(&run.app);
+    let next = deliver_and_pass_until(&mut run, next, &texts);
+    // The helper saw each frame it delivered composed, so none is in
+    // flight: none can be planned with covering on after the press below
+    // and be published covered before the pass after it. The press's keeper
+    // turn hands covering on to the loop before the next frame is delivered.
+    press_and_hand_over(&mut run, "Mosaic");
+    assert_eq!(run.app.covering, Covering::On);
+    // One pass with no frame delivered since the press: the loop has
+    // published nothing new, so the last frame a reader took is still the
+    // one planned with covering off.
+    let ctx = run.ctx.clone();
+    let tree = pass_of(&ctx, &mut run.app);
+    let shown = tree.texts();
+    assert!(texts.iter().all(|text| shown.contains(text)), "{shown:?}");
+    deliver_and_pass_until(&mut run, next, &covered);
+    let shown = pass_of(&ctx, &mut run.app).texts();
+    assert!(!texts.iter().any(|text| shown.contains(text)), "{shown:?}");
+}
+
+#[test]
+fn the_settings_screen_shows_the_off_note_after_off_is_pressed() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    let note = app.strings.label("settings-face-lost-off-note");
+    press_segment(&ctx, &mut app, "Off");
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.texts().contains(&note), "no note while off");
+    app.set_screen(&ctx, Screen::Main);
+    press_segment(&ctx, &mut app, "Emoji");
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!tree.texts().contains(&note), "the note stayed");
+}
+
+/// The keys of the TOML file at `path`.
+fn keys_of(path: &Path) -> std::collections::BTreeSet<String> {
+    let text = fs::read_to_string(path).expect("the file");
+    let table: toml::Table = text.parse().expect("TOML");
+    table.keys().cloned().collect()
+}
+
+#[test]
+fn choosing_off_writes_nothing_to_the_settings_file() {
+    let scratch = Scratch::new("covering-off");
+    let path = scratch.file();
+    crate::settings::save(&path, &UserSettings::default(), &CameraChoice::Automatic)
+        .expect("the first file");
+    let before = fs::read(&path).expect("the file");
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(path.clone()));
+    press_segment(&ctx, &mut app, "Off");
+    assert_eq!(app.covering, Covering::Off, "the premise");
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    app.saved.flush();
+    assert_eq!(
+        fs::read(&path).expect("the file"),
+        before,
+        "the file changed"
+    );
+    // A stored choice is written, with no key the settings have not
+    // always had: the keys of a file `save` writes for the same choice.
+    press_segment(&ctx, &mut app, "Mosaic");
+    app.saved.flush();
+    assert_eq!(written(&path), Some(styled(CoverStyle::Mosaic)));
+    let reference = scratch.0.join("reference.toml");
+    let mosaic = styled(CoverStyle::Mosaic);
+    crate::settings::save(&reference, &mosaic, &CameraChoice::Automatic).expect("a file");
+    assert_eq!(keys_of(&path), keys_of(&reference));
+}
+
+#[test]
+fn a_start_always_covers() {
+    let stored = [
+        UserSettings::default(),
+        styled(CoverStyle::Mosaic),
+        styled(CoverStyle::Emoji),
+        face_lost(FaceLost::AsIs),
+        UserSettings {
+            background: BackgroundEffect::Picture,
+            ..face_lost(FaceLost::Freeze)
+        },
+    ];
+    for user in stored {
+        let ctx = themed();
+        let mut app = saving(user, None);
+        assert_eq!(app.covering, Covering::On, "{user:?}");
+        assert_eq!(app.pipeline_settings(), user.pipeline_with(app.ready));
+        // The first settings the app sends say covering is on.
+        let told = told_settings(&mut app);
+        let other = if user.style == CoverStyle::Mask {
+            "Emoji"
+        } else {
+            "Mask"
+        };
+        press_segment(&ctx, &mut app, other);
+        let first = told.borrow().first().copied().expect("a send");
+        assert_eq!(first.covering, Covering::On, "{user:?}");
+    }
+}
+
 #[test]
 fn a_choice_made_while_the_loop_is_stopped_reaches_the_next_start() {
     let ctx = themed();
@@ -3086,7 +3435,7 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
         // bottom margin follows the controls.
         let painted_bottom = std::cell::Cell::new(f32::INFINITY);
         let mut draw = |ui: &mut Ui| {
-            let choices = (&user, &mut pictures);
+            let choices = ((&user, Covering::On), &mut pictures);
             let (_, _, output) = paint(
                 ui,
                 System::Macos,
@@ -3381,7 +3730,12 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None, FillSection::default()),
+            (
+                &UserSettings::default(),
+                None,
+                FillSection::default(),
+                Covering::On,
+            ),
             None,
         );
     })
@@ -3436,6 +3790,33 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
         let tree = pass_of(&run.ctx, &mut run.app);
         assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
         assert_eq!(run.app.screen, screen);
+    }
+}
+
+/// Frames planned with covering off and published to a reader: Settings and
+/// About say so under their bar, as for "show as is", with no close; once
+/// covering is on again the sentence leaves at the first covered frame
+/// published, not before.
+#[test]
+fn settings_and_about_show_the_not_covering_warning() {
+    let off = pipeline::Settings {
+        covering: Covering::Off,
+        ..settings()
+    };
+    for screen in [Screen::Settings, Screen::About] {
+        let mut run = reading_with(off);
+        run.app.set_screen(&run.ctx, screen);
+        let warning = run.app.strings.label("state-strip-not-covering-sent");
+        let close = run.app.strings.label(STRIP_CLOSE_ID);
+        let not_covering = Some(PolicyOutput::NotCovering);
+        let next = deliver_until(&run, 0, |published| published == not_covering);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(tree.texts().contains(&warning), "{screen:?}: no warning");
+        assert!(tree.named(&close).is_none(), "{screen:?}: closable");
+        run.app.keeper.set_settings(settings());
+        deliver_until(&run, next, |published| published != not_covering);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
     }
 }
 
@@ -4952,7 +5333,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None, FillSection::default()),
+            (&user, None, FillSection::default(), Covering::On),
             None,
         );
     };
@@ -6978,7 +7359,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             strings,
             Screen::About,
             &facts,
-            (&user, None, FillSection::default()),
+            (&user, None, FillSection::default(), Covering::On),
             None,
         );
     };
@@ -7502,7 +7883,7 @@ fn the_running_camera_row_has_no_button() {
             System::Macos,
             &strings,
             &shown,
-            (&user, &mut pictures),
+            ((&user, Covering::On), &mut pictures),
             (false, false, true),
         );
     });
@@ -11642,7 +12023,12 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None, FillSection::default()),
+            (
+                &UserSettings::default(),
+                None,
+                FillSection::default(),
+                Covering::On,
+            ),
             None,
         );
     });

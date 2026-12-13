@@ -110,7 +110,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
-use garim_core::{FrameSize, WholeFrameFill};
+use garim_core::{Covering, FrameSize, WholeFrameFill};
 use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
@@ -1326,6 +1326,15 @@ struct App {
     /// ([`platform::window_animation`] in [`run`]; nothing in [`App::new`]).
     animate_window: Box<dyn Fn(bool)>,
     saved: Saved,
+    /// Whether faces are covered: on at every start and switched only by
+    /// the 가리는 방식 control's 비활성 segment. It lasts for this run only
+    /// and is written nowhere (as [`GuideState`]'s close): a start never
+    /// begins with covering off. Every snapshot sent to the keeper carries
+    /// it ([`App::pipeline_settings`]).
+    covering: Covering,
+    /// Told every settings snapshot the app sends to the keeper: only the
+    /// window's tests set it, to count the sends; `None` otherwise.
+    told_settings: Option<Box<dyn Fn(crate::pipeline::Settings)>>,
     /// The guide's sentence in the preview's strip; done until [`run`]
     /// gives it what the settings file says.
     guide: GuideState,
@@ -1629,6 +1638,8 @@ impl App {
             open,
             animate_window: Box::new(|_| {}),
             saved,
+            covering: Covering::On,
+            told_settings: None,
             guide: GuideState::from(settings::Guide::Done),
             pictures: EmojiPictures::new(),
             thumbs: BackgroundThumbs::new(),
@@ -1888,7 +1899,7 @@ impl App {
         // Before the paint, so the link gains the focus in this very pass.
         self.grant_main_return(ui.ctx(), can_pick, free);
         let ring = self.ring_withheld != Some(controls::background_link());
-        let choices = (&self.saved.user, &mut self.pictures);
+        let choices = ((&self.saved.user, self.covering), &mut self.pictures);
         let flags = (self.has_segmenter, can_pick, ring);
         let (bar, main, output) = paint(ui, self.system, &self.strings, shown, choices, flags);
         if bar.close_clicked {
@@ -1898,8 +1909,8 @@ impl App {
         let effect = output
             .chosen
             .map_or(self.saved.user.background, |next| next.background);
-        if let Some(next) = output.chosen.filter(|_| free) {
-            self.choose(next, now);
+        if free {
+            self.apply_controls(output, now);
         }
         if output.change_picture && free && effect == BackgroundEffect::Picture {
             self.set_screen(ui.ctx(), Screen::Picker);
@@ -1952,22 +1963,61 @@ impl App {
         }
     }
 
+    /// What the controls did in one pass, applied at `now` (the caller
+    /// checks that no dialog is open). Covering is set before the choice is
+    /// taken, so a style pressed while covering is off reaches the keeper
+    /// in one snapshot with covering on; a covering change with no stored
+    /// change is sent on its own. Nothing is owed to the settings file for
+    /// covering: it is not stored.
+    fn apply_controls(&mut self, output: ControlsOutput, now: Instant) {
+        if let Some(covering) = output.covering {
+            self.covering = covering;
+        }
+        let sent = output.chosen.is_some_and(|next| self.choose(next, now));
+        if output.covering.is_some() && !sent {
+            self.send_settings();
+        }
+    }
+
+    /// The pipeline's settings as the window holds them now: the stored
+    /// choices, and the covering switch, which is this run's and is not
+    /// stored.
+    fn pipeline_settings(&self) -> crate::pipeline::Settings {
+        crate::pipeline::Settings {
+            covering: self.covering,
+            ..self.saved.user.pipeline_with(self.ready)
+        }
+    }
+
+    /// Sends [`App::pipeline_settings`] to the keeper: the one way the app
+    /// sends settings once it runs.
+    fn send_settings(&self) {
+        let settings = self.pipeline_settings();
+        self.keeper.set_settings(settings);
+        if let Some(told) = &self.told_settings {
+            told(settings);
+        }
+    }
+
     /// The user chose `next` at `now`: the keeper has it in this pass, and
-    /// the file once it has stood. The preview's background note follows
+    /// the file once it has stood; whether it differed from the stored
+    /// settings (and so was sent). The preview's background note follows
     /// what `next` sends without a matte from this pass on. The settings
     /// sent name the ready picture; a change of picture to one that is not
     /// ready is posted to the pick worker, and the settings name it only
     /// once it is installed ([`App::drain_picks`]).
-    fn choose(&mut self, next: UserSettings, now: Instant) {
+    fn choose(&mut self, next: UserSettings, now: Instant) -> bool {
         let stored = self.saved.user.background_picture;
-        if self.saved.choose(next, now) {
-            self.keeper.set_settings(next.pipeline_with(self.ready));
+        let changed = self.saved.choose(next, now);
+        if changed {
+            self.send_settings();
             self.send_background_note();
             let picture = next.background_picture;
             if picture != stored && Some(picture.id()) != self.ready {
                 self.post_pick(picture, now);
             }
         }
+        changed
     }
 
     /// Tells the preview what the stored settings send without a matte.
@@ -2038,8 +2088,7 @@ impl App {
             Ok((decoded, fitted)) => match backgrounds.install(id, decoded, fitted) {
                 Installed::Fitted => {
                     self.ready = Some(id);
-                    self.keeper
-                        .set_settings(self.saved.user.pipeline_with(self.ready));
+                    self.send_settings();
                     self.send_background_note();
                 }
                 Installed::NeedsFit(_) => self.post_pick(picture, now),
@@ -2901,7 +2950,7 @@ impl App {
         };
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
-        let (screen, shown) = (self.screen, (&user, camera, fill));
+        let (screen, shown) = (self.screen, (&user, camera, fill, self.covering));
         let (bar, list, asked) = paint_sub(
             ui,
             self.system,
@@ -3548,8 +3597,9 @@ fn confirm_body(
 
 /// Paints the window for one pass from `shown` alone: the frame, the top
 /// bar, the resize zones, the preview block and, on the same surface
-/// under it, the controls showing `choices`' settings, with the background
-/// effects offered only when the model is usable (`has_segmenter`) and the
+/// under it, the controls showing `choices`' settings and covering, with
+/// the background effects offered only when the model is usable
+/// (`has_segmenter`) and the
 /// link to the picker only when a picture can be picked (`can_pick`), its
 /// focus ring drawn only when `link_ring`.
 /// Returns what the user did in the bar, in the block and in the controls.
@@ -3558,7 +3608,7 @@ fn paint(
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-    (user, pictures): (&UserSettings, &mut EmojiPictures),
+    (choices, pictures): ((&UserSettings, Covering), &mut EmojiPictures),
     (has_segmenter, can_pick, link_ring): (bool, bool, bool),
 ) -> (BarOutput, MainOutput, ControlsOutput) {
     chrome::frame(ui, system);
@@ -3569,7 +3619,7 @@ fn paint(
         let output = controls(
             ui,
             strings,
-            user,
+            choices,
             pictures,
             has_segmenter,
             can_pick,
@@ -3721,7 +3771,12 @@ fn paint_sub(
     (strings, language): (&Strings, &StartLanguage),
     screen: Screen,
     facts: &Facts,
-    (user, camera, fill): (&UserSettings, Option<CameraSection<'_>>, FillSection<'_>),
+    (user, camera, fill, covering): (
+        &UserSettings,
+        Option<CameraSection<'_>>,
+        FillSection<'_>,
+        Covering,
+    ),
     update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
@@ -3749,7 +3804,8 @@ fn paint_sub(
             match screen {
                 Screen::Settings => {
                     // The 자동 업데이트 group where the system offers it.
-                    let shown = (user, camera, fill, platform::auto_update(system));
+                    let auto_update = platform::auto_update(system);
+                    let shown = (user, camera, fill, auto_update, covering);
                     let list = settings_view(ui, strings, shown, language, warning.as_deref());
                     (list, None)
                 }

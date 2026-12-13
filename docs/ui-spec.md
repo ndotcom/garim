@@ -197,7 +197,7 @@ resizable in height only. From top to bottom:
   2026-12-02).
 - **Three controls** directly under the preview, on the same surface with no
   divider between them:
-  - 가리는 방식: 마스크 / 모자이크 / 이모지
+  - 가리는 방식: 마스크 / 모자이크 / 이모지 / 비활성
   - 마스크 색: six round swatches, with the selected colour's name
     at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
@@ -214,6 +214,25 @@ so changing the mode never moves the other controls or resizes the window.
 | 마스크 | 마스크 색: six swatches, colour name on the right |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six choices, name on the right |
+| 비활성 | no control: one sentence, "얼굴을 가리지 않아요" |
+
+비활성 switches face covering off (ADR-0004's amendment of 2026-12-13;
+maintainer, 2026-12-13: "가리기 안쓰는 선택지도 필요할 것 같아. 배경만
+지우고 싶을 수 있어서", named 비활성). It is not a style: the three
+covering styles are stored as before and the last one stays stored while
+비활성 is chosen; 비활성 itself is never written to the settings file and
+lasts until Garim quits (a restart of the loop keeps it; Garim never
+starts in it). While it is chosen no face is covered and the camera
+picture goes out with the background effect, if one is chosen; the
+window's badge and strip and the tray say so for as long as it lasts (the
+rows in the table of states below), and Settings notes under 얼굴을 못
+찾았을 때 that the setting is not used meanwhile ("가리는 방식이
+비활성인 동안에는 쓰이지 않아요"), shown INSTEAD of the sentence that a
+brief loss keeps the face covered, which is untrue while covering is
+off; nothing there is disabled. Help has a
+sentence for it in each of its two places about a bare face. Pressing any
+of the other three segments switches covering on again with that style.
+(The strings are drafts; wording to be reviewed by the maintainer.)
 
 The style 얼굴 전체 was removed (maintainer, 2026-12-11; ADR-0015's
 amendment of that day). A settings file that still says `whole-face`
@@ -245,7 +264,9 @@ tried again at the next choice, the next hide or the quit; the window
 shows no message for it (Firefox waits 500 ms before it writes its
 preferences, `Preferences.cpp`).
 
-The three segments of 가리는 방식 have equal widths on one line. A label
+The four segments of 가리는 방식 have equal widths on one line (measured
+on the control's 388 px track, 2026-12-13: each label has 79 px of room
+and the widest, 모자이크, needs 55.3). A label
 that does not fit its segment is cut with an ellipsis; its full text
 remains its name for screen readers (libadwaita, GTK). The shipped
 languages' labels fit uncut. An emoji choice is the emoji's picture drawn
@@ -313,6 +334,9 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
 | Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the background image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
+| Covering off (비활성), the picture going out | yellow, "얼굴 안 가리는 중 · Zoom" | live picture with the strip: "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요" (said of covering, not of a face being seen: it holds for a frame with nobody in it and for one blurred whole for want of a matte); the tray shows the camera glyph with this sentence |
+| Covering off (비활성), nothing being sent | yellow, "얼굴 안 가리는 중" | the picture (or none) with the strip: "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요" |
+| Garim stopped while an application may still hold a picture sent with covering off | yellow, "멈춤" | as the row "Garim stopped while an application may still hold an as-is picture" below, which it follows in every respect; 다시 시도 there starts the loop with 비활성 still chosen, so the picture goes out uncovered again (비활성 lasts until Garim quits) |
 | Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
 | Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |

@@ -40,6 +40,10 @@ state-badge-check-camera = Check camera
 state-badge-no-camera = No camera
 # draft (camera picker): not yet confirmed by the maintainer
 state-badge-chosen-camera-absent = Check camera
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering = Not covering
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering-with-app = Not covering · { $app }
 
 ## Strips
 
@@ -77,6 +81,10 @@ state-strip-background-unavailable-solid = The background effect can't run, so o
 state-strip-as-is-not-sent = No face found. With the current setting the picture goes out as it is
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-last-sent = Garim stopped. The meeting app may still show your last picture, with your face uncovered
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-sent = Cover style is Off, so faces are sent uncovered
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-not-sent = Cover style is Off. Faces are not covered
 # draft (M6): not yet confirmed by the maintainer
 state-strip-stopped = Garim isn't sending video
 # draft (detector given up): not yet confirmed by the maintainer

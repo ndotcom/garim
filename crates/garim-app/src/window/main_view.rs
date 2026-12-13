@@ -1400,10 +1400,11 @@ mod tests {
         }
     }
 
-    /// The five views that offer 다시 시도: the camera that could not be
-    /// opened, no camera listed, the cover that did not start, stopped, and
-    /// the last bare frame sent, each after a failed start.
-    fn try_again_views() -> [StateView; 5] {
+    /// The six views that offer 다시 시도: the camera that could not be
+    /// opened, no camera listed, the cover that did not start, stopped, the
+    /// last bare frame sent, and the last frame sent with covering off, each
+    /// after a failed start.
+    fn try_again_views() -> [StateView; 6] {
         let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
         let views = [
             window_view(&failed(Some(StartFailure::CameraUnavailable))),
@@ -1414,6 +1415,10 @@ mod tests {
                 published: Some(as_is),
                 ..failed(None)
             }),
+            window_view(&Facts {
+                published: Some(PolicyOutput::NotCovering),
+                ..failed(None)
+            }),
         ];
         let rows = views.each_ref().map(|view| view.row);
         let expected = [
@@ -1422,6 +1427,7 @@ mod tests {
             Row::CoverNotStarted,
             Row::Stopped,
             Row::BareFaceLastSent,
+            Row::NotCoveringLastSent,
         ];
         assert_eq!(rows, expected);
         for view in &views {
@@ -1536,7 +1542,7 @@ mod tests {
         }
     }
 
-    /// The five strips with the button, in the pseudo-locale (the longest
+    /// The six strips with the button, in the pseudo-locale (the longest
     /// label) worded for each system: the sentence and the label are whole,
     /// the label on one row, both inside the strip, apart by `space::X2`.
     #[test]
@@ -1580,7 +1586,7 @@ mod tests {
                     tallest = Some((fill, badge, case));
                 }
             }
-            let (fill, badge, case) = tallest.expect("five strips");
+            let (fill, badge, case) = tallest.expect("six strips");
             // More than one row, so the button made the text wrap here.
             assert!(
                 fill.height() > size::BUTTON_SMALL + 2.0 * space::X3,
@@ -1628,11 +1634,14 @@ mod tests {
     #[test]
     fn the_bare_face_strip_with_the_button_still_has_no_close() {
         let strings = english();
-        let [.., bare] = try_again_views();
-        assert!(bare.bare_output_warning().is_some());
-        let tree = shown(&bare, &strings);
-        assert!(try_again_node(&tree, &strings).is_some(), "no button");
-        assert!(tree.named(&strings.label(STRIP_CLOSE_ID)).is_none());
+        let [.., bare, not_covering] = try_again_views();
+        for view in [bare, not_covering] {
+            assert!(view.bare_output_warning().is_some(), "{:?}", view.row);
+            let tree = shown(&view, &strings);
+            assert!(try_again_node(&tree, &strings).is_some(), "{:?}", view.row);
+            let close = tree.named(&strings.label(STRIP_CLOSE_ID));
+            assert!(close.is_none(), "{:?}", view.row);
+        }
     }
 
     #[test]

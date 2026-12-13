@@ -41,9 +41,13 @@ help-bare-1 = The meeting app may be using a camera other than Garim Camera. Che
 # draft (help): not yet confirmed by the maintainer
 help-bare-2 = If "Show as is" is chosen in Settings, the picture goes out uncovered while no face is found.
 # draft (help): not yet confirmed by the maintainer
+help-bare-off = If "Off" is chosen as the cover style, the picture goes out with no face covered.
+# draft (help): not yet confirmed by the maintainer
 help-show-title = Showing my face on purpose
 # draft (help): not yet confirmed by the maintainer
 help-show-1 = Choose your usual camera in the meeting app.
+# draft (help): not yet confirmed by the maintainer
+help-show-off = Or choose "Off" as the cover style: faces stay uncovered until you choose a style again or restart Garim.
 # draft (help): not yet confirmed by the maintainer
 help-stop-title = Stopping video
 # draft (help): not yet confirmed by the maintainer
