@@ -678,6 +678,9 @@ fn the_scan_sees_a_caller() {
     let dir = "fn f() {\n    let dir = update_dir();\n}\n";
     let rule = "fn g() {\n    let rule = crate::updater::is_update_file_name;\n}\n";
     let imported = "use super::update_dir::{sweep, Swept};\n";
+    let unpacked = "fn h() {\n    let app = unpack_update(&zip, &dir, &mut tools)?;\n}\n";
+    let ran = "fn i() {\n    let tools: &mut dyn RunTool = &mut SystemTools;\n}\n";
+    let removed = "fn j() {\n    let gone = remove_tree(&new);\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
@@ -693,6 +696,11 @@ fn the_scan_sees_a_caller() {
         ("start.rs", rule.to_owned()),
         ("platform/macos.rs", imported.to_owned()),
         ("platform/update_dir.rs", swept.to_owned()),
+        ("start.rs", unpacked.to_owned()),
+        ("start.rs", ran.to_owned()),
+        ("start.rs", removed.to_owned()),
+        ("platform/update_unpack.rs", unpacked.to_owned()),
+        ("platform/update_unpack.rs", removed.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -723,6 +731,9 @@ fn the_scan_sees_a_caller() {
             "start.rs: let dir = update_dir();".to_owned(),
             "start.rs: let rule = crate::updater::is_update_file_name;".to_owned(),
             "platform/macos.rs: use super::update_dir::{sweep, Swept};".to_owned(),
+            "start.rs: let app = unpack_update(&zip, &dir, &mut tools)?;".to_owned(),
+            "start.rs: let tools: &mut dyn RunTool = &mut SystemTools;".to_owned(),
+            "start.rs: let gone = remove_tree(&new);".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -752,19 +763,20 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// The lines of `files` (path, text) that name the download library or the
 /// install's conditions and reads, or under `updater/` call `.open(`, as
 /// `path: line`. Skipped: paths with a `tests` component or named
-/// `tests.rs`, the libraries' own five files, comment lines, lines that
+/// `tests.rs`, the libraries' own six files, comment lines, lines that
 /// only define a name (`calling_lines`), and the rest of a file from a
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
 /// declarations are allowed: the line `mod download;`, the re-export of
 /// the signed name's rule as `is_update_file_name`, and the blocks of
 /// `trait GetBody` and `struct Opened` to their closing `}`.
 fn callers(files: &[(String, String)]) -> Vec<String> {
-    const OWN: [&str; 5] = [
+    const OWN: [&str; 6] = [
         "updater/download.rs",
         "updater/fetch.rs",
         "updater/conditions.rs",
         "platform/mod.rs",
         "platform/update_dir.rs",
+        "platform/update_unpack.rs",
     ];
     let mut found = Vec::new();
     for (name, text) in files {
@@ -797,7 +809,7 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
     // caller, and a path to the sweep names it after `::`.
-    const NAMES: [&str; 20] = [
+    const NAMES: [&str; 24] = [
         "download::",
         "GetBody",
         "Opened",
@@ -818,6 +830,10 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "update_dir::",
         "::sweep",
         "is_update_file_name",
+        "unpack_update",
+        "RunTool",
+        "SystemTools",
+        "remove_tree",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
