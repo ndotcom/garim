@@ -78,11 +78,11 @@ pub(crate) const SECTIONS: [Section; 9] = [
     },
     Section {
         heading: "help-bare-title",
-        paragraphs: &["help-bare-1", "help-bare-2"],
+        paragraphs: &["help-bare-1", "help-bare-2", "help-bare-off"],
     },
     Section {
         heading: "help-show-title",
-        paragraphs: &["help-show-1"],
+        paragraphs: &["help-show-1", "help-show-off"],
     },
     Section {
         heading: "help-stop-title",
@@ -116,8 +116,10 @@ pub(crate) const HELP_IDS: &[&str] = &[
     "help-bare-title",
     "help-bare-1",
     "help-bare-2",
+    "help-bare-off",
     "help-show-title",
     "help-show-1",
+    "help-show-off",
     "help-stop-title",
     "help-stop-1",
     "help-exam-title",

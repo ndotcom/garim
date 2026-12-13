@@ -12,6 +12,10 @@ controls-style-mask = Mask
 controls-style-mosaic = Mosaic
 # draft (A4-5): not yet confirmed by the maintainer
 controls-style-emoji = Emoji
+# draft (covering off): not yet confirmed by the maintainer
+controls-style-off = Off
+# draft (covering off): not yet confirmed by the maintainer
+controls-off-note = Faces are not covered
 # draft (A4-5): not yet confirmed by the maintainer
 controls-mask-colour = Mask colour
 # draft (A4-5): not yet confirmed by the maintainer

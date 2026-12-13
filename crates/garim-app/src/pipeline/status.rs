@@ -330,7 +330,7 @@ pub struct Timing {
     /// Pairs planned with covering off that were not sent because the
     /// output thread read covering on again: before the draw, or after it
     /// and before the frame left (`output.rs`, `send_pair`). Not logged:
-    /// one or two per switch, read by tests.
+    /// up to three per switch, read by tests.
     pub skipped_not_covering: u64,
 }
 

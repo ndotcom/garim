@@ -6629,27 +6629,99 @@ fn one_mask_kind_per_frame_by_text() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The one product line that gives `Covering::Off` as a value: the window's
+/// 비활성 segment, the one control that switches covering off (ADR-0004,
+/// amendment of 2026-12-13).
+const COVERING_OFF_GIVEN: (&str, &str) = (
+    "garim-app/src/window/controls.rs",
+    "now_covering = Covering::Off;",
+);
+
+/// The one product assignment to a `covering` field: in `garim-app/src`,
+/// the only line with `.covering =` (not `==`) is this one, once, in
+/// `window/app.rs`, its right side the bare `covering` bound from the
+/// controls' report (`if let Some(covering) = output.covering`). The other
+/// writes text can see are refused everywhere in `garim-app/src`
+/// ([`writes_covering_otherwise`]): `&mut self.covering`, and a line naming
+/// `covering` with `mem::replace`, `mem::swap` or `mem::take`.
+const COVERING_ASSIGNED: (&str, &str) =
+    ("garim-app/src/window/app.rs", "self.covering = covering;");
+
+/// The product lines that give a `covering:` field a value: `On` where
+/// `UserSettings` builds `pipeline::Settings` (`pipeline_with`) and where
+/// `App::new` sets the window's switch; `App::pipeline_settings`, the one
+/// builder of the pipeline's snapshot, from that switch; the inference
+/// thread handing the snapshot's switch to the policy's `PolicyInput`; and
+/// the controls' report of a change.
+const COVERING_VALUES: [(&str, &str); 5] = [
+    (
+        "garim-app/src/pipeline/inference.rs",
+        "covering: settings.covering,",
+    ),
+    ("garim-app/src/settings.rs", "covering: Covering::On,"),
+    ("garim-app/src/window/app.rs", "covering: Covering::On,"),
+    ("garim-app/src/window/app.rs", "covering: self.covering,"),
+    (
+        "garim-app/src/window/controls.rs",
+        "covering: (now_covering != covering).then_some(now_covering),",
+    ),
+];
+
 /// The product lines of `text`, a source at `path` (relative to `crates/`),
-/// that could switch covering off (ADR-0004, amendment of 2026-12-13): in
-/// every crate's `src`, `Covering::Off` named other than by reading it
-/// ([`gives_off`]); in `garim-app/src`, also every line of
-/// [`app_line_could_switch`]. A declaration (`covering: Covering,`, a
-/// parameter `covering: Covering)`) gives no value; a comparison with
-/// `Covering::On` names no field. Test module files and `#[cfg(test)]`
-/// items are not read; neither are tests, benches or examples. By text,
-/// one line at a time: a net for slips. The window's slice replaces it
-/// with "only the window's control sets it".
+/// that could switch covering off other than by the window's control
+/// (ADR-0004, amendment of 2026-12-13): in every crate's `src`,
+/// `Covering::Off` named other than by reading it ([`gives_off`]), spelled
+/// another way ([`spells_off_otherwise`]), the type aliased
+/// ([`aliases_covering`]), and, in a file that defines or implements
+/// `Covering`, `Self::Off` given as a value; in `garim-app/src`, also every
+/// line of [`app_line_could_switch`]. A line of
+/// [`COVERING_OFF_GIVEN`], [`COVERING_ASSIGNED`] or [`COVERING_VALUES`] is
+/// allowed once in its own file; a second copy, or the same line in another
+/// file, is found, so a new way to the switch fails here and is looked at.
+/// Test module files and `#[cfg(test)]` items are not read; neither are
+/// tests, benches or examples. By text, one line at a time: a net for
+/// slips, not a proof.
 fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
     let product = path.split('/').nth(1) == Some("src") && !is_test_module_file(path);
     if !product {
         return Vec::new();
     }
     let app = path.starts_with("garim-app/src/");
-    product_lines(text)
-        .into_iter()
-        .filter(|line| gives_off(line) || (app && app_line_could_switch(line)))
-        .map(|line| format!("{path}: {line}"))
-        .collect()
+    let mut allowed: Vec<&str> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+        .iter()
+        .chain(COVERING_VALUES.iter())
+        .filter(|(file, _)| *file == path)
+        .map(|(_, line)| *line)
+        .collect();
+    let lines = product_lines(text);
+    // Inside `Covering`'s own definition or impls, `Self::Off` is the value.
+    let own_impl = path == "garim-core/src/signal.rs"
+        || lines
+            .iter()
+            .any(|line| line.contains("for Covering") || line.contains("impl Covering"));
+    let mut found = Vec::new();
+    for line in lines {
+        let self_off = own_impl
+            && line
+                .match_indices("Self::Off")
+                .any(|(at, found)| !reads_at(&line, at, found.len()));
+        let caught = gives_off(&line)
+            || spells_off_otherwise(&line)
+            || aliases_covering(&line)
+            || self_off
+            || (app && app_line_could_switch(&line));
+        if !caught {
+            continue;
+        }
+        // Each allowed line is used up by its first copy.
+        match allowed.iter().position(|allow| *allow == line) {
+            Some(at) => {
+                allowed.remove(at);
+            }
+            None => found.push(format!("{path}: {line}")),
+        }
+    }
+    found
 }
 
 /// Whether `line` names `Covering::Off` other than by reading it (a
@@ -6659,89 +6731,192 @@ fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
 /// value unseen. Any other mention gives a field, a binding or an argument
 /// the value. For every crate's product code.
 fn gives_off(line: &str) -> bool {
-    let reads = |at: usize| {
-        let before = line[..at].trim_end();
-        let after = line[at + "Covering::Off".len()..].trim_start();
-        before.ends_with("==") || before.ends_with("!=") || after.starts_with("=>")
-    };
     let variants = line.contains("Covering::*") || line.contains("Covering::{");
     variants
         || line
             .match_indices("Covering::Off")
-            .any(|(at, _)| !reads(at))
+            .any(|(at, found)| !reads_at(line, at, found.len()))
+}
+
+/// Whether the `len` bytes at `at` of `line` are read, not given: after
+/// `==` or `!=`, or before `=>` (a `match` arm).
+fn reads_at(line: &str, at: usize, len: usize) -> bool {
+    let before = line[..at].trim_end();
+    let after = line[at + len..].trim_start();
+    before.ends_with("==") || before.ends_with("!=") || after.starts_with("=>")
+}
+
+/// Whether `line` names a variant `Off` through a path the type's name
+/// does not lead: a qualified path (`<Covering>::Off`, any `>::Off`) or a
+/// macro's (`$t::Off`, `$crate::…::Off`). Read or given alike: no product
+/// line spells a variant so, and one that does is looked at.
+fn spells_off_otherwise(line: &str) -> bool {
+    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '$';
+    line.match_indices("::Off").any(|(at, found)| {
+        let next = line[at + found.len()..].chars().next();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        let before = &line[..at];
+        let path = &before[before.trim_end_matches(path_char).len()..];
+        before.ends_with('>') || path.contains('$')
+    })
+}
+
+/// Whether `line` names `Covering` under another name, after which that
+/// name's `Off` gives the value unseen: a `type` whose path ends in
+/// `Covering` (`type C = garim_core::Covering;`), or `Covering as` in a
+/// `use` (on its line or in a group spread over lines). For every crate's
+/// product code; a plain `use … Covering;` or a group naming it stays
+/// allowed.
+fn aliases_covering(line: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let typed = line.split_whitespace().any(|word| word == "type")
+        && line.contains('=')
+        && line
+            .strip_suffix("Covering;")
+            .is_some_and(|head| !head.ends_with(ident));
+    let renamed = line
+        .match_indices("Covering as ")
+        .any(|(at, _)| !line[..at].ends_with(ident));
+    typed || renamed
 }
 
 /// Whether `line`, product code of `garim-app/src`, could set covering
 /// off: `Covering::Off` named at all, `Covering`'s variants imported whole
-/// or in a group, the type
-/// aliased (`Covering as`, `= Covering;`) or re-exported (a `pub use` line
-/// naming it), the field given another value than `Covering::On` or
-/// `<ident>.covering` (`covering:` or an assignment `.covering =`), or the
-/// field named bare (`covering,` or `covering }`: a shorthand init, or a
-/// pattern, which text cannot tell apart; the product has neither).
+/// or in a group, the type re-exported (a `pub use` line naming it), a
+/// `covering` field given a value ([`gives_covering_value`]), assigned
+/// ([`assigns_covering`]), written another way
+/// ([`writes_covering_otherwise`]) or named bare ([`names_covering_bare`]).
 fn app_line_could_switch(line: &str) -> bool {
-    let named = [
-        "Covering::Off",
-        "Covering::*",
-        "Covering::{",
-        "Covering as",
-        "= Covering;",
-    ]
-    .iter()
-    .any(|pattern| line.contains(pattern));
+    let named = ["Covering::Off", "Covering::*", "Covering::{"]
+        .iter()
+        .any(|pattern| line.contains(pattern));
     let reexport = line.starts_with("pub") && line.contains(" use ") && line.contains("Covering");
-    let own = |at: usize| {
-        let before = line[..at].chars().next_back();
-        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    };
-    // The field itself, not one whose name ends in it
-    // (`skipped_not_covering:`).
-    let field = line
-        .match_indices("covering:")
-        .any(|(at, found)| own(at) && gives_another_value(&line[at + found.len()..]));
-    let assigned = line.match_indices(".covering =").any(|(at, found)| {
-        let rest = &line[at + found.len()..];
-        !rest.starts_with('=') && gives_another_value(rest)
-    });
-    let bare = line.match_indices("covering").any(|(at, found)| {
+    named
+        || reexport
+        || gives_covering_value(line)
+        || assigns_covering(line)
+        || writes_covering_otherwise(line)
+        || names_covering_bare(line)
+}
+
+/// Whether `line` could write `App`'s switch other than by assignment: a
+/// mutable borrow (`&mut self.covering`), or the standard library's
+/// `mem::replace`, `mem::swap` or `mem::take` on a line naming `covering`.
+fn writes_covering_otherwise(line: &str) -> bool {
+    let swaps = ["mem::replace", "mem::swap", "mem::take"]
+        .iter()
+        .any(|call| line.contains(call));
+    line.contains("&mut self.covering") || (swaps && line.contains("covering"))
+}
+
+/// Whether the `covering` found at byte `at` of `line` is the name itself,
+/// not the end of another (`skipped_not_covering`, `now_covering`) nor a
+/// field read (`settings.covering`).
+fn own_covering(line: &str, at: usize) -> bool {
+    let before = line[..at].chars().next_back();
+    !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Whether `line` gives a `covering:` field a value. A declaration
+/// (`covering: Covering,`, `covering: Option<Covering>,`, a parameter
+/// `covering: Covering)`) names a type and gives none.
+fn gives_covering_value(line: &str) -> bool {
+    line.match_indices("covering:").any(|(at, found)| {
         let rest = line[at + found.len()..].trim_start();
-        own(at) && (rest.starts_with(',') || rest.starts_with('}') || rest.is_empty())
-    });
-    named || reexport || field || assigned || bare
+        let declared = (rest.starts_with("Covering") && !rest.starts_with("Covering::"))
+            || rest.starts_with("Option<Covering>");
+        own_covering(line, at) && !declared
+    })
 }
 
-/// Whether `rest`, what follows a `covering:` on a line, gives the field a
-/// value other than `Covering::On` or `<ident>.covering`; the type alone
-/// (`Covering` not followed by `::`) is a declaration and gives none.
-fn gives_another_value(rest: &str) -> bool {
-    let rest = rest.trim_start();
-    if rest.starts_with("Covering") && !rest.starts_with("Covering::") {
-        return false;
-    }
-    let value = rest
-        .split(|c: char| c == ',' || c == '}' || c == ')' || c == ';' || c.is_whitespace())
-        .next()
-        .unwrap_or_default();
-    let snapshot = value.strip_suffix(".covering").is_some_and(|ident| {
-        !ident.is_empty()
-            && ident
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    });
-    value != "Covering::On" && !snapshot
+/// Whether `line` assigns a `covering` field (`.covering =`, not `==`).
+fn assigns_covering(line: &str) -> bool {
+    line.match_indices(".covering =")
+        .any(|(at, found)| !line[at + found.len()..].starts_with('='))
 }
 
-/// Nothing in the product switches covering off yet: the switch exists in
-/// the core and the pipeline, and the window's control that sets it is a
-/// later slice (ADR-0004, amendment of 2026-12-13).
+/// Whether `line` names `covering` bare before `,`, `}` or the line's end:
+/// a shorthand field init, which can hand a `covering` field any binding of
+/// that name. Text cannot tell it from a tuple element or a pattern in the
+/// same place, so all are refused; the product's parameters and tuples
+/// named `covering` end in `)`, `:` or `;`, which a shorthand init cannot.
+fn names_covering_bare(line: &str) -> bool {
+    line.match_indices("covering").any(|(at, found)| {
+        let rest = line[at + found.len()..].trim_start();
+        own_covering(line, at)
+            && (rest.starts_with(',') || rest.starts_with('}') || rest.is_empty())
+    })
+}
+
+/// The product lines of `sources` (`src`, outside test modules) that
+/// `test` picks, as `path: line`.
+fn product_src_lines(sources: &[(String, String)], test: fn(&str) -> bool) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| path.split('/').nth(1) == Some("src") && !is_test_module_file(path))
+        .flat_map(|(path, text)| {
+            product_lines(text)
+                .into_iter()
+                .filter(|line| test(line))
+                .map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// Only the window's control switches covering off (ADR-0004, amendment of
+/// 2026-12-13): `Covering::Off` is given as a value on one product line, in
+/// `window/controls.rs`; `App`'s switch is assigned only from the controls'
+/// report and starts `On`; and `covering:` is given a value only on the
+/// lines of [`COVERING_VALUES`].
 #[test]
-fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::error::Error>> {
-    // Each pattern caught on a planted line, with LF and with CRLF.
+fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::error::Error>> {
+    // Each pattern caught on a planted line, with LF and with CRLF, in a
+    // file that also holds that file's allowed lines.
     let planted = [
+        // (1) `Covering::Off` as a value: a second copy of the control's
+        // line, another line in its file, and any other file or crate.
+        (
+            "garim-app/src/window/controls.rs",
+            "now_covering = Covering::Off;",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "let off = Covering::Off;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "now_covering = Covering::Off;",
+        ),
         (
             "garim-app/src/window/app.rs",
             "settings.covering = Covering::Off;",
         ),
+        ("garim-app/src/settings.rs", "covering: Covering::Off,"),
+        (
+            "garim-render/src/frame_cover.rs",
+            "draw(frame, Covering::Off)",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "let input = PolicyInput { covering: Covering::Off, ..*input };",
+        ),
+        ("garim-core/src/policy/hold.rs", "let off = Covering::Off;"),
+        (
+            "garim-vision/src/tracker.rs",
+            "input.covering = Covering::Off;",
+        ),
+        (
+            "garim-vcam/src/lib.rs",
+            "let c = if a { Covering::Off } else { b };",
+        ),
+        // `matches!` on the line does not make `Covering::Off` a read.
+        (
+            "garim-core/src/policy.rs",
+            "let c = matches!(a, B).then_some(Covering::Off);",
+        ),
+        // Variant imports, aliases and re-exports.
         (
             "garim-app/src/window/app.rs",
             "use garim_core::Covering::*;",
@@ -6754,72 +6929,6 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
             "garim-app/src/window/app.rs",
             "use garim_core::Covering as C;",
         ),
-        ("garim-app/src/settings.rs", "covering: Covering::Off,"),
-        ("garim-app/src/settings.rs", "covering: off,"),
-        (
-            "garim-app/src/keeper.rs",
-            "let s = Settings { covering: Default::default(), ..s };",
-        ),
-        (
-            "garim-app/src/keeper.rs",
-            "covering: if off { a } else { b },",
-        ),
-        // (1) An assignment to the field with another value.
-        ("garim-app/src/window/app.rs", "settings.covering = off;"),
-        (
-            "garim-app/src/window/app.rs",
-            "next.covering = Default::default();",
-        ),
-        // (2) The shorthand field init (and a pattern, which text cannot
-        // tell from it; no product line has either).
-        (
-            "garim-app/src/keeper.rs",
-            "let s = Settings { covering, ..s };",
-        ),
-        (
-            "garim-app/src/keeper.rs",
-            "Settings { face_lost, covering }",
-        ),
-        ("garim-app/src/keeper.rs", "    covering,"),
-        (
-            "garim-app/src/keeper.rs",
-            "let Settings { covering, .. } = s;",
-        ),
-        // (3) `Covering::Off` given as a value in any crate's product code.
-        (
-            "garim-core/src/policy.rs",
-            "let input = PolicyInput { covering: Covering::Off, ..*input };",
-        ),
-        ("garim-core/src/policy/hold.rs", "let off = Covering::Off;"),
-        (
-            "garim-render/src/frame_cover.rs",
-            "draw(frame, Covering::Off)",
-        ),
-        (
-            "garim-vision/src/tracker.rs",
-            "input.covering = Covering::Off;",
-        ),
-        (
-            "garim-vcam/src/lib.rs",
-            "let c = if a { Covering::Off } else { b };",
-        ),
-        // (4) An alias or a re-export of the type.
-        ("garim-app/src/pipeline/mod.rs", "type Switch = Covering;"),
-        (
-            "garim-app/src/pipeline/mod.rs",
-            "pub use garim_core::Covering;",
-        ),
-        (
-            "garim-app/src/pipeline/mod.rs",
-            "pub(crate) use garim_core::{Covering, PolicyOutput};",
-        ),
-        // `matches!` on the line does not make `Covering::Off` a read.
-        (
-            "garim-core/src/policy.rs",
-            "let c = matches!(a, B).then_some(Covering::Off);",
-        ),
-        // `Covering`'s variants brought into scope in any crate, after
-        // which a bare `Off` could give the value unseen.
         (
             "garim-render/src/frame_cover.rs",
             "use garim_core::Covering::*;",
@@ -6832,26 +6941,145 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
             "garim-core/src/policy.rs",
             "use crate::signal::Covering::{Off};",
         ),
-    ];
-    for (path, line) in planted {
-        for ending in ["\n", "\r\n"] {
-            let text = format!("fn a() {{{ending}{line}{ending}}}{ending}");
-            assert_eq!(
-                covering_off_violations(path, &text).len(),
-                1,
-                "{path}: {line:?}"
-            );
-        }
-    }
-    // Allowed: `On`, the snapshot handed on, declarations, comparisons,
-    // comments, test items and test files, and the places the rule does
-    // not cover.
-    let allowed = [
-        ("garim-app/src/settings.rs", "covering: Covering::On,"),
+        ("garim-app/src/pipeline/mod.rs", "type Switch = Covering;"),
         (
-            "garim-app/src/pipeline/inference.rs",
+            "garim-app/src/pipeline/mod.rs",
+            "pub use garim_core::Covering;",
+        ),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "pub(crate) use garim_core::{Covering, PolicyOutput};",
+        ),
+        // (2) `App`'s switch: another value, a second copy, another file.
+        (
+            "garim-app/src/window/app.rs",
+            "self.covering = Covering::Off;",
+        ),
+        ("garim-app/src/window/app.rs", "self.covering = covering;"),
+        (
+            "garim-app/src/window/controls.rs",
+            "self.covering = covering;",
+        ),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "self.covering = other;",
+        ),
+        // (3) A `covering:` value other than the listed lines, a second
+        // copy of one, or one in another file.
+        ("garim-app/src/settings.rs", "covering: off,"),
+        ("garim-app/src/keeper.rs", "covering: Covering::On,"),
+        ("garim-app/src/window/app.rs", "covering: Covering::On,"),
+        ("garim-app/src/window/app.rs", "covering: self.covering,"),
+        (
+            "garim-app/src/pipeline/output.rs",
             "covering: settings.covering,",
         ),
+        (
+            "garim-app/src/keeper.rs",
+            "let s = Settings { covering: Default::default(), ..s };",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "covering: if off { a } else { b },",
+        ),
+        // (4) Any other assignment, and a bare `covering` where a
+        // shorthand init could stand.
+        ("garim-app/src/window/app.rs", "s.covering = flipped;"),
+        (
+            "garim-app/src/window/app.rs",
+            "settings.covering = Covering::On;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "next.covering = current.covering;",
+        ),
+        ("garim-app/src/window/controls.rs", "covering,"),
+        (
+            "garim-app/src/keeper.rs",
+            "let s = Settings { covering, ..s };",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "Settings { face_lost, covering }",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "let Settings { covering, .. } = s;",
+        ),
+        // Other spellings of the value, in any crate: an alias of the type
+        // under another name, a qualified path, `Self::Off` where
+        // `Covering` is defined or implemented, and a macro's `$t::Off`.
+        (
+            "garim-render/src/frame_cover.rs",
+            "type C = garim_core::Covering;",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "pub(crate) type Switch = crate::signal::Covering;",
+        ),
+        ("garim-vision/src/lib.rs", "use garim_core::Covering as C;"),
+        (
+            "garim-core/src/policy.rs",
+            "use crate::signal::{Covering as C, PolicyOutput};",
+        ),
+        ("garim-render/src/frame_cover.rs", "Covering as C,"),
+        (
+            "garim-render/src/frame_cover.rs",
+            "draw(frame, <Covering>::Off)",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let c = <garim_core::Covering>::Off;",
+        ),
+        ("garim-core/src/policy.rs", "let c = <C>::Off;"),
+        ("garim-core/src/signal.rs", "let off = Self::Off;"),
+        (
+            "garim-core/src/policy.rs",
+            "impl Not for Covering { fn not(self) -> Self { Self::Off } }",
+        ),
+        ("garim-render/src/lib.rs", "let c = $t::Off;"),
+        ("garim-app/src/window/app.rs", "x == $crate::Covering::Off"),
+        // Other writes of `App`'s field: a mutable borrow, and the
+        // standard library's replace, swap and take.
+        ("garim-app/src/window/app.rs", "flip(&mut self.covering);"),
+        (
+            "garim-app/src/window/app.rs",
+            "let was = std::mem::replace(&mut self.covering, next);",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "mem::swap(&mut a.covering, &mut b);",
+        ),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "let c = core::mem::take(&mut s.covering);",
+        ),
+    ];
+    let allowed_in = |path: &str| -> Vec<&str> {
+        [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+            .iter()
+            .chain(COVERING_VALUES.iter())
+            .filter(|(file, _)| *file == path)
+            .map(|(_, line)| *line)
+            .collect()
+    };
+    for (path, line) in planted {
+        for ending in ["\n", "\r\n"] {
+            let mut lines = allowed_in(path);
+            lines.push(line);
+            let text = format!("fn a() {{{ending}{}{ending}}}{ending}", lines.join(ending));
+            let found = covering_off_violations(path, &text);
+            assert_eq!(found, [format!("{path}: {line}")], "{path}: {line:?}");
+        }
+    }
+    // Allowed: the listed lines in their files, declarations, comparisons,
+    // the parameters, tuples and patterns named `covering` that the window
+    // has, comments, test items and test files.
+    let mut allowed: Vec<(&str, &str)> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+        .into_iter()
+        .chain(COVERING_VALUES)
+        .collect();
+    allowed.extend([
         ("garim-app/src/pipeline/mod.rs", "pub covering: Covering,"),
         (
             "garim-app/src/pipeline/output.rs",
@@ -6861,6 +7089,93 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
             "garim-app/src/pipeline/output.rs",
             "covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering",
         ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "if planned_bare_after_switch_back(pair, current.covering) {",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "let covering = context.shared.settings().covering;",
+        ),
+        (
+            "garim-app/src/pipeline/status.rs",
+            "skipped_not_covering: 0,",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "pub(crate) covering: Option<Covering>,",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "(user, covering): (&UserSettings, Covering),",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "let mut now_covering = covering;",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "if let Some(index) = style_control(ui, strings, style_row, (user.style, covering)) {",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "now_covering = Covering::On;",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "middle_control(ui, strings, slot, (&mut next, now_covering), pictures);",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "(style, covering): (CoverStyle, Covering),",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "let chosen = if covering == Covering::On {",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "(next, covering): (&mut UserSettings, Covering),",
+        ),
+        ("garim-app/src/window/app.rs", "covering: Covering,"),
+        (
+            "garim-app/src/window/app.rs",
+            "if let Some(covering) = output.covering {",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "if output.covering.is_some() && !sent {",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let choices = ((&self.saved.user, self.covering), &mut self.pictures);",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let (screen, shown) = (self.screen, (&user, camera, fill, self.covering));",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "(choices, pictures): ((&UserSettings, Covering), &mut EmojiPictures),",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "(user, camera, fill, covering): (",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let shown = (user, camera, fill, auto_update, covering);",
+        ),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "(user, camera, fill, auto_update, covering): Shown<'_>,",
+        ),
+        ("garim-app/src/window/settings_view.rs", "Covering,"),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "if covering == Covering::On {",
+        ),
+        ("garim-app/src/pipeline/mod.rs", "use garim_core::Covering;"),
         (
             "garim-app/src/settings.rs",
             "// covering: Covering::Off in a comment",
@@ -6875,33 +7190,8 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
         ),
         ("garim-app/tests/pipeline.rs", "covering: Covering::Off,"),
         ("garim-app/examples/demo.rs", "covering: Covering::Off,"),
-        (
-            "garim-app/src/pipeline/status.rs",
-            "skipped_not_covering: 0,",
-        ),
-        // (1) and (2): what the product has today.
-        (
-            "garim-app/src/window/app.rs",
-            "settings.covering = Covering::On;",
-        ),
-        (
-            "garim-app/src/window/app.rs",
-            "next.covering = current.covering;",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
-            "if planned_bare_after_switch_back(pair, current.covering) {",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
-            "let covering = context.shared.settings().covering;",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
-            "if planned_bare_after_switch_back(pair, covering) {",
-        ),
-        // (3) In `garim-core/src`, the lines that read the value: the
-        // variant, a comparison, `matches!` and a `match` arm.
+        // `garim-core/src` reads the value: the variant, comparisons and
+        // a `match` arm.
         ("garim-core/src/signal.rs", "Off,"),
         (
             "garim-core/src/policy.rs",
@@ -6910,10 +7200,6 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
         (
             "garim-core/src/policy/hold.rs",
             "} else if input.covering == Covering::Off {",
-        ),
-        (
-            "garim-core/src/policy/hold.rs",
-            "if frame.input.covering == Covering::Off && base != PolicyOutput::Neutral {",
         ),
         (
             "garim-core/src/policy.rs",
@@ -6928,13 +7214,30 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
             "m.rig.covering = Covering::Off;",
         ),
         ("garim-core/tests/alloc.rs", "covering: Covering::Off,"),
-        // (4) What the product imports today.
-        ("garim-app/src/pipeline/mod.rs", "use garim_core::Covering;"),
+        // `Self::Off` read where `Covering` is defined, and given in a file
+        // of another enum (the Linux helper's own `Off`); a type whose
+        // name only ends in `Covering`; the imports the product has.
+        ("garim-core/src/signal.rs", "if self == Self::Off {"),
+        ("garim-core/src/signal.rs", "Self::Off => \"off\","),
+        ("garim-app/src/linux_env.rs", "Self::Off => \"Off\","),
+        ("garim-app/src/linux_env.rs", "let mode = Self::Off;"),
         (
-            "garim-app/src/settings.rs",
-            "use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};",
+            "garim-render/src/lib.rs",
+            "type Cover = garim_core::NotCovering;",
         ),
-    ];
+        (
+            "garim-core/src/policy.rs",
+            "use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "use garim_core::{CoverStyle, Covering};",
+        ),
+        (
+            "garim-core/src/lib.rs",
+            "Covering, FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput,",
+        ),
+    ]);
     for (path, line) in allowed {
         for ending in ["\n", "\r\n"] {
             let text = format!("{line}{ending}");
@@ -6959,23 +7262,35 @@ fn nothing_in_the_product_switches_covering_off() -> Result<(), Box<dyn std::err
         .flat_map(|(path, text)| covering_off_violations(path, text))
         .collect();
     assert!(found.is_empty(), "{found:?}");
-    let sources = crate_sources("garim-app")?;
-    // The field is given a value in two product lines: `On` where the
-    // settings are made, and the frame's snapshot handed to the policy.
-    let given = app_product_lines_naming(&sources, "covering: ");
-    let mut values: Vec<_> = given
-        .iter()
-        .filter(|line| {
-            !line.contains("covering: Covering,")
-                && !line.contains("covering: Covering)")
-                && !line.contains("_covering: ")
-        })
-        .collect();
+    // The allowed lines are each there, once: the rule above alone would
+    // also pass if one of them were gone.
+    let entry = |(path, line): (&str, &str)| format!("{path}: {line}");
+    let off = product_src_lines(&everywhere, gives_off);
+    assert_eq!(off, [entry(COVERING_OFF_GIVEN)], "{off:?}");
+    let app = crate_sources("garim-app")?;
+    let assigned = product_src_lines(&app, assigns_covering);
+    assert_eq!(assigned, [entry(COVERING_ASSIGNED)], "{assigned:?}");
+    let mut values = product_src_lines(&app, gives_covering_value);
     values.sort();
-    let expected = [
-        "garim-app/src/pipeline/inference.rs: covering: settings.covering,",
-        "garim-app/src/settings.rs: covering: Covering::On,",
-    ];
+    let expected = COVERING_VALUES.map(entry);
     assert_eq!(values, expected, "{values:?}");
+    // The one-line imports that name `Covering`, all plain: a new one is
+    // looked at here (the alias rule above refuses a renaming one).
+    let imports_covering = |line: &str| {
+        let import = ["use ", "pub use ", "pub(crate) use "]
+            .iter()
+            .any(|start| line.starts_with(start));
+        import && line.contains("Covering")
+    };
+    let mut imports = product_src_lines(&everywhere, imports_covering);
+    imports.sort();
+    let expected_imports = [
+        "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};",
+        "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize, WholeFrameFill};",
+        "garim-app/src/window/controls.rs: use garim_core::{CoverStyle, Covering};",
+        "garim-app/src/window/settings_view.rs: use garim_core::{CoverMargin, Covering, WholeFrameFill};",
+        "garim-core/src/policy.rs: use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};",
+    ];
+    assert_eq!(imports, expected_imports, "{imports:?}");
     Ok(())
 }

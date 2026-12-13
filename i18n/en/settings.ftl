@@ -32,6 +32,8 @@ settings-face-lost-freeze = Freeze on the last picture
 settings-face-lost-as-is = Show as is
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-note = A brief loss keeps the face covered.
+# draft (covering off): not yet confirmed by the maintainer
+settings-face-lost-off-note = Not used while Cover style is Off
 # draft (mask style): not yet confirmed by the maintainer
 settings-mask-note = The mask covers the lower half of your face.
 # draft (F3): not yet confirmed by the maintainer

@@ -25,6 +25,10 @@ state-badge-check-camera = 카메라 확인
 state-badge-no-camera = 카메라 없음
 # draft (camera picker): not yet confirmed by the maintainer
 state-badge-chosen-camera-absent = 카메라 확인
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering = 얼굴 안 가리는 중
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering-with-app = 얼굴 안 가리는 중 · { $app }
 
 ## Strips
 
@@ -54,6 +58,10 @@ state-strip-background-unavailable-image = 배경 효과를 쓸 수 없어서 �
 state-strip-background-unavailable-solid = 배경 효과를 쓸 수 없어서 단색 화면만 보내고 있어요
 state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요
 state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-sent = 가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-not-sent = 가리는 방식이 비활성이에요. 얼굴을 가리지 않아요
 state-strip-stopped = 화면을 보내지 못하고 있어요
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = 얼굴을 가릴 수 없어서 카메라를 껐어요
