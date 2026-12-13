@@ -2985,13 +2985,21 @@ fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing()
     assert!(told.borrow().is_empty(), "{:?}", told.borrow());
 }
 
-/// Delivers a frame and runs a pass, from `from` ms on, 300 ms apart,
-/// until the pass shows every text of `texts`; the time to deliver the
-/// next frame at. Panics after 40 tries.
+/// Delivers a frame, waits until the loop has composed it, and runs a pass,
+/// from `from` ms on, 300 ms apart, until the pass shows every text of
+/// `texts`; the time to deliver the next frame at. Panics after 40 tries.
+///
+/// The wait leaves no frame in flight when this returns, provided none was
+/// when it began: under the rig's long limits the output thread composes
+/// only frames delivered to it (no send again, no neutral frame at the
+/// limit), so each wait for a compose after a delivery is met by that
+/// frame. A caller may then change a setting knowing that every frame it
+/// delivered was planned under the setting before the change; a frame
+/// still in flight would be planned under the new one.
 fn deliver_and_pass_until(run: &mut Reading, from: u64, texts: &[String]) -> u64 {
     for step in 0..40 {
         let millis = from + step * 300;
-        run.deliver(millis);
+        composed_at(run, millis);
         let tree = pass_of(&run.ctx, &mut run.app);
         let shown = tree.texts();
         if texts.iter().all(|text| shown.contains(text)) {
@@ -3022,9 +3030,8 @@ fn pressing_off_with_a_reader_turns_the_main_row_yellow() {
     let next = deliver_and_pass_until(&mut run, 0, &covered);
     let ctx = run.ctx.clone();
     press_segment(&ctx, &mut run.app, "Off");
-    let not_covering = Some(PolicyOutput::NotCovering);
-    let next = deliver_until(&run, next, |published| published == not_covering);
-    // The badge and the strip of `Row::NotCoveringSent`, and no other row's.
+    // The badge and the strip of `Row::NotCoveringSent`, and no other row's:
+    // shown only once a frame planned with covering off was published.
     let texts = not_covering_sent_texts(&run.app);
     deliver_and_pass_until(&mut run, next, &texts);
     let shown = pass_of(&ctx, &mut run.app).texts();
@@ -3038,10 +3045,11 @@ fn switching_back_on_in_the_window_stays_yellow_until_a_covered_frame_is_publish
     let next = deliver_and_pass_until(&mut run, 0, &covered);
     let ctx = run.ctx.clone();
     press_segment(&ctx, &mut run.app, "Off");
-    let not_covering = Some(PolicyOutput::NotCovering);
-    let next = deliver_until(&run, next, |published| published == not_covering);
     let texts = not_covering_sent_texts(&run.app);
     let next = deliver_and_pass_until(&mut run, next, &texts);
+    // The helper waited for each frame it delivered to be composed, so no
+    // frame is left in flight: none can be planned with covering on after
+    // the press below and be published covered before the pass after it.
     press_segment(&ctx, &mut run.app, "Mosaic");
     assert_eq!(run.app.covering, Covering::On);
     // One pass with no frame delivered: nothing covered is published yet.
