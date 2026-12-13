@@ -429,8 +429,8 @@ const CLOSE_CM: f32 = 16.0;
 /// Half the distance between the two near faces (cm).
 const TWO_APART_CM: f32 = 11.0;
 
-/// The `mask_draw/720p_*_dental` rows: the dental mask (2,415 vertices,
-/// 4,624 triangles, cords on) at the distances that give about the same
+/// The `mask_draw/720p_*_dental` rows: the dental mask (475 vertices,
+/// 864 triangles, cords on) at the distances that give about the same
 /// pixels as the synthetic rows (near face about 38,000 fully covered
 /// pixels, close face about 250,000); the two near faces side by side.
 fn dental_cases() -> [(&'static str, Vec<garim_core::FacePose>); 4] {

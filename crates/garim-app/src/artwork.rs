@@ -570,7 +570,8 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// health-mask style, the condition under which the landmark stage runs)
 /// gets the shape of its settings' mask kind
 /// ([`FrameCover::with_own_mask`]), whose slots and strip it allocates at
-/// build (about 2.25 MB at 1280x720), never per frame; any other cover gets
+/// build (about 1.1 MB for the dental shape and about 1.2 MB for the
+/// three-panel one at 1280x720), never per frame; any other cover gets
 /// none, so the other styles pay nothing for it. The loop builds a
 /// new cover whenever the render settings change, so turning the hold on
 /// builds one with the shape. Should the compiled shape fail its own checks
