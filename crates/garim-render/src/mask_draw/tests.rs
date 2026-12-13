@@ -1429,10 +1429,11 @@ fn the_dental_mask_is_drawn_opaque_exactly_where_the_trust_test_says() {
 #[test]
 fn the_three_panel_mask_is_drawn_opaque_exactly_where_the_trust_test_says() {
     // The dental test's sweep and checks on `MaskShape::three_panel()`.
-    // This mask, narrower and without cords, is cut by the bottom edge at
-    // the sweep's low-left pose but not by the left edge (its area starts
-    // at column 3; the dental mask's at 0). A mask cut by the left edge
-    // is checked for it by the 720p raster test's "left" case.
+    // This mask, narrower than the dental one, is cut by the bottom edge at
+    // the sweep's low-left pose but not by the left edge (its area, cords
+    // included, does not reach column 0; the dental mask's does). A mask
+    // cut by the left edge is checked for it by the 720p raster test's
+    // "left" case.
     let (opaque_seen, outside) =
         drawn_opaque_exactly_where_the_trust_test_says(&MaskShape::three_panel().unwrap());
     assert_eq!(outside, [false, true]);
@@ -1822,17 +1823,10 @@ fn pinholes(area: PixelBox, open: &[bool]) -> usize {
     pinhole_pixels(area, open).len()
 }
 
-#[test]
-fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
-    // The `cover/720p_*_mask_1_face` pose (36.5 cm) and the close face's
-    // (16 cm), each frontal, at yaw -40, -20, 20, 40 and pitch -20, 20
-    // degrees, at 1280x720. A pixel a mask covers partly at its edge is
-    // reached from the border; a pinhole is one inside the drawn mask.
-    // Coverage is read from the rasteriser, which
-    // `the_fold_opens_at_one_known_pose` checks against the drawn picture.
-    let frame = size(1280, 720);
-    let shape = MaskShape::three_panel().unwrap();
-    let mut slot = MaskSlot::new(shape.draw());
+/// The fourteen poses of the pinhole test: the `cover/720p_*_mask_1_face`
+/// pose (36.5 cm) and the close face's (16 cm), each frontal, at yaw -40,
+/// -20, 20, 40 and pitch -20, 20 degrees.
+fn fourteen_poses() -> Vec<FacePose> {
     let turns = [
         IDENTITY,
         yawed_by((-SIN_40, COS_40)),
@@ -1842,48 +1836,89 @@ fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
         pitched_by((-SIN_20, COS_20)),
         pitched_by((SIN_20, COS_20)),
     ];
-    for distance in [BENCH_NEAR_CM, BENCH_CLOSE_CM] {
-        for (k, rotation) in turns.iter().enumerate() {
-            let p = pose(*rotation, [0.0, 0.0, -distance], 1.0);
-            let prepared = prepare_mask(&shape, &p, frame, &mut slot).unwrap();
-            let open = not_fully_covered(&prepared);
-            let opaque = open.iter().filter(|o| !**o).count();
-            assert!(opaque > 10_000, "{distance} cm, turn {k}: {opaque}");
-            assert_eq!(pinholes(prepared.area, &open), 0, "{distance} cm, turn {k}");
-        }
+    [BENCH_NEAR_CM, BENCH_CLOSE_CM]
+        .into_iter()
+        .flat_map(|distance| turns.map(|r| pose(r, [0.0, 0.0, -distance], 1.0)))
+        .collect()
+}
+
+/// `dental_sweep`'s fifth pose at 1280x720: yaw 10 degrees, no pitch, the
+/// face 16 cm left of and 12 cm below the camera's axis at 30 cm.
+fn fold_pose() -> FacePose {
+    pose(yawed_by((SIN_10, COS_10)), [-16.0, -12.0, -30.0], 1.0)
+}
+
+/// The three-panel mesh with an EMPTY cord table, built as
+/// `MaskShape::three_panel()` builds the shipped one (the dental head
+/// proxy): the mask's own raster, with nothing of the cords.
+fn three_panel_without_cords() -> MaskShape {
+    let proxy = HeadProxy::new(
+        crate::dental_mask::HEAD_PROXY_CENTRE,
+        crate::dental_mask::HEAD_PROXY_RADII,
+    )
+    .unwrap();
+    MaskShape::new(
+        crate::three_panel_mask::asset_with_cords(&[]).unwrap(),
+        proxy,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
+    // At 1280x720. A pixel a mask covers partly at its edge is reached from
+    // the border; a pinhole is one inside the drawn mask. Coverage is read
+    // from the rasteriser, which `the_fold_opens_at_one_known_pose` checks
+    // against the drawn picture.
+    let frame = size(1280, 720);
+    let shape = MaskShape::three_panel().unwrap();
+    let mut slot = MaskSlot::new(shape.draw());
+    for (k, p) in fourteen_poses().iter().enumerate() {
+        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let open = not_fully_covered(&prepared);
+        let opaque = open.iter().filter(|o| !**o).count();
+        assert!(opaque > 10_000, "pose {k}: {opaque}");
+        assert_eq!(pinholes(prepared.area, &open), 0, "pose {k}");
     }
 }
 
 #[test]
 fn the_fold_opens_at_one_known_pose() {
-    // `dental_sweep`'s fifth pose at 1280x720: yaw 10 degrees, no pitch,
-    // the face 16 cm left of and 12 cm below the camera's axis at 30 cm:
-    // the mask lies in the left half of the frame, cut by its bottom edge.
-    // There the fold between the middle and the upper panel opens (each
-    // open pixel's drawn sub-samples belong to triangles of those two
-    // panels, read once with `reference_at`): 7 pixels inside the drawn
-    // mask are drawn partly, each with 2 or 3 of its 4 sub-samples, none
+    // At `fold_pose` the mask lies in the left half of the frame, cut by its
+    // bottom edge. There the fold between the middle and the upper panel
+    // opens (each open pixel's drawn sub-samples belong to triangles of
+    // those two panels, read once with `reference_at`): 7 pixels inside the
+    // mask are covered partly, each with 2 or 3 of its 4 sub-samples, none
     // bare. Pinned exactly, so a change of the mesh or the raster that
     // moves them is seen (ADR-0025, amendment of 2026-12-13, its limits).
-    // The rasteriser's coverage, which the fourteen-pose test reads, equals
-    // the drawn picture's at every pixel.
+    // Counted on the RASTER of the shipped shape (with its cords), which
+    // equals, over the whole frame, the raster of the same mesh without
+    // cords: the cords are no part of the mask's coverage.
     let frame = size(1280, 720);
     let shape = MaskShape::three_panel().unwrap();
-    let mut slot = MaskSlot::new(shape.draw());
-    let p = pose(yawed_by((SIN_10, COS_10)), [-16.0, -12.0, -30.0], 1.0);
-    let prepared = prepare_mask(&shape, &p, frame, &mut slot).unwrap();
-    let area = prepared.area;
-    assert!(area.y1 == 720 && area.y0 > 0 && area.x1 <= 640, "{area:?}");
-    let drawn = not_fully_drawn(&prepared);
-    assert_eq!(not_fully_covered(&prepared), drawn);
-    let holes = pinhole_pixels(area, &drawn);
-    assert_eq!(holes.len(), 7);
+    let bare = three_panel_without_cords();
+    let (mut slot, mut bare_slot) = (MaskSlot::new(shape.draw()), MaskSlot::new(bare.draw()));
+    let prepared = prepare_mask(&shape, &fold_pose(), frame, &mut slot).unwrap();
+    let without = prepare_mask(&bare, &fold_pose(), frame, &mut bare_slot).unwrap();
     let coverage = raster_coverage(&prepared);
-    let at = |i: usize| (area.x0 + i % area.width(), area.y0 + i / area.width());
+    assert!(
+        coverage == raster_coverage(&without),
+        "the cords changed the raster"
+    );
+    let area = without.area;
+    assert!(area.y1 == 720 && area.y0 > 0 && area.x1 <= 640, "{area:?}");
+    // The direct reading against the double draw, on the shape WITHOUT
+    // cords and its own `prepared`: a cord pixel drawn at full alpha
+    // outside the mask is "fully drawn" but not "covered by the mask".
+    assert_eq!(not_fully_covered(&without), not_fully_drawn(&without));
+    let open = not_fully_covered(&prepared);
+    let holes = pinhole_pixels(prepared.area, &open);
+    assert_eq!(holes.len(), 7);
+    let width = prepared.area.width();
     let counts: Vec<u8> = holes
         .iter()
         .map(|&i| {
-            let (x, y) = at(i);
+            let (x, y) = (prepared.area.x0 + i % width, prepared.area.y0 + i / width);
             coverage[y * 1280 + x]
         })
         .collect();
@@ -1891,6 +1926,87 @@ fn the_fold_opens_at_one_known_pose() {
         counts.iter().all(|c| (1..=3).contains(c)),
         "coverage of the seven: {counts:?}"
     );
+}
+
+/// Draws the shipped three-panel shape and the same mesh without cords
+/// (`three_panel_without_cords`) in White on black (far from the cord's
+/// light grey, White times `CORD_LEVEL`) at each of `poses`, 1280x720, and
+/// asserts that every pixel the mask's raster covers, fully or partly, is the
+/// same in both pictures (a cord behind any fragment of the mask is hidden,
+/// its outline included), and that outside the raster at least
+/// `at_least[k]` pixels differ, so that the test cannot pass with no cord
+/// drawn. Returns, per pose, the pixels outside the raster that differ.
+fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> Vec<usize> {
+    let frame = size(1280, 720);
+    let shape = MaskShape::three_panel().unwrap();
+    let bare = three_panel_without_cords();
+    let (mut slot, mut bare_slot) = (MaskSlot::new(shape.draw()), MaskSlot::new(bare.draw()));
+    let mut strip = MaskStrip::new(frame).unwrap();
+    let mut counted = Vec::new();
+    for (k, p) in poses.iter().enumerate() {
+        let mut with = uniform(frame, [0, 0, 0, 0xFF]);
+        let mut without = uniform(frame, [0, 0, 0, 0xFF]);
+        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        draw_prepared(&prepared, white(), &mut strip, &mut with.frame_mut()).unwrap();
+        let bare_prepared = prepare_mask(&bare, p, frame, &mut bare_slot).unwrap();
+        draw_prepared(
+            &bare_prepared,
+            white(),
+            &mut strip,
+            &mut without.frame_mut(),
+        )
+        .unwrap();
+        let coverage = raster_coverage(&bare_prepared);
+        let (a, b) = (bytes(&mut with), bytes(&mut without));
+        let mut cord_pixels = 0;
+        for (i, c) in coverage.iter().enumerate() {
+            let same = a[4 * i..4 * i + 4] == b[4 * i..4 * i + 4];
+            if *c > 0 {
+                assert!(same, "pose {k}: pixel {i} (coverage {c}) changed by a cord");
+            } else if !same {
+                cord_pixels += 1;
+            }
+        }
+        assert!(
+            cord_pixels >= at_least[k],
+            "pose {k}: {cord_pixels} cord pixels"
+        );
+        counted.push(cord_pixels);
+    }
+    counted
+}
+
+// The guards of the three tests below: per pose, half the pixels outside
+// the raster at which a cord was drawn, as measured on 2026-12-13 (near:
+// 520, 815, 683, 680, 815, 214, 1004; close: 1854, 4317, 1541, 1542, 4318,
+// 79, 2998; fold: 1259).
+const NEAR_CORD_PIXELS: [usize; 7] = [260, 407, 341, 340, 407, 107, 502];
+const CLOSE_CORD_PIXELS: [usize; 7] = [927, 2158, 770, 771, 2159, 39, 1499];
+const FOLD_CORD_PIXELS: [usize; 1] = [629];
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_poses() {
+    // The first seven of `fourteen_poses` (36.5 cm).
+    cords_take_no_pixel_from_the_mask(&fourteen_poses()[..7], &NEAR_CORD_PIXELS);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_close_frontal_and_three_yaws() {
+    // `fourteen_poses` 7 to 10 (16 cm): frontal, yaw -40, -20 and 20. The
+    // close poses are split in two so that each test stays near 10 s in a
+    // debug build (two shaded 720p draws per pose).
+    cords_take_no_pixel_from_the_mask(&fourteen_poses()[7..11], &CLOSE_CORD_PIXELS[..4]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_close_yaw_40_and_pitches() {
+    // `fourteen_poses` 11 to 13 (16 cm): yaw 40, pitch -20 and 20.
+    cords_take_no_pixel_from_the_mask(&fourteen_poses()[11..], &CLOSE_CORD_PIXELS[4..]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_fold_pose() {
+    cords_take_no_pixel_from_the_mask(&[fold_pose()], &FOLD_CORD_PIXELS);
 }
 // --- the source and the emulation ---
 

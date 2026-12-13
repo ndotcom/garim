@@ -541,7 +541,7 @@ fn mask_cover(c: &mut Criterion) {
         CaptureTime::from_duration(Duration::ZERO),
     );
     // The three-panel rows: the same faces as the dental mask's first three
-    // rows, with `MaskShape::three_panel()` (no cords, flat maps).
+    // rows, with `MaskShape::three_panel()` (its own ear cords, flat maps).
     let three_panel = cases.iter().take(3).map(|(name, faces)| {
         let name = name.replace("dental", "three_panel");
         (name, MaskShape::three_panel as fn() -> _, faces.clone())

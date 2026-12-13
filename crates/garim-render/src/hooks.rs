@@ -280,7 +280,7 @@ impl MaskBench {
     }
 
     /// The same on the three-panel mask (`MaskShape::three_panel()`),
-    /// which has no cords. `None` when `MaskShape::three_panel()` is `None`
+    /// cords included. `None` when `MaskShape::three_panel()` is `None`
     /// (its compiled asset fails its checks, which the crate's tests
     /// exclude) or a buffer's size overflows.
     pub fn three_panel(frame: FrameSize) -> Option<MaskBench> {

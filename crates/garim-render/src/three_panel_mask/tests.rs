@@ -5,8 +5,8 @@
 //! `assets/covers/health-mask/SOURCES.md` records the manual runs.
 
 use super::maps::{ALBEDO, ALBEDO_RANGE, DETAIL, HORIZON, MAP_SIZE};
-use super::mesh::{NORMALS, POSITIONS, TANGENTS, TRIANGLE_COUNT, TRIANGLES, VERTEX_COUNT};
-use super::{CORDS, MAP_COORDS, OCCLUSION};
+use super::mesh::{CORDS, NORMALS, POSITIONS, TANGENTS, TRIANGLE_COUNT, TRIANGLES, VERTEX_COUNT};
+use super::{MAP_COORDS, OCCLUSION};
 use crate::{MaskShape, MaskTestPoints};
 use garim_core::{FacePose, FrameSize, project};
 use sha2::{Digest, Sha256};
@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 // are hashed with LF line ends (a Windows checkout may turn them to CRLF);
 // the canonical face is hashed as bytes (`.gitattributes` keeps
 // `assets/covers/**` unconverted).
-const MESH_RS_SHA256: &str = "2ba9c4785b6e7bea35b589dc1c4baaaf9100087c896ab420321d174d3572f777";
+const MESH_RS_SHA256: &str = "669c337115dcc81da6bc1b9c35750075d502a1f68cac7a3233c0c9d05ebb0f75";
 const GENERATOR_PY_SHA256: &str =
-    "093a358ee5e054063d563c4c90186a74663bff70f8208dc8d0c2e86ad82307f7";
+    "5f8403eee2e1d08aa15f49168fbe8c18df41690e4e380e53b2b32f100c19923a";
 const CANONICAL_PBTXT_SHA256: &str =
     "55ca7c4c7bf195673b9d12a1b5d49d4b9c82b5ade8fed4b565496590866e359d";
 
@@ -202,8 +202,193 @@ fn occlusion_is_one_everywhere() {
 }
 
 #[test]
-fn the_cords_are_empty() {
-    assert!(CORDS.is_empty());
+fn there_are_four_cords_of_48_points() {
+    assert_eq!((CORDS.len(), CORDS[0].len()), (4, 48));
+    assert!(CORDS.iter().flatten().flatten().all(|v| v.is_finite()));
+}
+
+/// Cords 2 and 3 (the -x side) are cords 0 and 1 mirrored in x, within
+/// 0.02 cm: a guard beside the measured 0.01 cm (the -x tabs are mirrored
+/// exactly; the wrapping is computed for each side on its own).
+#[test]
+fn the_cords_are_mirrored() {
+    for (plus, minus) in [(0, 2), (1, 3)] {
+        for (p, m) in CORDS[plus].iter().zip(&CORDS[minus]) {
+            let mirrored = [-m[0], m[1], m[2]];
+            let d = sub(*p, mirrored);
+            assert!(
+                dot(d, d).sqrt() <= 0.02,
+                "cord {minus}: {m:?} against {p:?}"
+            );
+        }
+    }
+}
+
+/// The middle panel's triangles: the generator writes the middle, the
+/// upper and the lower panel in that order, each as its +x half then its
+/// mirror, with a kept grid of 5 x 16 (middle), 8 x 20 (upper) and 9 x 16
+/// (lower) vertices per half: so the middle panel is vertices 0..160 and
+/// triangles 0..240 (2 x 4 x 15 x 2). `the_middle_panel_is_the_first_240_triangles`
+/// checks it.
+const MIDDLE_TRIANGLES: usize = 240;
+const MIDDLE_VERTICES: u16 = 160;
+
+#[test]
+fn the_middle_panel_is_the_first_240_triangles() {
+    let (middle, rest) = TRIANGLES.split_at(MIDDLE_TRIANGLES);
+    assert!(middle.iter().flatten().all(|&i| i < MIDDLE_VERTICES));
+    assert!(rest.iter().flatten().all(|&i| i >= MIDDLE_VERTICES));
+}
+
+/// The point of the triangle `t` nearest to `p` (Ericson, Real-Time
+/// Collision Detection, 5.1.5).
+fn closest_on_triangle(p: [f32; 3], t: [[f32; 3]; 3]) -> [f32; 3] {
+    let [a, b, c] = t;
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let along =
+        |o: [f32; 3], d: [f32; 3], k: f32| [o[0] + d[0] * k, o[1] + d[1] * k, o[2] + d[2] * k];
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return along(a, ab, d1 / (d1 - d3));
+    }
+    let cp = sub(p, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return along(a, ac, d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return along(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let (v, w) = (vb * denom, vc * denom);
+    along(along(a, ab, v), ac, w)
+}
+
+/// The triangle of `range` nearest to `p`, with the distance to it.
+fn nearest_triangle(p: [f32; 3], range: std::ops::Range<usize>) -> (usize, f32) {
+    range
+        .map(|k| {
+            let q = closest_on_triangle(p, TRIANGLES[k].map(|i| POSITIONS[usize::from(i)]));
+            let d = sub(p, q);
+            (k, dot(d, d).sqrt())
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+}
+
+/// How far `p` lies behind the middle panel's nearest triangle: positive
+/// on the face's side of the cloth (the triangles face away from the head).
+fn behind_the_middle_panel(p: [f32; 3]) -> f32 {
+    let (k, distance) = nearest_triangle(p, 0..MIDDLE_TRIANGLES);
+    let [a, b, c] = TRIANGLES[k].map(|i| POSITIONS[usize::from(i)]);
+    let n = cross(sub(b, a), sub(c, a));
+    let q = closest_on_triangle(p, [a, b, c]);
+    if dot(sub(p, q), n) < 0.0 {
+        distance
+    } else {
+        -distance
+    }
+}
+
+/// Each cord's first point lies behind the middle panel's cloth by at
+/// least 0.2 cm. Measured: lower cords 0.258 cm, upper cords 0.247 cm
+/// (the generator's `TAB_BEHIND`, 0.25, along the panel's normal); the
+/// bound is a guard beside those values and stays above the drawing's
+/// 0.12 cm mask margin (`CORD_EPS_MASK`), within which a cord shows as a
+/// dot on the panel.
+#[test]
+fn each_cord_starts_behind_the_middle_panel() {
+    for (k, cord) in CORDS.iter().enumerate() {
+        let behind = behind_the_middle_panel(cord[0]);
+        assert!(behind >= 0.2, "cord {k}: {behind}");
+    }
+}
+
+/// For the first three points of each cord the nearest triangle of the
+/// whole mesh is one of the middle panel's: a welded strip of an outer
+/// panel creeping nearer to a tab would fail here.
+#[test]
+fn no_other_panel_is_nearer_to_a_cords_start() {
+    for (k, cord) in CORDS.iter().enumerate() {
+        for (n, p) in cord.iter().take(3).enumerate() {
+            let (nearest, _) = nearest_triangle(*p, 0..TRIANGLE_COUNT);
+            assert!(
+                nearest < MIDDLE_TRIANGLES,
+                "cord {k}, point {n}: triangle {nearest}"
+            );
+        }
+    }
+}
+
+/// Whether the segment from `p` to `q` meets the triangle `t`
+/// (Möller-Trumbore, the ray limited to the segment).
+fn segment_meets(p: [f32; 3], q: [f32; 3], t: [[f32; 3]; 3]) -> bool {
+    let [a, b, c] = t;
+    let (e1, e2, d) = (sub(b, a), sub(c, a), sub(q, p));
+    let h = cross(d, e2);
+    let det = dot(e1, h);
+    if det.abs() < 1e-12 {
+        return false;
+    }
+    let s = sub(p, a);
+    let u = dot(s, h) / det;
+    let qv = cross(s, e1);
+    let v = dot(d, qv) / det;
+    let t = dot(e2, qv) / det;
+    (0.0..=1.0).contains(&u) && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)
+}
+
+/// No segment of any cord crosses a triangle of the mask (4 x 47 x 1,252
+/// tests in the canonical frame).
+#[test]
+fn no_cord_segment_crosses_the_mask() {
+    for (k, cord) in CORDS.iter().enumerate() {
+        for (n, pair) in cord.windows(2).enumerate() {
+            for (m, tri) in TRIANGLES.iter().enumerate() {
+                let t = tri.map(|i| POSITIONS[usize::from(i)]);
+                assert!(
+                    !segment_meets(pair[0], pair[1], t),
+                    "cord {k}, segment {n}, triangle {m}"
+                );
+            }
+        }
+    }
+}
+
+// The dental cords' anchors behind the ears: the last points of the dental
+// table (`dental_mask/mesh.rs:16777-16780`, the order +x lower, +x upper,
+// -x lower, -x upper), written out because that module is private. A cord's
+// last point is its anchor exactly (the generator never moves it and the
+// sag is zero there).
+const DENTAL_ANCHORS: [[f32; 3]; 4] = [
+    [7.804_182, -1.496_868, -4.195_867],
+    [8.104_182, 2.673_132, -4.395_867],
+    [-7.804_182, -1.496_868, -4.195_867],
+    [-8.104_182, 2.673_132, -4.395_867],
+];
+
+/// The ear does not move between shapes: each cord ends at the dental
+/// cord's anchor within 0.01 cm.
+#[test]
+fn each_cord_ends_at_the_dental_anchors() {
+    for (k, (cord, anchor)) in CORDS.iter().zip(DENTAL_ANCHORS).enumerate() {
+        let d = sub(cord[47], anchor);
+        assert!(dot(d, d).sqrt() <= 0.01, "cord {k}: {:?}", cord[47]);
+    }
 }
 
 /// At 0.0 the sampler's footprint starts at texel 0 with weights exactly

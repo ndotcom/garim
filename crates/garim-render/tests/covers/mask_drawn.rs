@@ -1051,7 +1051,7 @@ mod goldens {
         swatch_golden("frame_cover_dental_swatch_black", BLACK);
     }
 
-    // The three-panel shape (no cords, flat maps) at the dental goldens'
+    // The three-panel shape (its ear cords, flat maps) at the dental goldens'
     // faces and poses, in the default colour and in each swatch.
 
     fn three_panel_golden(name: &str, regions: &[CoverRegion], poses: &[(Slot, FacePose)]) {

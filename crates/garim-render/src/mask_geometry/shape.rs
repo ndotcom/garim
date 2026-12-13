@@ -83,7 +83,7 @@ impl MaskShape {
     }
 
     /// The three-panel folded mask (ADR-0025, amendment of 2026-12-13): the
-    /// mesh `tools/three_panel_maskgen.py` generates, flat maps, no cords,
+    /// mesh and ear cords `tools/three_panel_maskgen.py` generates, flat maps,
     /// the canonical face's head proxy (the one [`MaskShape::dental`]
     /// uses). No allocation and no file read.
     ///
