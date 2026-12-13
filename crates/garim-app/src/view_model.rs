@@ -1158,13 +1158,18 @@ impl StateView {
 pub fn window_row(facts: &Facts) -> Row {
     // A reader the keeper waits for may come back to what is being sent.
     let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
-    if facts.published == Some(SHOW_AS_IS) && reader_may_hold {
+    // Covering switched off reads as the bare-face case until the window
+    // has a row of its own for it: a bare face is sent or shown either way.
+    let not_covering = Some(PolicyOutput::NotCovering);
+    if (facts.published == Some(SHOW_AS_IS) || facts.published == not_covering) && reader_may_hold {
         if facts.liveness == Liveness::Live {
             Row::BareFaceSent
         } else {
             Row::BareFaceLastSent
         }
-    } else if facts.picture == Some(SHOW_AS_IS) && facts.liveness == Liveness::Live {
+    } else if (facts.picture == Some(SHOW_AS_IS) || facts.picture == not_covering)
+        && facts.liveness == Liveness::Live
+    {
         Row::BareFaceShownHere
     } else if facts.normal_camera_in_use {
         Row::NormalCameraInUse
@@ -1256,6 +1261,9 @@ fn row_for_policy(policy: Option<PolicyOutput>) -> Row {
             Row::FaceNotFoundImage
         }
         Some(PolicyOutput::FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
+        // Covering switched off reads as the bare-face case until the
+        // window has a row of its own for it: it says a bare face is shown.
+        Some(PolicyOutput::NotCovering) => Row::BareFaceShownHere,
         Some(PolicyOutput::FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
         Some(PolicyOutput::NoPerson) => Row::NoPerson,
         Some(PolicyOutput::Neutral) | None => Row::Preparing,
@@ -2747,6 +2755,35 @@ mod tests {
         assert_eq!(view(&input).bare_output_warning(), None);
     }
 
+    /// Covering switched off stands in as the bare-face case until the
+    /// window has a row of its own for it: sent, last sent and shown here
+    /// split as for "show as is", never a covered or resting row.
+    #[test]
+    fn not_covering_reads_as_the_bare_face_rows() {
+        let not_covering = Some(PolicyOutput::NotCovering);
+        let sent = Facts {
+            published: not_covering,
+            ..facts()
+        };
+        assert_eq!(window_row(&sent), Row::BareFaceSent);
+        assert!(view(&sent).bare_output_warning().is_some());
+        let last_sent = Facts {
+            liveness: Liveness::Stopped,
+            picture: None,
+            ..sent
+        };
+        assert_eq!(window_row(&last_sent), Row::BareFaceLastSent);
+        let shown_here = Facts {
+            picture: not_covering,
+            composed: not_covering,
+            published: COVERED,
+            readers: Readers::NoReader,
+            ..facts()
+        };
+        assert_eq!(window_row(&shown_here), Row::BareFaceShownHere);
+        assert_eq!(row_for_policy(not_covering), Row::BareFaceShownHere);
+    }
+
     #[test]
     fn an_unknown_reader_counts_as_reading_for_the_warning() {
         let input = Facts {
@@ -4066,6 +4103,8 @@ mod tests {
             Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => Row::FaceNotFoundSolid,
             Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => Row::FaceNotFoundImage,
             Some(FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
+            // The bare-face case until the window has a row of its own for it.
+            Some(PolicyOutput::NotCovering) => Row::BareFaceShownHere,
             Some(FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
             Some(NoPerson) => Row::NoPerson,
             Some(Neutral) | None => Row::Preparing,

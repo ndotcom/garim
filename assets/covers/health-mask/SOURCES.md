@@ -39,20 +39,96 @@ Recorded run (2026-12-07): Python 3.12.13, numpy 2.5.5, macOS (Darwin
   the three PNGs, `mask.npz`) compared equal with `cmp`, and equal to the
   committed files. numpy's linear algebra makes equality a same-platform
   property; on another platform compare the hashes the test pins.
-- **Continuity with the measured asset.** The asset is the one measured
-  in the D0b scoring, not a regeneration of a changed design: from its
-  `//! The 3D dental mask` line on, `mesh.rs` equals the measured file with
-  `const` written `static` for the seven large arrays, the map origin
-  constant removed and the two head-proxy constants added; the three raw
-  maps equal the measured PNGs decoded (the PNG viewing copies are byte
-  for byte the measured files, and `mask.npz`, which reads the maps back
-  from the raw files, is byte for byte the measured `mask.npz`).
+- **Continuity with the measured asset.** The committed mesh is a
+  resampling of the surface measured in the D0b scoring (below, "The
+  resampling"): 19 of its 69 rows and 25 of its 35 columns, 475 vertices
+  and 864 triangles, each kept vertex's position, normal, tangent, map
+  coordinate and baked occlusion bit for bit as in the measured file, and
+  the three raw maps unchanged (they equal the measured PNGs decoded; the
+  PNG viewing copies are byte for byte the measured files). The cords are
+  set again on the resampled surface (below, "The cords").
 - **A wrong input is refused.** With one byte appended to a copy of the
   `.pbtxt`, the generator exited with status 1 naming both hashes
   (7ba0a783… found, 55ca7c4c… expected) and wrote no output (2026-12-07).
 - **Files opened.** The audit hook's list, Python's own library and numpy
   aside: this folder's `.pbtxt`, then the outputs in the out directory.
   Nothing else.
+
+Recorded run of the generator with the resampling (2026-12-13): Python
+3.12.13, numpy 2.5.5, macOS (Darwin 25.6.0, arm64), Apple M1; about 14 s. Two
+runs into separate directories gave identical bytes (`hashes.txt` equal);
+the three raw maps equal the committed ones; the mesh's six arrays, in the
+frozen file's layout, equal the frozen file of the resampling byte for
+byte (`the_mesh_is_the_frozen_resampling` pins its SHA-256).
+
+## The resampling
+
+The surface is computed on the full grid of 69 rows and 35 columns, as
+before: the drape, its smoothing, the clearances and the soft folds run on
+that grid. The shipped mesh keeps a subset of its lines (`KEPT_ROWS`,
+`KEPT_COLS`) and one diagonal per kept cell (`KEPT_DIAGONALS`), the stored
+result of a search made once, on 2026-12-13, and not repeated by the
+generator: lines were dropped one at a time (a row, or a column with its
+mirror), each time the line whose loss gave the smallest two-way cell
+error (the full grid's vertices and triangle centroids in a merged cell
+to its two new triangles, and points on the new triangles to the full
+grid's triangles in the cell), until the triangle count reached a fifth of
+the full grid's; always kept: the hem and top-edge rows, the three pleat
+crease rows, the first, last and centre columns; each kept cell takes the
+diagonal of smaller error. The search script and its logs are kept outside
+the repository, with the frozen result. The maintainer chose this variant,
+the coarsest of five shown with pictures and numbers.
+
+Against the full grid: the largest surface distance 0.72 mm, RMS 0.165 mm;
+the trust test's point query (`opaque_at` at every pixel centre, 1280x720,
+the face at 36.5 cm) differs at the front pose at 93 of the full grid's
+37,715 points (+21 / -72: the outline is slightly smaller at its edge);
+pinholes: none at 46 poses, and none at the fourteen poses of
+`the_dental_mask_has_no_pinhole_at_fourteen_poses`.
+
+The trust test on real clips (54 clips, the product's detector, tracker,
+landmark stage, pose and trust test; full grid against the resampling):
+refusals 0.07 % (37/52963) against 0.07 % (38/52963); one face-frame's
+verdict changed (masked, then refused; the head turned 30 to 38 degrees
+and bowed more than 15), none the other way; switches per masked minute
+6.74 against 6.74; on the frames where both pass, "eye corner or lower lid
+under the mask" 18.26 % (3221/17644) against 18.37 % (3242/17644); on the
+set `cy`, the nose margin's 5th percentile 0.432 against 0.421 of the eye
+distance and the eyes' deepest point inside 0.238 against 0.234. The
+labelled-set figures of ADR-0025 section 4 were not measured again: those
+sets no longer exist.
+
+## The cords
+
+Each cord's tab is set on the shipped (resampled) mesh: at `TAB_FROM` of
+its side edge's arc length, the position and vertex normal interpolated
+between the edge's two kept vertices there, and `TAB_BEHIND` = 0.25 cm
+behind the sheet along that normal (it was 0.1 cm, the cord's radius,
+from a vertex of the full grid). On the resampled side edge a tab 0.1 cm
+behind the sheet showed as light dots on the cloth at the outline. The
+picture test of the cords (`mask_draw/tests.rs`, sixteen poses: the
+fourteen of the pinhole test and the face at 36.5 cm turned 45 and 90
+degrees) was run with each value tried; per pose, the cord pixels drawn
+over the cloth, against the earlier mesh's (4, 4, 1, 3, 4, 2, 3, 0, 7, 2,
+1, 7, 0, 0, 6, 11 at poses 0 to 15), and per cord the gap to the mask:
+
+- 0.10: pixels over the cloth at poses 0 to 6, 8 to 11, 14 and 15 (2, 3,
+  2, 2, 3, 1, 4, 6, 1, 1, 6, 6, 10), above the earlier mesh's at pose 2
+  (2 against 1) and pose 6 (4 against 3); every gap 0.
+- 0.15: one pixel over the cloth at pose 3 (the earlier mesh: 3); a gap
+  of 1 pixel at pose 11 (16 cm, yaw 40), cord 2 (-x lower).
+- 0.20: no pixel over the cloth; a gap of 1 pixel at pose 8 (16 cm, yaw
+  -40), cord 0 (+x lower), and at pose 11, cord 2.
+- 0.25: no pixel over the cloth and every gap 0 at all sixteen poses;
+  the test asserts both.
+
+From 0.15 on, the two upper cords draw no pixel beside the mask at pose 5
+(36.5 cm, pitch -20). On the earlier mesh with its own cords (the asset
+of 2,415 vertices, counted with the test's method with that mesh and its cords
+compiled in), cord 1 (+x upper) drew 2 pixels there and cord 3 (-x upper)
+none; the test allows that one cord, at that count, to be hidden now. A
+cord's line moved by at most 0.164 cm from its earlier one, at the tab
+(the tabs: 0.151, 0.164, 0.151 and 0.159 cm, cords 0 to 3).
 
 ## Where the constants come from
 
@@ -74,11 +150,13 @@ face).
 | `SKULL`, `HEAD_C`, `HEAD_R` | A head ellipsoid sized from a population figure (bitragion breadth about 14.5 cm; L. G. Farkas (ed.), Anthropometry of the Head and Face, 2nd ed., Raven Press, 1994; the two figures (bitragion breadth about 14.5 cm; tragion to nasion about 12 cm) are round adult values as recorded in the project's working notes; the page was not recorded) |
 | `ANCHOR_OFF` | Offsets from the canonical face's side point 454 (mirrored for 234), with a population figure for the depth of the tragion behind the nasion (tragion to nasion about 12 cm, less the half-width; L. G. Farkas (ed.), Anthropometry of the Head and Face, 2nd ed., Raven Press, 1994; the two figures (bitragion breadth about 14.5 cm; tragion to nasion about 12 cm) are round adult values as recorded in the project's working notes; the page was not recorded) |
 | `HEAD_SHRINK` (0.97), `TAB_FROM` (0.08, 0.92), `TAB_IN` (0.3) | Garim's own settings; the reason for the values is not recorded |
+| `TAB_BEHIND` (0.25) | Measured: the smallest value tried that keeps the cords off the resampled mesh's cloth ("The cords") |
+| `KEPT_ROWS`, `KEPT_COLS`, `KEPT_DIAGONALS` | The stored result of the search in "The resampling" |
 | `PROXY_C`, `PROXY_R` | The head proxy the drawing uses, centre (0, -0.75, -2.5), radii (7.15, 11.5, 6.9): an ellipsoid fitted to the canonical face's cheek and jaw vertices, less 0.5 cm |
 
 History: the generator's numbers were first tuned while the drape ran on
 "Mask" by pg_4d (https://sketchfab.com/3d-models/mask-be5338f386b9402a893aec066cef2e52,
-CC BY 4.0). The mesh is a regular grid of Garim's own with its own texture
+CC BY 4.0). The mesh is a grid of Garim's own (kept lines of a regular grid) with its own texture
 coordinates, and the generator reads no file of that model. The earlier
 prototypes' flat sheet was measured on it. The constants that sheet set are
 named in the table; no other number, and no material, of the model is

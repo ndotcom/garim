@@ -301,7 +301,9 @@ impl NeutralCounts {
     }
 }
 
-/// Counts for the log of how late the loop runs; kept by the output thread.
+/// Counts for the log of how late the loop runs, and of the pairs it did
+/// not send because covering was switched on again; kept by the output
+/// thread.
 /// Buckets are by length: [up to 0.5 s, up to 1 s, longer or not computable].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
@@ -325,6 +327,11 @@ pub struct Timing {
     /// Pairs the driver took that were older than `output_limit` when
     /// taken and did not turn older than their limit while drawn.
     pub sent_late: u64,
+    /// Pairs planned with covering off that were not sent because the
+    /// output thread read covering on again: before the draw, or after it
+    /// and before the frame left (`output.rs`, `send_pair`). Not logged:
+    /// one or two per switch, read by tests.
+    pub skipped_not_covering: u64,
 }
 
 impl Timing {
@@ -335,6 +342,7 @@ impl Timing {
         late_sends: 0,
         resent: 0,
         sent_late: 0,
+        skipped_not_covering: 0,
     };
 
     /// 0 for <= 500 ms, 1 for <= 1 s, 2 for longer or `None` (an age that
@@ -380,6 +388,12 @@ impl Status {
         transport_start: None,
         timing: Timing::ZERO,
     };
+
+    /// Counts one pair planned with covering off that was not sent because
+    /// covering was read on again (`Timing::skipped_not_covering`).
+    pub(super) fn count_not_covering_skip(&mut self) {
+        self.timing.skipped_not_covering += 1;
+    }
 
     /// Counts one send's outcome in `refused_runs` and `refused_in_run`:
     /// `refused` is whether the driver refused it for want of room.
@@ -559,6 +573,7 @@ mod tests {
                 late_sends: 1,
                 resent: 1,
                 sent_late: 1,
+                skipped_not_covering: 1,
             },
             ..Status::STARTING
         }
@@ -571,6 +586,7 @@ mod tests {
         late_sends: 8,
         resent: 9,
         sent_late: 10,
+        skipped_not_covering: 11,
     };
 
     /// The lines `log_change` writes, each from its message on (the time,

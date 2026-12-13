@@ -115,6 +115,46 @@ fn faces() -> [CoverRegion; 2] {
     [region(rect(20, 15, 40, 48)), region(rect(100, 30, 40, 50))]
 }
 
+/// Covering switched off draws exactly what `NoPerson` draws with the same
+/// settings: no effect (the camera), 흐림 or 이미지, with and without a
+/// matte (ADR-0028, section 4).
+#[test]
+fn a_not_covering_plan_is_drawn_as_no_person_is() {
+    let camera = camera();
+    let effects = [
+        BackgroundEffect::None,
+        BackgroundEffect::Blur,
+        BackgroundEffect::Picture,
+    ];
+    for effect in effects {
+        for with_matte in [false, true] {
+            let draw = |policy| {
+                let mut cover = bg_cover(with_effect(settings(CoverStyle::Mask), effect));
+                let matte = with_matte.then(soft_edge_matte);
+                draw_m(&mut cover, &camera, policy, &[], matte)
+            };
+            let expected = pixels(&draw(PolicyOutput::NoPerson));
+            let drawn = draw(PolicyOutput::NotCovering);
+            assert!(pixels(&drawn) == expected, "{effect:?}, matte {with_matte}");
+            if effect == BackgroundEffect::None {
+                assert_camera(&drawn, &camera, whole(&camera));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_covered_plan_with_no_regions_is_still_refused() {
+    let camera = camera();
+    for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+        for effect in [BackgroundEffect::None, BackgroundEffect::Blur] {
+            let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
+            let drawn = try_draw_m(&mut cover, &camera, policy, &[], Some(flat_matte(255)));
+            assert!(drawn.is_err(), "{policy:?} {effect:?}");
+        }
+    }
+}
+
 #[test]
 fn composite_with_full_matte_is_byte_identical_to_the_camera() {
     let camera = camera();

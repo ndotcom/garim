@@ -1017,3 +1017,7 @@ candidates on the M1 (2026-12-10); the schedules in the pipeline
 (2026-12-10, 383 runs). Their notes are kept outside the repository; the
 conversion's note enters `research_notes/` with the model's slice, as
 ADR-0024's did.
+
+## Amendment, 2026-12-13: with covering off (비활성)
+
+ADR-0004's amendment of 2026-12-13 adds the policy output `NotCovering`. For this ADR it is one more row of section 6's table, and it reads as the rows "show as is" and `NoPerson` do: under 흐림 with a matte the person bare over the blurred camera, with no matte the whole frame blurred; under 이미지 with a matte the person bare over the picture, with no matte the picture alone. So with no matte inside the bound, section 4 holds under 비활성 as everywhere: no camera pixel of the background is shown unblurred because the matte is missing. With the effect off the frame is the camera picture. Section 8's sentence on which frames show the camera picture gains this case. A `NotCovering` frame is never kept for "the last covered frame held still" or for a standing picture, with or without a matte. (Wording to be reviewed by the maintainer.)

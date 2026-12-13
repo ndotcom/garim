@@ -11,8 +11,11 @@
 #[rustfmt::skip]
 mod mesh;
 
-use crate::mask_draw::{MaskAsset, MaskMaps, VertexData};
+use crate::mask_draw::{CORD_POINTS, MaskAsset, MaskMaps, VertexData};
 
+// The ear cords, for the tests that draw them one at a time.
+#[cfg(test)]
+pub(crate) use mesh::CORDS;
 // The mask's shape for the trust test and the drawing (`MaskShape::dental()`).
 pub(crate) use mesh::{HEAD_PROXY_CENTRE, HEAD_PROXY_RADII, POSITIONS, TRIANGLES};
 
@@ -20,6 +23,15 @@ pub(crate) use mesh::{HEAD_PROXY_CENTRE, HEAD_PROXY_RADII, POSITIONS, TRIANGLES}
 /// `None` only if the asset fails `MaskMaps::new`'s or `MaskAsset::new`'s
 /// checks, which this module's tests exclude.
 pub(crate) fn asset() -> Option<MaskAsset<'static>> {
+    asset_with_cords(&mesh::CORDS)
+}
+
+/// [`asset`] with `cords` in place of its own: an empty table gives the
+/// same mesh with nothing of the cords, for tests that compare the two.
+/// `None` as for [`asset`].
+pub(crate) fn asset_with_cords(
+    cords: &'static [[[f32; 3]; CORD_POINTS]],
+) -> Option<MaskAsset<'static>> {
     let maps = MaskMaps::new(
         (mesh::MAP_SIZE[0], mesh::MAP_SIZE[1]),
         maps::DETAIL,
@@ -33,7 +45,7 @@ pub(crate) fn asset() -> Option<MaskAsset<'static>> {
         map_coords: &maps::MAP_COORDS,
         occlusion: &mesh::OCCLUSION,
     };
-    MaskAsset::new(&POSITIONS, &TRIANGLES, vertices, &mesh::CORDS, maps)
+    MaskAsset::new(&POSITIONS, &TRIANGLES, vertices, cords, maps)
 }
 
 /// The three maps, row-major, row 0 the sheet's TOP (the largest v of the

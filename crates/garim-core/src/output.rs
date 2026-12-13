@@ -320,9 +320,10 @@ pub trait Cover {
     /// returns `Err` when it cannot draw.
     ///
     /// Privacy obligation (ADR-0004): the camera picture is copied unchanged
-    /// over the whole frame only under `NoPerson` and
-    /// `FaceNotFound(ShowAsIs)` with no background effect; with one, its
-    /// composite instead (ADR-0028). Under `Covered` and `Holding` the
+    /// over the whole frame only under `NoPerson`,
+    /// `FaceNotFound(ShowAsIs)` and `NotCovering` (the user switched
+    /// covering off) with no background effect; with one, its composite
+    /// instead (ADR-0028). Under `Covered` and `Holding` the
     /// picture (the camera picture, or its composite) is copied unchanged
     /// only outside the regions, and every pixel of every region is drawn
     /// over; under `FaceNotFound(StrongBlur)` only blurred camera pixels are
@@ -349,7 +350,7 @@ pub trait Cover {
     /// fits, and no other: composed from a `Covered` or `Holding` plan of
     /// this style that carried no request (never the drawn part of a plan
     /// with a request, never a `FaceNotFound` frame of any setting, never
-    /// `NoPerson`), drawn with every face masked or blurred, kept only after
+    /// `NoPerson` or `NotCovering`), drawn with every face masked or blurred, kept only after
     /// the whole draw succeeded, of this capture generation, captured at or
     /// after the request's `not_before` and at most
     /// [`FREEZE_BOUND`](crate::FREEZE_BOUND) before this frame. It never

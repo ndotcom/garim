@@ -26,8 +26,9 @@ use garim_app::platform::{self, LoopThread, RaiseStep, Raised, ThreadClass};
 use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
 use garim_core::{
-    CaptureErrorKind, Cover, CoverInput, FaceLostSetting, Fallback, Frame, FrameMut, FrameSize,
-    PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError, WholeFrameFill,
+    CaptureErrorKind, Cover, CoverInput, Covering, FaceLostSetting, Fallback, Frame, FrameMut,
+    FrameSize, PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError,
+    WholeFrameFill,
 };
 use garim_render::{FrameCover, MaskKind, MosaicSize, RenderSettings};
 use garim_vcam::fake::{FakeDriver, Sent};
@@ -7427,4 +7428,340 @@ fn a_face_only_the_dental_mask_covers_is_masked_under_dental_and_blurred_under_t
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Covering switched off (ADR-0004, amendment of 2026-12-13). The harness's
+// cover is the real `FrameCover`, which draws a `NotCovering` plan as the
+// camera picture unchanged (no background effect), so a bare frame shows.
+
+/// The frame the switch-back tests turn on: its pair is planned with
+/// covering off and reaches the output after the output read it on.
+const K: u32 = 4;
+
+/// The harness's settings with covering as given.
+fn covering(covering: Covering) -> Settings {
+    Settings {
+        covering,
+        ..settings(FaceLostSetting::StrongBlur)
+    }
+}
+
+/// Frame `n` sent with covering off: the camera picture, face A bare.
+fn sent_bare(sent: &Sent, n: u32) -> bool {
+    sent.policy == PolicyOutput::NotCovering
+        && sent.fallback.is_none()
+        && frame_number(&sent.bytes) == Some(n)
+        && bare_pixels(sent, n, face_a()) == (face_a().width * face_a().height) as usize
+}
+
+/// A harness with covering off, the preview on, frames 1 to `held - 1`
+/// sent bare and the preview drained.
+fn off_until(cover: Script<CoverStep>, held: u32) -> Harness {
+    off_until_under(cover, held, PACED)
+}
+
+/// As [`off_until`] under `limits`, with no capture timeout unless a test
+/// publishes one. Frames sent again under short limits are passed over.
+fn off_until_under(cover: Script<CoverStep>, held: u32, limits: Limits) -> Harness {
+    let mut harness = Setup {
+        settings: covering(Covering::Off),
+        cover,
+        preview: Preview::On,
+        limits,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..held {
+        harness.deliver(n, time_of(n));
+        let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n));
+        assert!(sent_bare(&sent, n), "premise, frame {n}: {sent:?}");
+    }
+    assert!(harness.take_preview().is_some(), "premise: a picture");
+    harness
+}
+
+/// Covering off; the cover held on frame `K - 1`; frame `K` delivered and
+/// its planning begun (the detector runs after the frame's settings were
+/// read, so frame `K` is planned with covering off); then covering on and
+/// the cover released. Deterministic: frame `K + 1` is delivered only by
+/// the test, after this returns.
+fn switched_on_while_frame_k_waits() -> Harness {
+    switched_on_while_frame_k_waits_under(PACED)
+}
+
+/// As [`switched_on_while_frame_k_waits`] under `limits`.
+fn switched_on_while_frame_k_waits_under(limits: Limits) -> Harness {
+    let hold = script(|n| {
+        if n == K - 1 {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    });
+    let mut harness = off_until_under(hold, K - 1, limits);
+    harness.deliver(K - 1, time_of(K - 1));
+    harness.cover.wait_held(1);
+    harness.deliver(K, time_of(K));
+    harness.detector.wait_frame(K);
+    harness.pipeline().set_settings(covering(Covering::On));
+    harness.cover.release();
+    harness
+}
+
+/// Frames `K - 1` (drawn, then refused by the check before it leaves) and
+/// `K` (refused before it is drawn) are both skipped: the count of two is
+/// also the premise that frame `K` was planned with covering off, since a
+/// covered pair is never skipped. Every frame sent after them is covered,
+/// none is neutral, all within the output limit.
+#[test]
+fn a_not_covering_pair_drawn_after_covering_is_switched_on_is_never_sent_bare() {
+    let mut harness = switched_on_while_frame_k_waits();
+    let status = harness.wait_status(|status| status.timing.skipped_not_covering == 2);
+    assert_eq!(status.published, Some(PolicyOutput::NotCovering));
+    for n in K + 1..K + 4 {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    assert_eq!(harness.status_now().timing.skipped_not_covering, 2);
+}
+
+/// THE SECOND CHECK: the cover is held while it draws frame `K` itself,
+/// so the check before the draw read covering off and let the pair
+/// through; covering is switched on before the draw ends. Frame `K` is
+/// neither sent nor offered to the preview, and the window's state stays
+/// the last frame sent (covering off) until a covered one is sent.
+#[test]
+fn a_not_covering_pair_drawn_after_covering_is_switched_on_is_never_sent_bare_when_the_change_lands_between_the_read_and_the_send()
+ {
+    let hold = script(|n| {
+        if n == K {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    });
+    let mut harness = off_until(hold, K);
+    let before = harness.wait_status(|status| status.sent == u64::from(K));
+    harness.deliver(K, time_of(K));
+    harness.cover.wait_held(1);
+    harness.pipeline().set_settings(covering(Covering::On));
+    harness.cover.release();
+    let after = harness.wait_status(|status| status.timing.skipped_not_covering == 1);
+    assert_eq!(after.sent, before.sent, "frame {K} was sent");
+    assert_eq!(after.published, Some(PolicyOutput::NotCovering));
+    assert_eq!(after.composed_frames, before.composed_frames + 1);
+    assert!(harness.take_preview().is_none(), "frame {K} was previewed");
+    let n = K + 1;
+    let sent = harness.send(n, time_of(n));
+    assert!(covered(&sent, n, face_a()), "{sent:?}");
+}
+
+/// A PIN, not a test of new code: `may_hold` compares the whole settings,
+/// so once `covering` is one of their fields a bare frame held before the
+/// switch is not sent again after the output read it. At most one send
+/// again may be in flight before that read; the frame after is the
+/// neutral one, at the output limit.
+#[test]
+fn a_bare_frame_held_before_the_switch_back_is_not_sent_again() {
+    let mut harness = Setup {
+        settings: covering(Covering::Off),
+        limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(1, time_of(1));
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    assert!(sent_bare(&sent, 1), "premise: {sent:?}");
+    harness.pipeline().set_settings(covering(Covering::On));
+    harness.skip_sent();
+    let (mut next, mut resent) = harness.next_resent();
+    if resent {
+        (next, resent) = harness.next_resent();
+    }
+    assert!(!resent && is_neutral(&next), "{next:?}");
+}
+
+/// After the skips, with no new pair, the output holds nothing and waits
+/// the output limit from the last skip before it sends the neutral frame
+/// itself (`output.rs`, the wait after every `send_pair`): the next frame
+/// sent is that neutral frame, not a bare one sent again. Its arrival time
+/// after the skips is printed for the record; the frame's cause is the
+/// test's check.
+#[test]
+fn after_a_skip_with_no_new_pair_the_neutral_frame_comes_at_the_output_limit() {
+    let mut harness = switched_on_while_frame_k_waits_under(WATCHDOG);
+    harness.wait_status(|status| status.timing.skipped_not_covering == 2);
+    let skipped = Instant::now();
+    let before = harness.status_now().sent;
+    let (sent, resent) = harness.next_resent();
+    let waited = skipped.elapsed();
+    assert!(is_neutral(&sent) && !resent, "{sent:?}");
+    let status = harness.wait_status(|status| status.sent > before);
+    assert_eq!(status.neutral_cause, Some(NeutralCause::NoPairInTime));
+    assert_eq!(status.timing.skipped_not_covering, 2);
+    eprintln!(
+        "neutral frame {waited:?} after the skips; output limit {:?}, refresh {:?}",
+        WATCHDOG.output_limit,
+        WATCHDOG.refresh()
+    );
+}
+
+#[test]
+fn a_skipped_pair_is_never_offered_to_the_preview() {
+    let mut harness = switched_on_while_frame_k_waits();
+    harness.wait_status(|status| status.timing.skipped_not_covering == 2);
+    assert!(
+        harness.take_preview().is_none(),
+        "a skipped pair was previewed"
+    );
+    let n = K + 1;
+    harness.send(n, time_of(n));
+    let picture = preview_of(&mut harness, PolicyOutput::Covered);
+    assert!(covered(&picture, n, face_a()), "{picture:?}");
+}
+
+#[test]
+fn nothing_is_skipped_in_a_run_with_covering_on() {
+    let mut harness = Setup::default().start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..=6 {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    assert_eq!(harness.status_now().timing.skipped_not_covering, 0);
+}
+
+/// A pair planned with covering off and too old when taken goes neutral
+/// as any late pair does, covering on or off: it is not skipped.
+#[test]
+fn a_late_not_covering_pair_is_dropped_as_any_late_pair() {
+    let mut harness = Setup {
+        settings: covering(Covering::Off),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    assert!(sent_bare(&harness.send(1, time_of(1)), 1));
+    harness.set_clock(100_000);
+    harness.deliver_ahead_of_clock(2, time_of(2), size());
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "{sent:?}");
+    let status = harness.wait_status(|status| status.late == 1);
+    assert_eq!(status.timing.skipped_not_covering, 0);
+}
+
+/// The reverse switch: pairs planned with covering on and drawn after it
+/// was switched off are drawn covered; the next pair is planned bare.
+#[test]
+fn a_pair_with_regions_drawn_after_covering_is_switched_off_is_drawn_covered() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == K - 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..K - 1 {
+        assert!(covered(&harness.send(n, time_of(n)), n, face_a()));
+    }
+    harness.deliver(K - 1, time_of(K - 1));
+    harness.cover.wait_held(1);
+    harness.deliver(K, time_of(K));
+    harness.detector.wait_frame(K);
+    harness.pipeline().set_settings(covering(Covering::Off));
+    harness.cover.release();
+    for n in [K - 1, K] {
+        let sent = harness.next();
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    let n = K + 1;
+    let sent = harness.send(n, time_of(n));
+    assert!(sent_bare(&sent, n), "{sent:?}");
+}
+
+/// The mandatory "model errors or reports a timeout" case under covering
+/// off: the neutral frame at once, never the camera picture.
+#[test]
+fn covering_off_still_goes_neutral_on_a_detector_error() {
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let mut harness = Setup {
+        settings: covering(Covering::Off),
+        detect: script(move |n| {
+            if n == 2 {
+                Step::Fail(detect_error)
+            } else {
+                one(face_a())
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    assert!(sent_bare(&harness.send(1, time_of(1)), 1));
+    let sent = harness.send(2, time_of(2));
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert!(sent_bare(&harness.send(3, time_of(3)), 3));
+}
+
+#[test]
+fn covering_off_still_goes_neutral_on_a_capture_error() {
+    let mut harness = Setup {
+        settings: covering(Covering::Off),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    assert!(sent_bare(&harness.send(1, time_of(1)), 1));
+    harness.fail(NOT_FOUND);
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "{sent:?}");
+}
+
+/// The mandatory "model returns nothing" case under covering off: after
+/// the start-up wait the frame is the camera picture, not covered.
+#[test]
+fn the_model_returns_nothing_under_covering_off() {
+    let mut harness = Setup {
+        settings: covering(Covering::Off),
+        detect: script(|_| NOTHING),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    assert!(is_neutral(&harness.send(1, 0)), "the start-up wait");
+    let sent = harness.send(2, 600);
+    assert_eq!(sent.policy, PolicyOutput::NotCovering, "{sent:?}");
+    let whole = whole_frame();
+    let all = (whole.width * whole.height) as usize;
+    assert_eq!(bare_pixels(&sent, 2, whole), all);
+}
+
+#[test]
+fn a_failed_landmark_build_under_covering_off_is_the_neutral_frame() {
+    let mut harness = Setup {
+        settings: Settings {
+            covering: Covering::Off,
+            ..mask_hold_settings()
+        },
+        landmarker_builds: script(|_| Some(POSE_RESTART)),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let sent = harness.send(1, time_of(1));
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(harness.landmarker.builds(), 1);
 }

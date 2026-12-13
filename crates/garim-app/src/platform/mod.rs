@@ -62,6 +62,14 @@ mod tray_menu;
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 mod update_dir;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+mod update_unpack;
 #[cfg(windows)]
 #[expect(
     unsafe_code,

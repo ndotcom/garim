@@ -5,7 +5,7 @@ that weakens one needs an ADR and explicit user approval.
 
 ## Cover policy (ADR-0004)
 - One state machine (`garim-core`) with states `Covered`, `Holding`,
-  `FaceNotFound`, `NoPerson`, `Neutral`.
+  `FaceNotFound`, `NoPerson`, `NotCovering`, `Neutral`.
 - `Covered`: every detected face is covered. Under the health-mask
   style (ADR-0004's amendment of 2026-12-05, approved that day) a found
   face is covered by its mask (nose and mouth, and the chin down to the
@@ -26,14 +26,26 @@ that weakens one needs an ADR and explicit user approval.
   does not bound it, and only one such frame under 38 degrees was looked
   at; that no mask starts on such a frame was measured on those
   recordings, not shown in general; ten other recordings with larger
-  faces do not show it absent. It is not on purpose: "show as is" stays
-  the only setting under which a bare face is sent on purpose.
+  faces do not show it absent. It is not on purpose: a bare face is sent on purpose
+  only under "show as is" and under 비활성 (below).
   Under the 이모지 style (ADR-0015's amendment of 2026-12-11, approved
   that day) a found face is covered by its emoji with nothing under it,
   and a part of the face the emoji does not reach, lags behind or leaves
   transparent stays visible; a face whose emoji cannot be drawn is
   blurred over its region. A frame so
   drawn is a covered frame, not the raw frame.
+- `NotCovering`: the user has chosen 비활성 (ADR-0004's amendment of
+  2026-12-13, approved that day). No face is covered; the camera picture
+  is sent with the background effect, if one is chosen. The status line
+  says so for as long as it holds. It lasts until Garim quits: a restart
+  of the loop keeps it, and Garim never starts in it. Detection, tracking
+  and the policy's records go on meanwhile, so that the first frame
+  planned after covering is switched on again is covered. Every cause of
+  `Neutral` below still gives the neutral frame. (Nothing in the
+  product sets 비활성 until the window's control is built; the status
+  row of its own and the keeping of the switch across a restart of the
+  loop come with that control. Until then a frame planned so reads in
+  the window and the tray as a bare face shown does.)
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
@@ -51,7 +63,7 @@ that weakens one needs an ADR and explicit user approval.
   "The last covered frame held still" sends again a frame Garim's cover
   already drew covered: only a frame in which every cover region came
   from a detection in that same frame (none held or remembered), never
-  one sent under "show as is", never one older than 60 seconds; with no such frame the solid cover is sent and the
+  one sent under "show as is" or under 비활성, never one older than 60 seconds; with no such frame the solid cover is sent and the
   status says that. A face, or part of a face, that the frame did not
   cover stays visible while it is held, which is the stated limit of
   this setting.
@@ -62,7 +74,8 @@ that weakens one needs an ADR and explicit user approval.
   amendment of 2026-12-05): while a face that was shown masked a moment
   ago has a mask that cannot be trusted, the output may stand on an
   earlier frame instead of blurring that face: a frame that was drawn
-  with every face masked or blurred (it may never have been sent), of
+  with every face masked or blurred (it may never have been sent; never
+  a frame planned without covering), of
   the same capture generation, for at most 11 seconds when that face is
   the only masked one (60 until 2026-12-06; changed on the maintainer's
   word of that day: "응 고쳐도 됨") and at most 1 second when there are
@@ -78,13 +91,16 @@ that weakens one needs an ADR and explicit user approval.
   frame for a face that is found. The frame that may stand is kept
   under every face-lost setting while this style is chosen, in memory
   only, never logged or written.
-  "Show as is" is the only setting under which a bare face is sent on
-  purpose, and the status line says so while it happens.
+  A bare face is sent on purpose in two cases only, each the user's own
+  choice and each said in the status line while it happens: "show as
+  is" while a face is not found, and 비활성.
   On Windows, while Garim's window is not shown (hidden to the tray, or
   minimised: the keeper's "not shown" counts both today; a design will
-  define it), a loop sends no bare face under this setting: it sends
+  define it), a loop sends no bare face under "show as is": it sends
   what the default setting would, until the window is shown again; the
-  same while the tray's presence is lost. There Garim cannot know that
+  same while the tray's presence is lost. (Whether 비활성 is bound by the
+  same rule on Windows is decided with its control there; nothing sets
+  it before.) There Garim cannot know that
   a surface which says so is visible (a new tray icon sits in the
   notification area's overflow by default on Windows 11) (the
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
@@ -157,6 +173,15 @@ that weakens one needs an ADR and explicit user approval.
   on every system; sending the last frame again is built for macOS and
   Windows and not for Linux (issue #327), where a loop with no new
   frame goes neutral at the output limit as before.
+  After covering is switched on again, no frame planned without covering
+  is sent once the output has read the change: such frames still on
+  their way are skipped, nothing is sent in their place, and the last
+  frame sent (a bare one) stays until the next frame planned with
+  covering on is sent, or the neutral frame at the output limit. A frame
+  sent without covering is never sent again after the change. One frame
+  can still go out bare when the change lands in the instant between the
+  output's last look at the setting and its send (ADR-0004's amendment
+  of 2026-12-13).
   A process that dies (an abort inside a capture backend, ADR-0008) is an
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at
@@ -186,7 +211,7 @@ that weakens one needs an ADR and explicit user approval.
   allocation; what other programs wrote to the device is theirs and
   stays outside Garim's reach. The exception excuses nothing else: no
   path of Garim's own code may send the raw frame.
-- Every detected face is covered; there is no "only my face" mode, because
+- While covering is on every detected face is covered; there is no "only my face" mode, because
   telling faces apart would be recognition.
 - Tests for every new vision/render feature include a "model returns
   nothing" case (expects the cover policy above) and a "model errors or
@@ -314,9 +339,11 @@ that weakens one needs an ADR and explicit user approval.
 - `tracing` only: no `println!`/`dbg!` in library crates; never log pixels.
 
 ## Review checklist (used by the privacy-reviewer subagent)
-1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
+1. Can any path send the raw frame outside the three allowed cases (`NoPerson`;
    `FaceNotFound` with the setting "show as is", on Windows only while
-   Garim's window is shown)? Can the held frame of
+   Garim's window is shown; `NotCovering`, planned for a frame whose
+   settings said 비활성)? After covering is switched on again, can a frame
+   planned without covering still be sent, or sent again? Can the held frame of
    "the last covered frame held still", or the standing picture of the
    health-mask style, ever be a frame that was not drawn
    covered (the limit ADR-0025
@@ -347,7 +374,8 @@ that weakens one needs an ADR and explicit user approval.
    reads half an entry (entered by the coordinator on 2026-12-02 on the
    maintainer's word to proceed; to be reviewed by them).
 3. Is any biometric-looking data computed, stored or sent?
-4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
+4. Do new error paths go to `Neutral` or `Holding`, never to pass-through,
+   with covering on and with it off?
    (A fault of the background model alone is a stated exception, as the
    per-face check of ADR-0024 is: it
    gives the no-matte output of ADR-0028, which is never the raw frame.)

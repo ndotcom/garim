@@ -3,10 +3,11 @@
 
 What it makes, into the directory named by GARIM_MASKGEN_OUT (required; the program exits without it, so that
 nothing is written inside the repository by accident):
-  mask_mesh.rs   Rust constants: the rigid mask mesh in the canonical face's frame (cm): positions, the base
-                 normals and the tangents along the fabric rows (the frame the normal map is written in), the
-                 texture coordinates of the maps, the baked ambient occlusion per vertex, the triangles, the
-                 four ear cords (polylines) and the head proxy (an ellipsoid).
+  mask_mesh.rs   Rust constants: the rigid mask mesh in the canonical face's frame (cm), on the grid lines `resample`
+                 keeps of the computed grid: positions, the base normals and the tangents along the fabric rows (the
+                 frame the normal map is written in), the texture coordinates of the maps, the baked ambient
+                 occlusion per vertex, the triangles, the four ear cords (polylines) and the head proxy (an
+                 ellipsoid).
   dental_detail.rgba   raw RGBA8, 512 x 388, row 0 at the top: R, G = the normal map's x (along the fabric row) and
                  y (up the column), signed, 128 = 0; B = the folds' ambient occlusion (0..1); A = the binding flag
                  (1 in the sewn bands).
@@ -67,6 +68,20 @@ SHEET_H = 13.0            # and v (up the sheet) in [0, 13]
 GRID_COLS, GRID_ROWS = 29, 66  # the regular grid, plus the fold rows and the soft folds' start columns
 EXTRA_COLS = (1.0, 2.2, SHEET_HALF_W - 0.7)   # |x| of the soft folds' start columns
 
+# The grid lines the shipped mesh keeps, and each kept cell's diagonal: the stored result of a search made once,
+# outside this file (assets/covers/health-mask/SOURCES.md, "The resampling"). The grid above is computed whole (the
+# drape, its smoothing and the clearances run on it) and then thinned by `resample`.
+KEPT_ROWS = (0, 1, 3, 10, 15, 17, 20, 23, 26, 29, 32, 38, 41, 43, 51, 58, 61, 64, 68)   # of the 69 rows
+KEPT_COLS = (0, 1, 3, 4, 6, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 26, 28, 30, 31, 33, 34)  # of 35
+# One character per kept cell, row-major over the 18 x 24 kept cells: which diagonal its two triangles share
+# ('1': corner (row i, column j) to (i + 1, j + 1); '0': (i, j + 1) to (i + 1, j)).
+KEPT_DIAGONALS = (
+    '100111100101010100111100011000001011001011100011011000011111001011111111100100100001010110111100010000001111'
+    '000001000001011000000011011011000011000000001110000111111111011000011011111111111011100111100000000100111100'
+    '110000110000111111100000100011100111000111001100100110100001011100110111001011000000111111101111011000001100'
+    '111011111011011000010111001001011011100011100100110110111100010001101100111100011001100011110110110100111100'
+)
+
 # The top edge: its height y at |x| (a monotone cubic through the knots; cm, canonical frame)
 TOP_KX = [0.0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1.05, 1.2, 1.35, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
           6.0, 6.5, 7.0, 7.5, 8.0, 8.61]
@@ -124,10 +139,15 @@ HEAD_C, HEAD_R, HEAD_SHRINK = (0.0, 1.0, -4.5), (7.35, 10.0, 10.5), 0.97
 # an ellipsoid fitted to the canonical face's cheek and jaw vertices less 0.5 cm (ADR-0025, section 1); not the
 # bake's occluder above
 PROXY_C, PROXY_R = (0.0, -0.75, -2.5), (7.15, 11.5, 6.9)
-# The cords: tabs at TAB_FROM of each side edge's length (from the bottom), TAB_IN in along the row and CORD_R
+# The cords: tabs at TAB_FROM of each side edge's length (from the bottom), TAB_IN in along the row and TAB_BEHIND
 # behind the sheet; anchors off the canonical face's side point 454 (mirrored for the -x side)
 CORD_R, CORD_SAG, CORD_LIFT, CORD_N = 0.10, 0.15, 0.03, 48
 TAB_FROM, TAB_IN = (0.08, 0.92), 0.3
+# More than the cord's radius: on the shipped mesh's straightened side edge a tab 0.1 cm behind the sheet lies within
+# the drawing's mask margin (CORD_EPS_MASK, 0.12 cm) and shows as dots on the cloth at the outline; 0.25 is the
+# smallest of the values tried (0.10, 0.15, 0.20, 0.25) with no such dot at the cords' test poses and every cord
+# drawn beside the mask touching it (`mask_draw/tests.rs`, the dental cords' test).
+TAB_BEHIND = 0.25
 ANCHOR_OFF = {'upper': (0.44, 2.0, -1.96), 'lower': (0.14, -2.17, -1.76)}
 SKULL = ((0.0, 1.0, -4.5), (7.35, 10.0, 10.5))
 JAW = ((0.0, -1.01, -3.47), (7.38, 11.9, 10.22))
@@ -550,14 +570,20 @@ class Sheet:
         return S
 
     def normals(self, P, outward=True):
-        fn = np.cross(P[self.I[:, 1]] - P[self.I[:, 0]], P[self.I[:, 2]] - P[self.I[:, 0]])
-        N = np.zeros_like(P)
-        for j in range(3):
-            np.add.at(N, self.I[:, j], fn)
-        N = N / (np.linalg.norm(N, axis=1, keepdims=True) + 1e-12)
-        if outward and (N[:, 2] < 0).mean() > 0.5:
-            N = -N
-        return N
+        return vertex_normals(P, self.I, outward)
+
+
+def vertex_normals(P, I, outward=True):
+    """Unit vertex normals: the sum of the adjacent triangles' area-weighted normals; turned to face +z when most of
+    them face -z (`outward`)."""
+    fn = np.cross(P[I[:, 1]] - P[I[:, 0]], P[I[:, 2]] - P[I[:, 0]])
+    N = np.zeros_like(P)
+    for j in range(3):
+        np.add.at(N, I[:, j], fn)
+    N = N / (np.linalg.norm(N, axis=1, keepdims=True) + 1e-12)
+    if outward and (N[:, 2] < 0).mean() > 0.5:
+        N = -N
+    return N
 
 
 # =====================================================================================================================
@@ -1208,17 +1234,32 @@ def cord(face, a, b):
     return P
 
 
-def cords(sh, face, Pv):
-    N = sh.normals(Pv)
+def cords(sh, face, A):
+    """The four cords, their tabs set on the shipped mesh `A` (the kept grid lines of `resample`), not on the computed
+    grid: a tab taken from a vertex of the computed grid that the shipped mesh lacks would lie off its straightened
+    side edge. Each tab is the point at TAB_FROM of the side edge's arc length, its position and the vertex normal of
+    the shipped mesh interpolated between the edge's two kept vertices there, moved TAB_BEHIND behind the sheet along
+    that normal (or the mean of the shipped vertices TAB_IN in along the row near it, when there are any; on this grid
+    there are none, the nearest column lying farther in)."""
+    P, vid = A['P'], A['VID']
+    N = vertex_normals(P, A['I'])
+    xs, vs = sh.xs[vid], sh.vs[vid]
+    nc = len(KEPT_COLS)
     out = []
-    for sgn, idx in sh.sides.items():
-        Q = Pv[idx]
+    for sgn, col in ((1, nc - 1), (-1, 0)):
+        idx = np.arange(len(KEPT_ROWS)) * nc + col
+        Q = P[idx]
         s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
         for which, f in zip(('lower', 'upper'), TAB_FROM):
-            vi = idx[int(np.argmin(np.abs(s - f * s[-1])))]
-            near = np.where((np.abs(sh.vs - sh.vs[vi]) < 0.3) & (np.abs(np.abs(sh.xs) - (np.abs(sh.xs[vi]) - TAB_IN)) < 0.2)
-                            & (np.sign(sh.xs) == sgn))[0]
-            tab = (Pv[near].mean(0) if len(near) else Pv[vi]) - CORD_R * N[vi]
+            k = min(int(np.searchsorted(s, f * s[-1], side='right')) - 1, len(s) - 2)
+            w = (f * s[-1] - s[k]) / (s[k + 1] - s[k])
+            a, b = idx[k], idx[k + 1]
+            n = (1 - w) * N[a] + w * N[b]
+            n /= np.linalg.norm(n)
+            v = (1 - w) * vs[a] + w * vs[b]
+            near = np.where((np.abs(vs - v) < 0.3) & (np.abs(np.abs(xs) - (np.abs(xs[a]) - TAB_IN)) < 0.2)
+                            & (np.sign(xs) == sgn))[0]
+            tab = (P[near].mean(0) if len(near) else (1 - w) * P[a] + w * P[b]) - TAB_BEHIND * n
             anchor = face.P[454] * [sgn, 1, 1] + np.asarray(ANCHOR_OFF[which]) * [sgn, 1, 1]
             out.append((f'{sgn:+d} {which}', cord(face, tab, anchor)))
     return out
@@ -1240,6 +1281,31 @@ def rs_array(name, doc, ty, rows):
         lines.append('    [' + ', '.join(r) + '],' if isinstance(r, list) else f'    {r},')
     lines.append('];')
     return '\n'.join(lines)
+
+
+def resample(A, sh):
+    """The mesh on the kept grid lines: the kept vertices' positions, normals, tangents, map coordinates and baked
+    occlusion bit for bit, and two triangles per kept cell. The surface is computed on the full 69 x 35 grid because
+    the drape's smoothing, clearances and soft folds run on that grid; the maps read only map coordinates, so a
+    subset of the vertices samples them at the same places. Vertices are row-major over the kept rows, then the kept
+    columns; cells row-major. For a cell with corners a (row i, column j), b (i, j + 1), c (i + 1, j) and
+    d (i + 1, j + 1), diagonal '1' gives the triangles (a, b, d), (a, d, c) and '0' gives (a, b, c), (b, d, c), both
+    counter-clockwise seen from the front as the full grid's are."""
+    nx = len(np.unique(sh.xs))
+    nc = len(KEPT_COLS)
+    assert len(KEPT_DIAGONALS) == (len(KEPT_ROWS) - 1) * (nc - 1)
+    vid = np.array([r * nx + c for r in KEPT_ROWS for c in KEPT_COLS])
+    tris = []
+    for i in range(len(KEPT_ROWS) - 1):
+        for j in range(nc - 1):
+            a, b, c, d = i * nc + j, i * nc + j + 1, (i + 1) * nc + j, (i + 1) * nc + j + 1
+            tris += [(a, b, d), (a, d, c)] if KEPT_DIAGONALS[i * (nc - 1) + j] == '1' else [(a, b, c), (b, d, c)]
+    out = dict(A)
+    for k in ('P', 'N', 'EX', 'UV', 'AOG'):
+        out[k] = A[k][vid]
+    out['I'] = np.array(tris, np.int64)
+    out['VID'] = vid
+    return out
 
 
 def write_rs(path, A, cords_):
@@ -1269,9 +1335,10 @@ def write_rs(path, A, cords_):
 // Its 468 vertices and 898 triangles are the surface a mask of Garim's own
 // making is draped over, the occluders of the occlusion baked into it and the
 // anchors of its cords; what is below is that mask's mesh (positions, normals,
-// tangents, texture coordinates, baked occlusion, triangles), its cords and its
-// head proxy, each number written as the shortest decimal that reads as the
-// same `f32`.
+// tangents, texture coordinates, baked occlusion, triangles: {nv} vertices and
+// {nt} triangles, a subset of the grid lines of the denser grid the mask was
+// computed on), its cords and its head proxy, each number written as the
+// shortest decimal that reads as the same `f32`.
 //
 // Generated by crates/garim-render/tools/maskgen.py from
 // assets/covers/health-mask/geometry_pipeline_metadata_landmarks.pbtxt; do not edit.
@@ -1375,7 +1442,6 @@ def main():
     AS = asym_values()
     Pw = base_surface(sh, face, AS)
     B = bake(sh, face, Pw, AS)
-    cs = cords(sh, face, B['P'])
     # the shipped maps: MAP_W texels across (same texel both ways), 8 bits per channel
     h0, w0 = B['T1'].shape[:2]
     mh = int(round(h0 * MAP_W / w0))
@@ -1387,6 +1453,8 @@ def main():
     uv = np.c_[(sh.xs - B['XA']) / hg / MAP_W, (B['V0'] - sh.vs) / hg / mh]
     A = dict(P=B['P'], N=B['N'], EX=B['EX'], UV=uv, AOG=B['AOG'], I=sh.I, XA=B['XA'], V0=B['V0'], HG=hg,
              map_w=MAP_W, map_h=mh)
+    A = resample(A, sh)
+    cs = cords(sh, face, A)
     write_rs(os.path.join(outdir, 'mask_mesh.rs'), A, cs)
     maps = (('dental_detail.rgba', 'mask_t1.png', t1), ('dental_horizon.rgba', 'mask_t2.png', u8(T2, 0, 1)),
             ('dental_albedo.gray', 'mask_alb.png', u8(ALB, *ALBEDO_RANGE)))
