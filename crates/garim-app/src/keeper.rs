@@ -1733,6 +1733,11 @@ impl Keeper {
     /// update's install asks how old the count is). `(Unknown, None)` when
     /// there is no copy: before the first turn, and on a source that
     /// answers no count. Never asks the loop's signals. A short lock.
+    ///
+    /// The clock does not advance while the machine sleeps, so in the first
+    /// turn after a wake the pair can be a count from before the sleep with
+    /// a small age; a caller that must not act on that counts its own time
+    /// from the wake.
     pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {
         let state = self.shared.lock();
         match (state.readers_copy, state.readers_copy_at) {

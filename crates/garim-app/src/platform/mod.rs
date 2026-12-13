@@ -1107,18 +1107,27 @@ pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Res
 const INSTALLED_BUNDLE: &str = "/Applications/Garim.app";
 
 /// Whether `exe`, a canonical path, lies in `/Applications/Garim.app`:
-/// a file under its `Contents/MacOS`, compared component by component, so
-/// `/Applications/Garim.app.evil/…` is not it. Pure. A renamed bundle or
-/// another folder is not in Applications. The caller canonicalises: a
-/// path with `..` or a link in it is not resolved here.
+/// a file directly under its `Contents/MacOS` (exactly one more component;
+/// a file in a subdirectory of it is not an executable of the bundle),
+/// compared component by component, so `/Applications/Garim.app.evil/…` is
+/// not it. Pure. A renamed bundle or another folder is not in Applications.
+/// The caller passes the canonical path: a path with `..` or a link in it
+/// is not resolved here, and the system does not fold the spelling
+/// `/System/Volumes/Data/Applications/…` back to `/Applications`, so a
+/// Garim started through it is not in Applications.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 pub(crate) fn in_applications(exe: &Path) -> bool {
     let executables = Path::new(INSTALLED_BUNDLE).join("Contents").join("MacOS");
-    exe.strip_prefix(executables)
-        .is_ok_and(|rest| rest.file_name().is_some())
+    exe.strip_prefix(executables).is_ok_and(|rest| {
+        let mut parts = rest.components();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    })
 }
 
 /// Whether `a` and `b` lie on one volume (the same device of their
@@ -1172,17 +1181,39 @@ pub(crate) fn user_may_write(path: &Path) -> bool {
 /// directory made later under it lies on its volume unless a mount point
 /// is put in between, which the install checks again at its rename.
 /// Writable means both `/Applications` and the bundle. Reads the file
-/// system; call it off the main thread.
+/// system; call it off the main thread. Tests read [`place_for`] on
+/// scratch directories instead, so a host without an installed Garim
+/// still tells a wrong implementation apart.
+#[expect(dead_code, reason = "read by the update's install, which is not built")]
+pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::conditions::Place {
+    place_for(
+        Path::new(INSTALLED_BUNDLE),
+        Path::new(APPLICATIONS),
+        exe,
+        update_dir,
+    )
+}
+
+/// The folder the installed bundle lies in.
+#[expect(dead_code, reason = "read by the update's install, which is not built")]
+const APPLICATIONS: &str = "/Applications";
+
+/// [`install_place`] for a `bundle` in `applications`, so tests can give
+/// both as scratch directories; `in_applications` is read from `exe` alone.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
-pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::conditions::Place {
-    let bundle = Path::new(INSTALLED_BUNDLE);
+fn place_for(
+    bundle: &Path,
+    applications: &Path,
+    exe: &Path,
+    update_dir: &Path,
+) -> crate::updater::conditions::Place {
     crate::updater::conditions::Place {
         in_applications: in_applications(exe),
         same_volume: nearest_existing(update_dir).and_then(|dir| same_volume(bundle, dir)),
-        writable: user_may_write(Path::new("/Applications")) && user_may_write(bundle),
+        writable: user_may_write(applications) && user_may_write(bundle),
     }
 }
 
@@ -1326,22 +1357,63 @@ mod install_place_tests {
         assert_eq!(nearest_existing(Path::new("")), None);
     }
 
-    /// The place of this test process: not the installed bundle; the rest
-    /// as the three reads answer on this host.
+    /// A scratch "Applications" folder with a "bundle" directory in it.
+    fn applications_and_bundle(name: &str) -> (Scratch, PathBuf, PathBuf, PathBuf) {
+        let (scratch, dir, file) = dir_and_file(name);
+        let applications = dir.join("Applications");
+        let bundle = applications.join("Garim.app");
+        fs::create_dir_all(&bundle).unwrap();
+        (scratch, applications, bundle, file)
+    }
+
+    /// The update directory and its parent do not exist yet: the scratch
+    /// directory above them stands for them, on the bundle's volume.
+    #[cfg(unix)]
     #[test]
-    fn the_place_is_the_three_reads_together() {
-        let (_scratch, dir, file) = dir_and_file("place");
-        let update_dir = dir.join("cache").join("update");
-        let bundle = Path::new(INSTALLED_BUNDLE);
-        let place = install_place(&file, &update_dir);
-        assert_eq!(
-            place,
-            crate::updater::conditions::Place {
-                in_applications: false,
-                same_volume: same_volume(bundle, &dir),
-                writable: user_may_write(Path::new("/Applications")) && user_may_write(bundle),
-            }
-        );
+    fn the_place_reads_the_nearest_existing_ancestor_of_a_missing_update_dir() {
+        let (_scratch, applications, bundle, file) = applications_and_bundle("place-volume");
+        let update_dir = applications.join("cache").join("update");
+        let place = place_for(&bundle, &applications, &file, &update_dir);
+        assert_eq!(place.same_volume, Some(true));
+    }
+
+    /// Does not hold for root, whom the system lets write anything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_needs_both_the_applications_folder_and_the_bundle() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_scratch, applications, bundle, file) = applications_and_bundle("place-writable");
+        let writable_with = |closed: &Path| {
+            fs::set_permissions(closed, fs::Permissions::from_mode(0o500)).unwrap();
+            let place = place_for(&bundle, &applications, &file, &applications);
+            fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+            place.writable
+        };
+        assert!(place_for(&bundle, &applications, &file, &applications).writable);
+        assert!(!writable_with(&applications), "applications closed");
+        assert!(!writable_with(&bundle), "bundle closed");
+    }
+
+    #[test]
+    fn in_applications_is_read_from_the_executable() {
+        let (_scratch, applications, bundle, file) = applications_and_bundle("place-exe");
+        let installed = Path::new("/Applications/Garim.app/Contents/MacOS/garim-app");
+        let place = |exe: &Path| place_for(&bundle, &applications, exe, &applications);
+        assert!(place(installed).in_applications);
+        assert!(!place(&file).in_applications);
+    }
+
+    #[test]
+    fn a_path_below_a_subdirectory_of_macos_is_not_in_applications() {
+        let exe = Path::new("/Applications/Garim.app/Contents/MacOS/sub/x");
+        assert!(!in_applications(exe));
+    }
+
+    /// The system does not fold this spelling back to `/Applications`.
+    #[test]
+    fn the_data_volume_spelling_is_not_in_applications() {
+        let exe = Path::new("/System/Volumes/Data/Applications/Garim.app/Contents/MacOS/Garim");
+        assert!(!in_applications(exe));
     }
 
     #[cfg(target_arch = "aarch64")]

@@ -40,7 +40,7 @@ pub(crate) struct Place {
 pub(crate) struct Snapshot {
     /// macOS on Apple silicon.
     pub(crate) offered: bool,
-    /// The setting 자동 업데이트 is on.
+    /// The automatic-update setting (`settings-auto-update`) is on.
     pub(crate) setting_on: bool,
     /// The check at start passed.
     pub(crate) passed: bool,
@@ -80,7 +80,7 @@ pub(crate) enum Blocked {
     OtherVolume,
     /// The system says the user may not write the place.
     NotWritable,
-    /// The setting 자동 업데이트 is off (unattended only).
+    /// The automatic-update setting is off (unattended only).
     SettingOff,
     /// No switched-on camera extension is known (unattended only).
     NoExtension,
@@ -101,9 +101,12 @@ pub(crate) enum Blocked {
 /// can tell. For an unattended one this must ALSO have held for five
 /// minutes without a break: the caller gives `standing(Unattended, ..).is_ok()`
 /// to `IdleMinutes::tick` as `holds` and installs only when that returns true.
-/// For a pressed one the caller asks again on later passes for a short
-/// bound before it gives up on `Blocked::Loop`: the press is made on About,
-/// and the preview's loop of the main screen takes a turn or more to end.
+/// A pressed one can meet two short-lived blocks: a press made within
+/// seconds of a start is told `Blocked::Setup` while the launch's own
+/// request of the camera's setup is still alive, and a press made on About
+/// is told `Blocked::Loop` while the main screen's preview is ending. For
+/// either the caller asks again on later passes for a short bound before it
+/// gives up.
 pub(crate) fn standing(asked: Asked, now: &Snapshot) -> Result<(), Blocked> {
     let unattended = asked == Asked::Unattended;
     // Written out: `ReaderCount` has no conversion to a number, so an
