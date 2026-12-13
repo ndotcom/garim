@@ -222,7 +222,7 @@ pub(crate) fn macos_payload(verified: &[u8]) -> Result<Payload, PayloadError> {
     not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
-pub(super) fn is_file_name(name: &str) -> bool {
+pub(crate) fn is_file_name(name: &str) -> bool {
     name.len() <= MAX_FILE_NAME
         && name.ends_with(".zip")
         && name
