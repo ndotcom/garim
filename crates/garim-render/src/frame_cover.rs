@@ -260,9 +260,10 @@ impl FrameCover {
     }
 
     /// The shape `Mask` regions are drawn with under the health-mask
-    /// style's hold; allocates both mask slots and the strip now (about
-    /// 1.1 MB at 1280x720 for the dental shape: 0.14 MB a slot, 0.82 MB
-    /// the strip). `None`: every `Mask` region is blurred. `Err` (stage
+    /// style's hold; allocates both mask slots and the strip now (at
+    /// 1280x720 about 1.1 MB for the dental shape, 0.14 MB a slot, and
+    /// about 1.2 MB for the three-panel one, 0.20 MB a slot; 0.82 MB the
+    /// strip). `None`: every `Mask` region is blurred. `Err` (stage
     /// `Render`, `Fatal`) only when the strip's size for the cover's frame
     /// size overflows. The shape is taken to be of the settings'
     /// `mask_kind` at this call (see [`FrameCover::set_settings`]); the
