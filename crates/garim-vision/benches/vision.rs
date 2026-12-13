@@ -19,10 +19,11 @@ use garim_core::{
     CaptureTime, CoverPolicy, FaceLandmarks, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat,
     PixelRect,
 };
-use garim_vision::hooks::Stages;
+use garim_vision::hooks::{self, Stages};
 use garim_vision::runtime::onnx_runtime;
 use garim_vision::{
-    Detection, DetectionRule, FaceTracker, SEGMENT_INPUT_LEN, YunetDetector, segmenter_input,
+    Detection, DetectionRule, FaceTracker, SEGMENT_INPUT_LEN, SEGMENT_MAX_INPUT_LEN, SegmenterKind,
+    YunetDetector, segmenter_input, segmenter_input_for,
 };
 
 /// A frame of `width` by `height` filled with a gradient, so no block is
@@ -64,6 +65,42 @@ fn segment_input(c: &mut Criterion) {
             black_box(segmenter_input(
                 black_box(&frame),
                 black_box(&mut input[..]),
+            ))
+        })
+    });
+    // The multiclass kind's input, 256 x 256 in [-1, 1], into a box of the
+    // larger kind's length as the pipeline will hand it.
+    let kind = SegmenterKind::Multiclass;
+    let mut input = vec![0.0_f32; SEGMENT_MAX_INPUT_LEN];
+    assert!(segmenter_input_for(kind, &frame, &mut input));
+    group.bench_function("720p_multiclass", |b| {
+        b.iter(|| {
+            black_box(segmenter_input_for(
+                kind,
+                black_box(&frame),
+                black_box(&mut input[..]),
+            ))
+        })
+    });
+    group.finish();
+}
+
+/// `person_weights/256x256`: the multiclass segmenter's six logits a pixel
+/// reduced to one person weight, over one output of synthetic logits in
+/// the range the model was measured to give (about -2.4 to 4.2).
+fn person_weights(c: &mut Criterion) {
+    let mut group = c.benchmark_group("person_weights");
+    let kind = SegmenterKind::Multiclass;
+    let logits: Vec<f32> = (0..6 * kind.len())
+        .map(|k| (k % 67) as f32 / 10.0 - 2.4)
+        .collect();
+    let mut person = vec![0.0_f32; kind.len()];
+    assert!(hooks::person_weights(&logits, &mut person));
+    group.bench_function("256x256", |b| {
+        b.iter(|| {
+            black_box(hooks::person_weights(
+                black_box(&logits),
+                black_box(&mut person),
             ))
         })
     });
@@ -166,6 +203,7 @@ criterion_group!(
     benches,
     preprocess,
     segment_input,
+    person_weights,
     decode_nms,
     track_update,
     detect_720p
