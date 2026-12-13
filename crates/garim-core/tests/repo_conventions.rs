@@ -644,51 +644,700 @@ const COMPARING: [&str; 18] = [
 /// Whether a source file, by its path relative to `crates/`, is treated as
 /// test code: a `tests` module file or directory, or a `test_*` module
 /// (`test_support`, `test_log`).
-// ponytail: by file name, not by the `#[cfg(test)] mod x;` that declares
-// it. A test-only module named otherwise is checked as product code (it can
-// only add findings). A product file named `tests*` or `test_*` WOULD be
-// skipped: today the only such file outside `#[cfg(test)]` is
-// `garim-core/src/test_support.rs`, built only with the `test-support`
-// feature, which no normal dependency enables (checked above).
+// By file name, not by the `#[cfg(test)] mod x;` that declares it; the name
+// rule is proven by `every_file_skipped_as_test_code_is_declared_test_only`,
+// which fails for a file so named whose declaration is not test-only. A
+// test-only module named otherwise is checked as product code (it can only
+// add findings). `garim-core/src/test_support.rs` is also built with the
+// `test-support` feature, which no normal dependency enables (checked
+// above).
 fn is_test_module_file(path: &str) -> bool {
     path.split('/')
         .map(|part| part.strip_suffix(".rs").unwrap_or(part))
         .any(|part| part == "tests" || part.starts_with("test_"))
 }
 
-/// `text`'s lines that are product code: comment lines dropped, and every
-/// item under a `#[cfg(test)]` attribute (a module, a function, a `mod x;`
-/// line) skipped by brace matching. Line endings are normalised, so a
-/// checkout with CRLF reads as one with LF.
+/// `text`'s lines that are product code: comments removed (a comment after
+/// code on a line is not part of the line; a block comment joins the code on
+/// its two sides), every item marked exactly `#[cfg(test)]` that the scan can
+/// measure removed (a module, function, impl, trait, struct, enum, to
+/// its block or `;`; a use, const, static or type to its `;`), and anything
+/// else so marked KEPT with only the attribute dropped. Text inside string
+/// and character literals is kept as it stands. Lines are trimmed; empty
+/// lines are dropped; CRLF reads as LF.
 fn product_lines(text: &str) -> Vec<String> {
-    let text = text.replace("\r\n", "\n");
-    let mut kept = Vec::new();
-    let (mut skipping, mut depth, mut opened) = (false, 0_i64, false);
-    for line in text.lines() {
-        let code = line.trim();
-        if code.starts_with("//") {
-            continue;
-        }
-        if !skipping {
-            if code == "#[cfg(test)]" {
-                (skipping, depth, opened) = (true, 0, false);
-            } else {
-                kept.push(code.to_owned());
-            }
-            continue;
-        }
-        if code.starts_with("#[") && !opened {
-            continue;
-        }
-        let opens = i64::try_from(code.matches('{').count()).unwrap_or(i64::MAX);
-        let closes = i64::try_from(code.matches('}').count()).unwrap_or(i64::MAX);
-        depth += opens - closes;
-        opened |= opens > 0;
-        if (opened && depth <= 0) || (!opened && code.ends_with(';')) {
-            skipping = false;
+    let kept = scan::without_test_items(&scan::lex(text));
+    kept.iter()
+        .map(|&(c, _)| c)
+        .collect::<String>()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// The scan lives in `scan/mod.rs`, a file of its own so that another crate's
+// tests can include it too.
+mod scan;
+/// The app scanner's own planted source (`crates/garim-app/src/main.rs`,
+/// `SYNTHETIC`): a marked test module in the middle, with braces in its
+/// literals and comments.
+const SCAN_SYNTHETIC: &str = concat!(
+    "fn a() { tracing::info!(n = 1, \"a\"); }\n",
+    "#[cfg(test)]\n",
+    "#[path = \"x.rs\"]\n",
+    "mod tests {\n",
+    "    const S: &str = \"}\"; const R: &str = r#\"}\"#; const C: char = '}';\n",
+    "    // } a comment\n",
+    "    fn t() { tracing::info!(%hidden); }\n",
+    "}\n",
+    "fn b() { warn!(%seen, \"see https://example.org/)\"); }\n",
+);
+
+#[test]
+fn a_test_module_in_the_middle_hides_only_itself() {
+    let lines = product_lines(SCAN_SYNTHETIC);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].starts_with("fn b() { warn!(%seen,"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("hidden")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_brace_inside_a_literal_does_not_end_a_block() {
+    let lines = product_lines(SCAN_SYNTHETIC);
+    // The `)` inside the message's address does not end anything either.
+    assert_eq!(
+        lines[1], "fn b() { warn!(%seen, \"see https://example.org/)\"); }",
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_crlf_source_reads_as_its_lf_form() {
+    let crlf = SCAN_SYNTHETIC.replace('\n', "\r\n");
+    assert_eq!(product_lines(&crlf), product_lines(SCAN_SYNTHETIC));
+    assert_eq!(product_lines(SCAN_SYNTHETIC).len(), 2);
+}
+
+#[test]
+fn a_marked_module_declaration_is_removed_to_its_semicolon() {
+    let source = "#[cfg(test)]\nmod x;\nfn a() { tracing::info!(after); }";
+    assert_eq!(product_lines(source), ["fn a() { tracing::info!(after); }"]);
+}
+
+#[test]
+fn a_marked_const_fn_and_impl_are_removed_whole() {
+    let source = concat!(
+        "#[cfg(test)]\npub(crate) const fn f() -> u8 { tracing::info!(one); 1 }\n",
+        "#[cfg(test)]\nimpl X { fn g() { tracing::info!(two); } }\n",
+        "fn b() { tracing::info!(kept); }",
+    );
+    assert_eq!(product_lines(source), ["fn b() { tracing::info!(kept); }"]);
+}
+
+/// Where the app's scanner panics on an item it cannot measure, this one
+/// keeps it with only the attribute dropped. A `struct`, the app's example,
+/// is measured here; a `union` is not.
+#[test]
+fn an_unknown_marked_item_is_kept() {
+    let source = "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(n); }";
+    assert_eq!(
+        product_lines(source),
+        ["union S;", "fn a() { tracing::info!(n); }"]
+    );
+}
+
+/// A prefixed raw string read as a plain one would end at its inner quote
+/// and open a string that runs to the end, hiding the marker after it.
+#[test]
+fn c_and_byte_raw_strings_are_literals() {
+    for prefix in ["cr", "br", "r"] {
+        let source = format!(
+            "fn f() {{ let _ = {prefix}#\"a\"b\"#; }}\n#[cfg(test)]\nfn t() {{ SECRET_TEST_LINE }}\nfn g() {{}}\n"
+        );
+        let first = format!("fn f() {{ let _ = {prefix}#\"a\"b\"#; }}");
+        assert_eq!(
+            product_lines(&source),
+            [first.as_str(), "fn g() {}"],
+            "{prefix}"
+        );
+    }
+}
+
+/// Each of these, read wrongly, would hide the marker after it.
+#[test]
+fn literals_lifetimes_and_nested_comments_leave_the_marker_found() {
+    let source = concat!(
+        "fn f<'a>(s: &'a str) -> char {\n",
+        "    let _ = r#\"a\"b(\"#; let _ = cr#\"a\"(\"#; let _ = c\"(\";\n",
+        "    /* outer /* inner ( */ still ( */\n",
+        "    '\"'\n",
+        "}\n",
+        "#[cfg(test)]\nfn t() { SECRET_TEST_LINE }\n",
+        "fn g() { tracing::info!(n = 1); }\n",
+    );
+    let lines = product_lines(source);
+    assert!(
+        !lines.iter().any(|line| line.contains(PLANTED_TEST)),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("fn g() { tracing::info!(n = 1); }")
+    );
+}
+
+/// The product line the scan's self-tests plant after a marked thing, by a
+/// word of it; it must always be read.
+const PLANTED_PRODUCT: &str = "Covering::Off";
+/// The test-only line the scan's self-tests plant inside a marked thing.
+const PLANTED_TEST: &str = "SECRET_TEST_LINE";
+
+/// For `text` read as LF and as CRLF: a message for each form whose product
+/// lines miss a needle of `read` or hold a needle of `absent`.
+fn scan_case_failures(text: &str, read: &[&str], absent: &[&str]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for form in [text.to_owned(), text.replace('\n', "\r\n")] {
+        let lines = product_lines(&form);
+        let has = |needle: &&str| lines.iter().any(|line| line.contains(needle));
+        if !read.iter().all(has) || absent.iter().any(has) {
+            failures.push(format!("{form:?} gave {lines:?}"));
         }
     }
-    kept
+    failures
+}
+
+#[test]
+fn a_marked_struct_field_hides_nothing_after_it() {
+    let text =
+        "struct S {\n    #[cfg(test)]\n    SECRET_TEST_LINE: u8,\n}\nfn p() { Covering::Off }\n";
+    let expected = [
+        "struct S {",
+        "SECRET_TEST_LINE: u8,",
+        "}",
+        "fn p() { Covering::Off }",
+    ];
+    assert_eq!(product_lines(text), expected);
+    assert_eq!(product_lines(&text.replace('\n', "\r\n")), expected);
+}
+
+/// Marked things that are not items the scan measures: each keeps its own
+/// lines (only the attribute goes) and hides nothing after it.
+const MARKED_NON_ITEMS: [&str; 16] = [
+    "fn f() -> S {\n    S {\n        #[cfg(test)]\n        a: SECRET_TEST_LINE,\n        b: 2,\n    }\n}\nfn p() { Covering::Off }\n",
+    "fn f(v: u8) -> u8 {\n    match v {\n        #[cfg(test)]\n        0 => SECRET_TEST_LINE,\n        _ => 1,\n    }\n}\nfn p() { Covering::Off }\n",
+    "fn f(v: u8) -> u8 {\n    match v {\n        #[cfg(test)]\n        0 => { SECRET_TEST_LINE }\n        _ => 1,\n    }\n}\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    if cond { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    let a = SECRET_TEST_LINE;\n}\nfn p() { Covering::Off }\n",
+    "struct S {\n    #[cfg(test)]\n    union: SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "struct S {\n    #[cfg(test)]\n    pub union: SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    union = SECRET_TEST_LINE;\n}\nfn p() { Covering::Off }\n",
+    // The scan does not step over the literal after `extern`.
+    "#[cfg(test)]\nconst extern \"C\" fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    const { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    // A truncated file: the marked function never closes.
+    "#[cfg(test)]\nfn f() {\n    SECRET_TEST_LINE\nfn p() { Covering::Off }\n",
+    // The depth goes negative before the `use` finds its `;`.
+    "mod m {\n    #[cfg(test)]\n    use SECRET_TEST_LINE\n}\nfn p() { Covering::Off }\n",
+    "fn g<#[cfg(test)] const N: usize>() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\nstruct Y;\n",
+    // After an index expression's `]`: not an item position.
+    "fn h() {\n    let a = v[0]\n    #[cfg(test)]\n    fn f() { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nunion U { a: SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nunion SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+];
+
+#[test]
+fn a_marked_thing_that_is_not_a_measured_item_is_kept() {
+    let failures: Vec<String> = MARKED_NON_ITEMS
+        .iter()
+        .flat_map(|text| scan_case_failures(text, &[PLANTED_PRODUCT, PLANTED_TEST], &[]))
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Marked parameters, arms and statements whose text runs into product
+/// code: the needle after each must be read. Each is checked as written and
+/// with an attribute standing before the marker.
+const MARKED_RUNS_INTO_PRODUCT: [(&str, &str); 10] = [
+    (
+        "macro_rules! m { ($b:block) => { #[cfg(test)] fn f() $b fn g() { Covering::Off } }; }\n",
+        PLANTED_PRODUCT,
+    ),
+    (
+        "trait T {\n    fn g<#[cfg(test)] const N: usize>(\n        x: TcpStream,\n    );\n}\n",
+        "TcpStream",
+    ),
+    (
+        "struct S<#[cfg(test)] const N: usize>(\n    TcpStream,\n);\n",
+        "TcpStream",
+    ),
+    (
+        "type A<#[cfg(test)] const N: usize> = TcpStream;\n",
+        "TcpStream",
+    ),
+    (
+        "fn h() {\n    fn g<#[cfg(test)] const N: usize>() {\n        let s: TcpStream = x;\n    }\n    ;\n}\n",
+        "TcpStream",
+    ),
+    ("fn f(#[cfg(test)] x: u8, y: TcpStream) {}\n", "TcpStream"),
+    (
+        "fn h() {\n    let c = |#[cfg(test)] x: u8, y: TcpStream| y;\n}\n",
+        "TcpStream",
+    ),
+    (
+        "fn f(union: u8) -> u8 {\n    match union {\n        #[cfg(test)] union if union > 0 => 1,\n        _ => { Covering::Off }\n    }\n}\n",
+        PLANTED_PRODUCT,
+    ),
+    (
+        "fn f(union: u8) -> u8 {\n    match union {\n        #[cfg(test)] union if <S as T>::OK => 1,\n        _ => { Covering::Off }\n    }\n}\n",
+        PLANTED_PRODUCT,
+    ),
+    (
+        "fn f() {\n    #[cfg(test)] union as <u8 as Id>::T;\n    Covering::Off;\n}\n",
+        PLANTED_PRODUCT,
+    ),
+];
+
+#[test]
+fn a_marked_parameter_arm_or_statement_hides_no_product_text() {
+    let mut failures = Vec::new();
+    for (text, needle) in MARKED_RUNS_INTO_PRODUCT {
+        let after_attribute = text.replace("#[cfg(test)]", "#[allow(unused)] #[cfg(test)]");
+        failures.extend(scan_case_failures(text, &[needle], &[]));
+        failures.extend(scan_case_failures(&after_attribute, &[needle], &[]));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Marked items the scan measures, each followed by a product line: the
+/// item is gone, the product line is read.
+const MARKED_ITEMS: [&str; 18] = [
+    "#![allow(x)]\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[doc = \"]\"] #[cfg(test)] fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]#[cfg(test)]mod t { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nmod tests {\n    const A: char = '{';\n    const B: &str = \"}\";\n    const C: &str = \"{{\";\n    const D: &str = r#\"}\"#;\n    /* } */\n    // }\n    fn SECRET_TEST_LINE() {}\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nstruct T {\n    a: SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nstruct SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nstruct SECRET_TEST_LINE(u8);\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nenum E {\n    SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nmod SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\n#[path = \"x.rs\"]\npub(crate) mod SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nconst unsafe fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nconst X: S = S { a: SECRET_TEST_LINE };\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nuse a::{b, SECRET_TEST_LINE};\nfn p() { Covering::Off }\n",
+    "use a::b;\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "fn a() {}\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "mod m {\n    #[cfg(test)]\n    fn f() { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    "fn a() {}\n#[inline]\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+];
+
+#[test]
+fn a_marked_item_is_removed_to_its_end() {
+    let mut failures = Vec::new();
+    for text in MARKED_ITEMS {
+        failures.extend(scan_case_failures(
+            text,
+            &[PLANTED_PRODUCT],
+            &[PLANTED_TEST, "'{'"],
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_marker_with_nothing_measurable_after_it_is_dropped_without_a_panic() {
+    assert_eq!(product_lines("#[cfg(test)]"), Vec::<String>::new());
+    assert_eq!(product_lines("#[cfg(test)] pub("), ["pub("]);
+}
+
+#[test]
+fn only_the_exact_marker_outside_literals_and_comments_marks() {
+    let mut failures = Vec::new();
+    for text in [
+        "#[cfg(any(test, feature = \"fake\"))]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+        "const M: &str = \"#[cfg(test)]\";\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+        "// #[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+        "/* #[cfg(test)] */ fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    ] {
+        failures.extend(scan_case_failures(
+            text,
+            &[PLANTED_PRODUCT, PLANTED_TEST],
+            &[],
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn comments_are_not_part_of_product_lines() {
+    for (text, expected) in [
+        ("let a = 1; // Covering::Off\n", vec!["let a = 1;"]),
+        ("x /* a\nb */ y\n", vec!["x   y"]),
+        ("// a comment line alone\n", vec![]),
+    ] {
+        assert_eq!(product_lines(text), expected, "{text:?}");
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(product_lines(&crlf), expected, "{crlf:?}");
+    }
+}
+
+/// Each place in the product files of `garim-app/src` among `sources` where
+/// a `#[cfg(test)]`, or another `#[cfg(…)]` naming `test`, marks something
+/// the scan keeps as product code, as `path: line`.
+fn app_kept_marks(sources: &[(String, String)]) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| path.starts_with("garim-app/src/") && !is_test_module_file(path))
+        .flat_map(|(path, text)| {
+            let (_, kept) = scan::without_test_items_noting(&scan::lex(text));
+            kept.into_iter().map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// `files` as the rules' `(path, text)` pairs.
+fn planted_sources(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|&(path, text)| (path.to_owned(), text.to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_marked_field_in_the_app_is_noted_and_a_marked_item_is_not() {
+    let field = "struct S {\n    #[cfg(test)]\n    x: u8,\n}\n";
+    let sources = planted_sources(&[
+        ("garim-app/src/a.rs", field),
+        ("garim-app/src/b.rs", "#[cfg(test)]\nfn f() {}\n"),
+        ("garim-app/src/tests.rs", field),
+        ("garim-core/src/c.rs", field),
+    ]);
+    assert_eq!(app_kept_marks(&sources), ["garim-app/src/a.rs: x: u8,"]);
+}
+
+#[test]
+fn a_test_cfg_of_another_spelling_on_a_kept_thing_is_noted() {
+    let sources = planted_sources(&[
+        (
+            "garim-app/src/a.rs",
+            "struct S {\n    #[cfg(all(test, x))]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/b.rs",
+            "fn f(v: u8) -> u8 {\n    match v {\n        #[cfg(any(test, feature = \"fake\"))]\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+        ),
+        (
+            "garim-app/src/c.rs",
+            "#[cfg(any(test, feature = \"fake\"))]\nfn f() {}\nstruct T {\n    #[cfg(windows)]\n    y: u8,\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        app_kept_marks(&sources),
+        ["garim-app/src/a.rs: x: u8,", "garim-app/src/b.rs: 0 => 1,"]
+    );
+}
+
+/// The exact-list rules read only `garim-app`: there a test-only line that
+/// the scan keeps could equal an expected line and stand in for a product
+/// line that was removed. So the app marks only items the scan measures,
+/// with `#[cfg(test)]` or any other `#[cfg(…)]` naming `test` (`all(test,
+/// …)`, `any(test, …)`, `not(test)`); a field, arm, statement or other
+/// shape so marked fails here and is taught to the scan before it lands.
+#[test]
+fn the_app_marks_no_field_arm_or_statement_as_test_only() -> Result<(), Box<dyn std::error::Error>>
+{
+    let sources = crate_sources("garim-app/src")?;
+    assert!(
+        sources
+            .iter()
+            .any(|(path, _)| path == "garim-app/src/main.rs"),
+        "the walk did not find garim-app/src/main.rs"
+    );
+    let found = app_kept_marks(&sources);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    Ok(())
+}
+
+/// The attribute lines that make a module declaration test-only.
+const TEST_ONLY_CFGS: [&str; 2] = [
+    "#[cfg(test)]",
+    "#[cfg(any(test, feature = \"test-support\"))]",
+];
+
+/// One line of a source, comments gone and trimmed, and whether it starts
+/// at brace depth 0 outside a literal (a module's own level, not a nested
+/// inline module's, nor the inside of a string).
+struct LexedLine {
+    text: String,
+    top: bool,
+}
+
+/// `text`'s lines as [`LexedLine`]s; blank lines kept, so an index is a
+/// line number. A line's start is its first character that is not
+/// whitespace.
+fn lexed_lines(text: &str) -> Vec<LexedLine> {
+    let mut lines = Vec::new();
+    let (mut depth, mut line, mut top) = (0isize, String::new(), None);
+    for (c, literal) in scan::lex(text) {
+        if c == '\n' {
+            lines.push(LexedLine {
+                text: line.trim().to_owned(),
+                top: top.take().unwrap_or(depth == 0),
+            });
+            line.clear();
+            continue;
+        }
+        if top.is_none() && !c.is_whitespace() {
+            top = Some(depth == 0 && !literal);
+        }
+        match (c, literal) {
+            ('{', false) => depth += 1,
+            ('}', false) => depth -= 1,
+            _ => {}
+        }
+        line.push(c);
+    }
+    lines.push(LexedLine {
+        text: line.trim().to_owned(),
+        top: top.unwrap_or(depth == 0),
+    });
+    lines
+}
+
+/// The module that `line` declares (`mod name;` or `mod name {`, with an
+/// optional visibility), if it declares one.
+fn declared_module(line: &str) -> Option<&str> {
+    let rest = match line.strip_prefix("pub") {
+        Some(after) if after.starts_with('(') => after.split_once(')')?.1,
+        Some(after) if after.starts_with(char::is_whitespace) => after,
+        Some(_) => return None,
+        None => line,
+    };
+    let rest = rest.trim_start().strip_prefix("mod ")?.trim_start();
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+    let (name, after) = rest.split_at(end);
+    let after = after.trim_start();
+    (after == ";" || after.starts_with('{')).then_some(name)
+}
+
+/// Whether an attribute line directly above line `at` of `lines` is a
+/// whole line of [`TEST_ONLY_CFGS`]. Blank lines (a removed comment leaves
+/// one) are stepped over; the run ends at the first other line that does
+/// not start with `#[` at the module's own level.
+fn marked_test_only(lines: &[LexedLine], at: usize) -> bool {
+    lines[..at]
+        .iter()
+        .rev()
+        .filter(|line| !line.text.is_empty())
+        .take_while(|line| line.top && line.text.starts_with("#["))
+        .any(|line| TEST_ONLY_CFGS.contains(&line.text.as_str()))
+}
+
+/// For each declaration of the module `name` at `text`'s own level (brace
+/// depth 0, outside literals), whether it is marked test-only.
+fn top_level_declarations(text: &str, name: &str) -> Vec<bool> {
+    let lines = lexed_lines(text);
+    (0..lines.len())
+        .filter(|&i| lines[i].top && declared_module(&lines[i].text) == Some(name))
+        .map(|i| marked_test_only(&lines, i))
+        .collect()
+}
+
+/// `target`, the value of a `#[path]` attribute in the file `file`, as a
+/// path relative to `crates/`: relative to the directory holding `file`.
+fn path_attribute_target(file: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// For a `#[path]` attribute in `path`'s crate naming `path`: whether the
+/// `mod` line it stands over is marked test-only. `None` when none names it.
+fn declared_through_path(sources: &[(String, String)], path: &str) -> Option<bool> {
+    let krate = path.split('/').next()?;
+    sources
+        .iter()
+        .filter(|(file, _)| file.split('/').next() == Some(krate))
+        .find_map(|(file, text)| {
+            let lines = lexed_lines(text);
+            let at = lines.iter().position(|line| {
+                line.top
+                    && line
+                        .text
+                        .strip_prefix("#[path = \"")
+                        .and_then(|rest| rest.strip_suffix("\"]"))
+                        .is_some_and(|target| path_attribute_target(file, target) == path)
+            })?;
+            let mod_line = (at + 1..lines.len())
+                .find(|&i| !lines[i].text.is_empty() && !lines[i].text.starts_with("#["))?;
+            let declares = lines[mod_line].top && declared_module(&lines[mod_line].text).is_some();
+            Some(declares && marked_test_only(&lines, mod_line))
+        })
+}
+
+/// Why the file at `path` (relative to `crates/`), which the name rule
+/// skips as test code, is not declared test-only in `sources`; `None` when
+/// it is. The first component of its path below `src` that has a test
+/// module's name is the module looked for, in its parent's module files
+/// (both roots, `lib.rs` and `main.rs`, at `src`), and only when none
+/// declares it, through a `#[path]` attribute. Every declaration of it at
+/// a parent's own level must be marked, in every parent that has one: a
+/// marked one beside an unmarked one would leave the file product code.
+fn undeclared_test_module(sources: &[(String, String)], path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let stem = |part: &str| part.strip_suffix(".rs").unwrap_or(part).to_owned();
+    let Some(k) = (2..parts.len()).find(|&k| is_test_module_file(&stem(parts[k]))) else {
+        return Some(format!("{path}: no part of it is a test module's name"));
+    };
+    let (name, parent) = (stem(parts[k]), parts[..k].join("/"));
+    let parents = if k == 2 {
+        [format!("{parent}/lib.rs"), format!("{parent}/main.rs")]
+    } else {
+        [format!("{parent}.rs"), format!("{parent}/mod.rs")]
+    };
+    let marks: Vec<bool> = sources
+        .iter()
+        .filter(|(file, _)| parents.contains(file))
+        .flat_map(|(_, text)| top_level_declarations(text, &name))
+        .collect();
+    let declared = if marks.is_empty() {
+        declared_through_path(sources, path)
+    } else {
+        Some(marks.iter().all(|&marked| marked))
+    };
+    match declared {
+        Some(true) => None,
+        Some(false) => Some(format!(
+            "{path}: its `mod` line has no `#[cfg(test)]` (or `{}`) on a line of its own \
+             directly above it; write the attribute on its own line",
+            TEST_ONLY_CFGS[1]
+        )),
+        None => Some(format!("{path}: no `mod` line declares it")),
+    }
+}
+
+#[test]
+fn a_test_module_file_must_be_declared_under_a_test_only_cfg() {
+    let file = ("c/src/test_pattern.rs", "fn a() {}\n");
+    let check = |lib: &str| {
+        undeclared_test_module(
+            &planted_sources(&[("c/src/lib.rs", lib), file]),
+            "c/src/test_pattern.rs",
+        )
+    };
+    assert!(check("mod test_pattern;\n").is_some());
+    assert!(check("#[cfg(any(test, feature = \"fake\"))]\nmod test_pattern;\n").is_some());
+    assert!(check("#[cfg(test)] mod test_pattern;\n").is_some());
+    assert!(check("\n").is_some());
+    assert_eq!(check("#[cfg(test)]\nmod test_pattern;\n"), None);
+    assert_eq!(
+        check("#[cfg(windows)]\n#[cfg(test)]\nmod test_pattern;\n"),
+        None
+    );
+    assert_eq!(check("#[cfg(test)]\n// why\n\nmod test_pattern;\n"), None);
+    let through_path = planted_sources(&[
+        (
+            "c/src/lib.rs",
+            "#[cfg(test)]\n#[path = \"helpers/test_pattern.rs\"]\nmod pattern;\n",
+        ),
+        ("c/src/helpers/test_pattern.rs", "fn a() {}\n"),
+    ]);
+    assert_eq!(
+        undeclared_test_module(&through_path, "c/src/helpers/test_pattern.rs"),
+        None
+    );
+    let restricted = planted_sources(&[
+        (
+            "c/src/macos.rs",
+            "#[cfg(test)]\npub(in crate::macos) mod tests;\n",
+        ),
+        ("c/src/macos/tests.rs", "fn a() {}\n"),
+    ]);
+    assert_eq!(
+        undeclared_test_module(&restricted, "c/src/macos/tests.rs"),
+        None
+    );
+}
+
+#[test]
+fn only_a_declaration_at_depth_zero_outside_literals_counts_and_each_must_be_marked() {
+    let file = ("c/src/tests.rs", "fn a() {}\n");
+    let check = |root: &str, text: &str| {
+        undeclared_test_module(&planted_sources(&[(root, text), file]), "c/src/tests.rs")
+    };
+    let nested = "mod inner {\n    #[cfg(test)]\n    mod tests {}\n}\nmod tests;\n";
+    assert!(check("c/src/lib.rs", nested).is_some());
+    let literal = "const S: &str = r#\"\n#[cfg(test)]\nmod tests;\n\"#;\nmod tests;\n";
+    assert!(check("c/src/lib.rs", literal).is_some());
+    let twice = "#[cfg(test)]\nmod tests;\n#[cfg(unix)]\nmod tests;\n";
+    assert!(check("c/src/lib.rs", twice).is_some());
+    let roots = planted_sources(&[
+        ("c/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        ("c/src/main.rs", "mod tests;\n"),
+        file,
+    ]);
+    assert!(undeclared_test_module(&roots, "c/src/tests.rs").is_some());
+}
+
+#[test]
+fn a_directory_component_and_a_main_root_are_looked_up() {
+    let hold = ("c/src/policy/tests/hold.rs", "fn a() {}\n");
+    for parent in ["c/src/policy.rs", "c/src/policy/mod.rs"] {
+        let sources = planted_sources(&[(parent, "#[cfg(test)]\nmod tests;\n"), hold]);
+        assert_eq!(
+            undeclared_test_module(&sources, "c/src/policy/tests/hold.rs"),
+            None,
+            "{parent}"
+        );
+        let sources = planted_sources(&[(parent, "mod tests;\n"), hold]);
+        assert!(undeclared_test_module(&sources, "c/src/policy/tests/hold.rs").is_some());
+    }
+    let main = planted_sources(&[
+        ("c/src/main.rs", "#[cfg(test)]\nmod test_log;\n"),
+        ("c/src/test_log.rs", "fn a() {}\n"),
+    ]);
+    assert_eq!(undeclared_test_module(&main, "c/src/test_log.rs"), None);
+}
+
+#[test]
+fn every_file_skipped_as_test_code_is_declared_test_only() -> Result<(), Box<dyn std::error::Error>>
+{
+    let sources = crate_sources("")?;
+    let checked: Vec<&str> = sources
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| path.split('/').nth(1) == Some("src") && is_test_module_file(path))
+        .collect();
+    for expected in [
+        "garim-app/src/window/test_support.rs",
+        "garim-core/src/policy/tests/hold.rs",
+        "garim-core/src/test_support.rs",
+    ] {
+        assert!(
+            checked.contains(&expected),
+            "the walk did not find {expected}"
+        );
+    }
+    let problems: Vec<String> = checked
+        .iter()
+        .filter_map(|path| undeclared_test_module(&sources, path))
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
 }
 
 /// The lines of `text`, a product source at `path` (relative to
@@ -5598,8 +6247,9 @@ fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Err
 }
 
 /// The product lines of the source at `path` that name a name lookup; a
-/// test file is not read. Comment lines are dropped by `product_lines`; a
-/// comment after code on the same line is read. The system's own lookup
+/// test file is not read. Comments are removed by `product_lines`, a
+/// comment after code on the same line too, so a name in a comment is not
+/// read. The system's own lookup
 /// is caught only as `getaddrinfo` or `GetAddrInfo`; one spelled otherwise
 /// is review's.
 fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {

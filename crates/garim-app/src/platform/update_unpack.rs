@@ -99,14 +99,14 @@ fn the_one_bundle(new: &Path) -> Option<PathBuf> {
 
 /// Creates `dir`, which must not exist, for the user only (mode 0700).
 #[cfg(unix)]
-fn create_new_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn create_new_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new().mode(0o700).create(dir)
 }
 
 /// See the Unix arm; no mode is set here.
 #[cfg(not(unix))]
-fn create_new_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn create_new_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir(dir)
 }
 

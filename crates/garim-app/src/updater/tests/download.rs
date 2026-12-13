@@ -681,6 +681,20 @@ fn the_scan_sees_a_caller() {
     let unpacked = "fn h() {\n    let app = unpack_update(&zip, &dir, &mut tools)?;\n}\n";
     let ran = "fn i() {\n    let tools: &mut dyn RunTool = &mut SystemTools;\n}\n";
     let removed = "fn j() {\n    let gone = remove_tree(&new);\n}\n";
+    let entry = "fn k() {\n    let checked = crate::platform::check_update_bundle_at(&app, &expected);\n}\n";
+    let refusal = "fn l() {\n    let refused: BundleRefusal = refusal;\n}\n";
+    let expected = "fn m() {\n    let expected = UpdateExpected::held(&verdict, &version);\n}\n";
+    let inner =
+        "fn n() {\n    let checked = update_bundle::check_update_bundle(a, e, s, t, c);\n}\n";
+    let signature = "fn o() {\n    let signature: CheckSignature<'_> = &check;\n}\n";
+    let version = "fn p() {\n    let system = system_version();\n}\n";
+    let version_defined = "pub(super) fn system_version() -> [u32; 3] {\n    [0; 3]\n}\n";
+    let swapped =
+        "fn q() {\n    let swapped = crate::platform::swap_update_bundle(&dir, &expected);\n}\n";
+    let outcome = "fn r() {\n    let done: Swapped = swapped;\n}\n";
+    let inner_swap = "fn s() {\n    let at = update_swap::AtPath::Unknown;\n}\n";
+    let mover = "fn t() {\n    let moves = &mut SystemRename;\n}\n";
+    let made = "fn u() {\n    let made = create_new_dir(&old);\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
@@ -701,6 +715,22 @@ fn the_scan_sees_a_caller() {
         ("start.rs", removed.to_owned()),
         ("platform/update_unpack.rs", unpacked.to_owned()),
         ("platform/update_unpack.rs", removed.to_owned()),
+        ("start.rs", entry.to_owned()),
+        ("start.rs", refusal.to_owned()),
+        ("start.rs", expected.to_owned()),
+        ("platform/macos.rs", inner.to_owned()),
+        ("platform/macos.rs", signature.to_owned()),
+        ("platform/macos.rs", version.to_owned()),
+        ("platform/macos.rs", version_defined.to_owned()),
+        ("platform/update_bundle.rs", inner.to_owned()),
+        ("platform/update_bundle.rs", expected.to_owned()),
+        ("start.rs", swapped.to_owned()),
+        ("start.rs", outcome.to_owned()),
+        ("platform/macos.rs", inner_swap.to_owned()),
+        ("platform/macos.rs", mover.to_owned()),
+        ("platform/macos.rs", made.to_owned()),
+        ("platform/update_swap.rs", made.to_owned()),
+        ("platform/update_swap.rs", mover.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -734,6 +764,20 @@ fn the_scan_sees_a_caller() {
             "start.rs: let app = unpack_update(&zip, &dir, &mut tools)?;".to_owned(),
             "start.rs: let tools: &mut dyn RunTool = &mut SystemTools;".to_owned(),
             "start.rs: let gone = remove_tree(&new);".to_owned(),
+            "start.rs: let checked = crate::platform::check_update_bundle_at(&app, &expected);"
+                .to_owned(),
+            "start.rs: let refused: BundleRefusal = refusal;".to_owned(),
+            "start.rs: let expected = UpdateExpected::held(&verdict, &version);".to_owned(),
+            "platform/macos.rs: let checked = update_bundle::check_update_bundle(a, e, s, t, c);"
+                .to_owned(),
+            "platform/macos.rs: let signature: CheckSignature<'_> = &check;".to_owned(),
+            "platform/macos.rs: let system = system_version();".to_owned(),
+            "start.rs: let swapped = crate::platform::swap_update_bundle(&dir, &expected);"
+                .to_owned(),
+            "start.rs: let done: Swapped = swapped;".to_owned(),
+            "platform/macos.rs: let at = update_swap::AtPath::Unknown;".to_owned(),
+            "platform/macos.rs: let moves = &mut SystemRename;".to_owned(),
+            "platform/macos.rs: let made = create_new_dir(&old);".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -763,20 +807,22 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// The lines of `files` (path, text) that name the download library or the
 /// install's conditions and reads, or under `updater/` call `.open(`, as
 /// `path: line`. Skipped: paths with a `tests` component or named
-/// `tests.rs`, the libraries' own six files, comment lines, lines that
+/// `tests.rs`, the libraries' own eight files, comment lines, lines that
 /// only define a name (`calling_lines`), and the rest of a file from a
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
 /// declarations are allowed: the line `mod download;`, the re-export of
 /// the signed name's rule as `is_update_file_name`, and the blocks of
 /// `trait GetBody` and `struct Opened` to their closing `}`.
 fn callers(files: &[(String, String)]) -> Vec<String> {
-    const OWN: [&str; 6] = [
+    const OWN: [&str; 8] = [
         "updater/download.rs",
         "updater/fetch.rs",
         "updater/conditions.rs",
         "platform/mod.rs",
         "platform/update_dir.rs",
         "platform/update_unpack.rs",
+        "platform/update_bundle.rs",
+        "platform/update_swap.rs",
     ];
     let mut found = Vec::new();
     for (name, text) in files {
@@ -809,7 +855,7 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
     // caller, and a path to the sweep names it after `::`.
-    const NAMES: [&str; 24] = [
+    const NAMES: [&str; 35] = [
         "download::",
         "GetBody",
         "Opened",
@@ -834,6 +880,17 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "RunTool",
         "SystemTools",
         "remove_tree",
+        "check_update_bundle_at",
+        "check_update_bundle",
+        "BundleRefusal",
+        "UpdateExpected",
+        "CheckSignature",
+        "system_version",
+        "swap_update_bundle",
+        "Swapped",
+        "update_swap::",
+        "SystemRename",
+        "create_new_dir",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();

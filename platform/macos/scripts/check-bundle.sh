@@ -49,7 +49,9 @@
 #                 extension's NSSystemExtensionUsageDescription is not
 #                 empty and, with --i18n, is the text usage-string.sh reads
 #                 from <dir>/en/macos-extension.ftl
-#   arch          every Mach-O file is arm64 only
+#   arch          every file lipo reads is arm64 only and a thin Mach-O file
+#                 (it begins cf fa ed fe; a universal file fails, also with
+#                 one slice)
 #   minimum       no slice of a Mach-O file needs a macOS above the plist's
 #                 (minimum-unreadable: a slice whose minimum cannot be read)
 #   dependencies  see rule_dependencies
@@ -78,7 +80,7 @@
 # bundle. Lines "check-bundle: note: ..." inform and never fail.
 # Exit 0 when every rule holds, 1 when one does not, 64 for bad usage.
 # The script only reads: it runs nothing of the bundle and changes nothing.
-# Tools: plutil, lipo, otool, shasum, find, awk, grep, xattr (macOS and its
+# Tools: plutil, lipo, otool, od, shasum, find, awk, grep, xattr (macOS and its
 # command-line tools); with --workspace-manifest also workspace-version.sh,
 # and with --i18n usage-string.sh (iconv, tr, head, wc), both beside this
 # script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
@@ -500,10 +502,19 @@ usage_strings() {
     fi
 }
 
+# Every file lipo reads must be a thin arm64 Mach-O file. lipo calls a
+# universal file with one arm64 slice "arm64" all the same, so only the
+# file's first four bytes tell: MH_MAGIC_64 as a little-endian file, arm64
+# among them, stores it (<mach-o/loader.h>); a universal file begins with
+# FAT_MAGIC or FAT_MAGIC_64 (<mach-o/fat.h>). One exact value passes here;
+# the architecture is the lipo test's to judge.
 rule_arch() {
-    local i
+    local i magic thin=cffaedfe
     for ((i = 0; i < ${#MACHOS[@]}; i++)); do
         [[ ${ARCHS[i]} == arm64 ]] || fail arch "$(rel "${MACHOS[i]}") holds ${ARCHS[i]}, not arm64 only"
+        magic=$(od -An -tx1 -N4 "${MACHOS[i]}" 2>/dev/null || true)
+        magic=${magic//[[:space:]]/}
+        [[ $magic == "$thin" ]] || fail arch "$(rel "${MACHOS[i]}") does not begin with the thin 64-bit Mach-O magic (a universal file, or another form)"
     done
 }
 
