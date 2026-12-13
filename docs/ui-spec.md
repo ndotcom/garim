@@ -160,9 +160,14 @@ the app name when known ("얼굴 가리는 중 · Zoom"). The badge is solid so 
 reads on any video: green for face covered, yellow for setup needed and
 normal camera in use, dark grey for preparing and for looking for a face. A
 longer explanation, when one is needed, goes in the strip along the bottom
-of the preview ("얼굴을 못 찾아서 화면을 흐리게 했어요"). (The colours'
-list entered by the coordinator on 2026-12-08 under the maintainer's
-delegation; wording to be reviewed by them.)
+of the preview ("얼굴을 못 찾아서 화면을 흐리게 했어요"). The strip is
+a black band at a fixed opacity of 80 percent over the bottom of the
+preview, with white text, the same in both themes, so that the picture
+shows through it; its button is white with dark text and its close mark
+white (maintainer, 2026-12-13: a translucent black band; shown at 80
+percent: "응"; a lighter band would need a focus-ring colour of its own).
+(The colours' list entered by the coordinator on 2026-12-08 under the
+maintainer's delegation; wording to be reviewed by them.)
 
 There is no Pause, no Off and no manual whole-picture cover. To stop video
 the user uses the meeting app; to show a bare face they select the normal

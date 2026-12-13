@@ -13,8 +13,9 @@
 //!   than this run's.
 //! - While a bare face is sent or may be held by a reader, the state
 //!   table's warning for it is shown under the top bar on this screen too,
-//!   in the main view's strip look, with no close button (ui-spec 6;
-//!   ADR-0004): the main view, which says it there, is not on screen.
+//!   as a strip of the window's floating surface with no close button
+//!   (ui-spec 6; ADR-0004): the main view, which says it there, is not on
+//!   screen.
 //! - Nothing here reads the keeper or decodes a picture: the caller passes
 //!   the formatted sentence, the settings to show and the chosen picture's
 //!   thumbnail.
@@ -1030,7 +1031,7 @@ pub(crate) fn chevron(painter: &Painter, centre: Pos2, stroke: Stroke) {
     painter.line(points, stroke);
 }
 
-/// `text` in the look of the main view's strip (`bg-layer-floating`,
+/// `text` on the window's floating surface (`bg-layer-floating`,
 /// `t4-regular` in `fg-neutral`, 12 by 16 of padding, wrapped and never
 /// cut), 16 in from each side; a label node, with no close button. The
 /// node is a polite live region, as the main view's strip: the warning is
