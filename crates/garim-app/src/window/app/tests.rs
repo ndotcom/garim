@@ -13252,13 +13252,14 @@ fn a_scheduled_result_while_about_is_open_is_a_new_polite_node() {
     logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
     assert_eq!(script.scheduled_asks(), 1);
     let tree = pass_of(&ctx, &mut app);
-    let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
+    let (checking, live) = the_line(&tree, &app, &UpdateState::Checking);
     assert_eq!(live, Some(Live::Polite), "checking");
     script.finish(UpdateState::UpToDate);
     script.wake();
     let tree = pass_of(&ctx, &mut app);
-    let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+    let (result, live) = the_line(&tree, &app, &UpdateState::UpToDate);
     assert_eq!(live, Some(Live::Polite), "the result");
+    assert_ne!(result, checking, "the result reuses the node it replaced");
     assert_eq!(script.triggers(), [Trigger::Schedule]);
 }
 
@@ -13656,17 +13657,53 @@ fn a_wall_clock_set_back_does_not_stall_the_asks() {
     assert_eq!(script.scheduled_asks(), 2);
 }
 
+/// [`scheduled`] with the window's real wake, as `run` gives it, and a
+/// context to draw passes in.
+fn scheduled_drawn(on: bool) -> (egui::Context, App, ScriptedUpdates, Clocks) {
+    let ctx = themed();
+    let (mut app, script, clocks) = scheduled(System::Macos, on);
+    app.take_updates(script.seam(), Arc::from(waker(&ctx)));
+    pass_of(&ctx, &mut app);
+    (ctx, app, script, clocks)
+}
+
+/// The wake the check's thread calls, and the drawn pass it brings, start
+/// no check: with the setting off over three days (woken every minute and
+/// drawn every hour), and with it on before the first check is due.
 #[test]
 fn the_wake_never_asks() {
-    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
-    for _ in 0..50 {
+    let (ctx, mut app, script, mut clocks) = scheduled_drawn(false);
+    for minute in 0..3 * DAY_MINUTES {
         script.wake();
+        if minute % 60 == 0 {
+            pass_of(&ctx, &mut app);
+        }
+        logic_passes(&mut app, &mut clocks, 1, MINUTE);
     }
-    logic_passes(&mut app, &mut clocks, 59, HALF_SECOND);
-    for _ in 0..50 {
-        script.wake();
+    assert_eq!(script.asks(), 0, "off");
+    let (ctx, mut app, script, mut clocks) = scheduled_drawn(true);
+    for _ in 0..58 {
+        for _ in 0..10 {
+            script.wake();
+        }
+        pass_of(&ctx, &mut app);
+        logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
     }
-    assert_eq!(script.asks(), 0);
+    assert_eq!(script.asks(), 0, "on, before 30 s");
+}
+
+/// 끄기 chosen on the Settings screen, as a user clicks it, keeps the
+/// schedule from asking and is the stored setting.
+#[test]
+fn turning_off_in_settings_stops_the_scheduled_ask() {
+    let (ctx, mut app, script, mut clocks) = scheduled_drawn(true);
+    app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    choose_language(&ctx, &mut app, "settings-auto-update-off");
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.scheduled_asks(), 0);
+    assert_eq!(app.saved.user.auto_update, AutoUpdate::Off);
 }
 
 #[test]

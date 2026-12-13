@@ -43,7 +43,7 @@
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
 //! | `language` | `system`, `en`, `ko` |
-//! | `auto-update` | `on`, `off`; read and written on every system; shown and in effect on macOS only |
+//! | `auto-update` | `on`, `off`; a missing key reads as `on`, any other value (another string, or not a string) as `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
@@ -155,6 +155,8 @@ pub struct UserSettings {
     /// 자동 업데이트: whether Garim asks about a newer version by itself.
     /// Read and written on every system; shown and in effect on macOS only
     /// (`platform::auto_update`). Not part of [`UserSettings::pipeline`].
+    /// A file without the key reads as on; a value that is not `on` or
+    /// `off` (any other string, or not a string) reads as off.
     pub auto_update: AutoUpdate,
 }
 
@@ -530,14 +532,25 @@ fn settings_from(table: &Table) -> UserSettings {
             language_name,
             defaults.language,
         ),
-        auto_update: read_key(
-            table,
-            "auto-update",
-            &ALL_AUTO_UPDATES,
-            auto_update_name,
-            defaults.auto_update,
-        ),
+        auto_update: read_auto_update(table, defaults.auto_update),
     }
+}
+
+/// 자동 업데이트 of `table`: `default` when the key is missing, and off,
+/// with `read_key`'s warning, when its value is not `on` or `off`. An
+/// unreadable value is off rather than the default because a hand-typed
+/// `false` or `no` must not let Garim connect.
+fn read_auto_update(table: &Table, default: AutoUpdate) -> AutoUpdate {
+    if !table.contains_key("auto-update") {
+        return default;
+    }
+    read_key(
+        table,
+        "auto-update",
+        &ALL_AUTO_UPDATES,
+        auto_update_name,
+        AutoUpdate::Off,
+    )
 }
 
 /// The cover style of `table`. A file that names [`WHOLE_FACE`] reads as the

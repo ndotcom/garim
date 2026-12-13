@@ -1022,7 +1022,7 @@ fn the_language_is_not_a_pipeline_setting() {
 }
 
 #[test]
-fn auto_update_round_trips_and_an_unknown_value_is_on() {
+fn auto_update_round_trips() {
     let scratch = Scratch::new("auto-update");
     for auto_update in [AutoUpdate::On, AutoUpdate::Off] {
         let settings = UserSettings {
@@ -1038,16 +1038,31 @@ fn auto_update_round_trips_and_an_unknown_value_is_on() {
             .and_then(|v| v.as_str()),
         Some("off")
     );
-    for unknown in ["\"no\"", "\"OFF\"", "\"\"", "false", "0"] {
+}
+
+/// The one key whose unreadable value must not let Garim connect: anything
+/// but `on` or `off`, a string or not, reads as off, with one warning.
+#[test]
+fn an_unreadable_auto_update_reads_as_off() {
+    let scratch = Scratch::new("auto-update-unreadable");
+    for unreadable in [
+        "\"false\"",
+        "\"0\"",
+        "\"no\"",
+        "\"OFF\"",
+        "\"\"",
+        "false",
+        "0",
+    ] {
         fs::write(
             scratch.file(),
-            format!("auto-update = {unknown}\nmargin = \"snug\"\n"),
+            format!("auto-update = {unreadable}\nmargin = \"snug\"\n"),
         )
         .unwrap();
         let (settings, warnings) = warnings_during(|| load(&scratch.file()));
-        assert_eq!(settings.auto_update, AutoUpdate::On, "{unknown}");
-        assert_eq!(settings.margin, CoverMargin::Snug, "{unknown}");
-        assert_eq!(warnings.len(), 1, "{unknown}: {warnings:?}");
+        assert_eq!(settings.auto_update, AutoUpdate::Off, "{unreadable}");
+        assert_eq!(settings.margin, CoverMargin::Snug, "{unreadable}");
+        assert_eq!(warnings.len(), 1, "{unreadable}: {warnings:?}");
     }
 }
 
