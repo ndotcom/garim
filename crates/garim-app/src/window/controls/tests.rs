@@ -122,14 +122,20 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     chosen
 }
 
-/// The groups, top to bottom (the update lists nodes in no fixed order).
+/// The groups, top to bottom, and left to right where two share a top (the
+/// 마스크 row's two groups); the update lists nodes in no fixed order.
 fn groups(tree: &Tree) -> Vec<&Node> {
     let mut groups: Vec<&Node> = tree
         .nodes
         .iter()
         .filter(|node| node.role() == Role::RadioGroup)
         .collect();
-    groups.sort_by(|a, b| bounds(a).top().total_cmp(&bounds(b).top()));
+    groups.sort_by(|a, b| {
+        let (a, b) = (bounds(a), bounds(b));
+        a.top()
+            .total_cmp(&b.top())
+            .then(a.left().total_cmp(&b.left()))
+    });
     groups
 }
 
@@ -219,10 +225,11 @@ fn the_middle_control_follows_the_mode() {
     for (style, (label, names)) in OFFERED_STYLES.into_iter().zip(expected) {
         let (tree, _) = shown(&strings, &user(style));
         let groups = groups(&tree);
-        assert_eq!(groups.len(), 3, "{style:?}");
+        // Under 마스크 the slot holds two groups: the shapes and the colours.
+        let count = if style == CoverStyle::Mask { 4 } else { 3 };
+        assert_eq!(groups.len(), count, "{style:?}");
         assert_eq!(groups[0].label(), Some("Cover style"), "{style:?}");
-        assert_eq!(groups[1].label(), Some(label), "{style:?}");
-        let found: Vec<_> = children(&tree, groups[1])
+        let found: Vec<_> = children(&tree, group_named(&tree, label))
             .into_iter()
             .map(|node| node.label().unwrap_or_default())
             .collect();
@@ -421,10 +428,8 @@ fn the_colour_row_shows_under_the_mask_only() {
         ..user(style)
     };
     let (tree, _) = shown(&strings, &pink(CoverStyle::Mask));
-    let groups_of_mask = groups(&tree);
-    assert_eq!(toggled(&tree, groups_of_mask[0]), ["마스크"]);
-    assert_eq!(groups_of_mask[1].label(), Some("마스크 색"));
-    assert_eq!(toggled(&tree, groups_of_mask[1]), ["핑크"]);
+    assert_eq!(toggled(&tree, groups(&tree)[0]), ["마스크"]);
+    assert_eq!(toggled(&tree, group_named(&tree, "마스크 색")), ["핑크"]);
     for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
         let (tree, _) = shown(&strings, &pink(style));
         assert_ne!(groups(&tree)[1].label(), Some("마스크 색"), "{style:?}");
@@ -516,6 +521,7 @@ fn changing_the_mode_keeps_the_mosaic_size_and_the_emoji() {
         mosaic: MosaicSize::Coarse,
         emoji: EmojiChoice::Cat,
         colour: Swatch::Sky,
+        mask_shape: MaskKind::ThreePanel,
         ..user(CoverStyle::Mask)
     };
     let mosaic = click_item(&strings, &start, "Mosaic").expect("a choice");
@@ -538,6 +544,18 @@ fn changing_the_mode_keeps_the_mosaic_size_and_the_emoji() {
     );
     let (tree, _) = shown(&strings, &emoji);
     assert_eq!(toggled(&tree, groups(&tree)[1]), ["Cat"]);
+    // Back to 마스크: the second shape is still the chosen one.
+    let back = click_item(&strings, &emoji, "Mask").expect("a choice");
+    assert_eq!(back, start);
+    let (tree, _) = shown(&strings, &back);
+    assert_eq!(toggled(&tree, group_named(&tree, "Mask shape")), ["Second"]);
+    // A round trip through 비활성 stores nothing, and shows it again.
+    let off = click_covering(&strings, &start, Covering::On, "Off");
+    assert_eq!(off.chosen, None);
+    let on = click_covering(&strings, &start, Covering::Off, "Mask");
+    assert_eq!((on.chosen, on.covering), (None, Some(Covering::On)));
+    let (tree, _) = shown(&strings, &on.chosen.unwrap_or(start));
+    assert_eq!(toggled(&tree, group_named(&tree, "Mask shape")), ["Second"]);
 }
 
 /// Every rect the controls report: their own, and each group's and item's
@@ -558,14 +576,23 @@ fn rects_outside_the_slot(tree: &Tree, whole: Rect) -> Vec<Rect> {
 fn nothing_outside_the_slot_moves_between_modes() {
     let strings = english();
     let mut seen = Vec::new();
-    for style in OFFERED_STYLES {
-        let (tree, whole) = shown(&strings, &user(style));
-        let slot = bounds(groups(&tree)[1]);
-        assert!(whole.contains_rect(slot), "{style:?}");
-        seen.push((style, rects_outside_the_slot(&tree, whole)));
+    let second = UserSettings {
+        mask_shape: MaskKind::ThreePanel,
+        ..user(CoverStyle::Mask)
+    };
+    let modes = OFFERED_STYLES.map(user).into_iter().chain([second]);
+    for settings in modes {
+        let (tree, whole) = shown(&strings, &settings);
+        let groups = groups(&tree);
+        // Every group between the first and the last is the slot's.
+        let middle = groups[1..groups.len() - 1]
+            .iter()
+            .fold(Rect::NOTHING, |rect, group| rect.union(bounds(group)));
+        assert!(slot_of(&tree, whole).contains_rect(middle), "{settings:?}");
+        seen.push((settings, rects_outside_the_slot(&tree, whole)));
     }
-    for (style, rects) in &seen[1..] {
-        assert_eq!(rects, &seen[0].1, "{style:?} moved something");
+    for (settings, rects) in &seen[1..] {
+        assert_eq!(rects, &seen[0].1, "{settings:?} moved something");
     }
     // The fourth mode, covering switched off, under each stored style.
     for style in OFFERED_STYLES {
@@ -575,7 +602,7 @@ fn nothing_outside_the_slot_moves_between_modes() {
     }
     // Room for the 배경 row below the slot: one more control's height.
     let (tree, whole) = shown(&strings, &user(CoverStyle::Mosaic));
-    let slot = bounds(groups(&tree)[1]);
+    let slot = bounds(group_named(&tree, "Mosaic size"));
     let below = whole.bottom() - slot.bottom();
     assert!(below >= GROUP_HEIGHT, "{below}");
 }
@@ -583,13 +610,14 @@ fn nothing_outside_the_slot_moves_between_modes() {
 #[test]
 fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
     let strings = english();
-    for (settings, name) in [
+    for (settings, name, group) in [
         (
             UserSettings {
                 colour: Swatch::Sky,
                 ..user(CoverStyle::Mask)
             },
             "Sky",
+            "Mask colour",
         ),
         (
             UserSettings {
@@ -597,6 +625,7 @@ fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
                 ..user(CoverStyle::Emoji)
             },
             "Cat",
+            "Emoji",
         ),
     ] {
         let (tree, whole) = shown(&strings, &settings);
@@ -610,7 +639,7 @@ fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
             (at.right() - right).abs() < 0.5,
             "{name}: {at:?} vs {right}"
         );
-        let middle = bounds(groups(&tree)[1]);
+        let middle = bounds(group_named(&tree, group));
         assert!(at.bottom() <= middle.top(), "{name}: not in the label row");
         let nodes = tree
             .nodes
@@ -657,9 +686,14 @@ fn the_dark_tick_is_dark_in_both_themes() {
         &user(CoverStyle::Mask),
         &mut EmojiPictures::new(),
     );
+    // The paths inside the colour group: the shape group's badge and
+    // outlines are painted beside it and are not the swatch's tick.
+    let colours = bounds(group_named(&tree, "Mask colour"));
     let mut ticks = Vec::new();
     each_shape(&tree, &mut |shape| {
-        if let Shape::Path(path) = shape {
+        if let Shape::Path(path) = shape
+            && path.points.iter().all(|point| colours.contains(*point))
+        {
             ticks.push(path.stroke.color.clone());
         }
     });
@@ -838,10 +872,15 @@ fn with_background(background: BackgroundEffect) -> UserSettings {
     }
 }
 
-/// The 배경 group, the third from the top, and its segments' names.
+/// The 배경 group, named by `strings`.
+fn background_group<'t>(tree: &'t Tree, strings: &Strings) -> &'t Node {
+    group_named(tree, &strings.label(BACKGROUND_ID))
+}
+
+/// The 배경 group, the last from the top, and its segments' names.
 fn background_names(tree: &Tree) -> (Option<String>, Vec<String>) {
     let groups = groups(tree);
-    let group = groups[2];
+    let group = groups[groups.len() - 1];
     let names = children(tree, group)
         .into_iter()
         .map(|node| node.label().unwrap_or_default().to_owned())
@@ -871,7 +910,8 @@ fn the_chosen_background_follows_the_setting() {
         (BackgroundEffect::Picture, "Image"),
     ] {
         let (tree, _) = shown(&strings, &with_background(effect));
-        assert_eq!(toggled(&tree, groups(&tree)[2]), [name], "{effect:?}");
+        let group = background_group(&tree, &strings);
+        assert_eq!(toggled(&tree, group), [name], "{effect:?}");
     }
 }
 
@@ -916,28 +956,11 @@ fn refused(strings: &Strings, user: &UserSettings) -> (Tree, Rect) {
     refused_in(egui::Theme::Light, strings, user)
 }
 
-/// Passes of the controls without the background model, one per entry of
-/// `script`, `user` following each choice; every choice returned.
-fn refused_passes(user: &mut UserSettings, script: Vec<Vec<egui::Event>>) -> Vec<UserSettings> {
-    let ctx = themed();
-    let strings = english();
-    let mut pictures = EmojiPictures::new();
-    let mut returned = Vec::new();
-    for events in script {
-        let (_, chosen, _) = draw_with(&ctx, (&strings, user, false), &mut pictures, events);
-        if let Some(next) = chosen {
-            returned.push(next);
-            *user = next;
-        }
-    }
-    returned
-}
-
 #[test]
 fn without_the_model_only_none_can_be_chosen() {
     let strings = english();
     let (tree, _) = refused(&strings, &UserSettings::default());
-    let disabled: Vec<(String, bool)> = children(&tree, groups(&tree)[2])
+    let disabled: Vec<(String, bool)> = children(&tree, background_group(&tree, &strings))
         .into_iter()
         .map(|node| {
             (
@@ -964,22 +987,46 @@ fn without_the_model_only_none_can_be_chosen() {
     }
 }
 
-/// Tab reaches the 배경 group third; Left steps over 흐림 to 그대로, and
-/// Right from there finds nothing to step to.
+/// Tab reaches the 배경 group and chooses nothing on the way; Left steps
+/// over 흐림 to 그대로, and Right from there finds nothing to step to.
 #[test]
 fn a_stored_picture_reaches_none_by_arrow_when_refused() {
-    use crate::window::test_support::key;
     use egui::Key;
+    let strings = english();
     let mut user = with_background(BackgroundEffect::Picture);
-    let tab = || key(Key::Tab);
-    let script = vec![Vec::new(), tab(), tab(), tab(), key(Key::ArrowLeft)];
-    let returned = refused_passes(&mut user, script);
+    let returned = refused_tab_then(&strings, &mut user, &[Key::ArrowLeft]);
     assert_eq!(returned, [UserSettings::default()]);
-    let returned = refused_passes(&mut user, vec![Vec::new(), tab(), tab(), tab()]);
+    // Tab into 배경 again with 그대로 chosen: arriving chooses nothing, and
+    // Right from 그대로 finds nothing to step to.
+    let returned = refused_tab_then(&strings, &mut user, &[Key::ArrowRight, Key::ArrowRight]);
     assert!(returned.is_empty(), "{returned:?}");
-    let script = vec![key(Key::ArrowRight), key(Key::ArrowRight)];
-    assert!(refused_passes(&mut user, script).is_empty());
     assert_eq!(user.background, BackgroundEffect::None);
+}
+
+/// Without the background model, in a new context: Tab until 배경 has the
+/// focus, then one pass per key of `keys`. Every choice returned on the
+/// way, each one applied to `user` before the next pass.
+fn refused_tab_then(
+    strings: &Strings,
+    user: &mut UserSettings,
+    keys: &[egui::Key],
+) -> Vec<UserSettings> {
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let mut returned = Vec::new();
+    let mut pass = |events| {
+        let (tree, chosen, _) = draw_with(&ctx, (strings, &*user, false), &mut pictures, events);
+        if let Some(next) = chosen {
+            returned.push(next);
+            *user = next;
+        }
+        tree
+    };
+    tab_until(&mut pass, "Background");
+    for key in keys {
+        pass(crate::window::test_support::key(*key));
+    }
+    returned
 }
 
 #[test]
@@ -998,7 +1045,8 @@ fn a_stored_effect_stays_chosen_when_refused() {
             Vec::new(),
         );
         assert_eq!(chosen, None, "{name}");
-        assert_eq!(toggled(&tree, groups(&tree)[2]), [name], "{name}");
+        let group = background_group(&tree, &strings);
+        assert_eq!(toggled(&tree, group), [name], "{name}");
         assert!(item(&tree, name).is_disabled(), "{name}");
     }
 }
@@ -1192,7 +1240,7 @@ fn the_disabled_segments_carry_the_reason_as_their_description() {
         let strings = Strings::new(locale);
         let detail = strings.label(BACKGROUND_UNAVAILABLE_DETAIL_ID);
         let (tree, _) = refused(&strings, &with_background(BackgroundEffect::Blur));
-        let found: Vec<Option<&str>> = children(&tree, groups(&tree)[2])
+        let found: Vec<Option<&str>> = children(&tree, background_group(&tree, &strings))
             .into_iter()
             .map(Node::description)
             .collect();
@@ -1211,7 +1259,7 @@ fn with_the_model_there_is_no_reason_and_no_description() {
         let (tree, _) = shown(&strings, &with_background(BackgroundEffect::Blur));
         let reason = strings.label(BACKGROUND_UNAVAILABLE_ID);
         assert!(painted_texts(&tree, &reason).is_empty(), "{locale:?}");
-        let group = groups(&tree)[2];
+        let group = background_group(&tree, &strings);
         for node in children(&tree, group) {
             assert_eq!(node.description(), None, "{locale:?}");
             assert!(!node.is_disabled(), "{locale:?}");
@@ -1332,7 +1380,7 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     assert_eq!(node.label(), Some(text.as_str()));
     let rect = bounds(node);
     assert_eq!(chevrons_in(&tree, rect), 1);
-    let background = groups(&tree)[2];
+    let background = background_group(&tree, &strings);
     assert!(rect.bottom() <= bounds(background).top(), "{rect:?}");
     assert!((rect.right() - bounds(background).right()).abs() < 0.5);
 
@@ -1347,13 +1395,10 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     });
     assert!(opened, "a click did not open");
 
-    // Tab order: the style group, the middle row, the link, then 배경.
+    // Tab reaches the link (after the style group and the middle row).
     let ctx = themed();
     let mut pass = |events| draw_link(&ctx, (&strings, &user, true), &mut pictures, events);
-    pass(vec![]);
-    for _ in 0..3 {
-        pass(crate::window::test_support::key(egui::Key::Tab));
-    }
+    tab_until(|events| pass(events).0, &text);
     let (tree, _, _) = pass(vec![]);
     assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::Link));
     for key in [egui::Key::Enter, egui::Key::Space] {
@@ -1376,14 +1421,18 @@ fn the_link_always_shows_its_chevron() {
 #[test]
 fn plain_right_end_texts_carry_no_chevron() {
     let strings = english();
-    for style in [CoverStyle::Mask, CoverStyle::Emoji] {
+    for (style, group) in [
+        (CoverStyle::Mask, "Mask colour"),
+        (CoverStyle::Emoji, "Emoji"),
+    ] {
         let (tree, _) = shown(&strings, &user(style));
-        let middle = groups(&tree)[1];
+        let middle = group_named(&tree, group);
         assert_eq!(chevrons_in(&tree, label_line(middle)), 0, "{style:?}");
     }
     let user = with_background(BackgroundEffect::Picture);
     let (tree, _) = refused(&strings, &user);
-    assert_eq!(chevrons_in(&tree, label_line(groups(&tree)[2])), 0);
+    let background = background_group(&tree, &strings);
+    assert_eq!(chevrons_in(&tree, label_line(background)), 0);
 }
 
 #[test]
@@ -1546,10 +1595,10 @@ fn a_focused_link_draws_its_ring_only_when_told() {
             );
         })
     };
-    pass(vec![], true);
-    for _ in 0..3 {
-        pass(crate::window::test_support::key(egui::Key::Tab), true);
-    }
+    tab_until(
+        |events| pass(events, true),
+        &strings.label(BACKGROUND_CHANGE_ID),
+    );
     let tree = pass(vec![], true);
     assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::Link));
     let rect = bounds(link(&tree).expect("no link"));
@@ -1557,6 +1606,542 @@ fn a_focused_link_draws_its_ring_only_when_told() {
     let tree = pass(vec![], false);
     assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::Link));
     assert!(!ring_round_link(&tree, rect), "a ring when told not to");
+}
+
+// The 마스크 row: two shape buttons, a divider, the six swatches.
+
+/// The group named `label`.
+fn group_named<'t>(tree: &'t Tree, label: &str) -> &'t Node {
+    groups(tree)
+        .into_iter()
+        .find(|group| group.label() == Some(label))
+        .unwrap_or_else(|| panic!("no group {label:?}"))
+}
+
+/// The middle slot as the controls place it, found from the groups above
+/// and below it (the first and the last, in any language): `space-x4`
+/// under the style group's track, and `space-x4` above the 배경 group's
+/// label row; the controls' side margins.
+fn slot_of(tree: &Tree, whole: Rect) -> Rect {
+    let groups = groups(tree);
+    let style = bounds(groups[0]);
+    let background = bounds(groups[groups.len() - 1]);
+    let label_row = tokens::T4_MEDIUM.line_height + space::X2;
+    Rect::from_min_max(
+        pos2(whole.left() + space::X4, style.bottom() + space::X4),
+        pos2(
+            whole.right() - space::X4,
+            background.top() - label_row - space::X4,
+        ),
+    )
+}
+
+/// The part of `slot` below its label row and the group's gap: where a
+/// row of items starts.
+fn below_the_label_row(slot: Rect) -> Rect {
+    let top = slot.top() + tokens::T4_MEDIUM.line_height + space::X2;
+    Rect::from_min_max(pos2(slot.left(), top), slot.max)
+}
+
+/// The slot and the 마스크 row's rects, under the default settings.
+fn mask_row_in_the_slot() -> (Rect, Rect, MaskRowRects) {
+    let (tree, whole) = shown(&english(), &UserSettings::default());
+    let slot = slot_of(&tree, whole);
+    (whole, slot, mask_row_rects(below_the_label_row(slot)))
+}
+
+/// The outer edge of the focus ring round `item`: 2 px out, 2 px wide.
+fn ring_of(item: Rect) -> Rect {
+    item.expand(4.0)
+}
+
+/// The rect of the `.picked` badge on `tile`, its white edge included.
+fn badge_of(tile: Rect) -> Rect {
+    let centre = pos2(
+        tile.right() + BADGE_OVERHANG - BADGE / 2.0,
+        tile.top() - BADGE_OVERHANG + BADGE / 2.0,
+    );
+    let side = BADGE + 2.0 * BADGE_EDGE;
+    Rect::from_center_size(centre, vec2(side, side))
+}
+
+/// Every item of the row, shapes first.
+fn row_items_of(rects: &MaskRowRects) -> Vec<Rect> {
+    rects
+        .shapes
+        .iter()
+        .chain(&rects.swatches)
+        .copied()
+        .collect()
+}
+
+#[test]
+fn the_mask_row_lies_inside_the_slot_below_the_label_line() {
+    let (whole, slot, rects) = mask_row_in_the_slot();
+    let label_line = slot.top() + tokens::T4_MEDIUM.line_height;
+    let mut inside: Vec<Rect> = row_items_of(&rects);
+    inside.push(rects.divider);
+    inside.extend(rects.shapes.map(badge_of));
+    for rect in inside {
+        assert!(slot.contains_rect(rect), "{rect:?} not in {slot:?}");
+        assert!(rect.top() >= label_line, "{rect:?} above {label_line}");
+    }
+    // The first item's ring reaches 4 px into the 16 px side margin, as the
+    // first swatch's and the first emoji tile's always have: on the left it
+    // stays inside the controls' own rect.
+    for item in row_items_of(&rects) {
+        let ring = ring_of(item);
+        assert!(ring.top() >= label_line, "{ring:?} above {label_line}");
+        assert!(ring.bottom() <= slot.bottom(), "{ring:?} below {slot:?}");
+        assert!(ring.right() <= slot.right(), "{ring:?} right of {slot:?}");
+        assert!(ring.left() >= whole.left(), "{ring:?} left of {whole:?}");
+    }
+}
+
+#[test]
+fn nothing_in_the_mask_row_overlaps() {
+    let (_, _, rects) = mask_row_in_the_slot();
+    let items = row_items_of(&rects);
+    let rings: Vec<Rect> = items.iter().copied().map(ring_of).collect();
+    for (i, ring) in rings.iter().enumerate() {
+        for (j, other) in rings.iter().enumerate().skip(i + 1) {
+            assert!(
+                !ring.intersects(*other),
+                "rings {i} and {j}: {ring:?} {other:?}"
+            );
+        }
+        assert!(!ring.intersects(rects.divider), "ring {i} on the divider");
+    }
+    // The badge on either shape touches nothing but its own button's ring.
+    for (index, shape) in rects.shapes.iter().enumerate() {
+        let badge = badge_of(*shape);
+        assert!(
+            !badge.intersects(rects.divider),
+            "badge {index} on the divider"
+        );
+        for (other, ring) in rings.iter().enumerate().filter(|(i, _)| *i != index) {
+            assert!(!badge.intersects(*ring), "badge {index} on ring {other}");
+        }
+    }
+}
+
+#[test]
+fn the_swatches_keep_their_size_and_step() {
+    let (_, _, rects) = mask_row_in_the_slot();
+    for rect in rects.swatches.iter().chain(&rects.shapes) {
+        assert_eq!(rect.size(), vec2(size::SWATCH, size::SWATCH), "{rect:?}");
+    }
+    for pair in rects.swatches.windows(2).chain(rects.shapes.windows(2)) {
+        assert_eq!(pair[1].left() - pair[0].left(), 48.0, "{pair:?}");
+        assert_eq!(pair[1].top(), pair[0].top(), "{pair:?}");
+    }
+    assert_eq!(rects.shapes[0].top(), rects.swatches[0].top());
+}
+
+#[test]
+fn every_target_of_the_mask_row_is_at_least_24_square() {
+    let (_, _, rects) = mask_row_in_the_slot();
+    for rect in row_items_of(&rects) {
+        assert!(rect.width() >= 24.0 && rect.height() >= 24.0, "{rect:?}");
+    }
+}
+
+/// The nodes Tab stops at in a pass: the groups and the link.
+fn tab_stops(tree: &Tree) -> usize {
+    tree.nodes
+        .iter()
+        .filter(|node| matches!(node.role(), Role::RadioGroup | Role::Link))
+        .count()
+}
+
+/// The label of the node that has the focus in `tree`.
+fn focused(tree: &Tree) -> Option<&str> {
+    tree.focus.as_ref().and_then(Node::label)
+}
+
+/// `Tab`, one pass each through `pass`, until the focus is on the node
+/// named `target`; the tree of that pass. Panics when the focus has been
+/// through as many stops as the first pass shows without reaching it.
+fn tab_until(mut pass: impl FnMut(Vec<egui::Event>) -> Tree, target: &str) -> Tree {
+    let stops = tab_stops(&pass(Vec::new()));
+    for _ in 0..stops {
+        let tree = pass(crate::window::test_support::key(egui::Key::Tab));
+        if focused(&tree) == Some(target) {
+            return tree;
+        }
+    }
+    panic!("Tab never reached {target:?}");
+}
+
+/// The label of each node Tab gives the focus to, one press per stop the
+/// first pass shows.
+fn tab_order(mut pass: impl FnMut(Vec<egui::Event>) -> Tree) -> Vec<String> {
+    let stops = tab_stops(&pass(Vec::new()));
+    (0..stops)
+        .map(|_| {
+            let tree = pass(crate::window::test_support::key(egui::Key::Tab));
+            focused(&tree).unwrap_or_default().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn the_divider_is_one_pixel_between_the_groups_and_is_no_node() {
+    let (tree, _) = shown(&english(), &UserSettings::default());
+    let weak = LIGHT.stroke_neutral_weak.color32();
+    let mut dividers = Vec::new();
+    each_shape(&tree, &mut |shape| {
+        if let Shape::Rect(rect) = shape
+            && rect.fill == weak
+        {
+            dividers.push(rect.rect);
+        }
+    });
+    let [divider] = dividers[..] else {
+        panic!("{} filled rects of the divider's colour", dividers.len());
+    };
+    assert_eq!(divider.size(), vec2(1.0, size::SWATCH));
+    let shapes = bounds(group_named(&tree, "Mask shape"));
+    let colours = bounds(group_named(&tree, "Mask colour"));
+    assert_eq!(divider.left() - shapes.right(), space::X3);
+    assert_eq!(colours.left() - divider.right(), space::X3);
+    assert_eq!(divider.top(), shapes.top());
+    let controls = [Role::RadioGroup, Role::RadioButton, Role::Link];
+    let on_it = tree
+        .nodes
+        .iter()
+        .filter(|node| controls.contains(&node.role()))
+        .filter(|node| bounds(node).contains(divider.center()))
+        .count();
+    assert_eq!(on_it, 0, "a control lies on the divider");
+}
+
+#[test]
+fn a_shape_press_changes_the_shape_and_nothing_else() {
+    let strings = english();
+    let start = UserSettings {
+        colour: Swatch::Sky,
+        mosaic: MosaicSize::Coarse,
+        emoji: EmojiChoice::Cat,
+        background: BackgroundEffect::Blur,
+        ..user(CoverStyle::Mask)
+    };
+    let second = UserSettings {
+        mask_shape: MaskKind::ThreePanel,
+        ..start
+    };
+    assert_eq!(click_item(&strings, &start, "Second"), Some(second));
+    assert_eq!(click_item(&strings, &second, "First"), Some(start));
+    assert_eq!(click_item(&strings, &start, "First"), None);
+}
+
+#[test]
+fn a_colour_press_changes_the_colour_and_nothing_else() {
+    let strings = english();
+    let start = UserSettings {
+        mask_shape: MaskKind::ThreePanel,
+        ..user(CoverStyle::Mask)
+    };
+    let blue = UserSettings {
+        colour: Swatch::Blue,
+        ..start
+    };
+    assert_eq!(click_item(&strings, &start, "Blue"), Some(blue));
+}
+
+/// The centre of each painted badge (its brand-coloured circle).
+fn badge_centres(tree: &Tree) -> Vec<Pos2> {
+    let brand = LIGHT.bg_brand_solid.color32();
+    circles(tree)
+        .into_iter()
+        .filter(|circle| circle.fill == brand)
+        .map(|circle| circle.center)
+        .collect()
+}
+
+/// Whether `tree` paints a focus ring anywhere.
+fn any_ring(tree: &Tree) -> bool {
+    let ring = LIGHT.stroke_focus_ring.color32();
+    let mut found = false;
+    each_shape(tree, &mut |shape| {
+        if let Shape::Rect(rect) = shape
+            && rect.stroke.color == ring
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+#[test]
+fn the_chosen_shape_carries_the_badge_and_no_ring() {
+    let strings = english();
+    for (kind, chosen, other) in [
+        (MaskKind::Dental, "First", "Second"),
+        (MaskKind::ThreePanel, "Second", "First"),
+    ] {
+        let settings = UserSettings {
+            mask_shape: kind,
+            ..user(CoverStyle::Mask)
+        };
+        let (tree, _) = shown(&strings, &settings);
+        let on_chosen = badge_of(bounds(item(&tree, chosen))).center();
+        assert_eq!(badge_centres(&tree), [on_chosen], "{kind:?}");
+        let on_other = badge_of(bounds(item(&tree, other))).center();
+        assert_ne!(on_other, on_chosen, "{kind:?}");
+        assert!(!any_ring(&tree), "{kind:?}: a ring without keyboard focus");
+    }
+}
+
+/// The texts painted inside `area`, sorted.
+fn texts_in(tree: &Tree, area: Rect) -> Vec<String> {
+    let mut found = Vec::new();
+    each_shape(tree, &mut |shape| {
+        if let Shape::Text(text) = shape
+            && area.contains_rect(painted_rect(text))
+        {
+            found.push(text.galley.job.text.clone());
+        }
+    });
+    found.sort();
+    found
+}
+
+#[test]
+fn the_label_row_names_the_colour_and_no_shape() {
+    let ordinals = ["First", "Second", "첫 번째", "두 번째"];
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let mut seen = Vec::new();
+        for kind in ALL_MASK_SHAPES {
+            let settings = UserSettings {
+                mask_shape: kind,
+                ..user(CoverStyle::Mask)
+            };
+            let (tree, whole) = shown(&strings, &settings);
+            let texts = texts_in(&tree, slot_of(&tree, whole));
+            for ordinal in ordinals {
+                assert!(!texts.iter().any(|text| text == ordinal), "{texts:?}");
+            }
+            seen.push(texts);
+        }
+        let mut expected = vec![
+            strings.label("controls-mask-colour"),
+            strings.label("controls-colour-white"),
+        ];
+        expected.sort();
+        assert_eq!(seen, [expected.clone(), expected], "{locale:?}");
+    }
+}
+
+#[test]
+fn the_two_outlines_differ_and_stay_clear_of_the_badge_corner() {
+    let button = Rect::from_min_size(pos2(100.0, 50.0), vec2(size::SWATCH, size::SWATCH));
+    // The badge's corner of the button's box: x at least 19, y at most 13.
+    let corner = Rect::from_min_max(
+        button.min + vec2(19.0, -100.0),
+        button.min + vec2(100.0, 13.0),
+    );
+    let mut outlines = Vec::new();
+    for kind in ALL_MASK_SHAPES {
+        let shapes = shape_outline(kind, button, Color32::BLACK);
+        assert!(!shapes.is_empty(), "{kind:?}: nothing drawn");
+        for shape in &shapes {
+            let drawn = shape.visual_bounding_rect();
+            assert!(button.contains_rect(drawn), "{kind:?}: {drawn:?}");
+            assert!(!drawn.intersects(corner), "{kind:?}: {drawn:?}");
+        }
+        outlines.push(shapes);
+    }
+    assert_ne!(outlines[0], outlines[1]);
+}
+
+/// The shapes painted inside `area`.
+fn shapes_in(tree: &Tree, area: Rect) -> Vec<Shape> {
+    let mut found = Vec::new();
+    each_shape(tree, &mut |shape| {
+        if area.contains_rect(shape.visual_bounding_rect()) {
+            found.push(shape.clone());
+        }
+    });
+    found
+}
+
+#[test]
+fn each_shape_button_paints_its_own_outline() {
+    let strings = english();
+    let text = LIGHT.fg_neutral.color32();
+    for chosen in ALL_MASK_SHAPES {
+        let settings = UserSettings {
+            mask_shape: chosen,
+            ..user(CoverStyle::Mask)
+        };
+        let (tree, _) = shown(&strings, &settings);
+        for (name, kind) in [
+            ("First", MaskKind::Dental),
+            ("Second", MaskKind::ThreePanel),
+        ] {
+            let button = bounds(item(&tree, name));
+            let expected = shape_outline(kind, button, text);
+            // The badge paints inside the button too; only the shapes equal
+            // to an expected one are counted, and every one must be there.
+            let painted = shapes_in(&tree, button);
+            let found = expected
+                .iter()
+                .filter(|shape| painted.contains(shape))
+                .count();
+            assert_eq!(
+                found,
+                expected.len(),
+                "{chosen:?}: {name} lacks its outline"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_focused_shape_group_rings_the_chosen_button_square() {
+    let ring = LIGHT.stroke_focus_ring.color32();
+    for (kind, chosen) in [
+        (MaskKind::Dental, "First"),
+        (MaskKind::ThreePanel, "Second"),
+    ] {
+        let start = UserSettings {
+            mask_shape: kind,
+            ..user(CoverStyle::Mask)
+        };
+        let strings = english();
+        let ctx = themed();
+        let mut pictures = EmojiPictures::new();
+        let mut pass = |events| draw_with(&ctx, (&strings, &start, true), &mut pictures, events);
+        tab_until(|events| pass(events).0, "Mask shape");
+        let (tree, _, _) = pass(Vec::new());
+        let mut rings = Vec::new();
+        each_shape(&tree, &mut |shape| {
+            if let Shape::Rect(rect) = shape
+                && rect.stroke.color == ring
+            {
+                rings.push((rect.rect, rect.corner_radius));
+            }
+        });
+        // `focus_ring` expands the item by its 2 px ring and rounds the
+        // corners by the item's radius plus the ring: 0 + 2 for a square.
+        let button = bounds(item(&tree, chosen));
+        assert_eq!(
+            rings,
+            [(button.expand(2.0), CornerRadius::same(2))],
+            "{kind:?}"
+        );
+    }
+}
+
+/// Whether `tree` holds the shape group or a shape button.
+fn has_shape_buttons(tree: &Tree) -> bool {
+    tree.nodes
+        .iter()
+        .any(|node| matches!(node.label(), Some("Mask shape" | "First" | "Second")))
+}
+
+#[test]
+fn the_shape_buttons_exist_only_under_the_mask_style() {
+    let strings = english();
+    let (tree, _) = shown(&strings, &user(CoverStyle::Mask));
+    assert!(has_shape_buttons(&tree), "none under the mask style");
+    for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
+        let (tree, _) = shown(&strings, &user(style));
+        assert!(!has_shape_buttons(&tree), "{style:?}");
+    }
+    let (tree, _) = shown_covering(&strings, &user(CoverStyle::Mask), Covering::Off);
+    assert!(!has_shape_buttons(&tree), "with covering off");
+}
+
+#[test]
+fn the_mask_style_has_four_groups_in_tab_order() {
+    let strings = english();
+    let order = ["Cover style", "Mask shape", "Mask colour", "Background"];
+    let (tree, _) = shown(&strings, &UserSettings::default());
+    let labels: Vec<_> = groups(&tree).into_iter().filter_map(Node::label).collect();
+    assert_eq!(labels, order);
+    let user = UserSettings::default();
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let shown = (&strings, &user, true);
+    let tabbed = tab_order(|events| draw_with(&ctx, shown, &mut pictures, events).0);
+    assert_eq!(tabbed, order);
+    // Under 이미지 the link comes between the colours and 배경.
+    let linked = with_background(BackgroundEffect::Picture);
+    let ctx = themed();
+    let shown = (&strings, &linked, true);
+    let tabbed = tab_order(|events| draw_link(&ctx, shown, &mut pictures, events).0);
+    let link = strings.label(BACKGROUND_CHANGE_ID);
+    let expected = [order[0], order[1], order[2], link.as_str(), order[3]];
+    assert_eq!(tabbed, expected);
+}
+
+#[test]
+fn arrows_stay_inside_the_shape_group_and_do_not_wrap() {
+    use crate::window::test_support::key;
+    use egui::Key;
+    for (kind, arrow, moved) in [
+        (
+            MaskKind::Dental,
+            Key::ArrowRight,
+            Some(MaskKind::ThreePanel),
+        ),
+        (MaskKind::ThreePanel, Key::ArrowLeft, Some(MaskKind::Dental)),
+        (MaskKind::ThreePanel, Key::ArrowRight, None),
+        (MaskKind::Dental, Key::ArrowLeft, None),
+    ] {
+        let start = UserSettings {
+            mask_shape: kind,
+            colour: Swatch::Pink,
+            ..user(CoverStyle::Mask)
+        };
+        let strings = english();
+        let ctx = themed();
+        let mut pictures = EmojiPictures::new();
+        let mut pass = |events| draw_with(&ctx, (&strings, &start, true), &mut pictures, events);
+        tab_until(|events| pass(events).0, "Mask shape");
+        let (tree, chosen, _) = pass(key(arrow));
+        let expected = moved.map(|mask_shape| UserSettings {
+            mask_shape,
+            ..start
+        });
+        assert_eq!(chosen, expected, "{kind:?} {arrow:?}");
+        assert_eq!(focused(&tree), Some("Mask shape"), "{kind:?} {arrow:?}");
+    }
+}
+
+#[test]
+fn the_shape_group_is_a_named_radio_group_with_ordinal_items() {
+    for (locale, name, items) in [
+        (Locale::En, "Mask shape", ["First", "Second"]),
+        (Locale::Ko, "마스크 모양", ["첫 번째", "두 번째"]),
+    ] {
+        let (tree, _) = shown(&Strings::new(locale), &user(CoverStyle::Mask));
+        let group = group_named(&tree, name);
+        assert_eq!(group.role(), Role::RadioGroup, "{locale:?}");
+        let found: Vec<_> = children(&tree, group)
+            .into_iter()
+            .map(|node| node.label().unwrap_or_default())
+            .collect();
+        assert_eq!(found, items, "{locale:?}");
+        assert_eq!(toggled(&tree, group), [items[0]], "{locale:?}");
+    }
+}
+
+#[test]
+fn the_colour_group_keeps_its_label_as_its_name() {
+    for (locale, name) in [(Locale::En, "Mask colour"), (Locale::Ko, "마스크 색")] {
+        let strings = Strings::new(locale);
+        let (tree, _) = shown(&strings, &user(CoverStyle::Mask));
+        let found: Vec<_> = children(&tree, group_named(&tree, name))
+            .into_iter()
+            .map(|node| node.label().unwrap_or_default().to_owned())
+            .collect();
+        let expected = SWATCH_IDS.map(|id| strings.label(id));
+        assert_eq!(found, expected, "{locale:?}");
+    }
 }
 
 #[test]

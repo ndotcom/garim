@@ -1337,14 +1337,15 @@ mod tests {
         }
     }
 
-    /// The emoji's and the picker's Korean and every English string are
-    /// drafts.
+    /// The emoji's, the picker's and the mask shapes' Korean and every
+    /// English string are drafts.
     #[test]
     fn the_controls_drafts_are_marked() {
         for id in CONTROLS_IDS {
             assert!(marked_draft(EN_CONTROLS, id), "en {id}");
             let draft_in_korean = id.starts_with("controls-emoji-")
                 || id.starts_with("picker-")
+                || id.starts_with("controls-mask-shape")
                 || [
                     "controls-background-change",
                     "controls-style-off",
