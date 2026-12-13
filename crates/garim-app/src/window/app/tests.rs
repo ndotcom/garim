@@ -3002,13 +3002,13 @@ fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing()
 /// been composed ([`startup_settled`]), and that no frame it delivers is
 /// skipped uncounted. Under the rig's limits (`ReadingSource::start_loop`)
 /// the only frames composed are then those delivered here, so each wait is
-/// met by its own frame. A frame planned with covering off and taken after the loop has
-/// read covering on is skipped without being counted as composed: so the
-/// covering a frame is planned under must not change while it is in
-/// flight, which the callers make sure of by waiting for a keeper turn
-/// after each press of the control. A caller may then change a setting
-/// knowing that every frame it delivered was planned before the change; a
-/// frame still in flight could be planned under the new one.
+/// met by its own frame. A frame planned with covering off and taken after
+/// the loop has read covering on is skipped without being counted as
+/// composed: so the covering a frame is planned under must not change
+/// while it is in flight, which the callers make sure of by waiting for a
+/// keeper turn after each press of the control. A caller may then change a
+/// setting knowing that every frame it delivered was planned before the
+/// change; a frame still in flight could be planned under the new one.
 fn deliver_and_pass_until(run: &mut Reading, from: u64, texts: &[String]) -> u64 {
     for step in 0..40 {
         let millis = from + step * 300;
@@ -3073,6 +3073,10 @@ fn pressing_off_with_a_reader_turns_the_main_row_yellow() {
     // The badge and the strip of `Row::NotCoveringSent`, and no other row's:
     // shown only once a frame planned with covering off was published.
     let texts = not_covering_sent_texts(&run.app);
+    // The row follows what was published, not the switch: nothing is in
+    // flight and the last frame published is still the covered one.
+    let shown = pass_of(&run.ctx, &mut run.app).texts();
+    assert!(!texts.iter().any(|text| shown.contains(text)), "{shown:?}");
     deliver_and_pass_until(&mut run, next, &texts);
     let shown = pass_of(&run.ctx, &mut run.app).texts();
     assert!(!shown.contains(&covered[0]), "{shown:?}");
