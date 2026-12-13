@@ -113,7 +113,7 @@ of `raster` with `raster_r` (as `zbuffer` and `radius_map`), `ellipse_se`
 (as `blur_axis`), `bilinear` and `cyl_sample` (as `StandIn.skin_radius`),
 `to_cyl`, `from_cyl` and `skin_radius` (as `closed_skin`). They were copied
 from `maskgen.py` as of commit `518d1c54eec92c06d5619ee884068a1552fd0283`
-(the file as commit `7680791` added it, `MASKGEN_PY_SHA256`
+(the file as commit `7680791a4809eab2fcdb49c16e7d1c4ac09c8686` added it, `MASKGEN_PY_SHA256`
 `cd73938704dc92f841144171548e2b86f92e2f27c3d9e96f5593ccd8d443dcfe`).
 
 The ear cords (the generator's section 9) are made as `maskgen.py` makes
@@ -122,7 +122,7 @@ the dental mask's: the arithmetic of its `cord` (with its inner `push`),
 builds for it (720 samples over -12..12 cm; 60 grassfire passes falling
 back 0.6 cm per cm; a blur of 3 samples), and `bilinear` is copied as
 `cord`, `_push_out`, `CordFace` and `bilinear`, from `maskgen.py` at
-commit `7680791` (the same `MASKGEN_PY_SHA256` as above); its
+commit `7680791a4809eab2fcdb49c16e7d1c4ac09c8686` (the same `MASKGEN_PY_SHA256` as above); its
 `smoothstep(0.0, 0.2, t)` is the generator's `smooth01(t / 0.2)`, the same
 expression. The constants `CORD_R`, `CORD_SAG`, `CORD_LIFT`, `CORD_N`,
 `TAB_FROM`, `TAB_IN`, `ANCHOR_OFF`, `SKULL`, `JAW`, `OVAL_IDS`,
@@ -148,7 +148,8 @@ instead or as well (two little-endian u32 counts, then positions, normals
 and tangents as f32, then triangles as u16).
 
 Recorded run (2026-12-13, with the cords): Python 3.12.13, numpy 2.5.5,
-macOS (Darwin 25.6.0, arm64), Apple M1.
+macOS (Darwin 25.6.0, arm64), Apple M1; one `--rs` run took 6.7 s (with
+other processes running; 1-minute load about 5).
 
 - **Two runs, identical bytes.** Two runs with `--out` and `--rs` into a
   scratch directory; both outputs compared equal with `cmp`, and the

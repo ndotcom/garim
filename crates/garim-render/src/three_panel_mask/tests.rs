@@ -207,19 +207,14 @@ fn there_are_four_cords_of_48_points() {
     assert!(CORDS.iter().flatten().flatten().all(|v| v.is_finite()));
 }
 
-/// Cords 2 and 3 (the -x side) are cords 0 and 1 mirrored in x, within
-/// 0.02 cm: a guard beside the measured 0.01 cm (the -x tabs are mirrored
-/// exactly; the wrapping is computed for each side on its own).
+/// Cords 2 and 3 (the -x side) are cords 0 and 1 mirrored in x, exactly:
+/// the committed table's largest deviation is 0 (measured; the generator
+/// builds each side from mirrored tabs and anchors).
 #[test]
 fn the_cords_are_mirrored() {
     for (plus, minus) in [(0, 2), (1, 3)] {
         for (p, m) in CORDS[plus].iter().zip(&CORDS[minus]) {
-            let mirrored = [-m[0], m[1], m[2]];
-            let d = sub(*p, mirrored);
-            assert!(
-                dot(d, d).sqrt() <= 0.02,
-                "cord {minus}: {m:?} against {p:?}"
-            );
+            assert_eq!(*p, [-m[0], m[1], m[2]], "cord {minus}");
         }
     }
 }
@@ -305,16 +300,17 @@ fn behind_the_middle_panel(p: [f32; 3]) -> f32 {
 }
 
 /// Each cord's first point lies behind the middle panel's cloth by at
-/// least 0.2 cm. Measured: lower cords 0.258 cm, upper cords 0.247 cm
-/// (the generator's `TAB_BEHIND`, 0.25, along the panel's normal); the
-/// bound is a guard beside those values and stays above the drawing's
-/// 0.12 cm mask margin (`CORD_EPS_MASK`), within which a cord shows as a
-/// dot on the panel.
+/// least 0.2 cm and at most 0.3 cm. Measured: lower cords 0.258 cm, upper
+/// cords 0.247 cm (the generator's `TAB_BEHIND`, 0.25, along the panel's
+/// normal); both bounds are guards beside those values. The lower one
+/// stays above the drawing's 0.12 cm mask margin (`CORD_EPS_MASK`), within
+/// which a cord shows as a dot on the panel; the upper one keeps the tab
+/// from drifting off the cloth.
 #[test]
 fn each_cord_starts_behind_the_middle_panel() {
     for (k, cord) in CORDS.iter().enumerate() {
         let behind = behind_the_middle_panel(cord[0]);
-        assert!(behind >= 0.2, "cord {k}: {behind}");
+        assert!((0.2..=0.3).contains(&behind), "cord {k}: {behind}");
     }
 }
 
@@ -353,7 +349,9 @@ fn segment_meets(p: [f32; 3], q: [f32; 3], t: [[f32; 3]; 3]) -> bool {
 }
 
 /// No segment of any cord crosses a triangle of the mask (4 x 47 x 1,252
-/// tests in the canonical frame).
+/// tests in the canonical frame). A segment lying in a triangle's plane is
+/// treated as parallel and not reported; the pixel tests in `mask_draw`
+/// see what such a case would draw.
 #[test]
 fn no_cord_segment_crosses_the_mask() {
     for (k, cord) in CORDS.iter().enumerate() {

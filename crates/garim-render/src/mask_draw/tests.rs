@@ -1931,7 +1931,8 @@ fn the_fold_opens_at_one_known_pose() {
 /// Draws the shipped three-panel shape and the same mesh without cords
 /// (`three_panel_without_cords`) in White on black (far from the cord's
 /// light grey, White times `CORD_LEVEL`) at each of `poses`, 1280x720, and
-/// asserts that every pixel the mask's raster covers, fully or partly, is the
+/// asserts that the two shapes' full-frame rasters are equal, that every
+/// pixel the mask's raster covers, fully or partly, is the
 /// same in both pictures (a cord behind any fragment of the mask is hidden,
 /// its outline included), and that outside the raster at least
 /// `at_least[k]` pixels differ, so that the test cannot pass with no cord
@@ -1957,6 +1958,12 @@ fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> 
         )
         .unwrap();
         let coverage = raster_coverage(&bare_prepared);
+        // The cords add no raster coverage, so every pixel that differs
+        // outside it below is a cord's.
+        assert!(
+            raster_coverage(&prepared) == coverage,
+            "pose {k}: the cords changed the raster"
+        );
         let (a, b) = (bytes(&mut with), bytes(&mut without));
         let mut cord_pixels = 0;
         for (i, c) in coverage.iter().enumerate() {
