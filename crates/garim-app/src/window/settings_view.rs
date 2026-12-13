@@ -386,9 +386,10 @@ pub(crate) fn settings_view(
 }
 
 /// The rows, top to bottom: 카메라 and its note while it applies (when
-/// the group is shown), 영상에서 얼굴을 못 찾을 때 and its notes (one more
-/// while covering is off: the rows stay editable, the choice is kept and
-/// used once covering is on, and Settings disables no row),
+/// the group is shown), 영상에서 얼굴을 못 찾을 때 and its notes (while
+/// covering is off the brief-loss note gives way to one saying the setting
+/// is not used then: the rows stay editable, the choice is kept and used
+/// once covering is on, and Settings disables no row),
 /// 가리는 범위, 언어 and its note while it applies, 자동 업데이트 where the
 /// system offers it, 가림 정보. The camera
 /// comes first because every other setting acts on its picture, as OBS's
@@ -412,10 +413,13 @@ fn list(
     }
     let mut next = *user;
     face_lost_rows(ui, strings, (user, &fill), &mut next, &mut out);
-    if covering != Covering::On {
+    // "A brief loss keeps the face covered" is untrue while covering is
+    // off, so the off note stands in its place.
+    if covering == Covering::On {
+        note(ui, &strings.label(FACE_LOST_NOTE_ID));
+    } else {
         note(ui, &strings.label(FACE_LOST_OFF_NOTE_ID));
     }
-    note(ui, &strings.label(FACE_LOST_NOTE_ID));
     // Shown whatever the style: the sentence names the style it is about.
     note(ui, &strings.label(MASK_NOTE_ID));
     let margin = Id::unique("garim-settings-margin");

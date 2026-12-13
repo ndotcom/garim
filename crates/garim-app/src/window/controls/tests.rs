@@ -289,10 +289,63 @@ fn a_style_segment_pressed_while_off_sets_covering_on() {
     assert_eq!(own.chosen, None);
 }
 
+/// A press of the segment already chosen is no press: nothing is chosen
+/// and covering does not change.
 #[test]
 fn the_current_style_pressed_while_on_gives_no_covering_change() {
     let output = click_covering(&english(), &user(CoverStyle::Mask), Covering::On, "Mask");
     assert_eq!(output, ControlsOutput::default());
+}
+
+#[test]
+fn another_style_pressed_while_on_gives_no_covering_change() {
+    let start = user(CoverStyle::Mask);
+    let output = click_covering(&english(), &start, Covering::On, "Mosaic");
+    let mosaic = UserSettings {
+        style: CoverStyle::Mosaic,
+        ..start
+    };
+    assert_eq!(output.chosen, Some(mosaic));
+    assert_eq!(output.covering, None);
+}
+
+/// Passes of the controls showing `start`, covering following each change
+/// the passes report, one pass per entry of `script`; every output, and
+/// the tree of the last pass.
+fn keyboard_passes(
+    start: &UserSettings,
+    mut covering: Covering,
+    script: Vec<Vec<egui::Event>>,
+) -> (Vec<ControlsOutput>, Tree) {
+    let strings = english();
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let mut outputs = Vec::new();
+    let mut last = None;
+    for events in script {
+        let shown = (&strings, start, covering);
+        let (tree, output, _) = draw_covering(&ctx, shown, true, &mut pictures, events);
+        covering = output.covering.unwrap_or(covering);
+        outputs.push(output);
+        last = Some(tree);
+    }
+    (outputs, last.expect("a pass"))
+}
+
+#[test]
+fn arrow_left_from_off_chooses_the_emoji_style_and_covers() {
+    use crate::window::test_support::key;
+    use egui::Key;
+    let start = user(CoverStyle::Mask);
+    let script = vec![Vec::new(), key(Key::Tab), key(Key::ArrowLeft)];
+    let (outputs, _) = keyboard_passes(&start, Covering::Off, script);
+    let pressed = outputs.last().expect("the arrow's pass");
+    assert_eq!(pressed.covering, Some(Covering::On));
+    let emoji = UserSettings {
+        style: CoverStyle::Emoji,
+        ..start
+    };
+    assert_eq!(pressed.chosen, Some(emoji));
 }
 
 #[test]
@@ -348,18 +401,14 @@ fn the_middle_slot_says_faces_are_not_covered_and_keeps_its_height() {
 fn the_fourth_segment_is_reached_and_chosen_by_the_keyboard() {
     use crate::window::test_support::key;
     use egui::Key;
-    let strings = english();
     let start = user(CoverStyle::Emoji);
-    let ctx = themed();
-    let mut pictures = EmojiPictures::new();
-    let mut covering = None;
-    for events in [Vec::new(), key(Key::Tab), key(Key::ArrowRight)] {
-        let shown = (&strings, &start, Covering::On);
-        let (_, output, _) = draw_covering(&ctx, shown, true, &mut pictures, events);
-        covering = covering.or(output.covering);
-        assert_eq!(output.chosen, None);
-    }
-    assert_eq!(covering, Some(Covering::Off));
+    let script = vec![Vec::new(), key(Key::Tab), key(Key::ArrowRight), Vec::new()];
+    let (outputs, tree) = keyboard_passes(&start, Covering::On, script);
+    let covering: Vec<_> = outputs.iter().map(|output| output.covering).collect();
+    assert_eq!(covering, [None, None, Some(Covering::Off), None]);
+    assert!(outputs.iter().all(|output| output.chosen.is_none()));
+    // The pass after the key shows 비활성 selected to a screen reader.
+    assert_eq!(toggled(&tree, groups(&tree)[0]), ["Off"]);
 }
 
 /// The swatch row, labelled 마스크 색, shows under 마스크 and under no other

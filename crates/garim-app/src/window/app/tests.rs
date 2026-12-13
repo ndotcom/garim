@@ -2985,6 +2985,90 @@ fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing()
     assert!(told.borrow().is_empty(), "{:?}", told.borrow());
 }
 
+/// Delivers a frame and runs a pass, from `from` ms on, 300 ms apart,
+/// until the pass shows every text of `texts`; the time to deliver the
+/// next frame at. Panics after 40 tries.
+fn deliver_and_pass_until(run: &mut Reading, from: u64, texts: &[String]) -> u64 {
+    for step in 0..40 {
+        let millis = from + step * 300;
+        run.deliver(millis);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        let shown = tree.texts();
+        if texts.iter().all(|text| shown.contains(text)) {
+            return millis + 300;
+        }
+    }
+    panic!("the window never showed {texts:?}");
+}
+
+/// A shown app whose loop finds one face and has a reader, covering by
+/// mosaic (a style that asks for no landmarks).
+fn reading_one_face() -> Reading {
+    reading_stored(styled(CoverStyle::Mosaic), false)
+}
+
+/// The badge and the strip of the not-covering row sent to a reader.
+fn not_covering_sent_texts(app: &App) -> [String; 2] {
+    [
+        app.strings.label("state-badge-not-covering"),
+        app.strings.label("state-strip-not-covering-sent"),
+    ]
+}
+
+#[test]
+fn pressing_off_with_a_reader_turns_the_main_row_yellow() {
+    let mut run = reading_one_face();
+    let covered = [run.app.strings.label("state-badge-face-covered")];
+    let next = deliver_and_pass_until(&mut run, 0, &covered);
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, "Off");
+    let not_covering = Some(PolicyOutput::NotCovering);
+    let next = deliver_until(&run, next, |published| published == not_covering);
+    // The badge and the strip of `Row::NotCoveringSent`, and no other row's.
+    let texts = not_covering_sent_texts(&run.app);
+    deliver_and_pass_until(&mut run, next, &texts);
+    let shown = pass_of(&ctx, &mut run.app).texts();
+    assert!(!shown.contains(&covered[0]), "{shown:?}");
+}
+
+#[test]
+fn switching_back_on_in_the_window_stays_yellow_until_a_covered_frame_is_published() {
+    let mut run = reading_one_face();
+    let covered = [run.app.strings.label("state-badge-face-covered")];
+    let next = deliver_and_pass_until(&mut run, 0, &covered);
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, "Off");
+    let not_covering = Some(PolicyOutput::NotCovering);
+    let next = deliver_until(&run, next, |published| published == not_covering);
+    let texts = not_covering_sent_texts(&run.app);
+    let next = deliver_and_pass_until(&mut run, next, &texts);
+    press_segment(&ctx, &mut run.app, "Mosaic");
+    assert_eq!(run.app.covering, Covering::On);
+    // One pass with no frame delivered: nothing covered is published yet.
+    let tree = pass_of(&ctx, &mut run.app);
+    let shown = tree.texts();
+    assert!(texts.iter().all(|text| shown.contains(text)), "{shown:?}");
+    deliver_and_pass_until(&mut run, next, &covered);
+    let shown = pass_of(&ctx, &mut run.app).texts();
+    assert!(!texts.iter().any(|text| shown.contains(text)), "{shown:?}");
+}
+
+#[test]
+fn the_settings_screen_shows_the_off_note_after_off_is_pressed() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    let note = app.strings.label("settings-face-lost-off-note");
+    press_segment(&ctx, &mut app, "Off");
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.texts().contains(&note), "no note while off");
+    app.set_screen(&ctx, Screen::Main);
+    press_segment(&ctx, &mut app, "Emoji");
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!tree.texts().contains(&note), "the note stayed");
+}
+
 /// The keys of the TOML file at `path`.
 fn keys_of(path: &Path) -> std::collections::BTreeSet<String> {
     let text = fs::read_to_string(path).expect("the file");

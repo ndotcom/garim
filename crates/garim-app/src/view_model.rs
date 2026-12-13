@@ -1543,7 +1543,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
 
 /// The action `row` offers under `facts`. [`Action::TryAgain`] after a
 /// failed start (or a loop that ended by itself) with no live loop, on the
-/// five rows that say so; a stopping or silent loop is excluded by that
+/// six rows that say so; a stopping or silent loop is excluded by that
 /// condition, since it has no failed start. It is also on a live loop's
 /// camera row when that loop can reopen its camera ([`Facts::can_reopen`]);
 /// a loop that cannot has no button there, since a press would do nothing.
@@ -1565,6 +1565,7 @@ fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
         | Row::CoverNotStarted
         | Row::Stopped
         | Row::BareFaceLastSent
+        | Row::NotCoveringLastSent
             if failed_with_no_loop =>
         {
             Some(Action::TryAgain)
@@ -4463,7 +4464,7 @@ mod tests {
 
     /// The action the design gives `row` under `input`, written out again:
     /// the permission row's and the normal camera's own, and 다시 시도 on
-    /// the five rows of a failed start with no live loop, and on a live
+    /// the six rows of a failed start with no live loop, and on a live
     /// loop's camera row when the loop can reopen its camera.
     fn expected_action(row: Row, input: &Facts) -> Option<Action> {
         let failed_with_no_loop = input.start_failed && input.liveness != Liveness::Live;
@@ -4476,6 +4477,7 @@ mod tests {
             | Row::CoverNotStarted
             | Row::Stopped
             | Row::BareFaceLastSent
+            | Row::NotCoveringLastSent
                 if failed_with_no_loop =>
             {
                 Some(Action::TryAgain)
@@ -5106,16 +5108,17 @@ mod tests {
     /// The rows 다시 시도 may be offered on after a failed start; the
     /// camera-format row is not one (retrying fails the same way). A live
     /// loop's camera row has its own rule, which needs `can_reopen`.
-    const TRY_AGAIN_ROWS: [Row; 5] = [
+    const TRY_AGAIN_ROWS: [Row; 6] = [
         Row::CameraCannotOpen,
         Row::NoCamera,
         Row::CoverNotStarted,
         Row::Stopped,
         Row::BareFaceLastSent,
+        Row::NotCoveringLastSent,
     ];
 
     #[test]
-    fn try_again_is_offered_exactly_on_a_failed_start_of_the_five_rows() {
+    fn try_again_is_offered_exactly_on_a_failed_start_of_the_six_rows() {
         for row in ROWS {
             for start_failed in [false, true] {
                 for liveness in LIVENESS {
@@ -5303,6 +5306,27 @@ mod tests {
                 shown.bare_output_warning(),
                 Some(&Message::plain("state-strip-as-is-last-sent"))
             );
+        }
+    }
+
+    /// The not-covering last-sent row outranks the rows that offer 다시 시도,
+    /// so after a failed start it offers the button itself, beside its
+    /// warning, which cannot be closed.
+    #[test]
+    fn a_failed_start_under_a_last_sent_not_covering_frame_keeps_the_warning_and_try_again() {
+        for failure in FAILURES {
+            let input = Facts {
+                published: Some(NOT_COVERING),
+                ..failed_start(failure)
+            };
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::NotCoveringLastSent, "{failure:?}");
+            assert_eq!(
+                shown.bare_output_warning(),
+                Some(&Message::plain("state-strip-as-is-last-sent"))
+            );
+            assert_eq!(shown.action, Some(Action::TryAgain), "{failure:?}");
+            assert!(!strip_can_close(shown.row));
         }
     }
 

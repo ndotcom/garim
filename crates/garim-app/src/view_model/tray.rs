@@ -790,6 +790,20 @@ mod tests {
     /// varied too, and the background note (none, or one per fault). The
     /// transport's failed start doubles the count.
     fn every_input() -> impl Iterator<Item = (Facts, bool)> {
+        inputs_published(&PUBLISHED)
+    }
+
+    /// Every value `every_input` gives the last published frame's policy.
+    const PUBLISHED: [Option<PolicyOutput>; 4] = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
+
+    /// How many inputs `inputs_published` gives for one published value:
+    /// `every_input` gives four times as many.
+    const INPUTS_PER_PUBLISHED: usize = 3 * 10 * 10 * 3 * 6 * 3 * 512 * 3;
+
+    /// The part of `every_input` whose published policy is one of
+    /// `published`: the same inputs, so the parts of a split sweep cover
+    /// exactly the whole.
+    fn inputs_published(published: &[Option<PolicyOutput>]) -> impl Iterator<Item = (Facts, bool)> {
         let pictures = [
             None,
             COVERED,
@@ -802,7 +816,6 @@ mod tests {
             Some(PolicyOutput::NoPerson),
             Some(PolicyOutput::Neutral),
         ];
-        let published = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -829,13 +842,14 @@ mod tests {
             * 3
             * 2_usize.pow(9)
             * notes.len();
+        assert_eq!(count, published.len() * INPUTS_PER_PUBLISHED);
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let facts = Facts {
                 liveness: pick(&LIVENESS, &mut i),
                 picture: pick(&pictures, &mut i),
                 composed: pick(&pictures, &mut i),
-                published: pick(&published, &mut i),
+                published: pick(published, &mut i),
                 readers: pick(&READERS, &mut i),
                 reader_lately: pick(&[false, true], &mut i),
                 session: pick(&sessions, &mut i),
@@ -1224,54 +1238,110 @@ mod tests {
         }
     }
 
-    /// The inputs of every input whose row is one of `rows`, with the
-    /// window's view and the tray's.
-    fn inputs_on(rows: [Row; 3]) -> impl Iterator<Item = (Facts, StateView, TrayView)> {
-        every_input().filter_map(move |(input, wanted)| {
+    /// The bare-face and the not-covering rows: a face may be seen
+    /// uncovered.
+    fn uncovered_row(row: Row) -> bool {
+        BARE_ROWS.contains(&row) || NOT_COVERING_ROWS.contains(&row)
+    }
+
+    /// The uncovered rows the part of `every_input` whose published policy
+    /// is `published` reaches: both shown-here rows in every part (a
+    /// picture as is or not covering that nobody reads), and the sent and
+    /// last-sent rows of the published policy.
+    fn uncovered_rows_reached(published: Option<PolicyOutput>) -> Vec<Row> {
+        let mut rows = vec![Row::BareFaceShownHere, Row::NotCoveringShownHere];
+        match published {
+            Some(AS_IS) => rows.extend([Row::BareFaceSent, Row::BareFaceLastSent]),
+            Some(NOT_COVERING) => {
+                rows.extend([Row::NotCoveringSent, Row::NotCoveringLastSent]);
+            }
+            _ => {}
+        }
+        rows.sort_by_key(|row| index(*row));
+        rows
+    }
+
+    /// Walks the part of `every_input` whose published policy is
+    /// `published`, calling `check` with each input on an uncovered row,
+    /// its window view and its tray; asserts that the whole part was walked
+    /// and that exactly the rows [`uncovered_rows_reached`] names were met.
+    fn walk_uncovered(
+        published: Option<PolicyOutput>,
+        mut check: impl FnMut(&Facts, &StateView, &TrayView),
+    ) {
+        let (mut walked, mut seen) = (0_usize, Vec::new());
+        for (input, wanted) in inputs_published(&[published]) {
+            walked += 1;
             let view = window_view(&input, false);
-            rows.contains(&view.row).then(|| {
-                let shown = tray_view(&input, wanted, None);
-                (input, view, shown)
-            })
-        })
-    }
-
-    #[test]
-    fn a_bare_face_row_never_has_a_mask_glyph() {
-        assert_never_a_mask_glyph(BARE_ROWS);
-    }
-
-    #[test]
-    fn a_not_covering_row_never_has_a_mask_glyph() {
-        assert_never_a_mask_glyph(NOT_COVERING_ROWS);
-    }
-
-    /// Every input on `rows` gives the camera glyph, and the sweep reaches
-    /// each of the rows.
-    fn assert_never_a_mask_glyph(rows: [Row; 3]) {
-        let mut seen = [false; 3];
-        for (input, view, shown) in inputs_on(rows) {
-            assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
-            if let Some(position) = rows.iter().position(|row| *row == view.row) {
-                seen[position] = true;
+            if !uncovered_row(view.row) {
+                continue;
+            }
+            check(&input, &view, &tray_view(&input, wanted, None));
+            if !seen.contains(&view.row) {
+                seen.push(view.row);
             }
         }
-        assert_eq!(seen, [true; 3]);
+        assert_eq!(walked, INPUTS_PER_PUBLISHED, "{published:?}");
+        seen.sort_by_key(|row| index(*row));
+        assert_eq!(seen, uncovered_rows_reached(published), "{published:?}");
+    }
+
+    // A bare-face or not-covering row never has a mask glyph. One sweep for
+    // both kinds of row, split by the published policy.
+
+    #[test]
+    fn no_uncovered_row_has_a_mask_glyph_published_none() {
+        assert_never_a_mask_glyph(PUBLISHED[0]);
     }
 
     #[test]
-    fn a_bare_face_row_never_reads_covered_or_resting() {
-        assert_never_covered_or_resting(BARE_ROWS);
+    fn no_uncovered_row_has_a_mask_glyph_published_covered() {
+        assert_never_a_mask_glyph(PUBLISHED[1]);
     }
 
     #[test]
-    fn a_not_covering_row_never_reads_covered_or_resting() {
-        assert_never_covered_or_resting(NOT_COVERING_ROWS);
+    fn no_uncovered_row_has_a_mask_glyph_published_as_is() {
+        assert_never_a_mask_glyph(PUBLISHED[2]);
     }
 
-    /// Every input on `rows` says the window's warning in the tray, never a
-    /// covered, resting or face-lost sentence.
-    fn assert_never_covered_or_resting(rows: [Row; 3]) {
+    #[test]
+    fn no_uncovered_row_has_a_mask_glyph_published_not_covering() {
+        assert_never_a_mask_glyph(PUBLISHED[3]);
+    }
+
+    /// Every input of its part on an uncovered row gives the camera glyph.
+    fn assert_never_a_mask_glyph(published: Option<PolicyOutput>) {
+        walk_uncovered(published, |input, _, shown| {
+            assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
+        });
+    }
+
+    // A bare-face or not-covering row never reads covered or resting in the
+    // tray. One sweep for both kinds of row, split by the published policy.
+
+    #[test]
+    fn no_uncovered_row_reads_covered_or_resting_published_none() {
+        assert_never_covered_or_resting(PUBLISHED[0]);
+    }
+
+    #[test]
+    fn no_uncovered_row_reads_covered_or_resting_published_covered() {
+        assert_never_covered_or_resting(PUBLISHED[1]);
+    }
+
+    #[test]
+    fn no_uncovered_row_reads_covered_or_resting_published_as_is() {
+        assert_never_covered_or_resting(PUBLISHED[2]);
+    }
+
+    #[test]
+    fn no_uncovered_row_reads_covered_or_resting_published_not_covering() {
+        assert_never_covered_or_resting(PUBLISHED[3]);
+    }
+
+    /// Every input of its part on an uncovered row says the window's
+    /// warning in the tray, never a covered, resting or face-lost sentence.
+    fn assert_never_covered_or_resting(published: Option<PolicyOutput>) {
         let forbidden = [
             "state-badge-face-covered",
             "state-badge-face-covered-with-app",
@@ -1279,12 +1349,12 @@ mod tests {
             "state-badge-looking-for-face",
             "state-badge-looking-for-face-with-app",
         ];
-        for (input, view, shown) in inputs_on(rows) {
+        walk_uncovered(published, |input, view, shown| {
             let warning = view.bare_output_warning();
             assert!(warning.is_some(), "{input:?}");
             assert_eq!(Some(&shown.sentence), warning, "{input:?}");
             assert!(!forbidden.contains(&shown.sentence.id()), "{input:?}");
-        }
+        });
     }
 
     #[test]
@@ -1832,11 +1902,39 @@ mod tests {
     /// pins; and a background note on one of its three rows once the first
     /// four rules of [`tray_view`] have passed it by (no bare face, no
     /// normal camera, no setup step in this sweep, not resting), which says
-    /// the note with the dot for a fault that cannot run.
+    /// the note with the dot for a fault that cannot run. Split in four by
+    /// the published policy, each part over its whole slice of
+    /// `every_input`, so no part runs near the runner's time limit.
     #[test]
-    fn the_tray_equals_the_old_tray_for_every_input_but_the_as_is_composed_class() {
-        let (mut compared, mut exempt, mut noted) = (0_u64, 0_u64, 0_u64);
-        for (input, wanted) in every_input() {
+    fn the_tray_equals_the_old_tray_but_the_as_is_composed_class_published_none() {
+        assert_tray_equals_the_old_tray(PUBLISHED[0]);
+    }
+
+    #[test]
+    fn the_tray_equals_the_old_tray_but_the_as_is_composed_class_published_covered() {
+        assert_tray_equals_the_old_tray(PUBLISHED[1]);
+    }
+
+    #[test]
+    fn the_tray_equals_the_old_tray_but_the_as_is_composed_class_published_as_is() {
+        assert_tray_equals_the_old_tray(PUBLISHED[2]);
+    }
+
+    #[test]
+    fn the_tray_equals_the_old_tray_but_the_as_is_composed_class_published_not_covering() {
+        assert_tray_equals_the_old_tray(PUBLISHED[3]);
+    }
+
+    /// The four parts above cover `every_input` exactly: one part per
+    /// published value, each asserting its own count.
+    const _: () =
+        assert!(PUBLISHED.len() * INPUTS_PER_PUBLISHED == 3 * 10 * 10 * 4 * 3 * 6 * 3 * 512 * 3);
+
+    /// The check of the four tests above over the inputs whose published
+    /// policy is `published`; asserts that each of them was checked.
+    fn assert_tray_equals_the_old_tray(published: Option<PolicyOutput>) {
+        let (mut compared, mut exempt, mut noted) = (0_usize, 0_usize, 0_usize);
+        for (input, wanted) in inputs_published(&[published]) {
             let shown = tray_view(&input, wanted, None);
             let before = tray_with_the_resting_rule(&input, wanted, None);
             if as_is_composed_with_no_picture_nobody_reads(&input) && shown != before {
@@ -1871,7 +1969,16 @@ mod tests {
             assert_eq!(shown, before, "{input:?} {wanted}");
             compared += 1;
         }
-        assert!(compared > 0 && exempt > 0 && noted > 0);
+        assert!(compared > 0 && exempt > 0, "{published:?}");
+        // A frame published as is or not covering, with a possible reader,
+        // is a bare-face or not-covering row, never one the note is said on.
+        let uncovered = matches!(published, Some(AS_IS | NOT_COVERING));
+        assert_eq!(noted > 0, !uncovered, "{published:?}");
+        assert_eq!(
+            compared + exempt + noted,
+            INPUTS_PER_PUBLISHED,
+            "{published:?}"
+        );
     }
 
     /// The oracle: `window_row` with the rule it had between rules 15 and

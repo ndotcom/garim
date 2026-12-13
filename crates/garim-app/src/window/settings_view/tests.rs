@@ -1189,17 +1189,21 @@ fn the_fill_block_fills_its_gap_exactly() {
 }
 
 /// While covering is off the face-lost rows say, in one note under them,
-/// that the setting is not used then; they stay editable, and the note is
-/// gone once covering is on.
+/// that the setting is not used then, and not that a brief loss keeps the
+/// face covered, which is then untrue; they stay editable. While covering
+/// is on it is the other way round.
 #[test]
 fn the_face_lost_rows_say_they_are_unused_while_covering_is_off() {
     for locale in [Locale::En, Locale::Ko] {
         let mut screen = Screen::new(locale, UserSettings::default());
         let note = screen.strings.label("settings-face-lost-off-note");
+        let brief_loss = screen.strings.label(FACE_LOST_NOTE_ID);
         let tree = screen.pass(Vec::new());
         assert!(!tree.texts().contains(&note), "{locale:?}: shown while on");
+        assert!(tree.texts().contains(&brief_loss), "{locale:?}: on");
         screen.covering = Covering::Off;
         let tree = screen.pass(Vec::new());
+        assert!(!tree.texts().contains(&brief_loss), "{locale:?}: off");
         let shown: Vec<_> = tree
             .nodes
             .iter()
