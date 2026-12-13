@@ -83,6 +83,8 @@ palette! {
     fg_on_warning_solid, "fg-on-warning-solid", rgba(0x000000d0), rgba(0x000000d0);
     bg_positive_weak, "bg-positive-weak", rgb(0xedfaf6), rgb(0x202926);
     bg_warning_weak, "bg-warning-weak", rgb(0xfff7de), rgb(0x302819);
+    bg_picture_band, "bg-picture-band", rgba(0x000000cc), rgba(0x000000cc);
+    bg_on_picture_band_pressed, "bg-on-picture-band-pressed", rgb(0xdcdee3), rgb(0xdcdee3);
     fg_neutral, "fg-neutral", rgb(0x1a1c20), rgb(0xf3f4f5);
     fg_neutral_muted, "fg-neutral-muted", rgb(0x555d6d), rgb(0xdcdee3);
     fg_neutral_subtle, "fg-neutral-subtle", rgb(0x868b94), rgb(0xb0b3ba);
@@ -394,6 +396,23 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The band under text on the camera picture, and the pressed fill of a
+    /// button on it, look the same in both themes: the picture, not the
+    /// window, lies under them.
+    #[test]
+    fn the_picture_band_is_the_same_in_both_themes() {
+        let light = colours(&json(), "light");
+        let dark = colours(&json(), "dark");
+        for name in ["bg-picture-band", "bg-on-picture-band-pressed"] {
+            assert_eq!(light.get(name), dark.get(name), "{name}");
+        }
+        assert_eq!(LIGHT.bg_picture_band, DARK.bg_picture_band);
+        assert_eq!(LIGHT.bg_picture_band, Rgba([0, 0, 0, 204]));
+        let pressed = Rgba([0xdc, 0xde, 0xe3, 0xff]);
+        assert_eq!(LIGHT.bg_on_picture_band_pressed, pressed);
+        assert_eq!(DARK.bg_on_picture_band_pressed, pressed);
     }
 
     #[test]

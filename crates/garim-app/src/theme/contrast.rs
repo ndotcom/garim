@@ -217,8 +217,62 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         "bg-layer-floating",
         Text,
-        "main_view::strip; settings_view::warning_strip; main_view::close_button's cross",
+        "settings_view::warning_strip",
     ),
+    // The strip on the preview: a translucent band whose ground is the camera
+    // picture. Light text over a picture is measured where the picture gives
+    // the least contrast (WCAG failure F83), which for white text on a
+    // darkened band is a white picture. The band's alpha, 204,
+    // is the value WebVTT gives a cue's background (rgba(0,0,0,0.8)); the
+    // focus ring drawn on it would fall below 3:1 under about 0.78. As egui
+    // does, `over` blends in sRGB bytes; in linear light these ratios differ.
+    pair(
+        "palette-static-white",
+        "bg-picture-band",
+        Text,
+        "main_view::strip's sentence over the lightest picture",
+    )
+    .on("palette-static-white"),
+    pair(
+        "palette-static-white",
+        "bg-picture-band",
+        Mark,
+        "main_view::close_button's cross over the lightest picture",
+    )
+    .on("palette-static-white"),
+    pair(
+        "palette-static-black",
+        "palette-static-white",
+        Text,
+        "main_view::solid_button on the strip (main_view::button_label)",
+    ),
+    pair(
+        "palette-static-black",
+        "bg-on-picture-band-pressed",
+        Text,
+        "main_view::solid_button on the strip, hovered or held",
+    ),
+    pair(
+        "palette-static-white",
+        "bg-picture-band",
+        Mark,
+        "the strip's button against the band (main_view::solid_button)",
+    )
+    .on("palette-static-white"),
+    pair(
+        "bg-on-picture-band-pressed",
+        "bg-picture-band",
+        Mark,
+        "the strip's button against the band, hovered or held (main_view::solid_button)",
+    )
+    .on("palette-static-white"),
+    pair(
+        "stroke-focus-ring",
+        "bg-picture-band",
+        Mark,
+        "main_view::close_button and the strip's button, ring on the band",
+    )
+    .on("palette-static-white"),
     pair(
         "fg-on-positive-solid",
         "bg-positive-solid",
@@ -235,13 +289,14 @@ const ROWS: &[Row] = &[
         "fg-neutral-inverted",
         "bg-neutral-solid",
         Text,
-        "main_view::badge, neutral; main_view::solid_button (main_view::button_label)",
+        "main_view::badge, neutral; main_view::solid_button on the panel \
+         (main_view::button_label)",
     ),
     pair(
         "fg-neutral-inverted",
         "bg-neutral-solid-pressed",
         Text,
-        "main_view::solid_button, hovered or held",
+        "main_view::solid_button on the panel, hovered or held",
     ),
     pair(
         "fg-warning-contrast",
@@ -282,12 +337,6 @@ const ROWS: &[Row] = &[
         Mark,
         "group::focus_ring round rows, swatches, tiles, links and setup_view::brand_button; \
          chrome's Painted::button",
-    ),
-    pair(
-        "stroke-focus-ring",
-        "bg-layer-floating",
-        Mark,
-        "main_view::close_button; main_view::solid_button on the strip",
     ),
     pair(
         "stroke-focus-ring",
@@ -550,7 +599,8 @@ const OWN_TEST: &[(&str, &str)] = &[
     ("mask-black", SWATCHES),
     (
         "palette-static-black",
-        "the dark swatch tick (controls::tick_colour); same test",
+        "the dark swatch tick (controls::tick_colour), held by \
+         each_swatch_tick_has_3_to_1_contrast; the strip's button text, held by rows here",
     ),
 ];
 
