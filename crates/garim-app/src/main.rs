@@ -223,8 +223,23 @@ fn fallback_theme_for(scheme: garim_app::platform::Scheme) -> egui::Theme {
     }
 }
 
+// The repository's scanner of Rust source text (the same file `garim-core`'s
+// convention tests use): lexing, and the product code of a file with its
+// test-only items removed. A plain comment: the file has its own inner docs.
+#[cfg(test)]
+#[path = "../../garim-core/tests/scan/mod.rs"]
+#[expect(
+    dead_code,
+    reason = "`without_test_items` is used by `garim-core`'s convention tests; the log rule needs the noted places"
+)]
+mod scan;
+
 #[cfg(test)]
 mod tests {
+    use super::scan::{
+        Code, is_identifier, lex, past_group, skip_whitespace, without_test_items_noting, word_at,
+    };
+
     /// `main`'s body, without comments and whitespace, from its opening
     /// brace on.
     fn mains_body() -> String {
@@ -760,10 +775,6 @@ mod tests {
         texts
     }
 
-    /// One character of a source with its comments removed, and whether
-    /// it lies inside a string, raw-string or character literal.
-    type Code = Vec<(char, bool)>;
-
     /// Every `.rs` file under `src` that is not a whole test file
     /// (`tests.rs`, anything under a `tests` directory, `test_log.rs`), as
     /// its path from `src` with `/` separators and its text. A walk of the
@@ -791,221 +802,12 @@ mod tests {
         files
     }
 
-    fn is_identifier(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-
-    /// `text`, read by lines from its normalised form (so CRLF and LF give
-    /// the same), with `//` and `/* */` comments removed outside literals
-    /// and every literal's characters marked.
-    fn lex(text: &str) -> Code {
-        let normal = text.replace("\r\n", "\n");
-        let chars: Vec<char> = normal
-            .lines()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .chars()
-            .collect();
-        let mut code = Code::new();
-        let mut i = 0;
-        while i < chars.len() {
-            let at = |k: usize| chars.get(k).copied();
-            // `r` opens a raw string after no identifier, or after a lone
-            // `b` or `c` prefix (`br"…"`, `cr#"…"#`).
-            let previous = i.checked_sub(1).and_then(at);
-            let before_previous = i.checked_sub(2).and_then(at);
-            let raw_prefix =
-                matches!(previous, Some('b' | 'c')) && !before_previous.is_some_and(is_identifier);
-            let after_identifier = previous.is_some_and(is_identifier);
-            let raw = (chars[i] == 'r' && (!after_identifier || raw_prefix))
-                .then(|| raw_string_end(&chars, i))
-                .flatten();
-            let comment_end = match (chars[i], at(i + 1)) {
-                ('/', Some('/')) => Some(skip_line_comment(&chars, i)),
-                ('/', Some('*')) => Some(skip_block_comment(&chars, i)),
-                _ => None,
-            };
-            let literal_to = match (chars[i], at(i + 1)) {
-                ('"', _) => Some(literal_end(&chars, i)),
-                ('r', _) => raw,
-                ('\'', Some('\\')) => Some(literal_end(&chars, i)),
-                ('\'', Some(_)) if at(i + 2) == Some('\'') => Some(i + 3),
-                _ => None,
-            };
-            if let Some(end) = comment_end {
-                code.push((' ', false));
-                i = end;
-            } else if let Some(end) = literal_to {
-                code.extend(chars[i..end].iter().map(|&c| (c, true)));
-                i = end;
-            } else {
-                code.push((chars[i], false));
-                i += 1;
-            }
-        }
-        code
-    }
-
-    fn skip_line_comment(chars: &[char], start: usize) -> usize {
-        chars[start..]
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(chars.len(), |n| start + n)
-    }
-
-    /// Past the end of the block comment at `start`; block comments nest.
-    fn skip_block_comment(chars: &[char], start: usize) -> usize {
-        let (mut depth, mut i) = (0, start);
-        while i + 1 < chars.len() {
-            match (chars[i], chars[i + 1]) {
-                ('/', '*') => (depth, i) = (depth + 1, i + 2),
-                ('*', '/') if depth == 1 => return i + 2,
-                ('*', '/') => (depth, i) = (depth - 1, i + 2),
-                _ => i += 1,
-            }
-        }
-        chars.len()
-    }
-
-    /// Past the closing quote of the string or character literal whose
-    /// opening quote is at `start`, honouring backslash escapes.
-    fn literal_end(chars: &[char], start: usize) -> usize {
-        let quote = chars[start];
-        let mut i = start + 1;
-        while i < chars.len() {
-            match chars[i] {
-                '\\' => i += 2,
-                c if c == quote => return i + 1,
-                _ => i += 1,
-            }
-        }
-        chars.len()
-    }
-
-    /// Past the end of the raw string `r#…"…"#…` at `start`, or `None` if
-    /// no quote follows the hashes (then `r` was an identifier).
-    fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
-        let hashes = chars[start + 1..].iter().take_while(|&&c| c == '#').count();
-        let open = start + 1 + hashes;
-        (chars.get(open) == Some(&'"')).then_some(())?;
-        let closing: Vec<char> = std::iter::once('"')
-            .chain(std::iter::repeat_n('#', hashes))
-            .collect();
-        let found = chars[open + 1..]
-            .windows(closing.len())
-            .position(|w| w == closing.as_slice());
-        Some(found.map_or(chars.len(), |n| open + 1 + n + closing.len()))
-    }
-
-    /// Past the bracket group (`(`, `[` or `{`) that opens at `open`,
-    /// counting brackets outside literals only.
-    fn past_group(code: &[(char, bool)], open: usize) -> usize {
-        let mut depth = 0isize;
-        for (i, &(c, literal)) in code.iter().enumerate().skip(open) {
-            match c {
-                _ if literal => {}
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return i + 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        code.len()
-    }
-
-    /// Past the item that starts at `at`: its `;` at depth 0, or, when
-    /// `block_ends`, the block of a `{` that opens at depth 0.
-    fn past_item(code: &[(char, bool)], at: usize, block_ends: bool) -> usize {
-        let mut depth = 0isize;
-        for (i, &(c, literal)) in code.iter().enumerate().skip(at) {
-            match c {
-                _ if literal => {}
-                '{' if block_ends && depth == 0 => return past_group(code, i),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth -= 1,
-                ';' if depth == 0 => return i + 1,
-                _ => {}
-            }
-        }
-        code.len()
-    }
-
-    /// The first index at or after `at` that is not whitespace.
-    fn skip_whitespace(code: &[(char, bool)], at: usize) -> usize {
-        at + code
-            .get(at..)
-            .unwrap_or_default()
-            .iter()
-            .take_while(|(c, _)| c.is_whitespace())
-            .count()
-    }
-
     /// Whether a word (an identifier or keyword) outside literals starts at
     /// `i`, read on the original spacing.
     fn is_word_start(code: &[(char, bool)], i: usize) -> bool {
         let (c, literal) = code[i];
         let joined = i > 0 && !code[i - 1].1 && is_identifier(code[i - 1].0);
         !literal && is_identifier(c) && !joined
-    }
-
-    /// The next word at or after `at` (whitespace skipped), and the index
-    /// past it.
-    fn word_at(code: &[(char, bool)], at: usize) -> (String, usize) {
-        let start = skip_whitespace(code, at);
-        let word: String = code[start..]
-            .iter()
-            .take_while(|&&(c, literal)| !literal && is_identifier(c))
-            .map(|&(c, _)| c)
-            .collect();
-        let end = start + word.chars().count();
-        (word, end)
-    }
-
-    /// Past the item marked by the `#[cfg(test)]` that ends at `at`: its
-    /// further attributes, its visibility and qualifiers, then a `mod`,
-    /// `fn`, `impl` or `trait` to its `;` or block, or a `use`, `const`,
-    /// `static` or `type` to its `;`. Any other item fails the test, so an
-    /// item this scan cannot measure is never removed by guess.
-    fn past_marked_item(code: &[(char, bool)], mut at: usize) -> usize {
-        loop {
-            let start = skip_whitespace(code, at);
-            if code.get(start) == Some(&('#', false)) {
-                at = past_group(code, start + 1);
-                continue;
-            }
-            let (word, end) = word_at(code, at);
-            match word.as_str() {
-                "pub" if code.get(end) == Some(&('(', false)) => at = past_group(code, end),
-                "pub" | "unsafe" | "async" | "extern" => at = end,
-                "const" if word_at(code, end).0 == "fn" => at = end,
-                "mod" | "fn" | "impl" | "trait" => return past_item(code, end, true),
-                "use" | "const" | "static" | "type" => return past_item(code, end, false),
-                other => {
-                    panic!("an item marked #[cfg(test)] that this scan cannot measure: {other:?}")
-                }
-            }
-        }
-    }
-
-    /// `code` without the items marked exactly `#[cfg(test)]`; everything
-    /// after each such item is kept.
-    fn without_test_items(code: &[(char, bool)]) -> Code {
-        let marker: Vec<(char, bool)> = "#[cfg(test)]".chars().map(|c| (c, false)).collect();
-        let mut kept = Code::new();
-        let mut i = 0;
-        while i < code.len() {
-            if code[i..].starts_with(&marker) {
-                i = past_marked_item(code, i + marker.len());
-            } else {
-                kept.push(code[i]);
-                i += 1;
-            }
-        }
-        kept
     }
 
     /// The tracing macros whose calls are scanned: the events and the
@@ -1028,9 +830,15 @@ mod tests {
     /// Every call of a `LOG_MACROS` name outside `#[cfg(test)]` items,
     /// qualified or bare, with `(`, `[` or `{`, from its opening delimiter
     /// to its balanced close, on the original spacing. The name must be a
-    /// whole word (`my_warn!` is not taken; `return error!(` is).
-    fn log_calls(source: &str) -> Vec<Code> {
-        let code = without_test_items(&lex(source));
+    /// whole word (`my_warn!` is not taken; `return error!(` is). Panics,
+    /// naming `path`, when the scan kept a test-only thing it could not
+    /// measure or a call does not end: what was not measured stops the test.
+    fn log_calls(path: &str, source: &str) -> Vec<Code> {
+        let (code, noted) = without_test_items_noting(&lex(source));
+        assert!(
+            noted.is_empty(),
+            "an item marked #[cfg(test)] that this scan cannot measure: {path}: {noted:?}"
+        );
         let mut calls = Vec::new();
         let mut i = 0;
         while i < code.len() {
@@ -1044,7 +852,12 @@ mod tests {
             let called = code.get(bang) == Some(&('!', false))
                 && matches!(code.get(open), Some(('(' | '[' | '{', false)));
             if called && LOG_MACROS.contains(&word.as_str()) {
-                let close = past_group(&code, open);
+                let Some(close) = past_group(&code, open) else {
+                    let start = code[..open].iter().rposition(|&(c, _)| c == '\n');
+                    let line = text(&code[start.map_or(0, |n| n + 1)..]);
+                    let line = line.lines().next().unwrap_or_default().trim();
+                    panic!("a log call that does not end: {path}: {line}")
+                };
                 calls.push(code[open..close].to_vec());
                 i = close;
             } else {
@@ -1250,7 +1063,7 @@ mod tests {
         let mut seen = std::collections::BTreeMap::new();
         let mut debug_uses = std::collections::BTreeMap::new();
         for (file, source) in product_sources() {
-            let calls = log_calls(&source);
+            let calls = log_calls(&file, &source);
             // A lexer thrown off anywhere in the file finds fewer calls
             // than a plain reading of its lines.
             let plain = plain_log_lines(&source);
@@ -1295,7 +1108,7 @@ mod tests {
 
     /// The calls `log_calls` finds in `source`, whitespace-free.
     fn call_texts(source: &str) -> Vec<String> {
-        log_calls(source)
+        log_calls("made_up.rs", source)
             .iter()
             .map(|call| text(&compact(call)))
             .collect()
@@ -1325,8 +1138,11 @@ mod tests {
     #[test]
     fn a_crlf_source_reads_as_its_lf_form() {
         let crlf = SYNTHETIC.replace('\n', "\r\n");
-        assert_eq!(log_calls(&crlf), log_calls(SYNTHETIC));
-        assert_eq!(log_calls(SYNTHETIC).len(), 2);
+        assert_eq!(
+            log_calls("made_up.rs", &crlf),
+            log_calls("made_up.rs", SYNTHETIC)
+        );
+        assert_eq!(log_calls("made_up.rs", SYNTHETIC).len(), 2);
     }
 
     #[test]
@@ -1349,11 +1165,14 @@ mod tests {
             "tracing::warn!(cause = c, \"m\");",
             "tracing::event!(Level::WARN, %x);",
         ] {
-            let calls = log_calls(call);
+            let calls = log_calls("made_up.rs", call);
             assert_eq!(calls.len(), 1, "{call}");
             assert!(!violations("x.rs", &calls[0]).is_empty(), "{call}");
         }
-        let fine = log_calls("tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");");
+        let fine = log_calls(
+            "made_up.rs",
+            "tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");",
+        );
         assert_eq!(violations("x.rs", &fine[0]), Vec::<String>::new());
     }
 
@@ -1390,7 +1209,87 @@ mod tests {
     #[test]
     #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
     fn an_unknown_marked_item_fails_the_scan() {
-        log_calls("#[cfg(test)]\nstruct S;\nfn a() { tracing::info!(n); }");
+        log_calls(
+            "made_up.rs",
+            "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(n); }",
+        );
+    }
+
+    /// The product function after every planted marked thing below.
+    const KEPT: &str = "\nfn a() { tracing::info!(\"kept\"); }";
+
+    #[test]
+    fn a_marked_const_unsafe_fn_hides_no_log_call_after_it() {
+        let source = format!("#[cfg(test)]\nconst unsafe fn f() {{}}{KEPT}");
+        assert_eq!(call_texts(&source), ["(\"kept\")"]);
+    }
+
+    #[test]
+    fn a_marked_const_async_fn_hides_no_log_call_after_it() {
+        let source = format!("#[cfg(test)]\nconst async fn f() {{}}{KEPT}");
+        assert_eq!(call_texts(&source), ["(\"kept\")"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_fn_without_an_end_stops_the_scan() {
+        call_texts(&format!("#[cfg(test)]\nfn f() {{{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_use_without_its_end_in_a_block_stops_the_scan() {
+        call_texts(&format!("fn m() {{ #[cfg(test)]\nuse x::y }}{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_const_generic_parameter_stops_the_scan() {
+        call_texts(&format!("fn g<#[cfg(test)] const N: usize>() {{}}{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_const_generic_parameter_behind_another_attribute_stops_the_scan() {
+        call_texts(&format!(
+            "fn g<#[allow(unused)] #[cfg(test)] const N: usize>() {{}}{KEPT}"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_macro_body_with_a_metavariable_stops_the_scan() {
+        call_texts(&format!(
+            "macro_rules! m {{ ($x:expr) => {{ #[cfg(test)]\nconst A: u8 = $x; }}; }}{KEPT}"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_field_named_union_stops_the_scan() {
+        call_texts(&format!("struct S {{ #[cfg(test)]\nunion: u8 }}{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_arm_binding_union_stops_the_scan() {
+        call_texts(&format!(
+            "fn f(x: u8) {{ match x {{ #[cfg(test)]\nunion => {{}} }} }}{KEPT}"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "a log call that does not end")]
+    fn a_log_call_that_does_not_end_stops_the_scan() {
+        call_texts("fn a() { tracing::info!(x");
+    }
+
+    /// The scanner notes the line where the marked thing starts, after
+    /// the marker: one substring holds the file and that line.
+    #[test]
+    #[should_panic(expected = "made_up.rs: [\"fn f() {\"]")]
+    fn the_stop_names_the_file_and_the_place() {
+        call_texts("#[cfg(test)]\nfn f() {");
     }
 
     /// A prefixed raw string read as a plain one would end at its inner
