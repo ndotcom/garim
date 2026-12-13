@@ -1205,6 +1205,99 @@ to be reviewed by the maintainer.
   that it assumes the files at the path are read, and its tests cannot
   prove that part.
 
+### Amendment, 2026-12-14 (third): the install's sequence
+
+Entered by the coordinator as this ADR's owner, on questions from the UI
+lane's design of the sequence (slice G6); the coordinator's own, wording
+to be reviewed by the maintainer. Sources were read raw by the UI lane at
+the revisions given (its record: the lane's precedents note of
+2026-12-14; where a file was not read it says so).
+
+- **The point of no return** is the hand-over of the swap job to its
+  worker, moments before the first rename; R2's "before the first
+  rename" is read so, because the machine that takes inputs cannot see
+  the rename itself. A reader of Garim Camera, or any other demand, that
+  arrives between the hand-over and the rename is not served until the
+  swap's outcome (that reader gets the driver's own frame for the
+  moment, as it does from the first rename on). Only Sparkle names such
+  a point, and puts it earlier, before any file is moved
+  (`Autoupdate/AppInstaller.m:527`, `_willCompleteInstallation = YES` at
+  the start of `startInstallation`, tag 2.6.4; before it a dropped
+  connection ends the install, after it the drop is ignored); Squirrel.Mac
+  makes the whole install one transaction (`SQRLInstaller.m:401, 420`,
+  commit 4ad0974) and Firefox keeps persisted states and retries from
+  "pending" (`UpdateService.sys.mjs:133-143`): they disagree.
+- **"Read again immediately before the first rename" (R2)** means: a
+  known zero of the reader count that is at most 11 seconds old at the
+  hand-over of the swap (the watch's published bound of 10 s plus the
+  last look's slack of 1 s), whatever the spacing of the passes; the
+  stamp is the keeper's clock taken before the turn asks the source. A
+  reader that began inside that bound can be missed, and then meets the
+  driver's own frame during the swap: the limit this ADR already states
+  from the first rename on, moved earlier by the bound.
+- **A quit after the point of no return.** The swap is finished first.
+  After a put-back or "nothing moved" the quit is then carried out; after
+  a good swap the lock is released and the process exits WITHOUT
+  launching the new Garim (the user asked it to stop; the new bundle
+  starts at the next start, which is a plain start: section 7's hold of
+  readers and its windowless restart do not run for it). From the start
+  of an install until its end the tray's Quit, and any quit Garim itself
+  decides, is an input to the machine in an ordinary pass and does not
+  close the window's viewport: a requirement on the slice that wires the
+  sequence, with a test. The exit path waits for the swap's outcome and
+  for nothing else, with no bound of its own; nothing is shown meanwhile.
+- **A quit the toolkit cannot defer.** winit implements no
+  `applicationShouldTerminate:` (0.30.13,
+  `src/platform_impl/apple/appkit/app_state.rs:63-73, 166-171`), so a
+  Cmd-Q, a system quit and a logout reach Garim only when its loop is
+  already exiting. The exit path then still waits for the swap; a logout
+  or shutdown that does not wait that long is the kill row. How long the
+  system waits is not in Apple's documentation that was read (TN2083:
+  loginwindow sends each GUI process a quit Apple event and halts the
+  logout if one refuses; the AppKit pages for `applicationShouldTerminate:`,
+  `terminate(_:)` and sudden termination: no number of seconds).
+- **After a failure that is not a refusal** (the hash cannot be taken
+  again; an unpack error; the swap's "nothing moved"; a job that could not
+  be started) that version is not tried again in that run, as after a
+  refusal; after a postponement it may be. This departs from the four
+  updaters of the second amendment, none of which keeps such a state, for
+  that amendment's reason; the next start tries again.
+- **A swap that panicked** leaves the disk in a state the process cannot
+  describe: it is read as "what is at the path is unknown", the lock is
+  released and the last window is shown. That window must not state as
+  fact that no Garim is installed: it says that the update was
+  interrupted, that Garim may or may not be in place, and what to do if
+  it does not start. It can so ask a user to install again while the old
+  Garim is in place (a panic before the first rename); the alternative
+  is a sealed Garim that never exits. R4 gains this case beside the
+  failed undo.
+- **The last window and a quit.** With no app in place the last window
+  is shown whatever quit was asked through Garim (a tray Quit during the
+  swap gives way to it). When the loop is already exiting (Cmd-Q, a
+  system quit, a logout) no window can be drawn and the process ends
+  without it, with nothing at `/Applications/Garim.app`: a stated limit
+  beside the kill row.
+- **A lock that cannot be released after a good swap.** Nothing is
+  launched and the process exits, the new bundle in place; the user's
+  next start is the new version. The lock's own contract asks this (a
+  caller that gets an error must not start a successor) and the restart
+  obeys it. It departs from the projects read, which cannot see a failed
+  release and rely on the system dropping the lock at exit and on a
+  successor that waits or takes over: Firefox's `releaseUpdateMutex`
+  "returns nothing and checks nothing" and its profile lock's `Unlock`
+  always returns success (`UpdateService.sys.mjs` l.573-580;
+  `nsProfileLock.cpp:531-567`); Chromium only logs and Tauri's
+  single-instance plugin discards the error (the UI lane's note, Q7; one
+  Chromium file and one Firefox file were not found and not read);
+  Sparkle and Squirrel have no such lock. A release that failed has shown
+  the lock's file to be in a state the code does not understand; starting
+  a process on the hope that an exit mends it is not taken. Cost: one
+  start by the user on an event that should not occur.
+
+New rehearsal rows: how long macOS waits for Garim at a logout and at a
+shutdown before it kills it, and whether a process may block in its exit
+handler on the main thread for the length of a swap.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
