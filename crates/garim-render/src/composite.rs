@@ -2,27 +2,40 @@
 //! The background effect's composite (ADR-0028): the person over a
 //! background by the frame's person matte, drawn before any face cover.
 //!
-//! The matte, 256 x 144 weights from 0 (background) to 255 (person), is
-//! scaled to the frame bilinearly as the inverse of the segmenter's input
-//! mapping (`garim_vision::segmenter_input` samples model pixel `i` at
-//! frame `x = i W / 256`, so frame pixel `x` reads the matte at
-//! `u = x 256 / W`), in fixed point with weights in 256ths, rows first and
-//! then columns. Each channel is then blended with the exact rounded
-//! division by 255 (`t = f a + b (255 - a) + 128; (t + (t >> 8)) >> 8`,
-//! Skia's `SkDiv255Round`), which is exact at both ends: a pixel whose
-//! weight is 0 takes the background's value and no camera value, one whose
-//! weight is 255 the person's. Alpha is written 0xFF.
+//! The matte, three f32 planes of 256 x 144 (the guided filter's `slope`
+//! and `offset`, and the `plain` weights; `guided.rs`), is scaled to the
+//! frame bilinearly as the inverse of the segmenter's input mapping
+//! (`garim_vision::segmenter_input` samples model pixel `i` at frame
+//! `x = i W / 256`, so frame pixel `x` reads the matte at `u = x 256 / W`),
+//! with tap weights in 256ths, rows first and then columns. One mapping
+//! from the model's input to the output keeps the planes registered with
+//! the picture they were solved against. Under [`Person::Camera`] a
+//! pixel's weight is `q = slope * Y + offset` with `Y` the grey of that
+//! camera pixel (He and Sun's fast guided filter, its full-resolution
+//! half), so the matte's edge follows the picture's edges nearby; under
+//! [`Person::Blurred`] it is the `plain` weight and no picture is read,
+//! so a blurred person's outline does not follow the sharp picture. `q`
+//! goes through one table, `smoothstep(0.25, 0.75)` rounded to 0..=255
+//! (centred on 0.5, so a flat picture keeps the edge; it shortens the
+//! filter's spread past the edge). Each channel is then blended with the
+//! exact rounded division by 255 (`t = f a + b (255 - a) + 128;
+//! (t + (t >> 8)) >> 8`, Skia's `SkDiv255Round`), which is exact at both
+//! ends: a pixel whose weight is 0 takes the background's value and no
+//! camera value, one whose weight is 255 the person's. A NaN weight is
+//! background. Alpha is written 0xFF.
 //!
 //! Without a matte only the background is drawn (ADR-0028, item 4):
 //! the whole frame strongly blurred, or the picture alone.
 //!
 //! Every buffer is made by [`Composite::new`]; drawing allocates nothing.
-//! The matte's weights are read here and never logged or kept.
+//! The matte's planes are read here and never logged or kept; the rows of
+//! them scaled for one frame row are overwritten by the next.
 
 use garim_core::{Frame, FrameBuffer, FrameMut, FrameSize, Matte, PixelFormat, StageError};
 
 use crate::blur::StrongBlur;
 use crate::frame_cover::RETRY;
+use crate::guided::{EDGE_HIGH, EDGE_LOW};
 
 /// The width, in weights, of every matte the compositor takes (ADR-0028):
 /// the segmentation model's output width. `garim-app` asserts at compile
@@ -81,8 +94,14 @@ struct Mixer {
     columns: Box<[Tap]>,
     /// The matte row of every frame row.
     rows: Box<[Tap]>,
-    /// Two matte rows blended for one frame row.
-    matte_row: Box<[u8]>,
+    /// Two rows of the matte's `slope` blended for one frame row.
+    slope_row: Box<[f32; MATTE_WIDTH]>,
+    /// The same of `offset`.
+    offset_row: Box<[f32; MATTE_WIDTH]>,
+    /// The same of `plain`.
+    plain_row: Box<[f32; MATTE_WIDTH]>,
+    /// The edge curve: weight `q` in 255ths to the blend's weight.
+    curve: [u8; 256],
     /// The weight of every pixel of one frame row.
     alpha_row: Box<[u8]>,
     /// One frame row of the solid backdrop.
@@ -110,7 +129,10 @@ impl Composite {
             blurred: FrameBuffer::new(PixelFormat::Bgra8, size).ok()?,
             columns: taps(width, MATTE_WIDTH),
             rows: taps(height, MATTE_HEIGHT),
-            matte_row: vec![0; MATTE_WIDTH].into_boxed_slice(),
+            slope_row: Box::new([0.0; MATTE_WIDTH]),
+            offset_row: Box::new([0.0; MATTE_WIDTH]),
+            plain_row: Box::new([0.0; MATTE_WIDTH]),
+            curve: edge_curve(),
             alpha_row: vec![0; width].into_boxed_slice(),
             solid_row: vec![0; width.checked_mul(4)?].into_boxed_slice(),
         };
@@ -176,10 +198,19 @@ impl Mixer {
                 *px = pixel;
             }
         }
-        for y in 0..out.size().height() {
-            self.blend_row(y, (person, backdrop), frame, matte, out)?;
-        }
-        Ok(())
+        let drawn = (0..out.size().height())
+            .try_for_each(|y| self.blend_row(y, (person, backdrop), frame, matte, out));
+        self.clear_rows();
+        drawn
+    }
+
+    /// Zeroes the rows of the matte's planes scaled for the last frame row,
+    /// so the compositor keeps nothing derived from a picture between
+    /// frames.
+    fn clear_rows(&mut self) {
+        self.slope_row.fill(0.0);
+        self.offset_row.fill(0.0);
+        self.plain_row.fill(0.0);
     }
 
     /// The backdrop alone over every pixel of `out`.
@@ -220,22 +251,15 @@ impl Mixer {
         matte: &Matte,
         out: &mut FrameMut<'_>,
     ) -> Result<(), StageError> {
-        let row = *self.rows.get(y as usize).ok_or(RETRY)?;
-        weights_of_row(
-            matte.alpha(),
-            row,
-            &self.columns,
-            &mut self.matte_row,
-            &mut self.alpha_row,
-        )?;
+        let camera = frame.row(y).ok_or(RETRY)?;
+        self.fill_weights(y, person, camera, matte)?;
         let blurred = self
             .blurred
             .frame(frame.generation(), frame.sequence(), frame.time());
         let fg = match person {
-            Person::Camera => frame.row(y),
-            Person::Blurred => blurred.row(y),
-        }
-        .ok_or(RETRY)?;
+            Person::Camera => camera,
+            Person::Blurred => blurred.row(y).ok_or(RETRY)?,
+        };
         let to = out.row_mut(y).ok_or(RETRY)?;
         let alpha = &self.alpha_row[..];
         if fg.len() != to.len() || to.len() != 4 * alpha.len() {
@@ -250,6 +274,46 @@ impl Mixer {
             return Err(RETRY);
         }
         blend_pixels(fg, bg, alpha, to);
+        Ok(())
+    }
+
+    /// The weights of row `y` into `alpha_row`: the matte's planes scaled
+    /// to the row, then per pixel `slope * Y + offset` with the grey of the
+    /// `camera` row's pixel under [`Person::Camera`], or `plain` (no
+    /// picture read) under [`Person::Blurred`], through the edge curve.
+    /// `Retry` when the row or the matte lacks what the taps read.
+    fn fill_weights(
+        &mut self,
+        y: u32,
+        person: Person,
+        camera: &[u8],
+        matte: &Matte,
+    ) -> Result<(), StageError> {
+        let row = *self.rows.get(y as usize).ok_or(RETRY)?;
+        if camera.len() != 4 * self.alpha_row.len() {
+            return Err(RETRY);
+        }
+        let pixels = camera.as_chunks::<4>().0;
+        let columns = self.columns.iter().zip(pixels);
+        let weights = self.alpha_row.iter_mut().zip(columns);
+        match person {
+            Person::Camera => {
+                scale_rows(matte.slope(), row, &mut self.slope_row)?;
+                scale_rows(matte.offset(), row, &mut self.offset_row)?;
+                for (o, (column, px)) in weights {
+                    let a = column.read(&self.slope_row);
+                    let b = column.read(&self.offset_row);
+                    let grey = f32::from(grey_of_pixel(px)) / 255.0;
+                    *o = self.curve[index(a * grey + b)];
+                }
+            }
+            Person::Blurred => {
+                scale_rows(matte.plain(), row, &mut self.plain_row)?;
+                for (o, (column, _)) in weights {
+                    *o = self.curve[index(column.read(&self.plain_row))];
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -278,40 +342,69 @@ fn taps(frame: usize, matte: usize) -> Box<[Tap]> {
         .collect()
 }
 
-/// `a` towards `b` by `weight` 256ths, rounded to nearest; exact when
-/// `a == b`.
-#[inline]
-fn lerp(a: u8, b: u8, weight: u8) -> u8 {
-    let w = u32::from(weight);
-    ((u32::from(a) * (256 - w) + u32::from(b) * w + 128) >> 8) as u8
+impl Tap {
+    /// The tap's fraction of the way to the next position.
+    fn fraction(self) -> f32 {
+        f32::from(self.weight) / 256.0
+    }
+
+    /// `row` (one matte row) read at this column: the value at the tap's
+    /// position towards the next; the last position stands for the one
+    /// past it.
+    #[inline]
+    fn read(self, row: &[f32; MATTE_WIDTH]) -> f32 {
+        let low = usize::from(self.low).min(MATTE_WIDTH - 1);
+        let high = (low + 1).min(MATTE_WIDTH - 1);
+        let (x0, x1) = (row[low], row[high]);
+        x0 + (x1 - x0) * self.fraction()
+    }
 }
 
-/// The weights of one frame row: the two matte rows around it blended
-/// into `matte_row`, then each frame column read from that. `Retry` when
-/// `alpha` lacks a row the tap reads.
-fn weights_of_row(
-    alpha: &[u8],
-    row: Tap,
-    columns: &[Tap],
-    matte_row: &mut [u8],
-    out: &mut [u8],
-) -> Result<(), StageError> {
+/// The two rows of `plane` around the frame row of `row` blended into
+/// `out`. `Retry` when `plane` lacks a row the tap reads.
+fn scale_rows(plane: &[f32], row: Tap, out: &mut [f32; MATTE_WIDTH]) -> Result<(), StageError> {
     let low = usize::from(row.low);
     let high = (low + 1).min(MATTE_HEIGHT - 1);
-    let rows = alpha.as_chunks::<MATTE_WIDTH>().0;
+    let rows = plane.as_chunks::<MATTE_WIDTH>().0;
     let upper = rows.get(low).ok_or(RETRY)?;
     let lower = rows.get(high).ok_or(RETRY)?;
-    for ((m, a), b) in matte_row.iter_mut().zip(upper).zip(lower) {
-        *m = lerp(*a, *b, row.weight);
-    }
-    for (o, column) in out.iter_mut().zip(columns) {
-        let low = usize::from(column.low);
-        let high = (low + 1).min(MATTE_WIDTH - 1);
-        *o = lerp(matte_row[low], matte_row[high], column.weight);
+    let t = row.fraction();
+    for ((o, x0), x1) in out.iter_mut().zip(upper).zip(lower) {
+        *o = x0 + (x1 - x0) * t;
     }
     Ok(())
 }
 
+/// The grey of a BGRA pixel in 0..=255: BT.601's weights in 256ths
+/// (77 R + 150 G + 29 B, rounded), the weights the matte thread's guide
+/// uses in f32 (`guided::grey`).
+#[inline]
+pub(crate) fn grey_of_pixel(px: &[u8; 4]) -> u8 {
+    let sum = 77 * u32::from(px[2]) + 150 * u32::from(px[1]) + 29 * u32::from(px[0]) + 128;
+    (sum >> 8) as u8
+}
+
+/// The edge curve's entry for weight `q`: `q` clamped to 0..=1 in 255ths,
+/// rounded; a NaN compares false and is background (0). At most 255.
+#[inline]
+fn index(q: f32) -> usize {
+    if q > 0.0 {
+        (q.min(1.0) * 255.0 + 0.5) as usize
+    } else {
+        0
+    }
+}
+
+/// `round(255 * smoothstep(EDGE_LOW, EDGE_HIGH, i / 255))` for every `i`:
+/// 0 up to a weight of 0.25, 255 from 0.75, 128 at the edge's 0.5.
+fn edge_curve() -> [u8; 256] {
+    let mut table = [0; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let t = ((i as f32 / 255.0 - EDGE_LOW) / (EDGE_HIGH - EDGE_LOW)).clamp(0.0, 1.0);
+        *entry = (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8;
+    }
+    table
+}
 /// `f` over `b` by `a` 255ths, rounded to nearest: exactly `b` at 0 and
 /// exactly `f` at 255.
 #[inline]
@@ -386,5 +479,372 @@ mod tests {
         let rows = taps(720, MATTE_HEIGHT);
         assert_eq!((rows[5].low, rows[5].weight), (1, 0));
         assert_eq!(rows[719].low, 143);
+    }
+    use crate::guided::{GuideScratch, coefficients};
+
+    /// The weights `curve(q)` a step through the whole chain gives at 720p
+    /// (and other sizes): the edge's figures are He and Sun's filter at
+    /// r = 3 measured in step 0c of the matte trial (a Python chain whose
+    /// grey is OpenCV's, which differs from this code's integer grey by
+    /// rounding; the guide levels 0.8 and 0.2 are exact in both).
+    mod chain {
+        use super::*;
+
+        /// The grey byte of a frame column: `level(x)` in 0..=1, as 8 bits.
+        pub(super) fn byte(level: f32) -> u8 {
+            (level * 255.0).round() as u8
+        }
+
+        /// A matte solved from weights `p(i)` per matte column and the model
+        /// input sampled from a frame of `width` columns whose grey is
+        /// `guide(x)`: model pixel `i` reads frame column `i width / 256`,
+        /// as `garim_vision::segmenter_input` does, every row alike.
+        pub(super) fn matte(
+            width: usize,
+            guide: &dyn Fn(usize) -> f32,
+            p: &dyn Fn(usize) -> f32,
+        ) -> Matte {
+            let len = MATTE_WIDTH * MATTE_HEIGHT;
+            let mut rgb = vec![0.0; 3 * len];
+            let mut weights = vec![0.0; len];
+            for (k, (px, w)) in rgb.chunks_mut(3).zip(&mut weights).enumerate() {
+                let i = k % MATTE_WIDTH;
+                let grey = f32::from(byte(guide(i * width / MATTE_WIDTH))) / 255.0;
+                px.fill(grey);
+                *w = p(i);
+            }
+            let mut scratch = GuideScratch::new(MATTE_WIDTH, MATTE_HEIGHT).unwrap();
+            let mut matte = Matte::new(MATTE_WIDTH, MATTE_HEIGHT).unwrap();
+            let (slope, offset, plain) = matte.planes_mut();
+            let (w, h) = (MATTE_WIDTH, MATTE_HEIGHT);
+            assert!(coefficients(
+                &mut scratch,
+                w,
+                h,
+                &rgb,
+                &weights,
+                slope,
+                offset,
+                plain
+            ));
+            matte
+        }
+
+        /// One camera row of grey `guide(x)`, BGRA.
+        pub(super) fn row(width: usize, guide: &dyn Fn(usize) -> f32) -> Vec<u8> {
+            (0..width)
+                .flat_map(|x| {
+                    let v = byte(guide(x));
+                    [v, v, v, 0xFF]
+                })
+                .collect()
+        }
+
+        /// The blend's weights of row `y` of a `width` x `height` frame.
+        pub(super) fn weights(
+            (width, height): (usize, usize),
+            y: u32,
+            person: Person,
+            camera: &[u8],
+            matte: &Matte,
+        ) -> Vec<u8> {
+            let size = FrameSize::new(width as u32, height as u32).unwrap();
+            let mut composite = Composite::new(size).unwrap();
+            composite
+                .mixer
+                .fill_weights(y, person, camera, matte)
+                .unwrap();
+            composite.mixer.alpha_row.to_vec()
+        }
+
+        /// Where the weights (person on the left) cross 127.5, located by
+        /// linear interpolation between the two pixels on either side of
+        /// the first fall through it.
+        pub(super) fn crossing(weights: &[u8]) -> f64 {
+            let half = 127.5;
+            let at = weights
+                .windows(2)
+                .position(|w| f64::from(w[0]) >= half && f64::from(w[1]) < half)
+                .unwrap();
+            let (a, b) = (f64::from(weights[at]), f64::from(weights[at + 1]));
+            at as f64 + (a - half) / (a - b)
+        }
+    }
+
+    /// The raw matte's 0.5 crossing at 1280 columns, for a step 1 / 0 at
+    /// matte column 128: column 637 reads `u = 127.4` (1 - 102/256 =
+    /// 0.6016), column 638 `u = 127.6` (0.4023), so 637 + 0.1016 / 0.1992.
+    const RAW_CROSSING_720P: f64 = 637.51;
+
+    /// The weights step of the trial: 1 left of matte column 128, then
+    /// `background`.
+    fn step_at_128(background: f32) -> impl Fn(usize) -> f32 {
+        move |i| if i < 128 { 1.0 } else { background }
+    }
+
+    /// A grey step 0.8 / 0.2 between frame columns `637 + d` and `638 + d`
+    /// (at 637.5 + d, the trial's), or a flat 0.5.
+    fn guide_step(d: Option<i32>) -> impl Fn(usize) -> f32 {
+        move |x| match d {
+            None => 0.5,
+            Some(d) if (x as i32) <= 637 + d => 0.8,
+            Some(_) => 0.2,
+        }
+    }
+
+    /// The composite's weights on row 360 of 1280 x 720 through the whole
+    /// chain for a guide step at `d` and the weights' background.
+    fn chain_row_720p(d: Option<i32>, background: f32) -> Vec<u8> {
+        let guide = guide_step(d);
+        let matte = chain::matte(1280, &guide, &step_at_128(background));
+        let camera = chain::row(1280, &guide);
+        chain::weights((1280, 720), 360, Person::Camera, &camera, &matte)
+    }
+
+    /// A grey step 2, 6 or 12 px beside the weights' step pulls the
+    /// composite's 0.5 crossing towards it by step 0c's figures for r = 3
+    /// (+1.99 / -2.01, +5.74 / -5.76, +3.49 / -3.49), each within 0.3 px.
+    /// The +-12 case separates r = 3 from r = 4 (6.61) and r = 2 (1.17); a
+    /// flat guide (what an unguided filter sees) moves nothing.
+    #[test]
+    fn a_guide_edge_pulls_the_matte_edge() {
+        let cases = [
+            (2, 1.99),
+            (-2, -2.01),
+            (6, 5.74),
+            (-6, -5.76),
+            (12, 3.49),
+            (-12, -3.49),
+        ];
+        for (d, expected) in cases {
+            let shift = chain::crossing(&chain_row_720p(Some(d), 0.0)) - RAW_CROSSING_720P;
+            eprintln!("guide edge {d:+}: shift {shift:+.3} (step 0c {expected:+.2})");
+            assert!((shift - expected).abs() <= 0.3, "d {d}: {shift}");
+        }
+        let flat = chain::crossing(&chain_row_720p(None, 0.0)) - RAW_CROSSING_720P;
+        assert!(flat.abs() <= 0.3, "flat {flat}");
+    }
+
+    /// The 0.5 crossing of a u8 fixed-point bilinear reference (the mapping
+    /// `u = x * 256 / W`) on the step matte (255 / 0 at matte column 128):
+    /// fixed-point taps and `(a (256 - w) + b w + 128) >> 8`.
+    fn upsampler_crossing(width: usize) -> f64 {
+        let weights: Vec<u8> = taps(width, MATTE_WIDTH)
+            .iter()
+            .map(|t| {
+                let value = |i: usize| if i < 128 { 255_u32 } else { 0 };
+                let low = usize::from(t.low);
+                let high = (low + 1).min(MATTE_WIDTH - 1);
+                let w = u32::from(t.weight);
+                ((value(low) * (256 - w) + value(high) * w + 128) >> 8) as u8
+            })
+            .collect();
+        chain::crossing(&weights)
+    }
+
+    /// The pixel convention: with a FLAT guide nothing but the planes'
+    /// registration places the edge, so the composite's 0.5 crossing on a
+    /// step matte equals that of a u8 fixed-point bilinear reference (the
+    /// mapping `u = x * 256 / W`) within 0.5 px, at 720p and
+    /// at 1080p (a 2-px misregistration fails). The step (about 637 and 956
+    /// px in) is farther than 40 px from every border.
+    #[test]
+    fn a_flat_guide_keeps_the_upsamplers_edge() {
+        for (width, height) in [(1280, 720), (1920, 1080)] {
+            let flat = guide_step(None);
+            let matte = chain::matte(width, &flat, &step_at_128(0.0));
+            let camera = chain::row(width, &flat);
+            let y = (height / 2) as u32;
+            let weights = chain::weights((width, height), y, Person::Camera, &camera, &matte);
+            let (ours, theirs) = (chain::crossing(&weights), upsampler_crossing(width));
+            eprintln!("{width}: crossing {ours:.3}, upsampler {theirs:.3}");
+            assert!(
+                (ours - theirs).abs() <= 0.5,
+                "{width}: {ours} against {theirs}"
+            );
+        }
+    }
+
+    /// How far past the raw matte's 0.5 crossing (on its background side,
+    /// from column 640 where the raw matte is 0) a weight above 0.02 * 255
+    /// reaches: the largest `x - 637.51`. It falls on half pixels.
+    fn reach(weights: &[u8]) -> f64 {
+        weights
+            .iter()
+            .enumerate()
+            .skip(640)
+            .filter(|&(_, &w)| f64::from(w) > 0.02 * 255.0)
+            .map(|(x, _)| x as f64 - RAW_CROSSING_720P)
+            .fold(0.0, f64::max)
+    }
+
+    /// The filter's reach is bounded at 1280 x 720 (at 1080p the figures
+    /// scale by 1.5), over the guide rows step 0c measured (flat, +-2, +-6,
+    /// +-12): with the weights' background exactly 0 no weight above 0.02
+    /// lies farther than 12.5 px past the raw edge (measured 11.5); with
+    /// the model unsure of the background (0.2, curved by the matte
+    /// thread's `smoothstep(0.10, 0.50)` to 0.15625) none farther than
+    /// 15.5 px (measured 14.5). The trial's figures come from a Python
+    /// chain whose grey differs from this code's by rounding.
+    #[test]
+    fn the_reach_is_bounded() {
+        for (background, bound) in [(0.0, 12.5), (0.15625, 15.5)] {
+            let rows = [
+                None,
+                Some(-12),
+                Some(-6),
+                Some(-2),
+                Some(2),
+                Some(6),
+                Some(12),
+            ];
+            let worst = rows
+                .iter()
+                .map(|&d| {
+                    let r = reach(&chain_row_720p(d, background));
+                    eprintln!("background {background}, guide {d:?}: reach {r:.2}");
+                    r
+                })
+                .fold(0.0, f64::max);
+            assert!(worst <= bound, "background {background}: reach {worst}");
+        }
+    }
+
+    /// The `plain` plane scaled to frame row `y` and column `x` by the
+    /// present taps, independently of the composite's own code.
+    fn plain_at(matte: &Matte, (width, height): (usize, usize), x: usize, y: usize) -> f32 {
+        let (column, row) = (taps(width, MATTE_WIDTH)[x], taps(height, MATTE_HEIGHT)[y]);
+        let at = |i: usize, j: usize| matte.plain()[j * MATTE_WIDTH + i];
+        let lerp = |a: f32, b: f32, t: Tap| a + (b - a) * (f32::from(t.weight) / 256.0);
+        let (i0, j0) = (usize::from(column.low), usize::from(row.low));
+        let (i1, j1) = (
+            (i0 + 1).min(MATTE_WIDTH - 1),
+            (j0 + 1).min(MATTE_HEIGHT - 1),
+        );
+        // Rows first, then columns, as the composite scales the planes.
+        let left = lerp(at(i0, j0), at(i0, j1), row);
+        let right = lerp(at(i1, j0), at(i1, j1), row);
+        lerp(left, right, column)
+    }
+
+    /// Under `Person::Blurred` no picture is read: two camera rows that
+    /// differ in a high-contrast fine texture across the outline give
+    /// byte-identical weights, the table of the upsampled `plain`; under
+    /// `Person::Camera` the same rows give different weights.
+    #[test]
+    fn a_blurred_person_takes_the_plain_weights() {
+        let size = (1280, 720);
+        let matte = chain::matte(1280, &guide_step(Some(6)), &step_at_128(0.0));
+        assert!(
+            matte.slope().iter().any(|s| s.abs() > 0.5),
+            "a matte with a slope"
+        );
+        let plain = chain::row(1280, &guide_step(Some(6)));
+        let texture: Vec<u8> = (0..1280_usize)
+            .flat_map(|x| {
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                [v, 255 - v, v, 0xFF]
+            })
+            .collect();
+        let blurred = |camera: &[u8]| chain::weights(size, 361, Person::Blurred, camera, &matte);
+        let (first, second) = (blurred(&plain), blurred(&texture));
+        assert_eq!(first, second);
+        let curve = edge_curve();
+        for (x, &w) in first.iter().enumerate() {
+            assert_eq!(
+                w,
+                curve[index(plain_at(&matte, size, x, 361))],
+                "column {x}"
+            );
+        }
+        let camera = |c: &[u8]| chain::weights(size, 361, Person::Camera, c, &matte);
+        assert!(
+            camera(&plain) != camera(&texture),
+            "the camera person reads the picture"
+        );
+    }
+
+    /// A NaN in a plane is background (weight 0) under both persons.
+    #[test]
+    fn a_nan_plane_is_background() {
+        let size = (320, 180);
+        let camera = chain::row(320, &|_| 0.5);
+        let mut matte = Matte::new(MATTE_WIDTH, MATTE_HEIGHT).unwrap();
+        let (slope, offset, plain) = matte.planes_mut();
+        slope.fill(f32::NAN);
+        offset.fill(1.0);
+        plain.fill(f32::NAN);
+        for person in [Person::Camera, Person::Blurred] {
+            let weights = chain::weights(size, 90, person, &camera, &matte);
+            assert!(weights.iter().all(|&w| w == 0), "{person:?}");
+        }
+        let (slope, offset, _) = matte.planes_mut();
+        slope.fill(0.0);
+        offset.fill(f32::NAN);
+        let weights = chain::weights(size, 90, Person::Camera, &camera, &matte);
+        assert!(weights.iter().all(|&w| w == 0));
+    }
+
+    /// The edge table: 0 to 0.25, 255 from 0.75, 128 at 0.5, rising.
+    #[test]
+    fn the_edge_curve_is_smoothstep_from_a_quarter_to_three_quarters() {
+        let curve = edge_curve();
+        assert!(curve[..=63].iter().all(|&v| v == 0));
+        assert!(curve[192..].iter().all(|&v| v == 255));
+        assert!(
+            curve[127] < 128 && curve[128] >= 128,
+            "the edge sits at 0.5"
+        );
+        assert!(curve.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(index(f32::NAN), 0);
+        assert_eq!(index(-1.0), 0);
+        assert_eq!(index(7.0), 255);
+    }
+
+    /// After a draw the rows of the matte's planes are zero, for the
+    /// camera person and the blurred one: the compositor keeps nothing
+    /// derived from a picture between frames.
+    #[test]
+    fn a_draw_leaves_no_scaled_row_of_the_matte() {
+        use garim_core::test_support::fixed_generation;
+        use garim_core::{CaptureTime, FrameBuffer};
+        let (width, height) = (1280_u32, 720_u32);
+        let size = FrameSize::new(width, height).unwrap();
+        let guide = guide_step(Some(6));
+        let mut matte = chain::matte(width as usize, &guide, &step_at_128(0.0));
+        assert!(
+            matte.slope().iter().any(|s| s.abs() > 0.5),
+            "a matte with a slope"
+        );
+        let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let row = chain::row(width as usize, &guide);
+        for y in 0..height {
+            camera.frame_mut().row_mut(y).unwrap().copy_from_slice(&row);
+        }
+        let frame = camera.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Default::default()),
+        );
+        matte.commit(frame.stamp());
+        let mut composite = Composite::new(size).unwrap();
+        let mut blur = StrongBlur::new(width as usize, height as usize).unwrap();
+        let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        for person in [Person::Camera, Person::Blurred] {
+            let layers = (person, Backdrop::Solid([0, 0, 0, 0xFF]));
+            composite
+                .draw(
+                    layers,
+                    &frame,
+                    Some(&matte),
+                    &mut blur,
+                    &mut out.frame_mut(),
+                )
+                .unwrap();
+            let mixer = &composite.mixer;
+            for plane in [&mixer.slope_row, &mixer.offset_row, &mixer.plain_row] {
+                assert!(plane.iter().all(|&v| v == 0.0), "{person:?}");
+            }
+        }
     }
 }

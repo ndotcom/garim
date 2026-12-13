@@ -9,8 +9,9 @@
 //! under `tests/snapshots/`, so standard image tools open them.
 //!
 //! No tolerance: the renderer uses integer arithmetic, and in the artwork
-//! path IEEE basic operations and square root only, so its output is
-//! bit-identical on every platform and any changed byte is a changed look.
+//! path and the background matte's edge filter IEEE basic operations and
+//! square root only, so its output is bit-identical on every platform and
+//! any changed byte is a changed look.
 
 use garim_core::test_support::fake_plan;
 use garim_core::{
@@ -333,6 +334,97 @@ fn golden_background_blur() {
 fn golden_background_image() {
     background_golden(
         "background_image_soft_edge_160x90",
+        garim_render::BackgroundEffect::Picture,
+    );
+}
+
+/// A camera picture with a grey edge 3 px outside the left and right of
+/// `hooks::soft_edge_matte`'s ellipse (which crosses rows about 45 and
+/// 115 px in at the middle row), light inside, dark outside, with a
+/// texture.
+fn edged_camera() -> FrameBuffer {
+    filled(size(160, 90), |x, y| {
+        let base: u32 = if (42..118).contains(&x) { 190 } else { 50 };
+        let texture = (x * 7 + y * 3) % 16;
+        let channel = |c: u32| (base + texture + 4 * c) as u8;
+        [channel(0), channel(1), channel(2), 0x80]
+    })
+}
+
+/// `hooks::soft_edge_matte`'s weights solved against the model input of
+/// `camera` (model pixel `(i, j)` reads frame pixel `(i 160 / 256, j 90 /
+/// 144)`, R, G, B in 0..=1): a matte with a slope.
+fn guided_matte(camera: &FrameBuffer) -> garim_core::Matte {
+    use garim_render::{GuideScratch, MATTE_HEIGHT, MATTE_WIDTH, coefficients};
+    let soft = garim_render::hooks::soft_edge_matte();
+    let rgb: Vec<f32> = (0..MATTE_WIDTH * MATTE_HEIGHT)
+        .flat_map(|k| {
+            let (i, j) = ((k % MATTE_WIDTH) as u32, (k / MATTE_WIDTH) as u32);
+            let [b, g, r, _] = pixel(camera, i * 160 / 256, j * 90 / 144);
+            [r, g, b].map(|c| f32::from(c) / 255.0)
+        })
+        .collect();
+    let mut scratch = GuideScratch::new(MATTE_WIDTH, MATTE_HEIGHT).unwrap();
+    let mut matte = garim_core::Matte::new(MATTE_WIDTH, MATTE_HEIGHT).unwrap();
+    let (slope, offset, plain) = matte.planes_mut();
+    let (w, h) = (MATTE_WIDTH, MATTE_HEIGHT);
+    assert!(coefficients(
+        &mut scratch,
+        w,
+        h,
+        &rgb,
+        soft.offset(),
+        slope,
+        offset,
+        plain
+    ));
+    assert!(matte.slope().iter().any(|s| s.abs() > 0.5));
+    matte
+}
+
+/// 배경 under a matte with a slope: `edged_camera`, `guided_matte`, the
+/// same picture and faces as `background_golden`; the person's edge
+/// follows the camera's grey edge nearby.
+fn background_guided_golden(name: &str, effect: garim_render::BackgroundEffect) {
+    let picture = cover_picture(240, 100, |x, y| {
+        [x as u8, (2 * y) as u8, (x + y) as u8 ^ 0x5A, 0xFF]
+    });
+    let camera = edged_camera();
+    let artwork = artwork_with_picture(&picture, camera.size());
+    let settings = garim_render::RenderSettings {
+        background: effect,
+        ..settings(CoverStyle::Mosaic)
+    };
+    let mut cover = cover_with(camera.size(), settings, artwork);
+    let input = frame(&camera);
+    let mut matte = guided_matte(&camera);
+    matte.commit(input.stamp());
+    let regions: Vec<CoverRegion> = FACES.iter().copied().map(region).collect();
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &regions);
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    garim_core::test_support::run_cover_with_matte(
+        &mut cover,
+        input,
+        &plan,
+        Some(&matte),
+        out.frame_mut(),
+    )
+    .unwrap();
+    assert_golden(name, &out);
+}
+
+#[test]
+fn golden_background_blur_guided() {
+    background_guided_golden(
+        "background_blur_guided_edge_160x90",
+        garim_render::BackgroundEffect::Blur,
+    );
+}
+
+#[test]
+fn golden_background_image_guided() {
+    background_guided_golden(
+        "background_image_guided_edge_160x90",
         garim_render::BackgroundEffect::Picture,
     );
 }

@@ -187,9 +187,19 @@ fn mixed(f: [u8; 4], b: [u8; 4], a: u32) -> [u8; 4] {
     [channel(0), channel(1), channel(2), 0xFF]
 }
 
-/// A flat 128 blends every pixel half and half; a matte whose column `i`
-/// holds `i` gives frame column `x` the weight read at `u = 256 x / W`
-/// (the inverse of the segmenter's mapping), rounded to nearest.
+/// The compositor's edge table: `round(255 * smoothstep(0.25, 0.75, i /
+/// 255))`, the blend weight of a filtered weight of `i` 255ths.
+fn edge_curve(i: u32) -> u32 {
+    let t = ((i as f32 / 255.0 - 0.25) / 0.5).clamp(0.0, 1.0);
+    (255.0 * t * t * (3.0 - 2.0 * t)).round() as u32
+}
+
+/// Zero-slope mattes (the picture moves nothing): a flat weight of 128
+/// 255ths blends every pixel by the edge table's entry for 128 (129); a
+/// matte whose column `i` holds `i` 255ths gives frame column `x` the
+/// weight read at `u = 256 x / W` (the inverse of the segmenter's
+/// mapping) in 255ths, rounded to nearest (no tap falls on a half), then
+/// the table's entry for it.
 #[test]
 fn composite_half_and_gradient_mattes_blend_as_stated() {
     let camera = camera();
@@ -200,20 +210,29 @@ fn composite_half_and_gradient_mattes_blend_as_stated() {
     ));
     let out = draw_m(&mut cover, &camera, SHOW, &[], Some(flat_matte(128)));
     for (x, y) in positions(whole(&camera)) {
-        let expected = mixed(pixel(&camera, x, y), pixel(&picture, x, y), 128);
+        let expected = mixed(pixel(&camera, x, y), pixel(&picture, x, y), 129);
+        assert_eq!(edge_curve(128), 129);
         assert_eq!(pixel(&out, x, y), expected, "({x}, {y})");
     }
     let mut gradient = flat_matte(0);
-    for row in gradient.alpha_mut().as_chunks_mut::<256>().0 {
-        for (i, weight) in row.iter_mut().enumerate() {
-            *weight = i as u8;
+    let (slope, offset, plain) = gradient.planes_mut();
+    assert!(slope.iter().all(|&s| s == 0.0));
+    for (row, plain_row) in offset
+        .as_chunks_mut::<256>()
+        .0
+        .iter_mut()
+        .zip(plain.as_chunks_mut::<256>().0)
+    {
+        for (i, (weight, plain)) in row.iter_mut().zip(plain_row).enumerate() {
+            *weight = i as f32 / 255.0;
+            *plain = *weight;
         }
     }
     let out = draw_m(&mut cover, &camera, SHOW, &[], Some(gradient));
     for (x, y) in positions(whole(&camera)) {
         let at = 256 * x;
         let fraction = (at % 160) * 256 / 160;
-        let weight = (at / 160 + u32::from(fraction >= 128)).min(255);
+        let weight = edge_curve((at / 160 + u32::from(fraction >= 128)).min(255));
         let expected = mixed(pixel(&camera, x, y), pixel(&picture, x, y), weight);
         assert_eq!(pixel(&out, x, y), expected, "({x}, {y})");
     }
@@ -305,7 +324,7 @@ fn a_matte_of_the_wrong_size_is_an_err() {
             (PolicyOutput::Covered, &faces()[..]),
         ] {
             let mut small = Matte::new(128, 72).unwrap();
-            small.alpha_mut().fill(255);
+            small.planes_mut().1.fill(1.0);
             let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
             let drawn = try_draw_m(&mut cover, &camera, policy, regions, Some(small));
             assert!(drawn.is_err(), "{effect:?} {policy:?}");
@@ -320,7 +339,7 @@ fn a_wrong_size_matte_sends_the_neutral_frame() {
     let camera = camera();
     let input = frame(&camera);
     let mut small = Matte::new(128, 72).unwrap();
-    small.alpha_mut().fill(255);
+    small.planes_mut().1.fill(1.0);
     small.commit(input.stamp());
     let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
     let image = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Picture);

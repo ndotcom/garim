@@ -156,6 +156,76 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
     assert_eq!(harness.segmenter.builds(), 1);
 }
 
+/// Where `sent`'s row `y` crosses half weight, the person on the left:
+/// each pixel's weight read back from its blue byte as `(out - picture) /
+/// (camera - picture)` against `edge_picture(_, edge)` and the picture's
+/// blue 0x30, then the crossing of 0.5 by linear interpolation between the
+/// two pixels on either side of the first fall through it.
+fn half_crossing(sent: &Sent, y: u32, edge: u32) -> f64 {
+    let weight = |x: u32| {
+        let index = 4 * (y * WIDTH + x) as usize;
+        let camera = if x < edge { 230.0 } else { 140.0 };
+        let picture = f64::from(PICTURE.blue);
+        (f64::from(sent.bytes[index]) - picture) / (camera - picture)
+    };
+    let x = (1..WIDTH - 1)
+        .find(|&x| weight(x) >= 0.5 && weight(x + 1) < 0.5)
+        .expect("a crossing on the row");
+    let (a, b) = (weight(x), weight(x + 1));
+    f64::from(x) + (a - 0.5) / (a - b)
+}
+
+/// The output composites a matte one frame old with the new frame's
+/// picture: the segmenter writes a step at the picture's grey edge (so the
+/// matte has a slope there), frame 4's run is held so frame 4 is drawn
+/// with frame 3's matte, and frame 4's edge stands 2 px right of frame
+/// 3's. The composite's 0.5 crossing on a row clear of the cover moves
+/// with the picture's edge, by 2 px within 0.5 px.
+#[test]
+fn a_one_frame_old_matte_is_composited_with_its_planes_and_the_new_frame() {
+    // Frame column 40 is model column 80 (128 frame columns to 256).
+    const EDGE: u32 = 40;
+    const ROW: u32 = 10;
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n == 4 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Stepped(2 * EDGE as usize)
+            }
+        }),
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        ..setup(BackgroundEffect::Picture)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let mut crossings = Vec::new();
+    for (n, edge) in [(1, EDGE), (2, EDGE), (3, EDGE), (4, EDGE + 2)] {
+        let millis = u64::from(n) * 100;
+        harness.set_clock(millis);
+        let picture = edge_picture(n, edge);
+        harness
+            .capture
+            .as_mut()
+            .unwrap()
+            .deliver(&picture.picture(), at(millis));
+        // The first input after the switch-on is only built; a run entered
+        // means the run before it stored its matte.
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.detector.release();
+        let sent = harness.next_composed();
+        if n >= 3 {
+            crossings.push(half_crossing(&sent, ROW, edge));
+        }
+    }
+    harness.segmenter.release();
+    let moved = crossings[1] - crossings[0];
+    eprintln!("crossings {crossings:?}, moved {moved:.3}");
+    assert!((moved - 2.0).abs() <= 0.5, "{crossings:?}");
+}
+
 /// A segmenter that answers and then errors (`Retry`, each counted), and
 /// one that does not answer: never a neutral frame, under both effects.
 /// The errors keep the segmenter and the stage running until the third

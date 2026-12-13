@@ -34,6 +34,7 @@ use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
+use garim_render::{GuideScratch, coefficients};
 use garim_vision::{SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_WIDTH};
 
 use super::{Halt, Segment};
@@ -114,9 +115,11 @@ pub(super) struct Failure {
     pub(super) stamp: FrameStamp,
 }
 
-/// How a step failed: a run's `WaitForUser`/`WaitForDevice` is `Retry`; a
-/// build's error or panic is `Build`; a panic in the run, the smoothing or
-/// the store's `put` is `Panic`.
+/// How a step failed: a run's `WaitForUser`/`WaitForDevice` is `Retry`, and
+/// so is an edge filter that refused its buffers (which the loop's own
+/// buffers cannot cause; nothing is stored); a build's error or panic is
+/// `Build`; a panic in the run, the smoothing or the store's `put` is
+/// `Panic`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FailureKind {
     Retry,
@@ -605,18 +608,18 @@ pub(super) fn smooth(step: Smoothing, probabilities: &[f32], state: &mut [f32]) 
     true
 }
 
-/// `smoothstep(0.10, 0.50)` of each state value, times 255 and rounded,
-/// into `alpha`: exactly 0 at or below 0.10, 255 at or above 0.50; NaN
+/// `smoothstep(0.10, 0.50)` of each state value into `curved`, the edge
+/// filter's weights: exactly 0 at or below 0.10, 1 at or above 0.50; NaN
 /// gives 0.
-pub(super) fn matte_alpha(state: &[f32], alpha: &mut [u8]) {
-    for (a, &s) in alpha.iter_mut().zip(state) {
-        *a = if s.is_nan() || s <= SMOOTHSTEP_LOW {
-            0
+pub(super) fn curve(state: &[f32], curved: &mut [f32]) {
+    for (c, &s) in curved.iter_mut().zip(state) {
+        *c = if s.is_nan() || s <= SMOOTHSTEP_LOW {
+            0.0
         } else if s >= SMOOTHSTEP_HIGH {
-            255
+            1.0
         } else {
             let t = (s - SMOOTHSTEP_LOW) / (SMOOTHSTEP_HIGH - SMOOTHSTEP_LOW);
-            (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
+            t * t * (3.0 - 2.0 * t)
         };
     }
 }
@@ -661,27 +664,44 @@ pub(super) struct MatteBuffers {
     probabilities: Box<[f32]>,
     /// `SEGMENT_LEN` values: the smoothing state.
     state: Box<[f32]>,
-    /// The matte written from the state, then stored.
+    /// `SEGMENT_LEN` values: the state curved, the edge filter's weights
+    /// (an outline); all zero whenever the thread waits.
+    curved: Box<[f32]>,
+    /// The edge filter's scratch (the input's grey and sums over it); all
+    /// zero whenever the thread waits.
+    guide: GuideScratch,
+    /// The matte written from the state and the input, then stored.
     work: Matte,
 }
 
 impl MatteBuffers {
-    /// Zeroed buffers of the model's sizes. `None` only when a matte of
-    /// the model's size cannot be made.
+    /// Zeroed buffers of the model's sizes. `None` only when a matte or
+    /// the edge filter's scratch of the model's size cannot be made.
     pub(super) fn new() -> Option<MatteBuffers> {
         Some(MatteBuffers {
             own: vec![0.0; SEGMENT_INPUT_LEN].into_boxed_slice(),
             probabilities: vec![0.0; SEGMENT_LEN].into_boxed_slice(),
             state: vec![0.0; SEGMENT_LEN].into_boxed_slice(),
+            curved: vec![0.0; SEGMENT_LEN].into_boxed_slice(),
+            guide: GuideScratch::new(SEGMENT_WIDTH, SEGMENT_HEIGHT)?,
             work: Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT)?,
         })
     }
 
-    /// Zeroes the smoothing state, the probabilities and the working matte.
+    /// Zeroes the smoothing state, the probabilities, the curved weights,
+    /// the edge filter's scratch and the working matte.
     fn forget(&mut self) {
         self.state.fill(0.0);
         self.probabilities.fill(0.0);
+        self.clear_step();
         self.work.clear();
+    }
+
+    /// Zeroes what a step derives from its input on the way to the matte:
+    /// the curved weights and the edge filter's scratch.
+    fn clear_step(&mut self) {
+        self.curved.fill(0.0);
+        self.guide.clear();
     }
 }
 
@@ -757,6 +777,7 @@ fn run<S: Segment>(
                 };
                 let outcome = taken.step(&link.store, &mut make, stamp, store_count);
                 buffers.own.fill(0.0);
+                buffers.clear_step();
                 if let Outcome::Failed(kind) = outcome {
                     previous = None;
                     buffers.forget();
@@ -802,9 +823,13 @@ impl<S: Segment> Taken<'_, S> {
                 let buffers = &mut *self.buffers;
                 match segmenter.segment(&buffers.own, &mut buffers.probabilities) {
                     Ok(()) => {
-                        *self.previous =
-                            smooth_and_store(buffers, store, *self.previous, stamp, store_count);
-                        Outcome::Ran
+                        match smooth_and_store(buffers, store, *self.previous, stamp, store_count) {
+                            Ok(previous) => {
+                                *self.previous = previous;
+                                Outcome::Ran
+                            }
+                            Err(Refused) => Outcome::Failed(FailureKind::Retry),
+                        }
                     }
                     Err(error) => Outcome::Failed(failure_of(error.recovery)),
                 }
@@ -818,28 +843,51 @@ impl<S: Segment> Taken<'_, S> {
     }
 }
 
+/// The edge filter refused its buffers: nothing was stored and the working
+/// matte is unstamped.
+#[derive(Debug, PartialEq, Eq)]
+struct Refused;
+
 /// After a run: smooths the probabilities into the state and, unless the
-/// gap was zero, writes the matte and stores it (a `put` the store refuses
-/// is still a run that answered). Returns the new `previous`.
+/// gap was zero, curves it, solves the edge filter's planes against the
+/// own box (the run's input) into the working matte, and stores it (a
+/// `put` the store refuses is still a run that answered). Returns the new
+/// `previous`, or `Refused` when the filter refused its buffers, with no
+/// commit and nothing stored.
 fn smooth_and_store(
     buffers: &mut MatteBuffers,
     store: &MatteStore,
     previous: Option<FrameStamp>,
     stamp: FrameStamp,
     store_count: u64,
-) -> Option<FrameStamp> {
+) -> Result<Option<FrameStamp>, Refused> {
     after_run_seam();
     let step = smoothing(previous, stamp);
     if smooth(step, &buffers.probabilities, &mut buffers.state) {
-        matte_alpha(&buffers.state, buffers.work.alpha_mut());
+        curve(&buffers.state, &mut buffers.curved);
+        let (slope, offset, plain) = buffers.work.planes_mut();
+        let (width, height) = (SEGMENT_WIDTH, SEGMENT_HEIGHT);
+        let (own, curved) = (&buffers.own, &buffers.curved);
+        if !coefficients(
+            &mut buffers.guide,
+            width,
+            height,
+            own,
+            curved,
+            slope,
+            offset,
+            plain,
+        ) {
+            return Err(Refused);
+        }
         buffers.work.commit(stamp);
         store.put(&buffers.work, store_count);
     }
-    if step == Smoothing::Unchanged {
+    Ok(if step == Smoothing::Unchanged {
         previous
     } else {
         Some(stamp)
-    }
+    })
 }
 
 /// The test seam right after a run that answered: in tests it can panic, to
@@ -1161,24 +1209,52 @@ mod tests {
 
     // --- The store ---
 
+    /// A matte with no slope whose `offset` (and `plain`) all hold
+    /// `value`, a marker the store's tests read back.
     fn matte_of(generation: u64, sequence: u64, value: u8) -> Matte {
         let mut matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).unwrap();
-        matte.alpha_mut().fill(value);
+        let (_, offset, plain) = matte.planes_mut();
+        offset.fill(f32::from(value));
+        plain.fill(f32::from(value));
         matte.commit(stamp(generation, sequence));
         matte
+    }
+
+    /// A matte whose three planes hold distinct non-zero values (slope
+    /// 0.3, offset 0.5, plain 0.7), stamped, for the tests of zeroing.
+    fn full_matte(generation: u64, sequence: u64) -> Matte {
+        let mut matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).unwrap();
+        let (slope, offset, plain) = matte.planes_mut();
+        slope.fill(0.3);
+        offset.fill(0.5);
+        plain.fill(0.7);
+        matte.commit(stamp(generation, sequence));
+        matte
+    }
+
+    /// Whether all three planes of `matte` are zero.
+    fn planes_zero(matte: &Matte) -> bool {
+        all(matte.slope(), 0.0) && all(matte.offset(), 0.0) && all(matte.plain(), 0.0)
     }
 
     fn empty_matte() -> Matte {
         Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).unwrap()
     }
 
-    /// What `copy_for(frame)` gives: the stamp's sequence and the first
-    /// weight, or `None`.
+    /// What `copy_for(frame)` gives: the stamp's sequence and the marker
+    /// `matte_of` put in the `offset` plane (whose slope is zero), or
+    /// `None`.
     fn given_for(store: &MatteStore, frame: FrameStamp) -> Option<(u64, u8)> {
         let mut out = empty_matte();
         let found = store.copy_for(frame, &mut out);
         assert_eq!(found, out.stamp().is_some());
-        found.then(|| (out.stamp().map_or(0, FrameStamp::sequence), out.alpha()[0]))
+        assert!(all(out.slope(), 0.0), "the markers' mattes have no slope");
+        found.then(|| {
+            (
+                out.stamp().map_or(0, FrameStamp::sequence),
+                out.offset()[0] as u8,
+            )
+        })
     }
 
     #[test]
@@ -1190,10 +1266,10 @@ mod tests {
             panic!("poisoning the store");
         }));
         assert!(poison.is_err(), "premise: poisoned");
-        let mut out = matte_of(1, 5, 9);
+        let mut out = full_matte(1, 5);
         assert!(!store.copy_for(stamp(1, 5), &mut out));
         assert_eq!(out.stamp(), None);
-        assert!(out.alpha().iter().all(|&a| a == 0));
+        assert!(planes_zero(&out));
         assert!(!store.put(&matte_of(1, 6, 9), store.count()));
         let count = store.count();
         store.clear();
@@ -1224,13 +1300,29 @@ mod tests {
         assert_eq!(given_for(&store, stamp(1, 4)), Some((4, 40)));
     }
 
+    /// A clear leaves no plane of any slot holding anything.
+    #[test]
+    fn a_clear_zeroes_the_three_planes_of_every_slot() {
+        let store = MatteStore::new().unwrap();
+        for sequence in 1..=4 {
+            assert!(store.put(&full_matte(1, sequence), store.count()));
+        }
+        store.clear();
+        let slots = store.slots.lock().unwrap();
+        assert!(
+            slots
+                .iter()
+                .all(|slot| slot.stamp().is_none() && planes_zero(slot))
+        );
+    }
+
     #[test]
     fn copy_for_clears_its_destination_when_it_finds_none() {
         let store = MatteStore::new().unwrap();
-        let mut out = matte_of(1, 5, 9);
+        let mut out = full_matte(1, 5);
         assert!(!store.copy_for(stamp(1, 5), &mut out));
         assert_eq!(out.stamp(), None);
-        assert!(out.alpha().iter().all(|&a| a == 0));
+        assert!(planes_zero(&out));
     }
 
     #[test]
@@ -1323,9 +1415,9 @@ mod tests {
         let probabilities = [0.0_f32; 8];
         let step = weight(1_000_000_000, 2_000_000_000);
         assert!(smooth(step, &probabilities, &mut state));
-        let mut alpha = [7_u8; 8];
-        matte_alpha(&state, &mut alpha);
-        assert_eq!(alpha, [0; 8]);
+        let mut curved = [7.0_f32; 8];
+        curve(&state, &mut curved);
+        assert_eq!(curved, [0.0; 8]);
     }
 
     #[test]
@@ -1355,16 +1447,12 @@ mod tests {
             0.20,
             0.40,
         ];
-        let mut alpha = [9_u8; 11];
-        matte_alpha(&state, &mut alpha);
-        assert_eq!(alpha[..9], [0, 0, 0, 0, 255, 255, 255, 255, 0]);
-        // Off the rounding edge (39.84 and 215.16), by the formula itself.
-        let exact = |x: f32| {
-            let t = (x - 0.10) / 0.40;
-            (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
-        };
-        assert_eq!(alpha[9..], [exact(0.20), exact(0.40)]);
-        assert_eq!(alpha[9..], [40, 215]);
+        let mut curved = [9.0_f32; 11];
+        curve(&state, &mut curved);
+        assert_eq!(curved[..9], [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
+        // t = 0.25 and 0.75: 0.15625 and 0.84375, by the formula itself.
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(curved[9], 0.15625) && close(curved[10], 0.84375));
     }
 
     // --- The matte thread ---
@@ -1396,6 +1484,9 @@ mod tests {
         alive: usize,
         /// Whether the probabilities were all zero as each run began.
         zero_on_entry: Vec<bool>,
+        /// Each run that writes writes a step instead: 1 left of column
+        /// 128, 0 from it on.
+        stepped: bool,
     }
 
     type Shared = Arc<Mutex<Script>>;
@@ -1414,6 +1505,11 @@ mod tests {
             script.zero_on_entry.push(all(probabilities, 0.0));
             if let Some(p) = script.runs.pop_front().unwrap_or(Ok(Some(1.0)))? {
                 probabilities.fill(p);
+                if script.stepped {
+                    for (i, value) in probabilities.iter_mut().enumerate() {
+                        *value = f32::from(u8::from(i % SEGMENT_WIDTH < 128));
+                    }
+                }
             }
             Ok(())
         }
@@ -1477,7 +1573,11 @@ mod tests {
     /// reads (so an unread failure holds nothing back). Returns the report
     /// and the box it posted.
     fn step(link: &MatteLink, at: FrameStamp) -> (Report, *const f32) {
-        let mut own = input_of(0.5);
+        step_with(link, at, input_of(0.5))
+    }
+
+    /// As [`step`], posting `own` as the input.
+    fn step_with(link: &MatteLink, at: FrameStamp, mut own: Box<[f32]>) -> (Report, *const f32) {
         let posted = own.as_ptr();
         assert!(post(&link.mailbox, &mut own, at), "premise: posted");
         wait_until(link, |mail| {
@@ -1597,7 +1697,7 @@ mod tests {
         assert!(all(&buffers.state, 0.0), "state");
         assert!(all(&buffers.probabilities, 0.0), "probabilities");
         assert_eq!(buffers.work.stamp(), None, "working matte");
-        assert!(buffers.work.alpha().iter().all(|&a| a == 0));
+        assert!(planes_zero(&buffers.work));
     }
 
     /// A forget zeroes the probabilities (the next run finds them zero) and
@@ -1624,10 +1724,186 @@ mod tests {
         }
         let buffers = stop(&link, thread);
         assert_eq!(buffers.work.stamp(), Some(stamp(1, 3)));
+        // No blend with the outline from before the forget: weights of 0
+        // give planes of 0 whatever the input.
         assert!(
-            buffers.work.alpha().iter().all(|&a| a == 0),
+            planes_zero(&buffers.work),
             "no blend with the outline from before the forget"
         );
         assert!(all(&buffers.state, 0.0));
+    }
+    // --- The edge filter ---
+
+    /// A model input whose grey is 0.8 left of column `edge` and 0.2 from
+    /// it on, with red and blue off the grey by a pattern each and green
+    /// making up the difference: R, G, B interleaved per pixel, as
+    /// `garim_vision::segmenter_input` writes them.
+    fn input_with_edge(edge: usize) -> Box<[f32]> {
+        (0..SEGMENT_WIDTH * SEGMENT_HEIGHT)
+            .flat_map(|k| {
+                let (x, y) = (k % SEGMENT_WIDTH, k / SEGMENT_WIDTH);
+                let grey: f32 = if x < edge { 0.8 } else { 0.2 };
+                let (dr, db) = ([0.1, -0.1][x % 2], [0.15, 0.0, -0.15][(x + y) % 3]);
+                [
+                    grey + dr,
+                    grey - (0.299 * dr + 0.114 * db) / 0.587,
+                    grey + db,
+                ]
+            })
+            .collect()
+    }
+
+    /// The planes `coefficients` gives for `rgb` and `weights` on its own
+    /// scratch, as (slope, offset, plain).
+    fn planes_of(rgb: &[f32], weights: &[f32]) -> [Vec<f32>; 3] {
+        let mut scratch = GuideScratch::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).unwrap();
+        let mut planes = [
+            vec![0.0; SEGMENT_LEN],
+            vec![0.0; SEGMENT_LEN],
+            vec![0.0; SEGMENT_LEN],
+        ];
+        let [slope, offset, plain] = &mut planes;
+        let (w, h) = (SEGMENT_WIDTH, SEGMENT_HEIGHT);
+        assert!(coefficients(
+            &mut scratch,
+            w,
+            h,
+            rgb,
+            weights,
+            slope,
+            offset,
+            plain
+        ));
+        planes
+    }
+
+    /// The fake's stepped probabilities, which the first run after a build
+    /// takes as they are (a reset) and the curve keeps at 1 and 0.
+    fn stepped_weights() -> Vec<f32> {
+        (0..SEGMENT_LEN)
+            .map(|i| f32::from(u8::from(i % SEGMENT_WIDTH < 128)))
+            .collect()
+    }
+
+    /// The thread solves the planes from the input it ran and its curved
+    /// state: a stepped probability beside a grey edge (3 columns off)
+    /// gives a slope near the step, and the stored planes equal
+    /// `coefficients` called on the same data. Read as three planes one
+    /// after another the same input gives others.
+    #[test]
+    fn the_matte_thread_writes_planes_from_its_input_and_state() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script).stepped = true;
+        let thread = start(&link, &script, false);
+        assert_eq!(step(&link, stamp(1, 1)).0.built, Some(stamp(1, 1)));
+        let input = input_with_edge(131);
+        assert_eq!(step_with(&link, stamp(1, 2), input.clone()).0.successes, 1);
+        let mut stored = empty_matte();
+        assert!(link.store.copy_for(stamp(1, 2), &mut stored));
+        stop(&link, thread);
+        let [slope, offset, plain] = planes_of(&input, &stepped_weights());
+        let steepest = stored.slope().iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        eprintln!("steepest slope {steepest}");
+        assert!(steepest > 0.1, "a slope near the step");
+        assert_eq!(stored.slope(), &slope[..]);
+        assert_eq!(stored.offset(), &offset[..]);
+        assert_eq!(stored.plain(), &plain[..]);
+        let planar: Vec<f32> = (0..3)
+            .flat_map(|c| input.iter().skip(c).step_by(3).copied())
+            .collect();
+        let [misread, _, _] = planes_of(&planar, &stepped_weights());
+        let differs = misread
+            .iter()
+            .zip(stored.slope())
+            .any(|(a, b)| (a - b).abs() > 0.1);
+        assert!(differs, "a planar reading gives other planes");
+    }
+
+    /// After a step that ran, a step that failed (nothing stored), a
+    /// `Forget` and a `DropAll`, the curved weights and the edge filter's
+    /// scratch are zero; and `forget` zeroes them itself.
+    #[test]
+    fn forget_and_every_step_leave_the_guide_scratch_zero() {
+        let clear = |buffers: &MatteBuffers| buffers.guide.is_clear() && all(&buffers.curved, 0.0);
+        let ends: [&dyn Fn(&MatteLink); 4] = [
+            &|_| {},
+            &|_| {},
+            &|link| link.mailbox.section(|desk| desk.forget()),
+            &|link| link.mailbox.section(|desk| desk.drop_all()),
+        ];
+        // Each case on a thread of its own: a build and a run; the second
+        // case's next run fails; the third and fourth then forget or drop
+        // everything, which the thread takes at its next input.
+        for (case, end) in ends.iter().enumerate() {
+            let link = link();
+            let script = Shared::default();
+            super::super::lock(&script).stepped = true;
+            if case == 1 {
+                super::super::lock(&script)
+                    .runs
+                    .extend([Ok(Some(1.0)), Err(RETRY)]);
+            }
+            let thread = start(&link, &script, false);
+            step(&link, stamp(1, 1));
+            let report = step_with(&link, stamp(1, 2), input_with_edge(131)).0;
+            assert_eq!(report.successes, 1, "case {case}: premise: a run");
+            if case == 1 {
+                let failed = step_with(&link, stamp(1, 3), input_with_edge(131)).0;
+                assert!(failed.failure.is_some(), "premise: a failed step");
+            }
+            end(&link);
+            if case >= 2 {
+                step_with(&link, stamp(1, 4), input_with_edge(131));
+            }
+            let buffers = stop(&link, thread);
+            assert!(clear(&buffers), "case {case}");
+        }
+        // `forget` itself, on buffers a step left written.
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.own.copy_from_slice(&input_with_edge(131));
+        buffers.probabilities.copy_from_slice(&stepped_weights());
+        let store = MatteStore::new().unwrap();
+        let ran = smooth_and_store(&mut buffers, &store, None, stamp(1, 1), store.count());
+        assert_eq!(ran, Ok(Some(stamp(1, 1))));
+        assert!(!clear(&buffers), "premise: the step left them written");
+        buffers.forget();
+        assert!(clear(&buffers));
+    }
+
+    /// A filter that refuses its buffers (here an own box one value short,
+    /// which the loop's own buffers cannot be) stores nothing, leaves the
+    /// working matte unstamped, and through the loop is a failed step of
+    /// kind `Retry` after which the state is zeroed and the segmenter kept.
+    #[test]
+    fn a_refused_filter_stores_nothing_and_leaves_the_working_matte_unstamped() {
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.own = vec![0.5; SEGMENT_INPUT_LEN - 1].into_boxed_slice();
+        buffers.probabilities.fill(1.0);
+        buffers.work.commit(stamp(1, 1));
+        let store = MatteStore::new().unwrap();
+        let refused = smooth_and_store(&mut buffers, &store, None, stamp(1, 2), store.count());
+        assert_eq!(refused, Err(Refused));
+        assert_eq!(buffers.work.stamp(), None);
+        assert_eq!(given_for(&store, stamp(1, 2)), None);
+
+        let link = link();
+        let script = Shared::default();
+        let thread = start(&link, &script, false);
+        step(&link, stamp(1, 1));
+        let short = vec![0.5; SEGMENT_INPUT_LEN - 1].into_boxed_slice();
+        let report = step_with(&link, stamp(1, 2), short).0;
+        assert_eq!(
+            report.failure,
+            Some(Failure {
+                kind: FailureKind::Retry,
+                stamp: stamp(1, 2)
+            })
+        );
+        assert_eq!(given_for(&link.store, stamp(1, 2)), None);
+        assert_eq!(super::super::lock(&script).alive, 1, "the segmenter kept");
+        let buffers = stop(&link, thread);
+        assert!(all(&buffers.state, 0.0) && all(&buffers.probabilities, 0.0));
+        assert_eq!(buffers.work.stamp(), None);
     }
 }

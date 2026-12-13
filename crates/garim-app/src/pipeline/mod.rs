@@ -1427,7 +1427,10 @@ mod tests {
         let mut matte =
             garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
                 .unwrap();
-        matte.alpha_mut().fill(9);
+        let (slope, offset, plain) = matte.planes_mut();
+        slope.fill(0.3);
+        offset.fill(0.5);
+        plain.fill(0.7);
         matte.commit(stamp);
         assert!(link.store.put(&matte, link.store.count()));
         shared.request_stop();
@@ -1442,5 +1445,8 @@ mod tests {
         };
         pipeline.stop();
         assert!(!link.store.copy_for(stamp, &mut matte));
+        assert!(matte.slope().iter().all(|&s| s == 0.0));
+        assert!(matte.offset().iter().all(|&o| o == 0.0));
+        assert!(matte.plain().iter().all(|&p| p == 0.0));
     }
 }

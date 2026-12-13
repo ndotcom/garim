@@ -269,6 +269,36 @@ fn background_effect_allocates_nothing_per_frame() {
     }
 }
 
+/// The matte thread's edge filter and the clear of its scratch allocate
+/// nothing once the scratch and the planes exist.
+#[test]
+fn coefficients_allocates_nothing() {
+    use garim_render::{GuideScratch, MATTE_HEIGHT, MATTE_WIDTH, coefficients};
+    let (width, height) = (MATTE_WIDTH, MATTE_HEIGHT);
+    let len = width * height;
+    let rgb: Vec<f32> = (0..3 * len).map(|i| (i % 255) as f32 / 255.0).collect();
+    let weights: Vec<f32> = (0..len).map(|i| ((i % width) < 128) as u8 as f32).collect();
+    let mut scratch = GuideScratch::new(width, height).unwrap();
+    let mut planes = [vec![0.0; len], vec![0.0; len], vec![0.0; len]];
+    let [slope, offset, plain] = &mut planes;
+    let mut ran = false;
+    let counted = allocations_in(|| {
+        ran = coefficients(
+            &mut scratch,
+            width,
+            height,
+            &rgb,
+            &weights,
+            slope,
+            offset,
+            plain,
+        );
+        scratch.clear();
+    });
+    assert!(ran);
+    assert_eq!(counted, 0);
+}
+
 /// Every whole-frame and per-face policy.
 fn every_policy() -> [PolicyOutput; 8] {
     use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};

@@ -258,13 +258,17 @@ that weakens one needs an ADR and explicit user approval.
   generation ends, overwritten when the plan is next built, and never
   read for another frame, logged, written or compared (ADR-0025).
 - The background effect (ADR-0028) keeps the matte thread's smoothing
-  state, probabilities and working matte (an outline, not a camera
-  picture), the matte store's four mattes, the output thread's one copy
-  and the mailbox's three input buffers (camera pictures downscaled to
-  256x144): bounded, zeroed when the effect is switched off (the output's
+  state, probabilities, curved weights and working matte, and the scratch
+  of its edge filter (during a step the input's grey and sums over it;
+  zero between steps); the matte store's four mattes; the output thread's
+  one copy; and the mailbox's three input buffers (camera pictures
+  downscaled to 256x144). A matte is three planes at 256x144: the
+  outline's weights, and two computed from the outline and from the
+  brightness of the picture it was run on, so a matte is derived from a
+  camera picture (ADR-0028's amendment on the edge filter). These are bounded, zeroed when the effect is switched off (the output's
   copy at that thread's next attempt to send, as on a new generation),
-  freed with the loop (a matte thread left behind keeps its own until
-  its step returns or the process ends; an inference thread left behind
+  freed with the loop (a matte thread left behind keeps its own, the
+  filter's scratch included, until its step returns or the process ends; an inference thread left behind
   inside a detection that does not return keeps its own input buffer as
   it keeps the frame it is detecting), never logged, written or compared. On the first frame of a new
   capture generation the store, the waiting input and the inference

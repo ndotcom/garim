@@ -1823,7 +1823,7 @@ mod tests {
     /// A matte run on frame `sequence` of the test generation.
     fn matte_run_on(input: &FrameBuffer, sequence: u64) -> crate::matte::Matte {
         let mut matte = crate::matte::Matte::new(4, 3).unwrap();
-        matte.alpha_mut().fill(255);
+        matte.planes_mut().1.fill(1.0);
         matte.commit(
             input
                 .frame(generation(), sequence, at(sequence * 33))

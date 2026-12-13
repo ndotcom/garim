@@ -6,7 +6,8 @@
 //! [`FrameCover::new`]); a render error is returned as `Err`, which
 //! `garim_core::compose` turns into the neutral frame, never the raw frame
 //! (ADR-0004). Integer arithmetic, and in the artwork and the mask's
-//! geometry `f32` with IEEE basic operations and square root only, so the
+//! geometry `f32`, and in the background matte's edge filter and composite
+//! `f32` and `f64`, with IEEE basic operations and square root only, so the
 //! output is the same on every platform. A mosaic or a blur reduces detail;
 //! Garim covers faces with them and makes no further claim about what they
 //! hide.
@@ -19,6 +20,7 @@ mod blur;
 mod composite;
 mod dental_mask;
 mod frame_cover;
+mod guided;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod hooks;
@@ -35,6 +37,7 @@ mod whole_frame;
 pub use artwork::{Artwork, CoverArtwork};
 pub use composite::{MATTE_HEIGHT, MATTE_WIDTH};
 pub use frame_cover::FrameCover;
+pub use guided::{GuideScratch, coefficients};
 pub use mask_geometry::{MaskShape, MaskTestPoints};
 pub use settings::{
     BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MaskKind, MosaicSize, RenderSettings,

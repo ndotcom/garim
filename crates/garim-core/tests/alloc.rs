@@ -447,7 +447,7 @@ fn compose_with_a_matte_allocates_nothing() {
     let covered = CoverPolicy::new().update(&face, &config, &mut plan);
     assert_eq!(covered, PolicyOutput::Covered);
     let mut matte = Matte::new(256, 144).unwrap();
-    matte.alpha_mut().fill(255);
+    matte.planes_mut().1.fill(1.0);
     matte.commit(frame.stamp());
     let mut cover = ReadsMatte {
         saw: None,
