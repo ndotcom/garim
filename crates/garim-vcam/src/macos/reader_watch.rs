@@ -41,8 +41,9 @@ use crate::camera::{ReaderCount, Signals};
 use crate::reader_watch::ReaderWatch;
 
 /// How old the last completed look may be before the count is `Unknown`:
-/// two missed looks.
-const STALE_AFTER: Duration = BACKSTOP.saturating_mul(2);
+/// two missed looks. Published as
+/// [`reader_count_stale_after`](crate::reader_count_stale_after).
+pub(crate) const STALE_AFTER: Duration = BACKSTOP.saturating_mul(2);
 
 /// `Shared::looked` before any look has completed.
 const NEVER: u64 = u64::MAX;
