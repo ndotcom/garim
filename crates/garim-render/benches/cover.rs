@@ -713,6 +713,82 @@ fn background_cover(c: &mut Criterion) {
     group.finish();
 }
 
+/// `composite/1080p_blur_soft_edge`: the `720p_blur_soft_edge` row at
+/// 1920x1080 (no budget row; recorded as a figure).
+fn composite_1080p(c: &mut Criterion) {
+    use garim_render::BackgroundEffect;
+    let size = FrameSize::new(1920, 1080).unwrap();
+    let camera = pattern(size);
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let plan = fake_plan(frame.stamp(), PolicyOutput::NoPerson, &[]);
+    let mut matte = garim_render::hooks::soft_edge_matte();
+    matte.commit(frame.stamp());
+    let settings = RenderSettings {
+        background: BackgroundEffect::Blur,
+        ..settings(CoverStyle::Mosaic, false)
+    };
+    let artwork = CoverArtwork {
+        whole_frame: Some(FittedPicture::fit(&picture(), size).unwrap()),
+        ..artwork()
+    };
+    let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+    let mut group = c.benchmark_group("composite");
+    group.bench_function("1080p_blur_soft_edge", |b| {
+        b.iter(|| {
+            run_cover_with_matte(
+                &mut cover,
+                black_box(frame),
+                &plan,
+                Some(&matte),
+                out.frame_mut(),
+            )
+            .unwrap()
+        });
+    });
+    group.finish();
+}
+
+/// `guided/coefficients_256x144`: the matte thread's edge filter on a
+/// 256x144 input with a stepped weight, then the clear of its scratch, as
+/// one step of the matte thread does.
+fn guided(c: &mut Criterion) {
+    use garim_render::{GuideScratch, MATTE_HEIGHT, MATTE_WIDTH, coefficients};
+    let (width, height) = (MATTE_WIDTH, MATTE_HEIGHT);
+    let len = width * height;
+    let rgb: Vec<f32> = (0..3 * len as u32)
+        .map(|i| f32::from((i as u8) ^ (i.wrapping_mul(0x9E37_79B1) >> 24) as u8) / 255.0)
+        .collect();
+    let weights: Vec<f32> = (0..len)
+        .map(|i| f32::from(u8::from(i % width < 128)))
+        .collect();
+    let mut scratch = GuideScratch::new(width, height).unwrap();
+    let mut planes = [vec![0.0; len], vec![0.0; len], vec![0.0; len]];
+    let [slope, offset, plain] = &mut planes;
+    let mut group = c.benchmark_group("guided");
+    group.bench_function("coefficients_256x144", |b| {
+        b.iter(|| {
+            let ran = coefficients(
+                &mut scratch,
+                width,
+                height,
+                black_box(&rgb),
+                black_box(&weights),
+                slope,
+                offset,
+                plain,
+            );
+            scratch.clear();
+            ran
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     covers,
@@ -721,6 +797,8 @@ criterion_group!(
     mask_cover,
     gate,
     composite,
+    composite_1080p,
+    guided,
     background_cover
 );
 criterion_main!(benches);
