@@ -72,8 +72,11 @@ impl DownloadError {
 
 /// Fetches `wanted` into `dir` and returns the finished file's path,
 /// `dir/<file>`, replacing a file of that name only with verified bytes.
-/// One attempt; `deadline` bounds the whole of it on the clock `now`, and
-/// each request gets what is left of it.
+/// One attempt. On the clock `now`, `deadline` bounds every request (each
+/// gets what is left of it) and every further read of the body; the read
+/// that ends a body is bounded by the request's own timeout, and a body
+/// whose bytes have all arrived is checked and kept even when the deadline
+/// passed while it was written.
 ///
 /// `dir` and its parent are made when missing (the parent's parent must
 /// exist) and must be real, private directories of the user's
@@ -172,18 +175,27 @@ fn receive(
     let mut buffer = vec![0u8; CHUNK];
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
+    // The deadline is checked before reading again, after an `Interrupted`
+    // and after a read that gave bytes: a reader that answers `Interrupted`
+    // forever, or a body that trickles past it, ends there. The read that
+    // ends the body is not checked, so a body whose bytes have all arrived
+    // goes on to the length and hash checks whatever the clock says.
+    let timed_out = || now() >= deadline;
     loop {
-        // At the top of each turn, so a reader that answers `Interrupted`
-        // forever still ends at the deadline.
-        if now() >= deadline {
-            return Err(DownloadError::Fetch(FailureKind::Timeout));
-        }
         let read = match body.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                if timed_out() {
+                    return Err(DownloadError::Fetch(FailureKind::Timeout));
+                }
+                continue;
+            }
             Err(error) => return Err(DownloadError::Fetch(fetch::body_error_kind(&error))),
         };
+        if timed_out() {
+            return Err(DownloadError::Fetch(FailureKind::Timeout));
+        }
         // A reader that claims more bytes than the buffer holds is a fault
         // on this side, not a wrong file from the server.
         let chunk = buffer.get(..read).ok_or(DownloadError::File)?;

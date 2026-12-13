@@ -510,6 +510,39 @@ fn the_deadline_passing_between_chunks_ends_it() {
     assert!(fixture.entries().is_empty());
 }
 
+/// The deadline passes once every signed byte is on disk (while the last
+/// chunk is written, before the read that ends the body): the complete
+/// file is kept.
+#[test]
+fn bytes_complete_then_the_deadline_then_the_end_finishes() {
+    let fixture = Fixture::new("complete-then-deadline");
+    let bytes = body(1000);
+    let signed = signed(&bytes);
+    let mut script = Script {
+        replies: vec![ok(Some(1000), chunks(&bytes, 500))].into(),
+        asked: Rc::clone(&fixture.asked),
+        clock: Rc::clone(&fixture.clock),
+    };
+    let part = fixture.part();
+    let deadline = fixture.start + BUDGET;
+    let clock = Rc::clone(&fixture.clock);
+    let size = signed.size;
+    let now = move || {
+        let complete = fs::metadata(&part).is_ok_and(|meta| meta.len() == size);
+        if complete { deadline } else { clock.get() }
+    };
+    let path = download(
+        &fixture.dir,
+        &wanted(NAME, &signed),
+        &mut script,
+        deadline,
+        &now,
+    );
+    assert_eq!(path, Ok(fixture.target()));
+    assert_eq!(fs::read(fixture.target()).unwrap(), bytes);
+    assert_eq!(fixture.entries(), [NAME]);
+}
+
 #[test]
 fn endless_interrupted_reads_end_at_the_deadline() {
     let fixture = Fixture::new("endless-interrupted");
@@ -628,12 +661,15 @@ fn the_scan_sees_a_caller() {
     let seam = format!(
         "mod fetch;\nmod download;\npub(crate) trait GetBody {{\n{open}\n}}\n\
          pub(crate) struct Opened {{\n    pub(crate) body: Box<dyn io::Read>,\n}}\n\
-         fn after() -> Opened {{}}\n"
+         fn after() -> Opened {{}}\n\
+         fn through() {{\n    let opened = fetch.open(&uri, left)?;\n}}\n"
     );
+    let opens_a_file = "fn read() {\n    let file = options.open(path)?;\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
         ("settings.rs", call.to_owned()),
+        ("settings.rs", opens_a_file.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -659,6 +695,7 @@ fn the_scan_sees_a_caller() {
             format!("settings.rs: {caught}"),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
+            "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
             format!("updater/other.rs: {}", open.trim()),
         ]
     );
@@ -682,8 +719,8 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The lines of `files` (path, text) that name the download library, as
-/// `path: line`. Skipped: paths with a `tests` component or named
+/// The lines of `files` (path, text) that name the download library, or
+/// under `updater/` call `.open(`, as `path: line`. Skipped: paths with a `tests` component or named
 /// `tests.rs`, the library's own three files, comment lines, and the rest
 /// of a file from a line `#[cfg(test)]` followed by `mod tests {`. In
 /// `updater/mod.rs` the declarations are allowed: the line `mod download;`
@@ -700,8 +737,9 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
             continue;
         }
         let seam = name == "updater/mod.rs";
+        let updater = name.starts_with("updater/");
         found.extend(
-            calling_lines(&text.replace("\r\n", "\n"), seam)
+            calling_lines(&text.replace("\r\n", "\n"), seam, updater)
                 .into_iter()
                 .map(|line| format!("{name}: {line}")),
         );
@@ -710,8 +748,10 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 }
 
 /// The trimmed lines of one file's `text` that name the library; `seam`
-/// allows the declarations of `updater/mod.rs`.
-fn calling_lines(text: &str, seam: bool) -> Vec<String> {
+/// allows the declarations of `updater/mod.rs`. In a file of the updater
+/// (`updater`), where a `Fetch` is in reach, a call `.open(` is one too:
+/// a call through the seam need not name any of the library's items.
+fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     const NAMES: [&str; 8] = [
         "download::",
         "GetBody",
@@ -748,7 +788,8 @@ fn calling_lines(text: &str, seam: bool) -> Vec<String> {
         if seam && trimmed.contains("mod download;") {
             continue;
         }
-        if NAMES.iter().any(|name| trimmed.contains(name)) {
+        let opens = updater && trimmed.contains(".open(");
+        if opens || NAMES.iter().any(|name| trimmed.contains(name)) {
             found.push(trimmed.to_owned());
         }
     }
