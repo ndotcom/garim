@@ -3,8 +3,9 @@
 //! which installs both into a context.
 //!
 //! Invariants: both themes are installed together and follow the system's
-//! theme; when the system reports none (winit 0.30 on Linux), the window
-//! uses the fallback theme its opener passes to [`apply`]. Widgets take
+//! theme unless the opener forces one (only the development example does);
+//! when the system reports none (winit 0.30 on Linux), the window uses the
+//! fallback theme its opener passes to [`apply`]. Widgets take
 //! Garim's own colours from [`tokens::palette`]`(ctx.theme())` each pass.
 
 #[cfg(test)]
@@ -14,17 +15,19 @@ pub mod tokens;
 
 use egui::{Shadow, Style, TextStyle, Theme, ThemePreference};
 
-/// Installs Garim's fonts and its light and dark styles into `ctx`, keeps
-/// following the system's theme, and makes `without_system_theme` the theme
-/// used when the system reports none (egui's own fallback is dark). Call
-/// once, before the first pass.
-pub fn apply(ctx: &egui::Context, without_system_theme: Theme) {
+/// Installs Garim's fonts and its light and dark styles into `ctx`, and
+/// makes `without_system_theme` the theme used when the system reports none
+/// (egui's own fallback is dark). With `forced` `None` the window keeps
+/// following the system's theme; `Some` draws it in that theme whatever the
+/// system's is (egui also tells the native title bar). Call once, before the
+/// first pass.
+pub fn apply(ctx: &egui::Context, without_system_theme: Theme, forced: Option<Theme>) {
     ctx.set_fonts(fonts::definitions());
     for theme in [Theme::Light, Theme::Dark] {
         ctx.set_style_of(theme, style(theme));
     }
     ctx.options_mut(|options| {
-        options.theme_preference = ThemePreference::System;
+        options.theme_preference = forced.map_or(ThemePreference::System, ThemePreference::from);
         options.fallback_theme = without_system_theme;
     });
 }
@@ -70,8 +73,32 @@ mod tests {
 
     fn applied_with(without_system_theme: Theme) -> egui::Context {
         let ctx = egui::Context::default();
-        apply(&ctx, without_system_theme);
+        apply(&ctx, without_system_theme, None);
         ctx
+    }
+
+    #[test]
+    fn a_forced_theme_wins_over_the_systems() {
+        for (forced, preference, system) in [
+            (Theme::Dark, ThemePreference::Dark, Theme::Light),
+            (Theme::Light, ThemePreference::Light, Theme::Dark),
+        ] {
+            let ctx = egui::Context::default();
+            apply(&ctx, Theme::Light, Some(forced));
+            assert_eq!(ctx.options(|o| o.theme_preference), preference);
+            assert_eq!(ctx.theme(), forced, "before a pass");
+            reported(&ctx, system);
+            assert_eq!(ctx.theme(), forced, "system {system:?}");
+        }
+    }
+
+    #[test]
+    fn no_forced_theme_follows_the_system() {
+        let ctx = egui::Context::default();
+        apply(&ctx, Theme::Light, None);
+        assert_eq!(ctx.options(|o| o.theme_preference), ThemePreference::System);
+        reported(&ctx, Theme::Dark);
+        assert_eq!(ctx.theme(), Theme::Dark);
     }
 
     /// One pass in which the system reports `system_theme`.
