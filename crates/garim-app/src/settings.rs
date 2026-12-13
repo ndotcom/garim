@@ -35,6 +35,7 @@
 //! | --- | --- |
 //! | `style` | `mask`, `mosaic`, `emoji` |
 //! | `colour` | `white`, `beige`, `pink`, `blue`, `sky`, `black` |
+//! | `mask-shape` | `first`, `second` |
 //! | `mosaic` | `medium`, `fine`, `coarse` |
 //! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
 //! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
@@ -107,7 +108,7 @@ use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
 use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};
-use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize, RenderSettings};
+use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MaskKind, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
 use crate::artwork::BackgroundPicture;
@@ -163,6 +164,10 @@ pub struct UserSettings {
     /// A file without the key reads as on; a value that is not `on` or
     /// `off` (any other string, or not a string) reads as off.
     pub auto_update: AutoUpdate,
+    /// Which of the two mask designs the health-mask style draws (ADR-0025,
+    /// amendment of 2026-12-13). Read by the 마스크 style only; kept under
+    /// the others.
+    pub mask_shape: MaskKind,
 }
 
 impl Default for UserSettings {
@@ -179,6 +184,7 @@ impl Default for UserSettings {
             background_picture: BackgroundPicture::default(),
             language: LanguageChoice::default(),
             auto_update: AutoUpdate::default(),
+            mask_shape: MaskKind::Dental,
         }
     }
 }
@@ -237,9 +243,7 @@ impl UserSettings {
                 mask_hold: self.style == CoverStyle::Mask,
                 background: self.background,
                 picture: if in_use { ready } else { None },
-                // No setting chooses the mask's shape: the product draws
-                // and tests the dental one.
-                mask_kind: garim_render::MaskKind::Dental,
+                mask_kind: self.mask_shape,
             },
             covering: Covering::On,
         }
@@ -552,6 +556,13 @@ fn settings_from(table: &Table) -> UserSettings {
             defaults.language,
         ),
         auto_update: read_auto_update(table, defaults.auto_update),
+        mask_shape: read_key(
+            table,
+            "mask-shape",
+            &ALL_MASK_SHAPES,
+            mask_shape_name,
+            defaults.mask_shape,
+        ),
     }
 }
 
@@ -638,6 +649,7 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
     for (key, name) in [
         ("style", style_name(settings.style)),
         ("colour", swatch_name(settings.colour)),
+        ("mask-shape", mask_shape_name(settings.mask_shape)),
         ("mosaic", mosaic_name(settings.mosaic)),
         ("emoji", emoji_name(settings.emoji)),
         ("face-lost", face_lost_name(settings.face_lost)),
@@ -829,6 +841,23 @@ const fn auto_update_name(auto_update: AutoUpdate) -> &'static str {
     match auto_update {
         AutoUpdate::On => "on",
         AutoUpdate::Off => "off",
+    }
+}
+
+/// The two mask designs in the order the window shows them: the first, the
+/// second. The first is [`MaskKind`]'s default, what a file without the
+/// key `mask-shape` reads as.
+pub const ALL_MASK_SHAPES: [MaskKind; 2] = [MaskKind::Dental, MaskKind::ThreePanel];
+
+/// The file's word for `shape`: its position in the window, since the file
+/// is text the user opens and the designs have no name. The words are
+/// positions, so a new shape is appended to [`ALL_MASK_SHAPES`] and given
+/// the next word here, never inserted: an installed user's `first` must
+/// stay the shape drawn today.
+const fn mask_shape_name(shape: MaskKind) -> &'static str {
+    match shape {
+        MaskKind::Dental => "first",
+        MaskKind::ThreePanel => "second",
     }
 }
 

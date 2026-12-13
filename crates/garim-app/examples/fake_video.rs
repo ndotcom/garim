@@ -51,7 +51,9 @@
 //! screen stands in place of the main screen and the picker. `--theme
 //! light | dark` draws the window in that theme whatever the system's is;
 //! the tray keeps the system's look. `--face square | generated` chooses
-//! what the detector reports (below). Any other
+//! what the detector reports (below). `--mask-shape first | second` sets
+//! the stored mask shape, the first or the second of the window's two
+//! (default `first`). Any other
 //! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
@@ -66,8 +68,9 @@
 //! scripted landmarks are not a real face's. With `--face generated` the
 //! detector and the landmarker report a generated face's points (built
 //! once at start, one set per pixel of the face's centre across the
-//! frame, each kept only where the product's mask gate says it may start
-//! a mask), at the set nearest to the square's centre, under the
+//! frame, each kept only where the product's mask gate says, under each
+//! mask kind, that it may start a mask), at the set nearest to the square's
+//! centre, under the
 //! product's own gate: under `mask` the real mask is drawn by the pose
 //! fitted to those points and moves with the square, stopping near the
 //! frame's edges where the square runs on. The picture still shows the
@@ -107,7 +110,7 @@ use garim_app::artwork::Backgrounds;
 use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
-use garim_app::settings::UserSettings;
+use garim_app::settings::{ALL_MASK_SHAPES, UserSettings};
 use garim_app::source::Source;
 use garim_app::updater::{FailureKind, UpdateState};
 use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
@@ -130,7 +133,7 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | picker | about | help] [--theme light | dark] \
-    [--face square | generated]";
+    [--face square | generated] [--mask-shape first | second]";
 
 /// What the detector reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,8 +185,8 @@ impl GeneratedFaces {
 /// The generated face at every centre from [`FIRST_CENTRE`] to
 /// [`LAST_CENTRE`], at the frame's vertical middle, looking at the camera
 /// with eyes 20 pixels apart; a position is kept only where the generator
-/// gives a face and the product's mask gate says it may keep and start a
-/// mask. Empty when none is kept.
+/// gives a face and the product's mask gate says, under each mask kind,
+/// that it may keep and start a mask. Empty when none is kept.
 fn generated_faces() -> GeneratedFaces {
     let size = support::size();
     let (mut positions, mut points) = (Vec::new(), Vec::new());
@@ -198,9 +201,13 @@ fn generated_faces() -> GeneratedFaces {
         let Some((set, track)) = plausible_face(spec, size) else {
             continue;
         };
-        let readiness =
-            MaskReady::new().readiness(garim_render::MaskKind::Dental, &track, &set, size);
-        if !(readiness.ready && readiness.ready_to_start) {
+        // Under both kinds, so a click on the other shape in the window
+        // keeps the face masked.
+        let ready = ALL_MASK_SHAPES.iter().all(|kind| {
+            let readiness = MaskReady::new().readiness(*kind, &track, &set, size);
+            readiness.ready && readiness.ready_to_start
+        });
+        if !ready {
             continue;
         }
         let x = i32::try_from(x).expect("a centre inside the frame");
@@ -352,9 +359,16 @@ struct Options {
 fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
     let (mut background, mut model) = (None, None);
-    let (mut start, mut theme, mut face) = (None, None, None);
+    let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--mask-shape" if mask_shape.is_none() => {
+                mask_shape = Some(match arguments.next()?.as_str() {
+                    "first" => ALL_MASK_SHAPES[0],
+                    "second" => ALL_MASK_SHAPES[1],
+                    _ => return None,
+                });
+            }
             "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
             "--screen" if start.is_none() => start = Some(start_named(&arguments.next()?)?),
             "--theme" if theme.is_none() => theme = Some(theme_named(&arguments.next()?)?),
@@ -383,7 +397,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                 });
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
-            | "--theme" | "--face" => return None,
+            | "--theme" | "--face" | "--mask-shape" => return None,
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
@@ -412,6 +426,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         user: UserSettings {
             language: language.unwrap_or_default(),
             background,
+            mask_shape: mask_shape.unwrap_or(user.mask_shape),
             ..user
         },
         setup,
@@ -676,6 +691,7 @@ fn feed(received: &mpsc::Receiver<Feed>) {
 mod tests {
     use super::*;
     use garim_core::PixelRect;
+    use garim_render::MaskKind;
 
     /// How many centres the generated face is tried at.
     const POSITIONS: u32 = LAST_CENTRE - FIRST_CENTRE + 1;
@@ -744,6 +760,29 @@ mod tests {
         for (name, effect) in names {
             let options = parsed(&["--background", name]).unwrap();
             assert_eq!(options.user.background, effect, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_mask_shape_option_takes_first_and_second() {
+        assert_eq!(parsed(&[]).unwrap().user.mask_shape, MaskKind::Dental);
+        for (word, kind) in [
+            ("first", MaskKind::Dental),
+            ("second", MaskKind::ThreePanel),
+        ] {
+            let options = parsed(&["mosaic", "--mask-shape", word]).unwrap();
+            assert_eq!(options.user.mask_shape, kind, "{word}");
+            assert_eq!(options.user.style, CoverStyle::Mosaic, "{word}");
+        }
+        let refused: [&[&str]; 5] = [
+            &["--mask-shape"],
+            &["--mask-shape", "first", "--mask-shape", "second"],
+            &["--mask-shape", "third"],
+            &["--mask-shape", "three-panel"],
+            &["--mask-shape=second"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
         }
     }
 
@@ -954,14 +993,16 @@ mod tests {
         }
         assert!(widest <= MOST_STEP, "widest gap {widest}");
         for (position, points) in faces.positions.iter().zip(faces.points.iter()) {
-            let readiness = MaskReady::new().readiness(
-                garim_render::MaskKind::Dental,
-                &position.track,
-                points,
-                support::size(),
-            );
             let at = position.x;
-            assert!(readiness.ready && readiness.ready_to_start, "x {at}");
+            // Under both kinds, so the shape chosen in the window keeps it masked.
+            for kind in ALL_MASK_SHAPES {
+                let readiness =
+                    MaskReady::new().readiness(kind, &position.track, points, support::size());
+                assert!(
+                    readiness.ready && readiness.ready_to_start,
+                    "x {at} {kind:?}"
+                );
+            }
             assert!(position.track.rect().width >= 38, "x {at}");
         }
         // Reported by the run that shows the positions.
@@ -989,14 +1030,24 @@ mod tests {
     }
 
     /// The demo's generated setup run through the harness under 마스크 (the
-    /// window's settings with the mask's hold on): over 30 frames in which
-    /// the face moves, each is published masked, never blurred instead.
+    /// window's settings with the mask's hold on), under each mask kind:
+    /// over 30 frames in which the face moves, each is published masked,
+    /// never blurred instead.
     #[test]
     fn a_generated_face_is_published_masked_not_blurred() {
+        for kind in ALL_MASK_SHAPES {
+            a_generated_face_is_published_masked_under(kind);
+        }
+    }
+
+    fn a_generated_face_is_published_masked_under(kind: MaskKind) {
         let faces = Arc::new(generated_faces());
         let from = first_move(&faces);
+        // `mask_hold_settings` leaves the kind at its default: set it here.
+        let mut settings = support::mask_hold_settings();
+        settings.render.mask_kind = kind;
         let mut harness = Setup {
-            settings: support::mask_hold_settings(),
+            settings,
             ..generated_setup(&faces, Model::Missing)
         }
         .start();

@@ -2,14 +2,16 @@
 //! The three controls under the preview (`docs/ui-spec.md` section 4):
 //! 가리는 방식, a segmented control of four (마스크, 모자이크, 이모지,
 //! 비활성), below it the middle control the mode selects, in a slot of one
-//! fixed height (the six colour swatches (마스크 색), the three mosaic
-//! sizes, the six emoji, or under 비활성 one sentence and no control), and
-//! below the slot 배경, a segmented control of three (그대로, 흐림, 이미지).
+//! fixed height (two mask-shape buttons, a divider and the six colour
+//! swatches (마스크 색), the three mosaic sizes, the six emoji, or under
+//! 비활성 one sentence and no control), and below the slot 배경, a
+//! segmented control of three (그대로, 흐림, 이미지).
 //!
 //! Invariants:
 //! - These controls choose how a face is covered and what is drawn behind
-//!   the person: they change only `style`, `colour`, `mosaic`, `emoji` and
-//!   `background`, and pass every other setting through as it came. The
+//!   the person: they change only `style`, `mask_shape`, `colour`,
+//!   `mosaic`, `emoji` and `background`, and pass every other setting
+//!   through as it came. The
 //!   fourth segment, 비활성, is the one place in the program that switches
 //!   covering off: it is reported as [`ControlsOutput::covering`], never
 //!   stored in the settings, and any other style's segment switches it on
@@ -44,14 +46,14 @@ use std::sync::Arc;
 use egui::accesskit::Role;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontSelection, Galley, Id, Painter, Pos2, Rect,
-    Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, WidgetText,
-    pos2, vec2,
+    Response, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo,
+    WidgetText, epaint::QuadraticBezierShape, pos2, vec2,
 };
 use garim_core::{CoverStyle, Covering};
-use garim_render::{BackgroundEffect, EmojiChoice, MosaicSize};
+use garim_render::{BackgroundEffect, EmojiChoice, MaskKind, MosaicSize};
 
 use crate::i18n::Strings;
-use crate::settings::{OFFERED_STYLES, Swatch, UserSettings};
+use crate::settings::{ALL_MASK_SHAPES, OFFERED_STYLES, Swatch, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::window::group::{Item, ItemLook, focus_ring, group, group_enabled, item_id, pressed};
@@ -82,6 +84,10 @@ const SWATCH_TICK: f32 = 16.0;
 /// The box of the link's chevron: the bar's icon box, as the box of
 /// Settings' row to About.
 const CHEVRON_BOX: f32 = 18.0;
+/// The width of the line between the shape buttons and the swatches.
+const DIVIDER: f32 = 1.0;
+/// The width of a shape button's outline.
+const OUTLINE: f32 = 1.5;
 
 const fn max(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
@@ -97,6 +103,9 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     SEGMENT_IDS[2],
     SEGMENT_IDS[3],
     OFF_NOTE_ID,
+    MASK_SHAPE_ID,
+    MASK_SHAPE_IDS[0],
+    MASK_SHAPE_IDS[1],
     "controls-mask-colour",
     "controls-mosaic-size",
     "controls-emoji",
@@ -177,6 +186,13 @@ const OFF_SEGMENT: usize = 3;
 
 /// The sentence the middle slot holds under 비활성.
 const OFF_NOTE_ID: &str = "controls-off-note";
+
+/// The shape group's name, for a screen reader only: the group has no
+/// visible label.
+const MASK_SHAPE_ID: &str = "controls-mask-shape";
+/// The names of [`ALL_MASK_SHAPES`], in its order: ordinals, since the two
+/// designs have no name.
+const MASK_SHAPE_IDS: [&str; 2] = ["controls-mask-shape-first", "controls-mask-shape-second"];
 
 const SWATCHES: [Swatch; 6] = [
     Swatch::White,
@@ -542,7 +558,11 @@ fn middle_control(
     }
     match next.style {
         CoverStyle::Mask => {
-            if let Some(index) = swatches(ui, strings, slot, next.colour) {
+            let (shape, colour) = mask_row(ui, strings, slot, (next.mask_shape, next.colour));
+            if let Some(index) = shape {
+                next.mask_shape = ALL_MASK_SHAPES[index];
+            }
+            if let Some(index) = colour {
                 next.colour = SWATCHES[index];
             }
         }
@@ -733,20 +753,31 @@ fn row_items<'a>(area: Rect, names: &'a [String]) -> Vec<Item<'a>> {
         .collect()
 }
 
-/// 마스크 색: the six swatches, the chosen one ticked.
-fn swatches(ui: &mut Ui, strings: &Strings, slot: Rect, colour: Swatch) -> Option<usize> {
+/// 마스크: two shape buttons, a divider, the six swatches, in one row under
+/// the label row of 마스크 색, which names the colours (the shape group has
+/// no visible label: the two designs are not named, only chosen). Returns
+/// the index pressed in each group, the shape's first, if any.
+fn mask_row(
+    ui: &mut Ui,
+    strings: &Strings,
+    slot: Rect,
+    (shape, colour): (MaskKind, Swatch),
+) -> (Option<usize>, Option<usize>) {
     let palette = tokens::palette(ui.ctx().theme());
     let label = strings.label("controls-mask-colour");
+    let rects = mask_row_rects(label_row(ui, slot, &label, true));
+    // First, so that Tab reaches the shapes before the colours.
+    let shape_changed = shape_group(ui, strings, rects.shapes, shape);
+    let divider = palette.stroke_neutral_weak.color32();
+    ui.painter().rect_filled(rects.divider, 0, divider);
     let names = SWATCH_IDS.map(|id| strings.label(id));
+    let items = items_at(&rects.swatches, &names);
     let chosen = index_of(&SWATCHES, colour);
-    let area = label_row(ui, slot, &label, true);
-    let items = row_items(area, &names);
-    let row = row_rect(&items);
     let id = Id::unique("garim-controls-colour");
     let changed = group(
         ui,
         id,
-        row,
+        row_rect(&items),
         &label,
         &items,
         chosen,
@@ -755,7 +786,144 @@ fn swatches(ui: &mut Ui, strings: &Strings, slot: Rect, colour: Swatch) -> Optio
         },
     );
     chosen_name(ui, slot, &names[changed.unwrap_or(chosen)]);
-    changed
+    (shape_changed, changed)
+}
+
+/// The shape group over `rects`, `shape` chosen: each button drawn bare as
+/// an emoji tile is, with its outline, and the `.picked` badge when chosen.
+/// Its name is for a screen reader only, its items are ordinals. Returns
+/// the index chosen in this pass, if it changed.
+fn shape_group(ui: &mut Ui, strings: &Strings, rects: [Rect; 2], shape: MaskKind) -> Option<usize> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let label = strings.label(MASK_SHAPE_ID);
+    let names = MASK_SHAPE_IDS.map(|id| strings.label(id));
+    let items = items_at(&rects, &names);
+    let id = Id::unique("garim-controls-mask-shape");
+    let chosen = index_of(&ALL_MASK_SHAPES, shape);
+    let outline = palette.fg_neutral.color32();
+    group(
+        ui,
+        id,
+        row_rect(&items),
+        &label,
+        &items,
+        chosen,
+        |painter, index, item, look| {
+            if look.focus_ring {
+                focus_ring(painter, item.rect, 0.0, palette);
+            }
+            painter.extend(shape_outline(ALL_MASK_SHAPES[index], item.rect, outline));
+            if look.chosen {
+                badge(painter, item.rect, palette);
+            }
+        },
+    )
+}
+
+/// One item per name, at the rect of the same index.
+fn items_at<'a>(rects: &[Rect], names: &'a [String]) -> Vec<Item<'a>> {
+    rects
+        .iter()
+        .zip(names)
+        .map(|(rect, name)| Item { name, rect: *rect })
+        .collect()
+}
+
+/// The rects of the 마스크 row: the two shape buttons, the divider between
+/// the two groups, the six swatches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MaskRowRects {
+    shapes: [Rect; 2],
+    divider: Rect,
+    swatches: [Rect; 6],
+}
+
+/// The 마스크 row's rects from `area`'s left top, `space-x1` below it: the
+/// two shape buttons and the six swatches at the swatches' size and step,
+/// the 1 px divider `space-x3` from each group, so that the last swatch's
+/// focus ring still ends inside the slot. From the tokens alone; no text
+/// decides a rect.
+fn mask_row_rects(area: Rect) -> MaskRowRects {
+    let step = size::SWATCH + space::X4;
+    let top = area.top() + space::X1;
+    let square = |left: f32| Rect::from_min_size(pos2(left, top), vec2(size::SWATCH, size::SWATCH));
+    let divider_left = area.left() + step + size::SWATCH + space::X3;
+    let swatches_left = divider_left + DIVIDER + space::X3;
+    MaskRowRects {
+        shapes: std::array::from_fn(|index| square(area.left() + step * index as f32)),
+        divider: Rect::from_min_size(pos2(divider_left, top), vec2(DIVIDER, size::SWATCH)),
+        swatches: std::array::from_fn(|index| square(swatches_left + step * index as f32)),
+    }
+}
+
+/// The outline drawn on the shape button `button` for `kind`, in `colour`
+/// (the text colour, so that it reads in both themes whatever colour the
+/// mask has). Coordinates in the button's 32 px box from its left top;
+/// nothing is drawn in the badge's corner (x 19 and more, y 13 and less).
+fn shape_outline(kind: MaskKind, button: Rect, colour: Color32) -> Vec<Shape> {
+    match kind {
+        MaskKind::Dental => first_outline(button, colour),
+        MaskKind::ThreePanel => second_outline(button, colour),
+    }
+}
+
+/// The point at `(x, y)` in `button`'s box, from its left top.
+fn at(button: Rect, x: f32, y: f32) -> Pos2 {
+    button.min + vec2(x, y)
+}
+
+/// A straight stroke in `button`'s box from `(x0, y0)` to `(x1, y1)`.
+fn line_in(button: Rect, stroke: Stroke, (x0, y0): (f32, f32), (x1, y1): (f32, f32)) -> Shape {
+    Shape::line_segment([at(button, x0, y0), at(button, x1, y1)], stroke)
+}
+
+/// The first shape's outline: a rounded rectangle with two pleats and a
+/// curved loop at each side.
+fn first_outline(button: Rect, colour: Color32) -> Vec<Shape> {
+    let stroke = Stroke::new(OUTLINE, colour);
+    let body = Rect::from_min_max(at(button, 7.0, 14.0), at(button, 25.0, 26.0));
+    // A curve, not a three-point chevron, which would read as `<>`.
+    let ear = |edge: f32, reach: f32| {
+        let points = [
+            at(button, edge, 16.0),
+            at(button, reach, 20.0),
+            at(button, edge, 24.0),
+        ];
+        let curve =
+            QuadraticBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke);
+        Shape::QuadraticBezier(curve)
+    };
+    vec![
+        Shape::rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle),
+        line_in(button, stroke, (9.0, 18.0), (23.0, 18.0)),
+        line_in(button, stroke, (9.0, 22.0), (23.0, 22.0)),
+        ear(7.0, 1.0),
+        ear(25.0, 31.0),
+    ]
+}
+
+/// The second shape's outline: six points with pointed ends, two folds and
+/// a short two-stroke loop at each tip.
+fn second_outline(button: Rect, colour: Color32) -> Vec<Shape> {
+    let stroke = Stroke::new(OUTLINE, colour);
+    let corners = [
+        (5.0, 20.0),
+        (11.0, 14.0),
+        (21.0, 14.0),
+        (27.0, 20.0),
+        (21.0, 26.0),
+        (11.0, 26.0),
+    ];
+    let outline = corners.iter().map(|&(x, y)| at(button, x, y)).collect();
+    vec![
+        Shape::closed_line(outline, stroke),
+        line_in(button, stroke, (8.0, 18.0), (24.0, 18.0)),
+        line_in(button, stroke, (8.0, 22.0), (24.0, 22.0)),
+        line_in(button, stroke, (5.0, 20.0), (3.0, 17.0)),
+        line_in(button, stroke, (5.0, 20.0), (3.0, 23.0)),
+        line_in(button, stroke, (27.0, 20.0), (29.0, 17.0)),
+        line_in(button, stroke, (27.0, 20.0), (29.0, 23.0)),
+    ]
 }
 
 /// The rect round a row's items.

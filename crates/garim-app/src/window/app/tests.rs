@@ -2891,6 +2891,30 @@ fn choosing_off_sends_covering_off_to_the_keeper_once() {
     assert!(!app.saved.unsaved && app.saved.due.is_none());
 }
 
+/// A press of the second shape is one settings snapshot sent to the keeper,
+/// with covering as it was, and is written to the file as the shape.
+#[test]
+fn a_shape_press_is_one_settings_send_and_is_saved() {
+    let scratch = Scratch::new("mask-shape");
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(scratch.file()));
+    item_at(&ctx, &mut app, "Second");
+    let told = told_settings(&mut app);
+    let at = item_at(&ctx, &mut app, "Second");
+    click(&ctx, at, |ui| app.both(ui));
+    let expected = UserSettings {
+        mask_shape: garim_render::MaskKind::ThreePanel,
+        ..UserSettings::default()
+    };
+    assert_eq!(*told.borrow(), [sent_as(&app, expected, Covering::On)]);
+    eframe::App::on_exit(&mut app, None);
+    let text = fs::read_to_string(scratch.file()).expect("the settings file");
+    let normalised = text.replace("\r\n", "\n");
+    let line = "mask-shape = \"second\"";
+    assert!(normalised.lines().any(|it| it == line), "{text}");
+    assert_eq!(written(&scratch.file()), Some(expected));
+}
+
 #[test]
 fn a_style_press_while_off_sends_once_with_covering_on() {
     let ctx = themed();
@@ -3456,7 +3480,8 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
             .filter(|node| node.role() == Role::RadioGroup)
             .map(bounds)
             .collect();
-        assert_eq!(groups.len(), 3, "{row:?}");
+        // Under 마스크, the default: style, mask shape, mask colour, 배경.
+        assert_eq!(groups.len(), 4, "{row:?}");
         // The controls end the frame's bottom margin above the window's
         // first height: the frame (controls plus margin) fits, and the
         // groups end above the margin.
