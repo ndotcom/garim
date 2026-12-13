@@ -294,6 +294,16 @@ fn golden_blur_then_mask_overlap() {
 /// composite: 흐림 the person over the camera's strong blur, 이미지 over a
 /// synthetic picture.
 fn background_golden(name: &str, effect: garim_render::BackgroundEffect) {
+    let matte = garim_render::hooks::soft_edge_matte();
+    background_golden_with(name, effect, matte);
+}
+
+/// [`background_golden`] over `matte`.
+fn background_golden_with(
+    name: &str,
+    effect: garim_render::BackgroundEffect,
+    mut matte: garim_core::Matte,
+) {
     let picture = cover_picture(240, 100, |x, y| {
         [x as u8, (2 * y) as u8, (x + y) as u8 ^ 0x5A, 0xFF]
     });
@@ -305,7 +315,6 @@ fn background_golden(name: &str, effect: garim_render::BackgroundEffect) {
     };
     let mut cover = cover_with(camera.size(), settings, artwork);
     let input = frame(&camera);
-    let mut matte = garim_render::hooks::soft_edge_matte();
     matte.commit(input.stamp());
     let regions: Vec<CoverRegion> = FACES.iter().copied().map(region).collect();
     let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &regions);
@@ -326,6 +335,19 @@ fn golden_background_blur() {
     background_golden(
         "background_blur_soft_edge_160x90",
         garim_render::BackgroundEffect::Blur,
+    );
+}
+
+/// The multiclass model's square matte (ADR-0028, amendment of
+/// 2026-12-14), the same ellipse scaled to 256 x 256 rows
+/// (`hooks::soft_edge_matte_square`), under 흐림. Exact, no tolerance, as
+/// the other goldens: the drawing is integer arithmetic.
+#[test]
+fn composite_draws_a_square_matte() {
+    background_golden_with(
+        "background_blur_soft_edge_square_160x90",
+        garim_render::BackgroundEffect::Blur,
+        garim_render::hooks::soft_edge_matte_square(),
     );
 }
 

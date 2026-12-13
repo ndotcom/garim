@@ -21,6 +21,7 @@ mod gate;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 mod landmarks;
+mod multiclass;
 mod pose;
 pub mod runtime;
 mod segment;
@@ -31,10 +32,13 @@ pub use decode::{Detection, DetectionRule};
 pub use gate::{Readiness, five_point_error, mask_ready, yaw_against_ray};
 pub use landmarks::follow::{CropSource, Followed, LandmarkFollower, MAX_FOLLOWED};
 pub use landmarks::{LandmarkCrop, Landmarker, LandmarkerLoadError};
+pub use multiclass::MulticlassSegmenter;
 pub use pose::{PoseError, eye_distance_px, face_pose};
+pub use runtime::Provider;
 pub use segment::{
-    SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_WIDTH, Segmenter, SegmenterLoadError,
-    segmenter_input,
+    SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN,
+    SEGMENT_WIDTH, Segmenter, SegmenterKind, SegmenterLoadError, segmenter_input,
+    segmenter_input_for,
 };
 pub use track::{FaceTracker, LOST_TRACK_BUFFER};
 pub use yunet::{DetectorLoadError, YunetDetector};

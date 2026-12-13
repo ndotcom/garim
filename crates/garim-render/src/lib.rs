@@ -33,7 +33,7 @@ mod three_panel_mask;
 mod whole_frame;
 
 pub use artwork::{Artwork, CoverArtwork};
-pub use composite::{MATTE_HEIGHT, MATTE_WIDTH};
+pub use composite::{MATTE_HEIGHT, MATTE_SIZES, MATTE_WIDTH};
 pub use frame_cover::FrameCover;
 pub use mask_geometry::{MaskShape, MaskTestPoints};
 pub use settings::{

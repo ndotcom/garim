@@ -217,6 +217,27 @@ pub(crate) fn load_session(
         .commit_from_memory(model)
 }
 
+/// Where a session's model runs. Only [`crate::MulticlassSegmenter`] takes
+/// one; every other model is loaded by `load_session` and runs on the CPU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Provider {
+    /// ONNX Runtime's CPU provider, as every model Garim runs: one intra-op
+    /// thread, no spinning.
+    Cpu,
+}
+
+/// A session of `runtime` over `model` that runs on `provider`. For
+/// [`Provider::Cpu`] it is exactly [`load_session`].
+pub(crate) fn load_session_on(
+    runtime: &OnnxRuntime,
+    model: &[u8],
+    provider: Provider,
+) -> Result<ort::session::Session, ort::Error> {
+    match provider {
+        Provider::Cpu => load_session(runtime, model),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
