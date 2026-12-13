@@ -77,6 +77,14 @@ mod update_dir;
         reason = "called by the update's install, which is not built"
     )
 )]
+mod update_swap;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
 mod update_unpack;
 #[cfg(windows)]
 #[expect(
@@ -87,6 +95,7 @@ mod windows;
 
 pub use lock_watch::LockWatch;
 pub(crate) use update_bundle::{BundleRefusal, UpdateExpected};
+pub(crate) use update_swap::Swapped;
 
 /// The system this build runs on, for what differs by system in the
 /// window: its frame and some wording.
@@ -1302,6 +1311,37 @@ pub(crate) fn check_update_bundle_at(
     }
 }
 
+/// The product's swap of `/Applications/Garim.app` for
+/// `<update_dir>/new/Garim.app` (ADR-0029, R3): on macOS `update_swap`'s
+/// swap with the real rename and [`check_update_bundle_at`] against
+/// `expected` as the check in place; on every other system
+/// `Swapped::NothingMoved` with `Place` before anything is looked at
+/// (nothing installs there). Blocks while the check runs: call it off the
+/// window's thread. Logs nothing; the outcome carries no path.
+#[cfg_attr(
+    any(not(test), target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built; on macOS no test calls it, since it renames /Applications/Garim.app"
+    )
+)]
+pub(crate) fn swap_update_bundle(update_dir: &Path, expected: &UpdateExpected<'_>) -> Swapped {
+    #[cfg(target_os = "macos")]
+    {
+        update_swap::swap(
+            Path::new(INSTALLED_BUNDLE),
+            update_dir,
+            &|app| check_update_bundle_at(app, expected),
+            &mut update_swap::SystemRename,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (update_dir, expected);
+        Swapped::NothingMoved(update_swap::Unmoved::Place)
+    }
+}
+
 /// The entry of the update bundle's check, on a scratch directory of each
 /// test's own under the temporary directory.
 #[cfg(test)]
@@ -1790,6 +1830,67 @@ mod private_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where nothing installs, the entry refuses before it looks at
+    /// anything; the update directory given is a scratch path that is
+    /// never made.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_entry_moves_nothing_where_no_garim_installs() {
+        use crate::updater::{SelfVerdict, Team, Version};
+        let scratch = crate::instance::tests::Scratch::new("swap-entry-elsewhere");
+        let verdict = SelfVerdict::Passed {
+            team: Team::parse("ABCDE12345").unwrap(),
+        };
+        let version = Version::parse("1.2.3").unwrap();
+        let expected = UpdateExpected::held(&verdict, &version).unwrap();
+        let update_dir = scratch.dir().join("update");
+        assert_eq!(
+            swap_update_bundle(&update_dir, &expected),
+            Swapped::NothingMoved(update_swap::Unmoved::Place)
+        );
+        assert!(std::fs::symlink_metadata(&update_dir).is_err());
+    }
+
+    /// The code lines of the swap entry's macOS arm, from its signature to
+    /// the other arm's attribute, comment lines skipped, in `text`, read by
+    /// lines after CRLF is turned into LF.
+    fn swap_entry_macos_arm(text: &str) -> Vec<String> {
+        let text = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("pub(crate) fn swap_update_bundle("))
+            .expect("the entry");
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| line.trim() == "#[cfg(not(target_os = \"macos\"))]")
+                .expect("the other arm");
+        lines[start..end]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// No test may call the entry on macOS (it would rename
+    /// `/Applications/Garim.app`), so what it hands the swap is read from
+    /// its source: the installed bundle's constant, the real rename and the
+    /// product's bundle check. The file is read in both line endings.
+    #[test]
+    fn the_entry_swaps_the_installed_bundle_with_the_real_rename_and_check() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
+        let lf = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for text in [lf, crlf] {
+            let arm = swap_entry_macos_arm(&text);
+            for name in ["INSTALLED_BUNDLE", "SystemRename", "check_update_bundle_at"] {
+                assert!(arm.iter().any(|line| line.contains(name)), "{name}");
+            }
+        }
+    }
 
     #[test]
     fn settled_reports_what_it_was_built_with() {
