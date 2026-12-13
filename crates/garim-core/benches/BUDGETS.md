@@ -44,6 +44,9 @@ was sent stayed covered.
 | 3.5 ms | `cover/720p_blur_region_close_face` | Same, 2.81 ms |
 | 14 ms | `cover/720p_blur_region_8_large_overlapping` | Same, 11.5 ms |
 | 11.1 ms | `capture/publish_nv12_1280x720` | `docs/roadmap.md`, section 9, the entry for A6 task 1 ("far under the 11.1 ms budget"). The criterion, a median under a third of a 30 fps frame period on the development Mac, was set in track A6's plan |
+| 7 ms | `cover/720p_three_panel_mask_1_face` | The dental mask's line (ADR-0025, amendment of 2026-12-13: the three-panel shape takes the dental budgets unless its median exceeds the dental shape's in the same rounds by more than the spread between rounds). Median of five rounds, 2026-12-13, base `b715b54` with the shape uncommitted, release, the M1, no other build or test runner seen before or after any round (1-minute load 8.11 at the first round's start, 3.25 at the last's end, from other sessions' processes): 4.17 ms (round estimates 4.33, 4.16, 4.17, 4.17, 4.20); `cover/720p_dental_mask_1_face` in the same rounds 5.18 ms (5.16, 5.18, 5.22, 5.37, 5.18) |
+| 13 ms | `cover/720p_three_panel_mask_2_faces` | Same rounds: 8.24 ms (8.24, 8.23, 8.24, 8.26, 8.30); dental 10.87 ms (10.84, 10.89, 11.23, 10.78, 10.87) |
+| 30 ms | `cover/720p_three_panel_mask_close_face` | Same rounds: 18.43 ms (18.40, 18.43, 18.39, 18.53, 19.24); dental 25.72 ms (25.77, 26.25, 25.57, 25.58, 25.72) |
 
 The 2, 4 and 10 ms lines are the flat mask's and the emoji's; they do not
 bind the dental mask, which has its own lines above (the maintainer, "전부

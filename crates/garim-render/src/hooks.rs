@@ -279,6 +279,12 @@ impl MaskBench {
         MaskBench::with_shape(MaskShape::dental()?, frame)
     }
 
+    /// The same on the three-panel mask (`MaskShape::three_panel()`),
+    /// which has no cords.
+    pub fn three_panel(frame: FrameSize) -> Option<MaskBench> {
+        MaskBench::with_shape(MaskShape::three_panel()?, frame)
+    }
+
     fn with_shape(shape: MaskShape, frame: FrameSize) -> Option<MaskBench> {
         let slots = [MaskSlot::new(shape.draw()), MaskSlot::new(shape.draw())];
         Some(MaskBench {

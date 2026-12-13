@@ -14,8 +14,8 @@
 use garim_core::{FacePose, FrameSize};
 
 use super::{Facing, HeadProxy, PosedBuffers, Snapped, pose_mask};
-use crate::dental_mask;
 use crate::mask_draw::MaskAsset;
+use crate::{dental_mask, three_panel_mask};
 
 /// The most vertices a shape may have: the trust test's stack buffer.
 const GATE_VERTICES: usize = 4096;
@@ -80,6 +80,22 @@ impl MaskShape {
             dental_mask::HEAD_PROXY_RADII,
         )?;
         MaskShape::new(dental_mask::asset()?, proxy)
+    }
+
+    /// The three-panel folded mask (ADR-0025, amendment of 2026-12-13): the
+    /// mesh `tools/three_panel_maskgen.py` generates, flat maps, no cords,
+    /// the canonical face's head proxy (the one [`MaskShape::dental`]
+    /// uses). No allocation and no file read.
+    ///
+    /// `None` only if the compiled-in asset fails the checks `dental()`
+    /// runs, which this crate's tests exclude. A caller treats `None` as
+    /// "no mask": every face is blurred.
+    pub fn three_panel() -> Option<MaskShape> {
+        let proxy = HeadProxy::new(
+            dental_mask::HEAD_PROXY_CENTRE,
+            dental_mask::HEAD_PROXY_RADII,
+        )?;
+        MaskShape::new(three_panel_mask::asset()?, proxy)
     }
 
     /// Whether the mask placed by `pose` in a frame of `size` draws ALL four

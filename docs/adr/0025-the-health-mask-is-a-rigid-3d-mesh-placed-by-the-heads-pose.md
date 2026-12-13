@@ -149,3 +149,37 @@ The asset's hashes, counts, UV range, and maps with no alpha the draw reads (cov
 ## More Information
 
 Relates to ADR-0004 (the hold, "Trusted", the stand bounds, the gate's values and limit), ADR-0015 (superseded for 마스크), ADR-0017 (enlarging small cameras), ADR-0024 (landmarks, pose). The measurements were made outside the repository from 2026-12-05 to 2026-12-07 and are added to `research_notes/` with the first slice; no picture of a person enters the repository.
+
+## Amendment, 2026-12-13: the three-panel shape
+
+Section 1 said the three-panel shape would follow by its own generator and be recorded here. This amendment is that record for the first slice: the shape exists in `garim-render` as `MaskShape::three_panel()`, one public item beside `dental()`. Nothing in the product chooses it yet; the setting, the gate that follows the chosen shape and the control in the window are later slices with their own gates. (Wording to be reviewed by the maintainer.)
+
+**The asset.** A generated constant table, `crates/garim-render/src/three_panel_mask/mesh.rs` (768 vertices, 1,252 triangles: positions, normals, tangents, triangles), written by `crates/garim-render/tools/three_panel_maskgen.py` from the canonical face's landmark file, the hashes of both and of the four arrays pinned by a test: the form section 1 decided for the dental asset, and nothing new is decided about the form. The shape has no maps of its own, no baked occlusion and no ear cords: it is drawn with flat 2 x 2 maps (a normal-map zero, no fold occlusion, no horizon, an albedo of exactly 1.0) and with the dental shape's head proxy. The renderer did not change. The generator imports nothing of the dental generator; the arithmetic of twelve of its functions is copied, so that this mesh does not move when the dental generator changes (`assets/covers/health-mask/SOURCES.md` names them and the revision).
+
+**The method as it was.** This replaces section 1's words "modelled by Garim from patents' published dimensions", which were not what was done (the maintainer accepted the correction on 2026-12-12: "전부 응임", the first of five questions put to them being whether the real method may be written here). The joint was read from two patents, KR 10-0966272 B1 (not in force since 2021) and US 6,123,077 A (expired 2015): each outer panel is welded to the middle panel along its straight edge, an arc and the corners, and the arc is the hinge. US 11,684,096 B2, which section 1 named as a source, was read for its wording only and gives no dimension that is used. The flat pattern has sixteen dimensions: nine are Garim's choice (among them the middle panel's height, 72.5 mm, below the published range), five were read from single published drawings of two makers, one is the mean of five sources, and one follows a patent's words. The worn form was shaped by eye against photographs of such masks worn, by the maintainer's leave for the product (2026-12-12, the same answer), and then draped on MediaPipe's canonical face. The surface is computed on a fine grid and the table keeps a stated subset of its lines, with the two seams sharing vertices: the maintainer found the full grid too dense and chose the coarsest of five samplings shown ("1. v4", 2026-12-13); one row and one column of the middle panel were then put back to remove a light blob that sampling had at each side. No photograph or drawing is in the repository, and no source is named in it.
+
+**What it is not.** It is not a likeness of any maker's product, and it is not described as a respirator or as protective equipment. It carries no mark, text or embossing, and its maps are flat.
+
+**Rights.** What the research of 2026-12-12 found (not legal advice; its note stays outside the repository): registered designs for three-panel masks exist and are in force in Korea and in the United States; that note quotes the two statutes' definitions, which tie a registered design to an article; the European Union's law since 2025-05-01 also reaches non-physical products and files made so that a product can be made; no case was found on a registered design shown in software. What was not done: a search of the Korean and the European design registers. What the maintainer decided, in their words: "디자인 검색할 필요없음. 범용적인 디자인" (2026-12-12).
+
+**Measured (2026-12-13).** Cost at 720p, medians of five quiet rounds on the reference Mac, three-panel against dental in the same rounds: one face 4.17 against 5.18 ms, two faces 8.24 against 10.87, a close face 18.43 against 25.72; the three rows take the dental budgets (7, 13, 30 ms). On 54 real clips (57,502 face-frames with landmarks; the product's detector, tracker, landmark stage, pose and trust test; nothing of the clips is in the repository), three-panel against dental:
+
+| | three-panel | dental |
+| --- | --- | --- |
+| the trust test refuses, of face-frames the base gate keeps | 0.29 % | 0.07 % |
+| the chin's lowest point under the mask | 82.0 % | 43.2 % |
+| all five chin points under the mask | 77.3 % | 38.9 % |
+| an eye corner under the mask | 1.15 % | 15.9 % |
+| nose margin, 5th / 50th percentile | 12.3 / 63.1 px | 19.7 / 73.8 px |
+
+The maintainer accepted these figures for the full-resolution mesh on 2026-12-12 ("3단마스크 저정도면 충분"); the table's mesh differs from that one's figures by at most a hundredth of each.
+
+**Limits.**
+
+1. At one pose of the 48 counted (the face low and to the left, half out of the frame, seen from below) seven pixels inside the mask's outline are only partly covered, because the fold between two panels opens there; at the other 47 the count is zero. Two tests pin both (fourteen poses at zero; that pose at exactly seven). For those pixels at that pose the mask does not cover what is behind it.
+2. The trust test refuses this shape about four times as often as the dental one on the clips scored, more on turned and lowered heads. A refused face is blurred, not bare.
+3. At the frontal pose the inside of the lower panel shows under the chin (the mesh reaches 4.4 mm below the canonical chin).
+4. On the canonical face the profile differs from a worn mask: the face model's nose stands 7 to 12 mm prouder than the photographed wearers'.
+5. A real sheet could not quite make the middle panel's bend (a stretch of 7.65 % at one place of the full-resolution surface).
+6. It is 112 mm tall on the face against the dental shape's 130.
+7. Not measured for this shape, because the sets are gone: this ADR's chin and eye counts on its labelled sets, the looked-good and looked-bare refusals, the turntable nose margin, the turn bounds in true degrees, jitter and speed, whole-pipeline replays, and small faces enlarged by the capture.

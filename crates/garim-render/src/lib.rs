@@ -29,6 +29,7 @@ mod mosaic;
 mod placement;
 mod region_blur;
 mod settings;
+mod three_panel_mask;
 mod whole_frame;
 
 pub use artwork::{Artwork, CoverArtwork};

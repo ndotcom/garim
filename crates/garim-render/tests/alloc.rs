@@ -502,10 +502,6 @@ fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
     // and on the dental mask, each at poses that put it in the frame.
     use garim_render::hooks::MaskBench;
     let size = FrameSize::new(320, 180).unwrap();
-    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
-    let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
-    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let yawed = [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]];
     let cases = [
         (
             MaskBench::new(size).unwrap(),
@@ -518,6 +514,32 @@ fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
             [12.0, 1.0, -60.0],
         ),
     ];
+    draws_allocate_nothing(cases);
+}
+
+/// The same through `hooks::MaskBench::three_panel`, at the dental case's
+/// poses.
+#[test]
+fn three_panel_mask_draw_allocates_nothing_after_the_scratch_is_built() {
+    use garim_render::hooks::MaskBench;
+    let size = FrameSize::new(320, 180).unwrap();
+    draws_allocate_nothing([(
+        MaskBench::three_panel(size).unwrap(),
+        [0.0, 0.0, -50.0],
+        [12.0, 1.0, -60.0],
+    )]);
+}
+
+/// Per case (a bench for 320x180, a frontal and a turned translation):
+/// one and two masks drawn and a frame of another size refused, counted.
+fn draws_allocate_nothing<const N: usize>(
+    cases: [(garim_render::hooks::MaskBench, [f32; 3], [f32; 3]); N],
+) {
+    let size = FrameSize::new(320, 180).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let yawed = [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]];
     for (k, (mut bench, ahead, aside)) in cases.into_iter().enumerate() {
         let frontal = FacePose::new(identity, ahead, 1.0).unwrap();
         let turned = FacePose::new(yawed, aside, 1.0).unwrap();
@@ -541,7 +563,16 @@ fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
 /// wide. Fails if any of them allocates.
 #[test]
 fn mask_shape_covers_allocates_nothing() {
-    let shape = MaskShape::dental().unwrap();
+    covers_allocates_nothing(&MaskShape::dental().unwrap());
+}
+
+/// The same on the three-panel shape.
+#[test]
+fn three_panel_mask_shape_covers_allocates_nothing() {
+    covers_allocates_nothing(&MaskShape::three_panel().unwrap());
+}
+
+fn covers_allocates_nothing(shape: &MaskShape) {
     let hd = FrameSize::new(1280, 720).unwrap();
     let wide = FrameSize::new((1 << 22) + 1, 720).unwrap();
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -602,6 +633,16 @@ fn masked_plan(
 /// `with_mask` allocates its buffers once, when the cover is built.
 #[test]
 fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
+    frame_cover_allocates_nothing_per_frame(MaskShape::dental);
+}
+
+/// The same with the three-panel shape.
+#[test]
+fn frame_cover_with_two_three_panel_masks_allocates_nothing_per_frame() {
+    frame_cover_allocates_nothing_per_frame(MaskShape::three_panel);
+}
+
+fn frame_cover_allocates_nothing_per_frame(shape: fn() -> Option<MaskShape>) {
     use garim_core::Cover;
     use garim_render::hooks::{sliver_shape, too_much_work_shape};
     let size = FrameSize::new(320, 180).unwrap();
@@ -656,7 +697,7 @@ fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
         cover = black_box(
             FrameCover::new(size, hold, artwork())
                 .unwrap()
-                .with_mask(MaskShape::dental())
+                .with_mask(shape())
                 .unwrap(),
         );
     });
