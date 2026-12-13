@@ -187,6 +187,10 @@ fn open_window(
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).
         fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
+        // The system's theme and the main screen: the development example
+        // alone sets these otherwise.
+        forced_theme: None,
+        start: garim_app::window::StartScreen::Main,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -1503,6 +1507,15 @@ mod tests {
             );
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
+            // The product opens on the main screen in the system's theme:
+            // only the development example sets these otherwise.
+            for pinned in [
+                "start:garim_app::window::StartScreen::Main,",
+                "forced_theme:None,",
+            ] {
+                let count = body.matches(pinned).count();
+                assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");
+            }
         }
     }
 
