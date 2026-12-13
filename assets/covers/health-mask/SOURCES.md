@@ -47,6 +47,12 @@ Recorded run (2026-12-07): Python 3.12.13, numpy 2.5.5, macOS (Darwin
   the three raw maps unchanged (they equal the measured PNGs decoded; the
   PNG viewing copies are byte for byte the measured files). The cords are
   set again on the resampled surface (below, "The cords").
+- **A wrong input is refused.** With one byte appended to a copy of the
+  `.pbtxt`, the generator exited with status 1 naming both hashes
+  (7ba0a783… found, 55ca7c4c… expected) and wrote no output (2026-12-07).
+- **Files opened.** The audit hook's list, Python's own library and numpy
+  aside: this folder's `.pbtxt`, then the outputs in the out directory.
+  Nothing else.
 
 Recorded run of the generator with the resampling (2026-12-13): Python
 3.12.13, numpy 2.5.5, macOS (Darwin 25.6.0, arm64), Apple M1; about 14 s. Two
@@ -54,12 +60,6 @@ runs into separate directories gave identical bytes (`hashes.txt` equal);
 the three raw maps equal the committed ones; the mesh's six arrays, in the
 frozen file's layout, equal the frozen file of the resampling byte for
 byte (`the_mesh_is_the_frozen_resampling` pins its SHA-256).
-- **A wrong input is refused.** With one byte appended to a copy of the
-  `.pbtxt`, the generator exited with status 1 naming both hashes
-  (7ba0a783… found, 55ca7c4c… expected) and wrote no output (2026-12-07).
-- **Files opened.** The audit hook's list, Python's own library and numpy
-  aside: this folder's `.pbtxt`, then the outputs in the out directory.
-  Nothing else.
 
 ## The resampling
 
