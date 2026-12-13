@@ -54,6 +54,12 @@ runs into separate directories gave identical bytes (`hashes.txt` equal);
 the three raw maps equal the committed ones; the mesh's six arrays, in the
 frozen file's layout, equal the frozen file of the resampling byte for
 byte (`the_mesh_is_the_frozen_resampling` pins its SHA-256).
+- **A wrong input is refused.** With one byte appended to a copy of the
+  `.pbtxt`, the generator exited with status 1 naming both hashes
+  (7ba0a783… found, 55ca7c4c… expected) and wrote no output (2026-12-07).
+- **Files opened.** The audit hook's list, Python's own library and numpy
+  aside: this folder's `.pbtxt`, then the outputs in the out directory.
+  Nothing else.
 
 ## The resampling
 
@@ -99,20 +105,30 @@ its side edge's arc length, the position and vertex normal interpolated
 between the edge's two kept vertices there, and `TAB_BEHIND` = 0.25 cm
 behind the sheet along that normal (it was 0.1 cm, the cord's radius,
 from a vertex of the full grid). On the resampled side edge a tab 0.1 cm
-behind the sheet showed as light dots on the cloth at the outline. In the
-picture test of the cords (`mask_draw/tests.rs`, sixteen poses), 0.10,
-0.15 and 0.20 failed (cord pixels on the cloth above the full grid's
-count at two poses, or a cord parted from the mask by a pixel) and 0.25
-passed: no cord pixel on the cloth at any pose and every cord drawn beside
-the mask touching it. A cord's line moved by at most 0.165 cm from its
-earlier one, at the tab. At one pose (36.5 cm, pitch -20) an upper cord
-that showed two pixels beside the mask is now hidden.
-- **A wrong input is refused.** With one byte appended to a copy of the
-  `.pbtxt`, the generator exited with status 1 naming both hashes
-  (7ba0a783… found, 55ca7c4c… expected) and wrote no output (2026-12-07).
-- **Files opened.** The audit hook's list, Python's own library and numpy
-  aside: this folder's `.pbtxt`, then the outputs in the out directory.
-  Nothing else.
+behind the sheet showed as light dots on the cloth at the outline. The
+picture test of the cords (`mask_draw/tests.rs`, sixteen poses: the
+fourteen of the pinhole test and the face at 36.5 cm turned 45 and 90
+degrees) was run with each value tried; per pose, the cord pixels drawn
+over the cloth, against the earlier mesh's (4, 4, 1, 3, 4, 2, 3, 0, 7, 2,
+1, 7, 0, 0, 6, 11 at poses 0 to 15), and per cord the gap to the mask:
+
+- 0.10: pixels over the cloth at poses 0 to 6, 8 to 11, 14 and 15 (2, 3,
+  2, 2, 3, 1, 4, 6, 1, 1, 6, 6, 10), above the earlier mesh's at pose 2
+  (2 against 1) and pose 6 (4 against 3); every gap 0.
+- 0.15: one pixel over the cloth at pose 3 (the earlier mesh: 3); a gap
+  of 1 pixel at pose 11 (16 cm, yaw 40), cord 2 (-x lower).
+- 0.20: no pixel over the cloth; a gap of 1 pixel at pose 8 (16 cm, yaw
+  -40), cord 0 (+x lower), and at pose 11, cord 2.
+- 0.25: no pixel over the cloth and every gap 0 at all sixteen poses;
+  the test asserts both.
+
+From 0.15 on, the two upper cords draw no pixel beside the mask at pose 5
+(36.5 cm, pitch -20). On the earlier mesh with its own cords (the asset
+of 2,415 vertices, counted with the test's method with that mesh and its cords
+compiled in), cord 1 (+x upper) drew 2 pixels there and cord 3 (-x upper)
+none; the test allows that one cord, at that count, to be hidden now. A
+cord's line moved by at most 0.164 cm from its earlier one, at the tab
+(the tabs: 0.151, 0.164, 0.151 and 0.159 cm, cords 0 to 3).
 
 ## Where the constants come from
 

@@ -2151,7 +2151,10 @@ fn dental_cord_figures(p: &FacePose) -> CordFigures {
 }
 
 /// Measures `dental_cord_poses` from `first` on, one per entry of `today`,
-/// and asserts that each is no worse than `today`'s (cord pixels over the
+/// and asserts, first, what `TAB_BEHIND` (`tools/maskgen.py`) was chosen
+/// for: no cord pixel over the cloth and every cord drawn beside the mask
+/// touching it (gap 0), at every pose. Then, as the record of the earlier
+/// mesh, that each is no worse than `today`'s (cord pixels over the
 /// cloth, then per cord its gap); a cord no longer drawn where it was fails
 /// too, unless `DENTAL_CORDS_NOW_HIDDEN` lists it with at most
 /// `HIDDEN_CORD_ALLOWANCE` pixels drawn today. A cord now drawn beside the
@@ -2171,6 +2174,17 @@ fn assert_dental_cords_no_worse(first: usize, today: &[(usize, [Option<u32>; 4])
         .collect();
     for (j, (m, (over, gaps))) in measured.iter().zip(today).enumerate() {
         let k = first + j;
+        assert!(
+            m.over_the_cloth.is_empty(),
+            "pose {k}: cord pixels over the cloth at {:?}; measured {all:?}",
+            m.over_the_cloth
+        );
+        for (c, gap) in m.gaps.iter().enumerate() {
+            assert!(
+                gap.is_none_or(|g| g == 0),
+                "pose {k}, cord {c}: gap {gap:?}; measured {all:?}"
+            );
+        }
         assert!(
             m.over_the_cloth.len() <= *over,
             "pose {k}: over the cloth at {:?} (today {over}); measured {all:?}",
@@ -2201,9 +2215,9 @@ fn assert_dental_cords_no_worse(first: usize, today: &[(usize, [Option<u32>; 4])
 // that cord alone drew outside the mask's raster then), measured on
 // 2026-12-13. At pose 5 (36.5 cm, pitch -20) cord 1 (+x upper) drew 2
 // pixels and is now hidden; cord 3 (-x upper) drew 0 then and is hidden
-// now too. The tabs lie 0.15 cm deeper behind the sheet than they did
-// (`TAB_BEHIND` in `tools/maskgen.py`), so a cord is hidden a moment
-// earlier as the head bows.
+// now too. The tabs lie 0.25 cm behind the sheet (`TAB_BEHIND` in
+// `tools/maskgen.py`), against 0.1 on the earlier mesh, so a cord is
+// hidden a moment earlier as the head bows.
 const DENTAL_CORDS_NOW_HIDDEN: [(usize, usize, usize); 1] = [(5, 1, 2)];
 /// The most pixels a cord may have drawn outside the mask at a pose for its
 /// vanishing there to pass: the count measured at pose 5.
