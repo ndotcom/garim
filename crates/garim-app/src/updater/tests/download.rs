@@ -660,7 +660,9 @@ fn the_scan_sees_a_caller() {
     let open =
         "    fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind>;";
     let seam = format!(
-        "mod fetch;\nmod download;\npub(crate) trait GetBody {{\n{open}\n}}\n\
+        "mod fetch;\nmod download;\n\
+         pub(crate) use manifest::is_file_name as is_update_file_name;\n\
+         pub(crate) trait GetBody {{\n{open}\n}}\n\
          pub(crate) struct Opened {{\n    pub(crate) body: Box<dyn io::Read>,\n}}\n\
          fn after() -> Opened {{}}\n\
          fn through() {{\n    let opened = fetch.open(&uri, left)?;\n}}\n"
@@ -670,6 +672,11 @@ fn the_scan_sees_a_caller() {
     let taken = "fn c() {\n    let (count, at) = keeper.readers_taken();\n}\n";
     let defined =
         "    pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {\n        x\n    }\n";
+    let swept = "fn d() {\n    let swept = crate::platform::update_dir::sweep(&dir, rule);\n}\n";
+    let reexported = "fn d() {\n    let swept = crate::platform::sweep(&dir, rule);\n}\n";
+    let helper = "fn e() {\n    if !may_sweep(grandparent, parent, &dir) {}\n}\n";
+    let dir = "fn f() {\n    let dir = update_dir();\n}\n";
+    let rule = "fn g() {\n    let rule = crate::updater::is_update_file_name;\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
@@ -678,6 +685,12 @@ fn the_scan_sees_a_caller() {
         ("window/app.rs", place.to_owned()),
         ("window/app.rs", taken.to_owned()),
         ("keeper.rs", defined.to_owned()),
+        ("start.rs", swept.to_owned()),
+        ("start.rs", reexported.to_owned()),
+        ("start.rs", helper.to_owned()),
+        ("start.rs", dir.to_owned()),
+        ("start.rs", rule.to_owned()),
+        ("platform/update_dir.rs", swept.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -703,6 +716,10 @@ fn the_scan_sees_a_caller() {
             format!("settings.rs: {caught}"),
             "window/app.rs: let place = crate::platform::install_place(&exe, &dir);".to_owned(),
             "window/app.rs: let (count, at) = keeper.readers_taken();".to_owned(),
+            "start.rs: let swept = crate::platform::update_dir::sweep(&dir, rule);".to_owned(),
+            "start.rs: let swept = crate::platform::sweep(&dir, rule);".to_owned(),
+            "start.rs: let dir = update_dir();".to_owned(),
+            "start.rs: let rule = crate::updater::is_update_file_name;".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -732,17 +749,19 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// The lines of `files` (path, text) that name the download library or the
 /// install's conditions and reads, or under `updater/` call `.open(`, as
 /// `path: line`. Skipped: paths with a `tests` component or named
-/// `tests.rs`, the libraries' own four files, comment lines, lines that
+/// `tests.rs`, the libraries' own five files, comment lines, lines that
 /// only define a name (`calling_lines`), and the rest of a file from a
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
-/// declarations are allowed: the line `mod download;` and the blocks of
+/// declarations are allowed: the line `mod download;`, the re-export of
+/// the signed name's rule as `is_update_file_name`, and the blocks of
 /// `trait GetBody` and `struct Opened` to their closing `}`.
 fn callers(files: &[(String, String)]) -> Vec<String> {
-    const OWN: [&str; 4] = [
+    const OWN: [&str; 5] = [
         "updater/download.rs",
         "updater/fetch.rs",
         "updater/conditions.rs",
         "platform/mod.rs",
+        "platform/update_dir.rs",
     ];
     let mut found = Vec::new();
     for (name, text) in files {
@@ -773,7 +792,9 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 /// those files cannot be skipped whole. A line that also names another of
 /// the names without defining it is still a call.
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
-    const NAMES: [&str; 16] = [
+    // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
+    // caller, and a path to the sweep names it after `::`.
+    const NAMES: [&str; 19] = [
         "download::",
         "GetBody",
         "Opened",
@@ -790,6 +811,9 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "in_applications",
         "update_offered",
         "readers_taken",
+        "update_dir(",
+        "::sweep",
+        "is_update_file_name",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -814,7 +838,10 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
             in_block = true;
             continue;
         }
-        if seam && trimmed.contains("mod download;") {
+        if seam
+            && (trimmed.contains("mod download;")
+                || trimmed == "pub(crate) use manifest::is_file_name as is_update_file_name;")
+        {
             continue;
         }
         let opens = updater && trimmed.contains(".open(");

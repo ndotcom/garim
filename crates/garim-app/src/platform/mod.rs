@@ -57,6 +57,11 @@ mod macos;
 mod self_check;
 #[cfg(any(target_os = "macos", windows))]
 mod tray_menu;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
+mod update_dir;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
