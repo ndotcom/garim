@@ -748,12 +748,16 @@ pub fn ask_running_instance_to_show() {
     windows::ask_running_instance_to_show();
 }
 
-/// The environment variable a Garim that restarts itself gives its
-/// successor: `front` when the successor should take the front, `back`
-/// when it should open behind. Anyone who starts Garim can set it; a
-/// forged value can only make a Garim that never restarts itself (a
-/// successor does not restart again) and, with `back`, one that does not
-/// take the front at start.
+/// The environment variable a Garim that launches a Garim gives it. A
+/// Garim that restarts itself gives its successor `front` when the
+/// successor should take the front, `back` when it should open behind.
+/// The words of an update's start (ADR-0029, R5), `update-silent` and
+/// `update-pressed`, are read and change nothing in this version: such a
+/// start behaves as one with no marker. Anyone who starts Garim can set
+/// the variable; a forged `front` or `back` can only make a Garim that
+/// never restarts itself (a successor does not restart again) and, with
+/// `back`, one that does not take the front at start; a forged update
+/// word makes a start like any other.
 pub(crate) const RESTART_MARKER: &str = "GARIM_RESTARTED";
 
 /// What [`restart_marker`] found.
@@ -764,6 +768,18 @@ pub struct RestartMarker {
     /// It should take the front at start (`front`); `false` for `back`
     /// and for a process that is not a successor.
     pub activate: bool,
+    /// The word of an update start, if the variable held one; `None` for
+    /// `front`, `back` and anything else. Nothing reads it yet.
+    pub update_start: Option<UpdateStart>,
+}
+
+/// Which update start a Garim was launched as (ADR-0029, R5 and section 10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateStart {
+    /// Installed with nobody asking: the word `update-silent`.
+    Unattended,
+    /// Installed on the user's press: the word `update-pressed`.
+    Pressed,
 }
 
 /// Reads [`RESTART_MARKER`] from this process's environment. Read once, by
@@ -779,6 +795,13 @@ fn marker_of(value: Option<&std::ffi::OsStr>) -> RestartMarker {
     RestartMarker {
         successor: is("front") || is("back"),
         activate: is("front"),
+        update_start: if is("update-silent") {
+            Some(UpdateStart::Unattended)
+        } else if is("update-pressed") {
+            Some(UpdateStart::Pressed)
+        } else {
+            None
+        },
     }
 }
 
@@ -818,7 +841,8 @@ fn frontmost_of(bundle: Option<&str>) -> Frontmost {
     }
 }
 
-/// What the system reported about [`launch_new_instance`].
+/// What the system reported about [`launch_new_instance`] or
+/// [`launch_installed_bundle`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Launch {
     /// The system reported no error.
@@ -885,13 +909,83 @@ fn successor_environment(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     activate: bool,
 ) -> Vec<(String, String)> {
+    environment_marked(vars, if activate { "front" } else { "back" })
+}
+
+/// The environment of an update's start: `vars` (this process's) without
+/// entries whose name or value is not UTF-8, with [`RESTART_MARKER`] set to
+/// `start`'s word in place of any inherited one.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+fn update_environment(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    start: UpdateStart,
+) -> Vec<(String, String)> {
+    let word = match start {
+        UpdateStart::Unattended => "update-silent",
+        UpdateStart::Pressed => "update-pressed",
+    };
+    environment_marked(vars, word)
+}
+
+/// `vars` without entries whose name or value is not UTF-8 and without any
+/// inherited [`RESTART_MARKER`], plus the marker with `word`: a Garim that
+/// launches a Garim never hands on the marker it was given.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS launches a Garim")
+)]
+fn environment_marked(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    word: &str,
+) -> Vec<(String, String)> {
     let mut environment: Vec<(String, String)> = vars
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .filter(|(name, _)| name != RESTART_MARKER)
         .collect();
-    let marker = if activate { "front" } else { "back" };
-    environment.push((RESTART_MARKER.to_owned(), marker.to_owned()));
+    environment.push((RESTART_MARKER.to_owned(), word.to_owned()));
     environment
+}
+
+/// Starts the bundle at `/Applications/Garim.app` as a new instance with
+/// [`RESTART_MARKER`] set to the word of `start` (ADR-0029, R6), not this
+/// process's own bundle: during the hand-over the running bundle has been
+/// moved aside. `activate` as [`launch_new_instance`]'s: the system brings
+/// it forward. Answers through `done` under that function's contract: it
+/// may be called on the calling thread before this function returns; on
+/// macOS otherwise from a thread of a system queue, where it must not
+/// panic; the system gives no promise that it is called exactly once; and
+/// `Launched` is not evidence that a successor lives. Where no Garim
+/// installs itself, `done` gets `Refused` at once. Tests must not call it
+/// on macOS: it starts an application.
+#[cfg_attr(
+    any(not(test), target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+pub(crate) fn launch_installed_bundle(
+    start: UpdateStart,
+    activate: bool,
+    done: Box<dyn Fn(Launch) + Send + Sync>,
+) {
+    #[cfg(target_os = "macos")]
+    macos::launch_installed_bundle(
+        update_environment(std::env::vars_os(), start),
+        activate,
+        done,
+    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (start, activate);
+        done(Launch::Refused);
+    }
 }
 
 /// For a successor marked `back`, on macOS, the hook that builds the
@@ -1913,19 +2007,22 @@ mod tests {
         let none = RestartMarker {
             successor: false,
             activate: false,
+            update_start: None,
         };
         assert_eq!(
             of(Some("front")),
             RestartMarker {
                 successor: true,
-                activate: true
+                activate: true,
+                update_start: None,
             }
         );
         assert_eq!(
             of(Some("back")),
             RestartMarker {
                 successor: true,
-                activate: false
+                activate: false,
+                update_start: None,
             }
         );
         for other in [
@@ -1935,8 +2032,50 @@ mod tests {
             Some("front "),
             Some("Back"),
             Some("1"),
+            Some("update"),
+            Some("Update-Silent"),
+            Some("update-silent "),
+            Some("update-silentx"),
+            Some("update-pressed\n"),
+            Some("update_pressed"),
         ] {
             assert_eq!(of(other), none, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_marker_reads_the_two_update_words_and_starts_as_no_marker() {
+        let of = |value: &str| marker_of(Some(std::ffi::OsStr::new(value)));
+        for (word, start) in [
+            ("update-silent", UpdateStart::Unattended),
+            ("update-pressed", UpdateStart::Pressed),
+        ] {
+            let marker = of(word);
+            assert_eq!(
+                marker,
+                RestartMarker {
+                    successor: false,
+                    activate: false,
+                    update_start: Some(start),
+                },
+                "{word}"
+            );
+            assert!(event_loop_hook(marker).is_none(), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_restarts_environment_replaces_an_inherited_update_word() {
+        for (activate, word) in [(false, "back"), (true, "front")] {
+            let vars = inherited(&[
+                ("HOME", "/Users/someone"),
+                (RESTART_MARKER, "update-pressed"),
+            ]);
+            assert_eq!(
+                successor_environment(vars, activate),
+                owned(&[("HOME", "/Users/someone"), (RESTART_MARKER, word)]),
+                "{word}"
+            );
         }
     }
 
@@ -2003,19 +2142,11 @@ mod tests {
     #[test]
     fn the_marker_replaces_an_inherited_one_and_non_utf8_entries_are_left_out() {
         let vars = || {
-            [
+            inherited(&[
                 ("HOME", "/Users/someone"),
                 (RESTART_MARKER, "front"),
                 ("LANG", "ko_KR.UTF-8"),
-            ]
-            .into_iter()
-            .map(|(name, value)| (name.into(), value.into()))
-            .chain([(not_utf8(), "value".into()), ("NAME".into(), not_utf8())])
-        };
-        let owned = |list: &[(&str, &str)]| -> Vec<(String, String)> {
-            list.iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect()
+            ])
         };
         assert_eq!(
             successor_environment(vars(), false),
@@ -2035,11 +2166,165 @@ mod tests {
         );
     }
 
+    /// This process's variables as a test hands them in: `list`, then a
+    /// name and a value that are not UTF-8.
+    fn inherited(
+        list: &[(&str, &str)],
+    ) -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> + use<> {
+        list.iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .chain([(not_utf8(), "value".into()), ("NAME".into(), not_utf8())])
+    }
+
+    fn owned(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_update_environment_replaces_an_inherited_marker() {
+        let starts = [
+            (UpdateStart::Unattended, "update-silent"),
+            (UpdateStart::Pressed, "update-pressed"),
+        ];
+        for given in ["front", "back", "update-pressed"] {
+            for (start, word) in starts {
+                let vars = inherited(&[
+                    ("HOME", "/Users/someone"),
+                    (RESTART_MARKER, given),
+                    ("LANG", "ko_KR.UTF-8"),
+                ]);
+                assert_eq!(
+                    update_environment(vars, start),
+                    owned(&[
+                        ("HOME", "/Users/someone"),
+                        ("LANG", "ko_KR.UTF-8"),
+                        (RESTART_MARKER, word),
+                    ]),
+                    "{given} {start:?}"
+                );
+            }
+        }
+    }
+
+    /// The lines of `source` after CRLF is made LF, comment lines left out.
+    fn code_lines(source: &str) -> Vec<String> {
+        source
+            .replace("\r\n", "\n")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `lines` joined with every whitespace character taken out, so that
+    /// rustfmt's layout does not decide a match.
+    fn stripped(lines: &[String]) -> String {
+        lines.concat().split_whitespace().collect()
+    }
+
+    /// The launch of an update can only start `/Applications/Garim.app`,
+    /// with the caller's start and activation: the entry's macOS arm is
+    /// the one call with the update's environment, and the macOS function
+    /// names the installed bundle and never the running one. Read as text,
+    /// since no test may start an application.
+    #[test]
+    fn the_launch_of_an_update_names_the_installed_bundle() {
+        let crlf = |text: &str| text.replace('\n', "\r\n");
+        let on_macos = concat!("#[cfg(target_os", " = \"macos\")]");
+        let elsewhere = concat!("#[cfg(not(target_os", " = \"macos\"))]");
+        let entry_line = concat!("pub(crate) fn launch_", "installed_bundle(");
+        let call = concat!(
+            "macos::launch_",
+            "installed_bundle(update_environment(std::env::vars_os(),start),activate,done"
+        );
+        let own = include_str!("mod.rs");
+        for source in [own.to_owned(), crlf(own)] {
+            let lines = code_lines(&source);
+            let entry = lines
+                .iter()
+                .position(|line| line.starts_with(entry_line))
+                .unwrap();
+            let from = entry
+                + lines[entry..]
+                    .iter()
+                    .position(|l| l.trim() == on_macos)
+                    .unwrap();
+            let to = from
+                + lines[from..]
+                    .iter()
+                    .position(|l| l.trim() == elsewhere)
+                    .unwrap();
+            let arm = stripped(&lines[from + 1..to]);
+            assert_eq!(arm.matches(call).count(), 1, "{arm}");
+            assert!(!arm.contains("let"), "{arm}");
+        }
+        let fn_line = concat!("fn launch_", "installed_bundle(");
+        let mac = include_str!("macos.rs");
+        for source in [mac.to_owned(), crlf(mac)] {
+            let lines = code_lines(&source);
+            let from = lines.iter().position(|l| l.contains(fn_line)).unwrap();
+            let to = from + lines[from..].iter().position(|l| l == "}").unwrap();
+            let body = stripped(&lines[from..to]);
+            for once in [
+                concat!("INSTALLED_", "BUNDLE"),
+                concat!(
+                    "from_directory_path(Path::new(super::INSTALLED_",
+                    "BUNDLE))"
+                ),
+                concat!("setActivates", "(activate)"),
+                concat!("setActivates", "("),
+                concat!("setCreatesNewApplicationInstance", "(true)"),
+                concat!("setCreatesNewApplicationInstance", "("),
+                concat!("setEnvironment", "("),
+                concat!("setEnvironment", "(&dictionary)"),
+                concat!(
+                    "iferror.is_null(){Launch::",
+                    "Launched}else{Launch::Refused}"
+                ),
+            ] {
+                assert_eq!(body.matches(once).count(), 1, "{once}: {body}");
+            }
+            let pairs = concat!("environment", ".iter()");
+            assert_eq!(body.matches(pairs).count(), 2, "{body}");
+            for never in [
+                concat!("current_", "exe"),
+                concat!("main", "Bundle"),
+                concat!("env::", "args"),
+                concat!("let", "activate"),
+                concat!("let", "environment"),
+                concat!("vars_", "os"),
+                concat!("successor_", "environment"),
+            ] {
+                assert!(!body.contains(never), "{never}: {body}");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_entry_refuses_where_no_garim_installs() {
+        for start in [UpdateStart::Unattended, UpdateStart::Pressed] {
+            let answers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kept = std::sync::Arc::clone(&answers);
+            launch_installed_bundle(
+                start,
+                true,
+                Box::new(move |launch| kept.lock().unwrap().push(launch)),
+            );
+            assert_eq!(*answers.lock().unwrap(), [Launch::Refused], "{start:?}");
+        }
+    }
+
     #[test]
     fn only_a_successor_marked_back_gets_the_hook() {
         let marker = |successor, activate| RestartMarker {
             successor,
             activate,
+            update_start: None,
         };
         assert!(event_loop_hook(marker(true, true)).is_none());
         assert!(event_loop_hook(marker(false, false)).is_none());

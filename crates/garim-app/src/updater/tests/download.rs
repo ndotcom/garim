@@ -640,7 +640,10 @@ fn a_rename_that_fails_removes_the_part() {
 /// conditions and reads yet: they are built and tested ahead of the
 /// update's install, and until that install calls them, a caller that
 /// appears is a change nobody designed. This test goes when the update's
-/// install calls them.
+/// install calls them. `platform/mod.rs` is skipped whole, so a reader of
+/// the marker's update word written there would not be seen; the one
+/// function there that takes a marker, `event_loop_hook`, is pinned by a
+/// test of its own.
 #[test]
 fn nothing_in_the_product_calls_the_updates_install_parts() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -695,6 +698,16 @@ fn the_scan_sees_a_caller() {
     let inner_swap = "fn s() {\n    let at = update_swap::AtPath::Unknown;\n}\n";
     let mover = "fn t() {\n    let moves = &mut SystemRename;\n}\n";
     let made = "fn u() {\n    let made = create_new_dir(&old);\n}\n";
+    let launched =
+        "fn v() {\n    crate::platform::launch_installed_bundle(start, false, done);\n}\n";
+    let launch_defined =
+        "pub(super) fn launch_installed_bundle(\n    environment: Vec<(String, String)>,\n) {\n}\n";
+    let launch_through =
+        "fn w() {\n    super::launch_installed_bundle(environment, activate, done);\n}\n";
+    let environment =
+        "fn x() {\n    let pairs = update_environment(std::env::vars_os(), start);\n}\n";
+    let read_word = "fn y() {\n    if marker.update_start.is_some() {}\n}\n";
+    let start_type = "fn z() {\n    let start = UpdateStart::Pressed;\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
@@ -731,6 +744,13 @@ fn the_scan_sees_a_caller() {
         ("platform/macos.rs", made.to_owned()),
         ("platform/update_swap.rs", made.to_owned()),
         ("platform/update_swap.rs", mover.to_owned()),
+        ("start.rs", launched.to_owned()),
+        ("platform/macos.rs", launch_defined.to_owned()),
+        ("platform/macos.rs", launch_through.to_owned()),
+        ("start.rs", environment.to_owned()),
+        ("main.rs", read_word.to_owned()),
+        ("window/app.rs", start_type.to_owned()),
+        ("platform/mod.rs", launched.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -778,6 +798,12 @@ fn the_scan_sees_a_caller() {
             "platform/macos.rs: let at = update_swap::AtPath::Unknown;".to_owned(),
             "platform/macos.rs: let moves = &mut SystemRename;".to_owned(),
             "platform/macos.rs: let made = create_new_dir(&old);".to_owned(),
+            "start.rs: crate::platform::launch_installed_bundle(start, false, done);".to_owned(),
+            "platform/macos.rs: super::launch_installed_bundle(environment, activate, done);"
+                .to_owned(),
+            "start.rs: let pairs = update_environment(std::env::vars_os(), start);".to_owned(),
+            "main.rs: if marker.update_start.is_some() {}".to_owned(),
+            "window/app.rs: let start = UpdateStart::Pressed;".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -855,7 +881,7 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
     // caller, and a path to the sweep names it after `::`.
-    const NAMES: [&str; 35] = [
+    const NAMES: [&str; 39] = [
         "download::",
         "GetBody",
         "Opened",
@@ -891,6 +917,10 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "update_swap::",
         "SystemRename",
         "create_new_dir",
+        "launch_installed_bundle",
+        "update_environment",
+        "update_start",
+        "UpdateStart",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
