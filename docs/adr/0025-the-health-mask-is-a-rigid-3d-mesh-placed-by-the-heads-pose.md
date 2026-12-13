@@ -176,7 +176,7 @@ The maintainer accepted these figures for the full-resolution mesh on 2026-12-12
 
 **Limits.**
 
-1. At one pose of the 48 counted (the face low and to the left, half out of the frame, seen from below) seven pixels inside the mask's outline are only partly covered, because the fold between two panels opens there; at the other 47 the count is zero. Two tests pin both (fourteen poses at zero; that pose at exactly seven). For those pixels at that pose the mask does not cover what is behind it.
+1. At one pose of the 48 counted (the face low and to the left in the frame, turned ten degrees, the mask cut by the frame's bottom edge) seven pixels inside the mask's outline are only partly covered (two or three of their four sub-samples), because the fold between the middle and the upper panel opens there; at the other 47 the count is zero. Two tests pin both (fourteen poses at zero; that pose at exactly seven, none bare). At those pixels the picture behind the mask shows through in part, and the trust test, which looks at the nose tip and the mouth's corners, does not refuse a face for them. The 48 poses are a sample, not a proof about every pose. Before a user can choose this shape, either the maintainer accepts this by name or the fold is closed in the mesh.
 2. The trust test refuses this shape about four times as often as the dental one on the clips scored, more on turned and lowered heads. A refused face is blurred, not bare.
 3. At the frontal pose the inside of the lower panel shows under the chin (the mesh reaches 4.4 mm below the canonical chin).
 4. On the canonical face the profile differs from a worn mask: the face model's nose stands 7 to 12 mm prouder than the photographed wearers'.

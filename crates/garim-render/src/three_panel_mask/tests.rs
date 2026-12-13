@@ -313,7 +313,7 @@ fn the_top_edge_lies_below_the_lower_eyelids_of_the_canonical_face() {
             .map(|p| p[1])
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            eyelid[1] - top >= 1.39,
+            eyelid[1] - top >= 1.393,
             "landmark {id}: {}",
             eyelid[1] - top
         );

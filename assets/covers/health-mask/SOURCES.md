@@ -151,7 +151,9 @@ hinge arc leaves the seam, the arc's depth at the side, the upper and the
 lower panel's level widths), one is the mean of five sources (the folded
 width) and one follows a patent's words (the nose clip's place, a few
 millimetres below the upper free edge; the clip and its length are drawn
-on no mesh and do not enter the generator):
+on no mesh and do not enter the generator). `CLIP_FROM_TOP` (1.85 cm) is
+not the clip's place: it is where the upper panel's columns bend over the
+nose bridge, a chosen value that does enter the mesh (`column_bends`):
 
 | Constants | Origin |
 | --- | --- |
@@ -168,7 +170,7 @@ on no mesh and do not enter the generator):
 | `CREASE_RAMP` (0.15) | Chosen: the arc leaves the seam without a kink |
 | `END_GAP` (0.06) | Chosen: the welded strip lies three layers of cloth off the middle panel |
 | `EDGE_CUT_DROP`, `EDGE_CUT_IN`, `EDGE_CUT_OUT` | Chosen: the upper free edge lowered so that the worn front outline matched a worn mask's |
-| `UPPER_FOLD`, `CLIP_FROM_TOP`, `CLIP_SPAN`, `CLIP_BEND`, `CLIP_HALF`, `CLIP_FADE`, `FLANK_*`, `SPLAY*` | The worn form, shaped by eye against photographs of such masks worn: the upper panel's fold angles, the nose clip's bend (its place, 1.85 cm below the free edge, chosen), the flank's turn and the columns' splay |
+| `UPPER_FOLD`, `CLIP_FROM_TOP`, `CLIP_SPAN`, `CLIP_BEND`, `CLIP_HALF`, `CLIP_FADE`, `FLANK_*`, `SPLAY*` | The worn form, shaped by eye against photographs of such masks worn: the upper panel's fold angles, the bend over the nose bridge (1.85 cm below the free edge, chosen), the flank's turn and the columns' splay |
 | `LOWER_FOLD`, `PLEAT_*` | Draped on the canonical face: the lower panel's folds opened until no chin point of the face came through; the pleat placed at the canonical chin tip |
 | `DRAPE_CENTRE_Z`, `DRAPE_GAP`, `FRONT_R_TOP`, `FRONT_R_BOTTOM`, `HEADING_SIGMA`, `ACROSS_SIGMA`, `TILT`, `FRONT_Y`, `FRONT_Z`, `GAP`, `PRESS_UPPER`, `PRESS_LOWER`, `DRAPE_WEIGHT`, `DRAPE_ROUNDS`, `SETTLE_UPPER`, `SETTLE_LOWER`, `PIN_FROM`, `CHIN_FILL` | Drape and seating parameters on the canonical face, chosen against the checks: at least 3 mm clear of the nose, no face point through the mask, the eyes free |
 | `MIDDLE_COLS`, `MIDDLE_ROWS`, `SEAM_SAMPLES`, `BODY_COLS`, `BODY_ROWS`, `SECTION_SAMPLES`, `SECTION_HEIGHTS`, `TIE_X`, `TIED_COLS`, `WELD_COLS` | Working-grid resolution and the columns the panels share, chosen |

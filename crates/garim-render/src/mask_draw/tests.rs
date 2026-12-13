@@ -1431,8 +1431,8 @@ fn the_three_panel_mask_is_drawn_opaque_exactly_where_the_trust_test_says() {
     // The dental test's sweep and checks on `MaskShape::three_panel()`.
     // This mask, narrower and without cords, is cut by the bottom edge at
     // the sweep's low-left pose but not by the left edge (its area starts
-    // at column 3; the dental mask's at 0). A mask cut by a side edge is
-    // checked for it by the raster test's right-edge case at 720p.
+    // at column 3; the dental mask's at 0). A mask cut by the left edge
+    // is checked for it by the 720p raster test's "left" case.
     let (opaque_seen, outside) =
         drawn_opaque_exactly_where_the_trust_test_says(&MaskShape::three_panel().unwrap());
     assert_eq!(outside, [false, true]);
@@ -1553,7 +1553,7 @@ fn compare_raster_with_the_query(prepared: &Prepared<'_, '_>, window: PixelBox) 
 fn the_dental_raster_equals_the_query_at_720p_near_the_mouth_and_clipped_edges() {
     // At 1280x720, in a 64x64 window: around the projected nose and mouth
     // of a frontal face at 36.5 cm and of one turned 45 degrees at 30 cm;
-    // at the right edge and at the top edge of masks that the frame cuts.
+    // at the right, the top and the left edge of masks that the frame cuts.
     for (k, opaque) in raster_against_the_query_at_720p(&MaskShape::dental().unwrap())
         .iter()
         .enumerate()
@@ -1576,7 +1576,7 @@ fn the_three_panel_raster_equals_the_query_at_720p_near_the_mouth_and_clipped_ed
 /// The checks of the tests above on `shape`; panics on the first
 /// disagreement and returns, per case, the pixels drawn fully in the
 /// window.
-fn raster_against_the_query_at_720p(shape: &MaskShape) -> [usize; 4] {
+fn raster_against_the_query_at_720p(shape: &MaskShape) -> [usize; 5] {
     let frame = size(1280, 720);
     let mut slot = MaskSlot::new(shape.draw());
     let nose_and_mouth = |p: &FacePose| {
@@ -1595,14 +1595,20 @@ fn raster_against_the_query_at_720p(shape: &MaskShape) -> [usize; 4] {
         (random_pose(45.0, 0.0, 0.0, 0.0, -30.0, 1.0), None),
         (random_pose(0.0, 0.0, 27.0, 0.0, -30.0, 1.0), Some("right")),
         (random_pose(0.0, 0.0, 0.0, 17.0, -30.0, 1.0), Some("top")),
+        (random_pose(0.0, 0.0, -27.0, 0.0, -30.0, 1.0), Some("left")),
     ];
-    let mut opaque = [0; 4];
+    let mut opaque = [0; 5];
     for (k, (p, edge)) in cases.iter().enumerate() {
         let prepared = prepare_mask(shape, p, frame, &mut slot).unwrap();
         let seen = window(frame, nose_and_mouth(p));
         match edge {
             Some("right") => assert!(
                 seen.x1 == 1280 && prepared.area.x1 == 1280,
+                "case {k} {seen:?} {:?}",
+                prepared.area
+            ),
+            Some("left") => assert!(
+                seen.x0 == 0 && prepared.area.x0 == 0,
                 "case {k} {seen:?} {:?}",
                 prepared.area
             ),
@@ -1775,9 +1781,9 @@ fn not_fully_drawn(prepared: &Prepared<'_, '_>) -> Vec<bool> {
 }
 
 /// The pinholes among `open` (per pixel of `area`, row by row, whether it
-/// is not drawn fully): such pixels with no 4-connected path of such
-/// pixels to the area's border.
-fn pinholes(area: PixelBox, open: &[bool]) -> usize {
+/// is not drawn fully), as indices into `open`: such pixels with no
+/// 4-connected path of such pixels to the area's border.
+fn pinhole_pixels(area: PixelBox, open: &[bool]) -> Vec<usize> {
     let (aw, ah) = (area.width(), area.height());
     let mut reached = vec![false; open.len()];
     let mut stack: Vec<usize> = (0..open.len())
@@ -1805,8 +1811,15 @@ fn pinholes(area: PixelBox, open: &[bool]) -> usize {
     }
     open.iter()
         .zip(&reached)
-        .filter(|(o, r)| **o && !**r)
-        .count()
+        .enumerate()
+        .filter(|(_, (o, r))| **o && !**r)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// How many of `open`'s pixels are pinholes ([`pinhole_pixels`]).
+fn pinholes(area: PixelBox, open: &[bool]) -> usize {
+    pinhole_pixels(area, open).len()
 }
 
 #[test]
@@ -1843,21 +1856,41 @@ fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
 
 #[test]
 fn the_fold_opens_at_one_known_pose() {
-    // `dental_sweep`'s fifth pose at 1280x720: yaw 10 degrees, the face low
-    // and to the left, half out of the frame, seen from below. There the
-    // fold between the middle and the upper panel opens: 7 pixels inside
-    // the drawn mask are not drawn fully. Pinned exactly, so a change of
-    // the mesh or the raster that moves them is seen (ADR-0025, amendment
-    // of 2026-12-13, its limits). The rasteriser's coverage, which the
-    // fourteen-pose test reads, equals the drawn picture's at every pixel.
+    // `dental_sweep`'s fifth pose at 1280x720: yaw 10 degrees, no pitch,
+    // the face 16 cm left of and 12 cm below the camera's axis at 30 cm:
+    // the mask lies in the left half of the frame, cut by its bottom edge.
+    // There the fold between the middle and the upper panel opens (each
+    // open pixel's drawn sub-samples belong to triangles of those two
+    // panels, read once with `reference_at`): 7 pixels inside the drawn
+    // mask are drawn partly, each with 2 or 3 of its 4 sub-samples, none
+    // bare. Pinned exactly, so a change of the mesh or the raster that
+    // moves them is seen (ADR-0025, amendment of 2026-12-13, its limits).
+    // The rasteriser's coverage, which the fourteen-pose test reads, equals
+    // the drawn picture's at every pixel.
     let frame = size(1280, 720);
     let shape = MaskShape::three_panel().unwrap();
     let mut slot = MaskSlot::new(shape.draw());
     let p = pose(yawed_by((SIN_10, COS_10)), [-16.0, -12.0, -30.0], 1.0);
     let prepared = prepare_mask(&shape, &p, frame, &mut slot).unwrap();
+    let area = prepared.area;
+    assert!(area.y1 == 720 && area.y0 > 0 && area.x1 <= 640, "{area:?}");
     let drawn = not_fully_drawn(&prepared);
     assert_eq!(not_fully_covered(&prepared), drawn);
-    assert_eq!(pinholes(prepared.area, &drawn), 7);
+    let holes = pinhole_pixels(area, &drawn);
+    assert_eq!(holes.len(), 7);
+    let coverage = raster_coverage(&prepared);
+    let at = |i: usize| (area.x0 + i % area.width(), area.y0 + i / area.width());
+    let counts: Vec<u8> = holes
+        .iter()
+        .map(|&i| {
+            let (x, y) = at(i);
+            coverage[y * 1280 + x]
+        })
+        .collect();
+    assert!(
+        counts.iter().all(|c| (1..=3).contains(c)),
+        "coverage of the seven: {counts:?}"
+    );
 }
 // --- the source and the emulation ---
 
