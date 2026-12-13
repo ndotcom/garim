@@ -785,7 +785,10 @@ that is about to be signed is started once and seen to process a frame.
   outranks an unattended install. Precedent: Firefox cancels its
   unattended restart when a window opens
   (`toolkit/mozapps/update/UpdateService.sys.mjs:7640-7643`: "Window
-  opened. Cancelling");
+  opened. Cancelling"); Sparkle's silent updates are "installed after
+  the app terminates" (`documentation/gentle-reminders/index.md:22`, in
+  Sparkle's documentation repository, not its source tree, at the commit
+  of the table below);
   Squirrel aborts when the app runs again
   (`Squirrel/SQRLInstaller.m:369`). Sparkle and Squirrel wait for a
   quit, which a tray app that lives for weeks cannot follow; Garim
@@ -872,9 +875,9 @@ that is about to be signed is started once and seen to process a frame.
   still carried.** Sparkle, Squirrel.Mac and Firefox remove it; none
   refuses a quarantined download. Sparkle removes the attribute from
   the root and every item without following links and goes on after a
-  failure (`SUFileManager.m:120-164`), its caller only logging one:
+  failure (`Sparkle/SUFileManager.m:120-164`), its caller only logging one:
   "Not big enough of a deal to fail the entire installation"
-  (`SUPlainInstaller.m:48-53`). Squirrel.Mac removes it from every item
+  (`Autoupdate/SUPlainInstaller.m:48-53`). Squirrel.Mac removes it from every item
   before its second signature check, and an error other than "no such
   attribute" fails the install (`Squirrel/SQRLInstaller.m:655-695`,
   called at `:257`). Firefox runs `/usr/bin/xattr -dr
@@ -886,8 +889,7 @@ that is about to be signed is started once and seen to process a frame.
   attribute absent and refusing only an update that still carries it is
   stricter than all three and is Garim's own choice, with no precedent
   of its own. (Each file at its project's commit in the table of
-  sources below; the two Sparkle files were read by name and line, the
-  directory not recorded.)
+  sources below.)
 
 **Ten points of the app side, settled on 2026-12-12** (found by the UI
 lane's fact check of its plan against this ADR; the coordinator's own):
@@ -1057,8 +1059,11 @@ the macOS lane; each with the line that corrects it):
    changes to EdDSA keys."). Garim's order, the signed hash before the
    unpack, is stricter than both, not the same as Sparkle's.
 
-The other seven sentences the lane lists (the research note, part G)
-touch no decision and are corrected when the design cites them.
+Seven more sentences of this ADR say slightly more than their sources
+(on Sparkle's either-or of its two signatures, Squirrel's restore,
+Tauri's renames, Sparkle's helper, where Sparkle reads the requirement,
+Sparkle's prompt, and one line number in Firefox's updater); they touch
+no decision and are corrected when the design cites them.
 
 **Stated limits, added.**
 
