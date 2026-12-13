@@ -789,8 +789,10 @@ fn mask_row(
     (shape_changed, changed)
 }
 
-/// The shape group over `rects`, `shape` chosen: each button drawn bare as
-/// an emoji tile is, with its outline, and the `.picked` badge when chosen.
+/// The shape group over `rects`, `shape` chosen: each button round, with
+/// the swatch's 1 px edge whether chosen or not (decoration: the outline
+/// inside identifies the button), its outline, and the `.picked` badge when
+/// chosen.
 /// Its name is for a screen reader only, its items are ordinals. Returns
 /// the index chosen in this pass, if it changed.
 fn shape_group(ui: &mut Ui, strings: &Strings, rects: [Rect; 2], shape: MaskKind) -> Option<usize> {
@@ -801,6 +803,7 @@ fn shape_group(ui: &mut Ui, strings: &Strings, rects: [Rect; 2], shape: MaskKind
     let id = Id::unique("garim-controls-mask-shape");
     let chosen = index_of(&ALL_MASK_SHAPES, shape);
     let outline = palette.fg_neutral.color32();
+    let edge = Stroke::new(1.0, palette.stroke_neutral_weak.color32());
     group(
         ui,
         id,
@@ -809,9 +812,18 @@ fn shape_group(ui: &mut Ui, strings: &Strings, rects: [Rect; 2], shape: MaskKind
         &items,
         chosen,
         |painter, index, item, look| {
+            let radius = item.rect.width() / 2.0;
             if look.focus_ring {
-                focus_ring(painter, item.rect, 0.0, palette);
+                focus_ring(painter, item.rect, radius, palette);
             }
+            let corners = CornerRadius::same(radius as u8);
+            painter.rect(
+                item.rect,
+                corners,
+                Color32::TRANSPARENT,
+                edge,
+                StrokeKind::Inside,
+            );
             painter.extend(shape_outline(ALL_MASK_SHAPES[index], item.rect, outline));
             if look.chosen {
                 badge(painter, item.rect, palette);
@@ -858,8 +870,10 @@ fn mask_row_rects(area: Rect) -> MaskRowRects {
 
 /// The outline drawn on the shape button `button` for `kind`, in `colour`
 /// (the text colour, so that it reads in both themes whatever colour the
-/// mask has). Coordinates in the button's 32 px box from its left top;
-/// nothing is drawn in the badge's corner (x 19 and more, y 13 and less).
+/// mask has). Coordinates in the button's 32 px box from its left top; the
+/// drawing is centred one pixel below the circle's centre and its stroke
+/// stays 4 px inside the circle and outside the chosen button's badge, so
+/// that the badge never covers part of it.
 fn shape_outline(kind: MaskKind, button: Rect, colour: Color32) -> Vec<Shape> {
     match kind {
         MaskKind::Dental => first_outline(button, colour),
@@ -881,13 +895,13 @@ fn line_in(button: Rect, stroke: Stroke, (x0, y0): (f32, f32), (x1, y1): (f32, f
 /// curved loop at each side.
 fn first_outline(button: Rect, colour: Color32) -> Vec<Shape> {
     let stroke = Stroke::new(OUTLINE, colour);
-    let body = Rect::from_min_max(at(button, 7.0, 14.0), at(button, 25.0, 26.0));
+    let body = Rect::from_min_max(at(button, 10.0, 12.0), at(button, 22.0, 22.0));
     // A curve, not a three-point chevron, which would read as `<>`.
     let ear = |edge: f32, reach: f32| {
         let points = [
-            at(button, edge, 16.0),
-            at(button, reach, 20.0),
-            at(button, edge, 24.0),
+            at(button, edge, 14.0),
+            at(button, reach, 17.0),
+            at(button, edge, 20.0),
         ];
         let curve =
             QuadraticBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke);
@@ -895,34 +909,31 @@ fn first_outline(button: Rect, colour: Color32) -> Vec<Shape> {
     };
     vec![
         Shape::rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle),
-        line_in(button, stroke, (9.0, 18.0), (23.0, 18.0)),
-        line_in(button, stroke, (9.0, 22.0), (23.0, 22.0)),
-        ear(7.0, 1.0),
-        ear(25.0, 31.0),
+        line_in(button, stroke, (12.0, 15.5), (20.0, 15.5)),
+        line_in(button, stroke, (12.0, 18.5), (20.0, 18.5)),
+        ear(10.0, 5.0),
+        ear(22.0, 27.0),
     ]
 }
 
-/// The second shape's outline: six points with pointed ends, two folds and
-/// a short two-stroke loop at each tip.
+/// The second shape's outline: six points with pointed ends and two folds.
+/// No cords: one from an upper corner would lie under the chosen button's
+/// badge on one side only.
 fn second_outline(button: Rect, colour: Color32) -> Vec<Shape> {
     let stroke = Stroke::new(OUTLINE, colour);
     let corners = [
-        (5.0, 20.0),
-        (11.0, 14.0),
-        (21.0, 14.0),
-        (27.0, 20.0),
-        (21.0, 26.0),
-        (11.0, 26.0),
+        (7.0, 17.0),
+        (11.0, 12.0),
+        (21.0, 12.0),
+        (25.0, 17.0),
+        (21.0, 22.0),
+        (11.0, 22.0),
     ];
     let outline = corners.iter().map(|&(x, y)| at(button, x, y)).collect();
     vec![
         Shape::closed_line(outline, stroke),
-        line_in(button, stroke, (8.0, 18.0), (24.0, 18.0)),
-        line_in(button, stroke, (8.0, 22.0), (24.0, 22.0)),
-        line_in(button, stroke, (5.0, 20.0), (3.0, 17.0)),
-        line_in(button, stroke, (5.0, 20.0), (3.0, 23.0)),
-        line_in(button, stroke, (27.0, 20.0), (29.0, 17.0)),
-        line_in(button, stroke, (27.0, 20.0), (29.0, 23.0)),
+        line_in(button, stroke, (10.0, 15.5), (22.0, 15.5)),
+        line_in(button, stroke, (10.0, 18.5), (22.0, 18.5)),
     ]
 }
 

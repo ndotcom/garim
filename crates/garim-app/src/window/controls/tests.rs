@@ -1893,6 +1893,87 @@ fn the_chosen_shape_carries_the_badge_and_no_ring() {
     }
 }
 
+#[test]
+fn each_shape_button_has_the_swatches_round_border() {
+    let strings = english();
+    for (theme, palette) in [(egui::Theme::Light, &LIGHT), (egui::Theme::Dark, &DARK)] {
+        let edge = Stroke::new(1.0, palette.stroke_neutral_weak.color32());
+        for chosen in ALL_MASK_SHAPES {
+            let settings = UserSettings {
+                mask_shape: chosen,
+                ..user(CoverStyle::Mask)
+            };
+            let ctx = themed();
+            ctx.set_theme(theme);
+            let (tree, _, _) = draw(&ctx, &strings, &settings, &mut EmojiPictures::new());
+            // Chosen or not, each button carries the same edge: it is not
+            // the mark of choice (the badge) nor the focus ring.
+            for name in ["First", "Second"] {
+                let button = bounds(item(&tree, name));
+                let mut found = Vec::new();
+                each_shape(&tree, &mut |shape| {
+                    if let Shape::Rect(rect) = shape
+                        && rect.rect == button
+                    {
+                        found.push(rect.clone());
+                    }
+                });
+                let border = RectShape::new(
+                    button,
+                    CornerRadius::same(16),
+                    Color32::TRANSPARENT,
+                    edge,
+                    StrokeKind::Inside,
+                );
+                assert_eq!(found, [border], "{theme:?}, {chosen:?}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_badge_is_painted_over_the_shape_buttons_border() {
+    let strings = english();
+    let edge = LIGHT.stroke_neutral_weak.color32();
+    let white = LIGHT.palette_static_white.color32();
+    for (kind, chosen) in [
+        (MaskKind::Dental, "First"),
+        (MaskKind::ThreePanel, "Second"),
+    ] {
+        let settings = UserSettings {
+            mask_shape: kind,
+            ..user(CoverStyle::Mask)
+        };
+        let (tree, _) = shown(&strings, &settings);
+        let button = bounds(item(&tree, chosen));
+        let badge = badge_of(button).center();
+        let outline = shape_outline(kind, button, LIGHT.fg_neutral.color32());
+        let (mut border, mut disc, mut drawing) = (Vec::new(), Vec::new(), Vec::new());
+        let mut index = 0;
+        each_shape(&tree, &mut |shape| {
+            match shape {
+                Shape::Rect(rect) if rect.rect == button && rect.stroke.color == edge => {
+                    border.push(index);
+                }
+                Shape::Circle(circle) if circle.fill == white && circle.center == badge => {
+                    disc.push(index);
+                }
+                _ if outline.contains(shape) => drawing.push(index),
+                _ => {}
+            }
+            index += 1;
+        });
+        assert_eq!(border.len(), 1, "{kind:?}: {border:?}");
+        assert_eq!(disc.len(), 1, "{kind:?}: {disc:?}");
+        assert_eq!(drawing.len(), outline.len(), "{kind:?}: {drawing:?}");
+        let later = disc.iter().chain(&drawing);
+        assert!(
+            later.into_iter().all(|after| border[0] < *after),
+            "{kind:?}: border {border:?}, badge {disc:?}, outline {drawing:?}"
+        );
+    }
+}
+
 /// The texts painted inside `area`, sorted.
 fn texts_in(tree: &Tree, area: Rect) -> Vec<String> {
     let mut found = Vec::new();
@@ -1934,22 +2015,147 @@ fn the_label_row_names_the_colour_and_no_shape() {
     }
 }
 
+/// How far an outline's stroke reaches past the line it follows: half its
+/// 1.5 px width.
+const HALF_STROKE: f32 = 0.75;
+
+/// How far a closed path's mitered corner reaches past its point: the half
+/// stroke over the sine of half the corner's angle, which stays under
+/// 1.1 px for corners of `SHARPEST_CORNER` degrees and wider.
+const MITER_REACH: f32 = 1.1;
+const SHARPEST_CORNER: f32 = 86.0;
+
+/// What the outline rules measure of one shape, in the button's box: its
+/// defining points and its segments, each with how far the stroke reaches
+/// past it.
+struct Reach {
+    points: Vec<(Pos2, f32)>,
+    segments: Vec<([Pos2; 2], f32)>,
+}
+
+/// The points of a chain and its segments (closing it when `closed`), each
+/// with `allowance`.
+fn chain(points: &[Pos2], closed: bool, allowance: f32) -> Reach {
+    let mut segments: Vec<([Pos2; 2], f32)> = points
+        .windows(2)
+        .map(|pair| ([pair[0], pair[1]], allowance))
+        .collect();
+    if closed && let (Some(first), Some(last)) = (points.first(), points.last()) {
+        segments.push(([*last, *first], allowance));
+    }
+    Reach {
+        points: points.iter().map(|point| (*point, allowance)).collect(),
+        segments,
+    }
+}
+
+/// The angle in degrees at each corner of the closed path `points`.
+fn corner_angles(points: &[Pos2]) -> Vec<f32> {
+    let count = points.len();
+    (0..count)
+        .map(|index| {
+            let at = points[index];
+            let before = points[(index + count - 1) % count] - at;
+            let after = points[(index + 1) % count] - at;
+            let cosine = before.dot(after) / (before.length() * after.length());
+            cosine.clamp(-1.0, 1.0).acos().to_degrees()
+        })
+        .collect()
+}
+
+/// The rules' view of `shape`, from the box whose left top is `origin`. A
+/// curve gives its control triangle, inside which it lies. A shape kind the
+/// rules do not know, an open path (its joints are not measured), a path
+/// corner sharper than `SHARPEST_CORNER`, a stroke wider than the
+/// outline's, a rect stroked outside its line or a rect with an unrounded
+/// corner fails.
+fn reach(shape: &Shape, origin: Pos2) -> Reach {
+    let local = |point: Pos2| (point - origin).to_pos2();
+    match shape {
+        Shape::LineSegment { points, stroke } => {
+            assert!(stroke.width <= OUTLINE, "{shape:?}");
+            chain(&points.map(local), false, HALF_STROKE)
+        }
+        Shape::Path(path) => {
+            assert!(path.closed, "an open path: {shape:?}");
+            assert!(path.stroke.width <= OUTLINE, "{shape:?}");
+            let points: Vec<Pos2> = path.points.iter().copied().map(local).collect();
+            for angle in corner_angles(&points) {
+                assert!(angle >= SHARPEST_CORNER, "a {angle} degree corner");
+            }
+            chain(&points, true, MITER_REACH)
+        }
+        Shape::Rect(rect) => {
+            assert_eq!(rect.stroke_kind, StrokeKind::Middle, "{shape:?}");
+            assert!(rect.stroke.width <= OUTLINE, "{shape:?}");
+            // A square corner would miter 0.75·√2 past its point; a rounded
+            // one keeps the stroke within the half stroke of the corner.
+            let radius = rect.corner_radius;
+            let corner_radii = [radius.nw, radius.ne, radius.sw, radius.se];
+            assert!(
+                corner_radii.iter().all(|radius| *radius >= 1),
+                "a rect with an unrounded corner: {shape:?}"
+            );
+            let box_rect = rect.rect.translate(-origin.to_vec2());
+            let corners = [
+                box_rect.left_top(),
+                box_rect.right_top(),
+                box_rect.right_bottom(),
+                box_rect.left_bottom(),
+            ];
+            chain(&corners, true, HALF_STROKE)
+        }
+        Shape::QuadraticBezier(curve) => {
+            assert!(curve.stroke.width <= OUTLINE, "{shape:?}");
+            // A quadratic lies inside its control triangle, so the
+            // triangle's points and edges bound it exactly.
+            chain(&curve.points.map(local), true, HALF_STROKE)
+        }
+        other => panic!("the outline rules do not know {other:?}"),
+    }
+}
+
+/// The distance from `point` to the segment `[a, b]`.
+fn distance_to_segment(point: Pos2, [a, b]: [Pos2; 2]) -> f32 {
+    let along = b - a;
+    let t = ((point - a).dot(along) / along.length_sq()).clamp(0.0, 1.0);
+    point.distance(a + along * t)
+}
+
 #[test]
-fn the_two_outlines_differ_and_stay_clear_of_the_badge_corner() {
+fn the_two_outlines_differ_lie_inside_the_circle_and_clear_of_the_badge() {
     let button = Rect::from_min_size(pos2(100.0, 50.0), vec2(size::SWATCH, size::SWATCH));
-    // The badge's corner of the button's box: x at least 19, y at most 13.
-    let corner = Rect::from_min_max(
-        button.min + vec2(19.0, -100.0),
-        button.min + vec2(100.0, 13.0),
+    // In the button's box: the circle's centre and the radius the stroke
+    // stays within (4 px inside the 16 px circle); the badge's centre and
+    // the radius of its disc, its white edge included.
+    let centre = pos2(16.0, 16.0);
+    let inner = 12.0;
+    let badge = pos2(28.0, 4.0);
+    let badge_disc = BADGE / 2.0 + BADGE_EDGE;
+    assert_eq!(
+        badge_of(Rect::from_min_size(Pos2::ZERO, button.size())).center(),
+        badge
     );
     let mut outlines = Vec::new();
     for kind in ALL_MASK_SHAPES {
         let shapes = shape_outline(kind, button, Color32::BLACK);
         assert!(!shapes.is_empty(), "{kind:?}: nothing drawn");
         for shape in &shapes {
-            let drawn = shape.visual_bounding_rect();
-            assert!(button.contains_rect(drawn), "{kind:?}: {drawn:?}");
-            assert!(!drawn.intersects(corner), "{kind:?}: {drawn:?}");
+            let reach = reach(shape, button.min);
+            for (point, allowance) in reach.points {
+                let out = point.distance(centre) + allowance;
+                assert!(
+                    out <= inner,
+                    "{kind:?}: {point:?} reaches {out} from the centre"
+                );
+            }
+            for (segment, allowance) in reach.segments {
+                let clear = distance_to_segment(badge, segment) - allowance;
+                assert!(
+                    clear >= badge_disc,
+                    "{kind:?}: {segment:?} is {clear} from the badge"
+                );
+            }
         }
         outlines.push(shapes);
     }
@@ -2000,7 +2206,7 @@ fn each_shape_button_paints_its_own_outline() {
 }
 
 #[test]
-fn a_focused_shape_group_rings_the_chosen_button_square() {
+fn a_focused_shape_group_rings_the_chosen_button_round() {
     let ring = LIGHT.stroke_focus_ring.color32();
     for (kind, chosen) in [
         (MaskKind::Dental, "First"),
@@ -2025,11 +2231,12 @@ fn a_focused_shape_group_rings_the_chosen_button_square() {
             }
         });
         // `focus_ring` expands the item by its 2 px ring and rounds the
-        // corners by the item's radius plus the ring: 0 + 2 for a square.
+        // corners by the item's radius plus the ring: 16 + 2 for the round
+        // 32 px button, as a swatch's.
         let button = bounds(item(&tree, chosen));
         assert_eq!(
             rings,
-            [(button.expand(2.0), CornerRadius::same(2))],
+            [(button.expand(2.0), CornerRadius::same(18))],
             "{kind:?}"
         );
     }
