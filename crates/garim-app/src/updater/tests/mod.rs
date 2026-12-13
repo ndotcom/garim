@@ -3,6 +3,7 @@
 //! clock the test moves itself.
 
 mod check;
+mod download;
 mod fixtures;
 mod handle;
 mod payload;

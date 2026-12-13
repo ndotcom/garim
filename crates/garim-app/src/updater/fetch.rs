@@ -24,7 +24,7 @@ use ureq::unversioned::resolver::Resolver;
 use ureq::unversioned::transport::Connector;
 
 use super::manifest::MAX_BODY;
-use super::{FailureKind, Get, Reply};
+use super::{FailureKind, Get, GetBody, Opened, Reply};
 
 /// The product's request, over ureq's default connector and resolver.
 pub(crate) struct Fetch {
@@ -111,6 +111,41 @@ impl Get for Fetch {
             status,
             location,
             body,
+        })
+    }
+}
+
+impl GetBody for Fetch {
+    /// The same request as [`Get::get`]; the client's global timeout also
+    /// bounds every read of the body (ureq 3.6.0, `timeout_global`: "The
+    /// budget continues after the response is returned, while its body is
+    /// read"), and
+    /// without the client's `gzip` feature a compressed body is handed over
+    /// as sent, so what the caller hashes is what the server sent.
+    fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the networked call of the download, ADR-0029"
+        )]
+        let request = self.agent.get(uri.clone());
+        let response = request
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
+            .call()
+            .map_err(|error| kind(&error))?;
+        let status = response.status().as_u16();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let length = response.body().content_length();
+        Ok(Opened {
+            status,
+            location,
+            length,
+            body: Box::new(response.into_body().into_reader()),
         })
     }
 }

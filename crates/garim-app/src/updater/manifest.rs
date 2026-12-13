@@ -222,7 +222,7 @@ pub(crate) fn macos_payload(verified: &[u8]) -> Result<Payload, PayloadError> {
     not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
-fn is_file_name(name: &str) -> bool {
+pub(super) fn is_file_name(name: &str) -> bool {
     name.len() <= MAX_FILE_NAME
         && name.ends_with(".zip")
         && name
@@ -235,7 +235,7 @@ fn is_file_name(name: &str) -> bool {
     not(test),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
-fn is_sha256(hash: &str) -> bool {
+pub(super) fn is_sha256(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

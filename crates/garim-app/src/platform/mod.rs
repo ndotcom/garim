@@ -33,6 +33,9 @@
 //! `NO_AT_BRIDGE=1`. The task that first starts a child must give it its
 //! own environment or start it through the portal.
 
+use std::fs::File;
+use std::io;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -966,6 +969,268 @@ pub fn current_thread_class() -> ThreadClass {
 #[cfg(not(target_os = "macos"))]
 pub fn current_thread_class() -> ThreadClass {
     ThreadClass
+}
+
+/// Creates the update directory `dir` and its parent when missing, each
+/// for the user only (mode 0700 on Unix; plain directories elsewhere), and
+/// not recursively: the parent's parent must exist. Something already at
+/// either path is accepted here, whatever it is; [`check_private_dir`]
+/// judges it once a file is open in it (ADR-0029). Fails with the system's
+/// error when a directory cannot be made.
+#[cfg(unix)]
+pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    for path in [dir.parent(), Some(dir)].into_iter().flatten() {
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// See the Unix arm. No mode is set and no product path calls it here:
+/// ADR-0029's download is macOS's; Windows' updater gets its own decision.
+#[cfg(not(unix))]
+pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
+    for path in [dir.parent(), Some(dir)].into_iter().flatten() {
+        match std::fs::create_dir(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Creates `path` for writing, for the user only (mode 0600 on Unix). It
+/// fails when anything is at `path`, a link included (exclusive creation,
+/// which does not follow a link), and with the system's error otherwise.
+#[cfg(unix)]
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// See the Unix arm; no mode is set here.
+#[cfg(not(unix))]
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Whether `dir` and its parent are what an update may be written into
+/// (ADR-0029), judged against `made`, the open file just created at `part`
+/// in `dir`. On Unix: both are real directories (a link is not), `dir` has
+/// no group or other bit, the parent no group or other write bit, both
+/// are owned by the owner of `made` (the user: this process created it),
+/// and `part` names `made` itself (same device and inode). Checked after
+/// the file is open, so a directory swapped for a link before the creation
+/// and back after it is caught by the file's identity. Any failure, a
+/// metadata read's included, is `PermissionDenied` with a fixed message
+/// that names no path.
+#[cfg(unix)]
+pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "not a private directory");
+    let metadata = |path: Option<&Path>| {
+        path.and_then(|path| std::fs::symlink_metadata(path).ok())
+            .ok_or_else(refused)
+    };
+    let file = made.metadata().map_err(|_| refused())?;
+    let at_part = metadata(Some(part))?;
+    let own = metadata(Some(dir))?;
+    let parent = metadata(dir.parent())?;
+    let real = own.file_type().is_dir() && parent.file_type().is_dir();
+    let private = own.permissions().mode() & 0o077 == 0;
+    let closed = parent.permissions().mode() & 0o022 == 0;
+    let owned = own.uid() == file.uid() && parent.uid() == file.uid();
+    let same = at_part.dev() == file.dev() && at_part.ino() == file.ino();
+    if real && private && closed && owned && same {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
+/// See the Unix arm. Here only that `dir` and its parent are real
+/// directories and that `part` is a regular file: no owner, no mode and no
+/// file identity are checked (`std` has no stable file id on Windows), and
+/// no product path calls it. Any failure is `PermissionDenied`.
+#[cfg(not(unix))]
+pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
+    let _ = made;
+    let is = |path: Option<&Path>, dir: bool| {
+        path.and_then(|path| std::fs::symlink_metadata(path).ok())
+            .is_some_and(|meta| if dir { meta.is_dir() } else { meta.is_file() })
+    };
+    if is(Some(dir), true) && is(dir.parent(), true) && is(Some(part), false) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a private directory",
+        ))
+    }
+}
+
+/// The update directory's three functions, on a scratch directory of each
+/// test's own under the temporary directory.
+#[cfg(test)]
+mod private_dir_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::instance::tests::Scratch;
+
+    /// A scratch root that exists, and the update directory two levels
+    /// below it, which does not.
+    fn root_and_dir(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let scratch = Scratch::new(name);
+        let root = scratch.dir();
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join("cache").join("update");
+        (scratch, root, dir)
+    }
+
+    #[test]
+    fn what_make_and_create_produce_passes_the_check() {
+        let (_scratch, _root, dir) = root_and_dir("passes");
+        make_private_dir(&dir).unwrap();
+        make_private_dir(&dir).unwrap();
+        let part = dir.join("x.zip.part");
+        let made = create_private_file(&part).unwrap();
+        check_private_dir(&dir, &part, &made).unwrap();
+    }
+
+    #[test]
+    fn a_file_where_the_directory_should_be_is_refused() {
+        let (_scratch, root, dir) = root_and_dir("file-for-dir");
+        make_private_dir(&dir).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, b"").unwrap();
+        let part = dir.join("x.zip.part");
+        assert!(create_private_file(&part).is_err());
+        let elsewhere = root.join("x.zip.part");
+        let made = create_private_file(&elsewhere).unwrap();
+        assert!(check_private_dir(&dir, &part, &made).is_err());
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        use super::super::*;
+        use super::root_and_dir;
+
+        fn mode(path: &Path) -> u32 {
+            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn refused(result: io::Result<()>) -> bool {
+            matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        }
+
+        #[test]
+        fn make_private_dir_makes_both_for_the_user_only() {
+            let (_scratch, _root, dir) = root_and_dir("modes");
+            make_private_dir(&dir).unwrap();
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(dir.parent().unwrap()), 0o700);
+        }
+
+        #[test]
+        fn a_directory_that_is_a_link_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("dir-link");
+            let other = root.join("other").join("update");
+            make_private_dir(&other).unwrap();
+            make_private_dir(&dir).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            symlink(&other, &dir).unwrap();
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        #[test]
+        fn a_parent_that_is_a_link_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("parent-link");
+            let real = root.join("real").join("update");
+            make_private_dir(&real).unwrap();
+            symlink(root.join("real"), dir.parent().unwrap()).unwrap();
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        #[test]
+        fn a_directory_open_to_others_is_refused() {
+            let (_scratch, _root, dir) = root_and_dir("dir-open");
+            make_private_dir(&dir).unwrap();
+            set_mode(&dir, 0o755);
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+        }
+
+        #[test]
+        fn a_parent_writable_by_others_is_refused() {
+            let (_scratch, _root, dir) = root_and_dir("parent-open");
+            make_private_dir(&dir).unwrap();
+            let part = dir.join("x.zip.part");
+            let made = create_private_file(&part).unwrap();
+            let parent = dir.parent().unwrap();
+            set_mode(parent, 0o777);
+            assert!(refused(check_private_dir(&dir, &part, &made)));
+            set_mode(parent, 0o755);
+            check_private_dir(&dir, &part, &made).unwrap();
+        }
+
+        #[test]
+        fn create_private_file_refuses_what_is_there() {
+            let (_scratch, root, dir) = root_and_dir("create");
+            make_private_dir(&dir).unwrap();
+            let fresh = dir.join("fresh.zip.part");
+            drop(create_private_file(&fresh).unwrap());
+            assert_eq!(mode(&fresh), 0o600);
+            assert!(create_private_file(&fresh).is_err());
+            let target = root.join("target");
+            fs::write(&target, b"theirs").unwrap();
+            let linked = dir.join("linked.zip.part");
+            symlink(&target, &linked).unwrap();
+            assert!(create_private_file(&linked).is_err());
+            let dangling = dir.join("dangling.zip.part");
+            symlink(root.join("nothing"), &dangling).unwrap();
+            assert!(create_private_file(&dangling).is_err());
+            assert!(!root.join("nothing").exists());
+            assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        }
+
+        #[test]
+        fn a_file_not_at_the_checked_path_is_refused() {
+            let (_scratch, root, dir) = root_and_dir("identity");
+            make_private_dir(&dir).unwrap();
+            let other = root.join("other").join("update");
+            make_private_dir(&other).unwrap();
+            let part = dir.join("x.zip.part");
+            let made_elsewhere = create_private_file(&other.join("x.zip.part")).unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made_elsewhere)));
+            fs::write(&part, b"not this call's").unwrap();
+            assert!(refused(check_private_dir(&dir, &part, &made_elsewhere)));
+            assert_eq!(fs::read(&part).unwrap(), b"not this call's");
+        }
+    }
 }
 
 #[cfg(test)]
