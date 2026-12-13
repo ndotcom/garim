@@ -1,6 +1,7 @@
-# Sources of the health mask (dental shape)
+# Sources of the health mask (dental and three-panel shapes)
 
-ADR-0025, section 1. The hashes of every file below are pinned once, in
+ADR-0025, section 1. The three-panel shape has its own section at the end,
+with its own hashes. The hashes of the dental files below are pinned once, in
 `crates/garim-render/src/dental_mask/tests.rs`
 (`the_committed_asset_has_the_pinned_hashes`); they are not repeated here.
 
