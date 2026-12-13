@@ -33,7 +33,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMClock, CMSimpleQueue};
 use objc2_core_media_io::{CMIODeviceID, CMIOStreamID};
 
-use self::device::{Failed, Listening, WAIT_FOR_DEVICE, Watch};
+use self::device::{Failed, Listening, Reads, WAIT_FOR_DEVICE, Watch};
 use self::sink::{HEIGHT, Locked, Output, ROW, WIDTH};
 use crate::ReaderCount;
 use crate::camera::{SendOutcome, SessionState, Signals, Staging, VirtualCamera};
@@ -381,7 +381,7 @@ impl Feed {
             listening: None,
             stream: None,
         };
-        feed.listening = Some(Listening::start(&feed.watch, device)?);
+        feed.listening = Some(Listening::start(&feed.watch, device, Reads::OnItsQueue)?);
         device::start_stream(device, sink)?;
         feed.stream = Some((device, sink));
         Ok(feed)

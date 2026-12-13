@@ -75,10 +75,10 @@ impl ReaderWatch {
     /// Camera is absent (on Windows only for a count above zero while no
     /// transport is started; see below), not alive, or its count could not be
     /// read, and until the watch's first look has run. A count rests on a
-    /// look or a scan of the watch at most 10 s old; the value itself may
-    /// have been read before that look or scan completed (on macOS see
-    /// [`reader_count_stale_after`]). A fake watch applies no bound. Any
-    /// thread; never blocks.
+    /// look (macOS) or a scan (Windows) of the watch at most 10 s old; on
+    /// macOS the count itself was read at most that long before the call
+    /// (see [`reader_count_stale_after`]). A fake watch applies no bound.
+    /// Any thread; never blocks.
     ///
     /// On macOS: 5 s between looks, and unknown once two looks were
     /// missed: that bound is [`reader_count_stale_after`], which says what
@@ -176,18 +176,17 @@ impl ReaderWatch {
     }
 }
 
-/// How old the reader watch's last completed look may be before
-/// [`ReaderWatch::readers`] answers [`ReaderCount::Unknown`]: `Some` on
-/// macOS, `None` where this crate publishes no such bound (the Windows
+/// How long ago the reader watch's last completed look may have begun
+/// before [`ReaderWatch::readers`] answers [`ReaderCount::Unknown`]: `Some`
+/// on macOS, `None` where this crate publishes no such bound (the Windows
 /// watch keeps its own, unpublished). A caller that gets `None` relies on
 /// no bound and does not proceed on one; it never substitutes zero.
 ///
-/// What the bound is of: the last completed LOOK, not the value. A known
-/// count rests on a look that completed at most this long before the call;
-/// the count itself may have been read earlier than that look completed
-/// (the device's own listener and the look each read and then store, and
-/// the later store stands). A look of exactly this age is still fresh, so a
-/// caller that needs a look later than some instant waits strictly longer.
+/// What the bound gives: a known count was read at most this long before
+/// the call. Every read of the count runs on the watch's one queue, each
+/// look reads it, and a look is dated by its beginning. A look that began
+/// exactly this long ago is still fresh, so a caller that needs a count
+/// read after some instant waits strictly longer.
 ///
 /// The age is counted in [`std::time::Instant`], which on macOS does not
 /// advance while the Mac sleeps: the count from before a sleep stands until
