@@ -960,6 +960,16 @@ mod tests {
 
     /// A cover of 160x90 with the hold and the dental shape.
     fn dental_cover() -> FrameCover {
+        cover_drawing(MaskShape::dental())
+    }
+
+    /// A cover of 160x90 with the hold and the three-panel shape.
+    fn three_panel_cover() -> FrameCover {
+        cover_drawing(MaskShape::three_panel())
+    }
+
+    /// A cover of 160x90 with the hold and `shape`.
+    fn cover_drawing(shape: Option<MaskShape>) -> FrameCover {
         let picture = Arc::new(Artwork::new(1, vec![0; 4]).unwrap());
         let artwork = CoverArtwork {
             mask: Arc::clone(&picture),
@@ -968,7 +978,7 @@ mod tests {
         };
         FrameCover::new(dental_size(), mask_hold(), artwork)
             .unwrap()
-            .with_mask(MaskShape::dental())
+            .with_mask(shape)
             .unwrap()
     }
 
@@ -1032,9 +1042,17 @@ mod tests {
     /// `Mask` region (the strong blur): every slot is back to its default.
     #[test]
     fn a_new_generation_zeroes_the_mask_slots() {
+        a_new_generation_zeroes_the_mask_slots_of(dental_cover());
+    }
+
+    #[test]
+    fn a_new_generation_zeroes_the_three_panel_mask_slots() {
+        a_new_generation_zeroes_the_mask_slots_of(three_panel_cover());
+    }
+
+    fn a_new_generation_zeroes_the_mask_slots_of(mut cover: FrameCover) {
         use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
         let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
-        let mut cover = dental_cover();
         draw_a_mask(&mut cover, &camera, 1);
         let time = CaptureTime::from_duration(std::time::Duration::ZERO);
         let same = camera.frame(fixed_generation(1), 1, time);
@@ -1062,8 +1080,16 @@ mod tests {
     /// After a draw, `forget_mask_poses` leaves every slot at its default.
     #[test]
     fn forget_mask_poses_zeroes_the_mask_slots() {
+        forget_mask_poses_zeroes_the_mask_slots_of(dental_cover());
+    }
+
+    #[test]
+    fn forget_mask_poses_zeroes_the_three_panel_mask_slots() {
+        forget_mask_poses_zeroes_the_mask_slots_of(three_panel_cover());
+    }
+
+    fn forget_mask_poses_zeroes_the_mask_slots_of(mut cover: FrameCover) {
         let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
-        let mut cover = dental_cover();
         draw_a_mask(&mut cover, &camera, 1);
         cover.forget_mask_poses();
         assert!(slots_clear(&cover));
@@ -1075,8 +1101,16 @@ mod tests {
     /// generation.
     #[test]
     fn forget_mask_poses_zeroes_the_slots_after_a_generation_the_cover_never_drew() {
+        forget_after_a_generation_the_cover_never_drew(dental_cover());
+    }
+
+    #[test]
+    fn forget_mask_poses_zeroes_the_three_panel_slots_after_a_generation_the_cover_never_drew() {
+        forget_after_a_generation_the_cover_never_drew(three_panel_cover());
+    }
+
+    fn forget_after_a_generation_the_cover_never_drew(mut cover: FrameCover) {
         let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
-        let mut cover = dental_cover();
         draw_a_mask(&mut cover, &camera, 1);
         cover.forget_mask_poses();
         assert!(slots_clear(&cover), "first forget");

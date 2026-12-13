@@ -501,6 +501,8 @@ fn gate(c: &mut Criterion) {
 /// the masks prepared and drawn far to near, the frame kept), each face a
 /// `Mask` region with its pose, at the distances of the `mask_draw` dental
 /// rows. The two close faces stand 7 cm either side of the axis at 16 cm.
+/// `cover/720p_three_panel_mask_{1_face,2_faces,close_face}`: the same with
+/// the three-panel shape.
 fn mask_cover(c: &mut Criterion) {
     let ahead = (0.0, 1.0);
     let hold = RenderSettings {
@@ -538,8 +540,25 @@ fn mask_cover(c: &mut Criterion) {
         0,
         CaptureTime::from_duration(Duration::ZERO),
     );
+    // The three-panel rows: the same faces as the dental mask's first three
+    // rows, with `MaskShape::three_panel()` (its own ear cords, flat maps).
+    let three_panel = cases.iter().take(3).map(|(name, faces)| {
+        let name = name.replace("dental", "three_panel");
+        (name, MaskShape::three_panel as fn() -> _, faces.clone())
+    });
+    let rows: Vec<_> = cases
+        .iter()
+        .map(|(name, faces)| {
+            (
+                (*name).to_owned(),
+                MaskShape::dental as fn() -> _,
+                faces.clone(),
+            )
+        })
+        .chain(three_panel)
+        .collect();
     let mut group = c.benchmark_group("cover");
-    for (name, faces) in cases {
+    for (name, shape, faces) in rows {
         let slots = [Slot::First, Slot::Second];
         let regions: Vec<CoverRegion> = faces
             .iter()
@@ -554,7 +573,7 @@ fn mask_cover(c: &mut Criterion) {
         }
         let mut cover = FrameCover::new(size(), hold, artwork())
             .unwrap()
-            .with_mask(MaskShape::dental())
+            .with_mask(shape())
             .unwrap();
         group.bench_function(name, |b| {
             b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
