@@ -2101,17 +2101,19 @@ fn only_the_updaters_fetch_names_the_http_client() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Where the one press of the About page's button is handled.
-const THE_PRESS: &str = "garim-app/src/window/app.rs";
+/// Where the two product lines that start an update check live: the press
+/// of the About page's button and the logic pass's scheduled ask.
+const THE_ASKS: &str = "garim-app/src/window/app.rs";
 
 /// What starts, or could start, an update check outside `updater`, read
 /// from `sources` (paths relative to `crates/`), as `path: line`: every
-/// product line naming `Trigger::Press`, every invocation of the window's
-/// seam `ask_update` (`ask_update)(` or `.ask_update(`), every
-/// `UpdateHandle::check(`, every `.check(` on a line naming `Trigger` or
-/// `updater`, and every call of the examples' seams `answering(` and
-/// `answering_newer(` outside `examples/` (their definitions aside). Test
-/// files ([`is_test_module_file`]) and `updater` itself are not read.
+/// product line naming `Trigger::Press` or `Trigger::Schedule`, every
+/// invocation of the window's seam `ask_update` (`ask_update)(` or
+/// `.ask_update(`), every `UpdateHandle::check(`, every `.check(` on a line
+/// naming `Trigger` or `updater`, and every call of the examples' seams
+/// `answering(` and `answering_newer(` outside `examples/` (their
+/// definitions aside). Test files ([`is_test_module_file`]) and `updater`
+/// itself are not read.
 fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
     for (path, text) in sources {
@@ -2124,6 +2126,7 @@ fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
                 .iter()
                 .any(|name| line.contains(name) && !line.contains(&format!("fn {name}")));
             if line.contains("Trigger::Press")
+                || line.contains("Trigger::Schedule")
                 || line.contains("ask_update)(")
                 || line.contains(".ask_update(")
                 || line.contains("UpdateHandle::check(")
@@ -2138,27 +2141,43 @@ fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
     found
 }
 
-/// Exactly one product line outside `updater` starts an update check: in
-/// [`THE_PRESS`], the handling of a press of the About page's button, which
-/// names `Trigger::Press` and invokes the window's seam on that one line
-/// (ADR-0026). The seam's forwarder to the handle takes its trigger as an
-/// untyped parameter (`move |trigger| handle.check(trigger)`), so it names
-/// neither. A net for slips, by text: a trigger made on another line and
-/// handed to a renamed handle is not caught; the real gate is that
-/// `Trigger` has one variant, `Press`, and `may_check` is the one function
-/// every check passes.
+/// Exactly two product lines outside `updater` start an update check, both
+/// in [`THE_ASKS`], each naming its `Trigger` variant and invoking the
+/// window's seam on that one line: the press of the About page's button
+/// (`Trigger::Press`, ADR-0026) and the logic pass's ask when the schedule
+/// says a check is due (`Trigger::Schedule`, ADR-0029). Two, because a
+/// check has those two causes and no other; a third line would be a cause
+/// nobody decided. The seam's forwarder to the handle takes the trigger
+/// and the setting as untyped parameters (`move |trigger, setting_on|
+/// asker.check(trigger, setting_on)`), so it names neither a variant nor
+/// the seam. A net for slips, by text: a trigger made on another line and
+/// handed to a renamed handle is not caught. The real gate is
+/// `updater::may_check`, the one function every check passes: a press
+/// always may; a scheduled check only when this system offers the
+/// automatic check (`platform::auto_update`: macOS only), the setting
+/// 자동 업데이트 is on as it stands at the ask, and the check of Garim's own
+/// signature at start has passed (`SelfVerdict::Passed`).
 #[test]
-fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::Error>> {
-    let press = "(self.updates.ask_update)(Trigger::Press);";
+fn two_product_lines_start_an_update_check() -> Result<(), Box<dyn std::error::Error>> {
+    let schedule = "if (self.updates.ask_update)(Trigger::Schedule, on) == Asked::Started {";
+    let press = "(self.updates.ask_update)(Trigger::Press, self.auto_on());";
     let planted = |path: &str, text: &str| {
         let sources = vec![
-            (THE_PRESS.to_owned(), format!("{press}\n")),
+            (THE_ASKS.to_owned(), format!("{schedule}\n{press}\n")),
             (path.to_owned(), text.to_owned()),
         ];
         update_check_starts(&sources).len()
     };
     let caught = [
         ("garim-app/src/window/about_view.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/src/window/about_view.rs",
+            "x(Trigger::Schedule);\r\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "ask_update: Box::new(move |_, on| asker.check(Trigger::Schedule, on)),\n",
+        ),
         (
             "garim-app/src/window/about_view.rs",
             "(seam.ask_update)(t);\r\n",
@@ -2184,15 +2203,27 @@ fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::E
             "let s = UpdateSeam::answering_newer(v, d);\n",
         ),
         ("garim-app/examples/fake_video.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/examples/fake_video.rs",
+            "x(Trigger::Schedule);\n",
+        ),
     ];
     for (path, text) in caught {
-        assert_eq!(planted(path, text), 2, "not caught: {path}: {text}");
+        assert_eq!(planted(path, text), 3, "not caught: {path}: {text}");
     }
     let skipped = [
         ("garim-app/src/window/app/tests.rs", "x(Trigger::Press);\n"),
         (
+            "garim-app/src/window/app/tests.rs",
+            "x(Trigger::Schedule);\n",
+        ),
+        (
             "garim-app/src/updater/mod.rs",
             "handle.check(Trigger::Press);\n",
+        ),
+        (
+            "garim-app/src/updater/mod.rs",
+            "Trigger::Schedule => automatic.offered,\n",
         ),
         (
             "garim-app/examples/fake_video.rs",
@@ -2212,14 +2243,18 @@ fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::E
         ),
         (
             "garim-app/src/window/app.rs",
-            "ask: Box::new(move |trigger| handle.check(trigger)),\n",
+            "ask_update: Box::new(move |trigger, setting_on| asker.check(trigger, setting_on)),\n",
         ),
     ];
     for (path, text) in skipped {
-        assert_eq!(planted(path, text), 1, "counted: {path}: {text}");
+        assert_eq!(planted(path, text), 2, "counted: {path}: {text}");
     }
     let found = update_check_starts(&crate_sources("garim-app")?);
-    assert_eq!(found, [format!("{THE_PRESS}: {press}")], "{found:?}");
+    let expected = [
+        format!("{THE_ASKS}: {schedule}"),
+        format!("{THE_ASKS}: {press}"),
+    ];
+    assert_eq!(found, expected, "{found:?}");
     Ok(())
 }
 
