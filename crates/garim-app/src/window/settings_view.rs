@@ -313,6 +313,10 @@ pub(crate) struct FillSection<'a> {
     /// Bring the face-lost group's chosen row into view in this pass, when
     /// that group has the keyboard focus: the rows under it moved.
     pub(crate) reveal: bool,
+    /// Whether the link draws its focus ring while focused: false while it
+    /// holds a focus the caller gave it after a return made with the
+    /// pointer.
+    pub(crate) ring: bool,
 }
 
 /// What the 카메라 group shows in one pass: the items the caller built
@@ -681,7 +685,7 @@ fn picture_line(
         if response.gained_focus() && !pointer {
             group::bring_into_view(ui, rect);
         }
-        paint_link(ui, rect, &text_of_link, Some(&response));
+        paint_link(ui, rect, &text_of_link, Some(&response), fill.ring);
         activated
     })
 }

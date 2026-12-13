@@ -44,7 +44,8 @@ fn draw_with(
     let mut chosen = None;
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
-        let scope = ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, false));
+        let scope =
+            ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, false, true));
         chosen = scope.inner.chosen;
         rect = scope.response.rect;
     });
@@ -64,7 +65,7 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let at = bounds(item(&tree, name)).center();
     let mut chosen = None;
     click(&ctx, at, |ui| {
-        chosen = chosen.or(controls(ui, strings, user, &mut pictures, true, false).chosen);
+        chosen = chosen.or(controls(ui, strings, user, &mut pictures, true, false, true).chosen);
     });
     chosen
 }
@@ -228,7 +229,7 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
     let (tree, _, _) = draw(&ctx, strings, user, &mut pictures);
     let at = bounds(item(&tree, name)).center();
     click(&ctx, at, |ui| {
-        controls(ui, strings, user, &mut pictures, true, false);
+        controls(ui, strings, user, &mut pictures, true, false, true);
     })
 }
 
@@ -727,7 +728,8 @@ fn without_the_model_only_none_can_be_chosen() {
         let at = bounds(item(&tree, name)).center();
         let mut chosen = None;
         click(&ctx, at, |ui| {
-            chosen = chosen.or(controls(ui, &strings, &user, &mut pictures, false, false).chosen);
+            chosen =
+                chosen.or(controls(ui, &strings, &user, &mut pictures, false, false, true).chosen);
         });
         assert_eq!(chosen, None, "{name}");
     }
@@ -1011,7 +1013,8 @@ fn draw_picking(
     let mut output = ControlsOutput::default();
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
-        let scope = ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, can_pick));
+        let scope =
+            ui.scope(|ui| controls(ui, strings, user, pictures, has_segmenter, can_pick, true));
         output = scope.inner;
         rect = scope.response.rect;
     });
@@ -1101,7 +1104,7 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
     let mut opened = false;
     click(&ctx, rect.center(), |ui| {
-        opened |= controls(ui, &strings, &user, &mut pictures, true, true).change_picture;
+        opened |= controls(ui, &strings, &user, &mut pictures, true, true, true).change_picture;
     });
     assert!(opened, "a click did not open");
 
@@ -1230,7 +1233,7 @@ fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Image")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let output = controls(ui, &strings, &user, &mut pictures, true, true);
+        let output = controls(ui, &strings, &user, &mut pictures, true, true, true);
         chosen = chosen.or(output.chosen);
     });
     assert_eq!(
@@ -1239,6 +1242,73 @@ fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
     );
     assert_eq!(painted_texts(&tree, &text).len(), 1);
     assert!(link(&tree).is_none(), "the node came in the same pass");
+}
+
+/// The link's node carries the id the App gives the focus to, and
+/// [`link_drawn`] says exactly when the node is there.
+#[test]
+fn the_link_has_its_public_id_and_link_drawn_is_its_condition() {
+    let (tree, _, _) = with_link(&english());
+    let at = tree.nodes.iter().position(|node| node.role() == Role::Link);
+    let at = at.expect("no link");
+    assert_eq!(tree.ids[at], background_link().accesskit_id());
+    let strings = english();
+    for effect in BACKGROUND_EFFECTS {
+        for has_segmenter in [true, false] {
+            for can_pick in [true, false] {
+                let user = with_background(effect);
+                let shown_with = (&strings, &user, has_segmenter, can_pick);
+                let mut pictures = EmojiPictures::new();
+                let (tree, _, _) = draw_picking(&themed(), shown_with, &mut pictures, vec![]);
+                let case = format!("{effect:?} {has_segmenter} {can_pick}");
+                let drawn = link_drawn(effect, has_segmenter, can_pick);
+                assert_eq!(link(&tree).is_some(), drawn, "{case}");
+            }
+        }
+    }
+}
+
+/// Whether `tree` paints the focus ring's stroke round `area`.
+fn ring_round_link(tree: &Tree, area: Rect) -> bool {
+    let ring = tokens::palette(egui::Theme::Light)
+        .stroke_focus_ring
+        .color32();
+    let mut found = false;
+    each_shape(tree, &mut |shape| {
+        if let Shape::Rect(shape) = shape
+            && shape.stroke.color == ring
+            && shape.rect.contains_rect(area)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The focused link draws its ring only when the caller says so: a focus
+/// the App gave it after a return made with the pointer shows none.
+#[test]
+fn a_focused_link_draws_its_ring_only_when_told() {
+    let strings = english();
+    let user = with_background(BackgroundEffect::Picture);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let mut pass = |events, ring| {
+        frame(&ctx, events, |ui| {
+            controls(ui, &strings, &user, &mut pictures, true, true, ring);
+        })
+    };
+    pass(vec![], true);
+    for _ in 0..3 {
+        pass(crate::window::test_support::key(egui::Key::Tab), true);
+    }
+    let tree = pass(vec![], true);
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::Link));
+    let rect = bounds(link(&tree).expect("no link"));
+    assert!(ring_round_link(&tree, rect), "no ring when told to draw it");
+    let tree = pass(vec![], false);
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::Link));
+    assert!(!ring_round_link(&tree, rect), "a ring when told not to");
 }
 
 #[test]
@@ -1252,7 +1322,7 @@ fn choosing_away_stops_painting_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Blur")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let output = controls(ui, &strings, &user, &mut pictures, true, true);
+        let output = controls(ui, &strings, &user, &mut pictures, true, true, true);
         chosen = chosen.or(output.chosen);
     });
     assert_eq!(chosen.map(|it| it.background), Some(BackgroundEffect::Blur));

@@ -269,7 +269,10 @@ pub(crate) struct ControlsOutput {
 /// settings it does not show. `has_segmenter` says whether the background
 /// model is usable: without it 흐림 and 이미지 cannot be chosen.
 /// `can_pick` says whether a picture can be picked (the pictures loaded):
-/// only then, under 이미지 with the model, is the link 이미지 바꾸기 shown.
+/// only then, under 이미지 with the model, is the link 이미지 바꾸기 shown
+/// ([`link_drawn`]). `link_ring` says whether the link draws its focus
+/// ring while focused: false while it holds a focus the caller gave it
+/// after a return made with the pointer.
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
@@ -277,6 +280,7 @@ pub(crate) fn controls(
     pictures: &mut EmojiPictures,
     has_segmenter: bool,
     can_pick: bool,
+    link_ring: bool,
 ) -> ControlsOutput {
     // The preview and the first control are `space-x4` apart; egui already
     // puts its item spacing between the two allocations.
@@ -303,11 +307,11 @@ pub(crate) fn controls(
         pos2(inner.left(), slot.bottom() + space::X4),
         vec2(inner.width(), GROUP_HEIGHT),
     );
-    let linked = |effect| effect == BackgroundEffect::Picture && has_segmenter && can_pick;
+    let linked = |effect| link_drawn(effect, has_segmenter, can_pick);
     let text = strings.label(BACKGROUND_CHANGE_ID);
     let link_rect = link_rect(background_row);
     // Before the group, so the link comes first in the keyboard order.
-    let id = Id::unique("garim-controls-background-change");
+    let id = background_link();
     let link = linked(user.background).then(|| link_node(ui, id, link_rect, &text));
     let background = (user.background, has_segmenter, can_pick && has_segmenter);
     if let Some(effect) = background_control(ui, strings, background_row, background) {
@@ -319,12 +323,27 @@ pub(crate) fn controls(
             link_rect,
             &text,
             link.as_ref().map(|(response, _)| response),
+            link_ring,
         );
     }
     ControlsOutput {
         chosen: (next != *user).then_some(next),
         change_picture: link.is_some_and(|(_, activated)| activated),
     }
+}
+
+/// The link 이미지 바꾸기's id, so the caller can give it the keyboard
+/// focus when the picker opened from it closes.
+pub(crate) fn background_link() -> Id {
+    Id::unique("garim-controls-background-change")
+}
+
+/// Whether the link 이미지 바꾸기 is drawn for the background `effect`:
+/// only under 이미지, with the background model usable (`has_segmenter`)
+/// and pictures to pick (`can_pick`). The one condition the controls draw
+/// the link by, so a caller that focuses it asks the same question.
+pub(crate) fn link_drawn(effect: BackgroundEffect, has_segmenter: bool, can_pick: bool) -> bool {
+    effect == BackgroundEffect::Picture && has_segmenter && can_pick
 }
 
 /// The link's rectangle: the right half of the label row at the top of
@@ -351,18 +370,20 @@ pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, text: &str) -> (Respons
 }
 
 /// The link painted in `rect`: a faint fill while hovered, the focus ring
-/// while it has the focus, the text right-aligned in `t4-medium`
-/// `fg-neutral` (cut with an ellipsis if it does not fit) and the chevron
-/// in its box at the right end. `response` is its node's, when it has one
-/// in this pass ([`link_node`]).
-pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Response>) {
+/// while it has the focus and `ring` is true, the text right-aligned in
+/// `t4-medium` `fg-neutral` (cut with an ellipsis if it does not fit) and
+/// the chevron in its box at the right end. `response` is its node's, when
+/// it has one in this pass ([`link_node`]). `ring` is false while the link
+/// holds a focus given after a return made with the pointer: the ring is
+/// for keyboard focus only.
+pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Response>, ring: bool) {
     let palette = tokens::palette(ui.ctx().theme());
     let painter = ui.painter();
     let corners = CornerRadius::same(radius::R2 as u8);
     if response.is_some_and(Response::hovered) {
         painter.rect_filled(rect, corners, palette.bg_neutral_weak_alpha.color32());
     }
-    if response.is_some_and(Response::has_focus) {
+    if ring && response.is_some_and(Response::has_focus) {
         focus_ring(painter, rect, radius::R2, palette);
     }
     let colour = palette.fg_neutral.color32();
