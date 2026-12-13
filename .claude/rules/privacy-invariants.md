@@ -41,11 +41,9 @@ that weakens one needs an ADR and explicit user approval.
   of the loop keeps it, and Garim never starts in it. Detection, tracking
   and the policy's records go on meanwhile, so that the first frame
   planned after covering is switched on again is covered. Every cause of
-  `Neutral` below still gives the neutral frame. (Nothing in the
-  product sets 비활성 until the window's control is built; the status
-  row of its own and the keeping of the switch across a restart of the
-  loop come with that control. Until then a frame planned so reads in
-  the window and the tray as a bare face shown does.)
+  `Neutral` below still gives the neutral frame. The one control that
+  sets it is the fourth choice under 가리는 방식 in the window; a test
+  reads the sources for any other.
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
