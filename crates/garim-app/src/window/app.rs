@@ -139,7 +139,7 @@ use crate::window::about_view::{
     self, AboutAction, ResultShown, UpdateLook, UpdateNote, about_view,
 };
 use crate::window::chrome::{self, Bar, BarOutput};
-use crate::window::controls::{ControlsOutput, EmojiPictures, controls};
+use crate::window::controls::{self, ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
@@ -1064,6 +1064,20 @@ enum PickerFrom {
     Settings,
 }
 
+/// A return from the picker asks the focus for the link that opened it,
+/// as focus returns to the control that opened a view (WAI-ARIA's dialog
+/// pattern; `AdwNavigationView` gives the focus back on every return,
+/// whatever the input).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ReturnWish {
+    /// The screen whose link takes the focus.
+    to: PickerFrom,
+    /// The return was not made with the pointer, so the focus shows its
+    /// ring: the ring follows the last input (Chromium's `:focus-visible`,
+    /// Windows' programmatic focus), and is kept for keyboard focus only.
+    ring: bool,
+}
+
 /// The user's settings and their way to the settings file.
 struct Saved {
     user: UserSettings,
@@ -1343,11 +1357,16 @@ struct App {
     /// Where the picker shown, or last shown, was opened from; written
     /// only by [`App::set_screen`] as it enters the picker.
     picker_from: PickerFrom,
-    /// Back from a picker opened from Settings: the picture line's link
-    /// takes the keyboard focus in the next Settings pass that draws it,
-    /// and the wish is dropped by that pass whether or not it was drawn.
-    /// Cleared on any screen change and on hiding.
-    focus_fill_link: bool,
+    /// Back from the picker: the link that opened it takes the keyboard
+    /// focus in the first pass that would draw its screen, and the wish is
+    /// dropped by that pass whether or not the link was drawn. Cleared on
+    /// any screen change and on hiding.
+    return_wish: Option<ReturnWish>,
+    /// The link that holds a focus this App gave it after a return made
+    /// with the pointer: its ring is not drawn until that link loses the
+    /// focus or a key is pressed ([`App::restore_ring`]). Cleared on any
+    /// screen change and on hiding.
+    ring_withheld: Option<Id>,
     /// 영상에서 얼굴을 못 찾을 때 was changed: the rows under 화면 전체를
     /// 가리기 come or go in the next pass, which brings the group's chosen
     /// row into view if the group has the focus. Cleared on any screen
@@ -1602,7 +1621,8 @@ impl App {
             refocus_face_lost: false,
             screen: Screen::Main,
             picker_from: PickerFrom::Main,
-            focus_fill_link: false,
+            return_wish: None,
+            ring_withheld: None,
             reveal_face_lost: false,
             left_main: false,
             focused_at_end: None,
@@ -1757,7 +1777,8 @@ impl App {
         }
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
-        self.focus_fill_link = false;
+        self.return_wish = None;
+        self.ring_withheld = None;
         self.reveal_face_lost = false;
         self.screen = next;
         ctx.memory_mut(|memory| {
@@ -1811,8 +1832,21 @@ impl App {
     /// strip's buttons are returned to [`App::draw`].
     fn draw_controls(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
         let can_pick = self.backgrounds.is_some();
+        // Nothing is chosen, and nothing navigates, under the refused
+        // Quit's dialog. egui blocks a modal's underlay only from the pass
+        // after the one that opened it (the top modal layer is set at the
+        // end of a pass), and the tray's Quit opens it in this pass's
+        // `logic`, so the app's own state decides.
+        let free = self.refusal.is_none();
+        // Before the paint, so the link gains the focus in this very pass;
+        // from the stored effect, which the link's node is made from.
+        let link = controls::background_link();
+        let background = self.saved.user.background;
+        let drawn = controls::link_drawn(background, self.has_segmenter, can_pick) && free;
+        self.grant_return(ui.ctx(), PickerFrom::Main, link, drawn);
+        let ring = self.ring_withheld != Some(link);
         let choices = (&self.saved.user, &mut self.pictures);
-        let flags = (self.has_segmenter, can_pick);
+        let flags = (self.has_segmenter, can_pick, ring);
         let (bar, main, output) = paint(ui, self.system, &self.strings, shown, choices, flags);
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -1821,12 +1855,6 @@ impl App {
         let effect = output
             .chosen
             .map_or(self.saved.user.background, |next| next.background);
-        // Nothing is chosen, and nothing navigates, under the refused
-        // Quit's dialog. egui blocks a modal's underlay only from the pass
-        // after the one that opened it (the top modal layer is set at the
-        // end of a pass), and the tray's Quit opens it in this pass's
-        // `logic`, so the app's own state decides.
-        let free = self.refusal.is_none();
         if let Some(next) = output.chosen.filter(|_| free) {
             self.choose(next, now);
         }
@@ -1861,7 +1889,7 @@ impl App {
             self.choose(next, now);
         }
         if bar.back_clicked && !self.dialog_open() {
-            self.go_back(ui.ctx());
+            self.go_back(ui.ctx(), bar.back_by_pointer);
         }
         if self.thumbs.pending() {
             ui.ctx().request_repaint();
@@ -2520,6 +2548,9 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
+            // First: before ⌘W is taken out of the input, and before this
+            // pass can withhold a ring, so a click's own pass never undoes it.
+            self.restore_ring(ui);
             // ⌘W does what the window's close button does, on every screen.
             // Under a dialog it does nothing, as a window showing a sheet
             // cannot be closed (the system's rule for a sheet; the red
@@ -2531,7 +2562,7 @@ impl App {
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it.
             if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
-                self.go_back(ui.ctx());
+                self.go_back(ui.ctx(), false);
             }
             // Only where it acts is the shortcut taken from the widgets. As
             // in `draw`, the app's own state keeps it from acting under a
@@ -2547,6 +2578,10 @@ impl App {
                     if self.screen == Screen::Picker {
                         self.set_screen(ui.ctx(), Screen::Main);
                     }
+                    // The first pass that would have drawn the link drops
+                    // the wish, so it never focuses the link when the step
+                    // ends later.
+                    self.return_wish = None;
                     self.draw_setup(ui, step, now.0);
                 }
                 (Screen::Main | Screen::Picker, None) => {
@@ -2564,15 +2599,53 @@ impl App {
     }
 
     /// Goes back one screen ([`App::back_target`]); nothing on the main
-    /// screen. Back from a picker opened from Settings asks the focus for
-    /// the link that opened it, as focus returns to the control that
-    /// opened a view (WAI-ARIA's dialog pattern, `AdwNavigationView`).
-    fn go_back(&mut self, ctx: &egui::Context) {
-        let from_picker = self.screen == Screen::Picker;
+    /// screen. Back from the picker asks the focus for the link that opened
+    /// it ([`ReturnWish`]), its ring withheld when `by_pointer`.
+    fn go_back(&mut self, ctx: &egui::Context, by_pointer: bool) {
+        let from = (self.screen == Screen::Picker).then_some(self.picker_from);
         if let Some(back) = self.back_target() {
             self.set_screen(ctx, back);
             // After `set_screen`, which clears the focus wishes.
-            self.focus_fill_link = from_picker && back == Screen::Settings;
+            self.return_wish = from.map(|to| ReturnWish {
+                to,
+                ring: !by_pointer,
+            });
+        }
+    }
+
+    /// Takes the wish for `to`; when `drawn`, gives `id` the focus and
+    /// records whether its ring is withheld. The wish is dropped either
+    /// way, so it cannot outlive the first pass that would draw the link.
+    /// Called before the paint: asked after it, egui would count the link
+    /// focused from the pass before and it would never gain the focus.
+    fn grant_return(&mut self, ctx: &egui::Context, to: PickerFrom, id: Id, drawn: bool) {
+        let Some(wish) = self.return_wish.take_if(|wish| wish.to == to) else {
+            return;
+        };
+        if drawn {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            self.ring_withheld = (!wish.ring).then_some(id);
+        }
+    }
+
+    /// Shows a withheld ring again once its link has lost the focus or
+    /// this pass carries a key press or typed text: a keyboard event
+    /// restores the focus appearance (Chromium's `:focus-visible`). Read at
+    /// the start of a drawn pass, before anything takes events from the
+    /// input. A key pressed in the very pass that grants a pointer return
+    /// is not seen; the ring then comes back at the next key.
+    fn restore_ring(&mut self, ui: &Ui) {
+        let Some(id) = self.ring_withheld else {
+            return;
+        };
+        let focused = ui.ctx().memory(|memory| memory.focused()) == Some(id);
+        let keyed = ui.input(|input| {
+            let key =
+                |event: &Event| matches!(event, Event::Key { pressed: true, .. } | Event::Text(_));
+            input.events.iter().any(key)
+        });
+        if !focused || keyed {
+            self.ring_withheld = None;
         }
     }
 
@@ -2771,6 +2844,8 @@ impl App {
             thumb,
             link,
             reveal,
+            // After `fill_inputs`, which may have just withheld it.
+            ring: self.ring_withheld != Some(settings_view::fill_link()),
         };
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
@@ -2793,7 +2868,7 @@ impl App {
             self.take_about(action);
         }
         if bar.back_clicked && !blocked {
-            self.go_back(ui.ctx());
+            self.go_back(ui.ctx(), bar.back_by_pointer);
         }
         self.after_facts(&facts, false, now, self.setup());
         self.refusal_dialog(ui.ctx());
@@ -2810,20 +2885,17 @@ impl App {
     /// (화면 전체를 가리기 with 이미지), makes the chosen picture's thumbnail
     /// if it was not tried (at most one decode per picture per run, made
     /// before the paint so the first pass that draws the line has it, and
-    /// no pass asked for it); takes the reveal wish and the wish to focus
-    /// the line's link. Returns the thumbnail's index when the line shows,
-    /// whether the way to the picker may be offered (pictures loaded, no
-    /// setup step), and the reveal.
+    /// no pass asked for it); takes the reveal wish and grants a return
+    /// from the picker to the line's link ([`App::grant_return`]). Returns
+    /// the thumbnail's index when the line shows, whether the way to the
+    /// picker may be offered (pictures loaded, no setup step), and the
+    /// reveal.
     ///
-    /// The link's focus is asked for here, before the paint and only when
-    /// the line and its link are drawn in this pass, so that the link
-    /// gains the focus in this very pass and its own arrival brings it into
-    /// view; asked after the paint, egui would count it focused from the
-    /// pass before and it would never arrive. The wish is dropped either
-    /// way, so it cannot outlive the pass.
+    /// The link's focus is given here, before the paint and only when the
+    /// line and its link are drawn in this pass, so that the link gains
+    /// the focus in this very pass and its own arrival brings it into view.
     fn fill_inputs(&mut self, ctx: &egui::Context) -> (Option<usize>, bool, bool) {
         let reveal = std::mem::take(&mut self.reveal_face_lost);
-        let focus_link = std::mem::take(&mut self.focus_fill_link);
         let user = self.saved.user;
         let line = self.screen == Screen::Settings
             && user.face_lost == FaceLost::Cover
@@ -2836,10 +2908,8 @@ impl App {
             self.thumbs.make(index, ctx);
         }
         let link = self.backgrounds.is_some() && self.setup().is_none();
-        if focus_link && line && link {
-            let id = settings_view::fill_link();
-            ctx.memory_mut(|memory| memory.request_focus(id));
-        }
+        let id = settings_view::fill_link();
+        self.grant_return(ctx, PickerFrom::Settings, id, line && link);
         (index, link, reveal)
     }
 
@@ -3025,7 +3095,8 @@ impl App {
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
-        self.focus_fill_link = false;
+        self.return_wish = None;
+        self.ring_withheld = None;
         self.reveal_face_lost = false;
         self.open_after_request = None;
         self.update_at_entry = None;
@@ -3427,7 +3498,8 @@ fn confirm_body(
 /// bar, the resize zones, the preview block and, on the same surface
 /// under it, the controls showing `choices`' settings, with the background
 /// effects offered only when the model is usable (`has_segmenter`) and the
-/// link to the picker only when a picture can be picked (`can_pick`).
+/// link to the picker only when a picture can be picked (`can_pick`), its
+/// focus ring drawn only when `link_ring`.
 /// Returns what the user did in the bar, in the block and in the controls.
 fn paint(
     ui: &mut Ui,
@@ -3435,14 +3507,22 @@ fn paint(
     strings: &Strings,
     shown: &PassOutput,
     (user, pictures): (&UserSettings, &mut EmojiPictures),
-    (has_segmenter, can_pick): (bool, bool),
+    (has_segmenter, can_pick, link_ring): (bool, bool, bool),
 ) -> (BarOutput, MainOutput, ControlsOutput) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
     chrome::resize_zones(ui, system);
     let (main, output) = block(ui, system, |ui| {
         let main = main_view(ui, shown, system, strings);
-        let output = controls(ui, strings, user, pictures, has_segmenter, can_pick);
+        let output = controls(
+            ui,
+            strings,
+            user,
+            pictures,
+            has_segmenter,
+            can_pick,
+            link_ring,
+        );
         (main, output)
     });
     (bar, main, output)

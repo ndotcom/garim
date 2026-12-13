@@ -194,6 +194,11 @@ pub(crate) struct BarOutput {
     pub(crate) help_clicked: bool,
     /// The back button ([`Bar::Sub`] only).
     pub(crate) back_clicked: bool,
+    /// The back button was clicked with the primary pointer button; false
+    /// when it was activated by Enter or Space or by an assistive
+    /// technology, which click it without a pointer button. Lets a return
+    /// made with the pointer withhold the focus ring of what it focuses.
+    pub(crate) back_by_pointer: bool,
 }
 
 /// Paints the window's fill (`bg-layer-basement`) over `ui`'s whole rect,
@@ -240,15 +245,17 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
             let inset = (start, trailing_inset(help + 2));
             title(ui, (bar, inset), (&name, false), palette);
             let centre = trailing_centre(bar, help + 1);
-            output.settings_clicked = painted.button(ui, centre, SETTINGS_ID, gear);
+            output.settings_clicked = painted.button(ui, centre, SETTINGS_ID, gear).clicked();
             let centre = trailing_centre(bar, help);
-            output.help_clicked = painted.button(ui, centre, HELP_ID, question);
+            output.help_clicked = painted.button(ui, centre, HELP_ID, question).clicked();
         }
         Bar::Sub { title: text } => {
             // `.topbar.back`: 8 before the back button, 8 after it.
             let left = leading_inset(system, space::X2);
             let centre = pos2(bar.left() + left + size::BUTTON_SMALL / 2.0, bar.center().y);
-            output.back_clicked = painted.button(ui, centre, BACK_ID, back_arrow);
+            let back = painted.button(ui, centre, BACK_ID, back_arrow);
+            output.back_clicked = back.clicked();
+            output.back_by_pointer = back.clicked_by(PointerButton::Primary);
             let start = left + size::BUTTON_SMALL + space::X2;
             let end = if close { trailing_inset(1) } else { space::X4 };
             title(ui, (bar, (start, end)), (text, true), palette);
@@ -256,7 +263,7 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
     }
     if close {
         let centre = trailing_centre(bar, 0);
-        output.close_clicked = painted.button(ui, centre, CLOSE_ID, cross);
+        output.close_clicked = painted.button(ui, centre, CLOSE_ID, cross).clicked();
     }
     output
 }
@@ -375,8 +382,15 @@ impl Painted<'_> {
     /// `icon` in an 18-pt box with a 1.5-pt stroke in `fg-neutral`, as egui
     /// paints its own window close button (`egui/src/containers/window.rs`).
     /// The strip's close button in `main_view.rs` repeats the cross; it is
-    /// private to that module. Whether the button was activated.
-    fn button(&self, ui: &Ui, centre: Pos2, name: &str, icon: fn(&Painter, Pos2, Stroke)) -> bool {
+    /// private to that module. The button's response, from which the bar
+    /// reads whether, and for Back how, it was activated.
+    fn button(
+        &self,
+        ui: &Ui,
+        centre: Pos2,
+        name: &str,
+        icon: fn(&Painter, Pos2, Stroke),
+    ) -> egui::Response {
         let side = size::BUTTON_SMALL;
         let rect = Rect::from_center_size(centre, vec2(side, side));
         // It takes drags too, so a press on it never makes the bar beneath
@@ -396,7 +410,7 @@ impl Painted<'_> {
         }
         let stroke = Stroke::new(1.5, self.palette.fg_neutral.color32());
         icon(painter, centre, stroke);
-        response.clicked()
+        response
     }
 }
 
@@ -823,6 +837,52 @@ mod tests {
                 let (tree, _) = sub_bar(&ctx, key(Key::Tab), system, &strings, kind);
                 assert_eq!(focused(&tree), Some(strings.label(CLOSE_ID)), "{system:?}");
             }
+        }
+    }
+
+    /// Back says it was clicked by the pointer only for a primary-button
+    /// click: Enter on the focused button and an assistive technology's
+    /// click activate it without the pointer.
+    #[test]
+    fn back_by_pointer_is_true_only_for_a_pointer_click() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let kind = Bar::Sub { title: "Settings" };
+            let (tree, _) = sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            let name = strings.label(BACK_ID);
+            let at = tree
+                .nodes
+                .iter()
+                .position(|node| node.label() == Some(&name));
+            let at = at.unwrap_or_else(|| panic!("{system:?}: no Back"));
+            let centre = bounds(&tree.nodes[at]).center();
+            let target = tree.ids[at];
+            let moved = vec![egui::Event::PointerMoved(centre)];
+            sub_bar(&ctx, moved, system, &strings, kind);
+            sub_bar(&ctx, vec![press(centre, true)], system, &strings, kind);
+            let released = vec![press(centre, false)];
+            let (_, output) = sub_bar(&ctx, released, system, &strings, kind);
+            assert!(output.back_clicked && output.back_by_pointer, "{system:?}");
+
+            let ctx = themed();
+            sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            sub_bar(&ctx, key(Key::Tab), system, &strings, kind);
+            let (_, output) = sub_bar(&ctx, key(Key::Enter), system, &strings, kind);
+            assert!(output.back_clicked && !output.back_by_pointer, "{system:?}");
+
+            let ctx = themed();
+            sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            let assisted = vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            )];
+            let (_, output) = sub_bar(&ctx, assisted, system, &strings, kind);
+            assert!(output.back_clicked && !output.back_by_pointer, "{system:?}");
         }
     }
 

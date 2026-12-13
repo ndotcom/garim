@@ -6,7 +6,9 @@ use super::*;
 use crate::i18n::{LanguageChoice, Locale};
 use crate::platform::System;
 use crate::settings::AutoUpdate;
-use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
+use crate::window::test_support::{
+    Tree, bounds, click, each_shape, frame, frame_high, key, themed,
+};
 use egui::Key;
 use egui::accesskit::{Role, Toggled};
 use garim_core::{CoverStyle, WholeFrameFill};
@@ -166,6 +168,7 @@ fn no_fill() -> FillSection<'static> {
         thumb: None,
         link: false,
         reveal: false,
+        ring: true,
     }
 }
 
@@ -579,6 +582,8 @@ struct Screen {
     user: UserSettings,
     thumb: Option<egui::TextureHandle>,
     link: bool,
+    /// Whether the link draws its focus ring while focused.
+    ring: bool,
     /// Whether the 자동 업데이트 group is drawn (macOS's answer).
     auto_update: bool,
     out: SettingsOutput,
@@ -592,6 +597,7 @@ impl Screen {
             user,
             thumb: None,
             link: true,
+            ring: true,
             auto_update: true,
             out: SettingsOutput::default(),
         }
@@ -602,6 +608,7 @@ impl Screen {
             thumb: self.thumb.as_ref(),
             link: self.link,
             reveal: false,
+            ring: self.ring,
         };
         let parts = (&self.user, None, fill, self.auto_update);
         self.out = settings_view(ui, &self.strings, parts, &english_start(), None);
@@ -1031,6 +1038,40 @@ fn the_fill_link_follows_the_fill_group_in_tab_order() {
     ]
     .map(Some);
     assert_eq!(order, expected);
+}
+
+/// The focused picture link draws its ring only when the caller says so.
+#[test]
+fn the_focused_fill_link_draws_its_ring_only_when_told() {
+    let (mut screen, order) = tab_order(covering(WholeFrameFill::Image), 3);
+    let link = screen.label(CHANGE_PICTURE_ID);
+    assert_eq!(order[2].as_ref(), Some(&link));
+    let ring = tokens::palette(egui::Theme::Light)
+        .stroke_focus_ring
+        .color32();
+    let ringed = |tree: &Tree| {
+        let node = tree.named(&link).expect("no link");
+        let area = bounds(node);
+        let mut found = false;
+        each_shape(tree, &mut |shape| {
+            if let egui::Shape::Rect(shape) = shape
+                && shape.stroke.color == ring
+                && shape.rect.contains_rect(area)
+            {
+                found = true;
+            }
+        });
+        found
+    };
+    let tree = screen.pass(Vec::new());
+    assert!(ringed(&tree), "no ring when told to draw it");
+    screen.ring = false;
+    let tree = screen.pass(Vec::new());
+    assert_eq!(
+        tree.focus.as_ref().and_then(|node| node.label()),
+        Some(link.as_str())
+    );
+    assert!(!ringed(&tree), "a ring when told not to");
 }
 
 #[test]
