@@ -222,7 +222,9 @@ picture goes out with the background effect, if one is chosen; the
 window's badge and strip and the tray say so for as long as it lasts (the
 rows in the table of states below), and Settings notes under 얼굴을 못
 찾았을 때 that the setting is not used meanwhile ("가리는 방식이
-비활성인 동안에는 쓰이지 않아요"); nothing there is disabled. Help has a
+비활성인 동안에는 쓰이지 않아요"), shown INSTEAD of the sentence that a
+brief loss keeps the face covered, which is untrue while covering is
+off; nothing there is disabled. Help has a
 sentence for it in each of its two places about a bare face. Pressing any
 of the other three segments switches covering on again with that style.
 (The strings are drafts; wording to be reviewed by the maintainer.)
