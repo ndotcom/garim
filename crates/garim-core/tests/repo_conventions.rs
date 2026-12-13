@@ -677,7 +677,8 @@ fn product_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-// The scan lives in `scan/mod.rs`; `garim-app`'s tests read the same file.
+// The scan lives in `scan/mod.rs`, a file of its own so that another crate's
+// tests can include it too.
 mod scan;
 /// The app scanner's own planted source (`crates/garim-app/src/main.rs`,
 /// `SYNTHETIC`): a marked test module in the middle, with braces in its

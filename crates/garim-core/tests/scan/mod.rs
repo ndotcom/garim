@@ -5,10 +5,11 @@
 //! their end; anything else so marked is kept as product code with only the
 //! attribute dropped.
 //!
-//! It is read by `repo_conventions.rs` (as `mod scan;`) and by `garim-app`'s
-//! test module (through `#[path]`), so a change here rebuilds both crates'
-//! tests. It removes only what it measured, because reading test-only text
-//! as product can add a finding, while removing product text hides one:
+//! It is read by `repo_conventions.rs` (as `mod scan;`) and is written so
+//! that another crate's test module can include the same file through
+//! `#[path]`: it uses nothing of its parent and only `std`. It removes only
+//! what it measured, because reading test-only text as product can add a
+//! finding, while removing product text hides one:
 //! - a marker counts only where an item can stand: looking back over
 //!   whitespace and whole attributes, after `;`, `{`, `}` or at the start
 //!   (after `<`, `,`, `(` or `|` it marks a parameter or an argument);
