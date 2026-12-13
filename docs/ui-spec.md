@@ -1140,11 +1140,17 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   development build), the first sentence stands and under it one plain
   line, information and not a warning (no colour, no badge): "이 가림은
   스스로 확인하지 않아요." ("This copy of Garim does not check by
-  itself."). The check by itself: 30 seconds after Garim starts, then
-  once in each 24 hours; nothing is stored, so every start asks once; a
-  press does not move it; a failed one waits for the next day; turning
-  the setting off stops it at once, and turning it on again adds no
-  check inside a day (ADR-0029). (Entered by the coordinator on
+  itself."). The check by itself, while those three hold (macOS,
+  the setting on, the check at start passed): 30 seconds after the
+  window's first pass, then one in each following 24-hour window at a
+  moment drawn inside it; nothing is stored, so every start asks once; a
+  press before the due moment does not move it, but any check, a pressed
+  one too, that finishes while the day's check is due takes that day's;
+  a failed one waits for the next day; turning the setting off stops it
+  at once (a check already running finishes); turning it on asks at
+  once only if the day's check is still owed, and never adds one to a
+  day that had its check. A build with no update key has no schedule and
+  no row (ADR-0029). (Entered by the coordinator on
   2026-12-13; drafts for the maintainer's wording pass.) Under it one result line, announced politely:
   while the check runs "새 버전을 확인하고 있어요…" ("Checking for
   updates…"), the button disabled, no cancel; then "최신 버전이에요"

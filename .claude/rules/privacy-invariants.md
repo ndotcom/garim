@@ -263,12 +263,13 @@ that weakens one needs an ADR and explicit user approval.
   itself, about once a day, while the setting 자동 업데이트 is on (it is on
   by default and shown in Settings) and the running Garim's check of its
   own signature at start has passed; on Windows and Linux it never
-  checks without a press (ADR-0029; maintainer, 2026-12-11: "자동업데이트
+  checks without a press (a value of the setting that cannot be read counts as off; a missing
+  one as on) (ADR-0029; maintainer, 2026-12-11: "자동업데이트
   기본 활성화"; this sentence shown to them and accepted on 2026-12-13:
   "오케이"). A check is one request for the signed release file; it
   carries nothing about the user or the machine, and nothing is stored
-  about when it was made, so every start of Garim asks once, 30 seconds
-  in. The updater downloads and installs nothing; that changes only in
+  about when it was made, so under those conditions every start of
+  Garim asks once, 30 seconds in. The updater downloads and installs nothing; that changes only in
   the pull request that builds the install, with this sentence shown to
   the maintainer again (ADR-0029, section 11). (The earlier sentence
   that such an updater must first stop trusting the CI-held key was
