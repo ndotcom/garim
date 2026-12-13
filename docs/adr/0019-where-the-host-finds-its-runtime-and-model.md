@@ -212,6 +212,16 @@ no tag between them and on the self-check are the coordinator's own,
 written when the model was added (the text first accepted said "from the
 slice that adds it", which is not what the macOS bundle scripts do).
 
+## Amendment, 2026-12-14: the second background model (ADR-0028)
+
+The multiclass selfie segmenter that ADR-0028's amendment of 2026-12-14 adds lies beside the other models, at `models/selfie_multiclass/`, and is refused before use when its hash differs from the one compiled in from `models/MANIFEST.toml`. It is optional in a way the landscape file is not: where it is missing, or refused, or the provider cannot run it, the landscape model runs and nothing is reported to the user; the window's refusal of 흐림 and 이미지 stays tied to the landscape file alone. The Windows packaging and the release archives carry the file from the change that adds it, since they carry every model of the manifest; the macOS bundle carries it from the change that names it in the bundle's list. Only the macOS installation layout offers the file to the pipeline until a provider is wired on another system: elsewhere the file is carried and not read. Where the layout offers the file and the file is there, the self-check checks it as it checks the landscape file (its hash and that it loads): a file that is found and refused fails the self-check, although at run time the same fault only leaves the landscape model running.
+
+Accepted with ADR-0028's amendment of 2026-12-14 (maintainer, 2026-12-14; "응 좋아 이렇게 하면 됨").
+
+## A2. `docs/adr/0001-license-gpl3.md`: a note line after each of the two sentences quoted above
+
+"(Note, 2026-12-14: this does not hold for RVM's released weights, whose training data's agreement limits models trained on it to non-commercial use; ADR-0028, amendment of 2026-12-14. GPL-3.0 weights without such a limit can still be bundled.)"
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:
