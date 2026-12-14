@@ -1312,6 +1312,15 @@ sentence, the same on every system: "가림은 GNU General Public License
 General Public License, version 3 or later, and comes with no warranty.
 The parts it includes keep their own licences.")
 
+Both are drafts. Under it one more
+muted line of plain text, the same on every system and in both
+languages, not a link: `Copyright © 2026 Netwalk Studio` (the
+maintainer's text; their words of 2026-12-09: "Netwalk Studio 로 하자.
+내 브랜드임"). The year is part of the text, not read from a clock; the
+first release of a later year adds that year and keeps 2026 (GNU
+Maintainers' guide 6.5: "Don't delete old year numbers"), together with
+the macOS bundle's line. 문제 진단 is not in 0.1.0.
+
 4. **오픈소스 라이선스** (the screen the fourth row opens). First the
    notice, two sentences: that Garim is free software under the GNU
    General Public License, version 3 or later, which anyone may share
@@ -1332,15 +1341,6 @@ The parts it includes keep their own licences.")
    screen. The GNU General Public License's full text is not shown in
    the window in this slice (the maintainer is asked whether a second
    row should open it).
-
-Both are drafts. Under it one more
-muted line of plain text, the same on every system and in both
-languages, not a link: `Copyright © 2026 Netwalk Studio` (the
-maintainer's text; their words of 2026-12-09: "Netwalk Studio 로 하자.
-내 브랜드임"). The year is part of the text, not read from a clock; the
-first release of a later year adds that year and keeps 2026 (GNU
-Maintainers' guide 6.5: "Don't delete old year numbers"), together with
-the macOS bundle's line. 문제 진단 is not in 0.1.0.
 
 **Back, and where the focus goes.** Back from one of the three screens
 returns to Settings at the scroll position it had. The focus returns to
