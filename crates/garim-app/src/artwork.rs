@@ -15,13 +15,16 @@
 //! that colour. The face-lost cover (영상을 끄기) draws no picture.
 
 use std::fmt;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use garim_core::{FrameSize, Recovery, Stage, StageError};
 use garim_render::{
-    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, RenderSettings,
+    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, OwnPick,
+    RenderSettings,
 };
+
+use crate::own_cover::Square;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -401,6 +404,123 @@ impl Backgrounds {
     #[cfg(test)]
     pub(crate) fn current_entry_text(&self) -> String {
         format!("{:?}", self.slot().current)
+    }
+}
+
+/// The least centred opaque disc of the six bundled emoji, the cat's as
+/// [`Artwork::centred_opaque_disc`] measures it: 300 of its 512 pixels
+/// (ADR-0015's amendment of 2026-12-15 gives 0.588, measured before that
+/// function existed; the test
+/// `the_line_is_the_least_centred_opaque_disc_of_the_six_bundled_emoji`
+/// pins this value to the function the status uses). An own picture under
+/// it covers less of a face than any bundled one, and the status says so.
+pub const OWN_LINE: f32 = 0.585_937_5;
+
+/// The user's own picture as the covers use it (ADR-0030), shared by the
+/// window and each loop's cover factory as [`Backgrounds`] is: clones
+/// share one slot. Its lock is taken at an install, a clear and each
+/// cover build (on a change of settings, never per frame); under it only
+/// moves and `Arc` clones happen, so a lock poisoned by a panic elsewhere
+/// is read as it is. Nothing here fails or panics.
+#[derive(Clone, Debug, Default)]
+pub struct OwnCovers(Arc<Mutex<OwnSlot>>);
+
+/// What the lock of [`OwnCovers`] guards: the picture held, and the last
+/// pick given, from which the next is counted (1 is `OwnPick::STORED`, so
+/// the first install is 2).
+#[derive(Debug)]
+struct OwnSlot {
+    held: Option<Held>,
+    last: u32,
+}
+
+impl Default for OwnSlot {
+    fn default() -> OwnSlot {
+        OwnSlot {
+            held: None,
+            last: OwnPick::STORED.0.get(),
+        }
+    }
+}
+
+/// One installed picture.
+struct Held {
+    pick: OwnPick,
+    side: u32,
+    artwork: Arc<Artwork>,
+    rgba: Arc<[u8]>,
+    disc: f32,
+}
+
+/// Prints the pick and the side, never pixels.
+impl fmt::Debug for Held {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Held")
+            .field("pick", &self.pick)
+            .field("side", &self.side)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnCovers {
+    /// Makes `square` the picture held, under a new pick (never one given
+    /// before in this process). The pixel work happens before the lock is
+    /// taken. `None`, holding what was held, when [`Artwork::new`] refuses
+    /// the square (which a square from `own_cover::read` or
+    /// `own_cover::load` never is). Install first, then send the settings
+    /// naming the pick, so the loop that rebuilds finds the picture.
+    pub fn install(&self, square: Square) -> Option<OwnPick> {
+        let Square { side, rgba } = square;
+        let artwork = Arc::new(Artwork::new(side, rgba.clone())?);
+        let disc = artwork.centred_opaque_disc();
+        let mut slot = self.slot();
+        let pick = OwnPick(NonZeroU32::new(slot.last.checked_add(1)?)?);
+        slot.last = pick.0.get();
+        let replaced = slot.held.replace(Held {
+            pick,
+            side,
+            artwork,
+            rgba: rgba.into(),
+            disc,
+        });
+        drop(slot);
+        drop(replaced);
+        Some(pick)
+    }
+
+    /// Drops the picture held; a cover built afterwards for the own
+    /// choice blurs the face.
+    pub fn clear(&self) {
+        let dropped = self.slot().held.take();
+        drop(dropped);
+    }
+
+    /// The pick and picture held, for a cover build.
+    pub fn current(&self) -> Option<(OwnPick, Arc<Artwork>)> {
+        let slot = self.slot();
+        let held = slot.held.as_ref()?;
+        Some((held.pick, Arc::clone(&held.artwork)))
+    }
+
+    /// The pick, side and straight RGBA held, for the window's tile: no
+    /// second decode.
+    pub fn tile(&self) -> Option<(OwnPick, u32, Arc<[u8]>)> {
+        let slot = self.slot();
+        let held = slot.held.as_ref()?;
+        Some((held.pick, held.side, Arc::clone(&held.rgba)))
+    }
+
+    /// Whether the picture held has a centred opaque disc under
+    /// [`OWN_LINE`]; `false` when none is held.
+    pub fn covers_little(&self) -> bool {
+        self.slot()
+            .held
+            .as_ref()
+            .is_some_and(|held| held.disc < OWN_LINE)
+    }
+
+    fn slot(&self) -> MutexGuard<'_, OwnSlot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1389,5 +1509,94 @@ mod tests {
             picture: None,
             mask_kind: garim_render::MaskKind::Dental,
         }
+    }
+
+    /// A bundled emoji as the square the reader would give.
+    fn bundled_square(png: &Png) -> Square {
+        let icon = eframe::icon_data::from_png_bytes(png.bytes).unwrap();
+        assert_eq!(icon.width, icon.height, "{}", png.name);
+        Square {
+            side: icon.width,
+            rgba: icon.rgba,
+        }
+    }
+
+    /// A square of `side` (odd) transparent but for its centre pixel.
+    fn centre_only(side: u32) -> Square {
+        let mut rgba = vec![0; (side * side * 4) as usize];
+        let centre = (4 * (side * side / 2)) as usize;
+        rgba[centre..centre + 4].copy_from_slice(&[1, 2, 3, 255]);
+        Square { side, rgba }
+    }
+
+    #[test]
+    fn the_line_is_the_least_centred_opaque_disc_of_the_six_bundled_emoji() {
+        let discs: Vec<f32> = EMOJI
+            .iter()
+            .map(|png| {
+                let Square { side, rgba } = bundled_square(png);
+                Artwork::new(side, rgba).unwrap().centred_opaque_disc()
+            })
+            .collect();
+        let least = discs.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!((OWN_LINE - least).abs() <= 1.0 / 512.0, "{discs:?}");
+        // The cat is the least, and the line is not above it.
+        assert_eq!(least, discs[3], "{discs:?}");
+        assert!(OWN_LINE <= least, "{discs:?}");
+    }
+
+    #[test]
+    fn the_bundled_cat_itself_does_not_cover_little() {
+        let own = OwnCovers::default();
+        own.install(bundled_square(&EMOJI[3])).unwrap();
+        assert!(!own.covers_little());
+    }
+
+    #[test]
+    fn covers_little_is_true_under_the_line_and_false_at_it() {
+        let own = OwnCovers::default();
+        assert!(!own.covers_little(), "nothing held");
+        own.install(centre_only(9)).unwrap();
+        assert!(own.covers_little());
+        own.install(Square {
+            side: 4,
+            rgba: vec![255; 64],
+        })
+        .unwrap();
+        assert!(!own.covers_little());
+    }
+
+    #[test]
+    fn each_install_is_a_new_pick_from_two_up_and_clear_empties_the_slot() {
+        let own = OwnCovers::default();
+        assert!(own.current().is_none() && own.tile().is_none());
+        let first = own.install(centre_only(3)).unwrap();
+        assert_eq!(first.0.get(), 2);
+        let second = own.install(centre_only(5)).unwrap();
+        assert_eq!(second.0.get(), 3);
+        let shared = own.clone();
+        let (pick, artwork) = shared.current().unwrap();
+        assert_eq!(pick, second);
+        assert!(artwork.draws_anything());
+        let (pick, side, rgba) = shared.tile().unwrap();
+        assert_eq!((pick, side), (second, 5));
+        assert_eq!(&*rgba, centre_only(5).rgba.as_slice());
+        shared.clear();
+        assert!(own.current().is_none() && own.tile().is_none());
+        assert!(!own.covers_little());
+        // A pick after a clear is still new.
+        assert_eq!(own.install(centre_only(3)).unwrap().0.get(), 4);
+    }
+
+    #[test]
+    fn a_square_the_renderer_refuses_installs_nothing() {
+        let own = OwnCovers::default();
+        own.install(centre_only(3)).unwrap();
+        let wrong = Square {
+            side: 3,
+            rgba: vec![255; 8],
+        };
+        assert_eq!(own.install(wrong), None);
+        assert_eq!(own.tile().map(|(_, side, _)| side), Some(3));
     }
 }
