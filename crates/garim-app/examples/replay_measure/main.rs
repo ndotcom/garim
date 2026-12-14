@@ -259,8 +259,9 @@
 //! the capture pool dropped, ends the run as not valid with exit status 5.
 //! The run ends by asking the pipeline to stop, closing the capture and
 //! stopping it. Rows' times are on the tool's clock; lateness and the load
-//! check print `-` or "not applicable". The paced mode starts through
-//! `Pipeline::start` as before, and its report does not change.
+//! check print `-` or "not applicable". The paced mode (without
+//! `--lockstep`) starts through `Pipeline::start` with the product's
+//! limits and the capture clock; nothing in this paragraph applies to it.
 //!
 //! The person matte (`matte.rs`, `--matte` with `--matte-every`,
 //! `--matte-thread` and `--composite blur`): a segmentation model run
@@ -362,12 +363,16 @@ effect first runs. It is refused with a --matte flag and with --lockstep.
 product's switch: the run starts on the landscape model and switches to
 the multiclass model once the product's own preparation of it (its digest
 checked, then a CoreML session, built on a thread of its own) is ready,
-as the product does. Each opening of the effect prepares once; a clip is
-one opening unless the effect is switched off and on. A missing file
+as the product does. Each opening of the effect prepares once, and a
+preparation is made again after a failure of the multiclass model, so
+the count can be above one within one opening; a clip is one opening
+unless the effect is switched off and on. A missing file
 stops the tool. QUIT GARIM FIRST: the run uses and sweeps Garim's own
 CoreML cache directory (on macOS ~/Library/Caches/me.netwalk.garim/coreml/),
 so the tool refuses the option while Garim runs, and HOLDS GARIM'S
-ONE-INSTANCE LOCK UNTIL IT EXITS: Garim cannot be started meanwhile, and a
+ONE-INSTANCE LOCK UNTIL IT EXITS (a preparation still building when the
+clip ends is left to end by itself as the process exits): Garim cannot be
+started meanwhile, and a
 run that is stuck blocks Garim's start: end it. Start such a run under a
 time bound and check afterwards that nothing is left running. Do not
 start the tool while Garim is restarting itself (after an update or a
@@ -378,7 +383,9 @@ The preparation is warm when the cache entry of this build exists, and
 otherwise spends its first seconds compiling the model. The end lines say
 which model the run ended on (multiclass: the choice still allows it and
 it drew; landscape (not switched): it never drew, so the preparation did
-not return in the run or its model never ran; landscape (fell back): it
+not return in the run or its model never ran, and the preparations line
+tells the two apart (0: none returned; 1 or more: one returned and the
+model never drew); landscape (fell back): it
 failed and the run gave it up), and how many preparations returned, with
 the first one's time after the run's first delivered frame.
 How the run differs from the product: frames come
@@ -392,12 +399,16 @@ After the verdict it adds
   # segmenter kind at the end: multiclass | landscape (not switched) | landscape (fell back)   (with --multiclass)
   # multiclass preparations: <n>[ (first ready after <ms> ms)]   (with --multiclass)
   # first send with a matte available: <send|none>
-  # segmenter runs: <count>[, median <ms> ms, max <ms> ms]
+  # segmenter runs: <count>[, median <ms> ms, max <ms> ms]   (without --multiclass)
+  # segmenter runs, landscape: <count>[, median <ms> ms, max <ms> ms]   (with --multiclass)
+  # segmenter runs, multiclass: <count>[, median <ms> ms, max <ms> ms]   (with --multiclass)
 A send is known when the reader's status copy was exactly its own (the
 rule of <cover_blurred>); a frame sent again and a lost row are not
 known. Sends are numbered from 0, the neutral frame sent at start-up, so
 send n is the n-th after it. The runs are those of the segmenter's own
-call, at most one per replayed frame.
+call, at most one per replayed frame; with --multiclass they are counted
+by the model that ran: the landscape model's while a preparation runs,
+the multiclass model's after the switch.
 --matte runs a person-segmentation model (one input 256x144 RGB, one
 channel out) through garim-vision's test hook inside the real pipeline,
 on the CPU provider; --segmenter-kind multiclass runs the multiclass model
@@ -1076,12 +1087,13 @@ fn check_models(
     }
 }
 
-/// The product's segmenter, timing each run into `runs` while it has room:
-/// the vector is made with the clip's frame count as its capacity, so a run
-/// never allocates (a poisoned lock is ignored).
+/// The product's segmenter, timing each run into `runs`, with the kind
+/// that ran, while it has room: the vector is made with the clip's frame
+/// count as its capacity, so a run never allocates (a poisoned lock is
+/// ignored).
 struct TimedSegmenter<S> {
     inner: S,
-    runs: Arc<Mutex<Vec<Duration>>>,
+    runs: Arc<Mutex<Vec<(SegmenterKind, Duration)>>>,
 }
 
 impl<S: Segment> Segment for TimedSegmenter<S> {
@@ -1091,7 +1103,7 @@ impl<S: Segment> Segment for TimedSegmenter<S> {
         let took = began.elapsed();
         let mut runs = locked(&self.runs);
         if runs.len() < runs.capacity() {
-            runs.push(took);
+            runs.push((self.inner.kind(), took));
         }
         result
     }
@@ -1116,12 +1128,15 @@ fn multiclass_source(options: &Options) -> Option<MulticlassSource> {
 /// both models, and the preparations that returned.
 struct Kept {
     choice: Arc<SegmenterChoice>,
-    runs: Arc<Mutex<Vec<Duration>>>,
+    runs: Arc<Mutex<Vec<(SegmenterKind, Duration)>>>,
     prepared: Arc<Prepared>,
 }
 
 /// The multiclass preparations that returned a segmenter, and when the
-/// first did, on the capture clock (the tool's own, `capture_now`).
+/// first did, on the capture clock (`garim_capture::capture_now`, the
+/// clock the run's start is read on). A first return before the first
+/// frame's time would print 0 ms; it does not happen, since nothing asks
+/// for a preparation before the effect has frames.
 #[derive(Debug, Default)]
 struct Prepared {
     count: AtomicU32,
@@ -1168,7 +1183,7 @@ fn segmenter_stage(
         runs: Arc::new(Mutex::new(Vec::with_capacity(frames))),
         prepared: Arc::default(),
     };
-    let timed = |runs: &Arc<Mutex<Vec<Duration>>>| {
+    let timed = |runs: &Arc<Mutex<Vec<(SegmenterKind, Duration)>>>| {
         let runs = Arc::clone(runs);
         move |inner: AnySegmenter| TimedSegmenter {
             inner,
@@ -1976,9 +1991,9 @@ struct Measured {
     /// The matte's counts, copied once after its thread stopped; `None`
     /// without `--matte`.
     matte: Option<matte::MatteReport>,
-    /// The product's segmenter's runs, timed, at most one per replayed
-    /// frame; empty without `--background`.
-    segmenter_runs: Vec<Duration>,
+    /// The product's segmenter's runs, timed, with the kind that ran, at
+    /// most one per replayed frame; empty without `--background`.
+    segmenter_runs: Vec<(SegmenterKind, Duration)>,
     /// The run's one choice of segmenter, for the summary's line on the
     /// kind at the end; `None` until `finished` sets it.
     choice: Option<Arc<SegmenterChoice>>,
@@ -2140,7 +2155,7 @@ fn background_lines(
     text: &mut String,
     state: BackgroundState,
     records: &[Record],
-    runs: &[Duration],
+    runs: &[(SegmenterKind, Duration)],
     (timing, end): (&Timing, Option<MulticlassEnd>),
 ) {
     let known: Vec<(usize, bool)> = records
@@ -2163,7 +2178,25 @@ fn background_lines(
         Some((send, _)) => format!("# first send with a matte available: {send}\n"),
         None => "# first send with a matte available: none\n".to_owned(),
     });
-    let mut sorted = runs.to_vec();
+    let of_kind = |kind| {
+        let kind_runs = runs.iter().filter(move |(ran, _)| *ran == kind);
+        kind_runs.map(|(_, took)| *took)
+    };
+    if end.is_some() {
+        let landscape = of_kind(SegmenterKind::Landscape);
+        runs_line(text, "# segmenter runs, landscape:", landscape);
+        let multiclass = of_kind(SegmenterKind::Multiclass);
+        runs_line(text, "# segmenter runs, multiclass:", multiclass);
+    } else {
+        let all = runs.iter().map(|(_, took)| *took);
+        runs_line(text, "# segmenter runs:", all);
+    }
+}
+
+/// One line of segmenter runs after `label`: the count, and with a run
+/// the median (of the middle two for an even count) and the maximum.
+fn runs_line(text: &mut String, label: &str, runs: impl Iterator<Item = Duration>) {
+    let mut sorted: Vec<Duration> = runs.collect();
     sorted.sort_unstable();
     let middle = sorted.len() / 2;
     let median = match sorted.len() {
@@ -2173,12 +2206,12 @@ fn background_lines(
     };
     text.push_str(&match (median, sorted.last()) {
         (Some(median), Some(max)) => format!(
-            "# segmenter runs: {}, median {} ms, max {} ms\n",
+            "{label} {}, median {} ms, max {} ms\n",
             sorted.len(),
             rows::ms(median),
             rows::ms(*max)
         ),
-        _ => "# segmenter runs: 0\n".to_owned(),
+        _ => format!("{label} 0\n"),
     });
 }
 
@@ -6411,7 +6444,11 @@ mod tests {
             &mut text,
             BackgroundState::Running,
             &records,
-            &[ms(9), ms(4), ms(5)],
+            &[
+                (SegmenterKind::Landscape, ms(9)),
+                (SegmenterKind::Landscape, ms(4)),
+                (SegmenterKind::Landscape, ms(5)),
+            ],
             (&timing, None),
         );
         assert_eq!(
@@ -6631,14 +6668,18 @@ mod tests {
         let Ok((_replay, kept)) = real_replay(&options, clip, None) else {
             panic!("the replay was not built");
         };
-        // The run starts at 0 (`measured()`'s `t0`); its first delivery is
-        // at 0 ms. Two preparations returned, at 900 and 4000 ms.
+        // The run starts at 0 (`measured()`'s `t0`); frame 0 was not
+        // delivered, frame 1 at 500 ms and frame 2, the first delivered,
+        // at 300 ms (a delivery is stored as nanoseconds plus one). Two
+        // preparations returned, at 900 and 4000 ms.
         kept.prepared.returned(CaptureTime::from_duration(ms(900)));
         kept.prepared.returned(CaptureTime::from_duration(ms(4000)));
-        let measured = finished(measured(), kept);
+        let mut run = measured();
+        run.delivered = vec![0, 500_000_001, 300_000_001];
+        let measured = finished(run, kept);
         assert_eq!(
             (measured.preparations, measured.first_ready),
-            (2, Some(ms(900)))
+            (2, Some(ms(600)))
         );
     }
 
@@ -6656,6 +6697,10 @@ mod tests {
             "while Garim is restarting itself",
             "may create Garim's configuration directory and its lock file",
             "uses and sweeps Garim's own CoreML cache directory",
+            "made again after a failure of the multiclass model",
+            "left to end by itself as the process exits",
+            "the preparations line tells the two apart",
+            "# segmenter runs, landscape:",
         ] {
             assert!(usage.contains(words), "{words}");
         }
@@ -6665,7 +6710,7 @@ mod tests {
     fn the_background_lines_take_the_mean_of_the_middle_two_runs_of_an_even_count() {
         let ms = Duration::from_millis;
         let mut text = String::new();
-        let runs = [ms(8), ms(4), ms(6), ms(20)];
+        let runs = [ms(8), ms(4), ms(6), ms(20)].map(|run| (SegmenterKind::Landscape, run));
         background_lines(
             &mut text,
             BackgroundState::Running,
@@ -6675,6 +6720,55 @@ mod tests {
         );
         assert!(
             text.ends_with("# segmenter runs: 4, median 7.0 ms, max 20.0 ms\n"),
+            "{text}"
+        );
+    }
+
+    /// With `--multiclass` the runs are told apart by the kind that ran:
+    /// one line per kind, each with the figures of the one line, a kind
+    /// with no run its count 0.
+    #[test]
+    fn with_the_multiclass_option_the_runs_are_split_by_kind() {
+        use garim_vision::SegmenterKind::{Landscape, Multiclass};
+        let ms = Duration::from_millis;
+        let end = MulticlassEnd {
+            kind: Multiclass,
+            preparations: 1,
+            first_ready: Some(ms(100)),
+        };
+        let lines = |runs: &[(SegmenterKind, Duration)]| {
+            let mut text = String::new();
+            background_lines(
+                &mut text,
+                BackgroundState::Running,
+                &[],
+                runs,
+                (&Timing::ZERO, Some(end)),
+            );
+            text
+        };
+        let both = [
+            (Landscape, ms(8)),
+            (Multiclass, ms(30)),
+            (Landscape, ms(4)),
+            (Multiclass, ms(50)),
+            (Multiclass, ms(40)),
+        ];
+        let text = lines(&both);
+        assert!(
+            text.ends_with(
+                "# segmenter runs, landscape: 2, median 6.0 ms, max 8.0 ms\n\
+                 # segmenter runs, multiclass: 3, median 40.0 ms, max 50.0 ms\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("# segmenter runs:"), "{text}");
+        let text = lines(&[(Landscape, ms(8))]);
+        assert!(
+            text.ends_with(
+                "# segmenter runs, landscape: 1, median 8.0 ms, max 8.0 ms\n\
+                 # segmenter runs, multiclass: 0\n"
+            ),
             "{text}"
         );
     }
@@ -6707,7 +6801,8 @@ mod tests {
              # segmenter kind at the end: landscape (fell back)\n\
              # multiclass preparations: 0\n\
              # first send with a matte available: none\n\
-             # segmenter runs: 0\n"
+             # segmenter runs, landscape: 0\n\
+             # segmenter runs, multiclass: 0\n"
         );
     }
 
