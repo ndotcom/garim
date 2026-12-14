@@ -1036,7 +1036,7 @@ theme the band is black on the layer's #16171b.
 
 | Setting | Values |
 | --- | --- |
-| 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
+| 카메라 (a select, see "The select" under this table; the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
 | 영상에서 얼굴을 못 찾을 때 | Four options, each with a description under its name (the maintainer's names and sentences, 2026-12-14; accepted Korean text; English drafts): 영상 전체를 흐리게 하기 (default): "얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요." / 영상을 끄기: "얼굴을 찾을 수 없으면 화면 통째로 검은색으로 바꿔요." (a solid black frame; it has no rows under it) / 마지막 장면에서 멈추기: "너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요." (their sentence alone; it does not state the option's limit: ADR-0004) / 그대로 보여주기: "얼굴을 찾을 수 없어도 지금 영상 그대로 나가요." Choosing 그대로 보여주기 asks first (7.0), and the confirmation keeps its own explicit text. No note stands under the group (two were removed on the maintainer's word of 2026-12-14: "잠깐 놓친 정도면 계속 가려 둬요." and "마스크는 하관을 가려 줘요."), except, while covering is 비활성: "가리는 방식이 비활성인 동안에는 쓰이지 않아요" (kept; their "응"). The names until 2026-12-14 were 화면 전체를 강하게 흐리기, 화면 전체를 가리기 and 마지막 화면에서 멈추기. |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
@@ -1083,6 +1083,46 @@ Sources disagree on arrows on the closed field and on Tab (the WAI-ARIA
 select-only combobox example, WinUI, Win32); Garim opens on arrows and
 cancels on Tab, because a choice here has a visible effect and is made by
 an explicit act. There is no type-ahead while the list is three entries.
+**The camera is a select too** (the same control; the maintainer's choice of
+2026-12-14). Its entries are the camera row's values above: 기본 카메라 (named
+when the list says which camera that is), each listed camera, and last a
+stored camera that is not listed, as "… · 연결되지 않음". What differs from
+the language select (whose rules it shares: the wrap below is the
+control's, and the language's labels are simply one line today):
+
+- A label too long for the field WRAPS: the field and the list's rows grow
+  by lines and nothing is cut (the applications read keep one line with an
+  end cut: Firefox, Jitsi, Microsoft's combo box guidance). Garim departs
+  because the END of its labels carries what tells cameras apart or says
+  one is gone: " (2)", "· 연결되지 않음", the name inside "기본 카메라 (…)".
+  The list shows at most the height of six one-line rows and scrolls
+  beyond it, so with rows of several lines fewer are in view.
+- When the cameras change while the list is open, the list closes without
+  choosing. The comparison is by which cameras the entries are (ids and
+  names) and by the labels in order, not by labels alone: two cameras of
+  one name returning in the other order are a change, and so is a default
+  whose named camera changes. A highlight and a click are positions, and a camera
+  chosen by accident opens that camera.
+- For half a second after such a close, a press where the list stood
+  reaches nothing, so that it cannot land on what stood under the list
+  (the face-lost options, 그대로 보여주기 among them). The same holds when
+  the camera group itself disappears under its open list, there over the
+  field's old place too. A list the user closed leaves no such guard.
+  Its side effects, accepted: for that half second the wheel does nothing
+  over that rectangle; the guard has a margin of a few points, so after
+  the group vanished the field's edge nearest the list is under it (after
+  a change of cameras the field itself stays clickable and reopens the
+  list); with a list that opened upward the top bar's back arrow can be
+  under it.
+  (Chromium's views ignore input on a view for the system's double-click
+  interval after it is shown or moved; Firefox drops a click that comes
+  before its notification delay; Garim uses a fixed 500 ms.) Known and
+  left: after the group has vanished under its open list, an Escape meant
+  for that list goes back to the main screen.
+- Control characters in a camera's name are drawn and described as spaces.
+- `카메라 선택` on the main screen opens Settings and focuses this field;
+  it gives up when a listing shows no camera group.
+
 An open list also closes when its field scrolls out of view, when the
 window loses focus, under a dialog and on another screen; a click on a
 field cut by the edge of Settings' list brings it into view and opens it.
