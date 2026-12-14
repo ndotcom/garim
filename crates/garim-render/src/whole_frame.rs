@@ -148,13 +148,13 @@ fn byte_len(size: FrameSize) -> Option<usize> {
 }
 
 /// One weight in [`ONE`]ths.
-const ONE: u32 = 1 << 16;
+pub(crate) const ONE: u32 = 1 << 16;
 
 /// The source pixels one output pixel is made of along one axis: from
 /// `first` on, one weight each, the weights summing to [`ONE`].
-struct Tap {
-    first: usize,
-    weights: Vec<u32>,
+pub(crate) struct Tap {
+    pub(crate) first: usize,
+    pub(crate) weights: Vec<u32>,
 }
 
 /// Adds the picture's rows under `row`, weighted, into `line` (three
@@ -198,7 +198,7 @@ fn sum_columns(line: &[u32], column: &Tap, c: usize) -> u8 {
 /// output pixel `x` spans `[start(x), start(x) + 2 den)` with
 /// `start(x) = source num - frame den + 2 x den`, which centres the span
 /// of all `frame` pixels in the source.
-fn taps(source: u32, frame: u32, (num, den): (u32, u32)) -> Vec<Tap> {
+pub(crate) fn taps(source: u32, frame: u32, (num, den): (u32, u32)) -> Vec<Tap> {
     let (num, den) = (i128::from(num), i128::from(den));
     let offset = i128::from(source) * num - i128::from(frame) * den;
     let last = source as usize - 1;

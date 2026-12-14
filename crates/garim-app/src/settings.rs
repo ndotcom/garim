@@ -748,6 +748,7 @@ const fn emoji_name(emoji: EmojiChoice) -> &'static str {
         EmojiChoice::Cat => "cat",
         EmojiChoice::Dog => "dog",
         EmojiChoice::Panda => "panda",
+        EmojiChoice::Own(_) => "own",
     }
 }
 

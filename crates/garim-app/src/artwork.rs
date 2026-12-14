@@ -174,10 +174,25 @@ const EMOJI: [Png; 6] = [
     },
 ];
 
+/// The six bundled emoji PNGs, in the order of the six bundled choices
+/// (Grinning to Panda): total for them, so the window's six tiles take
+/// their files with no `Option` to unwrap.
+pub(crate) fn bundled_emoji_pngs() -> [&'static [u8]; 6] {
+    EMOJI.map(|png| png.bytes)
+}
+
 /// The bundled PNG of `choice`: the file the cover draws, so the window's
-/// emoji tiles show the same pictures. The match is exhaustive, so a new
-/// choice does not compile until it has a picture.
-pub(crate) fn emoji_png(choice: EmojiChoice) -> &'static [u8] {
+/// emoji tiles show the same pictures; `None` for the user's own picture,
+/// which has no bundled file. The match is exhaustive, so a new choice
+/// does not compile until it has a picture or says it has none.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tiles take `bundled_emoji_pngs`; the window's own-picture tile is the first caller outside tests"
+    )
+)]
+pub(crate) fn emoji_png(choice: EmojiChoice) -> Option<&'static [u8]> {
     let index = match choice {
         EmojiChoice::Grinning => 0,
         EmojiChoice::Joy => 1,
@@ -185,8 +200,9 @@ pub(crate) fn emoji_png(choice: EmojiChoice) -> &'static [u8] {
         EmojiChoice::Cat => 3,
         EmojiChoice::Dog => 4,
         EmojiChoice::Panda => 5,
+        EmojiChoice::Own(_) => return None,
     };
-    EMOJI[index].bytes
+    bundled_emoji_pngs().get(index).copied()
 }
 
 /// What [`load`] decodes: the cover pictures, and the background effect's
@@ -529,6 +545,7 @@ fn load_from(mask: &Png, emoji: &[Png; 6]) -> Result<CoverArtwork, StageError> {
             decode(e)?,
             decode(f)?,
         ],
+        own: None,
         whole_frame: None,
     })
 }
@@ -606,6 +623,7 @@ pub fn cover_factory(
         let whole_frame = picture_for(render.picture, own, backgrounds, size);
         let covers = CoverArtwork {
             whole_frame,
+            own: None,
             ..covers.clone()
         };
         FrameCover::new(size, render, covers)?.with_own_mask()

@@ -319,6 +319,10 @@ fn variant_counts() -> [(usize, usize); 13] {
         | EmojiChoice::Cat
         | EmojiChoice::Dog
         | EmojiChoice::Panda => 6,
+        // `Own` is read from the settings file only from the window's slice
+        // on (`ALL_EMOJI` lists the six bundled choices until then), so the
+        // count stays six here.
+        EmojiChoice::Own(_) => 6,
     };
     let face_lost = |it: FaceLost| match it {
         FaceLost::Blur | FaceLost::Cover | FaceLost::Freeze | FaceLost::AsIs => 4,

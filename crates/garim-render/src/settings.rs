@@ -89,9 +89,24 @@ pub enum BackgroundEffect {
     Picture,
 }
 
+/// One pick of the user's own picture: a number the application assigns,
+/// never reused within a process, so that a new pick is a change of
+/// settings (the loop then builds a cover that holds the new picture), as
+/// [`RenderSettings::picture`] is for the background.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OwnPick(pub std::num::NonZeroU32);
+
+impl OwnPick {
+    /// The pick the user's stored choice names: "my picture", whichever is
+    /// held. The application numbers the picks it installs from 2 on, so
+    /// this differs from every one of them.
+    pub const STORED: OwnPick = OwnPick(std::num::NonZeroU32::MIN);
+}
+
 /// The six emoji of 이모지, in the order of [`crate::CoverArtwork::emoji`]:
 /// Noto Emoji's `emoji_u1f600`, `1f602`, `1f60e`, `1f431`, `1f436` and
-/// `1f43c` (ADR-0015).
+/// `1f43c` (ADR-0015); and the user's own picture in their place
+/// ([`crate::CoverArtwork::own`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum EmojiChoice {
     /// 😀, U+1F600; the default.
@@ -107,18 +122,23 @@ pub enum EmojiChoice {
     Dog,
     /// 🐼, U+1F43C.
     Panda,
+    /// The user's own picture ([`crate::CoverArtwork::own`]); a face is
+    /// blurred over its region while the cover holds none.
+    Own(OwnPick),
 }
 
 impl EmojiChoice {
-    /// The index of this emoji in [`crate::CoverArtwork::emoji`].
-    pub(crate) const fn index(self) -> usize {
+    /// The index of this emoji in [`crate::CoverArtwork::emoji`]; `None`
+    /// for [`EmojiChoice::Own`], which is not in that array.
+    pub(crate) const fn index(self) -> Option<usize> {
         match self {
-            EmojiChoice::Grinning => 0,
-            EmojiChoice::Joy => 1,
-            EmojiChoice::Sunglasses => 2,
-            EmojiChoice::Cat => 3,
-            EmojiChoice::Dog => 4,
-            EmojiChoice::Panda => 5,
+            EmojiChoice::Grinning => Some(0),
+            EmojiChoice::Joy => Some(1),
+            EmojiChoice::Sunglasses => Some(2),
+            EmojiChoice::Cat => Some(3),
+            EmojiChoice::Dog => Some(4),
+            EmojiChoice::Panda => Some(5),
+            EmojiChoice::Own(_) => None,
         }
     }
 }
@@ -191,5 +211,34 @@ mod tests {
     #[test]
     fn the_default_mask_kind_is_dental() {
         assert_eq!(MaskKind::default(), MaskKind::Dental);
+    }
+
+    fn with_emoji(emoji: EmojiChoice) -> RenderSettings {
+        RenderSettings {
+            style: CoverStyle::Emoji,
+            colour: MASK_WHITE,
+            mosaic: MosaicSize::Medium,
+            emoji,
+            keep_covered: false,
+            mask_hold: false,
+            background: BackgroundEffect::None,
+            picture: None,
+            mask_kind: MaskKind::Dental,
+        }
+    }
+
+    #[test]
+    fn another_pick_is_another_setting() {
+        let pick = |n| EmojiChoice::Own(OwnPick(std::num::NonZeroU32::new(n).unwrap()));
+        assert_ne!(with_emoji(pick(2)), with_emoji(pick(3)));
+        assert_eq!(with_emoji(pick(2)), with_emoji(pick(2)));
+        assert_eq!(OwnPick::STORED.0.get(), 1);
+    }
+
+    #[test]
+    fn the_emoji_array_is_not_indexed_for_own() {
+        assert_eq!(EmojiChoice::Own(OwnPick::STORED).index(), None);
+        assert_eq!(EmojiChoice::Grinning.index(), Some(0));
+        assert_eq!(EmojiChoice::Panda.index(), Some(5));
     }
 }

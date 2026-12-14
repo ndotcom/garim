@@ -19,6 +19,7 @@ mod hold;
 mod mask_drawn;
 mod mask_hold;
 mod mosaic;
+mod own;
 mod region_blur;
 mod stand;
 mod strong_blur;

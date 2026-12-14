@@ -100,6 +100,7 @@ fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        own: None,
         whole_frame: None,
     }
 }

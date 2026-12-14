@@ -11,7 +11,7 @@ use garim_core::{
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
-    RenderSettings,
+    OwnPick, RenderSettings,
 };
 
 /// The cover colour of every test, and the dental mask's under the hold;
@@ -124,8 +124,33 @@ pub fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: grey_ramp(),
         emoji: std::array::from_fn(|_| Arc::clone(&emoji)),
+        own: None,
         whole_frame: None,
     }
+}
+
+/// 이모지 with the user's own picture chosen.
+pub fn own_choice() -> RenderSettings {
+    RenderSettings {
+        emoji: EmojiChoice::Own(OwnPick::STORED),
+        ..settings(CoverStyle::Emoji)
+    }
+}
+
+/// The synthetic own picture: 24x24, yellow left of the middle and purple
+/// right of it, with a transparent 6x6 bottom-right corner, so it differs
+/// from `two_colour()` and a mirrored or flipped drawing shows.
+pub fn own_picture() -> Arc<Artwork> {
+    picture(24, |x, y| match (x, y) {
+        (18.., 18..) => [0, 0, 0, 0],
+        _ if x < 12 => [0xF0, 0xD0, 0x10, 0xFF],
+        _ => [0x70, 0x10, 0xA0, 0xFF],
+    })
+}
+
+/// The test artwork holding `own` as the user's picture.
+pub fn artwork_with_own(own: Option<Arc<Artwork>>) -> CoverArtwork {
+    CoverArtwork { own, ..artwork() }
 }
 
 /// Fully transparent artwork, so 마스크 shows its fill alone and 이모지 the
@@ -139,6 +164,7 @@ pub fn artwork_of(picture: Arc<Artwork>) -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        own: None,
         whole_frame: None,
     }
 }
