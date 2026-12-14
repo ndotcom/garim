@@ -94,6 +94,7 @@ use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, Sta
 use garim_vcam::{
     DriverSetupHandle, ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera,
 };
+use garim_vision::SegmenterKind;
 
 use crate::artwork::{BundledArtwork, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
@@ -101,8 +102,8 @@ use crate::keeper::{
     CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
 };
 use crate::pipeline::{
-    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, SegmenterSource,
-    landmark_factory_or_none, segmenter_factory_or_none, yunet_factory,
+    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, SegmenterChoice,
+    SegmenterSource, landmark_factory_or_none, segmenter_factory_or_none, yunet_factory,
 };
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -176,6 +177,10 @@ pub struct Source<C: Capture, M> {
     /// none or could not be found, and then every segmenter build of the
     /// loop fails. Read only by `start`.
     segmenter: Option<SegmenterSource>,
+    /// The background model of this run, made once with the source and
+    /// shared by every loop it starts, so a fall-back holds for the run.
+    /// It starts at the landscape model.
+    segmenter_choice: Arc<SegmenterChoice>,
     /// Given by the caller (`RealSource::new`); its background slot is
     /// shared with the window, so each start's covers fit the picture last
     /// installed.
@@ -401,6 +406,7 @@ impl<C: Capture, M> Source<C, M> {
             detector,
             landmarks: None,
             segmenter: None,
+            segmenter_choice: Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             artwork,
             make_camera,
             watch: None,
@@ -991,6 +997,7 @@ where
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
             segmenter_factory_or_none(self.segmenter.clone()),
+            Arc::clone(&self.segmenter_choice),
             pipeline::MaskReady::new(),
             cover_factory(self.artwork.clone(), size),
             settings,

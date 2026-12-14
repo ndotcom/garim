@@ -102,9 +102,9 @@ pub(super) struct Mailbox {
 }
 
 struct Mail {
-    /// The waiting input's stamp; `None`: nothing waits and `waiting_box`
-    /// is all zero.
-    waiting: Option<FrameStamp>,
+    /// The waiting input's stamp and kind; `None`: nothing waits and
+    /// `waiting_box` is all zero.
+    waiting: Option<Posted>,
     /// `SEGMENT_MAX_INPUT_LEN` values, made in [`Mailbox::new`].
     waiting_box: Box<[f32]>,
     /// The input the matte thread took and is building or running for.
@@ -131,11 +131,22 @@ impl Mail {
     }
 }
 
-/// The input the matte thread took: its frame and the switch count then.
+/// A posted input: its frame, and the kind it was filled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Posted {
+    stamp: FrameStamp,
+    kind: SegmenterKind,
+}
+
+/// The input the matte thread took: its frame, the switch count then, the
+/// kind it was filled for, and whether the matte thread held no segmenter
+/// when it took it (so the step builds one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct InFlight {
     pub(super) stamp: FrameStamp,
     pub(super) switches: u64,
+    pub(super) kind: SegmenterKind,
+    pub(super) build: bool,
 }
 
 /// What the matte thread reported since the inference thread last read.
@@ -149,11 +160,12 @@ pub(super) struct Report {
     pub(super) failure: Option<Failure>,
 }
 
-/// A failed step and the input it was taken for.
+/// A failed step, the input it was taken for, and that input's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Failure {
     pub(super) kind: FailureKind,
     pub(super) stamp: FrameStamp,
+    pub(super) segmenter: SegmenterKind,
 }
 
 /// How a step failed: a run's `WaitForUser`/`WaitForDevice` is `Retry`; a
@@ -179,9 +191,14 @@ pub(super) enum Next {
     /// A new capture generation: zero the smoothing state, keep the
     /// segmenter.
     Forget,
-    /// An input is in the thread's own box; `store_count` is the store's
-    /// count read in the same section, for [`MatteStore::put`].
-    Input { stamp: FrameStamp, store_count: u64 },
+    /// An input filled for `kind` is in the thread's own box;
+    /// `store_count` is the store's count read in the same section, for
+    /// [`MatteStore::put`].
+    Input {
+        stamp: FrameStamp,
+        kind: SegmenterKind,
+        store_count: u64,
+    },
 }
 
 /// How a step taken by [`Mailbox::next`] ended.
@@ -257,16 +274,21 @@ impl Desk<'_> {
         self.notify = true;
     }
 
-    /// Swaps `own` in as the waiting input of `stamp`, replacing one that
-    /// waits; `own` gets the old waiting box back (all zero unless it held
-    /// an input the matte thread never took). False, and nothing moved,
-    /// after [`Mailbox::stop`].
-    pub(super) fn post(&mut self, own: &mut Box<[f32]>, stamp: FrameStamp) -> bool {
+    /// Swaps `own` in as the waiting input of `stamp`, filled for `kind`,
+    /// replacing one that waits; `own` gets the old waiting box back (all
+    /// zero unless it held an input the matte thread never took). False,
+    /// and nothing moved, after [`Mailbox::stop`].
+    pub(super) fn post(
+        &mut self,
+        own: &mut Box<[f32]>,
+        stamp: FrameStamp,
+        kind: SegmenterKind,
+    ) -> bool {
         if self.mail.stop {
             return false;
         }
         std::mem::swap(&mut self.mail.waiting_box, own);
-        self.mail.waiting = Some(stamp);
+        self.mail.waiting = Some(Posted { stamp, kind });
         self.notify = true;
         true
     }
@@ -327,15 +349,16 @@ impl Mailbox {
     /// `forget`, or a waiting input with no unread failure. Then, in that
     /// order: `Stop`; `DropAll` (consumed, and a pending `forget` with it);
     /// `Forget` (consumed); or takes the input: swaps `own` (zero) with the
-    /// waiting box, sets it in flight under the current switch count, and
-    /// reads `store.count()` in the same section. A poisoned lock gives
-    /// `Stop`.
-    pub(super) fn next(&self, own: &mut Box<[f32]>, store: &MatteStore) -> Next {
+    /// waiting box, sets it in flight under the current switch count with
+    /// its kind and `build: !holds` (`holds`: the matte thread holds a
+    /// segmenter), and reads `store.count()` in the same section. A
+    /// poisoned lock gives `Stop`.
+    pub(super) fn next(&self, own: &mut Box<[f32]>, store: &MatteStore, holds: bool) -> Next {
         let Ok(mut mail) = self.mail.lock() else {
             return Next::Stop;
         };
         loop {
-            if let Some(next) = decide(&mut mail, own, store) {
+            if let Some(next) = decide(&mut mail, own, store, holds) {
                 return next;
             }
             mail = match self.changed.wait(mail) {
@@ -348,16 +371,21 @@ impl Mailbox {
     /// The same decision as [`Mailbox::next`] without the wait: `None`
     /// where `next` would wait.
     #[cfg(test)]
-    pub(super) fn try_next(&self, own: &mut Box<[f32]>, store: &MatteStore) -> Option<Next> {
+    pub(super) fn try_next(
+        &self,
+        own: &mut Box<[f32]>,
+        store: &MatteStore,
+        holds: bool,
+    ) -> Option<Next> {
         let Ok(mut mail) = self.mail.lock() else {
             return Some(Next::Stop);
         };
-        decide(&mut mail, own, store)
+        decide(&mut mail, own, store, holds)
     }
 
     /// After a step: clears the step in flight and, when no switch-off edge
     /// came since it was taken, writes `outcome` into the report (`built`,
-    /// one more success, or the failure with the step's stamp). On a
+    /// one more success, or the failure with the step's stamp and kind). On a
     /// failure, written or not, also discards the waiting input. Writes
     /// through the inner value of a poisoned lock.
     pub(super) fn finish(&self, outcome: Outcome) {
@@ -372,6 +400,7 @@ impl Mailbox {
                 report.failure = Some(Failure {
                     kind,
                     stamp: step.stamp,
+                    segmenter: step.kind,
                 });
             }
             (_, None) => {}
@@ -426,7 +455,7 @@ impl Mailbox {
 }
 
 /// The one decision of [`Mailbox::next`] and `try_next`, under the lock.
-fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore) -> Option<Next> {
+fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore, holds: bool) -> Option<Next> {
     if mail.stop {
         return Some(Next::Stop);
     }
@@ -442,14 +471,17 @@ fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore) -> Option<N
     if mail.report.failure.is_some() {
         return None;
     }
-    let stamp = mail.waiting.take()?;
+    let Posted { stamp, kind } = mail.waiting.take()?;
     std::mem::swap(&mut mail.waiting_box, own);
     mail.in_flight = Some(InFlight {
         stamp,
         switches: mail.switches,
+        kind,
+        build: !holds,
     });
     Some(Next::Input {
         stamp,
+        kind,
         store_count: store.count(),
     })
 }
@@ -808,7 +840,10 @@ fn run<S: Segment>(
     let mut segmenter: Option<S> = None;
     let mut previous: Option<FrameStamp> = None;
     loop {
-        match link.mailbox.next(&mut buffers.own, &link.store) {
+        match link
+            .mailbox
+            .next(&mut buffers.own, &link.store, segmenter.is_some())
+        {
             Next::Stop => return buffers,
             Next::DropAll => {
                 segmenter = None;
@@ -820,13 +855,17 @@ fn run<S: Segment>(
                 buffers.forget();
                 previous = None;
             }
-            Next::Input { stamp, store_count } => {
+            Next::Input {
+                stamp,
+                kind,
+                store_count,
+            } => {
                 let mut taken = Taken {
                     segmenter: &mut segmenter,
                     previous: &mut previous,
                     buffers: &mut buffers,
                 };
-                let outcome = taken.step(&link.store, &mut make, stamp, store_count);
+                let outcome = taken.step(&link.store, &mut make, (stamp, kind), store_count);
                 buffers.own.fill(0.0);
                 if let Outcome::Failed(kind) = outcome {
                     previous = None;
@@ -850,16 +889,26 @@ struct Taken<'a, S> {
 
 impl<S: Segment> Taken<'_, S> {
     /// Builds the segmenter (the input is not run) or runs it on the own
-    /// box, smooths and stores the matte. The whole step is under one
-    /// catch: a panic in the build is `Build`, one in the run, the
-    /// smoothing or the store's `put` is `Panic`.
+    /// box, smooths and stores the matte. A segmenter of another kind than
+    /// the input's is dropped first, and the step goes on as with none: it
+    /// builds, so a mismatch costs one build and never strands the stage.
+    /// The whole step is under one catch: a panic in the build is `Build`,
+    /// one in the run, the smoothing or the store's `put` is `Panic`.
     fn step(
         &mut self,
         store: &MatteStore,
         make: &mut impl FnMut() -> Result<S, StageError>,
-        stamp: FrameStamp,
+        (stamp, kind): (FrameStamp, SegmenterKind),
         store_count: u64,
     ) -> Outcome {
+        if self
+            .segmenter
+            .as_ref()
+            .is_some_and(|held| held.kind() != kind)
+        {
+            *self.segmenter = None;
+        }
+        // After the drop: a panic in the build that follows is `Build`.
         let building = self.segmenter.is_none();
         let caught = super::catch(|| match self.segmenter.as_mut() {
             None => match make() {
@@ -980,7 +1029,16 @@ mod tests {
     }
 
     fn post(mailbox: &Mailbox, own: &mut Box<[f32]>, at: FrameStamp) -> bool {
-        mailbox.section(|desk| desk.post(own, at))
+        post_kind(mailbox, own, at, SegmenterKind::Landscape)
+    }
+
+    fn post_kind(
+        mailbox: &Mailbox,
+        own: &mut Box<[f32]>,
+        at: FrameStamp,
+        kind: SegmenterKind,
+    ) -> bool {
+        mailbox.section(|desk| desk.post(own, at, kind))
     }
 
     /// Posts an input of `value` for `at` and takes it, as the matte thread
@@ -989,7 +1047,7 @@ mod tests {
         let mut own = input_of(0.5);
         assert!(post(mailbox, &mut own, at), "premise: posted");
         let mut matte_own = input_of(0.0);
-        let next = mailbox.try_next(&mut matte_own, store);
+        let next = mailbox.try_next(&mut matte_own, store, false);
         assert!(
             matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==at),
             "premise: taken"
@@ -1014,17 +1072,22 @@ mod tests {
         assert_eq!(second.as_ptr(), first_box, "the first box came back");
         assert!(all(&second, 1.0));
         let mut own = input_of(0.0);
-        let next = mailbox.try_next(&mut own, &store);
+        let next = mailbox.try_next(&mut own, &store, false);
         assert_eq!(
             next,
             Some(Next::Input {
                 stamp: stamp(1, 2),
+                kind: SegmenterKind::Landscape,
                 store_count: store.count()
             })
         );
         assert_eq!(own.as_ptr(), second_box);
         assert!(all(&own, 2.0));
-        assert_eq!(mailbox.try_next(&mut own, &store), None, "one input only");
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            None,
+            "one input only"
+        );
         assert_eq!(mailbox.sections(), 2);
     }
 
@@ -1042,8 +1105,8 @@ mod tests {
         let mut own = input_of(0.0);
         let own_box = own.as_ptr();
         // `next` returns at once: a control and an input wait.
-        assert_eq!(mailbox.next(&mut own, &store), Next::DropAll);
-        let next = mailbox.next(&mut own, &store);
+        assert_eq!(mailbox.next(&mut own, &store, false), Next::DropAll);
+        let next = mailbox.next(&mut own, &store, false);
         assert!(matches!(next, Next::Input { stamp: taken, .. } if taken == stamp(1, 4)));
         assert_eq!(own.as_ptr(), posted_box);
         assert!(all(&own, 3.0));
@@ -1055,7 +1118,9 @@ mod tests {
             mail.in_flight,
             Some(InFlight {
                 stamp: stamp(1, 4),
-                switches: 1
+                switches: 1,
+                kind: SegmenterKind::Landscape,
+                build: true,
             })
         );
     }
@@ -1095,25 +1160,29 @@ mod tests {
         mailbox.finish(Outcome::Failed(FailureKind::Retry));
         let mut input = input_of(1.0);
         assert!(post(&mailbox, &mut input, stamp(1, 2)));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         mailbox.section(|desk| desk.drop_all());
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::DropAll));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::DropAll)
+        );
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         let report = mailbox.section(|desk| desk.take_report());
         assert_eq!(
             report.failure,
             Some(Failure {
                 kind: FailureKind::Retry,
-                stamp: stamp(1, 1)
+                stamp: stamp(1, 1),
+                segmenter: SegmenterKind::Landscape,
             })
         );
-        let next = mailbox.try_next(&mut own, &store);
+        let next = mailbox.try_next(&mut own, &store, false);
         assert!(matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==stamp(1, 2)));
         mailbox.finish(Outcome::Failed(FailureKind::Restart));
         assert!(post(&mailbox, &mut input, stamp(1, 3)));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         mailbox.stop();
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Stop));
+        assert_eq!(mailbox.try_next(&mut own, &store, false), Some(Next::Stop));
     }
 
     /// The order at the wait: stop, drop_all (which consumes a pending
@@ -1132,21 +1201,30 @@ mod tests {
             desk.forget();
             desk.drop_all();
         });
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::DropAll));
         assert_eq!(
-            mailbox.try_next(&mut own, &store),
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::DropAll)
+        );
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
             None,
             "the forget went with the drop, and the input waits"
         );
         mailbox.section(|desk| desk.forget());
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Forget));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::Forget)
+        );
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         mailbox.section(|desk| {
             desk.take_report();
             desk.forget();
         });
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Forget));
-        let next = mailbox.try_next(&mut own, &store);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::Forget)
+        );
+        let next = mailbox.try_next(&mut own, &store, false);
         assert!(matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==stamp(1, 2)));
         mailbox.finish(Outcome::Ran);
         assert!(post(&mailbox, &mut input, stamp(1, 3)));
@@ -1155,8 +1233,8 @@ mod tests {
             desk.drop_all();
         });
         mailbox.stop();
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Stop));
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Stop));
+        assert_eq!(mailbox.try_next(&mut own, &store, false), Some(Next::Stop));
+        assert_eq!(mailbox.try_next(&mut own, &store, false), Some(Next::Stop));
     }
 
     /// A step taken before the switch-off edge reports nothing after it.
@@ -1199,8 +1277,11 @@ mod tests {
         let mut own = input_of(0.0);
         let mut input = input_of(1.0);
         assert!(post(&mailbox, &mut input, stamp(1, 4)));
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::DropAll));
-        let next = mailbox.try_next(&mut own, &store);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::DropAll)
+        );
+        let next = mailbox.try_next(&mut own, &store, false);
         assert!(matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==stamp(1, 4)));
     }
 
@@ -1230,7 +1311,7 @@ mod tests {
         assert!(poison.is_err(), "premise: poisoned");
         assert!(mailbox.section(|desk| desk.poisoned()));
         let mut own = input_of(0.0);
-        assert_eq!(mailbox.next(&mut own, &store), Next::Stop);
+        assert_eq!(mailbox.next(&mut own, &store, false), Next::Stop);
         mailbox.finish(Outcome::Ran);
         mailbox.end();
         assert!(mailbox.section(|desk| desk.ended() && desk.in_flight().is_none()));
@@ -1586,11 +1667,15 @@ mod tests {
         alive: usize,
         /// Whether the probabilities were all zero as each run began.
         zero_on_entry: Vec<bool>,
+        /// Each build's kind in turn; landscape once they run out.
+        kinds: std::collections::VecDeque<SegmenterKind>,
+        /// The build (counted from 1) that panics, if any.
+        panics_at_build: Option<usize>,
     }
 
     type Shared = Arc<Mutex<Script>>;
 
-    struct Fake(Shared);
+    struct Fake(Shared, SegmenterKind);
 
     impl Drop for Fake {
         fn drop(&mut self) {
@@ -1606,6 +1691,10 @@ mod tests {
                 probabilities.fill(p);
             }
             Ok(())
+        }
+
+        fn kind(&self) -> SegmenterKind {
+            self.1
         }
     }
 
@@ -1643,9 +1732,14 @@ mod tests {
             let make = || {
                 let mut shared = super::super::lock(&script);
                 shared.built += 1;
+                if shared.panics_at_build == Some(shared.built) {
+                    drop(shared);
+                    panic!("the fake segmenter's build panics");
+                }
                 shared.builds.pop_front().unwrap_or(Ok(()))?;
                 shared.alive += 1;
-                Ok(Fake(Arc::clone(&script)))
+                let kind = shared.kinds.pop_front().unwrap_or(SegmenterKind::Landscape);
+                Ok(Fake(Arc::clone(&script), kind))
             };
             let _done = MatteDone(&link);
             run(&link, make, MatteBuffers::new().unwrap())
@@ -1667,9 +1761,17 @@ mod tests {
     /// reads (so an unread failure holds nothing back). Returns the report
     /// and the box it posted.
     fn step(link: &MatteLink, at: FrameStamp) -> (Report, *const f32) {
+        step_kind(link, at, SegmenterKind::Landscape)
+    }
+
+    /// As [`step`], for an input of `kind`.
+    fn step_kind(link: &MatteLink, at: FrameStamp, kind: SegmenterKind) -> (Report, *const f32) {
         let mut own = input_of(0.5);
         let posted = own.as_ptr();
-        assert!(post(&link.mailbox, &mut own, at), "premise: posted");
+        assert!(
+            post_kind(&link.mailbox, &mut own, at, kind),
+            "premise: posted"
+        );
         wait_until(link, |mail| {
             mail.waiting.is_none() && mail.in_flight.is_none() && mail.report != Report::default()
         });
@@ -1755,7 +1857,8 @@ mod tests {
             report.failure,
             Some(Failure {
                 kind: FailureKind::Panic,
-                stamp: stamp(1, 2)
+                stamp: stamp(1, 2),
+                segmenter: SegmenterKind::Landscape,
             })
         );
         assert_eq!(report.successes, 0);
@@ -1821,5 +1924,114 @@ mod tests {
             "no blend with the outline from before the forget"
         );
         assert!(all(&buffers.state, 0.0));
+    }
+
+    // --- Two kinds ---
+
+    /// A take records the posted kind, and whether the matte thread will
+    /// build for it (it holds no segmenter).
+    #[test]
+    fn the_take_records_the_posted_kind_and_whether_it_builds() {
+        let mailbox = Mailbox::new();
+        let store = MatteStore::new().unwrap();
+        let mut own = input_of(0.0);
+        for (sequence, kind, holds) in [
+            (1, SegmenterKind::Multiclass, false),
+            (2, SegmenterKind::Landscape, true),
+        ] {
+            let mut input = input_of(1.0);
+            assert!(post_kind(&mailbox, &mut input, stamp(1, sequence), kind));
+            let next = mailbox.try_next(&mut own, &store, holds);
+            assert!(
+                matches!(next, Some(Next::Input { kind: taken, .. }) if taken == kind),
+                "{next:?}"
+            );
+            let in_flight = mailbox.section(|desk| desk.in_flight()).unwrap();
+            assert_eq!((in_flight.kind, in_flight.build), (kind, !holds));
+            mailbox.finish(Outcome::Ran);
+        }
+    }
+
+    /// A failure names the kind of the input its step was taken for.
+    #[test]
+    fn a_failure_names_the_segmenter_kind_of_its_step() {
+        let mailbox = Mailbox::new();
+        let store = MatteStore::new().unwrap();
+        let mut own = input_of(1.0);
+        assert!(post_kind(
+            &mailbox,
+            &mut own,
+            stamp(1, 1),
+            SegmenterKind::Multiclass
+        ));
+        assert!(
+            mailbox
+                .try_next(&mut input_of(0.0), &store, false)
+                .is_some()
+        );
+        mailbox.finish(Outcome::Failed(FailureKind::Fatal));
+        let report = mailbox.section(|desk| desk.take_report());
+        assert_eq!(
+            report.failure,
+            Some(Failure {
+                kind: FailureKind::Fatal,
+                stamp: stamp(1, 1),
+                segmenter: SegmenterKind::Multiclass,
+            })
+        );
+    }
+
+    /// A segmenter of another kind than the input is dropped and a new one
+    /// built for that input, which is not run; the next input of that kind
+    /// runs and stores a matte of its size.
+    #[test]
+    fn a_segmenter_of_another_kind_is_dropped_and_rebuilt_not_skipped() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script)
+            .kinds
+            .extend([SegmenterKind::Multiclass, SegmenterKind::Landscape]);
+        let thread = start(&link, &script, false);
+        let multiclass = step_kind(&link, stamp(1, 1), SegmenterKind::Multiclass).0;
+        assert_eq!(multiclass.built, Some(stamp(1, 1)));
+        let rebuilt = step_kind(&link, stamp(1, 2), SegmenterKind::Landscape).0;
+        assert_eq!(rebuilt.built, Some(stamp(1, 2)), "{rebuilt:?}");
+        {
+            let script = super::super::lock(&script);
+            assert_eq!((script.built, script.alive), (2, 1));
+            assert!(script.zero_on_entry.is_empty(), "nothing was run");
+        }
+        let ran = step_kind(&link, stamp(1, 3), SegmenterKind::Landscape).0;
+        assert_eq!(ran.successes, 1);
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(0));
+        stop(&link, thread);
+    }
+
+    /// The build that follows a drop for another kind is a build: its panic
+    /// is a `Build` failure of the posted kind, not a `Panic`.
+    #[test]
+    fn a_panic_in_the_build_after_a_mismatch_drop_is_a_build_failure() {
+        let link = link();
+        let script = Shared::default();
+        {
+            let mut script = super::super::lock(&script);
+            script.kinds.push_back(SegmenterKind::Multiclass);
+            script.panics_at_build = Some(2);
+        }
+        let thread = start(&link, &script, false);
+        let built = step_kind(&link, stamp(1, 1), SegmenterKind::Multiclass).0;
+        assert_eq!(built.built, Some(stamp(1, 1)));
+        let failed = step_kind(&link, stamp(1, 2), SegmenterKind::Landscape).0;
+        assert_eq!(
+            failed.failure,
+            Some(Failure {
+                kind: FailureKind::Build,
+                stamp: stamp(1, 2),
+                segmenter: SegmenterKind::Landscape,
+            })
+        );
+        assert_eq!(super::super::lock(&script).alive, 0, "the old one dropped");
+        stop(&link, thread);
     }
 }

@@ -348,6 +348,18 @@ pub struct Limits {
 /// macOS DAL plugin for 5 s.
 pub const HOLD_BOUND: Duration = Duration::from_secs(1);
 
+/// The bound, in capture time, of the multiclass model's build, which
+/// prepares it (verifies the file, builds the session and runs it once:
+/// the first run of a CoreML session is far slower than the rest,
+/// ADR-0028). Every other build and every run has [`HOLD_BOUND`]. Rule for
+/// its value: long enough to cover the worst preparation measured, as
+/// Kubernetes sets a startup probe's allowance ("long enough to cover the
+/// worst case startup time"); the margin on top (the worst seen, doubled,
+/// rounded up to a whole second) is Garim's own, and it is never above ten
+/// seconds without the maintainer. Five seconds stands until the design's
+/// measurements fix it.
+pub const PREPARATION_BOUND: Duration = Duration::from_secs(5);
+
 impl Limits {
     /// The age limit, in capture time from a frame's capture, for sending a
     /// pair late and for sending a frame again: [`HOLD_BOUND`], or
@@ -408,7 +420,10 @@ impl Pipeline {
     /// reader wants them; a frame sent again offers nothing.
     ///
     /// The matte thread calls `make_segmenter` only when it is handed an
-    /// input while it holds no segmenter. Inputs are posted only while
+    /// input while it holds no segmenter, or one of another kind than the
+    /// input's. `segmenter_choice` is the run's model, made once per run
+    /// and shared by its loops: the inference thread fills each input for
+    /// the kind it names and alone moves it to the landscape model. Inputs are posted only while
     /// `RenderSettings::background` is not `None`, the background stage is
     /// open and no back-off runs: the first input after a switch-on, after
     /// a `Restart`'s back-off, after a panic and after a reopen. A build
@@ -437,6 +452,7 @@ impl Pipeline {
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
+        segmenter_choice: Arc<SegmenterChoice>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -460,6 +476,7 @@ impl Pipeline {
             make_detector,
             make_landmarker,
             make_segmenter,
+            segmenter_choice,
             gate,
             make_cover,
             settings,
@@ -492,6 +509,7 @@ impl Pipeline {
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
+        segmenter_choice: Arc<SegmenterChoice>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -557,7 +575,7 @@ impl Pipeline {
                 make_landmarker,
                 gate,
                 first,
-                segment_box,
+                (segment_box, segmenter_choice),
             );
         })?);
         pipeline.matte = Some(matte::spawn_matte(link, make_segmenter, matte_buffers)?);
@@ -921,6 +939,7 @@ mod tests {
 
     use garim_core::CoverPlan;
 
+    use std::sync::Arc;
     use std::time::Duration;
 
     use garim_core::{
@@ -928,9 +947,13 @@ mod tests {
         Observation,
     };
     use garim_render::{MaskKind, MaskShape, MaskTestPoints};
+    use garim_vision::SegmenterKind;
     use garim_vision::hooks::{FaceSpec, plausible_face};
 
-    use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, Shared, Slot};
+    use super::{
+        HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, SegmenterChoice,
+        Shared, Slot,
+    };
 
     const READY: Readiness = Readiness {
         ready: true,
@@ -1333,6 +1356,7 @@ mod tests {
             move || Err::<garim_vision::YunetDetector, _>(failed),
             move || Err::<garim_vision::Landmarker, _>(failed),
             move || Err::<garim_vision::Segmenter, _>(failed),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             crate::settings::UserSettings::default().pipeline(false),
@@ -1391,6 +1415,7 @@ mod tests {
             || Ok(NoFaces),
             move || Err::<garim_vision::Landmarker, _>(failed),
             make_segmenter,
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             settings,
@@ -1431,7 +1456,11 @@ mod tests {
             )
             .stamp();
         let mut input = vec![0.5; garim_vision::SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
-        assert!(link.mailbox.section(|desk| desk.post(&mut input, stamp)));
+        assert!(link.mailbox.section(|desk| desk.post(
+            &mut input,
+            stamp,
+            SegmenterKind::Landscape
+        )));
         let mut matte =
             garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
                 .unwrap();

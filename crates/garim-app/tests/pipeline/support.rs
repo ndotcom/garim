@@ -23,7 +23,7 @@ use std::time::Duration;
 use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
     Clock, Detect, Landmarks, Limits, MaskGate, MaskReady, Pipeline, Preview, PreviewImage,
-    PreviewReader, Readiness, Segment, Settings, Status,
+    PreviewReader, Readiness, Segment, SegmenterChoice, Settings, Status,
 };
 use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
@@ -42,7 +42,7 @@ use garim_render::{
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
-use garim_vision::{Detection, LandmarkCrop};
+use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
 /// Bounds every wait; reaching it fails the test.
 pub const GUARD: Duration = Duration::from_secs(5);
@@ -1545,6 +1545,8 @@ pub struct Setup {
     pub segment: Script<SegmentStep>,
     /// Build `k` (from 0) of the segmenter.
     pub segmenter_builds: Script<SegmentBuild>,
+    /// Where the run's choice of segmenter starts; landscape by default.
+    pub segmenter_choice: SegmenterKind,
     /// A whole-frame picture of this colour in the artwork: the picture
     /// background's backdrop, told apart from the cover's colour.
     pub whole_frame: Option<[u8; 4]>,
@@ -1567,6 +1569,7 @@ impl Default for Setup {
             verdicts: script(|_| [GateStep::NotReady; 2]),
             segment: script(|_| SegmentStep::Probabilities(1.0)),
             segmenter_builds: script(|_| SegmentBuild::Ok),
+            segmenter_choice: SegmenterKind::Landscape,
             whole_frame: None,
             stamp_kind: false,
             detector_builds: script(|_| None),
@@ -1877,6 +1880,7 @@ impl Setup {
         };
         let (gate, gate_record) = scripted_gate(self.verdicts, &landmarker);
         let receiver = receivers.remove(0);
+        let choice = Arc::new(SegmenterChoice::new(self.segmenter_choice));
         // `Real` goes through `Pipeline::start` itself, not the other entry
         // with the same value, so a test under it starts the product's loop.
         let started = match self.frame_wait {
@@ -1887,6 +1891,7 @@ impl Setup {
                 make_detector,
                 make_landmarker,
                 make_segmenter,
+                Arc::clone(&choice),
                 gate,
                 make_cover,
                 self.settings,
@@ -1902,6 +1907,7 @@ impl Setup {
                 make_detector,
                 make_landmarker,
                 make_segmenter,
+                Arc::clone(&choice),
                 gate,
                 make_cover,
                 self.settings,
@@ -2189,6 +2195,7 @@ impl Setup {
             make_detector,
             make_landmarker,
             make_segmenter,
+            Arc::new(SegmenterChoice::new(self.segmenter_choice)),
             gate,
             make_cover,
             self.settings,

@@ -381,6 +381,9 @@ impl ReadingSource {
                 Err(FATAL)
             },
             || -> Result<garim_vision::Segmenter, StageError> { Err(FATAL) },
+            std::sync::Arc::new(pipeline::SegmenterChoice::new(
+                garim_vision::SegmenterKind::Landscape,
+            )),
             pipeline::MaskReady::new(),
             move |render: garim_render::RenderSettings| {
                 *built.lock().map_err(|_| FATAL)? = render.picture;

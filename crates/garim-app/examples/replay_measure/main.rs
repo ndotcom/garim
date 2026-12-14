@@ -309,8 +309,9 @@ use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::{LANDMARKS_SHA256, SEGMENTER_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
     BackgroundState, Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits,
-    MaskGate, MaskReady, NeutralCause, Pipeline, Preview, Readiness, Segment, SegmenterSource,
-    Settings, Status, StatusHandle, landmark_factory, segmenter_factory_or_none, yunet_factory,
+    MaskGate, MaskReady, NeutralCause, Pipeline, Preview, Readiness, Segment, SegmenterChoice,
+    SegmenterSource, Settings, Status, StatusHandle, landmark_factory, segmenter_factory_or_none,
+    yunet_factory,
 };
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
@@ -1735,6 +1736,7 @@ where
             detector,
             landmarker,
             segmenter,
+            Arc::new(SegmenterChoice::new(garim_vision::SegmenterKind::Landscape)),
             gate,
             cover,
             settings,
@@ -1750,6 +1752,7 @@ where
             detector,
             landmarker,
             segmenter,
+            Arc::new(SegmenterChoice::new(garim_vision::SegmenterKind::Landscape)),
             gate,
             cover,
             settings,
