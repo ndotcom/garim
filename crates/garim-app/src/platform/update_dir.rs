@@ -163,7 +163,9 @@ fn remove_left_over_dir(path: &Path) -> bool {
 /// stay and block every later unpack and sweep (ADR-0029). The mode is set
 /// only on what `symlink_metadata` calls a directory, never on a link, so
 /// nothing outside the tree changes. Call it only on a path whose place a
-/// caller has checked (`new`, `old` or `refused` in the update directory).
+/// caller has checked: `new`, `old` or `refused` in the update directory
+/// (this module's sweep), or an entry of the CoreML cache directory
+/// (`coreml_cache`, which checks that it is a real directory first).
 /// The second pass reopens mode bits only: what an access control list or
 /// a file flag forbids stays forbidden, and the tree is then left (the
 /// sweep counts it stuck; a later unpack finds `new` and refuses). Such a
