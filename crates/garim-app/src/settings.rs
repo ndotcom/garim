@@ -748,11 +748,11 @@ const fn mosaic_name(mosaic: MosaicSize) -> &'static str {
     }
 }
 
-// The six bundled choices. `Own` is written by name (`own`) but read
-// only from the change that brings the window's sentence for a picture
-// that covers little, so that no build selects an unmeasured picture from
-// a hand-edited file with no status saying so (ADR-0030); until then
-// `own` reads as the default with a warning, the stated exception to
+// The six bundled choices. `Own` is written by name (`own`) and not read
+// back: nothing can choose it, and the window has no sentence for a
+// picture that covers little, so a hand-edited file may not select an
+// unmeasured picture with no status saying so (ADR-0030). `own` reads as
+// the default with a warning: the stated exception to
 // `every_type_lists_all_its_variants`.
 const ALL_EMOJI: [EmojiChoice; 6] = [
     EmojiChoice::Grinning,

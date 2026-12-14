@@ -75,8 +75,8 @@ Three 32x20 JPEGs of three flat colour blocks (x below 8: red 200,30,30;
 x 8 to 23: green 30,180,60; the rest: blue 40,60,200), for the tests in
 `crates/garim-app/src/own_cover/tests.rs`: synthetic, no picture of
 anything. Licence: GPL-3.0-or-later, as the repository. Made on
-2026-12-15 on macOS 26 with libjpeg-turbo 3.2.0's `cjpeg` and `jpegtran`
-(Homebrew) and the system's `sips` (sips-316), on macOS 26.6.2. The
+2026-12-15 on macOS 26.6.2 with libjpeg-turbo 3.2.0's `cjpeg` and
+`jpegtran` (Homebrew) and the system's `sips` (sips-316). The
 source, `blocks.ppm` (not committed; SHA-256
 `9d078f7a5a0ddca40ec852713d24e1ac05467781e90eca7e436ef7c9b59363c7`), was
 written by the first command. The commands:

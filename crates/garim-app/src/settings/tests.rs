@@ -1747,10 +1747,10 @@ fn the_settings_file_holds_the_name_own_and_no_path() {
 }
 
 /// A stated exception to `every_type_lists_all_its_variants`: the name
-/// `own` is written but read only from the change that brings the
-/// window's sentence for a picture that covers little, so that no build
-/// selects an unmeasured picture from a hand-edited file with no status
-/// saying so (ADR-0030). Deleted with that change.
+/// `own` is written and not read back. Nothing can choose it, and the
+/// window has no sentence for a picture that covers little, so a
+/// hand-edited file may not select an unmeasured picture with no status
+/// saying so (ADR-0030).
 #[test]
 fn the_name_own_reads_as_the_default_with_a_warning_until_the_window_has_it() {
     let scratch = Scratch::new("own-unread");

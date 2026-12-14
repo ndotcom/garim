@@ -95,8 +95,9 @@ serde_json = "1.0.157"
 proptest = "1"
 insta = "1"
 criterion = "0.8"
-# Decodes the landmark fixtures in garim-vision's tests (ADR-0024); test
-# only, already in the lock through eframe.
+# Decodes the landmark fixtures in garim-vision's tests (ADR-0024), and
+# reads and writes the user's own picture in garim-app (ADR-0030); already
+# in the lock through eframe.
 png = "0.18"
 gungraun = "0.20"
 
