@@ -109,6 +109,10 @@ pub(crate) fn sweep_siblings(coreml: &Path, keep: &str) -> Sweep {
         removed: 0,
         left: 0,
     };
+    let garims = coreml.parent().unwrap_or(coreml);
+    if real_dir(garims).is_err() || real_dir(coreml).is_err() {
+        return sweep;
+    }
     let Ok(entries) = fs::read_dir(coreml) else {
         return sweep;
     };

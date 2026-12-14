@@ -104,10 +104,32 @@ fn on_coreml(model: &[u8], cache: &Cache, test: &str) -> Option<MulticlassSegmen
             Some(segmenter)
         }
         Err(SegmenterLoadError::Session(error)) => {
+            let required = coreml_required(std::env::var_os("GARIM_REQUIRE_COREML"));
+            if let Err(failure) = unbuilt(&error.to_string(), required) {
+                panic!("{test}: {failure}");
+            }
             println!("{test}: skipped: the CoreML session did not build here: {error}");
             None
         }
         Err(error) => panic!("{test}: {error:?}"),
+    }
+}
+
+/// Whether the CoreML tests must run: `GARIM_REQUIRE_COREML` is exactly
+/// `1` (CI's macOS job sets it, so a skip there cannot pass unseen).
+fn coreml_required(value: Option<std::ffi::OsString>) -> bool {
+    value.as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// What a session that did not build means: a skip (`Ok`) unless CoreML is
+/// `required`, then a failure that says why.
+fn unbuilt(error: &str, required: bool) -> Result<(), String> {
+    if required {
+        Err(format!(
+            "GARIM_REQUIRE_COREML=1 and the CoreML session did not build: {error}"
+        ))
+    } else {
+        Ok(())
     }
 }
 
