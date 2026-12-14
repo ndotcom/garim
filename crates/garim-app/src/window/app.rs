@@ -57,9 +57,10 @@
 //!   reader still keeps its loop; the tray, the refused Quit's dialog and
 //!   a bare-face warning follow the keeper's facts as on the main screen.
 //! - Escape goes back one screen only when nothing else takes it: no
-//!   dialog is open and no widget had the focus at the end of the last
-//!   drawn pass (egui drops the focus on Escape before any app code runs,
-//!   so the focus has to be read one pass earlier). Nothing navigates
+//!   dialog is open, the language select's list is not open, and no
+//!   widget had the focus at the end of the last drawn pass (egui drops
+//!   the focus on Escape before any app code runs, so the focus has to be
+//!   read one pass earlier). Nothing navigates
 //!   and nothing is chosen under a dialog (the refused Quit's or the
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
@@ -144,6 +145,7 @@ use crate::window::help_view::{self, help_view};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::picker_view::{self, BackgroundThumbs};
+use crate::window::select;
 use crate::window::settings_view::{
     self, CameraSection, SettingsOutput, StartLanguage, settings_view,
 };
@@ -355,6 +357,14 @@ pub enum StartScreen {
     About,
     /// Help, as the title bar's Help button opens it.
     Help,
+    /// Settings, as the title bar's Settings button opens it, scrolled to
+    /// the language group with its select's list open: for the example's
+    /// pictures of the list.
+    LanguageList,
+    /// Settings, as the title bar's Settings button opens it, with the
+    /// language group brought into view, its list closed and nothing
+    /// focused: for the example's pictures of the group's heading and field.
+    LanguageRow,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -1093,6 +1103,27 @@ struct ReturnWish {
     ring: bool,
 }
 
+/// The drawn passes of Settings in which [`StartScreen::LanguageList`] may
+/// still try to open the list (a window the system has not focused yet
+/// lets no control act), or [`StartScreen::LanguageRow`] may still try to
+/// bring the language group into view; after them the wish is dropped.
+const LIST_WISH_PASSES: u32 = 120;
+
+/// The step of [`StartScreen::LanguageList`] or [`StartScreen::LanguageRow`]
+/// the next drawn pass of Settings carries out ([`App::carry_list_wish`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListWish {
+    /// The language select takes the focus and brings itself into view.
+    Focus,
+    /// The select's list opens; `passes` drawn passes of the wish, its
+    /// focus step included, have passed so far.
+    Open { passes: u32 },
+    /// [`StartScreen::LanguageRow`]: the language group scrolls into view,
+    /// nothing focused and the list closed; `passes` drawn passes of the
+    /// wish have passed so far.
+    Reveal { passes: u32 },
+}
+
 /// The user's settings and their way to the settings file.
 struct Saved {
     user: UserSettings,
@@ -1400,6 +1431,11 @@ struct App {
     /// focus once a pass has drawn it. Cleared on leaving Settings and on
     /// hiding.
     focus_camera_group: bool,
+    /// The example's start on the open language list or on the language
+    /// group ([`StartScreen::LanguageList`], [`StartScreen::LanguageRow`]),
+    /// still to be carried out over the next drawn passes of Settings.
+    /// Cleared on leaving Settings and on hiding.
+    list_wish: Option<ListWish>,
     /// The last facts said a start failed: a list is asked on the edge
     /// into a failed start, while none was made.
     start_failed_seen: bool,
@@ -1644,6 +1680,7 @@ impl App {
             focused_at_end: None,
             cameras: Cameras::default(),
             focus_camera_group: false,
+            list_wish: None,
             start_failed_seen: false,
             lock_watch: None,
             opened_again: mpsc::channel().1,
@@ -1785,6 +1822,7 @@ impl App {
         }
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
         self.screen = next;
@@ -1807,6 +1845,15 @@ impl App {
             StartScreen::Settings => self.set_screen(ctx, Screen::Settings),
             StartScreen::Picker => self.set_screen(ctx, Screen::Picker),
             StartScreen::Help => self.set_screen(ctx, Screen::Help),
+            StartScreen::LanguageList => {
+                self.set_screen(ctx, Screen::Settings);
+                // After `set_screen`, which clears the focus wishes.
+                self.list_wish = Some(ListWish::Focus);
+            }
+            StartScreen::LanguageRow => {
+                self.set_screen(ctx, Screen::Settings);
+                self.list_wish = Some(ListWish::Reveal { passes: 0 });
+            }
             StartScreen::About => {
                 self.set_screen(ctx, Screen::Settings);
                 self.set_screen(ctx, Screen::About);
@@ -2619,8 +2666,14 @@ impl App {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
             // Read before anything is painted, against the focus of the
-            // last pass: this pass's Escape has already dropped it.
-            if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
+            // last pass: this pass's Escape has already dropped it. An open
+            // language list takes the Escape that closes it.
+            let list_open = select::is_open(ui.ctx(), settings_view::language_select());
+            if first_escape(ui)
+                && !self.dialog_open()
+                && !list_open
+                && self.focused_at_end.is_none()
+            {
                 self.go_back(ui.ctx(), false);
             }
             // Only where it acts is the shortcut taken from the widgets. As
@@ -2902,9 +2955,11 @@ impl App {
         let note = facts.loop_exists_or_starting && facts.camera_outdated;
         let camera = items.as_ref().map(|items| CameraSection { items, note });
         let update = self.update_look();
+        self.carry_list_wish(ui.ctx());
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
-        let (screen, shown) = (self.screen, (&user, camera, self.covering));
+        let enabled = !self.dialog_open();
+        let (screen, shown) = (self.screen, (&user, camera, enabled, self.covering));
         let (bar, list, asked) = paint_sub(
             ui,
             self.system,
@@ -2934,6 +2989,54 @@ impl App {
         if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
             ui.ctx().request_repaint_after(REPAINT);
         }
+    }
+
+    /// Before Settings' paint, one step of [`StartScreen::LanguageList`] per
+    /// drawn pass: first the language select takes the focus (it brings
+    /// itself into view, which the list lands in the next pass); then, in
+    /// each pass while the window has the system's focus (the select acts
+    /// only then) and the list is not open, it is clicked as an
+    /// accessibility Click clicks it. The wish ends once the list is open,
+    /// after [`LIST_WISH_PASSES`] passes, or under a dialog, where the
+    /// select would refuse. [`StartScreen::LanguageRow`]'s wish asks, in
+    /// each pass, the language group to scroll itself into view, and ends
+    /// once a pass found it wholly in view, at the same bound, or under a
+    /// dialog.
+    fn carry_list_wish(&mut self, ctx: &egui::Context) {
+        let id = settings_view::language_select();
+        self.list_wish = match self.list_wish.take() {
+            _ if self.dialog_open() => None,
+            Some(ListWish::Focus) => {
+                ctx.memory_mut(|memory| memory.request_focus(id));
+                Some(ListWish::Open { passes: 1 })
+            }
+            Some(ListWish::Open { .. }) if select::is_open(ctx, id) => None,
+            Some(ListWish::Open { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Reveal { passes })
+                if passes > 0 && settings_view::language_group_shown(ctx) =>
+            {
+                None
+            }
+            Some(ListWish::Reveal { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Reveal { passes }) => {
+                settings_view::reveal_language_group(ctx);
+                Some(ListWish::Reveal { passes: passes + 1 })
+            }
+            Some(ListWish::Open { passes }) => {
+                if ctx.input(|input| input.focused) {
+                    let click = egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Click,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: id.accesskit_id(),
+                        data: None,
+                    };
+                    let event = egui::Event::AccessKitActionRequest(click);
+                    ctx.input_mut(|input| input.events.push(event));
+                }
+                Some(ListWish::Open { passes: passes + 1 })
+            }
+            None => None,
+        };
     }
 
     /// After a sub-screen's paint: the camera group takes the focus asked
@@ -3108,6 +3211,7 @@ impl App {
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
         self.open_after_request = None;
@@ -3667,7 +3771,8 @@ fn take_command_w(ui: &Ui) -> bool {
 /// the body on the layer's background, with the bare-face warning when
 /// the facts' row is one of the three that say a bare face is sent or
 /// shown (the sentence the main view's strip has for that row); Settings
-/// shows `user`, with the 언어 note decided against `language`; About
+/// shows `user`, with the language group's note decided against `language`, its
+/// language select acting only while `enabled` (no dialog open); About
 /// shows the update check's row when `update` (its look, the presses
 /// handled, the checks ended and whether its node is live) is given.
 /// Returns what the user did in the bar, in the Settings list (nothing on
@@ -3681,7 +3786,8 @@ fn paint_sub(
     (strings, language): (&Strings, &StartLanguage),
     screen: Screen,
     facts: &Facts,
-    (user, camera, covering): (&UserSettings, Option<CameraSection<'_>>, Covering),
+    // `covering` stands last: the repository's convention scan refuses it before a comma.
+    (user, camera, enabled, covering): (&UserSettings, Option<CameraSection<'_>>, bool, Covering),
     update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
@@ -3711,7 +3817,8 @@ fn paint_sub(
                     // The 자동 업데이트 group where the system offers it.
                     let auto_update = platform::auto_update(system);
                     let shown = (user, camera, auto_update, covering);
-                    let list = settings_view(ui, strings, shown, language, warning.as_deref());
+                    let warning = warning.as_deref();
+                    let list = settings_view(ui, strings, shown, language, warning, enabled);
                     (list, None)
                 }
                 Screen::About => (

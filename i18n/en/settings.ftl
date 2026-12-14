@@ -50,7 +50,6 @@ settings-margin-generous = Roomy
 settings-margin-snug = Snug
 # draft (A4-6): not yet confirmed by the maintainer
 settings-margin-very-generous = Very roomy
-# draft (A4-6): not yet confirmed by the maintainer
 settings-language = Language
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-system = Follow the system language

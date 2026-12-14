@@ -35,6 +35,7 @@ pub mod pass;
 pub(crate) mod picker_view;
 pub mod picture;
 pub(crate) mod picture_grid;
+pub(crate) mod select;
 pub(crate) mod settings_view;
 pub(crate) mod setup_view;
 #[cfg(test)]

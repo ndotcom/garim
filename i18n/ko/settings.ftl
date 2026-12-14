@@ -32,7 +32,7 @@ settings-margin = 가리는 범위
 settings-margin-generous = 넉넉하게
 settings-margin-snug = 딱 맞게
 settings-margin-very-generous = 아주 넉넉하게
-settings-language = 언어
+settings-language = Language
 settings-language-system = 시스템 언어 따르기
 # Each language by its own name, the same text in every locale: names, not
 # translations.
