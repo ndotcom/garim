@@ -278,8 +278,8 @@ fn multiclass_built(
                     })?;
                 // A failed preparation returns here and drops the session
                 // before the caller removes its cache entry.
-                segmenter.prepare().inspect_err(|error| {
-                    tracing::error!(recovery = ?error.recovery, "the multiclass model could not be prepared");
+                segmenter.prepare().inspect_err(|_| {
+                    tracing::error!("the multiclass model could not be prepared");
                 })?;
                 Ok(segmenter)
             })
@@ -309,12 +309,12 @@ fn multiclass_with<S>(
     )?;
     let name = crate::platform::entry_name(&source.model_sha256);
     for attempt in 1..=2_u8 {
-        let entry = crate::platform::make_entry(coreml, &name).map_err(|error| {
-            tracing::error!(kind = ?error.kind(), "the CoreML cache entry could not be made");
+        let entry = crate::platform::make_entry(coreml, &name).map_err(|_| {
+            tracing::error!("the CoreML cache entry could not be made");
             SEGMENT_FATAL
         })?;
         if attempt == 1 {
-            let swept = crate::platform::sweep_others(coreml, &name);
+            let swept = crate::platform::sweep_siblings(coreml, &name);
             if swept.removed > 0 || swept.left > 0 {
                 tracing::info!(
                     removed = swept.removed,

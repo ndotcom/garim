@@ -93,6 +93,10 @@ impl Drop for Cache {
 
 /// A CoreML segmenter over `model`, prepared; `None`, with the reason
 /// printed, where the session does not build. Any other failure fails.
+#[expect(
+    clippy::print_stdout,
+    reason = "a skipped test says why, in the test's own output"
+)]
 fn on_coreml(model: &[u8], cache: &Cache, test: &str) -> Option<MulticlassSegmenter> {
     match MulticlassSegmenter::new(runtime(), model, Provider::CoreMl { cache: &cache.0 }) {
         Ok(mut segmenter) => {

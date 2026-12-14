@@ -94,7 +94,7 @@ mod update_unpack;
 )]
 mod windows;
 
-pub(crate) use coreml_cache::{coreml_dir, entry_name, make_entry, remove_entry, sweep_others};
+pub(crate) use coreml_cache::{coreml_dir, entry_name, make_entry, remove_entry, sweep_siblings};
 pub use lock_watch::LockWatch;
 pub(crate) use update_bundle::{BundleRefusal, UpdateExpected};
 #[expect(

@@ -98,7 +98,7 @@ pub(crate) struct Sweep {
 /// tree (`remove_tree`), anything else (a file, a link) unlinked itself,
 /// so a link is never followed. A sibling that cannot be removed is left
 /// and counted. A missing or unlistable `coreml` sweeps nothing.
-pub(crate) fn sweep_others(coreml: &Path, keep: &str) -> Sweep {
+pub(crate) fn sweep_siblings(coreml: &Path, keep: &str) -> Sweep {
     let mut sweep = Sweep {
         removed: 0,
         left: 0,
@@ -263,7 +263,7 @@ mod tests {
         fs::write(coreml.join("stale").join("deep").join("f"), b"x").unwrap();
         fs::write(coreml.join("stale-file"), b"x").unwrap();
         assert_eq!(
-            sweep_others(&coreml, "kept"),
+            sweep_siblings(&coreml, "kept"),
             Sweep {
                 removed: 2,
                 left: 0
@@ -278,7 +278,7 @@ mod tests {
         let scratch = Scratch::new("coreml-none");
         let coreml = coreml_in(&scratch);
         assert_eq!(
-            sweep_others(&coreml, "kept"),
+            sweep_siblings(&coreml, "kept"),
             Sweep {
                 removed: 0,
                 left: 0
@@ -369,7 +369,7 @@ mod tests {
             fs::write(outside.join("theirs"), b"x").unwrap();
             symlink(&outside, coreml.join("link")).unwrap();
             assert_eq!(
-                sweep_others(&coreml, "kept"),
+                sweep_siblings(&coreml, "kept"),
                 Sweep {
                     removed: 1,
                     left: 0
@@ -388,7 +388,7 @@ mod tests {
             make_entry(&coreml, "kept").unwrap();
             fs::write(coreml.join("stale"), b"x").unwrap();
             set_mode(&coreml, 0o500);
-            let swept = sweep_others(&coreml, "kept");
+            let swept = sweep_siblings(&coreml, "kept");
             set_mode(&coreml, 0o700);
             assert_eq!(
                 swept,
