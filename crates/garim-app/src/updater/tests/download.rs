@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::instance::tests::Scratch;
-use crate::updater::download::{DownloadError, Wanted, download};
+use crate::updater::download::{DownloadError, Wanted, download, file_matches};
 use crate::updater::manifest::MAX_PAYLOAD;
 use crate::updater::{FailureKind, GetBody, Opened, Version};
 
@@ -708,6 +708,24 @@ fn the_scan_sees_a_caller() {
         "fn x() {\n    let pairs = update_environment(std::env::vars_os(), start);\n}\n";
     let read_word = "fn y() {\n    if marker.update_start.is_some() {}\n}\n";
     let start_type = "fn z() {\n    let start = UpdateStart::Pressed;\n}\n";
+    let sequence = "use crate::updater::install::Zip;\n";
+    let machine = "fn ia() {\n    let install = Install::new(wait);\n}\n";
+    let unpack_entry =
+        "fn ib() {\n    let app = crate::platform::unpack_update_at(&zip, &dir);\n}\n";
+    let discard = "fn ic() {\n    let gone = crate::platform::discard_unpacked(&dir);\n}\n";
+    let rehash = "fn id() {\n    let same = file_matches(&zip, &hash)?;\n}\n";
+    let at_path = "fn ie() {\n    let at = AtPath::Nothing;\n}\n";
+    let at_path_import = "use crate::platform::AtPath;\n";
+    let at_path_braced = "use crate::platform::{AtPath, Launch};\n";
+    let put_back = "fn if_() {\n    let why: PutBackFor = reason;\n}\n";
+    let in_place = "fn ig() {\n    let refusal = InPlaceRefusal::Links;\n}\n";
+    let unmoved = "fn ih() {\n    let unmoved = Unmoved::NoRoom;\n}\n";
+    let unpack_error = "fn ii() {\n    let error = UnpackError::Tool;\n}\n";
+    let at_path_param = "fn ik(at: AtPath) {}\n";
+    let at_path_generic = "fn il() {\n    let at: Option<AtPath> = None;\n}\n";
+    let at_path_argument = "fn im() {\n    take(AtPath);\n}\n";
+    let writable =
+        "fn ij() {\n    NSFileManager::defaultManager().isWritableFileAtPath(&path);\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
@@ -751,6 +769,24 @@ fn the_scan_sees_a_caller() {
         ("main.rs", read_word.to_owned()),
         ("window/app.rs", start_type.to_owned()),
         ("platform/mod.rs", launched.to_owned()),
+        ("window/app.rs", sequence.to_owned()),
+        ("window/app.rs", machine.to_owned()),
+        ("start.rs", unpack_entry.to_owned()),
+        ("start.rs", discard.to_owned()),
+        ("start.rs", rehash.to_owned()),
+        ("start.rs", at_path.to_owned()),
+        ("start.rs", at_path_import.to_owned()),
+        ("start.rs", at_path_braced.to_owned()),
+        ("start.rs", at_path_param.to_owned()),
+        ("start.rs", at_path_generic.to_owned()),
+        ("start.rs", at_path_argument.to_owned()),
+        ("start.rs", put_back.to_owned()),
+        ("start.rs", in_place.to_owned()),
+        ("start.rs", unmoved.to_owned()),
+        ("start.rs", unpack_error.to_owned()),
+        ("platform/macos.rs", writable.to_owned()),
+        ("updater/mod.rs", "mod install;\n".to_owned()),
+        ("updater/install.rs", machine.to_owned()),
         ("window/crlf.rs", crlf(call)),
         (
             "comment.rs",
@@ -804,6 +840,21 @@ fn the_scan_sees_a_caller() {
             "start.rs: let pairs = update_environment(std::env::vars_os(), start);".to_owned(),
             "main.rs: if marker.update_start.is_some() {}".to_owned(),
             "window/app.rs: let start = UpdateStart::Pressed;".to_owned(),
+            "window/app.rs: use crate::updater::install::Zip;".to_owned(),
+            "window/app.rs: let install = Install::new(wait);".to_owned(),
+            "start.rs: let app = crate::platform::unpack_update_at(&zip, &dir);".to_owned(),
+            "start.rs: let gone = crate::platform::discard_unpacked(&dir);".to_owned(),
+            "start.rs: let same = file_matches(&zip, &hash)?;".to_owned(),
+            "start.rs: let at = AtPath::Nothing;".to_owned(),
+            "start.rs: use crate::platform::AtPath;".to_owned(),
+            "start.rs: use crate::platform::{AtPath, Launch};".to_owned(),
+            "start.rs: fn ik(at: AtPath) {}".to_owned(),
+            "start.rs: let at: Option<AtPath> = None;".to_owned(),
+            "start.rs: take(AtPath);".to_owned(),
+            "start.rs: let why: PutBackFor = reason;".to_owned(),
+            "start.rs: let refusal = InPlaceRefusal::Links;".to_owned(),
+            "start.rs: let unmoved = Unmoved::NoRoom;".to_owned(),
+            "start.rs: let error = UnpackError::Tool;".to_owned(),
             format!("window/crlf.rs: {caught}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
@@ -833,17 +884,18 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// The lines of `files` (path, text) that name the download library or the
 /// install's conditions and reads, or under `updater/` call `.open(`, as
 /// `path: line`. Skipped: paths with a `tests` component or named
-/// `tests.rs`, the libraries' own eight files, comment lines, lines that
+/// `tests.rs`, the libraries' own nine files, comment lines, lines that
 /// only define a name (`calling_lines`), and the rest of a file from a
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
 /// declarations are allowed: the line `mod download;`, the re-export of
 /// the signed name's rule as `is_update_file_name`, and the blocks of
 /// `trait GetBody` and `struct Opened` to their closing `}`.
 fn callers(files: &[(String, String)]) -> Vec<String> {
-    const OWN: [&str; 8] = [
+    const OWN: [&str; 9] = [
         "updater/download.rs",
         "updater/fetch.rs",
         "updater/conditions.rs",
+        "updater/install.rs",
         "platform/mod.rs",
         "platform/update_dir.rs",
         "platform/update_unpack.rs",
@@ -881,7 +933,11 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
     // caller, and a path to the sweep names it after `::`.
-    const NAMES: [&str; 39] = [
+    // `AtPath` is matched only after `::`, a space, `{`, `(` or `<`, or
+    // before `::`, never alone: the system's `isWritableFileAtPath` holds
+    // it. The crate's own `install` module (ADR-0019) is why the sequence
+    // is matched as `updater::install`, not `install::`.
+    const NAMES: [&str; 54] = [
         "download::",
         "GetBody",
         "Opened",
@@ -921,6 +977,21 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "update_environment",
         "update_start",
         "UpdateStart",
+        "updater::install",
+        "Install::new",
+        "unpack_update_at",
+        "discard_unpacked",
+        "file_matches",
+        "AtPath::",
+        "::AtPath",
+        " AtPath",
+        "{AtPath",
+        "(AtPath",
+        "<AtPath",
+        "PutBackFor",
+        "InPlaceRefusal",
+        "Unmoved",
+        "UnpackError",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -1066,4 +1137,55 @@ fn a_file_where_the_directory_should_be_is_a_file_error() {
     let result = fixture.run(&wanted(NAME, &signed), vec![served(&bytes)]);
     assert_eq!(result, Err(DownloadError::File));
     assert_eq!(fs::read(&fixture.dir).unwrap(), b"");
+}
+
+/// A scratch file holding `bytes`, in a directory the returned `Scratch` removes.
+fn file_holding(name: &str, bytes: &[u8]) -> (Scratch, PathBuf) {
+    let scratch = Scratch::new(&format!("matches-{name}"));
+    fs::create_dir_all(scratch.dir()).unwrap();
+    let path = scratch.dir().join(NAME);
+    fs::write(&path, bytes).unwrap();
+    (scratch, path)
+}
+
+#[test]
+fn a_file_with_the_signed_hash_matches() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("same", &bytes);
+    assert!(file_matches(&path, &signed(&bytes).sha256).unwrap());
+}
+
+#[test]
+fn a_file_with_one_byte_changed_does_not_match() {
+    let mut bytes = body(1000);
+    let sha256 = signed(&bytes).sha256;
+    bytes[500] ^= 1;
+    let (_scratch, path) = file_holding("changed", &bytes);
+    assert!(!file_matches(&path, &sha256).unwrap());
+}
+
+#[test]
+fn an_upper_case_hash_does_not_match() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("upper", &bytes);
+    let upper = signed(&bytes).sha256.to_uppercase();
+    assert!(!file_matches(&path, &upper).unwrap());
+}
+
+#[test]
+fn a_missing_file_is_an_error() {
+    let scratch = Scratch::new("matches-missing");
+    let path = scratch.dir().join(NAME);
+    assert!(file_matches(&path, &signed(b"").sha256).is_err());
+}
+
+/// Three read pieces of 64 KiB and five bytes more: a hash of the first
+/// piece only, or of a piece read twice, would differ.
+#[test]
+fn a_file_larger_than_one_read_piece_matches_only_its_whole_hash() {
+    let bytes = body(3 * 64 * 1024 + 5);
+    let (_scratch, path) = file_holding("large", &bytes);
+    assert!(file_matches(&path, &signed(&bytes).sha256).unwrap());
+    let first = signed(&bytes[..64 * 1024]).sha256;
+    assert!(!file_matches(&path, &first).unwrap());
 }

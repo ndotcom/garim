@@ -7,6 +7,7 @@ mod conditions;
 mod download;
 mod fixtures;
 mod handle;
+mod install;
 mod payload;
 mod reader;
 mod recorder;
