@@ -2669,7 +2669,9 @@ impl App {
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it. An open
             // list, the language's or the camera's, takes the Escape that
-            // closes it.
+            // closes it. The check on the lists is defensive: every way a
+            // select opens its list gives it the focus, which alone keeps
+            // this Escape from going back.
             let list_open = [
                 settings_view::language_select(),
                 settings_view::camera_group(),
@@ -3049,11 +3051,17 @@ impl App {
     /// After a sub-screen's paint: the camera select's field takes the
     /// focus asked for by 카메라 선택 once it is drawn (`camera_shown`); it
     /// brings itself into view in the next pass, as a control the keyboard
-    /// focuses does, and its list stays closed.
+    /// focuses does, and its list stays closed. On Settings, a listing that
+    /// shows no group ends the wish there, so a later listing that shows
+    /// one does not take the focus from wherever the user has gone.
     fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool) {
         if camera_shown && std::mem::take(&mut self.focus_camera_group) {
             let field = settings_view::camera_group();
             ctx.memory_mut(|memory| memory.request_focus(field));
+        }
+        let listed = self.cameras.listed_since_open(self.cameras.seen);
+        if self.screen == Screen::Settings && listed && !camera_shown {
+            self.focus_camera_group = false;
         }
     }
 

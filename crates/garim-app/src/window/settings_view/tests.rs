@@ -368,14 +368,7 @@ fn assert_whole(tree: &Tree, label: &str, area: Rect) {
 /// face-lost row where the list stood: no setting is reported.
 #[test]
 fn a_click_where_the_closed_camera_list_stood_changes_no_other_setting() {
-    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
-    let tree = screen.open_camera();
-    let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
-    let row = FACE_LOST
-        .iter()
-        .map(|choice| rect_of(&tree, &screen.label(choice.label_id)).center())
-        .find(|centre| list.contains(*centre))
-        .expect("no face-lost row under the list");
+    let (mut screen, row, _) = camera_list_over_a_face_lost_row();
     // Room and Desk swapped: another key.
     let other = listed(&[("b", "Room"), ("a", "Desk")]);
     let items = camera_items(&screen.strings, Some(&other), &CameraChoice::Automatic);
@@ -383,25 +376,103 @@ fn a_click_where_the_closed_camera_list_stood_changes_no_other_setting() {
     screen.pass(vec![egui::Event::PointerMoved(row)]);
     let open = crate::window::select::is_open(&screen.ctx, camera_group());
     assert!(!open, "the list stayed open");
-    let (outputs, _) = {
-        let press = |pressed| egui::Event::PointerButton {
-            pos: row,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        screen.pass(vec![press(true)]);
-        let pressed = screen.out;
-        let tree = screen.pass(vec![press(false)]);
-        (vec![pressed, screen.out], tree)
-    };
+    let outputs = screen.press_and_release(row);
     for out in outputs {
         assert_eq!(out.chosen, None);
         assert!(!out.ask_as_is);
     }
     screen.pass(Vec::new());
-    assert_eq!(screen.user, UserSettings::default());
+    assert_eq!(screen.user, covering());
     assert!(screen.cameras.is_empty(), "{:?}", screen.cameras);
+}
+
+/// The control of the test above: the same list closed by Escape, the
+/// items unchanged, and the same click at once chooses that row.
+#[test]
+fn a_click_where_the_camera_list_stood_after_escape_is_taken() {
+    let (mut screen, row, value) = camera_list_over_a_face_lost_row();
+    screen.pass(key(Key::Escape));
+    let open = crate::window::select::is_open(&screen.ctx, camera_group());
+    assert!(!open, "Escape left the list open");
+    screen.pass(vec![egui::Event::PointerMoved(row)]);
+    let outputs = screen.press_and_release(row);
+    let expected = UserSettings {
+        face_lost: value,
+        ..covering()
+    };
+    assert_eq!(outputs[1].chosen, Some(expected));
+}
+
+/// The camera group stops being shown while its list is open, in the pass
+/// right before a press: everything under it moves up, and a press inside
+/// the old list's rectangle on another face-lost row reports nothing; the
+/// same click once the guard's time has passed is taken.
+#[test]
+fn the_camera_group_vanishing_under_its_open_list_guards_where_the_list_stood() {
+    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
+    screen.user = covering();
+    let tree = screen.open_camera();
+    let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
+    screen.camera = None;
+    let tree = screen.pass(Vec::new());
+    let found = FACE_LOST
+        .iter()
+        .filter(|choice| !choice.asks_first && choice.value != screen.user.face_lost)
+        .map(|choice| {
+            let centre = rect_of(&tree, &screen.label(choice.label_id)).center();
+            (centre, choice.value)
+        })
+        .find(|(centre, _)| list.contains(*centre));
+    let (row, value) = found.expect("no other face-lost row where the list stood");
+    // The pointer comes with the press, so the drop is the pass before it.
+    let button = |pressed| egui::Event::PointerButton {
+        pos: row,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click = |screen: &mut Screen| {
+        screen.pass(vec![egui::Event::PointerMoved(row), button(true)]);
+        let pressed = screen.out;
+        screen.pass(vec![button(false)]);
+        [pressed, screen.out]
+    };
+    for out in click(&mut screen) {
+        assert_eq!(out.chosen, None);
+        assert!(!out.ask_as_is);
+    }
+    assert_eq!(screen.user, covering());
+    // The harness's clock runs a sixtieth of a second a pass: 36 passes
+    // take it past the guard's half second.
+    for _ in 0..36 {
+        screen.pass(Vec::new());
+    }
+    let outputs = click(&mut screen);
+    let expected = UserSettings {
+        face_lost: value,
+        ..covering()
+    };
+    assert_eq!(outputs[1].chosen, Some(expected));
+}
+
+/// A screen storing 영상을 끄기 with its camera list open, the centre of
+/// the first face-lost row under the list that is not the stored choice
+/// and does not ask first, and that row's value.
+fn camera_list_over_a_face_lost_row() -> (Screen, egui::Pos2, FaceLost) {
+    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
+    screen.user = covering();
+    let tree = screen.open_camera();
+    let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
+    let found = FACE_LOST
+        .iter()
+        .filter(|choice| !choice.asks_first && choice.value != screen.user.face_lost)
+        .map(|choice| {
+            let centre = rect_of(&tree, &screen.label(choice.label_id)).center();
+            (centre, choice.value)
+        })
+        .find(|(centre, _)| list.contains(*centre));
+    let (row, value) = found.expect("no other face-lost row under the list");
+    (screen, row, value)
 }
 
 /// Two cameras of one name that come back in the other order keep every
@@ -1060,6 +1131,20 @@ impl Screen {
         let pressed = self.out;
         let tree = self.pass(vec![button(false)]);
         (vec![pressed, self.out], tree)
+    }
+
+    /// A press and a release at `at`, in two passes; their outputs.
+    fn press_and_release(&mut self, at: egui::Pos2) -> [SettingsOutput; 2] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.pass(vec![button(true)]);
+        let pressed = self.out;
+        self.pass(vec![button(false)]);
+        [pressed, self.out]
     }
 
     /// A pass with nothing, the list drawn at most `width` wide.

@@ -54,7 +54,7 @@ use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{self, CameraItems};
 use crate::window::group::{self, Item, ItemLook, focus_ring};
 use crate::window::icons::{self, Icon};
-use crate::window::select::{Entry, select};
+use crate::window::select::{Entry, select, vanished};
 
 const WRAP: TextWrapMode = TextWrapMode::Wrap;
 const CUT: TextWrapMode = TextWrapMode::Truncate;
@@ -386,6 +386,10 @@ fn list(
         }
         // A section with no items draws no rows; only its note counts.
         drawn_before = !section.items.labels.is_empty() || section.note;
+    } else {
+        // The group can go while its list is open (a camera unplugged);
+        // the select guards where the list stood.
+        vanished(ui.ctx(), camera_group());
     }
     // A band stands after a group, before whatever follows it: none is
     // first or last.
@@ -666,6 +670,7 @@ fn camera_rows(
     enabled: bool,
 ) -> Option<usize> {
     if items.labels.is_empty() {
+        vanished(ui.ctx(), camera_group());
         return None;
     }
     let heading = camera_heading(ui, strings);

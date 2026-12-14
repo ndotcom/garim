@@ -65,7 +65,9 @@
 //!   rectangle, and covers the field's edge nearest the list by the radius
 //!   less the gap between them. It lasts until the first pass after its
 //!   time (a repaint is asked for then); a guard whose time has passed is
-//!   dropped when the control is next drawn.
+//!   dropped when the control is next drawn. A caller that stops drawing
+//!   the control while its list may be open says so ([`vanished`]): a list
+//!   open in the pass before is guarded the same way.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -158,7 +160,7 @@ pub(crate) fn select(
     }
     let radius = ui.style().interaction.interact_radius;
     state.list_rect = pass.rect.map(|list| list.expand(radius));
-    guard(ui, id, &state, now);
+    guard(ui.ctx(), id, &state, now);
     finish(
         ui,
         field,
@@ -220,6 +222,7 @@ fn finish(
         bring_into_view(ui, rect);
     }
     state.was_open = Popup::is_id_open(ui.ctx(), list_id(id));
+    state.pass = ui.ctx().cumulative_pass_nr();
     let shown = (enabled, state.was_open && pass.described);
     describe(ui, (id, labelled_by, rect), entries, chosen, &state, shown);
     ui.data_mut(|data| data.insert_temp(state_id(id), state));
@@ -259,11 +262,11 @@ const GUARD: f64 = 0.5;
 /// [`State::guard`] runs, with a repaint asked for at its end. It paints
 /// nothing, allocates nothing, is no Tab stop, and lies on the order above
 /// the page and under the open list.
-fn guard(ui: &Ui, id: Id, state: &State, now: f64) {
+fn guard(ctx: &Context, id: Id, state: &State, now: f64) {
     let (rect, guarding) = match (state.guard, state.list_rect) {
         (Some((rect, until)), _) => {
             let left = Duration::from_secs_f64((until - now).max(0.0));
-            ui.ctx().request_repaint_after(left);
+            ctx.request_repaint_after(left);
             (rect, true)
         }
         (None, Some(rect)) => (rect, false),
@@ -274,7 +277,7 @@ fn guard(ui: &Ui, id: Id, state: &State, now: f64) {
         .fixed_pos(rect.min)
         .constrain(false)
         .interactable(guarding)
-        .show(ui.ctx(), |ui| ui.set_min_size(rect.size()));
+        .show(ctx, |ui| ui.set_min_size(rect.size()));
 }
 
 /// This pass's keys and clicks. While the control has the focus its plain
@@ -342,6 +345,26 @@ struct ListPass {
     rect: Option<Rect>,
 }
 
+/// Tells the control `id` that it is not drawn in this pass, for a caller
+/// that can stop drawing it while its list is open (the group it stands in
+/// is no longer shown). If the list was open at the end of the pass before,
+/// egui drops it and what stood under it moves, so the place where it
+/// stood is guarded as after a close by a change ([`GUARD`]); a guard that
+/// runs is shown until its time. Does nothing else; never fails.
+pub(crate) fn vanished(ctx: &Context, id: Id) {
+    let now = ctx.input(|input| input.time);
+    let mut state = load(ctx, id, now);
+    let pass = ctx.cumulative_pass_nr();
+    if state.was_open && state.pass + 1 == pass {
+        state.guard = state.list_rect.map(|rect| (rect, now + GUARD));
+    }
+    state.was_open = false;
+    state.list_rect = None;
+    state.pass = pass;
+    guard(ctx, id, &state, now);
+    ctx.data_mut(|data| data.insert_temp(state_id(id), state));
+}
+
 /// Whether `id`'s list is open: what the window asks before its own rule
 /// for Escape.
 pub(crate) fn is_open(ctx: &Context, id: Id) -> bool {
@@ -371,6 +394,10 @@ struct State {
     /// Where a list closed by a change stood, and the input time until
     /// which presses there reach nothing.
     guard: Option<(Rect, f64)>,
+    /// egui's number of the last pass that drew the control or was told
+    /// it was not drawn: [`vanished`] guards only a list open in the pass
+    /// right before.
+    pass: u64,
 }
 
 /// The passes after a click on a cut field in which the list may still
@@ -884,6 +911,8 @@ mod tests {
         chosen: usize,
         enabled: bool,
         drawn: bool,
+        /// While not drawn, the caller says so ([`vanished`]).
+        vanish: bool,
         top: f32,
         width: f32,
         clip: Option<Rect>,
@@ -913,6 +942,7 @@ mod tests {
             chosen: 1,
             enabled: true,
             drawn: true,
+            vanish: false,
             top: 100.0,
             width: 300.0,
             clip: None,
@@ -966,6 +996,8 @@ mod tests {
                     child.set_clip_rect(clip);
                 }
                 self.control(&mut child);
+            } else if self.vanish {
+                vanished(ui.ctx(), control());
             }
             let after = Rect::from_min_size(pos2(LEFT, self.height - 40.0), vec2(100.0, 30.0));
             ui.put(after, egui::Button::new("After"));
@@ -1832,6 +1864,30 @@ mod tests {
         window.pass_at(T + 0.08, Vec::new());
         assert_eq!(window.under_clicks, 0, "change in the move pass");
         assert!(window.returned.is_empty());
+    }
+
+    #[test]
+    fn a_select_no_longer_drawn_guards_where_its_open_list_stood() {
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        window.drawn = false;
+        window.vanish = true;
+        window.pass_at(T + 0.02, Vec::new());
+        click_at(&mut window, list.center(), T + 0.04);
+        assert_eq!(window.under_clicks, 0, "taken within the guard's time");
+        click_at(&mut window, list.center(), T + 0.6);
+        assert_eq!(window.under_clicks, 1, "not taken after the guard's time");
+    }
+
+    #[test]
+    fn vanished_does_nothing_for_a_list_that_was_closed() {
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        window.pass_at(T + 0.02, key(Key::Escape));
+        assert!(!window.open());
+        window.drawn = false;
+        window.vanish = true;
+        window.pass_at(T + 0.04, Vec::new());
+        click_at(&mut window, list.center(), T + 0.06);
+        assert_eq!(window.under_clicks, 1);
     }
 
     #[test]
