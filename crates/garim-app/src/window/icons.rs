@@ -33,17 +33,21 @@ pub(crate) enum Icon {
     Back,
     Close,
     ChevronRight,
+    ChevronDown,
+    Globe,
 }
 
 impl Icon {
     /// Every icon, once.
-    pub(crate) const ALL: [Icon; 6] = [
+    pub(crate) const ALL: [Icon; 8] = [
         Icon::Settings,
         Icon::Help,
         Icon::ExternalLink,
         Icon::Back,
         Icon::Close,
         Icon::ChevronRight,
+        Icon::ChevronDown,
+        Icon::Globe,
     ];
 
     /// The file's name in `assets/icons/` and its text, embedded.
@@ -69,6 +73,14 @@ impl Icon {
             Icon::ChevronRight => (
                 "chevron-right.svg",
                 include_str!("../../../../assets/icons/chevron-right.svg"),
+            ),
+            Icon::ChevronDown => (
+                "chevron-down.svg",
+                include_str!("../../../../assets/icons/chevron-down.svg"),
+            ),
+            Icon::Globe => (
+                "globe.svg",
+                include_str!("../../../../assets/icons/globe.svg"),
             ),
         }
     }
@@ -781,6 +793,7 @@ impl Ellipse {
 
 #[cfg(test)]
 mod tests {
+    // Path fragments quoted in these tests are from Lucide 1.91.0 (ISC/MIT; `assets/icons/LICENSE`).
     use super::*;
     use egui::pos2;
     use sha2::{Digest, Sha256};
@@ -862,6 +875,8 @@ mod tests {
         assert_eq!(shape(Icon::Back), [false, false]);
         assert_eq!(shape(Icon::Close), [false, false]);
         assert_eq!(shape(Icon::ChevronRight), [false]);
+        assert_eq!(shape(Icon::ChevronDown), [false]);
+        assert_eq!(shape(Icon::Globe), [true, false, false]);
         let gear = outline_of(Icon::Settings);
         let teeth = &gear.strokes[0].points;
         assert!(near(teeth[0], teeth[teeth.len() - 1], 0.01));
@@ -897,6 +912,16 @@ mod tests {
             [pos2(9.0, 18.0), pos2(15.0, 12.0), pos2(9.0, 6.0)]
         );
         assert_eq!(chevron.strokes[0].joins, [1]);
+        let down = outline_of(Icon::ChevronDown);
+        assert_eq!(
+            down.strokes[0].points,
+            [pos2(6.0, 9.0), pos2(12.0, 15.0), pos2(18.0, 9.0)]
+        );
+        assert_eq!(down.strokes[0].joins, [1]);
+        assert_eq!(
+            outline_of(Icon::Globe).strokes[2].points,
+            [pos2(2.0, 12.0), pos2(22.0, 12.0)]
+        );
         let arrow = outline_of(Icon::Back);
         assert_eq!(
             arrow.strokes[0].points,
@@ -1045,6 +1070,28 @@ mod tests {
                     (point.distance(centre) - 2.34).abs() <= ARC_BOUND,
                     "{point:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_globes_meridian_arcs_lie_on_their_curves_inside_the_box() {
+        // `M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20`: a chord of 20
+        // on radius 14.5 puts each centre sqrt(14.5² − 10²) = 10.5 off the
+        // chord's middle. The first arc, counter-clockwise from the top,
+        // turns about (22.5, 12) and reaches x = 8; the second about
+        // (1.5, 12) and reaches x = 16.
+        let globe = outline_of(Icon::Globe);
+        let meridian = pieces(&globe.strokes[1]);
+        assert_eq!(meridian.len(), 2);
+        assert!(distance(pos2(8.0, 12.0), meridian[0]) <= ARC_BOUND);
+        chords_hug(meridian[0], pos2(22.5, 12.0), 14.5, 14.5);
+        assert!(distance(pos2(16.0, 12.0), meridian[1]) <= ARC_BOUND);
+        chords_hug(meridian[1], pos2(1.5, 12.0), 14.5, 14.5);
+        let box_ = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(GRID, GRID));
+        for stroke in &globe.strokes {
+            for point in &stroke.points {
+                assert!(box_.contains(*point), "{point:?}");
             }
         }
     }
@@ -1212,7 +1259,7 @@ mod tests {
     }
 
     /// Each file's SHA-256, pinned when it was copied from Lucide 1.91.0.
-    const PINNED: [(&str, &str); 7] = [
+    const PINNED: [(&str, &str); 9] = [
         (
             "settings.svg",
             "0ae27fd0f81999229e3127ac96c5b32edfea448e291d509e76212b917551d66b",
@@ -1236,6 +1283,14 @@ mod tests {
         (
             "chevron-right.svg",
             "2758143d7b2434e4aa7307dfd34405c87909ff4052f21b5f3f40d45224b4f19b",
+        ),
+        (
+            "chevron-down.svg",
+            "66ea878e72ed3488bb3b464c39dfdccee8d1f78e560dccea40e5e12da0e87e87",
+        ),
+        (
+            "globe.svg",
+            "82c6b8fa0b8e8d775ec9becd86f74a4e50bff7bee4c81f7362de45348504f14d",
         ),
         (
             "LICENSE",
@@ -1374,7 +1429,7 @@ mod tests {
                 names[index]
             );
         }
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 8);
     }
 
     #[test]
