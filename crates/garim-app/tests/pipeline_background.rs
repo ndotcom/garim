@@ -904,11 +904,12 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() 
 }
 
 /// While the multiclass model is being prepared, up to just before its
-/// bound, every frame is byte for byte the frame of a run with no
-/// segmenter at all (the product's factory given no model): ADR-0028's
-/// output without a matte, neither the neutral frame nor the camera's. The
-/// stage never reads not answering meanwhile and the choice stays
-/// multiclass: a preparation is not held to the one-second bound.
+/// bound, every frame is compared BYTE FOR BYTE with the same frame of a
+/// run with no segmenter at all (the product's factory given no model),
+/// and they are equal: ADR-0028's output without a matte, neither the
+/// neutral frame nor the camera's. The stage reads starting on every frame
+/// meanwhile and the choice stays multiclass: a preparation is not held to
+/// the one-second bound.
 #[test]
 fn frames_during_preparation_equal_the_no_matte_output() {
     for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
@@ -929,8 +930,12 @@ fn frames_during_preparation_equal_the_no_matte_output() {
             let other = step_at(&mut without, n, millis);
             assert_eq!(sent.bytes, other.bytes, "{background:?} {n} at {millis} ms");
             assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
-            let state = preparing.status_now().background;
-            assert_ne!(state, BackgroundState::NotAnswering, "{background:?} {n}");
+            // A status read may lag by a frame, never lead; frame 1's
+            // hand-over may not be written yet when it is sent.
+            let state = preparing
+                .wait_status(|status| status.background != BackgroundState::Off)
+                .background;
+            assert_eq!(state, BackgroundState::Starting, "{background:?} {n}");
             if n == 1 {
                 preparing.segmenter.wait_held(1);
             }
@@ -1377,10 +1382,15 @@ fn a_fall_back_holds_across_a_loop_restart() {
     );
 }
 
-/// After a fall-back by three unanswered multiclass runs the smoothing
-/// starts clean: the landscape model's first matte (weights 1.0) is byte
-/// for byte the one of a run that started with it. The multiclass runs
-/// answer 0.0, each held past the hold bound and then released.
+/// After a fall-back by three unanswered multiclass runs (each held past
+/// the hold bound, then released), the landscape model's matte (weights
+/// 1.0) is drawn with the landscape sizes and bounds: the frame checked is
+/// byte for byte the one of a run that started with that model. On the way
+/// the stage is neither hung nor closed once the third run is released,
+/// and no late multiclass matte is composited (the fall-back cleared the
+/// store). `fall_back`'s `drop_all` is defence in depth that this test
+/// cannot tell from its absence: the kind-mismatch drop and the smoothing's
+/// decay by capture time give the same frame without it.
 #[test]
 fn the_first_landscape_matte_after_three_unanswered_runs_equals_a_fresh_start() {
     const CHECK: u32 = 60;

@@ -22,15 +22,13 @@ use super::Segment;
 use super::yunet::{loaded_runtime, timed, verified_model};
 
 /// Which model the background effect's stage uses, for one Garim run.
-/// Starts where its maker says: the product's source makes it at
-/// `Landscape`, until the change that wires the multiclass model's provider
-/// starts it at `Multiclass` when that model is installed. It only ever
-/// goes from `Multiclass` to `Landscape`.
-/// The inference thread alone writes it; the matte thread's factory reads
-/// it. `Ordering::Relaxed` is enough and is used: every store happens
-/// inside a mailbox section and the factory reads only after the matte
-/// thread's `next` has taken that lock; the value moves one way, so a stale
-/// read across loops costs at most one more attempt.
+/// Starts where its maker says; the product's source makes it at
+/// `Landscape`. It only ever moves to `Landscape`.
+/// The inference thread alone writes it; a segmenter factory on the matte
+/// thread may read it. `Ordering::Relaxed` is enough and is used: every
+/// store happens inside a mailbox section and a factory reads only after
+/// the matte thread's `next` has taken that lock; the value moves one way,
+/// so a stale read across loops costs at most one more attempt.
 #[derive(Debug)]
 pub struct SegmenterChoice(AtomicU8);
 

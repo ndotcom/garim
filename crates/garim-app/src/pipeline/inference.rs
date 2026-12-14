@@ -468,7 +468,6 @@ impl SegmentStage {
         // them.
         link.store.clear();
         self.own.fill(0.0);
-        self.failures = Failures::default();
         (self.closed, self.wait_from) = (Closed::Open, None);
         (self.ran, self.fell_back) = (false, true);
     }

@@ -907,6 +907,12 @@ impl<S: Segment> Taken<'_, S> {
             .as_ref()
             .is_some_and(|held| held.kind() != kind)
         {
+            // The choice only moves to the landscape model, so a mismatch
+            // is always a held multiclass segmenter meeting a landscape
+            // input; a landscape build has the hold bound whether or not
+            // `InFlight::build` was set. A change that lets the choice move
+            // back must revisit `decide`.
+            debug_assert_eq!(kind, SegmenterKind::Landscape);
             *self.segmenter = None;
             *self.previous = None;
             self.buffers.forget();
