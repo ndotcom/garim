@@ -19,6 +19,10 @@
     reason = "this binary uses only the library path, the frame helpers and YuNet's bytes"
 )]
 mod common;
+// In a directory of this binary's own, so Cargo does not build it as a
+// test binary by itself; it shares this file's counting allocator.
+#[path = "matte_hook/multiclass.rs"]
+mod multiclass;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

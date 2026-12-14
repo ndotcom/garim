@@ -583,12 +583,14 @@ fn mask_cover(c: &mut Criterion) {
     group.finish();
 }
 
-/// The background effect's synthetic mattes (ADR-0028): soft-edged, flat
+/// The background effect's synthetic mattes (ADR-0028): soft-edged at the
+/// landscape model's size and at the multiclass model's (256 x 256), flat
 /// 128 (every pixel blended), empty and full.
-fn mattes() -> [(&'static str, garim_core::Matte); 4] {
-    use garim_render::hooks::{flat_matte, soft_edge_matte};
+fn mattes() -> [(&'static str, garim_core::Matte); 5] {
+    use garim_render::hooks::{flat_matte, soft_edge_matte, soft_edge_matte_square};
     [
         ("soft_edge", soft_edge_matte()),
+        ("soft_edge_square", soft_edge_matte_square()),
         ("half", flat_matte(128)),
         ("empty", flat_matte(0)),
         ("full", flat_matte(255)),

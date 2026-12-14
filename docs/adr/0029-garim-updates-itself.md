@@ -1298,6 +1298,41 @@ New rehearsal rows: how long macOS waits for Garim at a logout and at a
 shutdown before it kills it, and whether a process may block in its exit
 handler on the main thread for the length of a swap.
 
+### Amendment, 2026-12-14 (fourth): which start sweeps the update directory
+
+Entered by the coordinator as this ADR's owner, on a question from the
+UI lane's design of the sweep (slice G7); wording to be reviewed by the
+maintainer.
+
+R7 ("deleted by the next Garim that holds the lock and runs from
+`/Applications/Garim.app`, at its start") and the sentence "every start
+sweeps the directory" are narrowed: the sweep runs in a start that
+opens the window, and in the start with no window when that one is
+built; the start caused by a camera's use does NOT sweep. That start
+takes the lock and drops it on the next line and exists to end at once:
+a sweep on a thread would be cut off a moment later, and a sweep in line
+would hold that start up with the lock held. Garim's own start already
+keeps its check of itself out of that start for the same reason.
+Outside Garim the precedent is partial and Firefox's alone: one function
+(`nsAppRunner.cpp`, `ShouldNotProcessUpdates`) skips update processing
+in a background-task start when another instance runs, and on
+`--first-startup` leaves a stale update to the update service: kinds of
+start that leave update work to a later ordinary run; it is about
+applying an update, not about clean-up, and its first rule does not
+cover a start that holds the lock. No second, independent precedent is
+claimed; the other files read by the UI lane (Chromium's
+`setup_main.cc`, Sparkle's `SPUBasicUpdateDriver.m` and `SUHost.m`,
+Squirrel's `SQRLUpdater.m` and `SQRLInstaller.m`) show no clean-up kept
+out of a kind of start, and no wider search was run. Cost: left-overs
+wait for the next start that opens the window; the swap refuses to
+install over them.
+
+Required of later slices: the start with no window calls the same
+entry; no download or install begins before a start's sweep has ended;
+a download is stopped before a restart releases the lock. The sweep
+never lists or touches the update directory's siblings (another
+directory of Garim's, the CoreML cache of ADR-0028, lies beside it).
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)

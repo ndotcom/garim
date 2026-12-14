@@ -326,7 +326,24 @@ impl MaskBench {
 /// bottom), 255 inside, 0 outside, ramped over about a seventh of its
 /// radius. No outline of a person.
 pub fn soft_edge_matte() -> Matte {
-    let mut matte = flat_matte(0);
+    soft_edge(flat_matte(0))
+}
+
+/// [`soft_edge_matte`] at the multiclass model's size (256 x 256): the
+/// same ellipse, its centre and vertical radius scaled by 256 / 144, so it
+/// covers the same part of a frame. Unstamped.
+pub fn soft_edge_matte_square() -> Matte {
+    let Some(matte) = Matte::new(256, 256) else {
+        unreachable!("a fixed nonzero size");
+    };
+    soft_edge(matte)
+}
+
+/// The ellipse of [`soft_edge_matte`] drawn into `matte`, 256 wide, its
+/// vertical measures scaled by the matte's height over 144 (exactly 1 for
+/// the landscape size, so that matte is unchanged).
+fn soft_edge(mut matte: Matte) -> Matte {
+    let scale = matte.height() as f64 / 144.0;
     let rows = matte
         .alpha_mut()
         .as_chunks_mut::<256>()
@@ -336,7 +353,7 @@ pub fn soft_edge_matte() -> Matte {
     for (y, row) in rows {
         for (x, weight) in row.iter_mut().enumerate() {
             let dx = (x as f64 - 128.0) / 56.0;
-            let dy = (y as f64 - 84.0) / 72.0;
+            let dy = (y as f64 - 84.0 * scale) / (72.0 * scale);
             let inside = (1.0 - (dx * dx + dy * dy).sqrt()) * 7.0;
             *weight = (inside.clamp(0.0, 1.0) * 255.0).round() as u8;
         }

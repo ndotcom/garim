@@ -206,11 +206,12 @@ fn cover_allocates_nothing_after_construction() {
 }
 
 /// The background effect (ADR-0028), 흐림 and 이미지, with and without a
-/// picture, a soft-edged matte and none, under every state, with the
-/// freeze's keeping and with the hold's region blurs: nothing allocated.
+/// picture, a soft-edged matte of each model's size and none, under every
+/// state, with the freeze's keeping and with the hold's region blurs:
+/// nothing allocated.
 #[test]
 fn background_effect_allocates_nothing_per_frame() {
-    use garim_render::hooks::soft_edge_matte;
+    use garim_render::hooks::{soft_edge_matte, soft_edge_matte_square};
     let size = FrameSize::new(320, 180).unwrap();
     let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
     let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
@@ -221,6 +222,8 @@ fn background_effect_allocates_nothing_per_frame() {
     );
     let mut matte = soft_edge_matte();
     matte.commit(frame.stamp());
+    let mut square = soft_edge_matte_square();
+    square.commit(frame.stamp());
     let regions = [
         region_drawn(
             PixelRect {
@@ -259,7 +262,8 @@ fn background_effect_allocates_nothing_per_frame() {
         };
         for artwork in [artwork(), artwork_with_picture(size)] {
             let mut cover = FrameCover::new(size, settings, artwork).unwrap();
-            for (plan, matte) in plans.iter().flat_map(|p| [(p, Some(&matte)), (p, None)]) {
+            let mattes = [Some(&matte), Some(&square), None];
+            for (plan, matte) in plans.iter().flat_map(|p| mattes.map(|m| (p, m))) {
                 let counted = allocations_in(|| {
                     run_cover_with_matte(&mut cover, frame, plan, matte, out.frame_mut()).unwrap();
                 });
