@@ -706,9 +706,11 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
 # lines name (a name does not end in a full stop, so a sentence's own is not
 # taken); Dated, whether the line "// Adapted for Garim on 2026-11-30." is
 # there with only "// Changed on YYYY-MM-DD: ..." comment lines after it;
-# Installed, the lines that name the installed place licenses\LGPL... (or
-# licenses/LGPL..., not preceded by a letter or a slash, so neither the
-# repository's LICENSES/ nor an address such as gnu.org's /licenses/ counts).
+# Installed, the lines that name the installed place: licenses\ in any
+# letter case (Windows paths ignore case; an address has no backslash), or
+# licenses/ in small letters at the start of the line or after a space, a
+# backtick, a quote, ( or <, so neither the repository's LICENSES/ nor an
+# address such as gnu.org's /licenses/ counts.
 # A trailing CR (or space) on a line is ignored.
 function Get-AdaptationNotice([string[]]$Lines) {
     $paths = New-Object Collections.Generic.List[string]
@@ -717,7 +719,7 @@ function Get-AdaptationNotice([string[]]$Lines) {
     foreach ($raw in $Lines) {
         $line = $raw.TrimEnd()
         if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
-        if ($line -cmatch '(^|[^/A-Za-z])licenses[\\/]LGPL') { $installed.Add($line) }
+        if ($line -match 'licenses\\' -or $line -cmatch '(^|[\s`''"(<])licenses/') { $installed.Add($line) }
         if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { continue }
         foreach ($match in [regex]::Matches($line, 'platform/windows/LICENSES/[A-Za-z0-9._-]*[A-Za-z0-9_-]')) {
             $paths.Add($match.Value)
@@ -753,10 +755,13 @@ Test-Case 'the_adapted_files_name_the_lgpl_text_and_the_date' {
         'planted: another line after it'
     # The two addresses are joined so that this file does not hold them
     # (the_gating_tests_fetch_nothing_from_the_internet).
-    $places = @('// as licenses\LGPL-2.1-or-later.txt', '// or licenses/LGPL-2.1-or-later.txt',
-        ('// see <https:' + '//www.gnu.org/licenses/>.'), '// platform/windows/LICENSES/LGPL-2.1-or-later.txt',
-        ('// https:' + '//www.gnu.org/licenses/LGPL'))
-    Assert-Equal 2 @((Get-AdaptationNotice $places).Installed).Count 'planted: the installed place'
+    $counted = @('// as licenses\LGPL-2.1-or-later.txt', '// or licenses/LGPL-2.1-or-later.txt',
+        '// under Licenses\ beside the GPL text', '// installed as `licenses/LGPL-2.1-or-later.txt`')
+    $places = $counted + @(('// see <https:' + '//www.gnu.org/licenses/>.'),
+        '// platform/windows/LICENSES/LGPL-2.1-or-later.txt', ('// https:' + '//www.gnu.org/licenses/LGPL'))
+    $installed = @((Get-AdaptationNotice $places).Installed)
+    Assert-Equal 4 $installed.Count 'planted: lines naming the installed place'
+    Assert-Equal ($counted -join '|') ($installed -join '|') 'planted: the lines naming the installed place'
 }
 
 # The first difference between upstream's quoted notice $Quoted and the
@@ -813,6 +818,8 @@ Test-Case 'the_adapted_files_quote_upstreams_notice_unchanged' {
     $changed[4] = $changed[4].Replace('free software', 'fine software')
     Assert-True ((Get-QuotedNoticeDifference $changed $quoted) -like 'header line 5:*') 'planted: one changed word'
     Assert-True ((Get-QuotedNoticeDifference $intact[0..9] $quoted) -like '*ends before*') 'planted: truncated'
+    Assert-True ((Get-QuotedNoticeDifference (@($quoted[0]) + $intact) $quoted) -like '* 2 times') 'planted: twice'
+    Assert-True ((Get-QuotedNoticeDifference @('// none', '#include "a.h"') $quoted) -like '* 0 times') 'planted: missing'
 }
 
 # Each line of $Lines that begins with $Signature, as (Line, Marked): Marked
