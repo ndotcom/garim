@@ -29,6 +29,7 @@ pub(crate) mod chrome;
 pub(crate) mod controls;
 pub(crate) mod group;
 pub(crate) mod help_view;
+pub(crate) mod icons;
 pub mod main_view;
 pub mod pass;
 pub(crate) mod picker_view;
