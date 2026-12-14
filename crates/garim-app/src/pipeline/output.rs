@@ -3252,8 +3252,7 @@ mod tests {
         let mut rig = MatteRig::new(BackgroundEffect::Blur);
         let context = rig.context.clone();
         let mut output = records_output(&context, Arc::clone(&rig.offered));
-        let cover =
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+        let cover = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
         let pair = rig.pair(0, cover);
         rig.put(stamp_of(&pair), 200);
         output.send_pair(&context, &pair);
