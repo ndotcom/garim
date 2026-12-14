@@ -3,8 +3,10 @@
 //! same window under a top bar with a back button (`docs/ui-spec.md`
 //! section 7): a scrolling list of 영상에서 얼굴을 못 찾을 때, 가리는 범위,
 //! 언어, 자동 업데이트 (where the system offers the automatic update check)
-//! and the 가림 정보 row that opens About. The other rows of ui-spec 7
-//! come with later steps.
+//! and four information rows: three that open a screen of their own
+//! (가림을 만든 이유, 만든이, 버전) and 오픈소스 라이선스, text only, with the
+//! licence note and the copyright line under it. The other rows of
+//! ui-spec 7 come with later steps.
 //!
 //! Invariants:
 //! - 언어 applies at the next start (Signal, Firefox and OBS also ask for
@@ -53,6 +55,7 @@ use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{self, CameraItems};
 use crate::window::group::{self, Item, ItemLook, focus_ring};
 use crate::window::icons::{self, Icon};
+use crate::window::info_view;
 use crate::window::select::{Entry, select};
 
 const WRAP: TextWrapMode = TextWrapMode::Wrap;
@@ -102,7 +105,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     AUTO_UPDATE_ID,
     AUTO_UPDATES[0].label_id,
     AUTO_UPDATES[1].label_id,
-    ABOUT_ID,
+    STORY_ID,
 ];
 
 const CAMERA_ID: &str = "settings-camera";
@@ -124,7 +127,8 @@ const MARGIN_ID: &str = "settings-margin";
 const LANGUAGE_ID: &str = "settings-language";
 const LANGUAGE_NOTE_ID: &str = "settings-language-note";
 const AUTO_UPDATE_ID: &str = "settings-auto-update";
-const ABOUT_ID: &str = "settings-about";
+/// The 가림을 만든 이유 row's name and the title of the screen it opens.
+pub(crate) const STORY_ID: &str = "settings-story";
 
 /// The confirmation shown before 그대로 보여주기 is stored: its title, its
 /// sentence, the button that keeps the cover and the one that stores it.
@@ -318,8 +322,38 @@ pub(crate) struct SettingsOutput {
     pub(crate) chosen: Option<UserSettings>,
     /// 그대로 보여주기 was picked: the caller asks before storing it.
     pub(crate) ask_as_is: bool,
-    /// The 가림 정보 row was activated.
-    pub(crate) about_clicked: bool,
+    /// The information row activated in this pass, and whether the primary
+    /// pointer button did it (otherwise Enter, Space or an accessibility
+    /// action).
+    pub(crate) opened: Option<(InfoRow, bool)>,
+}
+
+/// One of Settings' three rows that open a screen of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InfoRow {
+    /// 가림을 만든 이유.
+    Story,
+    /// 만든이.
+    Maker,
+    /// 버전.
+    Version,
+}
+
+/// The rows in the list's order, each with the message that names it.
+const INFO_ROWS: [(InfoRow, &str); 3] = [
+    (InfoRow::Story, STORY_ID),
+    (InfoRow::Maker, info_view::AUTHOR_ID),
+    (InfoRow::Version, info_view::VERSION_ID),
+];
+
+/// The widget id of `row`, so the caller can find or focus it.
+pub(crate) fn info_row(row: InfoRow) -> Id {
+    let name = match row {
+        InfoRow::Story => "story",
+        InfoRow::Maker => "maker",
+        InfoRow::Version => "version",
+    };
+    Id::unique(("garim-settings-info", name))
 }
 
 /// The parts of the settings the list shows: the stored settings, the
@@ -361,8 +395,9 @@ pub(crate) fn settings_view(
 /// editable, the choice is kept and used once covering is on, and Settings
 /// disables no row; with no note while covering is on),
 /// 가리는 범위, 언어 and its note while it applies, 자동 업데이트 where the
-/// system offers it, 가림 정보; a [`divider`] after each group, its note
-/// included, and none before the first. The camera
+/// system offers it, the four information rows with the licence note and
+/// the copyright line; a [`divider`] after each group, its note included,
+/// and none before the first. The camera
 /// comes first because every other setting acts on its picture, as OBS's
 /// capture source lists its device first, Chromium's camera page its
 /// device list above the rest, and Signal's devices section its camera
@@ -426,9 +461,15 @@ fn list(
         }
     }
     out.chosen = (next != *user).then_some(next);
-    // 가림 정보 brings its own padding; the band is the space before it.
+    // The four rows are one group with no header: the band before them is
+    // their only separation, none stands between them or after them.
     between_groups(ui);
-    out.about_clicked = about_row(ui, strings);
+    for (row, id) in INFO_ROWS {
+        if let Some(by_pointer) = info_link_row(ui, row, &strings.label(id)) {
+            out.opened = Some((row, by_pointer));
+        }
+    }
+    licence_rows(ui, strings);
     out
 }
 
@@ -859,23 +900,28 @@ fn note(ui: &mut Ui, text: &str) {
     });
 }
 
-/// The version shown at the end of the 가림 정보 row: this build's own.
+/// The version shown at the end of the 버전 row: this build's own.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The 가림 정보 row, a link by the WAI-ARIA practices (it opens another
-/// screen, it changes no setting): focusable, a click, Enter or Space
-/// activates it, the focus ring shows while it has the focus. Its name on
-/// the left, the version (`.suffix`) and the chevron at its end; the
-/// version is also the link's description. Whether it was activated.
-fn about_row(ui: &mut Ui, strings: &Strings) -> bool {
+/// One opening row named `name`, a link by the WAI-ARIA practices (it
+/// opens another screen, it changes no setting): focusable, a click, Enter
+/// or Space activates it once per press ([`group::pressed`]), the focus
+/// ring shows while it has the focus, and the keyboard's focus brings it
+/// into view. Its name on the left, the chevron at its end; 버전 shows the
+/// version (`.suffix`) before the chevron and carries it as the link's
+/// description. `Some(by_pointer)` when it was activated in this pass,
+/// `by_pointer` true when the primary pointer button did it.
+fn info_link_row(ui: &mut Ui, row: InfoRow, name: &str) -> Option<bool> {
     let palette = tokens::palette(ui.ctx().theme());
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
-    let response = ui.interact(rect, Id::unique("garim-settings-about"), Sense::click());
-    let name = strings.label(ABOUT_ID);
-    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, &name));
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_description(VERSION));
+    let response = ui.interact(rect, info_row(row), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name));
+    let suffix = (row == InfoRow::Version).then_some(VERSION);
+    if let Some(version) = suffix {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description(version));
+    }
     let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
     if response.gained_focus() && !pointer {
         group::bring_into_view(ui, rect);
@@ -887,17 +933,60 @@ fn about_row(ui: &mut Ui, strings: &Strings) -> bool {
     let chevron_centre = pos2(rect.right() - space::X4 - CHEVRON / 2.0, rect.center().y);
     let colour = palette.fg_neutral.color32();
     icons::paint(painter, Icon::ChevronRight, chevron_centre, CHEVRON, colour);
-    let version = text(ui, VERSION, &tokens::T4_REGULAR, f32::INFINITY, CUT, true);
     let suffix_right = chevron_centre.x - CHEVRON / 2.0 - space::X1;
-    let suffix_left = suffix_right - version.size().x;
-    let centre_y = rect.center().y;
-    let version_at = pos2(suffix_left, centre_y - version.size().y / 2.0);
-    painter.galley(version_at, version, Color32::PLACEHOLDER);
-    let room = suffix_left - BODY_END - (rect.left() + space::X4);
-    let label = text(ui, &name, &tokens::T5_REGULAR, room, CUT, false);
-    let label_at = pos2(rect.left() + space::X4, centre_y - label.size().y / 2.0);
-    painter.galley(label_at, label, Color32::PLACEHOLDER);
-    response.clicked()
+    let name_end = paint_suffix(ui, rect, suffix_right, suffix);
+    paint_row_name(ui, rect, name, name_end);
+    group::pressed(ui, &response).then(|| response.clicked_by(egui::PointerButton::Primary))
+}
+
+/// Paints `suffix`, when given, in `.suffix`'s style, its right edge at
+/// `right` and centred on `rect`; where the row's name must end.
+fn paint_suffix(ui: &Ui, rect: Rect, right: f32, suffix: Option<&str>) -> f32 {
+    let Some(value) = suffix else {
+        return right - BODY_END;
+    };
+    let shown = text(ui, value, &tokens::T4_REGULAR, f32::INFINITY, CUT, true);
+    let left = right - shown.size().x;
+    let at = pos2(left, rect.center().y - shown.size().y / 2.0);
+    ui.painter().galley(at, shown, Color32::PLACEHOLDER);
+    left - BODY_END
+}
+
+/// Paints `name` at `rect`'s padding, centred on it, cut with an ellipsis
+/// before `end`.
+fn paint_row_name(ui: &Ui, rect: Rect, name: &str, end: f32) {
+    let left = rect.left() + space::X4;
+    let label = text(ui, name, &tokens::T5_REGULAR, end - left, CUT, false);
+    let at = pos2(left, rect.center().y - label.size().y / 2.0);
+    ui.painter().galley(at, label, Color32::PLACEHOLDER);
+}
+
+/// 오픈소스 라이선스, the list's last row: text only, opening nothing, so
+/// no chevron, no link role, no Tab stop and no pointer cursor; a label
+/// node named by the row's name with the licence's identifier as its
+/// value, which is painted at its end. Under it the licence note and the
+/// copyright line, as plain muted text drawn as the information screens
+/// draw theirs (not selectable).
+fn licence_rows(ui: &mut Ui, strings: &Strings) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
+    let name = strings.label(info_view::LICENCES_ID);
+    let id = Id::unique("garim-settings-licence");
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
+    // egui gives a label's text as its value; the row's name is its label
+    // and the identifier its value, as a screen reader reads a row.
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(name.as_str());
+        node.set_value(info_view::LICENCE);
+    });
+    let end = paint_suffix(ui, rect, rect.right() - space::X4, Some(info_view::LICENCE));
+    paint_row_name(ui, rect, &name, end);
+    for id in [info_view::LICENCES_NOTE_ID, info_view::COPYRIGHT_ID] {
+        info_view::padded(ui, info_view::ROW, |ui| {
+            info_view::text(ui, &strings.label(id), &tokens::T3_REGULAR, true);
+        });
+    }
 }
 
 /// The chevron's box: the bar's icon box.
@@ -907,8 +996,8 @@ const CHEVRON: f32 = 18.0;
 /// `t4-regular` in `fg-neutral`, 12 by 16 of padding, wrapped and never
 /// cut), 16 in from each side; a label node, with no close button. The
 /// node is a polite live region, as the main view's strip: the warning is
-/// announced when it appears, and again each time Settings or About opens
-/// while a bare face is sent.
+/// announced when it appears, and again each time Settings or one of its
+/// information screens opens while a bare face is sent.
 pub(crate) fn warning_strip(ui: &mut Ui, text: &str) {
     let palette = tokens::palette(ui.ctx().theme());
     let side = space::X4 as i8;

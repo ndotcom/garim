@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The body of the About screen (가림 정보), reached from Settings and
+//! The bodies of the three information screens Settings' list opens, each
 //! drawn in the same window under a top bar with a back button
-//! (`docs/ui-spec.md` section 7.1).
+//! (`docs/ui-spec.md` section 7.1): 가림을 만든 이유 ([`story`]), 만든이
+//! ([`maker`]) and 버전 ([`version`]); and the pieces they, Settings'
+//! licence row and Help share.
 //!
 //! Invariants:
 //! - While a bare face is sent or may be held by a reader, the state
-//!   table's warning for it is shown under the top bar here too, as on
-//!   Settings ([`super::settings_view::warning_strip`]), with no close
+//!   table's warning for it is shown under the top bar on each screen, as
+//!   on Settings ([`super::settings_view::warning_strip`]), with no close
 //!   button (ADR-0004).
-//! - On macOS and Windows the homepage and the e-mail rows are links: the
-//!   view returns the [`Address`] activated, and the caller hands it to
+//! - On macOS and Windows the GitHub, homepage and e-mail rows are links:
+//!   the view returns the [`Address`] activated, and the caller hands it to
 //!   the system's handler. On Linux they are plain text: no link may start
 //!   a child process there while ADR-0010's rule for child processes is
 //!   not met. egui's own `OpenUrl` is never emitted.
@@ -20,7 +22,7 @@
 //! - The update check's row (ADR-0026) is drawn only when the caller
 //!   gives it ([`ResultShown`]), which it does only when a key is compiled
 //!   in: the state of this run's last check, and whether its result node
-//!   is live (not for the result a visit to About began with). Its
+//!   is live (not for the result a visit to 버전 began with). Its
 //!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
 //!   view never asks for a check itself, and reports no press while a
 //!   check runs. Its sentence says who asks ([`UpdateNote`]), as plain
@@ -41,21 +43,24 @@ use crate::window::group::{bring_into_view, focus_ring, pressed};
 use crate::window::icons::{self, Icon};
 use crate::window::settings_view::{self, BODY_END, RING_INSET, warning_strip};
 
-/// The screen's title in the top bar.
-pub(crate) const TITLE_ID: &str = "about-title";
-
 /// The identifiers of `about.ftl`, for the tests that hold the files and
 /// the code to the same list.
 #[cfg(test)]
 pub(crate) const ABOUT_IDS: &[&str] = &[
-    TITLE_ID,
+    README_IDS[0],
+    README_IDS[1],
+    README_IDS[2],
     STORY_ID,
     STORY_IDS[0],
     STORY_IDS[1],
     STORY_IDS[2],
     AUTHOR_ID,
+    NAME_LABEL_ID,
     AUTHOR_NAME_ID,
+    NICKNAME_LABEL_ID,
+    NICKNAME_ID,
     AUTHOR_LINE_ID,
+    GITHUB_ID,
     HOMEPAGE_ID,
     EMAIL_ID,
     VERSION_ID,
@@ -82,7 +87,7 @@ const UPDATE_LATEST_ID: &str = "about-update-latest";
 const UPDATE_FAILED_ID: &str = "about-update-failed";
 const UPDATE_RELEASES_ID: &str = "about-update-releases";
 
-/// What the user asked for on About in one pass.
+/// What the user asked for on 만든이 or 버전 in one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AboutAction {
     /// An address row was activated: hand this address to the system.
@@ -123,13 +128,13 @@ pub(crate) struct ResultShown {
     /// How many checks have ended in this run.
     pub(crate) finished: u64,
     /// Whether the result line's node is live: false for the result the
-    /// visit to About began with, true for any other.
+    /// visit to 버전 began with, true for any other.
     pub(crate) live: bool,
     /// What the sentence under the button says about who asks.
     pub(crate) note: UpdateNote,
 }
 
-/// What About says about who asks for a check (ADR-0029): information, no
+/// What 버전 says about who asks for a check (ADR-0029): information, no
 /// reason, no warning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateNote {
@@ -150,93 +155,127 @@ pub(crate) enum UpdateNote {
 /// [`Address::Releases`], the newest release under this same section.
 pub(crate) const RELEASES_SHOWN: &str = "github.com/ndotcom/garim/releases";
 
+/// The README's story, one message per paragraph.
+const README_IDS: [&str; 3] = ["about-readme-1", "about-readme-2", "about-readme-3"];
 const STORY_ID: &str = "about-story";
 const STORY_IDS: [&str; 3] = ["about-story-1", "about-story-2", "about-story-3"];
-const AUTHOR_ID: &str = "about-author";
+const NAME_LABEL_ID: &str = "about-name-label";
 const AUTHOR_NAME_ID: &str = "about-author-name";
+const NICKNAME_LABEL_ID: &str = "about-nickname-label";
+const NICKNAME_ID: &str = "about-nickname";
 const AUTHOR_LINE_ID: &str = "about-author-line";
+const GITHUB_ID: &str = "about-github";
 const HOMEPAGE_ID: &str = "about-homepage";
 const EMAIL_ID: &str = "about-email";
-const VERSION_ID: &str = "about-version";
 
-/// The homepage and the e-mail address as shown, without their schemes;
-/// [`Address::text`] is what is opened.
+/// The names of Settings' rows 만든이 and 버전, each also the title of the
+/// screen it opens (one message serves both, so they cannot differ), and
+/// of its fourth row, the licence's. The first row's is
+/// [`settings_view::STORY_ID`].
+pub(crate) const AUTHOR_ID: &str = "about-author";
+pub(crate) const VERSION_ID: &str = "about-version";
+pub(crate) const LICENCES_ID: &str = "about-licences";
+
+/// The homepage, the e-mail address and the GitHub page as shown, without
+/// their schemes; [`Address::text`] is what is opened.
 pub(crate) const HOMEPAGE: &str = "netwalk.me";
 pub(crate) const EMAIL: &str = "sh@netwalk.me";
+pub(crate) const GITHUB: &str = "github.com/ndotcom";
 
 /// This build's own version.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const LICENCES_ID: &str = "about-licences";
-const LICENCES_NOTE_ID: &str = "about-licences-note";
-const COPYRIGHT_ID: &str = "about-copyright";
+pub(crate) const LICENCES_NOTE_ID: &str = "about-licences-note";
+pub(crate) const COPYRIGHT_ID: &str = "about-copyright";
 
 /// Garim's licence as the manifest declares it, so the row cannot drift
 /// from what the crate is published under.
-const LICENCE: &str = env!("CARGO_PKG_LICENSE");
+pub(crate) const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 
-/// Draws the About body into `ui` as laid out on `system`: `warning`,
-/// when given, as a strip at the top that stays put, then the scrolling
-/// text, with the update check's row when `update` is given (see
-/// [`ResultShown`]). Returns what was asked in this pass: the address whose row
-/// was activated (never on Linux, where the addresses are plain text), or
-/// a press of 지금 확인 (never while the look is `Checking`). Never fails.
-pub(crate) fn about_view(
-    ui: &mut Ui,
-    strings: &Strings,
-    system: System,
-    warning: Option<&str>,
-    update: Option<&ResultShown>,
-) -> Option<AboutAction> {
+/// `warning`, when given, as a strip at the top that stays put, then
+/// `body` in a scroll area of its own named by `salt`; what `body`
+/// returned.
+fn screen<R>(ui: &mut Ui, salt: &str, warning: Option<&str>, body: impl FnOnce(&mut Ui) -> R) -> R {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
     egui::ScrollArea::vertical()
-        .id_salt("garim-about")
+        .id_salt(salt)
         .auto_shrink([false; 2])
         // `scroll_to_*` only (the wheel is unchanged), as on Settings: an
         // animated area stores even an unanimated request as a target and
         // lands it a pass later, so a row reached by Tab would stay below
         // the window, its focus ring unseen, for one more pass.
         .animated(false)
-        .show(ui, |ui| body(ui, strings, system, update))
+        .show(ui, |ui| {
+            // The rows carry their own padding, as the CSS's do.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            body(ui)
+        })
         .inner
 }
 
-/// Top to bottom: 가림을 만든 이야기 and its three paragraphs, 만든이 with
-/// the name and its sentence, 홈페이지, 이메일, 버전 (with the update
-/// check's row when `update` is given), 오픈소스 라이선스.
-fn body(
+/// One paragraph of a story, `t5-regular`, padded as a row.
+fn paragraph(ui: &mut Ui, strings: &Strings, id: &str) {
+    padded(ui, ROW, |ui| {
+        text(ui, &strings.label(id), &tokens::T5_REGULAR, false)
+    });
+}
+
+/// Draws 가림을 만든 이유 into `ui`: `warning`, when given, as a strip at
+/// the top that stays put, then the README's three paragraphs and, under
+/// the heading 가림을 만든 이야기, the maker's note in its three. Asks for
+/// nothing. Never fails.
+pub(crate) fn story(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
+    screen(ui, "garim-info-story", warning, |ui| {
+        for id in README_IDS {
+            paragraph(ui, strings, id);
+        }
+        header(ui, &strings.label(STORY_ID));
+        for id in STORY_IDS {
+            paragraph(ui, strings, id);
+        }
+    });
+}
+
+/// Draws 만든이 into `ui` as laid out on `system`: `warning`, when given,
+/// as a strip at the top that stays put, then the rows 이름 and 닉네임 (a
+/// name at the left, the value at the right), the sentence about the
+/// maker's work, and the GitHub, homepage and e-mail rows. Returns the
+/// address whose row was activated in this pass (never on Linux, where the
+/// addresses are plain text). Never fails.
+pub(crate) fn maker(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
-    update: Option<&ResultShown>,
+    warning: Option<&str>,
 ) -> Option<AboutAction> {
-    // The rows carry their own padding, as the CSS's do.
-    ui.spacing_mut().item_spacing.y = 0.0;
-    header(ui, &strings.label(STORY_ID));
-    for id in STORY_IDS {
+    screen(ui, "garim-info-maker", warning, |ui| {
+        for (label, value) in [
+            (NAME_LABEL_ID, AUTHOR_NAME_ID),
+            (NICKNAME_LABEL_ID, NICKNAME_ID),
+        ] {
+            row(ui, &strings.label(label), |ui| {
+                plain(ui, &strings.label(value))
+            });
+        }
         padded(ui, ROW, |ui| {
-            text(ui, &strings.label(id), &tokens::T5_REGULAR, false)
+            text(
+                ui,
+                &strings.label(AUTHOR_LINE_ID),
+                &tokens::T3_REGULAR,
+                true,
+            )
         });
-    }
-    header(ui, &strings.label(AUTHOR_ID));
-    padded(ui, ROW, |ui| {
-        text(
-            ui,
-            &strings.label(AUTHOR_NAME_ID),
-            &tokens::T5_REGULAR,
-            false,
-        );
-        ui.add_space(DETAIL_GAP);
-        text(
-            ui,
-            &strings.label(AUTHOR_LINE_ID),
-            &tokens::T3_REGULAR,
-            true,
-        );
-    });
+        address_rows(ui, strings, system)
+    })
+}
+
+/// The GitHub, homepage and e-mail rows: links on macOS and Windows, plain
+/// text on Linux. The address activated, if any.
+fn address_rows(ui: &mut Ui, strings: &Strings, system: System) -> Option<AboutAction> {
     let rows = [
+        (Address::Github, GITHUB_ID, GITHUB),
         (Address::Homepage, HOMEPAGE_ID, HOMEPAGE),
         (Address::Email, EMAIL_ID, EMAIL),
     ];
@@ -249,31 +288,29 @@ fn body(
             asked = Some(AboutAction::Open(address));
         }
     }
-    match update {
-        None => row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION)),
-        Some(update) => asked = update_rows(ui, strings, system, update).or(asked),
-    }
-    licences_row(ui, strings);
     asked
 }
 
-/// 오픈소스 라이선스: the licence's SPDX id on one line and, under it, the
-/// sentence naming it, as the update row's sentence is drawn, and the
-/// copyright line under that, as a block of its own. Plain text on every
-/// system: it opens and reads nothing, so it asks for nothing.
-fn licences_row(ui: &mut Ui, strings: &Strings) {
-    row(ui, &strings.label(LICENCES_ID), |ui| plain(ui, LICENCE));
-    padded(ui, ROW, |ui| {
-        text(
-            ui,
-            &strings.label(LICENCES_NOTE_ID),
-            &tokens::T3_REGULAR,
-            true,
-        );
-    });
-    padded(ui, ROW, |ui| {
-        text(ui, &strings.label(COPYRIGHT_ID), &tokens::T3_REGULAR, true);
-    });
+/// Draws 버전 into `ui` as laid out on `system`: `warning`, when given, as
+/// a strip at the top that stays put, then the plain row 버전 with this
+/// build's version, or, when `update` is given (see [`ResultShown`]), the
+/// update check's rows in its place. Returns what was asked in this pass: a
+/// press of 지금 확인 (never while the look is `Checking`) or the releases
+/// page (never on Linux). Never fails.
+pub(crate) fn version(
+    ui: &mut Ui,
+    strings: &Strings,
+    system: System,
+    warning: Option<&str>,
+    update: Option<&ResultShown>,
+) -> Option<AboutAction> {
+    screen(ui, "garim-info-version", warning, |ui| match update {
+        None => {
+            row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION));
+            None
+        }
+        Some(update) => update_rows(ui, strings, system, update),
+    })
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also
@@ -393,7 +430,7 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
 /// result after another press or another check, removes one node and adds
 /// another. A node's live setting never changes during its life: when
 /// `shown.live` it is polite, so screen readers announce it while the
-/// focus stays on the button; otherwise (the result the visit to About
+/// focus stays on the button; otherwise (the result the visit to 버전
 /// began with) it carries no live property at all, as macOS announces a
 /// node added with a label unless it is live-off, and announces a change
 /// of a node's live setting too. A node without a live property takes its
@@ -439,8 +476,6 @@ pub(crate) const HEADER: Margin = Margin {
     top: space::X4 as i8,
     bottom: space::X2 as i8,
 };
-/// `.body`'s gap between a row's name and its line.
-const DETAIL_GAP: f32 = 2.0;
 
 /// `add` inside `margin`, as wide as the list.
 pub(crate) fn padded(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui)) {
@@ -502,7 +537,7 @@ fn plain(ui: &mut Ui, value: &str) {
     text(ui, value, &tokens::T4_REGULAR, true);
 }
 
-/// An address row as a link, built as Settings' 가림 정보 row: one
+/// An address row as a link, built as Settings' opening rows: one
 /// interactive rect the list's width and [`size::ROW_MIN`] tall, its node a
 /// `Link` named `name` and described by `value`, the address shown. The
 /// name on the left, cut with an ellipsis when short of room; the address

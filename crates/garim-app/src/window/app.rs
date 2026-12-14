@@ -49,7 +49,7 @@
 //!   read and the camera group's items built once, at the top, and the
 //!   items drawn are the ones a click is mapped over. No camera's id, name
 //!   or label is logged.
-//! - Settings and About replace the main view in the same window
+//! - Settings and its sub-screens replace the main view in the same window
 //!   ([`Screen`]); only [`App::set_screen`] changes the screen. While one
 //!   of them is shown, the window asks the keeper for no loop, as a
 //!   hidden window does: its first drawn pass ends the demand
@@ -64,7 +64,7 @@
 //!   and nothing is chosen under a dialog (the refused Quit's or the
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
-//!   from three places (About's rows in [`App::draw_sub`], the permission
+//!   from three places (the rows of 만든이 and 버전 in [`App::draw_sub`], the permission
 //!   panel's 카메라 설정 열기 in [`App::draw`], the Garim Camera step's 시스템 설정 열기
 //!   in [`App::draw_setup`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
@@ -136,21 +136,23 @@ use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, Restart,
     RestartFacts, SetupStep, window_view,
 };
-use crate::window::about_view::{
-    self, AboutAction, ResultShown, UpdateLook, UpdateNote, about_view,
-};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{self, ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
+use crate::window::info_view::{self, AboutAction, ResultShown, UpdateLook, UpdateNote};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::picker_view::{self, BackgroundThumbs};
 use crate::window::select;
 use crate::window::settings_view::{
-    self, CameraSection, SettingsOutput, StartLanguage, settings_view,
+    self, CameraSection, InfoRow, SettingsOutput, StartLanguage, settings_view,
 };
 use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
+
+/// The product's name as the main screen's bar shows it
+/// (`chrome::APP_NAME_ID`).
+const APP_NAME_ID: &str = "window-app-name";
 
 /// How often a shown window asks for a pass when nothing else wakes it:
 /// about one camera frame at 30 fps, well inside the keeper's lease.
@@ -330,7 +332,7 @@ pub struct Parts {
     /// gate's handle ([`DriverSetupSeam::of`]), taken before the source
     /// moves into the keeper, or [`DriverSetupSeam::not_applicable`].
     pub driver: DriverSetupSeam,
-    /// The update check as About reads and asks it (ADR-0026): the
+    /// The update check as 버전 reads and asks it (ADR-0026): the
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
@@ -353,8 +355,13 @@ pub enum StartScreen {
     /// The background picker, as the main screen's link opens it: its
     /// Back returns to the main screen.
     Picker,
-    /// About, as Settings' list opens it: its Back returns to Settings.
-    About,
+    /// 가림을 만든 이유, as Settings' list opens it: its Back returns to
+    /// Settings.
+    Story,
+    /// 만든이, as Settings' list opens it: its Back returns to Settings.
+    Maker,
+    /// 버전, as Settings' list opens it: its Back returns to Settings.
+    Version,
     /// Help, as the title bar's Help button opens it.
     Help,
     /// Settings, as the title bar's Settings button opens it, scrolled to
@@ -547,16 +554,16 @@ impl RestartSeam {
     }
 }
 
-/// The update check as About reads and asks it (ADR-0026). A seam, as
+/// The update check as 버전 reads and asks it (ADR-0026). A seam, as
 /// [`CameraAccess`] is, so the window's tests script the check. Every call
 /// returns at once. The window asks for a check from two places only:
-/// where a press of About's 지금 확인 is handled, and the schedule's logic
+/// where a press of 버전's 지금 확인 is handled, and the schedule's logic
 /// pass (`App::pass_schedule`, ADR-0029); nothing else (a drawn pass, the
 /// focus, the wake, the start) asks.
 pub struct UpdateSeam {
     /// The check's state now and how many checks have ended in this run
     /// (only a final answer counts; `Checking` does not), read together in
-    /// one call: a short lock and a clone, once per drawn pass of About.
+    /// one call: a short lock and a clone, once per drawn pass of 버전.
     pub(crate) snapshot: Box<dyn Fn() -> (UpdateState, u64)>,
     /// Asks for one check with the trigger given and the user's setting
     /// 자동 업데이트 as it stands, and says what became of the ask.
@@ -572,7 +579,7 @@ pub struct UpdateSeam {
 impl UpdateSeam {
     /// No update check: for examples and tests, and what a key that does
     /// not decode gives. Always [`UpdateState::Unavailable`] with no check
-    /// ended, so About draws no row; an ask answers
+    /// ended, so 버전 draws no update row; an ask answers
     /// [`Asked::Unavailable`], the verdict is pending, and a wake does
     /// nothing. Never fails.
     pub fn unavailable() -> UpdateSeam {
@@ -685,7 +692,7 @@ impl LookKind {
     }
 }
 
-/// What names the result About shows: its kind, the presses of 지금 확인
+/// What names the result 버전 shows: its kind, the presses of 지금 확인
 /// handled and the checks that have ended. Within one visit both counts
 /// only rise, so once the key has moved off the key the visit began with
 /// it never returns to it.
@@ -788,7 +795,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
-            // The check's state is read on every drawn pass of About and
+            // The check's state is read on every drawn pass of 버전 and
             // every logic pass: its wake only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
             app.opened_again = opened_again;
@@ -1064,8 +1071,12 @@ enum Screen {
     Main,
     /// Settings, reached from the main screen's Settings button.
     Settings,
-    /// About, reached from Settings.
-    About,
+    /// 가림을 만든 이유, reached from Settings.
+    Story,
+    /// 만든이, reached from Settings.
+    Maker,
+    /// 버전, reached from Settings.
+    Version,
     /// Help, reached from the main screen's Help button and the tray.
     Help,
     /// The background picker: the preview and the pictures, reached from
@@ -1080,7 +1091,16 @@ impl Screen {
         match self {
             Screen::Main | Screen::Picker => None,
             Screen::Settings | Screen::Help => Some(Screen::Main),
-            Screen::About => Some(Screen::Settings),
+            Screen::Story | Screen::Maker | Screen::Version => Some(Screen::Settings),
+        }
+    }
+
+    /// The screen Settings' information `row` opens.
+    fn of(row: InfoRow) -> Screen {
+        match row {
+            InfoRow::Story => Screen::Story,
+            InfoRow::Maker => Screen::Maker,
+            InfoRow::Version => Screen::Version,
         }
     }
 
@@ -1508,11 +1528,11 @@ struct App {
     layout: SettingsLayout,
     /// [`Parts::updates`]; unavailable until [`run`] gives the parts'.
     updates: UpdateSeam,
-    /// The key of the result the visit to About began with (read in the
-    /// visit's first drawn pass of About); `None` while About is not being
+    /// The key of the result the visit to 버전 began with (read in the
+    /// visit's first drawn pass of 버전); `None` while 버전 is not being
     /// visited. A result with this key is not announced; any other is.
-    /// Cleared when About is left and when the window is hidden; a dialog
-    /// over About does not clear it, as About stays drawn under it.
+    /// Cleared when 버전 is left and when the window is hidden; a dialog
+    /// over 버전 does not clear it, as 버전 stays drawn under it.
     update_at_entry: Option<ResultKey>,
     /// How many presses of 지금 확인 the window has handled. The result
     /// line's node carries it, so the same result after another press is a
@@ -1803,13 +1823,13 @@ impl App {
     /// screen marks the window's demand to be ended on the next drawn pass.
     /// Leaving Settings closes its confirmation as "keep the cover"; leaving
     /// the main screen forgets a remembered "open System Settings"; leaving
-    /// About ends its visit for the update check's result.
+    /// 버전 ends its visit for the update check's result.
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
         if self.screen.main_like() && !next.main_like() {
             self.left_main = true;
             self.open_after_request = None;
         }
-        if self.screen == Screen::About && next != Screen::About {
+        if self.screen == Screen::Version && next != Screen::Version {
             self.update_at_entry = None;
         }
         if next != Screen::Settings {
@@ -1838,7 +1858,8 @@ impl App {
     /// nothing for the main screen (a change to it would give up the focus
     /// and clear the focus wishes), the title bar's button for Settings and
     /// Help, the main screen's link for the picker, and Settings' list
-    /// after Settings for About, so each Back goes where the user's would.
+    /// after Settings for an information screen, so each Back goes where
+    /// the user's would.
     fn open_on(&mut self, ctx: &egui::Context, start: StartScreen) {
         match start {
             StartScreen::Main => {}
@@ -1854,9 +1875,14 @@ impl App {
                 self.set_screen(ctx, Screen::Settings);
                 self.list_wish = Some(ListWish::Reveal { passes: 0 });
             }
-            StartScreen::About => {
+            StartScreen::Story | StartScreen::Maker | StartScreen::Version => {
+                let row = match start {
+                    StartScreen::Story => InfoRow::Story,
+                    StartScreen::Maker => InfoRow::Maker,
+                    _ => InfoRow::Version,
+                };
                 self.set_screen(ctx, Screen::Settings);
-                self.set_screen(ctx, Screen::About);
+                self.set_screen(ctx, Screen::of(row));
             }
         }
     }
@@ -2701,7 +2727,14 @@ impl App {
                     self.driver_shown = false;
                     self.draw_main(ui, now, reported);
                 }
-                (Screen::Settings | Screen::About | Screen::Help, _) => {
+                (
+                    Screen::Settings
+                    | Screen::Story
+                    | Screen::Maker
+                    | Screen::Version
+                    | Screen::Help,
+                    _,
+                ) => {
                     self.draw_sub(ui, now.0);
                 }
             }
@@ -2917,7 +2950,7 @@ impl App {
         }
     }
 
-    /// A drawn pass of Settings, About or Help at `now`, which towards the keeper
+    /// A drawn pass of Settings, an information screen or Help at `now`, which towards the keeper
     /// is a hidden window's: the first such pass after the main screen
     /// ends the window's demand, and every pass paints from the facts with
     /// no picture. The tray is told those facts with the window asking for
@@ -2927,10 +2960,11 @@ impl App {
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
     ///
-    /// What the user did in the list, and what was asked on About, is taken
-    /// only when no dialog was open as the pass began (as in `draw`, the
-    /// app's own state decides: egui blocks the layer under a modal only
-    /// from the pass after the one that first shows it). About's action is
+    /// What the user did in the list, and what was asked on 만든이 or 버전,
+    /// is taken only when no dialog was open as the pass began (as in
+    /// `draw`, the app's own state decides: egui blocks the layer under a
+    /// modal only from the pass after the one that first shows it). That
+    /// screen's action is
     /// taken before the bar's Back ([`App::take_about`]); the list's after
     /// the dialogs ran, so a confirmation asked for here is first shown in
     /// the next pass.
@@ -3048,7 +3082,7 @@ impl App {
         }
     }
 
-    /// Takes what was asked on About: an address goes to the opener; a
+    /// Takes what was asked on 만든이 or 버전: an address goes to the opener; a
     /// press of 지금 확인 is counted and asks for one check. Taken before
     /// the bar's Back in the same pass, so a press in the pass that goes
     /// back is not lost.
@@ -3064,15 +3098,15 @@ impl App {
         }
     }
 
-    /// The update row for this pass of About, from one read of the seam's
+    /// The update row for this pass of 버전, from one read of the seam's
     /// snapshot: the look of this run's last check, whatever visit it came
-    /// in, and whether its result node is live. `None` (no row) off About
+    /// in, and whether its result node is live. `None` (no row) off 버전
     /// and while the state is [`UpdateState::Unavailable`], which never
     /// changes once the handle is built.
     /// The first pass of a visit keeps the key of what it shows; a result
     /// with that key is not announced, any other is.
     fn update_look(&mut self) -> Option<ResultShown> {
-        if self.screen != Screen::About {
+        if self.screen != Screen::Version {
             return None;
         }
         let (state, finished) = (self.updates.snapshot)();
@@ -3099,7 +3133,7 @@ impl App {
         })
     }
 
-    /// What About says about who asks: only a press where the automatic
+    /// What 버전 says about who asks: only a press where the automatic
     /// check is not in effect; Garim itself while the check at start has
     /// passed or not yet finished; and that this copy does not check by
     /// itself when that check said no (a development build's says no).
@@ -3120,8 +3154,8 @@ impl App {
 
     /// Applies what the user did in the Settings list at `now`: a choice as
     /// the controls' choices are applied, 그대로 보여주기 as a question
-    /// (shown from the next pass, which is asked for now), the 가림 정보 row
-    /// as a move to About, a camera picked in the group as the choice of
+    /// (shown from the next pass, which is asked for now), an information
+    /// row as a move to its screen, a camera picked in the group as the choice of
     /// `items` (the items drawn in this pass) at its index. A choice asks
     /// for another pass.
     fn take_settings(
@@ -3149,8 +3183,8 @@ impl App {
             });
             ctx.request_repaint();
         }
-        if list.about_clicked {
-            self.set_screen(ctx, Screen::About);
+        if let Some((row, _)) = list.opened {
+            self.set_screen(ctx, Screen::of(row));
         }
     }
 
@@ -3162,7 +3196,7 @@ impl App {
 
     /// Whether the window asks for a loop: exactly when it shows the main
     /// screen with no setup step and is shown, which is when its passes
-    /// renew the keeper's lease. Settings, About, Help, a setup step and a
+    /// renew the keeper's lease. Settings and its screens, Help, a setup step and a
     /// launch under way ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
         self.screen.main_like()
@@ -3766,17 +3800,18 @@ fn take_command_w(ui: &Ui) -> bool {
     })
 }
 
-/// Paints Settings or About for one pass from `facts` alone: the frame,
-/// the sub-screen's top bar with `screen`'s title, the resize zones, and
-/// the body on the layer's background, with the bare-face warning when
-/// the facts' row is one of the three that say a bare face is sent or
-/// shown (the sentence the main view's strip has for that row); Settings
-/// shows `user`, with the language group's note decided against `language`, its
-/// language select acting only while `enabled` (no dialog open); About
-/// shows the update check's row when `update` (its look, the presses
-/// handled, the checks ended and whether its node is live) is given.
-/// Returns what the user did in the bar, in the Settings list (nothing on
-/// About), and what was asked on About (nothing on Settings).
+/// Paints Settings, an information screen or Help for one pass from
+/// `facts` alone: the frame, the sub-screen's top bar with `screen`'s
+/// title, the resize zones, and the body on the layer's background, with
+/// the bare-face warning when the facts' row is one of the three that say
+/// a bare face is sent or shown (the sentence the main view's strip has
+/// for that row); Settings shows `user`, with the language group's note
+/// decided against `language`, its language select acting only while
+/// `enabled` (no dialog open); 버전 shows the update check's row when
+/// `update` (its look, the presses handled, the checks ended and whether
+/// its node is live) is given. Returns what the user did in the bar, in
+/// the Settings list (nothing elsewhere), and what was asked on 만든이 or
+/// 버전 (nothing elsewhere).
 /// Settings shows the camera group first when `camera` is given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
@@ -3791,10 +3826,16 @@ fn paint_sub(
     update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
+    // Each information screen's title is the name of the row that opens
+    // it: one message serves both.
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
         Screen::Help => help_view::TITLE_ID,
-        Screen::About | Screen::Main | Screen::Picker => about_view::TITLE_ID,
+        Screen::Story => settings_view::STORY_ID,
+        Screen::Maker => info_view::AUTHOR_ID,
+        Screen::Version => info_view::VERSION_ID,
+        // Never passed; the product's name, as the main screen's bar shows.
+        Screen::Main | Screen::Picker => APP_NAME_ID,
     };
     let title = strings.label(title_id);
     let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
@@ -3821,9 +3862,17 @@ fn paint_sub(
                     let list = settings_view(ui, strings, shown, language, warning, enabled);
                     (list, None)
                 }
-                Screen::About => (
+                Screen::Story => {
+                    info_view::story(ui, strings, warning.as_deref());
+                    (SettingsOutput::default(), None)
+                }
+                Screen::Maker => (
                     SettingsOutput::default(),
-                    about_view(ui, strings, system, warning.as_deref(), update),
+                    info_view::maker(ui, strings, system, warning.as_deref()),
+                ),
+                Screen::Version => (
+                    SettingsOutput::default(),
+                    info_view::version(ui, strings, system, warning.as_deref(), update),
                 ),
                 // Help returns nothing: it opens no address and asks nothing.
                 Screen::Help => {

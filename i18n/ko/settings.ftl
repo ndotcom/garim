@@ -44,4 +44,6 @@ settings-language-note = 다음에 가림을 열 때 바뀌어요.
 settings-auto-update = 자동 업데이트
 settings-auto-update-on = 켜기
 settings-auto-update-off = 끄기
-settings-about = 가림 정보
+# The first of the list's last four rows, and the title of the screen it
+# opens; the other three are named in about.ftl.
+settings-story = 가림을 만든 이유
