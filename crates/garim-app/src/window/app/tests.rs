@@ -7333,9 +7333,17 @@ fn painted(tree: &Tree, text: &str) -> Vec<(Rect, bool)> {
 /// names press on the address from the left.
 #[test]
 fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
+    use crate::window::icons::{self, Icon};
     let width = tokens::size::WINDOW_WIDTH;
-    for system in LINKING {
+    let cases = LINKING
+        .into_iter()
+        .flat_map(|system| [(system, egui::Theme::Light), (system, egui::Theme::Dark)]);
+    for (system, theme) in cases {
         let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        ctx.set_theme(theme);
+        let colour = tokens::palette(theme).fg_neutral.color32();
+        // Opaque, as the icon's round ends need.
+        assert_eq!(colour.a(), 255, "{theme:?}");
         for (id, shown, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
             wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
@@ -7349,20 +7357,12 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
             // The glyph's box lies between the address and the row's end.
             let glyph =
                 Rect::from_x_y_ranges(address.right()..=width - tokens::space::X4, row.y_range());
-            assert!(glyph.width() >= 12.0, "{system:?}: no room for the glyph");
-            let strokes = tree
-                .shapes
-                .iter()
-                .map(|clipped| &clipped.shape)
-                .filter(|shape| {
-                    matches!(
-                        shape,
-                        egui::Shape::Path(_) | egui::Shape::LineSegment { .. }
-                    )
-                })
-                .filter(|shape| glyph.contains_rect(shape.visual_bounding_rect()))
-                .count();
-            assert_eq!(strokes, 3, "{system:?}: the glyph's strokes");
+            assert!(glyph.width() >= 18.0, "{system:?}: no room for the glyph");
+            let centre = egui::pos2(row.right() - tokens::space::X4 - 9.0, row.center().y);
+            assert!(
+                icons::is_painted(&tree, Icon::ExternalLink, centre, 18.0, colour),
+                "{system:?} {theme:?}: the glyph"
+            );
             for (rect, _) in painted(&tree, &name) {
                 assert!(
                     rect.right() <= address.left(),

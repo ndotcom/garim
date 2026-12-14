@@ -59,7 +59,7 @@ use crate::settings::{ALL_MASK_SHAPES, OFFERED_STYLES, Swatch, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::window::group::{Item, ItemLook, focus_ring, group, group_enabled, item_id, pressed};
-use crate::window::settings_view::chevron;
+use crate::window::icons::{self, Icon};
 
 /// `.seg button`'s `min-height`; no token holds it.
 const SEGMENT_HEIGHT: f32 = 34.0;
@@ -439,7 +439,7 @@ pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Resp
     }
     let colour = palette.fg_neutral.color32();
     let centre = pos2(rect.right() - CHEVRON_BOX / 2.0, rect.center().y);
-    chevron(painter, centre, Stroke::new(1.5, colour));
+    icons::paint(painter, Icon::ChevronRight, centre, CHEVRON_BOX, colour);
     let room = (rect.width() - CHEVRON_BOX - space::X1).max(0.0);
     let galley = one_row(painter, text, &tokens::T4_MEDIUM, colour, room);
     let right = rect.right() - CHEVRON_BOX - space::X1;

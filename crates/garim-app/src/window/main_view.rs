@@ -48,6 +48,7 @@ use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{Action, Picture, STRIP_CLOSE_ID, StateView, Tone, strip_can_close};
 use crate::window::group::{focus_ring, pressed};
+use crate::window::icons::{self, Icon};
 use crate::window::pass::PassOutput;
 
 /// What the user did in the preview block on this pass.
@@ -434,8 +435,8 @@ fn solid_button(
 }
 
 /// `.iconbtn` at the strip's right end: a focusable button named by
-/// [`STRIP_CLOSE_ID`], its cross painted as two segments as egui paints its
-/// own window close button (`egui/src/containers/window.rs`).
+/// [`STRIP_CLOSE_ID`], its cross Lucide's `x` in an 18-pt box, white on the
+/// picture band in both themes.
 fn close_button(ui: &Ui, strip: Rect, strings: &Strings, palette: &Palette) -> bool {
     let side = size::BUTTON_SMALL;
     let centre = pos2(strip.right() - space::X2 - side / 2.0, strip.center().y);
@@ -450,14 +451,8 @@ fn close_button(ui: &Ui, strip: Rect, strings: &Strings, palette: &Palette) -> b
         let ring = Stroke::new(2.0, palette.stroke_focus_ring.color32());
         painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
     }
-    let arm = 6.0;
-    let stroke = Stroke::new(1.5, palette.palette_static_white.color32());
-    for (from, to) in [
-        (vec2(-arm, -arm), vec2(arm, arm)),
-        (vec2(arm, -arm), vec2(-arm, arm)),
-    ] {
-        painter.line_segment([centre + from, centre + to], stroke);
-    }
+    let white = palette.palette_static_white.color32();
+    icons::paint(painter, Icon::Close, centre, 18.0, white);
     response.clicked()
 }
 
@@ -1245,13 +1240,14 @@ mod tests {
             let colours = text_colours(&tree, &sentence, &case);
             assert!(!colours.is_empty(), "{case}");
             assert!(colours.iter().all(|c| *c == white), "{case}: {colours:?}");
-            let mut cross = Vec::new();
-            each_shape(&tree, &mut |shape| {
-                if let Shape::LineSegment { stroke, .. } = shape {
-                    cross.push(stroke.color);
-                }
-            });
-            assert_eq!(cross, [white, white], "{case}");
+            // Opaque, as the icon's round ends need.
+            assert_eq!(white.a(), 255, "{case}");
+            let close = tree.named(&strings.label(STRIP_CLOSE_ID)).expect("a cross");
+            let centre = bounds(close).center();
+            assert!(
+                icons::is_painted(&tree, Icon::Close, centre, 18.0, white),
+                "{case}"
+            );
         }
     }
 

@@ -7,8 +7,10 @@
 //!   text gives an outline or an error, never a panic. It is closed: what
 //!   lies outside the subset Lucide's files use is an error, not a guess,
 //!   so a file drawn to other conventions is not painted wrongly.
-//! - Its work is bounded: a file flattens to at most [`MAX_POINTS`] points,
-//!   counted before they are made.
+//! - Its work is bounded: a file flattens to at most [`MAX_POINTS`] points.
+//!   An arc's and a circle's points are counted before they are made; a
+//!   cubic's are counted as epaint gives them, and none past the bound is
+//!   kept.
 //! - An icon whose file does not parse paints nothing; the caller's button
 //!   keeps everything else.
 
@@ -79,24 +81,32 @@ impl Icon {
 /// lines do not draw. `colour` must be opaque: the circles lie over the
 /// line and would darken a translucent one where they overlap. Empty when
 /// the icon's file is outside the subset (logged once).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the window's call sites follow in the same pull request"
-    )
-)]
 pub(crate) fn shapes(icon: Icon, centre: Pos2, side: f32, colour: Color32) -> Vec<Shape> {
     shapes_of(outline(icon), centre, side, colour)
 }
 
 /// Paints [`shapes`].
-#[expect(
-    dead_code,
-    reason = "the window's call sites follow in the same pull request"
-)]
 pub(crate) fn paint(painter: &Painter, icon: Icon, centre: Pos2, side: f32, colour: Color32) {
     painter.extend(shapes(icon, centre, side, colour));
+}
+
+/// Whether a pass painted exactly [`shapes`]`(icon, centre, side, colour)`,
+/// one after another, among its shapes: what the call sites' tests check.
+#[cfg(test)]
+pub(crate) fn is_painted(
+    tree: &crate::window::test_support::Tree,
+    icon: Icon,
+    centre: Pos2,
+    side: f32,
+    colour: Color32,
+) -> bool {
+    let wanted = shapes(icon, centre, side, colour);
+    let mut painted = Vec::new();
+    crate::window::test_support::each_shape(tree, &mut |shape| painted.push(shape.clone()));
+    !wanted.is_empty()
+        && painted
+            .windows(wanted.len())
+            .any(|run| run == wanted.as_slice())
 }
 
 /// [`shapes`] of an outline, or nothing when there is none.
@@ -225,7 +235,7 @@ const ROOT_IGNORED: [&str; 3] = ["xmlns", "width", "height"];
 /// subset: a root `<svg>` with Lucide's attributes and children
 /// `<path d>` and `<circle cx cy r>` only.
 fn parse(svg: &str) -> Result<Outline, ParseError> {
-    let mut text = Cursor { rest: svg };
+    let mut text = Cursor::new(svg);
     if !text.eat("<svg") {
         return Err(ParseError::Root);
     }
@@ -310,7 +320,7 @@ fn attributes<'a>(text: &mut Cursor<'a>, end: &str) -> Option<Vec<(&'a str, &'a 
 
 /// A number that is the whole of an attribute's value.
 fn lone_number(value: &str) -> Result<f64, ParseError> {
-    let mut text = Cursor { rest: value };
+    let mut text = Cursor::new(value);
     let number = text.number()?;
     text.skip_space();
     if text.rest.is_empty() {
@@ -322,12 +332,16 @@ fn lone_number(value: &str) -> Result<f64, ParseError> {
 
 /// Reads a path's `d` into `outline`.
 fn path_data(data: &str, outline: &mut Builder) -> Result<(), ParseError> {
-    let mut text = Cursor { rest: data };
+    let mut text = Cursor::new(data);
     let mut pen = Pen::default();
     let mut command: Option<char> = None;
     loop {
-        text.skip_separators();
-        let Some(next) = text.rest.chars().next() else {
+        let comma = text.skip_separators();
+        let next = text.rest.chars().next();
+        if comma && !next.is_some_and(starts_number) {
+            return Err(ParseError::Number);
+        }
+        let Some(next) = next else {
             break;
         };
         if next.is_ascii_alphabetic() {
@@ -336,7 +350,7 @@ fn path_data(data: &str, outline: &mut Builder) -> Result<(), ParseError> {
                 return Err(ParseError::Command(next));
             }
             command = Some(next);
-        } else if !text.number_follows() || command.is_none() {
+        } else if !starts_number(next) || command.is_none() {
             return Err(match command {
                 Some(_) => ParseError::Number,
                 None => ParseError::Command(next),
@@ -349,13 +363,27 @@ fn path_data(data: &str, outline: &mut Builder) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Whether a number can start with `c`.
+fn starts_number(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '.' | '-' | '+')
+}
+
 /// A position in text being read; it only ever moves forward, by slicing
 /// at boundaries it has found, so no read can panic.
 struct Cursor<'a> {
     rest: &'a str,
+    /// A number or an arc flag was the last thing read, so one comma may
+    /// follow it (SVG's `comma-wsp` lies only between numbers).
+    after_number: bool,
 }
 
-impl Cursor<'_> {
+impl<'a> Cursor<'a> {
+    fn new(rest: &'a str) -> Self {
+        Cursor {
+            rest,
+            after_number: false,
+        }
+    }
     /// Steps over `prefix` if the text starts with it.
     fn eat(&mut self, prefix: &str) -> bool {
         match self.rest.strip_prefix(prefix) {
@@ -374,15 +402,14 @@ impl Cursor<'_> {
         self.rest.len() < before
     }
 
-    /// Steps over whitespace and commas, which separate path numbers.
-    fn skip_separators(&mut self) {
-        self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r', ',']);
-    }
-
-    fn number_follows(&mut self) -> bool {
-        self.skip_separators();
-        self.rest
-            .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+    /// Steps over whitespace and, right after a number, at most one comma
+    /// with whitespace around it; whether it stepped over a comma, after
+    /// which another number must follow.
+    fn skip_separators(&mut self) -> bool {
+        self.skip_space();
+        let comma = std::mem::take(&mut self.after_number) && self.eat(",");
+        self.skip_space();
+        comma
     }
 
     /// SVG's number without an exponent: a sign, digits, a point, digits,
@@ -413,6 +440,7 @@ impl Cursor<'_> {
             return Err(ParseError::Number);
         }
         self.rest = rest;
+        self.after_number = true;
         Ok(value)
     }
 
@@ -429,6 +457,7 @@ impl Cursor<'_> {
             _ => return Err(ParseError::Arc),
         };
         self.rest = self.rest.get(1..).unwrap_or_default();
+        self.after_number = true;
         Ok(flag)
     }
 }
@@ -495,10 +524,12 @@ impl Builder {
 /// within [`MAX_POINTS`] before anything is made.
 fn segments(sweep: f64, radius: f64) -> Result<usize, ParseError> {
     let step = 2.0 * (1.0 - TOLERANCE / radius).acos();
-    let count = (sweep.abs() / step).ceil().max(1.0);
+    let count = (sweep.abs() / step).ceil();
+    // Checked before `max`, which would turn a NaN into 1.
     if !count.is_finite() {
         return Err(ParseError::Arc);
     }
+    let count = count.max(1.0);
     if count > MAX_POINTS as f64 {
         return Err(ParseError::TooLong);
     }
@@ -632,6 +663,13 @@ impl Pen {
         let (rx, ry) = (arc.radii.0.abs(), arc.radii.1.abs());
         if rx == 0.0 || ry == 0.0 || rx.max(ry) < TOLERANCE {
             return self.line_to(arc.to, outline);
+        }
+        // End points a rounding apart are the same point: the sweep between
+        // them can come out as a whole turn, which SVG would not draw.
+        let chord = (arc.to.0 - self.at.0).hypot(arc.to.1 - self.at.1);
+        if chord < 1e-9 * rx.max(ry) {
+            self.at = arc.to;
+            return Ok(());
         }
         let ellipse = Ellipse::through(self.at, arc, rx, ry).ok_or(ParseError::Arc)?;
         let steps = segments(ellipse.sweep, ellipse.rx.max(ellipse.ry))?;
@@ -827,6 +865,14 @@ mod tests {
         let gear = outline_of(Icon::Settings);
         let teeth = &gear.strokes[0].points;
         assert!(near(teeth[0], teeth[teeth.len() - 1], 0.01));
+        for icon in Icon::ALL {
+            for stroke in outline_of(icon).strokes {
+                assert!(
+                    stroke.points.windows(2).all(|pair| pair[0] != pair[1]),
+                    "{icon:?} repeats a point"
+                );
+            }
+        }
     }
 
     #[test]
@@ -859,6 +905,15 @@ mod tests {
         assert_eq!(arrow.strokes[0].joins, [1]);
         assert_eq!(arrow.strokes[1].points, [pos2(19.0, 12.0), pos2(5.0, 12.0)]);
         let link = outline_of(Icon::ExternalLink);
+        assert_eq!(
+            link.strokes[0].points,
+            [pos2(15.0, 3.0), pos2(21.0, 3.0), pos2(21.0, 9.0)]
+        );
+        assert_eq!(link.strokes[1].points, [pos2(10.0, 14.0), pos2(21.0, 3.0)]);
+        assert_eq!(
+            outline_of(Icon::Help).strokes[2].points,
+            [pos2(12.0, 17.0), pos2(12.01, 17.0)]
+        );
         let joins: Vec<usize> = link.strokes.iter().map(|s| s.joins.len()).collect();
         assert_eq!(joins, [1, 0, 6]);
         let arcs = link
@@ -868,6 +923,58 @@ mod tests {
             .filter(|piece| piece.len() > 2)
             .count();
         assert_eq!(arcs, 3);
+        the_letters_no_bundled_file_uses_end_where_they_should();
+    }
+
+    fn the_letters_no_bundled_file_uses_end_where_they_should() {
+        // From (1, 1): `L2 2` ends at (2, 2); `l1 0` at (3, 2); `C4 3 5 3
+        // 6 2` at (6, 2); `c1 0 1 1 2 1` at (6 + 2, 2 + 1) = (8, 3); `V5` at
+        // (8, 5); `v1` at (8, 6); `H9` at (9, 6); `h1` at (10, 6).
+        let outline = path("M1 1L2 2l1 0C4 3 5 3 6 2c1 0 1 1 2 1V5v1H9h1").unwrap();
+        let [stroke] = outline.strokes.as_slice() else {
+            panic!("one stroke expected")
+        };
+        let ends: Vec<Pos2> = stroke.joins.iter().map(|j| stroke.points[*j]).collect();
+        assert_eq!(
+            ends,
+            [
+                pos2(2.0, 2.0),
+                pos2(3.0, 2.0),
+                pos2(6.0, 2.0),
+                pos2(8.0, 3.0),
+                pos2(8.0, 5.0),
+                pos2(8.0, 6.0),
+                pos2(9.0, 6.0),
+            ]
+        );
+        assert_eq!(stroke.points[0], pos2(1.0, 1.0));
+        assert_eq!(stroke.points[stroke.points.len() - 1], pos2(10.0, 6.0));
+        assert!(stroke.points.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    /// The least distance from `point` to the axis-aligned ellipse about
+    /// `centre` with radii `rx` and `ry`, by 20,000 samples: on the radii
+    /// here they lie under 0.001 apart, which adds under 1e-5 to a
+    /// distance near 0.02.
+    fn distance_to_ellipse(point: Pos2, centre: Pos2, rx: f32, ry: f32) -> f32 {
+        (0..20_000)
+            .map(|step| {
+                let angle = std::f32::consts::TAU * step as f32 / 20_000.0;
+                centre + egui::vec2(rx * angle.cos(), ry * angle.sin())
+            })
+            .map(|on| on.distance(point))
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Every chord of `piece` has its midpoint within [`ARC_BOUND`] of the
+    /// true curve: the vertices lie on it by construction, the chords'
+    /// middles are where a flattening strays.
+    fn chords_hug(piece: &[Pos2], centre: Pos2, rx: f32, ry: f32) {
+        for pair in piece.windows(2) {
+            let middle = pair[0].lerp(pair[1], 0.5);
+            let off = distance_to_ellipse(middle, centre, rx, ry);
+            assert!(off <= ARC_BOUND, "{middle:?} lies {off} off");
+        }
     }
 
     #[test]
@@ -900,6 +1007,7 @@ mod tests {
         assert!(near(arc[arc.len() - 1], pos2(15.0, 9.5), 1e-4));
         assert!(distance(pos2(12.0, 7.0), arc) <= ARC_BOUND);
         assert!(arc.iter().all(|p| p.y <= 9.52), "{arc:?}");
+        chords_hug(arc, pos2(12.0, 9.5), 3.0, 2.5);
         // `c0 2-2 2-3 3.5` from (15, 9.5): control points (15, 11.5) and
         // (13, 11.5), end (12, 13). B(1/2) = (P0 + 3P1 + 3P2 + P3) / 8 =
         // (13.875, 11.4375); B(1/4) = (27P0 + 27P1 + 9P2 + P3) / 64 =
@@ -918,6 +1026,7 @@ mod tests {
         assert_eq!(arc[0], pos2(18.0, 19.0));
         assert!(near(arc[arc.len() - 1], pos2(16.0, 21.0), 1e-4));
         assert!(distance(pos2(17.414, 20.414), arc) <= ARC_BOUND);
+        chords_hug(arc, pos2(16.0, 19.0), 2.0, 2.0);
         // The gear's first arc, radius 2.34 from (9.671, 4.136) to
         // (14.330, 4.136): its centre lies sqrt(2.34² − 2.3295²) = 0.2214
         // below the chord's middle, at (12.0005, 4.3574); its top is
@@ -926,6 +1035,9 @@ mod tests {
         let teeth = pieces(&gear.strokes[0]);
         assert_eq!(teeth.len(), 12);
         assert!(distance(pos2(12.0, 2.017), teeth[0]) <= ARC_BOUND);
+        // sqrt(2.34² − 2.3295²) = 0.2214266, so the centre is (12.0005,
+        // 4.3574266).
+        chords_hug(teeth[0], pos2(12.0005, 4.357_426_6), 2.34, 2.34);
         for tooth in teeth {
             let centre = circumcentre(tooth[0], tooth[tooth.len() / 2], tooth[tooth.len() - 1]);
             for point in tooth {
@@ -950,6 +1062,7 @@ mod tests {
             );
         }
         assert!(distance(pos2(2.0, 0.0), arc) <= ARC_BOUND);
+        chords_hug(arc, pos2(1.0, 0.0), 1.0, 1.0);
         assert!(distance(pos2(0.707, 0.293), arc) > 0.5);
     }
 
@@ -990,7 +1103,13 @@ mod tests {
 
     fn elements_commands_and_numbers_outside_the_subset_are_refused() {
         use ParseError::*;
-        let refused: [(&str, ParseError); 11] = [
+        let refused: [(&str, ParseError); 15] = [
+            // A comma separates numbers only: not before the first,
+            // doubled or trailing, and not in a lone number.
+            ("<path d=\"M,1,2\" />", Number),
+            ("<path d=\"M1,,2\" />", Number),
+            ("<path d=\"M1 2,\" />", Number),
+            ("<circle cx=\",12\" cy=\"12\" r=\"3\" />", Number),
             ("<path d=\"M1 1L2 2Z\" />", Command('Z')),
             ("<path d=\"M1 1Q2 2 3 3\" />", Command('Q')),
             ("<path d=\"M1 1S2 2 3 3\" />", Command('S')),
@@ -1029,11 +1148,20 @@ mod tests {
             [vec![pos2(0.0, 0.0), pos2(3.0, 0.0)]]
         );
         assert!(points("M1 1a2 2 0 0 1 0 0").is_empty());
+        // End points 1e-10 apart: with the large-arc flag, rounding makes
+        // the sweep a whole turn; it is treated as identical end points.
+        assert!(points("M1 1a2 2 0 1 1 0.0000000001 0").is_empty());
         assert_eq!(
             points("M0 0a0.000000001 0.000000001 0 0 1 900 900"),
             [vec![pos2(0.0, 0.0), pos2(900.0, 900.0)]]
         );
         assert!(points("M1 2").is_empty());
+    }
+
+    #[test]
+    fn a_segment_count_that_is_not_a_number_is_an_error() {
+        assert_eq!(segments(f64::NAN, 1.0), Err(ParseError::Arc));
+        assert_eq!(segments(1.0, f64::NAN), Err(ParseError::Arc));
     }
 
     #[test]
