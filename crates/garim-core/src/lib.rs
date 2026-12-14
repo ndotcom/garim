@@ -43,7 +43,6 @@ pub use pose::{
 };
 pub use signal::{
     Covering, FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput,
-    WholeFrameFill,
 };
 pub use track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
 

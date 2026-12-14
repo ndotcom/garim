@@ -23,6 +23,12 @@ pub const COLOUR: Bgr = Bgr {
 };
 pub const COLOUR_PIXEL: [u8; 4] = [0x21, 0x43, 0x65, 0xFF];
 
+/// The whole-frame solid cover and the freeze's fall-back: pure black,
+/// opaque, whatever the mask colour (ADR-0004, amendment of 2026-12-14).
+/// Written out here, not taken from the renderer, so a wrong value there
+/// is not copied into the expectation.
+pub const WHOLE_FRAME_BLACK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+
 /// Bytes of stride padding past every row of the test buffers.
 const PADDING: usize = 12;
 /// What the test buffers hold in their padding before a cover writes it.
@@ -50,7 +56,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
     }
 }
 
-/// `settings(style)` with the frame kept for 마지막 화면에서 멈추기.
+/// `settings(style)` with the frame kept for 마지막 장면에서 멈추기.
 pub fn keeping(style: CoverStyle) -> RenderSettings {
     RenderSettings {
         keep_covered: true,
@@ -319,15 +325,13 @@ pub fn mean(buffer: &FrameBuffer, area: PixelRect) -> [u8; 4] {
 
 /// The whole-frame and per-face policies, every face-lost setting and
 /// covering switched off included.
-pub fn every_policy() -> [PolicyOutput; 9] {
+pub fn every_policy() -> [PolicyOutput; 8] {
     use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
-    use garim_core::WholeFrameFill::{Image, Solid};
     [
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         PolicyOutput::FaceNotFound(StrongBlur),
-        PolicyOutput::FaceNotFound(WholeFrameCover(Solid)),
-        PolicyOutput::FaceNotFound(WholeFrameCover(Image)),
+        PolicyOutput::FaceNotFound(WholeFrameCover),
         PolicyOutput::FaceNotFound(ShowAsIs),
         PolicyOutput::FaceNotFound(Freeze),
         PolicyOutput::NoPerson,

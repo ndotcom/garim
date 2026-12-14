@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 마지막 화면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
+//! 마지막 장면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
 //! last frame it drew `Covered` with every face detected, sends it again
 //! while it is at most `FREEZE_BOUND` old by capture time, and otherwise
 //! draws the solid cover and says so (`CoverInput::drew_solid_instead`).
@@ -10,7 +10,6 @@ use garim_core::test_support::{fake_plan, fixed_generation, run_cover_reporting}
 use garim_core::{
     CaptureGeneration, CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks,
     FaceLostSetting, FrameBuffer, LandmarkPoint, PixelRect, PolicyOutput, StageError, TrackId,
-    WholeFrameFill,
 };
 use garim_render::FrameCover;
 
@@ -97,10 +96,10 @@ fn assert_frozen(got: (FrameBuffer, bool), kept: &FrameBuffer) {
     assert_eq!(bytes(&got.0), bytes(kept));
 }
 
-/// Every pixel is the cover colour and the flag is set.
+/// Every pixel is the whole-frame cover's black and the flag is set.
 fn assert_solid(got: (FrameBuffer, bool)) {
     assert!(got.1, "the solid cover was not reported");
-    assert_all(&got.0, whole(&got.0), COLOUR_PIXEL);
+    assert_all(&got.0, whole(&got.0), WHOLE_FRAME_BLACK);
 }
 
 /// A camera picture other than `pattern`, so a frame drawn from it differs.
@@ -126,7 +125,7 @@ fn a_frozen_picture_is_the_last_covered_one_byte_for_byte() {
 }
 
 /// With a kept frame the flag is clear and the output is that frame;
-/// without one the flag is set and every pixel is the cover colour.
+/// without one the flag is set and every pixel is the whole-frame black.
 #[test]
 fn with_no_kept_frame_the_solid_fill_is_drawn_and_reported() {
     let camera = pattern(size(40, 30));
@@ -149,10 +148,7 @@ fn the_kept_frame_is_written_only_from_covered_output_with_every_face_detected()
         (PolicyOutput::FaceNotFound(ShowAsIs), vec![]),
         (PolicyOutput::NoPerson, vec![]),
         (PolicyOutput::FaceNotFound(StrongBlur), vec![]),
-        (
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            vec![],
-        ),
+        (PolicyOutput::FaceNotFound(WholeFrameCover), vec![]),
         (PolicyOutput::Neutral, vec![detected(FACE)]),
     ];
     for (i, (policy, regions)) in not_kept.iter().enumerate() {

@@ -2,8 +2,8 @@
 //! Golden images: the renderer's plain fill and one per style under
 //! `Covered`, 마스크 and 이모지 also
 //! turned by a usable eye line, `Holding` for the mosaic and the emoji, the
-//! strong blur, the whole-frame cover (solid, and with a picture) and the
-//! freeze, at 160x90 on the generated
+//! strong blur, the whole-frame cover, the background picture alone and
+//! the freeze, at 160x90 on the generated
 //! pattern with the synthetic artwork of `common.rs`
 //! (`tests/fixtures/SOURCES.md`). Stored as binary PAM (`P7`, RGB_ALPHA)
 //! under `tests/snapshots/`, so standard image tools open them.
@@ -15,7 +15,7 @@
 use garim_core::test_support::fake_plan;
 use garim_core::{
     CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, LandmarkPoint,
-    PolicyOutput, TrackId, WholeFrameFill,
+    PolicyOutput, TrackId,
 };
 
 use crate::common::*;
@@ -190,7 +190,7 @@ fn golden_strong_blur() {
 
 #[test]
 fn golden_whole_frame_cover() {
-    let fill = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let fill = FaceLostSetting::WholeFrameCover;
     golden(
         "whole_frame_cover",
         CoverStyle::Mosaic,
@@ -200,9 +200,11 @@ fn golden_whole_frame_cover() {
 
 /// A synthetic 240x100 picture (gradients, a diagonal and a grid) fitted to
 /// 160x90: scaled by 0.9, its sides cropped, so the area average with cut
-/// edge pixels is drawn.
+/// edge pixels is drawn. Drawn alone by the background effect 이미지 under
+/// `NoPerson` with no matte and no region (ADR-0028, item 4); the file
+/// keeps its name `whole_frame_image`.
 #[test]
-fn golden_whole_frame_image() {
+fn golden_background_picture_alone() {
     let picture = cover_picture(240, 100, |x, y| {
         let line = x % 20 == 0 || y % 20 == 0 || x == 2 * y;
         if line {
@@ -213,18 +215,16 @@ fn golden_whole_frame_image() {
     });
     let camera = pattern(size(160, 90));
     let artwork = artwork_with_picture(&picture, camera.size());
-    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), artwork);
-    let fill = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    let out = draw(
-        &mut cover,
-        &camera,
-        PolicyOutput::FaceNotFound(fill),
-        &FACES,
-    );
+    let effect = garim_render::RenderSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        ..settings(CoverStyle::Mask)
+    };
+    let mut cover = cover_with(camera.size(), effect, artwork);
+    let out = draw(&mut cover, &camera, PolicyOutput::NoPerson, &[]);
     assert_golden("whole_frame_image", &out);
 }
 
-/// 마지막 화면에서 멈추기: 모자이크 drawn over `FACES`, both detected, then
+/// 마지막 장면에서 멈추기: 모자이크 drawn over `FACES`, both detected, then
 /// the freeze drawn 1 s later on a uniform camera picture: the golden is
 /// the kept frame.
 #[test]

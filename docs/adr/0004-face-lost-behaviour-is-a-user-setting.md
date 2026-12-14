@@ -51,7 +51,7 @@ Behaviour by situation:
 | --- | --- |
 | Face found | Mask (or the chosen cover) on every detected face |
 | Face briefly lost (turn, hand, partial exit) | Hold the mask at the predicted position and enlarge it for a grace period |
-| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (solid frame or a chosen image), or show as is |
+| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (a solid black frame; until 2026-12-14 a solid colour or a chosen image: the amendment of that day), or show as is |
 | Nobody in the picture | Pass the scene through (with the background effect) |
 | Start-up, device or resolution change, pipeline error | Neutral frame until the first processed frame; an error never falls through to the raw frame. A loop that is only late holds its last sent frame up to a bound, then sends the neutral frame (amendment of 2026-12-03) |
 
@@ -126,6 +126,8 @@ neutral frame (amendment of 2026-12-03).
 - 2026-11-29: the whole-frame cover may show an image the user chose
   instead of a solid colour (`docs/ui-spec.md` section 7). It replaces the
   whole frame like the solid one, so the decision above is unchanged.
+  (Withdrawn on 2026-12-14: the whole-frame cover is a solid black frame
+  and takes no picture; the amendment of that day.)
 - 2026-11-30, a face lost among several past the grace period: while another
   face is detected or held, only its remembered region stays covered, under
   every setting and with no time limit, until a face is detected there or the
@@ -513,3 +515,76 @@ Three of them stop the analysis while the effect is off (OBS itself leaves that 
 **Remembering.** Read at source by the UI lane on 2026-12-13: remembered across starts: OBS (a filter's `enabled`, saved and restored), webcamoid (each effect's `enabled`), Zoom (its support article KB0060352: "Zoom will remember your preference"), Teams (its support text: the background persists "until you change it again"); not remembered: Linux-Fake-Background-Webcam (nothing changed while running is saved), and OBS's virtual camera at launch is a per-run flag. A warning that the picture is unfiltered was found in none. All are programs whose effect is an extra; none exists for the cover. Garim does not remember it for now, which is the maintainer's to change after using it; the warning in the window and the tray is Garim's own rule either way.
 
 **In the code from this amendment on, and what is not.** The policy, the drawing and the output's two looks exist; nothing in the product sets the switch off until the window's control is built (a test reads the sources for it). Until the window has a row of its own, a `NotCovering` frame reads in the window and the tray as a bare face shown does (whose present words speak of a face not found: they are not reached, since nothing sets the switch), and nothing keeps the switch across a restart of the loop; both come with the control.
+
+## Amendment, 2026-12-14: the whole-frame cover is black
+
+**What was asked.** Looking at Settings, the maintainer renamed the option
+"cover the whole frame" to 영상을 끄기 with the line "얼굴을 찾을 수 없으면
+화면 통째로 검은색으로 바꿔요" (2026-12-14). Told that the cover was then
+the chosen mask colour (white by default; under 모자이크 and 이모지 the
+colour row is not even shown, so a user could not see which colour would be
+sent) or one of the bundled pictures, and offered "change the behaviour:
+always black, the sub-choice removed" or "wording only", they answered:
+"검은색으로". Asked which black, the mask's swatch 블랙 being a dark grey
+(26282b): "순수검정".
+
+**What is decided.** The whole-frame solid cover is pure black, opaque
+(00 00 00), whatever the mask's colour. The frame that "the last covered
+frame held still" sends when it has no frame it may hold, or after its 60
+seconds, is that same cover (this record's "the solid whole-frame cover",
+reported as such), so it is black too, and the status stays true. The
+neutral frame is another thing and stays mid-grey; the drivers' own
+"not running" frames are grey as well, so a black frame is not confused
+with them, and a later "not running" picture should not be black either.
+The mask colour still colours the mask, the corner fallback of 모자이크 and
+the background effect's backdrop when its picture cannot be drawn
+(ADR-0028).
+
+**Against an earlier reason.** The UI specification records why the option
+had a picture choice: "a plain solid frame reads as a fault". The
+maintainer chose against that reason: the option's new name says what the
+frame is. A black frame is an ordinary thing for a camera to send: this
+record already notes that a muted track gives black frames.
+
+**In three changes.** This one: the renderer draws the two fills black
+(the option's old name and its 단색 / 이미지 rows are still in the window
+for a moment; no string promised the mask colour). Next: the window's
+option gets its new name and line, the 이미지 choice and its rows go, a
+stored choice of it is ignored and dropped at the next save, and the
+status says 검은 화면; the rule files' sentence "a whole-frame cover (a
+solid frame, or a picture …)" is narrowed to the solid black frame with
+that change, when it becomes true. Last: the picture fill is deleted from
+the policy's types.
+
+**The window, with the second change (2026-12-14).** The option is 영상을
+끄기 with the maintainer's line; its rows 가릴 화면 (단색 / 이미지) are gone,
+and a stored choice of that fill is not read and is removed from the file
+by name at the next save the user's own change causes (never at a start:
+the precedents the UI lane read at source: VS Code, Firefox, OBS and KDE's
+kconf_update retire a key by name with code written for it; Zed rewrites a
+user's file only on the user's act). The status says 검은 화면. The rule
+files say "a solid black frame" from this change on. Still in the code
+until the third change: the policy's picture fill (`WholeFrameFill::Image`),
+which nothing in the application can ask for any more, with the status row
+and string that belong to it.
+
+**The descriptions under the options (2026-12-14).** Each of the four
+options has one, in the maintainer's own words. The one of "the last
+covered frame held still" is their sentence alone ("그냥 내가 준것만 써"):
+it does NOT state this record's "stated limit" (a face or part of one the
+held frame did not cover stays visible; at most a minute, then the black
+frame), and does not say that under the mask style the option usually ends
+in the black frame. They were told both and kept the sentence. The limit
+remains a fact of the design, stated here and in `privacy-invariants.md`;
+no rule required the option's text to carry it. Do not put it back into
+that line without their word.
+
+**The third change (2026-12-14).** The policy's picture fill is deleted:
+`FaceLostSetting::WholeFrameCover` carries nothing any more, the renderer's
+whole-frame cover has one arm, and the status row and string for a picture
+cover are gone. The whole-frame cover is the solid black frame by
+construction. The bundled picture is still drawn by one path, the
+background effect 이미지 (ADR-0028); tests that looked at the picture
+through the cover now look through that effect with no matte, and the
+golden image of the fitted picture matched without being regenerated.
+

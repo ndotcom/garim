@@ -123,7 +123,7 @@ $InstalledRuntimeDlls = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dl
 $RequiredAssetLicences = @(
     'assets/fonts/pretendard/OFL.txt', 'assets/covers/emoji/LICENSE',
     'assets/covers/emoji/LICENSE-2.0.txt', 'assets/covers/health-mask/LICENSE',
-    'assets/covers/health-mask/LICENSE-2.0.txt'
+    'assets/covers/health-mask/LICENSE-2.0.txt', 'assets/icons/LICENSE'
 )
 
 $Utf8NoBom = New-Object Text.UTF8Encoding($false)

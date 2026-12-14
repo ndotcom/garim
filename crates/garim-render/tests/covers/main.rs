@@ -9,6 +9,7 @@
 
 mod artwork;
 mod background;
+mod black_cover;
 mod common;
 mod failure_modes;
 mod fills;

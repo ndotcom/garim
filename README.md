@@ -21,7 +21,7 @@ Knowing there are probably others dealing with the same problem, I decided to ma
 ## What it does today
 
 - Finds the faces in the camera picture and covers each of them, in one of three styles: a health mask (the eyes stay visible), a mosaic, or an emoji. Every detected face is covered; there is no "only my face" mode.
-- Keeps the cover on when a face is partly hidden, turned away or briefly lost. When a person is there but no face can be found, the user's setting decides what is sent: a strong blur (the default), a solid frame or a picture, the last covered frame held still, or the picture as is. An error never shows the uncovered picture.
+- Keeps the cover on when a face is partly hidden, turned away or briefly lost. When a person is there but no face can be found, the user's setting decides what is sent: a strong blur (the default), a black frame, the last covered frame held still, or the picture as is. An error never shows the uncovered picture.
 - Publishes the result as a virtual camera, Garim Camera, that Zoom, Meet, Teams and browsers can select.
 - Sits in the menu bar, works only while an app reads the camera or its own window is open, and sleeps afterwards.
 - No face recognition, no telemetry, nothing stored: it finds where a face is, never whose it is, and frames never leave the machine.

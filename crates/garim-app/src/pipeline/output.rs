@@ -1224,7 +1224,7 @@ mod tests {
     use garim_core::{
         CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverStyle,
         FaceLostSetting, Fallback, FrameMut, FrameSize, Matte, PixelRect, PolicyConfig,
-        PolicyOutput, Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
+        PolicyOutput, Recovery, RegionDraw, Stage, StageError,
     };
     use garim_render::{FrameCover, RenderSettings};
     use garim_vcam::VirtualCamera as _;
@@ -1370,8 +1370,7 @@ mod tests {
     fn may_hold_refuses_each_condition_alone() {
         let (held, current) = (held(), settings());
         assert!(may_hold(&held, current, 3, false, false));
-        let solid =
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+        let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
         let solid = Held {
             policy: solid,
             ..held

@@ -297,8 +297,11 @@ a matte of its own.
   chooses 그대로 or repairs the installation. No neutral frame is sent for
   it (ADR-0019's amendment, section 8).
 - **The coordinator's own:** when the chosen picture cannot be decoded,
-  이미지 uses the solid background colour, as the whole-frame picture
-  cover falls back today; the window does not refuse 이미지 for it.
+  이미지 uses the solid background colour (the mask's colour); the window
+  does not refuse 이미지 for it. (When this was written the whole-frame
+  picture cover fell back the same way; since 2026-12-14 that cover is a
+  solid black frame and takes no picture, ADR-0004's amendment of that
+  day; this backdrop keeps the mask's colour.)
 
 ### 6. The states
 
@@ -919,8 +922,8 @@ designed. The sentences they correct are left above as accepted.
     pays a rebuild measured at 0.5 to 0.7 ms.
     KEPT FRAMES, a new decided effect (section 8's sentence on a change
     of 배경 does not cover it): choosing another background picture while
-    a picture is in use (배경 is 이미지, or the face-lost cover's fill is
-    이미지) rebuilds the cover like any change of settings, and so drops
+    a picture is in use (배경 is 이미지; until 2026-12-14 also when the
+    face-lost cover's fill was 이미지, which no longer exists) rebuilds the cover like any change of settings, and so drops
     every kept frame: under "the last covered frame held still" the
     output falls from the frozen frame to the solid cover until a face is
     found again, and under the health-mask style a face whose picture

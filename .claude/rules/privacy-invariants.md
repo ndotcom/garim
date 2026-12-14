@@ -55,8 +55,9 @@ that weakens one needs an ADR and explicit user approval.
 - `FaceNotFound`: no face is detected or held after the grace period and
   the person signal does not say nobody is there (`Unknown` today). The
   output follows the user's setting: strong blur of the whole frame
-  (default); a whole-frame cover (a solid frame, or a picture: a bundled
-  default or one the user chose; with no pixel of the camera picture);
+  (default); a whole-frame cover (a solid black frame, with no pixel of
+  the camera picture; maintainer, 2026-12-14: "검은색으로", "순수검정";
+  ADR-0004's amendment of that day; until then also a picture);
   the last covered frame held still; or show as is.
   "The last covered frame held still" sends again a frame Garim's cover
   already drew covered: only a frame in which every cover region came

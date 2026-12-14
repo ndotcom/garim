@@ -28,8 +28,8 @@
 
 use egui::accesskit::{Live, Role};
 use egui::{
-    Align, Color32, CornerRadius, Id, Layout, Margin, Painter, Pos2, Response, Sense, Stroke,
-    TextWrapMode, Ui, WidgetInfo, pos2, vec2,
+    Align, Color32, CornerRadius, Id, Layout, Margin, Response, Sense, TextWrapMode, Ui,
+    WidgetInfo, pos2, vec2,
 };
 
 use crate::i18n::Strings;
@@ -38,6 +38,7 @@ use crate::theme::fonts;
 use crate::theme::tokens::{self, TextToken, radius, size, space};
 use crate::updater::Version;
 use crate::window::group::{bring_into_view, focus_ring, pressed};
+use crate::window::icons::{self, Icon};
 use crate::window::settings_view::{self, BODY_END, RING_INSET, warning_strip};
 
 /// The screen's title in the top bar.
@@ -526,8 +527,8 @@ fn link_row(ui: &mut Ui, id: Id, name: &str, value: &str) -> bool {
         focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
     }
     let glyph_centre = pos2(rect.right() - space::X4 - GLYPH / 2.0, rect.center().y);
-    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
-    external_link(painter, glyph_centre, stroke);
+    let colour = palette.fg_neutral.color32();
+    icons::paint(painter, Icon::ExternalLink, glyph_centre, GLYPH, colour);
     let cut = TextWrapMode::Truncate;
     let address = settings_view::text(ui, value, &tokens::T4_REGULAR, f32::INFINITY, cut, true);
     let suffix_right = glyph_centre.x - GLYPH / 2.0 - space::X1;
@@ -542,26 +543,10 @@ fn link_row(ui: &mut Ui, id: Id, name: &str, value: &str) -> bool {
     pressed(ui, &response)
 }
 
-/// The glyph's box: the bar's icon box, as the chevron's.
-const GLYPH: f32 = 18.0;
-
-/// The external-link glyph, an own drawing 12 points square in the
-/// 18-point box: a box open at its top right corner and an arrow leaving
-/// through that corner. It says the row leaves the app, where Settings'
+/// The glyph's box: the bar's icon box, as the chevron's. The glyph,
+/// Lucide's external link, says the row leaves the app, where Settings'
 /// chevron leads to a screen inside it.
-fn external_link(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    let at = |x: f32, y: f32| centre + vec2(x, y);
-    let frame = vec![
-        at(0.0, -6.0),
-        at(-6.0, -6.0),
-        at(-6.0, 6.0),
-        at(6.0, 6.0),
-        at(6.0, 0.0),
-    ];
-    painter.line(frame, stroke);
-    painter.line_segment([at(-1.0, 1.0), at(6.0, -6.0)], stroke);
-    painter.line(vec![at(1.0, -6.0), at(6.0, -6.0), at(6.0, -1.0)], stroke);
-}
+const GLYPH: f32 = 18.0;
 
 #[cfg(test)]
 mod tests {

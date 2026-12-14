@@ -186,6 +186,18 @@ resizable in height only. From top to bottom:
   rows of a failed start arrives with the recovery work instead: what it
   does (start the camera again) exists already. It sits in the strip, at
   its trailing end.
+  THE WINDOW'S ICONS are Lucide's (maintainer, 2026-12-14: "Lucide 로
+  가자"; ADR-0005's amendment of that day): the gear, the help mark, the
+  back arrow, the close cross (the bar's, on Windows and Linux, and the
+  notice strip's), the navigation chevron and the mark after an address
+  that opens elsewhere. Each is drawn from its unmodified file as
+  strokes in an 18 pt box, stroke 1.5 pt, in the colour, hit area, name
+  and focus ring its place had before. As built (against the earlier own
+  drawings): gear about 15 pt across (16), help mark 15 (14), back arrow
+  10.5 wide (14), close cross 9 (12), chevron 4.5 × 9 (6 × 12), link mark
+  about 13.5 (12); none needs a larger box (the UI lane's look decision
+  from the built pictures). Garim's own marks stay its own: the tick and
+  its badge, the radio mark, the mask-shape outlines, the tray glyphs.
 - **Preview** (16:9, full content width), with the state badge at its top
   left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only
@@ -234,9 +246,8 @@ picture goes out with the background effect, if one is chosen; the
 window's badge and strip and the tray say so for as long as it lasts (the
 rows in the table of states below), and Settings notes under 얼굴을 못
 찾았을 때 that the setting is not used meanwhile ("가리는 방식이
-비활성인 동안에는 쓰이지 않아요"), shown INSTEAD of the sentence that a
-brief loss keeps the face covered, which is untrue while covering is
-off; nothing there is disabled. Help has a
+비활성인 동안에는 쓰이지 않아요"), the only note under that group since
+2026-12-14; nothing there is disabled. Help has a
 sentence for it in each of its two places about a bare face. Pressing any
 of the other three segments switches covering on again with that style.
 (The strings are drafts; wording to be reviewed by the maintainer.)
@@ -246,10 +257,13 @@ amendment of that day). A settings file that still says `whole-face`
 reads as 모자이크, the remaining style that covers the whole region, with
 one warning in the log naming the key; the window says nothing about it.
 The colour row is shown under 마스크 only. The colour chosen there is
-also the colour of the whole-frame solid cover and of the solid frame
-that stands in for "the last covered frame held still", under every
-style, and of the corner fallback of 모자이크; there is no second place to
-choose it.
+also the colour of the corner fallback of 모자이크, under every style, and
+of the background effect's backdrop when its picture cannot be drawn;
+there is no second place to choose it. It is NOT the colour of the
+whole-frame solid cover, nor of the solid frame that stands in for "the
+last covered frame held still": both are pure black, whatever is chosen
+here (maintainer, 2026-12-14: "검은색으로", "순수검정"; ADR-0004's
+amendment of that day).
 
 THE MASK'S SHAPE (maintainer, 2026-12-13: "UI에서 마스크 선택기능도
 추가해야 하잖아", sketched as "ㅇㅇ|ㅇㅇㅇㅇㅇ": the shape first, the
@@ -371,8 +385,7 @@ The window in each state (the controls stay usable in all of them):
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
-| Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
-| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the background image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
+| Face not found (cover setting: 영상을 끄기, or the freeze with no frame to hold) | dark grey, "얼굴을 찾는 중 · Zoom" | the solid black frame with the strip: "얼굴을 못 찾아서 검은 화면을 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 | Covering off (비활성), the picture going out | yellow, "얼굴 안 가리는 중 · Zoom" | live picture with the strip: "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요" (said of covering, not of a face being seen: it holds for a frame with nobody in it and for one blurred whole for want of a matte); the tray shows the camera glyph with this sentence |
 | Covering off (비활성), nothing being sent | yellow, "얼굴 안 가리는 중" | the picture (or none) with the strip: "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요" |
@@ -935,10 +948,13 @@ this is what the product does until the later slices:
   face is found again, and under the health-mask style a face whose
   picture stood is blurred instead.
 
-Stated limits: with the model unusable the 배경 row offers no link (the
-picture can then be changed from Settings' 가릴 화면 row, 7.0a); with the
+Stated limits: with the model unusable the 배경 row offers no link (Settings
+no longer has a way to the picker since 2026-12-14, so the picture cannot
+be changed then); with the
 pictures not loaded the link is not offered; a loop that is starting while a pick is being installed can
-draw the solid colour, with the status saying "image", for at most about
+draw the solid fill (the black frame for the whole-frame cover; the mask
+colour behind the person for the background effect), with the status
+saying "image", for at most about
 one frame after it starts (a running loop never does); a pick that fails
 in any way (the decode, the fit, a worker that cannot start or panics)
 puts the choice back to the picture in use with one warning and is not
@@ -1020,8 +1036,7 @@ theme the band is black on the layer's #16171b.
 | Setting | Values |
 | --- | --- |
 | 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
-| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기, with the line under it: "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요."; note: "잠깐 놓친 정도면 계속 가려 둬요." (the maintainer's, 2026-12-09; English, a draft: "A brief loss keeps the face covered."), and after it, always shown whatever the style: "마스크는 하관을 가려 줘요." (`settings-mask-note`; the maintainer's wording, 2026-12-09; English, a draft: "The mask covers the lower half of your face."; not under the style picker, since the main window's controls keep one height). Choosing 그대로 보여주기 asks first (7.0). |
-| ↳ 가릴 화면 (shown under 화면 전체를 가리기 while it is chosen) | 단색 (default) / 이미지. 이미지 shows the chosen picture's thumbnail and name with "이미지 바꾸기", which opens the background picker (4.4). It starts with the image chosen for 배경, or the first default image |
+| 영상에서 얼굴을 못 찾을 때 | Four options, each with a description under its name (the maintainer's names and sentences, 2026-12-14; accepted Korean text; English drafts): 영상 전체를 흐리게 하기 (default): "얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요." / 영상을 끄기: "얼굴을 찾을 수 없으면 화면 통째로 검은색으로 바꿔요." (a solid black frame; it has no rows under it) / 마지막 장면에서 멈추기: "너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요." (their sentence alone; it does not state the option's limit: ADR-0004) / 그대로 보여주기: "얼굴을 찾을 수 없어도 지금 영상 그대로 나가요." Choosing 그대로 보여주기 asks first (7.0), and the confirmation keeps its own explicit text. No note stands under the group (two were removed on the maintainer's word of 2026-12-14: "잠깐 놓친 정도면 계속 가려 둬요." and "마스크는 하관을 가려 줘요."), except, while covering is 비활성: "가리는 방식이 비활성인 동안에는 쓰이지 않아요" (kept; their "응"). The names until 2026-12-14 were 화면 전체를 강하게 흐리기, 화면 전체를 가리기 and 마지막 화면에서 멈추기. |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
 | 언어 | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
@@ -1065,7 +1080,7 @@ setting.
 The face-not-found setting applies while a person is in the picture
 (`FaceNotFound`, ADR-0004); with nobody in the picture the scene passes
 through as before.
-Under 마스크, whose hold is on, the setting 마지막 화면에서 멈추기
+Under 마스크, whose hold is on, the setting 마지막 장면에서 멈추기
 (`settings-freeze-detail`) will usually send the solid cover instead of
 a kept picture: every live covered or holding frame replaces the kept
 frame, and the freeze may send only a kept frame in which every cover
@@ -1077,7 +1092,10 @@ the pipeline test
 string's wording is on the list for the maintainer's wording pass.
 (Entered by the coordinator on 2026-12-09; wording to be reviewed by the maintainer.)
 
-The image choice under 화면 전체를 가리기 exists because a plain solid
+WITHDRAWN on 2026-12-14 (the maintainer chose a solid black frame and no
+picture for this option, renamed 영상을 끄기; ADR-0004's amendment of that
+day); kept as the record of why the choice had existed: The image choice
+under 화면 전체를 가리기 existed because a plain solid
 frame reads as a fault. Comparable tools show the demand: OBS's virtual
 camera has one fixed placeholder, its forum has repeated requests to
 replace it
@@ -1092,47 +1110,15 @@ camera picture is sent.
 
 The list scrolls when it is taller than the window. Keyboard focus brings its group or row into view by the least scroll (a group that gains the focus, the item an arrow steps to, the 가림 정보 row); a pointer click does not scroll. (Entered on the maintainer's word of 2026-12-02 to proceed; wording, and the Korean of the note above, to be reviewed by them.)
 
-### 7.0a The 가릴 화면 rows as built
+### 7.0a The 가릴 화면 rows (removed)
 
-(Entered by the coordinator on 2026-12-12 from the UI lane's #692;
-strings are drafts for the maintainer's wording pass: 가릴 화면 / 단색 /
-이미지, English "Cover with" / "Solid colour" / "Image".)
-
-- The 가릴 화면 choices sit indented directly under 화면 전체를 가리기 and
-  are shown only while it is chosen. Garim reveals dependent rows rather
-  than dimming them (GNOME's settings reveal rows under a chosen option;
-  Microsoft's and Apple's guidelines indent a control that depends on
-  another: the precedents the UI lane read are in #692).
-- With 이미지: one line with the chosen picture (135 × 76 pt, from the
-  row's height), its name, and the link "이미지 바꾸기" as the line's only
-  control. A name too long for one line wraps to two (only the two
-  English living-room names do).
-- The link is not offered when the pictures did not load, or while a
-  setup step is pending.
-- The picker opened from here returns here, with the link brought into
-  view. Every return from the picker (Escape; Back pressed with Enter or
-  Space; an assistive technology's click on Back; a pointer click on
-  Back) puts the keyboard focus on the link that opened it, in the first
-  pass that draws this screen. The focus ring is drawn unless the return
-  was a pointer click on Back; then the link has the focus (the next Tab
-  goes on from it) with no ring, and the ring appears at the next key
-  press or typed text while the link still has the focus, or once the
-  link loses the focus and gets it again. Where the link is not drawn
-  when the screen comes back (배경 is not 이미지, no background model or
-  no pictures, a setup step pending, the refused-Quit dialog open, the
-  window hidden meanwhile) nothing is focused. Two consequences, stated
-  so that they are not taken for faults: Enter or Space after a pointer
-  return opens the picker again (the focus is real; only its ring is
-  withheld); and on Settings, after a pointer return, the first Escape
-  gives up that unseen focus and the second goes back. (Entered by the
-  coordinator on 2026-12-13 from the UI lane's built and tested
-  behaviour; wording to be reviewed by the maintainer.)
-- Dependent rows appear one pass (about 16 ms) after the choice, not in
-  the same pass: the toolkit sizes its scroll area from the frame
-  before.
-- The arrow keys choose as they move through the face-lost choices, so
-  the dependent rows come and go as the selection passes 화면 전체를
-  가리기.
+The rows 가릴 화면 (단색 / 이미지) under the whole-frame cover option, with
+their picture line and its link to the picker, existed from #692 until
+2026-12-14 and were removed with the option's change to a solid black
+frame (ADR-0004's amendment of that day). Settings has no way to the
+picker any more; the picker is opened from the main view's link only. A
+stored `face-lost-fill` is not read and is removed from the file at the
+next save.
 
 ### 7.0 Choosing 그대로 보여주기
 

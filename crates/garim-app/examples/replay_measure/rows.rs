@@ -15,7 +15,7 @@ use std::time::Duration;
 use garim_app::pipeline::{Limits, NeutralCause, Status};
 use garim_core::{
     CaptureErrorKind, CaptureTime, FaceLostSetting, Fallback, PolicyOutput, Recovery, Slot, Stage,
-    StageError, WholeFrameFill,
+    StageError,
 };
 use garim_vision::CropSource;
 
@@ -271,8 +271,7 @@ fn row_of(
 }
 
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-const SOLID_COVER: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID_COVER: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 /// Whether `read` was sent under another policy than its cover call's
 /// plan (`planned`), beyond what `garim_core::compose` relabels: a frame
@@ -356,8 +355,7 @@ pub(crate) fn policy_word(policy: PolicyOutput) -> &'static str {
         PolicyOutput::Neutral => "neutral",
         PolicyOutput::FaceNotFound(setting) => match setting {
             FaceLostSetting::StrongBlur => "face-not-found/blur",
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid) => "face-not-found/cover-solid",
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Image) => "face-not-found/cover-image",
+            FaceLostSetting::WholeFrameCover => "face-not-found/cover-solid",
             FaceLostSetting::ShowAsIs => "face-not-found/show-as-is",
             FaceLostSetting::Freeze => "face-not-found/freeze",
         },
@@ -368,8 +366,7 @@ pub(crate) fn policy_word(policy: PolicyOutput) -> &'static str {
 fn setting_word(setting: FaceLostSetting) -> &'static str {
     match setting {
         FaceLostSetting::StrongBlur => "blur",
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid) => "cover-solid",
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image) => "cover-image",
+        FaceLostSetting::WholeFrameCover => "cover-solid",
         FaceLostSetting::ShowAsIs => "show-as-is",
         FaceLostSetting::Freeze => "freeze",
     }

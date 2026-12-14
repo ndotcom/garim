@@ -59,7 +59,7 @@ use crate::settings::{ALL_MASK_SHAPES, OFFERED_STYLES, Swatch, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::window::group::{Item, ItemLook, focus_ring, group, group_enabled, item_id, pressed};
-use crate::window::settings_view::chevron;
+use crate::window::icons::{self, Icon};
 
 /// `.seg button`'s `min-height`; no token holds it.
 const SEGMENT_HEIGHT: f32 = 34.0;
@@ -408,9 +408,9 @@ fn link_rect(row: Rect) -> Rect {
 }
 
 /// The link `id`'s node over `rect`, named `text`, with the pointing hand
-/// on hover; whether it was activated in this pass ([`pressed`]). Shared
-/// by the main view's 이미지 바꾸기 and Settings' way to the picker; paint
-/// it with [`paint_link`].
+/// on hover; whether it was activated in this pass ([`pressed`]). Used by
+/// the main view's 이미지 바꾸기, the only way to the picker; paint it with
+/// [`paint_link`].
 pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, text: &str) -> (Response, bool) {
     let response = ui
         .interact(rect, id, Sense::click())
@@ -439,7 +439,7 @@ pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Resp
     }
     let colour = palette.fg_neutral.color32();
     let centre = pos2(rect.right() - CHEVRON_BOX / 2.0, rect.center().y);
-    chevron(painter, centre, Stroke::new(1.5, colour));
+    icons::paint(painter, Icon::ChevronRight, centre, CHEVRON_BOX, colour);
     let room = (rect.width() - CHEVRON_BOX - space::X1).max(0.0);
     let galley = one_row(painter, text, &tokens::T4_MEDIUM, colour, room);
     let right = rect.right() - CHEVRON_BOX - space::X1;

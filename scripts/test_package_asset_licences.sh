@@ -14,7 +14,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 T=$(mktemp -d "${TMPDIR:-/tmp}/package-asset-licences.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 REQUIRED="assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE assets/covers/emoji/LICENSE-2.0.txt
-  assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt"
+  assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt assets/icons/LICENSE"
 passed=0
 failed=0
 

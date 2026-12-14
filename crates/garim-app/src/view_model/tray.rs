@@ -167,7 +167,6 @@ fn nobody_reads(facts: &Facts, row: Row) -> bool {
             Row::FaceCovered
                 | Row::FaceNotFoundBlurred
                 | Row::FaceNotFoundSolid
-                | Row::FaceNotFoundImage
                 | Row::FaceNotFoundFrozen
                 | Row::NoPerson
                 | Row::Preparing
@@ -213,7 +212,6 @@ fn glyph_for(row: Row) -> Glyph {
         Row::FaceCovered
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
-        | Row::FaceNotFoundImage
         | Row::FaceNotFoundFrozen
         | Row::NoPerson => Glyph::SolidMask,
     }
@@ -277,15 +275,12 @@ mod tests {
         running_on_unavailable_camera, strip_can_close, tone_for, window_row,
     };
     use garim_capture::Access;
-    use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
+    use garim_core::{FaceLostSetting, PolicyOutput};
     use garim_vcam::SessionState;
 
     const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
     const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
-    const IMAGE: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
     const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
@@ -367,7 +362,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 28] = [
+    const ALL_ROWS: [Row; 27] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -383,7 +378,6 @@ mod tests {
         Row::FaceCovered,
         Row::FaceNotFoundBlurred,
         Row::FaceNotFoundSolid,
-        Row::FaceNotFoundImage,
         Row::NoPerson,
         Row::Preparing,
         Row::CameraCannotOpen,
@@ -416,19 +410,18 @@ mod tests {
             Row::FaceCovered => 12,
             Row::FaceNotFoundBlurred => 13,
             Row::FaceNotFoundSolid => 14,
-            Row::FaceNotFoundImage => 15,
-            Row::NoPerson => 16,
-            Row::Preparing => 17,
-            Row::CameraCannotOpen => 18,
-            Row::CameraFormatUnusable => 19,
-            Row::CoverNotStarted => 20,
-            Row::FaceNotFoundFrozen => 21,
-            Row::CameraAccessAsking => 22,
-            Row::NoCamera => 23,
-            Row::ChosenCameraAbsent => 24,
-            Row::NotCoveringSent => 25,
-            Row::NotCoveringLastSent => 26,
-            Row::NotCoveringShownHere => 27,
+            Row::NoPerson => 15,
+            Row::Preparing => 16,
+            Row::CameraCannotOpen => 17,
+            Row::CameraFormatUnusable => 18,
+            Row::CoverNotStarted => 19,
+            Row::FaceNotFoundFrozen => 20,
+            Row::CameraAccessAsking => 21,
+            Row::NoCamera => 22,
+            Row::ChosenCameraAbsent => 23,
+            Row::NotCoveringSent => 24,
+            Row::NotCoveringLastSent => 25,
+            Row::NotCoveringShownHere => 26,
         }
     }
 
@@ -507,7 +500,6 @@ mod tests {
             Row::FaceCovered => facts(),
             Row::FaceNotFoundBlurred => showing(BLUR),
             Row::FaceNotFoundSolid => showing(SOLID),
-            Row::FaceNotFoundImage => showing(IMAGE),
             Row::FaceNotFoundFrozen => showing(FREEZE),
             Row::NoPerson => showing(PolicyOutput::NoPerson),
             Row::Preparing => showing(PolicyOutput::Neutral),
@@ -549,7 +541,6 @@ mod tests {
             Row::FaceCovered
             | Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
-            | Row::FaceNotFoundImage
             | Row::FaceNotFoundFrozen
             | Row::NoPerson => Glyph::SolidMask,
         }
@@ -754,7 +745,6 @@ mod tests {
             Row::FaceCovered
                 | Row::FaceNotFoundBlurred
                 | Row::FaceNotFoundSolid
-                | Row::FaceNotFoundImage
                 | Row::FaceNotFoundFrozen
                 | Row::NoPerson
         )
@@ -798,7 +788,7 @@ mod tests {
 
     /// How many inputs `inputs_published` gives for one published value:
     /// `every_input` gives four times as many.
-    const INPUTS_PER_PUBLISHED: usize = 3 * 10 * 10 * 3 * 6 * 3 * 512 * 3;
+    const INPUTS_PER_PUBLISHED: usize = 3 * 9 * 9 * 3 * 6 * 3 * 512 * 3;
 
     /// The part of `every_input` whose published policy is one of
     /// `published`: the same inputs, so the parts of a split sweep cover
@@ -809,7 +799,6 @@ mod tests {
             COVERED,
             Some(BLUR),
             Some(SOLID),
-            Some(IMAGE),
             Some(FREEZE),
             Some(AS_IS),
             Some(NOT_COVERING),
@@ -1494,7 +1483,7 @@ mod tests {
         assert_eq!(close_action(TrayPresence::Unknown), CloseAction::Quit);
     }
 
-    /// 마지막 화면에서 멈추기 sends a frame its cover drew covered: wherever
+    /// 마지막 장면에서 멈추기 sends a frame its cover drew covered: wherever
     /// the freeze is on screen, composed or published, under every liveness
     /// and reader count, no bare-face predicate holds: no bare-face row, no
     /// bare-face warning, no camera glyph (the tray's bare-face state), no
@@ -1533,10 +1522,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(
-            strip_can_close(Row::FaceNotFoundFrozen),
-            strip_can_close(Row::FaceNotFoundImage)
-        );
         assert_eq!(
             strip_can_close(Row::FaceNotFoundFrozen),
             strip_can_close(Row::FaceNotFoundBlurred)
@@ -1630,7 +1615,6 @@ mod tests {
             PolicyOutput::Covered | PolicyOutput::Holding => Row::FaceCovered,
             BLUR => Row::FaceNotFoundBlurred,
             SOLID => Row::FaceNotFoundSolid,
-            IMAGE => Row::FaceNotFoundImage,
             FREEZE => Row::FaceNotFoundFrozen,
             AS_IS => Row::BareFaceShownHere,
             NOT_COVERING => Row::NotCoveringShownHere,
@@ -1797,12 +1781,11 @@ mod tests {
 
     /// The seven rows by which a live loop's window says what its own
     /// picture is, each with facts that give it while nobody reads.
-    fn pictures_nobody_reads() -> [(Row, Facts); 7] {
+    fn pictures_nobody_reads() -> [(Row, Facts); 6] {
         [
             (Row::FaceCovered, nobody_reading(facts())),
             (Row::FaceNotFoundBlurred, nobody_reading(showing(BLUR))),
             (Row::FaceNotFoundSolid, nobody_reading(showing(SOLID))),
-            (Row::FaceNotFoundImage, nobody_reading(showing(IMAGE))),
             (Row::FaceNotFoundFrozen, nobody_reading(showing(FREEZE))),
             (
                 Row::NoPerson,
@@ -1928,7 +1911,7 @@ mod tests {
     /// The four parts above cover `every_input` exactly: one part per
     /// published value, each asserting its own count.
     const _: () =
-        assert!(PUBLISHED.len() * INPUTS_PER_PUBLISHED == 3 * 10 * 10 * 4 * 3 * 6 * 3 * 512 * 3);
+        assert!(PUBLISHED.len() * INPUTS_PER_PUBLISHED == 3 * 9 * 9 * 4 * 3 * 6 * 3 * 512 * 3);
 
     /// The check of the four tests above over the inputs whose published
     /// policy is `published`; asserts that each of them was checked.

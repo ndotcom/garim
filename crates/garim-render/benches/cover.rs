@@ -22,7 +22,7 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
-    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId, WholeFrameFill,
+    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
@@ -163,7 +163,7 @@ fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
     }
 }
 
-/// 마지막 화면에서 멈추기 at 720p with 모자이크: a covered frame of one
+/// 마지막 장면에서 멈추기 at 720p with 모자이크: a covered frame of one
 /// detected face with the frame kept (the copy into the kept frame on
 /// every call), and the freeze sending that kept frame.
 fn freeze(c: &mut Criterion) {
@@ -298,16 +298,37 @@ fn bench_in(
         mosaic,
         ..settings(style, false)
     };
-    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-    let whole_frame = (policy == image).then(|| FittedPicture::fit(&picture(), size).unwrap());
-    let artwork = CoverArtwork {
-        whole_frame,
-        ..artwork()
-    };
-    let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+    let mut cover = FrameCover::new(size, settings, artwork()).unwrap();
     c.benchmark_group("cover").bench_function(name, |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
     });
+}
+
+/// The background effect 이미지 with no matte under `NoPerson`: the fitted
+/// 1280x720 picture copied alone over the frame (ADR-0028, item 4).
+fn background_picture_no_matte(c: &mut Criterion) {
+    let size = size();
+    let camera = pattern(size);
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let plan = fake_plan(frame.stamp(), PolicyOutput::NoPerson, &[]);
+    let settings = RenderSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        ..settings(CoverStyle::Mosaic, false)
+    };
+    let artwork = CoverArtwork {
+        whole_frame: Some(FittedPicture::fit(&picture(), size).unwrap()),
+        ..artwork()
+    };
+    let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+    c.benchmark_group("cover")
+        .bench_function("720p_background_picture_no_matte", |b| {
+            b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
+        });
 }
 
 fn covers(c: &mut Criterion) {
@@ -328,10 +349,9 @@ fn covers(c: &mut Criterion) {
     );
     bench_one(c, "720p_strong_blur", Mosaic, blur, &[]);
     bench_one(c, "720p_pass_through", Mosaic, NoPerson, &[]);
-    let solid = FaceNotFound(WholeFrameCover(WholeFrameFill::Solid));
-    let image = FaceNotFound(WholeFrameCover(WholeFrameFill::Image));
+    let solid = FaceNotFound(WholeFrameCover);
     bench_one(c, "720p_whole_frame_solid", Mosaic, solid, &[]);
-    bench_one(c, "720p_whole_frame_image", Mosaic, image, &[]);
+    background_picture_no_matte(c);
     // Off the frame path: once per cover factory, not per frame.
     let picture = picture();
     c.benchmark_group("cover")

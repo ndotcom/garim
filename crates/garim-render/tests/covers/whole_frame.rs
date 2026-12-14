@@ -1,28 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 화면 전체를 가리기 → 배경 이미지 (issue #50): the picture handed in,
-//! fitted to the frame (crop about the centre to fill, area average down,
-//! bilinear up) and drawn with no camera pixel.
+//! The background effect's picture (배경 이미지, ADR-0028): the picture
+//! handed in, fitted to the frame (crop about the centre to fill, area
+//! average down, bilinear up) and drawn with no camera pixel. Each test
+//! draws it alone: the effect 이미지 under `NoPerson` with no matte
+//! (ADR-0028, item 4), which copies the fitted picture with alpha 0xFF.
 
-use garim_core::{
-    FaceLostSetting, FrameBuffer, FrameMut, FrameSize, PixelFormat, PolicyOutput, WholeFrameFill,
-};
-use garim_render::{CoverPicture, FittedPicture};
+use garim_core::{FaceLostSetting, FrameBuffer, FrameMut, FrameSize, PixelFormat, PolicyOutput};
+use garim_render::{BackgroundEffect, CoverPicture, FittedPicture, RenderSettings};
 use proptest::prelude::*;
 
 use crate::common::*;
 
-const IMAGE: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
-/// What the image cover draws for `picture` on a frame of `size`, the
-/// camera a marker the pictures do not hold.
+/// `style` under the background effect 이미지.
+fn picture_effect(style: garim_core::CoverStyle) -> RenderSettings {
+    RenderSettings {
+        background: BackgroundEffect::Picture,
+        ..settings(style)
+    }
+}
+
+/// What the background effect 이미지 draws for `picture` on a frame of
+/// `size` under `NoPerson` with no matte, the camera a marker the pictures
+/// do not hold.
 fn drawn(picture: &CoverPicture, size: FrameSize) -> FrameBuffer {
     let camera = uniform(size, [0x11, 0x22, 0x33, 0x44]);
     let artwork = artwork_with_picture(picture, size);
-    let mut cover = cover_with(size, settings(garim_core::CoverStyle::Mosaic), artwork);
-    draw(&mut cover, &camera, IMAGE, &[])
+    let mut cover = cover_with(
+        size,
+        picture_effect(garim_core::CoverStyle::Mosaic),
+        artwork,
+    );
+    draw(&mut cover, &camera, PolicyOutput::NoPerson, &[])
 }
 
 /// Every pixel of `out`, row by row, as BGRA.
@@ -34,7 +44,7 @@ fn rows(out: &FrameBuffer) -> Vec<Vec<[u8; 4]>> {
 }
 
 #[test]
-fn the_image_cover_writes_every_pixel_byte() {
+fn the_background_picture_writes_every_pixel_byte() {
     let size = size(40, 24);
     // No byte of the picture is 0xA5; its alpha is not opaque.
     let picture = cover_picture(40, 24, |x, y| {
@@ -42,11 +52,11 @@ fn the_image_cover_writes_every_pixel_byte() {
     });
     let camera = uniform(size, [0xA5; 4]);
     let artwork = artwork_with_picture(&picture, size);
-    let mut cover = cover_with(size, settings(garim_core::CoverStyle::Mask), artwork);
+    let mut cover = cover_with(size, picture_effect(garim_core::CoverStyle::Mask), artwork);
     let (row, stride) = (40 * 4, 40 * 4 + 12);
     let mut bytes = vec![0xA5; stride * 24];
     let out = FrameMut::new(PixelFormat::Bgra8, size, (&mut bytes, stride)).unwrap();
-    let plan = plan(&camera, IMAGE, &[]);
+    let plan = plan(&camera, PolicyOutput::NoPerson, &[]);
     garim_core::test_support::run_cover(&mut cover, frame(&camera), &plan, out).unwrap();
     for (y, line) in bytes.chunks(stride).enumerate() {
         let expected: Vec<u8> = (0..40)
@@ -68,21 +78,12 @@ fn the_solid_fill_ignores_a_picture() {
         artwork,
     );
     let out = draw(&mut cover, &camera, SOLID, &[]);
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
+    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 }
 
-#[test]
-fn no_picture_draws_the_solid_fill() {
-    let camera = pattern(size(32, 18));
-    let out = draw_with(
-        settings(garim_core::CoverStyle::Mosaic),
-        &camera,
-        IMAGE,
-        &[],
-    );
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
-}
-
+/// A picture fitted to another size than the cover's is dropped when the
+/// cover is built: the background is then the mask colour (ADR-0028, item
+/// 5), never a picture of the wrong size.
 #[test]
 fn a_fitted_picture_of_another_size_is_not_drawn() {
     let camera = pattern(size(32, 18));
@@ -90,10 +91,10 @@ fn a_fitted_picture_of_another_size_is_not_drawn() {
     let artwork = artwork_with_picture(&picture, size(16, 9));
     let mut cover = cover_with(
         camera.size(),
-        settings(garim_core::CoverStyle::Mosaic),
+        picture_effect(garim_core::CoverStyle::Mosaic),
         artwork,
     );
-    let out = draw(&mut cover, &camera, IMAGE, &[]);
+    let out = draw(&mut cover, &camera, PolicyOutput::NoPerson, &[]);
     assert_all(&out, whole(&out), COLOUR_PIXEL);
 }
 

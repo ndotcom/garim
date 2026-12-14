@@ -39,7 +39,6 @@
 //! | `mosaic` | `medium`, `fine`, `coarse` |
 //! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
 //! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
-//! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
@@ -78,8 +77,12 @@
 //! this process id left, is synced and renamed over the target, so a crash
 //! never leaves a partial file. Keys this build does not know are kept:
 //! `save` re-reads the file's table and overwrites only its own keys, so an
-//! older build does not drop what a newer one wrote. Comments and key order
-//! are not kept; the file is not meant for hand editing. The file is read
+//! older build does not drop what a newer one wrote; the one exception is
+//! `face-lost-fill`, a retired key that nothing reads, which `save` removes
+//! (loading writes nothing, so it stays until the next save). `camera`, a
+//! key this build reads, is removed when the default camera is chosen.
+//! Comments and key order are not kept; the file is not meant for hand
+//! editing. The file is read
 //! once, at start, and every save writes
 //! the stored value back, so an edit made while Garim runs is overwritten
 //! by the next save: edit it while Garim is not running. `rename` replaces a
@@ -107,7 +110,7 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
-use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};
+use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};
 use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MaskKind, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
@@ -133,8 +136,8 @@ pub const MAX_CAMERA_BYTES: usize = 512;
 pub struct UserSettings {
     /// 가리는 방식; default 마스크.
     pub style: CoverStyle,
-    /// 마스크 색상; the same colour fills the whole-frame solid cover and the
-    /// fallbacks.
+    /// 마스크 색상; the same colour is also the background effect's backdrop
+    /// when its picture cannot be drawn.
     pub colour: Swatch,
     /// 모자이크 크기.
     pub mosaic: MosaicSize,
@@ -142,18 +145,13 @@ pub struct UserSettings {
     pub emoji: EmojiChoice,
     /// 영상에서 얼굴을 못 찾을 때.
     pub face_lost: FaceLost,
-    /// 가릴 화면: the whole-frame cover's fill, kept while another
-    /// face-lost choice is made so it survives a switch away and back.
-    /// [`UserSettings::pipeline`] sends it as stored, except an image when
-    /// no picture exists.
-    pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
     /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
     /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
-    /// 배경 이미지: which bundled picture the 이미지 background and the
-    /// face-lost cover's 이미지 fill draw. Chosen on the window's picker,
+    /// 배경 이미지: which bundled picture the 이미지 background draws, and
+    /// nothing else. Chosen on the window's picker,
     /// which the 배경 row's link 이미지 바꾸기 opens under 이미지.
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
@@ -178,7 +176,6 @@ impl Default for UserSettings {
             mosaic: MosaicSize::default(),
             emoji: EmojiChoice::default(),
             face_lost: FaceLost::Blur,
-            face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
             background: BackgroundEffect::None,
             background_picture: BackgroundPicture::default(),
@@ -192,16 +189,13 @@ impl Default for UserSettings {
 impl UserSettings {
     /// What the pipeline takes. `whole_frame_picture` says whether the
     /// covers can draw the background picture
-    /// (`Source::has_whole_frame_picture`): a stored
-    /// [`WholeFrameFill::Image`] is sent only then, and the solid fill
-    /// otherwise, since that is what the cover draws without a picture;
-    /// asking for what is drawn keeps what the loop reports, and so the
-    /// window's strip, true. The stored fill is never changed. The
-    /// background is sent as stored, a picture or not: the effect has no
-    /// solid choice, "none" would send the room, and the cover draws the
-    /// solid colour for a picture it does not have (ADR-0028, item 5). The
-    /// picture itself is decoded by the source at start. With a picture,
-    /// the stored [`UserSettings::background_picture`] is the one named:
+    /// (`Source::has_whole_frame_picture`). 영상을 끄기 is the whole-frame
+    /// cover, a solid black frame, which draws no picture. The background is sent as
+    /// stored, a picture or not: the effect has no solid choice, "none"
+    /// would send the room, and the cover draws the mask colour for a
+    /// picture it does not have (ADR-0028, item 5). The picture itself is
+    /// decoded by the source at start. With a picture, the stored
+    /// [`UserSettings::background_picture`] is the one named:
     /// [`UserSettings::pipeline_with`] its id.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
         self.pipeline_with(whole_frame_picture.then(|| self.background_picture.id()))
@@ -209,20 +203,14 @@ impl UserSettings {
 
     /// [`UserSettings::pipeline`] with `ready`, the id of the picture the
     /// covers can draw (`None`: none). `RenderSettings::picture` names it
-    /// while a picture is in use (the background effect is 이미지, or the
-    /// face-lost setting is the cover with the 이미지 fill), and is `None`
-    /// otherwise, so a change of picture while none is drawn leaves the
+    /// while a picture is in use (the background effect is 이미지), and is
+    /// `None` otherwise, so a change of picture while none is drawn leaves the
     /// settings equal and the loop builds nothing. Never fails.
     pub fn pipeline_with(&self, ready: Option<NonZeroU8>) -> pipeline::Settings {
-        let image_fill =
-            self.face_lost == FaceLost::Cover && self.face_lost_fill == WholeFrameFill::Image;
-        let in_use = self.background == BackgroundEffect::Picture || image_fill;
+        let in_use = self.background == BackgroundEffect::Picture;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
-            FaceLost::Cover => FaceLostSetting::WholeFrameCover(match self.face_lost_fill {
-                WholeFrameFill::Image if ready.is_some() => WholeFrameFill::Image,
-                _ => WholeFrameFill::Solid,
-            }),
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover,
             FaceLost::Freeze => FaceLostSetting::Freeze,
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };
@@ -250,15 +238,14 @@ impl UserSettings {
     }
 }
 
-/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004), without the
-/// whole-frame cover's fill, which is [`UserSettings::face_lost_fill`].
+/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceLost {
-    /// 화면 전체를 강하게 흐리기, the default.
+    /// 영상 전체를 흐리게 하기, the default.
     Blur,
-    /// 화면 전체를 가리기.
+    /// 영상을 끄기.
     Cover,
-    /// 마지막 화면에서 멈추기: the last covered frame, for at most
+    /// 마지막 장면에서 멈추기: the last covered frame, for at most
     /// `garim_core::FREEZE_BOUND`, then the solid cover.
     Freeze,
     /// 그대로 보여주기.
@@ -395,9 +382,10 @@ fn camera_from(table: &Table) -> CameraChoice {
 /// Writes `settings` and `camera` to `path` atomically, creating its
 /// directory (`camera` as the key `camera`, removed for
 /// [`CameraChoice::Automatic`]), and keeps the keys of the existing file
-/// this build does not know and the existing file's permissions. On any error the old file is left as it
-/// was, no temp file is left, and the error is returned for the caller to
-/// report.
+/// this build does not know, but for the retired `face-lost-fill`, which it
+/// removes, and the existing file's permissions. On any error the old file
+/// is left as it was, no temp file is left, and the error is returned for
+/// the caller to report.
 pub fn save(path: &Path, settings: &UserSettings, camera: &CameraChoice) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -526,13 +514,6 @@ fn settings_from(table: &Table) -> UserSettings {
             face_lost_name,
             defaults.face_lost,
         ),
-        face_lost_fill: read_key(
-            table,
-            "face-lost-fill",
-            &ALL_FILLS,
-            fill_name,
-            defaults.face_lost_fill,
-        ),
         margin: read_key(table, "margin", &ALL_MARGINS, margin_name, defaults.margin),
         background: read_key(
             table,
@@ -646,6 +627,9 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
             table.insert(CAMERA_KEY.to_owned(), Value::Table(stored));
         }
     }
+    // A retired key that nothing reads; as an unknown key it would otherwise
+    // be carried forward for ever.
+    table.remove("face-lost-fill");
     for (key, name) in [
         ("style", style_name(settings.style)),
         ("colour", swatch_name(settings.colour)),
@@ -653,7 +637,6 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
         ("mosaic", mosaic_name(settings.mosaic)),
         ("emoji", emoji_name(settings.emoji)),
         ("face-lost", face_lost_name(settings.face_lost)),
-        ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
         ("background", background_name(settings.background)),
         ("background-picture", settings.background_picture.name()),
@@ -781,15 +764,6 @@ const fn face_lost_name(face_lost: FaceLost) -> &'static str {
         FaceLost::Cover => "cover",
         FaceLost::Freeze => "freeze",
         FaceLost::AsIs => "as-is",
-    }
-}
-
-const ALL_FILLS: [WholeFrameFill; 2] = [WholeFrameFill::Solid, WholeFrameFill::Image];
-
-const fn fill_name(fill: WholeFrameFill) -> &'static str {
-    match fill {
-        WholeFrameFill::Solid => "solid",
-        WholeFrameFill::Image => "image",
     }
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The picture of the whole-frame cover (issue #50): handed in at any size,
-//! fitted once to the frame size off the frame path, then copied by
-//! [`crate::FrameCover`].
+//! The background effect's picture (배경 이미지, ADR-0028; first made for
+//! issue #50): handed in at any size, fitted once to the frame size off the
+//! frame path, then copied by [`crate::FrameCover`].
 //!
 //! The fit crops about the centre to fill: scale by the larger of the two
 //! side ratios and cut the overflow evenly, as Jitsi Meet's virtual
@@ -36,7 +36,7 @@ use garim_core::{FrameSize, StageError};
 
 use crate::frame_cover::FATAL;
 
-/// A picture for the whole-frame cover: tightly packed BGRA (`width * 4`
+/// A picture for the background effect: tightly packed BGRA (`width * 4`
 /// bytes a row, no padding), decoded by the caller. Its alpha is ignored:
 /// the cover is opaque. The bytes are taken as sRGB and drawn as they are;
 /// no colour management is done (an embedded profile is the decoder's to

@@ -92,8 +92,10 @@ set -euo pipefail
 # Contents/Resources/licenses/, beside THIRD_PARTY_LICENSES.html and
 # SOURCE.txt, which are inputs of the assembly and checked by their own
 # rules below. The assets/ paths are what scripts/package_asset_licences.sh
-# copies today; that script copies every match, so a new asset licence is
-# packaged but not checked until it is added here. Each model of MODELS
+# copies. The list is fixed on purpose, so the check fails when the copier
+# loses a file; the test every_packaged_asset_licence_is_checked fails when
+# the copier delivers a file under assets/ that this list does not name
+# (models are covered by MODELS). Each model of MODELS
 # travels with its LICENSE and MODEL_CARD.md (CLAUDE.md's models/ layout).
 # The models the bundle carries, by their manifest names, each at
 # Contents/Resources/models/<name>/. A fixed list rather than every entry of
@@ -108,6 +110,7 @@ LICENCES=(
     assets/covers/emoji/LICENSE-2.0.txt
     assets/covers/health-mask/LICENSE
     assets/covers/health-mask/LICENSE-2.0.txt
+    assets/icons/LICENSE
     onnxruntime/LICENSE
     onnxruntime/ThirdPartyNotices.txt
 )
