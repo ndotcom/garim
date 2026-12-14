@@ -86,7 +86,8 @@ function New-FakeTree([string]$Name) {
         'models\cache\downloaded.onnx', 'models\optional\extra.onnx',
         'assets\fonts\pretendard\OFL.txt', 'assets\fonts\pretendard\Pretendard.otf',
         'assets\covers\emoji\LICENSE', 'assets\covers\emoji\LICENSE-2.0.txt', 'assets\covers\emoji\mask.png',
-        'assets\covers\health-mask\LICENSE', 'assets\covers\health-mask\LICENSE-2.0.txt'
+        'assets\covers\health-mask\LICENSE', 'assets\covers\health-mask\LICENSE-2.0.txt',
+        'assets\icons\LICENSE'
     )
     foreach ($file in $files) { Write-TestFile (Join-Path $repo $file) $file }
     Write-TestFile (Join-Path $repo 'models\MANIFEST.toml') $FakeManifest
@@ -156,6 +157,7 @@ $expectedStage = @(
     'licenses\assets\fonts\pretendard\OFL.txt',
     'licenses\assets\covers\emoji\LICENSE', 'licenses\assets\covers\emoji\LICENSE-2.0.txt',
     'licenses\assets\covers\health-mask\LICENSE', 'licenses\assets\covers\health-mask\LICENSE-2.0.txt',
+    'licenses\assets\icons\LICENSE',
     'licenses\models\yunet\LICENSE', 'licenses\models\yunet\MODEL_CARD.md',
     'licenses\models\face\LICENSE', 'licenses\models\face\NOTICE', 'licenses\models\face\MODEL_CARD.md',
     'licenses\onnxruntime\LICENSE', 'licenses\onnxruntime\ThirdPartyNotices.txt',
