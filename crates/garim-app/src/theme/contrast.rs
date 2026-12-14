@@ -23,8 +23,9 @@
 //! Inactive components are exempt: the disabled look (`fg-disabled`) is not
 //! held to a threshold.
 //!
-//! Not a row: egui's own scroll bar in Settings, About and Help (their
-//! `ScrollArea`). Its colours are egui's, not tokens, so the scan cannot see
+//! Not a row: egui's own scroll bar in Settings, its information screens
+//! and Help (their `ScrollArea`). Its colours are egui's, not tokens, so
+//! the scan cannot see
 //! it. Garim keeps egui 0.37's default, `ScrollStyle::floating`: the bar is
 //! not drawn (opacity 0) until the pointer is over the scroll area, then
 //! drawn at opacity 0.6 and in full while the pointer is on the bar; its
@@ -195,8 +196,8 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         BLOCK,
         Text,
-        "chrome::title; settings_view::text; about_view::text; the \
-         icons of chrome's Painted::button, settings_view::about_row and about_view::link_row, \
+        "chrome::title; settings_view::text; info_view::text; the \
+         icons of chrome's Painted::button, settings_view::info_link_row and info_view::link_row, \
          and controls::shape_outline (marks, held to the text's 4.5)",
     ),
     pair(
@@ -210,7 +211,7 @@ const ROWS: &[Row] = &[
         BLOCK,
         Text,
         "controls::label_row; settings_view::text and settings_view::note, muted; \
-         about_view::text, muted; setup_view::text_block's sentence; setup_view::progress_bar's \
+         info_view::text, muted; setup_view::text_block's sentence; setup_view::progress_bar's \
          step label",
     ),
     pair(
@@ -384,7 +385,7 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         "bg-neutral-weak",
         Text,
-        "about_view::weak_button, enabled; select::paint_field: the label and the chevron (a \
+        "info_view::weak_button, enabled; select::paint_field: the label and the chevron (a \
          mark, held to the text's 4.5)",
     ),
     pair(
@@ -689,7 +690,7 @@ const DECORATION: &[(&str, &str)] = &[
     ),
     (
         "fg-disabled",
-        "about_view::weak_button, disabled: an inactive component is exempt",
+        "info_view::weak_button, disabled: an inactive component is exempt",
     ),
     (
         "bg-neutral-weak-alpha",

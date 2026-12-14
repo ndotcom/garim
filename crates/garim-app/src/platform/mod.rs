@@ -152,8 +152,8 @@ pub const fn reader_demand(system: System) -> bool {
 /// Whether, on `system`, Garim offers to check for a newer version by
 /// itself (ADR-0029): the setting 자동 업데이트 is shown and the schedule
 /// runs. macOS: yes, the one system whose signature the check at start
-/// verifies. Windows and Linux: no; there only a press of the button in
-/// About asks. The window and `main` pass the answer on as a value.
+/// verifies. Windows and Linux: no; there only a press of the button on
+/// 버전 asks. The window and `main` pass the answer on as a value.
 pub const fn auto_update(system: System) -> bool {
     matches!(system, System::Macos)
 }
@@ -466,7 +466,9 @@ pub(crate) enum Address {
     Homepage,
     /// The maker's e-mail address, opened in the mail client.
     Email,
-    /// Garim's newest release on GitHub, opened in the browser from About
+    /// The maker's GitHub page, opened in the browser.
+    Github,
+    /// Garim's newest release on GitHub, opened in the browser from 버전
     /// when the update check found a newer version (ADR-0026).
     Releases,
     /// The system's camera-privacy pane, where the user turns on camera
@@ -564,6 +566,7 @@ impl Address {
         match self {
             Address::Homepage => "https://netwalk.me",
             Address::Email => "mailto:sh@netwalk.me",
+            Address::Github => "https://github.com/ndotcom",
             Address::Releases => "https://github.com/ndotcom/garim/releases/latest",
             Address::CameraSettings if cfg!(target_os = "macos") => MACOS_CAMERA_PANE,
             Address::CameraSettings => WINDOWS_CAMERA_PANE,
@@ -2888,9 +2891,10 @@ mod tests {
         }
     }
 
-    const ADDRESSES: [Address; 5] = [
+    const ADDRESSES: [Address; 6] = [
         Address::Homepage,
         Address::Email,
+        Address::Github,
         Address::Releases,
         Address::CameraSettings,
         Address::CameraExtensionSettings,
@@ -2925,13 +2929,15 @@ mod tests {
 
     #[test]
     fn the_opened_addresses_are_the_shown_ones() {
-        use crate::window::about_view::{EMAIL, HOMEPAGE};
+        use crate::window::info_view::{EMAIL, GITHUB, HOMEPAGE};
         assert_eq!(Address::Homepage.text(), format!("https://{HOMEPAGE}"));
         assert_eq!(Address::Email.text(), format!("mailto:{EMAIL}"));
+        assert_eq!(Address::Github.text(), format!("https://{GITHUB}"));
+        assert_eq!(Address::Github.text(), "https://github.com/ndotcom");
         // The newest release under the section shown: GitHub redirects
         // `/latest` to that release's own page, so no text shown before the
         // release exists could be the final address.
-        use crate::window::about_view::RELEASES_SHOWN;
+        use crate::window::info_view::RELEASES_SHOWN;
         assert_eq!(
             Address::Releases.text(),
             format!("https://{RELEASES_SHOWN}/latest")
@@ -2962,7 +2968,7 @@ mod tests {
             let text = address.text();
             let allowed: &[&str] = match address {
                 Address::Homepage | Address::Email => &["https://", "mailto:"],
-                Address::Releases => &["https://"],
+                Address::Github | Address::Releases => &["https://"],
                 Address::CameraSettings => &["x-apple.systempreferences:", "ms-settings:"],
                 Address::CameraExtensionSettings => &["x-apple.systempreferences:"],
             };
@@ -2977,14 +2983,14 @@ mod tests {
 
     #[test]
     fn the_failure_line_names_the_kind_and_not_the_address() {
-        use crate::window::about_view::{EMAIL, HOMEPAGE};
+        use crate::window::info_view::{EMAIL, GITHUB, HOMEPAGE};
         for address in ADDRESSES {
             let line = crate::test_log::captured(|| log_failure(address, Some(31)));
             assert!(line.contains("WARN"), "{line}");
             assert!(line.contains("could not open an address"), "{line}");
             assert!(line.contains(&format!("kind={address:?}")), "{line}");
             assert!(line.contains("code=31"), "{line}");
-            for shown in [HOMEPAGE, EMAIL, address.text()] {
+            for shown in [HOMEPAGE, EMAIL, GITHUB, address.text()] {
                 assert!(!line.contains(shown), "{line}");
             }
         }
