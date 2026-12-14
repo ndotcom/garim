@@ -51,10 +51,11 @@
 //! Settings scrolled so that the language group's heading and field show,
 //! with the list closed and nothing focused; `camera` as Settings with the
 //! camera group's list open, and `camera-row` with the group's heading and
-//! field shown, its list closed and nothing focused (both show the group
-//! only with `--cameras`). `--cameras long | absent` makes the fake list
-//! cameras with invented names, for pictures of that group: `long` lists
-//! four (a short name, two of one name, one of 64 Hangul characters) and
+//! field shown, its list closed and nothing focused (both are refused
+//! without `--cameras`, under which no group shows). `--cameras long |
+//! absent` makes the fake list cameras with invented names, for pictures of
+//! that group: `long` lists four (a short name, two of one name, one of 64
+//! characters of Hangul and spaces) and
 //! stores the 64-character one; `absent` lists two and stores a camera it
 //! does not hold, which the group shows as not connected. The harness's
 //! feed starts the loop whatever is chosen. `--screen picker` needs
@@ -357,8 +358,8 @@ enum Screen {
 /// The names are invented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cameras {
-    /// Four cameras: a short name, two of one name, and one of 64 Hangul
-    /// characters, which is stored.
+    /// Four cameras: a short name, two of one name, and one of 64
+    /// characters of Hangul and spaces, which is stored.
     Long,
     /// Two cameras, and a stored one the listing does not hold.
     Absent,
@@ -535,6 +536,12 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     // is drawn for a stored 이미지 with the background model usable.
     let link_drawn = background == BackgroundEffect::Picture && model == Model::Present;
     if start == StartScreen::Picker && !link_drawn {
+        return None;
+    }
+    // Settings shows its camera group only for a listing: without
+    // `--cameras` the fake lists none, and these screens would show no group.
+    let camera_screen = matches!(start, StartScreen::CameraList | StartScreen::CameraRow);
+    if camera_screen && cameras.is_none() {
         return None;
     }
     Some(Options {
@@ -984,7 +991,9 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 31] = [
+        let refused: [&[&str]; 33] = [
+            &["--screen", "camera"],
+            &["--screen", "camera-row", "--language", "ko"],
             &["--screen", "nope"],
             &["--screen"],
             &["--screen", "settings", "--screen", "help"],
@@ -1029,6 +1038,8 @@ mod tests {
             let options = parsed(&["--cameras", name, "--screen", "camera"]).unwrap();
             assert_eq!(options.cameras, Some(cameras), "{name}");
             assert_eq!(options.start, StartScreen::CameraList, "{name}");
+            let options = parsed(&["--screen", "camera-row", "--cameras", name]).unwrap();
+            assert_eq!(options.start, StartScreen::CameraRow, "{name}");
         }
         let refused: [&[&str]; 4] = [
             &["--cameras", "nope"],
@@ -1041,8 +1052,8 @@ mod tests {
         }
     }
 
-    /// `long`: four cameras, one named with 64 Hangul characters (the most
-    /// a label keeps), two of one Latin name, one short; the 64-character
+    /// `long`: four cameras, one named with 64 characters of Hangul and
+    /// spaces (the most a label keeps), two of one Latin name, one short; the 64-character
     /// one stored and listed.
     #[test]
     fn the_long_listing_holds_a_64_character_name_twins_and_a_short_one() {
@@ -1112,8 +1123,6 @@ mod tests {
             ("help", StartScreen::Help),
             ("language", StartScreen::LanguageList),
             ("language-row", StartScreen::LanguageRow),
-            ("camera", StartScreen::CameraList),
-            ("camera-row", StartScreen::CameraRow),
         ];
         for (name, start) in names {
             let options = parsed(&["emoji", "--screen", name]).unwrap();

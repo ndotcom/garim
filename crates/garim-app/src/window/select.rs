@@ -223,7 +223,8 @@ fn finish(
     }
     state.was_open = Popup::is_id_open(ui.ctx(), list_id(id));
     state.pass = ui.ctx().cumulative_pass_nr();
-    state.field_rect = Some(rect);
+    // Grown as the list's rectangle is, for the guard of `vanished`.
+    state.field_rect = Some(rect.expand(ui.style().interaction.interact_radius));
     let shown = (enabled, state.was_open && pass.described);
     describe(ui, (id, labelled_by, rect), entries, chosen, &state, shown);
     ui.data_mut(|data| data.insert_temp(state_id(id), state));
@@ -260,9 +261,11 @@ const GUARD: f64 = 0.5;
 /// shown, taking nothing, while the list is open, so that egui already
 /// knows it (an area is never hit in the pass it first appears in); and
 /// taking presses and releases, with nothing under it reached, while
-/// [`State::guard`] runs, with a repaint asked for at its end. It paints
-/// nothing, allocates nothing, is no Tab stop, and lies on the order above
-/// the page and under the open list.
+/// [`State::guard`] runs, with a repaint asked for at its end. After a
+/// close by a change it covers the list's rectangle; after [`vanished`],
+/// the rectangle that holds the list's and the field's, each grown by the
+/// radius. It paints nothing, allocates nothing, is no Tab stop, and lies
+/// on the order above the page and under the open list.
 fn guard(ctx: &Context, id: Id, state: &State, now: f64) {
     let (rect, guarding) = match (state.guard, state.list_rect) {
         (Some((rect, until)), _) => {
@@ -397,7 +400,8 @@ struct State {
     /// Where a list closed by a change stood, and the input time until
     /// which presses there reach nothing.
     guard: Option<(Rect, f64)>,
-    /// The field's rectangle in the last pass that drew it.
+    /// The field's rectangle in the last pass that drew it, grown by the
+    /// interaction radius.
     field_rect: Option<Rect>,
     /// egui's number of the last pass that drew the control or was told
     /// it was not drawn: [`vanished`] guards only a list open in the pass
@@ -1883,10 +1887,62 @@ mod tests {
         assert_eq!(window.under_clicks, 1, "not taken after the guard's time");
     }
 
-    /// The vanished guard covers the field and the list together, down to
-    /// the list's bottom edge, from the first press after the call. (The
-    /// area's own widget keeps the list's size for that pass; its content,
-    /// sized to the whole guard in the pass, is what covers the rest.)
+    /// The list open and settled, a button on the page at the rect `under`
+    /// makes of the field, and one pass at `T` that draws the button. The
+    /// field's rect.
+    fn with_a_button_by_the_field(under: fn(Rect) -> Rect) -> (Window, Rect) {
+        let mut window = window();
+        window.settled();
+        let field = window.field();
+        window.under = Some(under(field));
+        window.pass_at(T, Vec::new());
+        assert!(window.open());
+        (window, field)
+    }
+
+    /// The control stops being drawn (`vanished`), and a press comes in
+    /// the very next pass at `at`.
+    fn vanish_and_press(window: &mut Window, at: Pos2) {
+        window.drawn = false;
+        window.vanish = true;
+        window.pass_at(T + 0.02, Vec::new());
+        window.pass_at(T + 0.04, vec![Event::PointerMoved(at), button(at, true)]);
+        window.pass_at(T + 0.06, vec![button(at, false)]);
+    }
+
+    /// Where the field stood is guarded as where the list stood: a button
+    /// that stands there once the control is gone takes no press.
+    #[test]
+    fn a_vanished_select_guards_where_its_field_stood() {
+        let (mut window, field) = with_a_button_by_the_field(|field| field.shrink(4.0));
+        vanish_and_press(&mut window, field.center());
+        assert_eq!(window.under_clicks, 0);
+    }
+
+    /// The field's rectangle is grown by the interaction radius, as the
+    /// list's is: a press 2 points inside that margin, above the field,
+    /// where nothing of the list reaches, takes nothing under it.
+    #[test]
+    fn a_vanished_select_guards_the_margin_above_its_field() {
+        let above = |field: Rect| {
+            Rect::from_min_max(
+                pos2(field.left() + 20.0, field.top() - 14.0),
+                pos2(field.left() + 200.0, field.top() - 1.0),
+            )
+        };
+        let (mut window, field) = with_a_button_by_the_field(above);
+        let radius = window.ctx.global_style().interaction.interact_radius;
+        let at = pos2(field.left() + 100.0, field.top() - radius + 2.0);
+        vanish_and_press(&mut window, at);
+        assert_eq!(window.under_clicks, 0);
+    }
+
+    /// The guard reaches its whole rectangle in the first pass after the
+    /// call, down to the old list's bottom edge: the area's own widget
+    /// keeps the list's size for that pass, and its content, sized to the
+    /// whole guard in the pass, covers the rest. The field's part of it is
+    /// proven by `a_vanished_select_guards_where_its_field_stood` here and
+    /// by the settings tests where a face-lost row moves under it.
     #[test]
     fn a_vanished_select_guards_down_to_its_old_lists_bottom() {
         let near_the_bottom = |list: Rect| {

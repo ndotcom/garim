@@ -460,10 +460,30 @@ fn the_camera_group_vanishing_under_its_open_list_guards_where_the_list_stood() 
 /// is reported, and the same click after the guard's time is taken.
 #[test]
 fn the_camera_group_vanishing_under_its_open_list_guards_where_its_field_stood() {
+    let row = vanished_field_press(|field| field.center());
+    assert!(row, "no other face-lost row where the field's centre stood");
+}
+
+/// The same 2 points inside the field's top edge. (Above the field, where
+/// only its grown margin reaches, stands a heading here and nothing to
+/// click: `select.rs` proves that margin with a button placed there.)
+#[test]
+fn the_camera_group_vanishing_guards_the_fields_top_edge() {
+    vanished_field_press(|field| pos2(field.center().x, field.top() + 2.0));
+}
+
+/// The camera list open on a screen storing 영상을 끄기; the group dropped
+/// for the pass right before a press at `at` of the field's old rectangle:
+/// nothing is reported and the user is
+/// unchanged. When a face-lost row that is not chosen and does not ask
+/// stands there after the drop, the same click after the guard's time
+/// chooses it. Returns whether such a row stood there.
+fn vanished_field_press(at: impl Fn(Rect) -> egui::Pos2) -> bool {
     let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
     screen.user = covering();
     let tree = screen.open_camera();
-    let at = bounds(camera_combo(&tree, &screen.strings).1).center();
+    let field = bounds(camera_combo(&tree, &screen.strings).1);
+    let at = at(field);
     screen.camera = None;
     let tree = screen.pass(Vec::new());
     let under = FACE_LOST.iter().find(|choice| {
@@ -471,8 +491,7 @@ fn the_camera_group_vanishing_under_its_open_list_guards_where_its_field_stood()
         tree.named(&name)
             .is_some_and(|node| bounds(node).contains(at))
     });
-    let choice = under.expect("no face-lost row where the field stood");
-    assert!(!choice.asks_first && choice.value != screen.user.face_lost);
+    let choice = under.filter(|choice| !choice.asks_first && choice.value != screen.user.face_lost);
     let button = |pressed| egui::Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Primary,
@@ -486,10 +505,13 @@ fn the_camera_group_vanishing_under_its_open_list_guards_where_its_field_stood()
         [pressed, screen.out]
     };
     for out in click(&mut screen) {
-        assert_eq!(out.chosen, None);
-        assert!(!out.ask_as_is);
+        assert_eq!(out.chosen, None, "{at:?}");
+        assert!(!out.ask_as_is, "{at:?}");
     }
-    assert_eq!(screen.user, covering());
+    assert_eq!(screen.user, covering(), "{at:?}");
+    let Some(choice) = choice else {
+        return false;
+    };
     // 36 passes of a sixtieth of a second: past the guard's half second.
     for _ in 0..36 {
         screen.pass(Vec::new());
@@ -498,7 +520,8 @@ fn the_camera_group_vanishing_under_its_open_list_guards_where_its_field_stood()
         face_lost: choice.value,
         ..covering()
     };
-    assert_eq!(click(&mut screen)[1].chosen, Some(expected));
+    assert_eq!(click(&mut screen)[1].chosen, Some(expected), "{at:?}");
+    true
 }
 
 /// A screen storing 영상을 끄기 with its camera list open, the centre of
