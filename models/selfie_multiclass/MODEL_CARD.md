@@ -148,11 +148,19 @@ bundled file. That is float32 rounding between two runtimes.
 Time per run (Apple M1, macOS 26.6.2, the product's ONNX Runtime 1.31.0
 through `ort` 2.0.0-rc.15, intra-op spinning off, 30 warm-up and 300 timed
 runs on synthetic inputs, one-minute load average under 4 before each
-row, 2026-12-14): CPU, one thread, median 130.6 ms; CPU, four threads,
-43.0 ms; CoreML execution provider as an MLProgram (compute units ALL),
-18.7 ms, with 217 of the graph's 220 nodes placed on CoreML (4
-partitions). The file as converted, without the padding rewrite, does not
-build as an MLProgram.
+row, 2026-12-14), each row with the file it ran:
+
+- CPU, one thread, median 130.6 ms, and CPU, four threads, 43.0 ms: the
+  file as converted, WITHOUT the padding rewrite (the intermediate,
+  `4ffdf542…b04c`). No CPU timing was taken on the bundled file. The two give
+  bit-identical outputs on the CPU provider, since the rewrite changes no
+  arithmetic; their run times were not compared.
+- CoreML execution provider as an MLProgram (compute units ALL), median
+  18.7 ms: the bundled file. 217 of 220 nodes were placed on CoreML (4
+  partitions); 220 as ONNX Runtime counted them in that run, against the
+  file's 234.
+- The file without the padding rewrite does not build as an MLProgram
+  (compute units ALL, CPUAndGPU and CPUOnly).
 
 The measurements behind this card, with the scripts to redo the
 conversion and the comparison, are in
