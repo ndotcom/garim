@@ -367,7 +367,11 @@ directory (on macOS ~/Library/Caches/me.netwalk.garim/coreml/). The tool
 refuses the option while Garim runs, and HOLDS GARIM'S ONE-INSTANCE LOCK
 UNTIL IT EXITS: Garim cannot be started meanwhile, and a run that is
 stuck blocks Garim's start: end it. Start such a run under a time bound
-and check afterwards that nothing is left running. Elsewhere than macOS
+and check afterwards that nothing is left running. Do not start the tool
+while Garim is restarting itself (after an update or a repair): a tool
+started in that moment takes the lock and the new Garim does not come up.
+Taking the lock as Garim does, the tool may create Garim's configuration
+directory and its lock file if they do not exist. Elsewhere than macOS
 the run falls back to the landscape model and says so, after making and
 sweeping the same directory under the user's cache directory. The run is
 warm when the cache entry of this build exists, and otherwise spends its
@@ -1102,19 +1106,29 @@ fn multiclass_source(options: &Options) -> Option<MulticlassSource> {
     })
 }
 
+/// What the run keeps of its segmenter stage for the summary: the ONE
+/// choice (the very `Arc` the factory and `Pipeline::start` hold), the
+/// timed runs and the segmenters built.
+struct Kept {
+    choice: Arc<SegmenterChoice>,
+    runs: Arc<Mutex<Vec<Duration>>>,
+    builds: Arc<AtomicU32>,
+}
+
 /// The run's ONE choice of segmenter (multiclass with `--multiclass`, else
 /// landscape) and the product's background factory over `landscape` and
 /// the multiclass source, holding that same choice, each segmenter timed
-/// into `runs`. The caller hands the choice to `Pipeline::start` and keeps
-/// it for the summary. Without `--multiclass` the factory builds the
-/// landscape model exactly as `segmenter_factory_or_none` does.
+/// and counted into what is kept. The runs' vector has room for `frames`
+/// runs, made here before the start, so a run never grows it. Without
+/// `--multiclass` the factory builds the landscape model exactly as
+/// `segmenter_factory_or_none` does.
 fn segmenter_stage(
     options: &Options,
     landscape: Option<SegmenterSource>,
-    runs: &Arc<Mutex<Vec<Duration>>>,
+    frames: usize,
 ) -> (
     impl FnMut() -> Result<TimedSegmenter<AnySegmenter>, StageError> + Send + 'static,
-    Arc<SegmenterChoice>,
+    Kept,
 ) {
     let multiclass = multiclass_source(options);
     let start = if multiclass.is_some() {
@@ -1122,16 +1136,23 @@ fn segmenter_stage(
     } else {
         SegmenterKind::Landscape
     };
-    let choice = Arc::new(SegmenterChoice::new(start));
-    let mut make = background_factory(landscape, multiclass, Arc::clone(&choice));
-    let runs = Arc::clone(runs);
+    let kept = Kept {
+        choice: Arc::new(SegmenterChoice::new(start)),
+        runs: Arc::new(Mutex::new(Vec::with_capacity(frames))),
+        builds: Arc::default(),
+    };
+    let mut make = background_factory(landscape, multiclass, Arc::clone(&kept.choice));
+    let (runs, builds) = (Arc::clone(&kept.runs), Arc::clone(&kept.builds));
     let factory = move || {
-        make().map(|inner| TimedSegmenter {
-            inner,
-            runs: Arc::clone(&runs),
+        make().map(|inner| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            TimedSegmenter {
+                inner,
+                runs: Arc::clone(&runs),
+            }
         })
     };
-    (factory, choice)
+    (factory, kept)
 }
 
 /// A missing `--multiclass` file stops the tool before the run: a mistyped
@@ -1165,6 +1186,8 @@ fn lock_refused(refusal: garim_app::instance::Refusal) -> Failure {
             "--multiclass: Garim's one-instance lock could not be tried ({kind}); \
              the run is refused, since it cannot tell that Garim is not running"
         ),
+        // `instance::acquire` never gives this (only the product's start on
+        // Windows makes it, before the lock is tried); refused all the same.
         Refusal::BelowMedium => "--multiclass: Garim's one-instance lock was not tried".to_owned(),
     })
 }
@@ -1918,8 +1941,10 @@ struct Measured {
     /// frame; empty without `--background`.
     segmenter_runs: Vec<Duration>,
     /// The run's one choice of segmenter, for the summary's line on the
-    /// kind at the end; `None` until `measure` sets it.
+    /// kind at the end; `None` until `finished` sets it.
     choice: Option<Arc<SegmenterChoice>>,
+    /// Segmenters the product's factory built in the run.
+    segmenter_builds: u32,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -2044,12 +2069,15 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
     );
     if let Some(ask) = &options.background {
         let state = measured.status.background;
-        // Only with `--multiclass`: the kind the run ended on.
+        // Only with `--multiclass`: the kind the run ended on, and whether
+        // the factory built any segmenter (on the multiclass choice, every
+        // build was a multiclass one: the choice never returns to it).
+        let built = measured.segmenter_builds > 0;
         let end = ask
             .multiclass
             .as_ref()
             .and(measured.choice.as_ref())
-            .map(|choice| choice.kind());
+            .map(|choice| (choice.kind(), built));
         let effect = (&measured.status.timing, end);
         background_lines(&mut text, state, records, &measured.segmenter_runs, effect);
     }
@@ -2069,7 +2097,7 @@ fn background_lines(
     state: BackgroundState,
     records: &[Record],
     runs: &[Duration],
-    (timing, end): (&Timing, Option<SegmenterKind>),
+    (timing, end): (&Timing, Option<(SegmenterKind, bool)>),
 ) {
     let known: Vec<(usize, bool)> = records
         .iter()
@@ -2114,8 +2142,10 @@ fn background_lines(
 /// (`Timing::effect_frames` and `matte_frames`, the matte's sizes in
 /// `garim_render::MATTE_SIZES`' order: landscape, then multiclass), the
 /// caveat that they count this run's pace, and with `--multiclass` the
-/// kind the run ended on (`end`).
-fn effect_lines(text: &mut String, timing: &Timing, end: Option<SegmenterKind>) {
+/// kind the run ended on and whether the factory built a segmenter
+/// (`end`): a run that ended on the multiclass choice without a build
+/// (the effect never ran) says "multiclass (not built)".
+fn effect_lines(text: &mut String, timing: &Timing, end: Option<(SegmenterKind, bool)>) {
     let [landscape, multiclass] = timing.matte_frames;
     let without = timing
         .effect_frames
@@ -2129,10 +2159,11 @@ fn effect_lines(text: &mut String, timing: &Timing, end: Option<SegmenterKind>) 
         "# (counted at this run's pace: frames from disk and a sink that never blocks; \
          not a camera under a meeting app's load)\n",
     );
-    if let Some(end) = end {
-        let word = match end {
-            SegmenterKind::Multiclass => "multiclass",
-            SegmenterKind::Landscape => "landscape (fell back)",
+    if let Some((end, built)) = end {
+        let word = match (end, built) {
+            (SegmenterKind::Multiclass, true) => "multiclass",
+            (SegmenterKind::Multiclass, false) => "multiclass (not built)",
+            (SegmenterKind::Landscape, _) => "landscape (fell back)",
         };
         text.push_str(&format!("# segmenter kind at the end: {word}\n"));
     }
@@ -2355,6 +2386,44 @@ fn replay(
     export: Option<Exporter>,
     segmenter: Option<matte::SegmenterFactory>,
 ) -> Result<Measured, Failure> {
+    let (replay, kept) = real_replay(options, (paths, offsets), segmenter)?;
+    let measured = replay_with(options, replay, export)?;
+    Ok(finished(measured, kept))
+}
+
+/// What a replay measured, with what the run kept of its segmenter: the
+/// timed runs, the count of segmenters built, and the run's one choice
+/// for the summary.
+fn finished(mut measured: Measured, kept: Kept) -> Measured {
+    measured.segmenter_runs = std::mem::take(&mut *locked(&kept.runs));
+    measured.segmenter_builds = kept.builds.load(Ordering::Relaxed);
+    measured.choice = Some(kept.choice);
+    measured
+}
+
+/// The replay of the real stages, as the product builds them, and what the
+/// run keeps of its segmenter stage; `Replay::choice` is the very choice
+/// kept. Opens nothing and builds no model.
+#[expect(
+    clippy::type_complexity,
+    reason = "the real stages' factories, named once for their one caller"
+)]
+fn real_replay(
+    options: &Options,
+    (paths, offsets): (Vec<String>, Vec<Duration>),
+    segmenter: Option<matte::SegmenterFactory>,
+) -> Result<
+    (
+        Replay<
+            impl FnMut() -> Result<garim_vision::YunetDetector, StageError> + Send + 'static,
+            impl FnMut() -> Result<garim_vision::Landmarker, StageError> + Send + 'static,
+            impl FnMut() -> Result<TimedSegmenter<AnySegmenter>, StageError> + Send + 'static,
+            impl FnMut(RenderSettings) -> Result<garim_render::FrameCover, StageError> + Send + 'static,
+        >,
+        Kept,
+    ),
+    Failure,
+> {
     let artwork = artwork::load().map_err(|error| {
         Failure::Setup(format!(
             "the bundled artwork did not decode ({})",
@@ -2363,10 +2432,8 @@ fn replay(
     })?;
     let (detector, landmarks, background_model) = sources(options);
     let settings = run_settings(options, &artwork);
-    // Made before the start with room for one run per replayed frame, so a
-    // run on the matte thread never grows it (`TimedSegmenter`).
-    let runs = Arc::new(Mutex::new(Vec::with_capacity(offsets.len())));
-    let (segmenter_factory, choice) = segmenter_stage(options, background_model, &runs);
+    // One run per replayed frame fits without growing (`TimedSegmenter`).
+    let (segmenter_factory, kept) = segmenter_stage(options, background_model, offsets.len());
     let composite = options.matte.as_ref().filter(|ask| ask.composite);
     let matte = segmenter.map(|make| matte::MatteSetup {
         make,
@@ -2393,12 +2460,9 @@ fn replay(
         signals: Arc::default(),
         guard: lockstep::GUARD,
         matte,
-        choice: Arc::clone(&choice),
+        choice: Arc::clone(&kept.choice),
     };
-    let mut measured = replay_with(options, replay, export)?;
-    measured.segmenter_runs = std::mem::take(&mut *locked(&runs));
-    measured.choice = Some(choice);
-    Ok(measured)
+    Ok((replay, kept))
 }
 
 /// What one replay runs: the clip and each replayed frame's time after the
@@ -2678,6 +2742,7 @@ fn collect(
         matte: None,
         segmenter_runs: Vec::new(),
         choice: None,
+        segmenter_builds: 0,
     }
 }
 
@@ -4545,6 +4610,7 @@ mod tests {
             matte: None,
             segmenter_runs: Vec::new(),
             choice: None,
+            segmenter_builds: 0,
         }
     }
 
@@ -6288,26 +6354,37 @@ mod tests {
         assert!(multiclass_source(&background_options(false)).is_none());
     }
 
-    /// The factory holds the very choice the stage returns (its count
-    /// grows by the factory's clone), and that choice is what the run
-    /// carries to `Pipeline::start` and to the summary (`Replay::choice`,
-    /// `Measured::choice`); it starts at Multiclass with the option and at
-    /// Landscape without, and then the factory has no multiclass part.
+    /// The run's one choice: the `Replay` the real run starts carries the
+    /// very `Arc` kept for the summary (`ptr_eq`), the segmenter's factory
+    /// holds a third share of it (the strong count; nothing else holds
+    /// one), and `finished` hands that same `Arc` to `Measured`. It starts
+    /// at Multiclass with the option and at Landscape without, and then the
+    /// factory has no multiclass part. The one link left to the code is
+    /// `replay_with` passing `Replay::choice` on to `Pipeline::start`
+    /// (through `start` and `start_pipeline`): reaching it would start a
+    /// pipeline.
     #[test]
-    fn one_choice_is_shared_by_the_factory_the_pipeline_and_the_summary() {
+    fn one_choice_is_held_by_the_factory_the_replay_and_the_summary() {
         for (multiclass, kind) in [
             (true, garim_vision::SegmenterKind::Multiclass),
             (false, garim_vision::SegmenterKind::Landscape),
         ] {
             let options = background_options(multiclass);
-            let runs = Arc::new(Mutex::new(Vec::new()));
-            let (landscape, multiclass_part) = (sources(&options).2, multiclass_source(&options));
-            assert_eq!(multiclass_part.is_some(), multiclass);
-            let (factory, choice) = segmenter_stage(&options, landscape, &runs);
-            assert_eq!(Arc::strong_count(&choice), 2, "the factory holds this one");
-            assert_eq!(choice.kind(), kind);
-            drop(factory);
-            assert_eq!(Arc::strong_count(&choice), 1);
+            assert_eq!(multiclass_source(&options).is_some(), multiclass);
+            let clip = (vec!["a".to_owned()], vec![Duration::ZERO]);
+            let Ok((replay, kept)) = real_replay(&options, clip, None) else {
+                panic!("the replay was not built");
+            };
+            assert!(Arc::ptr_eq(&replay.choice, &kept.choice), "{multiclass}");
+            assert_eq!(Arc::strong_count(&kept.choice), 3, "{multiclass}");
+            assert_eq!(kept.choice.kind(), kind);
+            let choice = Arc::clone(&kept.choice);
+            drop(replay);
+            let measured = finished(measured(), kept);
+            let Some(summary) = measured.choice.as_ref() else {
+                panic!("no choice for the summary");
+            };
+            assert!(Arc::ptr_eq(summary, &choice), "{multiclass}");
         }
     }
 
@@ -6343,7 +6420,7 @@ mod tests {
             (Landscape, "landscape (fell back)"),
         ] {
             let mut text = String::new();
-            effect_lines(&mut text, &timing, Some(end));
+            effect_lines(&mut text, &timing, Some((end, true)));
             assert!(
                 text.ends_with(&format!("{caveat}# segmenter kind at the end: {word}\n")),
                 "{text}"
@@ -6363,19 +6440,47 @@ mod tests {
     #[test]
     fn a_held_or_untried_lock_refuses_the_multiclass_run() {
         use garim_app::instance::Refusal;
-        for refusal in [
-            Refusal::Held,
-            Refusal::Unavailable(std::io::ErrorKind::NotFound),
+        for (refusal, expected) in [
+            (
+                Refusal::Held,
+                "--multiclass: Garim is running; quit it first",
+            ),
+            (
+                Refusal::Unavailable(std::io::ErrorKind::NotFound),
+                "--multiclass: Garim's one-instance lock could not be tried (entity not \
+                 found); the run is refused, since it cannot tell that Garim is not running",
+            ),
+            (
+                Refusal::BelowMedium,
+                "--multiclass: Garim's one-instance lock was not tried",
+            ),
         ] {
             let Failure::Setup(words) = lock_refused(refusal) else {
                 panic!("{refusal:?}");
             };
-            assert!(words.contains("--multiclass"), "{words}");
+            assert_eq!(words, expected, "{refusal:?}");
         }
-        let Failure::Setup(words) = lock_refused(Refusal::Held) else {
-            unreachable!()
-        };
-        assert!(words.contains("quit it first"), "{words}");
+    }
+
+    /// The end-kind line: multiclass when a multiclass segmenter was built
+    /// and the run ended on it; "not built" when the run ended on the
+    /// multiclass choice and the factory never built one; landscape (fell
+    /// back) otherwise.
+    #[test]
+    fn the_end_kind_line_says_whether_the_multiclass_model_was_built() {
+        use garim_vision::SegmenterKind::{Landscape, Multiclass};
+        for (end, word) in [
+            ((Multiclass, true), "multiclass"),
+            ((Multiclass, false), "multiclass (not built)"),
+            ((Landscape, true), "landscape (fell back)"),
+        ] {
+            let mut text = String::new();
+            effect_lines(&mut text, &Timing::ZERO, Some(end));
+            assert!(
+                text.ends_with(&format!("# segmenter kind at the end: {word}\n")),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -6386,6 +6491,10 @@ mod tests {
             "QUIT GARIM FIRST",
             "# effect frames:",
             "# segmenter kind at the end:",
+            "HOLDS GARIM'S ONE-INSTANCE LOCK UNTIL IT EXITS",
+            "for macOS",
+            "while Garim is restarting itself",
+            "may create Garim's configuration directory and its lock file",
         ] {
             assert!(usage.contains(words), "{words}");
         }
@@ -6418,7 +6527,7 @@ mod tests {
             BackgroundState::CannotRun,
             &records,
             &[],
-            (&Timing::ZERO, Some(SegmenterKind::Landscape)),
+            (&Timing::ZERO, Some((SegmenterKind::Landscape, true))),
         );
         assert_eq!(
             text,
