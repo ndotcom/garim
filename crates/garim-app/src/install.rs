@@ -761,7 +761,11 @@ mod tests {
     }
 
     /// A look that fails (a directory the user cannot search) is the
-    /// landscape model, not an error.
+    /// landscape model, not an error. The closed directory is probed
+    /// first: a process that can still read it (a superuser) cannot make
+    /// the look fail, and the assertion is skipped with a printed reason.
+    /// The permissions are restored before any assertion, so a failure
+    /// never leaves a closed directory in the temporary tree.
     #[cfg(unix)]
     #[test]
     fn a_file_that_cannot_be_looked_at_starts_at_landscape() {
@@ -770,8 +774,13 @@ mod tests {
         let paths = locate(&exe, Layout::MacBundle).unwrap();
         let closed = tree.0.join("Garim.app/Contents/Resources/models");
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let still_readable = std::fs::read_dir(&closed).is_ok();
         let start = segmenter_start(&paths);
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if still_readable {
+            println!("skipped: this process reads a directory of mode 000 (a superuser)");
+            return;
+        }
         assert_eq!(start, SegmenterKind::Landscape);
     }
 

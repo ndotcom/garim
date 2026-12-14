@@ -9,6 +9,9 @@
 //! Only this module makes, lists or removes anything there; it touches
 //! nothing above `coreml/`. Everything here is best effort and logs
 //! nothing: the caller logs kinds and counts, never a name or a path.
+//!
+//! Apple's runtime keeps a cache of its own beside this one, named for the
+//! process; Garim neither names nor removes it.
 
 use std::fs;
 use std::io;
@@ -96,8 +99,11 @@ pub(crate) struct Sweep {
 
 /// Removes every entry of `coreml` but `keep`: a real directory with its
 /// tree (`remove_tree`), anything else (a file, a link) unlinked itself,
-/// so a link is never followed. A sibling that cannot be removed is left
-/// and counted. A missing or unlistable `coreml` sweeps nothing.
+/// so a link is never followed; a file a user put there is removed too. A
+/// sibling that cannot be removed is left and counted. A missing or
+/// unlistable `coreml` sweeps nothing, and so does one that is not a real
+/// directory or whose parent (Garim's cache directory) is not: checked
+/// here, before anything is listed, whatever the caller checked before.
 pub(crate) fn sweep_siblings(coreml: &Path, keep: &str) -> Sweep {
     let mut sweep = Sweep {
         removed: 0,
@@ -120,7 +126,9 @@ pub(crate) fn sweep_siblings(coreml: &Path, keep: &str) -> Sweep {
 }
 
 /// Removes `path`: a real directory with its tree, anything else unlinked
-/// itself. Whether it is gone.
+/// itself. Whether it is gone. `path` must be an entry inside `coreml`
+/// (the one [`make_entry`] answered, or one [`sweep_siblings`] listed):
+/// nothing here checks where it lies.
 pub(crate) fn remove_entry(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => super::update_dir::remove_tree(path),
@@ -355,6 +363,35 @@ mod tests {
             make_entry(&coreml, "other").unwrap();
             symlink(&outside, coreml.join("e")).unwrap();
             assert!(make_entry(&coreml, "e").is_err());
+        }
+
+        /// A `coreml` that is a link (or a link at Garim's cache directory
+        /// above it) is not listed: nothing where it points is removed and
+        /// the sweep reports nothing.
+        #[test]
+        fn the_sweep_lists_nothing_through_a_link() {
+            let scratch = Scratch::new("coreml-sweep-through-link");
+            let coreml = coreml_in(&scratch);
+            let outside = scratch.dir().join("outside");
+            fs::create_dir_all(outside.join("dir")).unwrap();
+            fs::write(outside.join("theirs"), b"x").unwrap();
+            fs::create_dir_all(coreml.parent().unwrap()).unwrap();
+            symlink(&outside, &coreml).unwrap();
+            let none = Sweep {
+                removed: 0,
+                left: 0,
+            };
+            assert_eq!(sweep_siblings(&coreml, "kept"), none);
+            assert_eq!(names(&outside), ["dir", "theirs"]);
+            fs::remove_file(&coreml).unwrap();
+            let garims = coreml.parent().unwrap();
+            fs::remove_dir(garims).unwrap();
+            fs::create_dir_all(scratch.dir().join("elsewhere").join("coreml")).unwrap();
+            let stale = scratch.dir().join("elsewhere").join("coreml").join("stale");
+            fs::write(&stale, b"x").unwrap();
+            symlink(scratch.dir().join("elsewhere"), garims).unwrap();
+            assert_eq!(sweep_siblings(&coreml, "kept"), none);
+            assert!(stale.exists());
         }
 
         /// A link among the siblings is unlinked itself; what it points to

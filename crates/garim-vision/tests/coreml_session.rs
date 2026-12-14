@@ -111,6 +111,27 @@ fn on_coreml(model: &[u8], cache: &Cache, test: &str) -> Option<MulticlassSegmen
     }
 }
 
+/// `GARIM_REQUIRE_COREML=1` turns a skip into a failure: the switch reads
+/// exactly `1`, and an unbuilt session is then a failure, else a skip.
+#[test]
+fn a_required_coreml_that_does_not_build_fails() {
+    for (value, required) in [
+        (Some("1"), true),
+        (Some("0"), false),
+        (Some(""), false),
+        (Some(" 1"), false),
+        (None, false),
+    ] {
+        assert_eq!(
+            coreml_required(value.map(std::ffi::OsString::from)),
+            required,
+            "{value:?}"
+        );
+    }
+    assert!(unbuilt("no provider", true).is_err());
+    assert_eq!(unbuilt("no provider", false), Ok(()));
+}
+
 /// Distinct values in [-1, 1), as `segmenter_input_for` writes them.
 fn ramp() -> Vec<f32> {
     (0..INPUT_LEN)
@@ -200,7 +221,10 @@ fn two_models_with_the_same_tensor_names_each_run_their_own_weights() {
 }
 
 /// A path that is not UTF-8 cannot be handed to the runtime as given, and
-/// is refused rather than changed into another directory.
+/// is refused rather than changed into another directory. Unix only:
+/// `std::os::unix` is how this test file builds such a path (the crate's
+/// source names no `std::os::unix`). It proves the refusal on macOS only:
+/// elsewhere the CoreML provider fails to register either way.
 #[cfg(unix)]
 #[test]
 fn a_cache_path_that_is_not_utf8_is_refused() {

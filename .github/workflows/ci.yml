@@ -227,7 +227,12 @@ jobs:
         if: runner.os == 'macOS'
         continue-on-error: true
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # On macOS garim-vision's CoreML tests must build a CoreML session
+      # (the fetched osx-arm64 library has the provider): with the switch at
+      # 1 a session that does not build fails them instead of skipping.
       - id: nextest
+        env:
+          GARIM_REQUIRE_COREML: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: cargo nextest run --locked --workspace --all-features --profile ci
       # The host links the C runtime statically (.cargo/config.toml), so the
       # installer ships no Visual C++ redistributable: the host the nextest

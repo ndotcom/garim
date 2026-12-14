@@ -295,7 +295,19 @@ fn multiclass_built(
 /// made); then the entry is made and the other entries of `coreml` swept;
 /// a failed `build` has its entry removed and made again for ONE more try;
 /// a second failure removes the entry and is `Fatal`. Logs kinds and
-/// counts, never a name or a path.
+/// counts, never a name or a path. The order (hash, entry, sweep) means
+/// nothing is made or removed for a file of other bytes.
+///
+/// All of it, reading and hashing the model, the sweep (after several
+/// version changes a first run removes the stale entries first) and up to
+/// two builds, falls under `PREPARATION_BOUND`, whose 5 s is to be
+/// confirmed on the test build with that case.
+///
+/// Stated limits: two preparations at once (a loop that ended during one,
+/// and the next loop's) share one entry, and both may end `Fatal`, after
+/// which the run falls back to the landscape model; a library without
+/// CoreML fails twice here before that fall-back; a present but damaged
+/// file costs one failed build per run (`install::segmenter_start`).
 fn multiclass_with<S>(
     source: &MulticlassSource,
     coreml: &Path,
@@ -512,6 +524,36 @@ mod tests {
             entry.file_name().unwrap().to_str(),
             Some(entry_name(&source.model_sha256).as_str())
         );
+    }
+
+    /// The bundled multiclass file passes its digest, is handed whole to ONE
+    /// build in the entry named for it, and the stale entries are gone.
+    #[test]
+    fn the_bundled_model_is_built_once_in_its_own_entry() {
+        let scratch = Scratch::new("multiclass-bundled");
+        let source = MulticlassSource {
+            model: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../models/selfie_multiclass")
+                .join(crate::install::MULTICLASS_FILE),
+            model_sha256: crate::install::MULTICLASS_SHA256,
+        };
+        let coreml = coreml_in(&scratch);
+        std::fs::create_dir_all(coreml.join("stale-entry")).unwrap();
+        let mut calls = 0;
+        let built = multiclass_with(&source, &coreml, |bytes, entry| {
+            calls += 1;
+            assert_eq!(bytes.len(), 16_504_515);
+            Ok(entry.to_path_buf())
+        });
+        let entry = built.unwrap();
+        assert_eq!(calls, 1);
+        let name = entry.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("ba51082d36689b9e2a27ee4685161f03-mlprogram-cpuandgpu-ort"),
+            "{name}"
+        );
+        assert_eq!(names(&coreml), [name]);
+        assert!(names(&entry).is_empty());
     }
 
     #[test]

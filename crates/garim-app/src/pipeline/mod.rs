@@ -354,13 +354,18 @@ pub const HOLD_BOUND: Duration = Duration::from_secs(1);
 /// The bound, in capture time, of the multiclass model's build, which
 /// prepares it (verifies the file, builds the session and runs it once:
 /// the first run of a CoreML session is far slower than the rest,
-/// ADR-0028). Every other build and every run has [`HOLD_BOUND`]. Rule for
-/// its value: long enough to cover the worst preparation measured, as
-/// Kubernetes sets a startup probe's allowance ("long enough to cover the
-/// worst case startup time"); the margin on top (the worst seen, doubled,
-/// rounded up to a whole second) is Garim's own, and it is never above ten
-/// seconds without the maintainer. Five seconds stands until the design's
-/// measurements fix it.
+/// ADR-0028). It covers the whole factory call: reading and hashing the
+/// model, the sweep of stale CoreML cache entries (after several version
+/// changes a first run removes those first), and up to two builds (a
+/// failed one, its entry removed, and the one retry). Every other build
+/// and every run has [`HOLD_BOUND`]. Rule for its value: long enough to
+/// cover the worst preparation measured, as Kubernetes sets a startup
+/// probe's allowance ("long enough to cover the worst case startup
+/// time"); the margin on top (the worst seen, doubled, rounded up to a
+/// whole second) is Garim's own, and it is never above ten seconds without
+/// the maintainer. Five seconds: two builds without a cache entry, about
+/// 2.3 s measured, doubled and rounded up; to be confirmed on the test
+/// build, with the case of a first run after several version changes.
 pub const PREPARATION_BOUND: Duration = Duration::from_secs(5);
 
 impl Limits {

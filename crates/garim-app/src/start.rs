@@ -1127,6 +1127,28 @@ mod tests {
         assert!(!text.contains(MULTICLASS_READY), "{text}");
     }
 
+    /// A broken multiclass file fails the self-check command only, as a
+    /// broken model of the installation does: a release build refuses
+    /// `--self-check` (a real start never builds the models here; there the
+    /// pipeline falls back to the landscape model and the cover goes on),
+    /// and the command's failure is exit 1 with the background model's line.
+    #[test]
+    fn a_broken_multiclass_file_fails_only_the_self_check_command() {
+        assert_eq!(parse(args(&["--self-check"]), false), at(1));
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let failed = Err(StageError {
+            stage: Stage::Segment,
+            recovery: garim_core::Recovery::Fatal,
+        });
+        let mut code = None;
+        let text = logged(|| code = Some(self_check_exit(failed, &done)));
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert!(
+            text.contains("self-check failed: no background model"),
+            "{text}"
+        );
+    }
+
     /// Not installed (another layout, a development start, or no file): no
     /// build, no line, no failure.
     #[test]
