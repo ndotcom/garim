@@ -412,6 +412,31 @@ that weakens one needs an ADR and explicit user approval.
    directory's mode has no group or other bit at all, and its path holds
    no `..`; access control lists are not read. A log line gives counts
    only, never a name or a path.
+   One more place holds files that Garim causes to be written outside
+   the config dir, on macOS, while the background effect's multiclass
+   model is used: Garim's own cache directory, `<the user's cache
+   directory>/<Garim's bundle identifier>/coreml/` (maintainer,
+   2026-12-14: "응 승인", to the sentence then shown; the final wording
+   shown to them before the change that carries it merged: see ADR-0007's
+   amendment of 2026-12-14). Garim creates that directory and its parent
+   when they are missing, private to the user, and in it ONE entry whose
+   name is formed from the bundled model's hash, the settings and the
+   versions of the runtime, of the `ort` crate and of Garim. Into that
+   entry ONNX Runtime's CoreML provider writes the bundled model's
+   converted and compiled form (its graph and weights, about 32 MB): no
+   frame, crop, matte or landmark, and nothing of the user's. The entry is
+   kept and reused across runs. Before a build Garim removes everything
+   else directly under `coreml/` (an entry of another version, and any
+   file or link a user put there; a link is removed, never followed), and
+   it removes the one entry after each build that failed (at most two in
+   one call: it tries once more, and the second failure is final). It lists and removes nothing unless `coreml/` and its
+   parent are real directories, and it never names or removes anything
+   outside `coreml/`. Apple's runtime keeps a cache of its own for the
+   same compiled model, which Garim neither names nor removes (its place
+   and size in an installed Garim are measured on the test build and
+   recorded in the amendment). None of this is removed when Garim is
+   removed by dragging the app to the bin. A log line gives kinds, counts
+   and times only, never a name or a path.
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through,
    with covering on and with it off?

@@ -63,6 +63,7 @@ mod output;
 mod preview;
 mod segment;
 mod status;
+mod switch;
 mod yunet;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -86,9 +87,13 @@ use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
-pub(crate) use segment::segmenter_file_ok;
-pub use segment::{SegmenterChoice, SegmenterSource, segmenter_factory, segmenter_factory_or_none};
+pub use segment::{
+    AnySegmenter, MulticlassSource, SegmenterChoice, SegmenterSource, landscape_factory,
+    multiclass_preparation, segmenter_factory, segmenter_factory_or_none,
+};
+pub(crate) use segment::{multiclass_shape_check, segmenter_file_ok};
 pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
+pub use switch::{Preparing, SegmenterSide};
 pub use yunet::{DetectorSource, yunet_factory};
 
 /// What the inference thread runs on each frame. Implemented by
@@ -129,9 +134,11 @@ pub trait Landmarks {
 
 /// The background model behind the loop (ADR-0028), as [`Detect`] is the
 /// detector's seam. Implemented by `garim_vision::Segmenter` (`segment.rs`).
-/// Owned by the matte thread, which builds it lazily from the factory given
-/// to [`Pipeline::start`] at an input it is handed while it holds none, and
-/// never on another thread.
+/// Owned by the matte thread, which builds a landscape one lazily from the
+/// factory given to [`Pipeline::start`] at a landscape input it is handed
+/// while it holds none; a multiclass one is built on the loop's preparation
+/// thread (`garim-matte-prepare`) and handed to the matte thread through
+/// the loop's slot, hence `Send`.
 pub trait Segment {
     /// One run on `input`: writes the probabilities that each model pixel
     /// is the person into `probabilities`. Both are boxes of the largest
@@ -152,9 +159,9 @@ pub trait Segment {
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError>;
 
     /// Which model this is, and so the size of its input and its matte.
-    fn kind(&self) -> SegmenterKind {
-        SegmenterKind::Landscape
-    }
+    /// Required, with no default: a wrapper or a fake that forgot it would
+    /// otherwise be read as the landscape model whatever it holds.
+    fn kind(&self) -> SegmenterKind;
 }
 
 pub use garim_vision::Readiness;
@@ -351,13 +358,18 @@ pub const HOLD_BOUND: Duration = Duration::from_secs(1);
 /// The bound, in capture time, of the multiclass model's build, which
 /// prepares it (verifies the file, builds the session and runs it once:
 /// the first run of a CoreML session is far slower than the rest,
-/// ADR-0028). Every other build and every run has [`HOLD_BOUND`]. Rule for
-/// its value: long enough to cover the worst preparation measured, as
-/// Kubernetes sets a startup probe's allowance ("long enough to cover the
-/// worst case startup time"); the margin on top (the worst seen, doubled,
-/// rounded up to a whole second) is Garim's own, and it is never above ten
-/// seconds without the maintainer. Five seconds stands until the design's
-/// measurements fix it.
+/// ADR-0028). It covers the whole factory call: reading and hashing the
+/// model, the sweep of stale CoreML cache entries (after several version
+/// changes a first run removes those first), and up to two builds (a
+/// failed one, its entry removed, and the one retry). Every other build
+/// and every run has [`HOLD_BOUND`]. Rule for its value: long enough to
+/// cover the worst preparation measured, as Kubernetes sets a startup
+/// probe's allowance ("long enough to cover the worst case startup
+/// time"); the margin on top (the worst seen, doubled, rounded up to a
+/// whole second) is Garim's own, and it is never above ten seconds without
+/// the maintainer. Five seconds: two builds without a cache entry, about
+/// 2.3 s measured, doubled and rounded up; to be confirmed on the test
+/// build, with the case of a first run after several version changes.
 pub const PREPARATION_BOUND: Duration = Duration::from_secs(5);
 
 impl Limits {
@@ -385,6 +397,10 @@ pub struct Pipeline {
     output: Option<JoinHandle<()>>,
     inference: Option<JoinHandle<()>>,
     matte: Option<JoinHandle<()>>,
+    /// The preparation thread, `garim-matte-prepare`, when the loop was
+    /// given a preparation of the multiclass model; `stop` never waits for
+    /// it.
+    prepare: Option<JoinHandle<()>>,
     /// The inference thread's real wait for a frame; `stop` waits twice
     /// this for that thread and the matte thread, since nothing but the
     /// feed's close wakes the first and nothing but a run's return the
@@ -419,11 +435,15 @@ impl Pipeline {
     /// for the reader [`Pipeline::take_preview`] hands out, while that
     /// reader wants them; a frame sent again offers nothing.
     ///
-    /// The matte thread calls `make_segmenter` only when it is handed an
-    /// input while it holds no segmenter, or one of another kind than the
-    /// input's. `segmenter_choice` is the run's model, made once per run
-    /// and shared by its loops: the inference thread fills each input for
-    /// the kind it names and alone moves it to the landscape model. Inputs are posted only while
+    /// The matte thread calls `make_segmenter` (landscape-only) only when
+    /// it is handed a landscape input while it holds no landscape segmenter.
+    /// `segmenter_side` carries the run's choice, made once per run and
+    /// shared by its loops (the inference thread alone moves it to the
+    /// landscape model), and, when the source has a multiclass model, its
+    /// preparation under the source's one-at-a-time mark: a thread of the
+    /// loop prepares it when asked, and the inference thread fills for the
+    /// multiclass kind once a prepared one waits. A bare
+    /// `Arc<SegmenterChoice>` is a side with no preparation. Inputs are posted only while
     /// `RenderSettings::background` is not `None`, the background stage is
     /// open and no back-off runs: the first input after a switch-on, after
     /// a `Restart`'s back-off, after a panic and after a reopen. A build
@@ -445,14 +465,14 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
     )]
-    pub fn start<D, L, S, M, C, V>(
+    pub fn start<D, L, S, P, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
-        segmenter_choice: Arc<SegmenterChoice>,
+        segmenter_side: impl Into<SegmenterSide<S, P>>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -464,7 +484,8 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
-        S: Segment + 'static,
+        S: Segment + Send + 'static,
+        P: FnMut() -> Result<S, StageError> + Send + 'static,
         M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
@@ -476,7 +497,7 @@ impl Pipeline {
             make_detector,
             make_landmarker,
             make_segmenter,
-            segmenter_choice,
+            segmenter_side,
             gate,
             make_cover,
             settings,
@@ -502,14 +523,14 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "`start`'s arguments and the wait; a struct would only rename them"
     )]
-    pub fn start_with_frame_wait<D, L, S, M, C, V>(
+    pub fn start_with_frame_wait<D, L, S, P, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
-        segmenter_choice: Arc<SegmenterChoice>,
+        segmenter_side: impl Into<SegmenterSide<S, P>>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -522,7 +543,8 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
-        S: Segment + 'static,
+        S: Segment + Send + 'static,
+        P: FnMut() -> Result<S, StageError> + Send + 'static,
         M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
@@ -530,6 +552,15 @@ impl Pipeline {
         if limits.capture_timeout >= limits.output_limit || limits.refresh().is_zero() {
             return Err(START_FAILED);
         }
+        let SegmenterSide {
+            choice: segmenter_choice,
+            preparation,
+            ..
+        } = segmenter_side.into();
+        let preparing = preparation
+            .as_ref()
+            .map_or_else(Arc::default, |(preparing, _)| Arc::clone(preparing));
+        let flags = Arc::new(switch::Flags::new(preparing, Arc::clone(&segmenter_choice)));
         let (tap, reader) = preview_ends(preview, size)?;
         let [first, second, third] =
             [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
@@ -538,13 +569,20 @@ impl Pipeline {
         let segment_box = vec![0.0f32; SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
         let matte_buffers = matte::MatteBuffers::new().ok_or(START_FAILED)?;
         let output_mattes = matte::mattes().ok_or(START_FAILED)?;
-        let shared =
-            Arc::new(Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?);
+        let mut shared = Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?;
+        shared.flags = Arc::clone(&flags);
+        let shared = Arc::new(shared);
+        // The slot only when there is a preparation: without one the loop
+        // never asks and the matte thread never looks for one.
+        let slot = preparation
+            .is_some()
+            .then(|| Arc::new(switch::PreparedSlot::new(Arc::clone(&flags))));
         let mut pipeline = Pipeline {
             shared: Arc::clone(&shared),
             output: None,
             inference: None,
             matte: None,
+            prepare: None,
             frame_wait,
             preview: reader,
         };
@@ -578,7 +616,15 @@ impl Pipeline {
                 (segment_box, segmenter_choice),
             );
         })?);
-        pipeline.matte = Some(matte::spawn_matte(link, make_segmenter, matte_buffers)?);
+        pipeline.matte = Some(matte::spawn_matte(
+            link,
+            make_segmenter,
+            matte_buffers,
+            slot.clone(),
+        )?);
+        if let (Some(slot), Some((_, prepare))) = (slot, preparation) {
+            pipeline.prepare = spawn_preparation(slot, prepare, &flags);
+        }
         Ok(pipeline)
     }
 
@@ -707,6 +753,20 @@ impl Pipeline {
                 }
             }
         }
+        // Never waited for: the stop unparked it long before, so it has
+        // usually ended; one inside a preparation ends by itself, finds the
+        // slot closed or not wanted, and drops its result. When both other
+        // threads hang (so the inference thread never cleared "wanted" and
+        // the matte thread never closed the slot), its put is accepted and
+        // held until the matte thread's run returns and its end closes and
+        // empties the slot.
+        if let Some(prepare) = self.prepare.take() {
+            if !prepare.is_finished() {
+                tracing::debug!("preparation thread left to end by itself");
+            } else if prepare.join().is_err() {
+                tracing::error!("preparation thread ended by a panic");
+            }
+        }
         // Always, and after the wait: a `put` from a matte thread left
         // behind is refused by the moved count.
         shared.background.store.clear();
@@ -772,6 +832,32 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<
         .map_err(|_| START_FAILED)
 }
 
+/// Starts the loop's preparation thread, `garim-matte-prepare`, and
+/// publishes it as the loop's worker. A thread that cannot be started is
+/// one warning and no worker: the loop runs on the landscape model without
+/// a switch, not a start error.
+fn spawn_preparation<S: Send + 'static>(
+    slot: Arc<switch::PreparedSlot<S>>,
+    prepare: impl FnMut() -> Result<S, StageError> + Send + 'static,
+    flags: &switch::Flags,
+) -> Option<JoinHandle<()>> {
+    let started = std::thread::Builder::new()
+        .name("garim-matte-prepare".to_owned())
+        .spawn(move || switch::prepare_loop(slot, prepare));
+    match started {
+        Ok(handle) => {
+            flags.set_worker(handle.thread().clone());
+            Some(handle)
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the preparation thread could not be started; this loop stays on the landscape model"
+            );
+            None
+        }
+    }
+}
+
 /// What both threads read.
 #[derive(Clone)]
 struct Context {
@@ -809,6 +895,9 @@ struct Shared {
     /// so no frame made before a panic is held after it.
     epoch: AtomicU64,
     slot: Slot,
+    /// The loop's switch flags (`switch.rs`): set by `start`; the value
+    /// `new` gives has no worker, so its loop never asks.
+    flags: Arc<switch::Flags>,
 }
 
 struct Halt {
@@ -835,6 +924,10 @@ impl Shared {
             status_changed: Condvar::new(),
             epoch: AtomicU64::new(0),
             slot,
+            flags: Arc::new(switch::Flags::new(
+                Arc::new(Preparing::new()),
+                Arc::new(SegmenterChoice::new(garim_vision::SegmenterKind::Landscape)),
+            )),
         };
         // On Apple systems std's `Mutex` and `Condvar` box their pthread
         // primitive on first use; using each once here keeps that
@@ -858,6 +951,7 @@ impl Shared {
         self.halt_changed.notify_all();
         self.slot.wake();
         self.background.mailbox.stop();
+        self.flags.stop();
     }
 
     /// Waits up to `timeout` or until stop is requested.
@@ -1474,6 +1568,7 @@ mod tests {
             output: None,
             inference: None,
             matte: None,
+            prepare: None,
             frame_wait: Duration::ZERO,
             preview: None,
         };

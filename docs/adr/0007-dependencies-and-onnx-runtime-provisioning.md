@@ -468,6 +468,91 @@ the maintainer on 2026-12-08). On other systems the hook does nothing.
 library is still loaded only when both switches are set: the hook runs
 after that check, inside the same lock.
 
+## Amendment, 2026-12-14: the CoreML execution provider, for one model
+
+**What changes.** The `ort` dependency gains its feature `coreml` (the root
+`Cargo.toml`; no package is added: `Cargo.lock` is unchanged, and with
+`load-dynamic` nothing is downloaded or linked for it). The feature is on
+for every target; whether the provider exists is a property of the ONNX
+Runtime library that is loaded, and only the macOS layout ever asks for it.
+ONNX Runtime is still initialised in one place, behind the two environment
+switches, with telemetry off; the provider is registered on the session of
+ONE model, the background effect's multiclass segmenter (ADR-0028's
+amendment of this day), and on no other.
+
+**How the provider is asked.** As an MLProgram, compute units CPU and GPU
+(measured: no slow first run and no more than 0.4 % of frames without a
+matte at 30 fps, also under a GPU or a CPU load), with a cache directory,
+and with the provider's failure made an error: a library that has no
+CoreML provider, or one that refuses the model, fails the build instead of
+giving a session that silently runs on the CPU, where this model is too
+slow (ADR-0028). The pipeline then falls back to the landscape model on
+the CPU. Never hard-require a GPU: that rule holds, because the fall-back
+is the model that needs none.
+
+**What is written to disk** (a new allowance under "No network, no
+persistence"; the maintainer, 2026-12-14, to the sentence then shown: "응
+승인"; the rule file's wording is in `privacy-invariants.md`, review item
+2). Without a cache directory every session build added about 16 MB to a
+cache of Apple's runtime that nothing prunes; with one the growth stops and
+a later preparation takes about a third of the time. The directory is
+Garim's own, under its cache directory, and its entry's name carries the
+model's hash, the format, the compute units and the versions of the pinned
+runtime, of the `ort` crate and of Garim, because the runtime's own key for
+a cached model is its tensor names only, which two different models can
+share. `garim-vision` receives a path and hands it to the runtime; all file
+work (the name, the private directories, the sweep of other entries, the
+removal after a failed build) is `garim-app`'s `platform` module's.
+
+**What the CI checks prove and do not.** The telemetry job runs one test
+binary with an empty home and cache and its control, as before; the CoreML
+tests are another binary and are not in it. ONNX Runtime's telemetry is a
+property of the environment, not of an execution provider, so what that job
+proves is unchanged by a provider. The macOS job runs the CoreML tests with
+a switch that turns "the session did not build" from a skip into a failure,
+so that a library or a runner on which the path cannot run is seen; on the
+other systems the same tests print why they are skipped.
+
+**Stated limits.** A present but damaged model file costs one failed build
+at every run before the landscape model takes over (the start looks only
+whether the file exists; its hash is checked at the build). A library
+without the provider fails twice (the one retry) before the fall-back. Two
+preparations at once share one entry and may both fail, and the run then
+falls back. Apple's own cache is named for the process and is not Garim's
+to remove. The preparation bound of 5 s covers the whole build (reading and
+hashing the model, the sweep, up to two builds) and is confirmed on the
+test build before this change leaves draft.
+
+## Amendment, 2026-12-15: when the CoreML session is built
+
+The background effect now starts on the landscape model and switches to
+the multiclass model when its session is ready (ADR-0028's amendment of
+this day; the maintainer's decision of 2026-12-14). For this record that
+changes three things said above.
+
+**Which thread builds.** The session with the CoreML provider is built and
+prepared on a thread of its own (one per loop), not on the thread that runs
+it, and is then handed to that thread. `ort` declares its session, run
+options and tensors `Send` (2.0.0-rc.15: `session/mod.rs`,
+`session/run_options.rs`, `value/mod.rs`); whether the CoreML provider
+tolerates it at run time the source does not say, so a test builds and
+prepares a real session on one thread, runs it on another and compares the
+output with a session built and run on one thread (equal, bit for bit, on
+the development Mac; the macOS job runs the same test with the switch that
+fails where the session does not build).
+
+**How often.** A session is built at each opening of the effect's stage
+and again after a counted failure of a multiclass run, so the file work of
+one build (the entry made, other entries swept, the entry removed after a
+failed build, at most two builds) can happen several times in a run; it
+is one build at a time for a source, so two preparations no longer share
+an entry.
+
+**The bound.** No frame waits for a build any more, so the preparation
+bound of 5 s bounds nothing in the product; it and the state it belonged to
+are removed in a following change (ADR-0028). A build that never returns
+leaves one waiting thread and the landscape model.
+
 ## Amendment, 2026-12-14: the maker's GitHub address joins the closed list
 
 The address opener's list (the amendments of 2026-12-02 and 2026-12-08

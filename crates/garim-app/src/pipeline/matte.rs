@@ -20,8 +20,9 @@
 //! Every buffer is made in a constructor; nothing here allocates after it.
 //! No buffer, weight or stamp is logged or printed.
 //!
-//! The matte thread reaches only a [`MatteLink`]: the mailbox, the store
-//! and the loop's halt flags, never the loop's shared state, so a thread
+//! The matte thread reaches only a [`MatteLink`] (the mailbox, the store
+//! and the loop's halt flags) and the loop's [`PreparedSlot`] (where a
+//! prepared multiclass segmenter waits), never the loop's shared state, so a thread
 //! left inside a hung build or run keeps no camera frame, plan or status of
 //! a stopped loop alive. Its own input box is zeroed after every step,
 //! outside the lock, so it holds no picture while it waits; its smoothing
@@ -36,8 +37,22 @@ use std::thread::JoinHandle;
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
 use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SegmenterKind};
 
+use super::switch::PreparedSlot;
 use super::{Halt, Segment};
 use crate::platform::{self, LoopThread};
+
+/// Drops a segmenter the matte thread no longer runs: a multiclass one
+/// through [`super::switch::dropped_after`], whose one line carries how
+/// long the drop took and the kind (also the drop after a counted
+/// multiclass `Restart` or `Panic`).
+fn dropped<S: Segment>(segmenter: Option<S>) {
+    match segmenter {
+        Some(multiclass) if multiclass.kind() == SegmenterKind::Multiclass => {
+            super::switch::dropped_after(Some(multiclass));
+        }
+        other => drop(other),
+    }
+}
 
 /// The two kinds, in the order of every pair of mattes here: a kind's
 /// matte is at its index in this list.
@@ -73,7 +88,7 @@ fn size_index(matte: &Matte) -> Option<usize> {
 }
 
 /// The index of `kind`'s matte in a pair.
-fn kind_index(kind: SegmenterKind) -> usize {
+pub(super) fn kind_index(kind: SegmenterKind) -> usize {
     match kind {
         SegmenterKind::Landscape => 0,
         SegmenterKind::Multiclass => 1,
@@ -154,8 +169,11 @@ pub(super) struct InFlight {
 pub(super) struct Report {
     /// A segmenter was built, at the input of this stamp.
     pub(super) built: Option<FrameStamp>,
-    /// Runs that answered (saturating).
-    pub(super) successes: u32,
+    /// Runs that answered (saturating), by the kind that ran
+    /// ([`kind_index`]): one unread report can hold both across a switch.
+    pub(super) successes: [u32; 2],
+    /// A multiclass input met an empty slot: no segmenter was ready.
+    pub(super) not_ready: bool,
     /// A step that failed. While it is unread no input is taken.
     pub(super) failure: Option<Failure>,
 }
@@ -207,6 +225,9 @@ pub(super) enum Outcome {
     Built,
     Ran,
     Failed(FailureKind),
+    /// A multiclass input found no ready segmenter in the slot; what the
+    /// thread holds is untouched.
+    NotReady,
 }
 
 /// The inference thread's view of the mailbox inside one critical section.
@@ -395,7 +416,11 @@ impl Mailbox {
         let report = &mut mail.report;
         match (outcome, current) {
             (Outcome::Built, Some(step)) => report.built = Some(step.stamp),
-            (Outcome::Ran, Some(_)) => report.successes = report.successes.saturating_add(1),
+            (Outcome::Ran, Some(step)) => {
+                let ran = &mut report.successes[kind_index(step.kind)];
+                *ran = ran.saturating_add(1);
+            }
+            (Outcome::NotReady, Some(_)) => report.not_ready = true,
             (Outcome::Failed(kind), Some(step)) => {
                 report.failure = Some(Failure {
                     kind,
@@ -473,11 +498,13 @@ fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore, holds: bool
     }
     let Posted { stamp, kind } = mail.waiting.take()?;
     std::mem::swap(&mut mail.waiting_box, own);
+    // Only a landscape input is ever a build: a multiclass segmenter comes
+    // from the loop's slot, prepared on its own thread.
     mail.in_flight = Some(InFlight {
         stamp,
         switches: mail.switches,
         kind,
-        build: !holds,
+        build: !holds && kind == SegmenterKind::Landscape,
     });
     Some(Next::Input {
         stamp,
@@ -796,13 +823,18 @@ impl fmt::Debug for MatteBuffers {
     }
 }
 
-/// Marks the matte thread ended when it drops, however the thread ends: the
-/// mailbox says so (the inference thread then closes the stage) and the
-/// stop's wait is woken.
-struct MatteDone<'a>(&'a MatteLink);
+/// Marks the matte thread ended when it drops, however the thread ends (a
+/// panic included): first the loop's slot is closed, so no prepared
+/// segmenter can be put after its last emptying; then the mailbox says so
+/// (the inference thread then closes the stage) and the stop's wait is
+/// woken.
+struct MatteDone<'a, S>(&'a MatteLink, Option<&'a PreparedSlot<S>>);
 
-impl Drop for MatteDone<'_> {
+impl<S> Drop for MatteDone<'_, S> {
     fn drop(&mut self) {
+        if let Some(slot) = self.1 {
+            slot.close();
+        }
         self.0.mailbox.end();
         super::lock(&self.0.halt).matte_done = true;
         self.0.halt_changed.notify_all();
@@ -810,24 +842,27 @@ impl Drop for MatteDone<'_> {
 }
 
 /// Starts the matte thread, `garim-matte`, on `link` alone. It builds its
-/// segmenter with `make` only when it is handed an input while it holds
-/// none, and runs until the mailbox says stop.
+/// landscape segmenter with `make` only when it is handed a landscape input
+/// while it holds none, takes a multiclass one from `slot` at a multiclass
+/// input, and runs until the mailbox says stop.
 ///
 /// # Errors
 ///
 /// The loop's start error when the thread cannot be spawned.
-pub(super) fn spawn_matte<S: Segment + 'static>(
+pub(super) fn spawn_matte<S: Segment + Send + 'static>(
     link: Arc<MatteLink>,
     make: impl FnMut() -> Result<S, StageError> + Send + 'static,
     buffers: MatteBuffers,
+    slot: Option<Arc<PreparedSlot<S>>>,
 ) -> Result<JoinHandle<()>, StageError> {
     super::spawn("garim-matte", move || {
-        let _done = MatteDone(&link);
+        let slot = slot.as_deref();
+        let _done = MatteDone(&link, slot);
         // The inference thread's class: the matte is made beside detection,
         // for the output thread to compose the same frame with.
         let raised = platform::raise_loop_thread(LoopThread::Inference);
         tracing::debug!(?raised, "matte thread raised");
-        drop(run(&link, make, buffers));
+        drop(run(&link, make, buffers, slot));
     })
 }
 
@@ -837,6 +872,7 @@ fn run<S: Segment>(
     link: &MatteLink,
     mut make: impl FnMut() -> Result<S, StageError>,
     mut buffers: MatteBuffers,
+    slot: Option<&PreparedSlot<S>>,
 ) -> MatteBuffers {
     let mut segmenter: Option<S> = None;
     let mut previous: Option<FrameStamp> = None;
@@ -847,9 +883,12 @@ fn run<S: Segment>(
         {
             Next::Stop => return buffers,
             Next::DropAll => {
-                segmenter = None;
+                dropped(segmenter.take());
                 buffers.forget();
                 previous = None;
+                if let Some(slot) = slot {
+                    slot.empty();
+                }
             }
             // A new capture generation: the segmenter is the same model.
             Next::Forget => {
@@ -865,6 +904,7 @@ fn run<S: Segment>(
                     segmenter: &mut segmenter,
                     previous: &mut previous,
                     buffers: &mut buffers,
+                    slot,
                 };
                 let outcome = taken.step(&link.store, &mut make, (stamp, kind), store_count);
                 buffers.own.fill(0.0);
@@ -872,7 +912,7 @@ fn run<S: Segment>(
                     previous = None;
                     buffers.forget();
                     if kind != FailureKind::Retry {
-                        segmenter = None;
+                        dropped(segmenter.take());
                     }
                 }
                 link.mailbox.finish(outcome);
@@ -886,15 +926,17 @@ struct Taken<'a, S> {
     segmenter: &'a mut Option<S>,
     previous: &'a mut Option<FrameStamp>,
     buffers: &'a mut MatteBuffers,
+    /// The loop's slot, where a prepared multiclass segmenter waits.
+    slot: Option<&'a PreparedSlot<S>>,
 }
 
 impl<S: Segment> Taken<'_, S> {
-    /// Builds the segmenter (the input is not run) or runs it on the own
-    /// box, smooths and stores the matte. A segmenter of another kind than
-    /// the input's is dropped first, and the step goes on as with none: it
-    /// builds, so a mismatch costs one build and never strands the stage.
-    /// The whole step is under one catch: a panic in the build is `Build`,
-    /// one in the run, the smoothing or the store's `put` is `Panic`.
+    /// Builds the landscape segmenter (the input is not run) or runs what
+    /// is held on the own box, smooths and stores the matte, after
+    /// [`Taken::hold_for`] made what is held the input's kind: a take is
+    /// followed by the run in the same step. The build and the run are
+    /// under one catch: a panic in the build is `Build`, one in the run,
+    /// the smoothing or the store's `put` is `Panic`.
     fn step(
         &mut self,
         store: &MatteStore,
@@ -902,23 +944,17 @@ impl<S: Segment> Taken<'_, S> {
         (stamp, kind): (FrameStamp, SegmenterKind),
         store_count: u64,
     ) -> Outcome {
-        if self
-            .segmenter
-            .as_ref()
-            .is_some_and(|held| held.kind() != kind)
-        {
-            // The choice only moves to the landscape model, so a mismatch
-            // is always a held multiclass segmenter meeting a landscape
-            // input; a landscape build has the hold bound whether or not
-            // `InFlight::build` was set. A change that lets the choice move
-            // back must revisit `decide`.
-            debug_assert_eq!(kind, SegmenterKind::Landscape);
-            *self.segmenter = None;
-            *self.previous = None;
-            self.buffers.forget();
+        if !self.hold_for(kind) {
+            return Outcome::NotReady;
         }
+        debug_assert!(
+            self.segmenter
+                .as_ref()
+                .is_none_or(|held| held.kind() == kind)
+        );
         // After the drop: a panic in the build that follows is `Build`.
         let building = self.segmenter.is_none();
+        debug_assert!(!building || kind == SegmenterKind::Landscape);
         let caught = super::catch(|| match self.segmenter.as_mut() {
             None => match make() {
                 Ok(segmenter) => {
@@ -945,6 +981,46 @@ impl<S: Segment> Taken<'_, S> {
         } else {
             FailureKind::Panic
         }))
+    }
+
+    /// Makes what is held the input's kind, before a step. At a multiclass
+    /// input while not holding a multiclass segmenter: the ready one is
+    /// taken from the slot, what was held dropped after it and the
+    /// smoothing reset (one state buffer serves both kinds); a prepared
+    /// segmenter of another kind is dropped. False ("not ready") when none
+    /// of that kind waits: nothing held is touched. At a landscape input
+    /// while holding a multiclass segmenter: that one is dropped and the
+    /// smoothing reset.
+    fn hold_for(&mut self, kind: SegmenterKind) -> bool {
+        let held_kind = self.segmenter.as_ref().map(Segment::kind);
+        if kind == SegmenterKind::Multiclass && held_kind != Some(kind) {
+            let Some((ready, waited)) = self.slot.and_then(PreparedSlot::take_timed) else {
+                return false;
+            };
+            if ready.kind() != kind {
+                dropped(Some(ready));
+                return false;
+            }
+            dropped(self.segmenter.replace(ready));
+            self.reset_smoothing();
+            // From the start of the worker's turn that prepared it, not from
+            // the ask (the inference thread's, with no time stored).
+            let after_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            tracing::info!(
+                after_ms,
+                kind = "multiclass",
+                "the background effect switched model"
+            );
+        } else if kind == SegmenterKind::Landscape && held_kind == Some(SegmenterKind::Multiclass) {
+            dropped(self.segmenter.take());
+            self.reset_smoothing();
+        }
+        true
+    }
+
+    fn reset_smoothing(&mut self) {
+        *self.previous = None;
+        self.buffers.forget();
     }
 }
 
@@ -1006,6 +1082,8 @@ mod tests {
     use garim_core::{CaptureTime, FrameBuffer, FrameSize, FrameStamp, Matte, PixelFormat};
     use garim_vision::{SEGMENT_HEIGHT, SEGMENT_WIDTH};
 
+    use super::super::SegmenterChoice;
+    use super::super::switch::{Flags, PreparedSlot, Preparing};
     use super::*;
 
     /// The stamp of frame `sequence` of generation `generation`, captured
@@ -1686,6 +1764,11 @@ mod tests {
         kinds: std::collections::VecDeque<SegmenterKind>,
         /// The build (counted from 1) that panics, if any.
         panics_at_build: Option<usize>,
+        /// A multiclass segmenter's run writes this, by index, in place of
+        /// the run's script: outputs that are not uniform, per kind.
+        multiclass_pattern: Option<fn(usize) -> f32>,
+        /// A multiclass segmenter's next run panics.
+        multiclass_run_panics: bool,
     }
 
     type Shared = Arc<Mutex<Script>>;
@@ -1702,6 +1785,18 @@ mod tests {
         fn segment(&mut self, _: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
             let mut script = super::super::lock(&self.0);
             script.zero_on_entry.push(all(probabilities, 0.0));
+            if self.1 == SegmenterKind::Multiclass {
+                if std::mem::take(&mut script.multiclass_run_panics) {
+                    drop(script);
+                    panic!("the fake multiclass run panics");
+                }
+                if let Some(pattern) = script.multiclass_pattern {
+                    for (i, p) in probabilities.iter_mut().enumerate() {
+                        *p = pattern(i);
+                    }
+                    return Ok(());
+                }
+            }
             if let Some(p) = script.runs.pop_front().unwrap_or(Ok(Some(1.0)))? {
                 probabilities.fill(p);
             }
@@ -1735,11 +1830,41 @@ mod tests {
     }
 
     /// Runs `run` on a thread of its own, with the test seam set when
-    /// `panic_after_run`.
+    /// `panic_after_run`, and no preparation slot.
     fn start(
         link: &Arc<MatteLink>,
         script: &Shared,
         panic_after_run: bool,
+    ) -> std::thread::JoinHandle<MatteBuffers> {
+        start_with_slot(link, script, panic_after_run, None)
+    }
+
+    /// The flags of a loop of a fresh source whose choice allows the
+    /// multiclass model, the effect on.
+    fn wanted_flags() -> Arc<Flags> {
+        let flags = Arc::new(Flags::new(
+            Arc::new(Preparing::new()),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Multiclass)),
+        ));
+        flags.set_wanted(true);
+        flags
+    }
+
+    /// A slot holding a ready multiclass fake of `script`.
+    fn ready_slot(script: &Shared) -> Arc<PreparedSlot<Fake>> {
+        let slot = Arc::new(PreparedSlot::new(wanted_flags()));
+        super::super::lock(script).alive += 1;
+        slot.put(Fake(Arc::clone(script), SegmenterKind::Multiclass));
+        assert!(slot.flags.waits(), "premise: ready");
+        slot
+    }
+
+    /// As [`start`], with the loop's preparation slot.
+    fn start_with_slot(
+        link: &Arc<MatteLink>,
+        script: &Shared,
+        panic_after_run: bool,
+        slot: Option<Arc<PreparedSlot<Fake>>>,
     ) -> std::thread::JoinHandle<MatteBuffers> {
         let (link, script) = (Arc::clone(link), Arc::clone(script));
         std::thread::spawn(move || {
@@ -1756,8 +1881,9 @@ mod tests {
                 let kind = shared.kinds.pop_front().unwrap_or(SegmenterKind::Landscape);
                 Ok(Fake(Arc::clone(&script), kind))
             };
-            let _done = MatteDone(&link);
-            run(&link, make, MatteBuffers::new().unwrap())
+            let slot = slot.as_deref();
+            let _done = MatteDone(&link, slot);
+            run(&link, make, MatteBuffers::new().unwrap(), slot)
         })
     }
 
@@ -1876,7 +2002,7 @@ mod tests {
                 segmenter: SegmenterKind::Landscape,
             })
         );
-        assert_eq!(report.successes, 0);
+        assert_eq!(report.successes, [0, 0]);
         assert_eq!(super::super::lock(&script).alive, 0, "dropped");
         let buffers = stop(&link, thread);
         assert!(all(&buffers.own, 0.0), "no picture kept after the panic");
@@ -1890,7 +2016,7 @@ mod tests {
         let script = Shared::default();
         let thread = start(&link, &script, false);
         step(&link, stamp(1, 1));
-        assert_eq!(step(&link, stamp(1, 2)).0.successes, 1);
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
         assert!(
             link.store
                 .copy_for(stamp(1, 2), &mut empty_pair())
@@ -1926,9 +2052,13 @@ mod tests {
             .extend([Ok(Some(1.0)), Ok(None)]);
         let thread = start(&link, &script, false);
         step(&link, stamp(1, 1));
-        assert_eq!(step(&link, stamp(1, 2)).0.successes, 1);
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
         link.mailbox.section(|desk| desk.forget());
-        assert_eq!(step(&link, stamp(1, 3)).0.successes, 1, "run, not built");
+        assert_eq!(
+            step(&link, stamp(1, 3)).0.successes,
+            [1, 0],
+            "run, not built"
+        );
         {
             let script = super::super::lock(&script);
             assert_eq!((script.built, script.alive), (1, 1), "the segmenter kept");
@@ -1945,16 +2075,19 @@ mod tests {
 
     // --- Two kinds ---
 
-    /// A take records the posted kind, and whether the matte thread will
-    /// build for it (it holds no segmenter).
+    /// A take records the posted kind, and the step builds only for a
+    /// landscape input while the thread holds no segmenter: a multiclass
+    /// input is never a build (its segmenter comes from the slot).
     #[test]
-    fn the_take_records_the_posted_kind_and_whether_it_builds() {
+    fn a_build_is_only_ever_a_landscape_input() {
         let mailbox = Mailbox::new();
         let store = MatteStore::new().unwrap();
         let mut own = input_of(0.0);
-        for (sequence, kind, holds) in [
-            (1, SegmenterKind::Multiclass, false),
-            (2, SegmenterKind::Landscape, true),
+        for (sequence, kind, holds, build) in [
+            (1, SegmenterKind::Multiclass, false, false),
+            (2, SegmenterKind::Multiclass, true, false),
+            (3, SegmenterKind::Landscape, false, true),
+            (4, SegmenterKind::Landscape, true, false),
         ] {
             let mut input = input_of(1.0);
             assert!(post_kind(&mailbox, &mut input, stamp(1, sequence), kind));
@@ -1964,9 +2097,271 @@ mod tests {
                 "{next:?}"
             );
             let in_flight = mailbox.section(|desk| desk.in_flight()).unwrap();
-            assert_eq!((in_flight.kind, in_flight.build), (kind, !holds));
+            assert_eq!(
+                (in_flight.kind, in_flight.build),
+                (kind, build),
+                "{sequence}"
+            );
             mailbox.finish(Outcome::Ran);
         }
+    }
+
+    /// One unread report holding a landscape run and a multiclass run (a
+    /// switch between two reads) counts each by its kind.
+    #[test]
+    fn successes_are_counted_by_the_kind_that_ran() {
+        let mailbox = Mailbox::new();
+        let store = MatteStore::new().unwrap();
+        let mut own = input_of(0.0);
+        for (sequence, kind) in [
+            (1, SegmenterKind::Landscape),
+            (2, SegmenterKind::Multiclass),
+            (3, SegmenterKind::Multiclass),
+        ] {
+            let mut input = input_of(1.0);
+            assert!(post_kind(&mailbox, &mut input, stamp(1, sequence), kind));
+            assert!(mailbox.try_next(&mut own, &store, true).is_some());
+            mailbox.finish(Outcome::Ran);
+        }
+        let report = mailbox.section(|desk| desk.take_report());
+        assert_eq!(report.successes, [1, 2]);
+    }
+
+    /// A multiclass input meeting an empty slot is "not ready": the step
+    /// touches nothing it holds, and the report says so.
+    #[test]
+    fn a_multiclass_input_with_an_empty_slot_is_not_ready_and_keeps_what_is_held() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 1;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut previous = Some(stamp(1, 1));
+        let mut buffers = MatteBuffers::new().unwrap();
+        let slot = PreparedSlot::new(wanted_flags());
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            previous: &mut previous,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+        };
+        let input = (stamp(1, 2), SegmenterKind::Multiclass);
+        let outcome = taken.step(&store, &mut make, input, store.count());
+        assert_eq!(outcome, Outcome::NotReady);
+        assert_eq!(previous, Some(stamp(1, 1)));
+        assert_eq!(
+            segmenter.as_ref().map(Segment::kind),
+            Some(SegmenterKind::Landscape)
+        );
+        let mailbox = Mailbox::new();
+        let mut own = input_of(1.0);
+        assert!(post_kind(
+            &mailbox,
+            &mut own,
+            stamp(1, 2),
+            SegmenterKind::Multiclass
+        ));
+        assert!(mailbox.try_next(&mut input_of(0.0), &store, true).is_some());
+        mailbox.finish(Outcome::NotReady);
+        let report = mailbox.section(|desk| desk.take_report());
+        assert!(report.not_ready && report.failure.is_none(), "{report:?}");
+    }
+
+    /// At a multiclass input the ready segmenter is taken from the slot
+    /// and that very input runs in the same step: a success of the
+    /// multiclass kind, no build, the slot emptied, the landscape one gone.
+    #[test]
+    fn a_multiclass_input_takes_the_ready_segmenter_and_runs_it_in_that_step() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise");
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
+        let switched = step_kind(&link, stamp(1, 3), SegmenterKind::Multiclass).0;
+        assert_eq!((switched.built, switched.successes), (None, [0, 1]));
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        {
+            let script = super::super::lock(&script);
+            assert_eq!((script.built, script.alive), (1, 1), "one built, one alive");
+        }
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(1));
+        stop(&link, thread);
+    }
+
+    /// The switch frame's matte is the multiclass run's own, not blended
+    /// with the landscape state before it: the stored matte equals
+    /// `matte_alpha` of the raw run (pins `*previous = None` at the take;
+    /// `forget()` beside it is the existing arm's pair, not pinned apart).
+    #[test]
+    fn the_switch_frame_matte_is_the_multiclass_runs_own_unblended() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).multiclass_pattern = Some(|i| (i % 11) as f32 / 10.0);
+        super::super::lock(&script).alive = 1;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut previous = Some(stamp_at(1, 1, 0));
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.state.fill(0.5);
+        let slot = ready_slot(&script);
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            previous: &mut previous,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+        };
+        let at = stamp_at(1, 2, 10_000_000);
+        let outcome = taken.step(
+            &store,
+            &mut make,
+            (at, SegmenterKind::Multiclass),
+            store.count(),
+        );
+        assert_eq!(outcome, Outcome::Ran);
+        let kind = SegmenterKind::Multiclass;
+        let raw: Vec<f32> = (0..kind.len()).map(|i| (i % 11) as f32 / 10.0).collect();
+        let mut expected = Matte::new(kind.width(), kind.height()).unwrap();
+        matte_alpha(&raw, expected.alpha_mut(), smoothstep_bounds(kind));
+        let mut out = empty_pair();
+        assert_eq!(store.copy_for(at, &mut out), Some(1));
+        assert_eq!(out[1].alpha(), expected.alpha());
+    }
+
+    /// The first run of the taken segmenter panics: a counted `Panic`, not
+    /// a `Build` (the take is not a build).
+    #[test]
+    fn the_first_multiclass_run_panicking_is_a_panic_not_a_build() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script).multiclass_run_panics = true;
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(slot));
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise");
+        let failed = step_kind(&link, stamp(1, 2), SegmenterKind::Multiclass).0;
+        assert_eq!(
+            failed.failure,
+            Some(Failure {
+                kind: FailureKind::Panic,
+                stamp: stamp(1, 2),
+                segmenter: SegmenterKind::Multiclass,
+            })
+        );
+        stop(&link, thread);
+    }
+
+    /// "Drop everything" also empties the slot.
+    #[test]
+    fn drop_everything_empties_the_slot() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        link.mailbox.section(|desk| desk.drop_all());
+        wait_until(&link, |mail| !mail.drop_all);
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        stop(&link, thread);
+    }
+
+    /// A preparation that handed over a segmenter of another kind than the
+    /// multiclass input's: it is dropped and the step is "not ready"; what
+    /// is held is untouched, and nothing panics.
+    #[test]
+    fn a_prepared_segmenter_of_the_wrong_kind_is_refused() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 2;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut previous = Some(stamp_at(1, 1, 0));
+        let mut buffers = MatteBuffers::new().unwrap();
+        let slot = PreparedSlot::new(wanted_flags());
+        slot.put(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            previous: &mut previous,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+        };
+        let at = stamp_at(1, 2, 10_000_000);
+        let outcome = taken.step(
+            &store,
+            &mut make,
+            (at, SegmenterKind::Multiclass),
+            store.count(),
+        );
+        assert_eq!(outcome, Outcome::NotReady);
+        assert_eq!(
+            super::super::lock(&script).alive,
+            1,
+            "the wrong one dropped"
+        );
+        assert!(
+            segmenter.is_some() && previous.is_some(),
+            "what is held kept"
+        );
+        assert_eq!(slot.take().map(|_| ()), None);
+    }
+
+    /// Drops: records whether the loop already read the matte thread as
+    /// done when it is dropped.
+    struct SeesHalt(Arc<MatteLink>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SeesHalt {
+        fn drop(&mut self) {
+            let done = super::super::lock(&self.0.halt).matte_done;
+            self.1.store(done, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The matte thread's end closes the slot BEFORE the loop is told the
+    /// thread is done: the segmenter waiting in the slot is dropped by the
+    /// close while `matte_done` is still false.
+    #[test]
+    fn the_slot_is_closed_before_the_thread_is_read_as_done() {
+        let link = self::link();
+        let slot = PreparedSlot::new(wanted_flags());
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        slot.put(SeesHalt(Arc::clone(&link), Arc::clone(&seen)));
+        drop(MatteDone(&link, Some(&slot)));
+        assert!(
+            !seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the close came first"
+        );
+        assert!(super::super::lock(&link.halt).matte_done);
+    }
+
+    /// The thread's end closes the slot, also when the thread panics: a
+    /// put after it is refused.
+    #[test]
+    fn the_thread_ending_closes_the_slot_also_by_a_panic() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        // With a worker, `closed` is what makes `may_ask` false below.
+        slot.flags.set_worker(std::thread::current());
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        stop(&link, thread);
+        assert!(!slot.flags.may_ask());
+        super::super::lock(&script).alive += 1;
+        slot.put(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        assert!(slot.take().is_none(), "refused after the end");
+        let (link, slot) = (self::link(), ready_slot(&script));
+        slot.flags.set_worker(std::thread::current());
+        let shared = (Arc::clone(&link), Arc::clone(&slot));
+        let panicked = std::thread::spawn(move || {
+            let _done = MatteDone(&shared.0, Some(&shared.1));
+            panic!("the matte thread panics");
+        })
+        .join();
+        assert!(panicked.is_err(), "premise");
+        assert!(slot.take().is_none() && !slot.flags.may_ask());
+        assert!(super::super::lock(&link.halt).matte_done);
     }
 
     /// A failure names the kind of the input its step was taken for.
@@ -1998,30 +2393,28 @@ mod tests {
         );
     }
 
-    /// A segmenter of another kind than the input is dropped and a new one
-    /// built for that input, which is not run; the next input of that kind
-    /// runs and stores a matte of its size.
+    /// A held multiclass segmenter (taken at a switch) meeting a landscape
+    /// input is dropped and a landscape one built for that input, which is
+    /// not run; the next landscape input runs and stores a matte of its size.
     #[test]
-    fn a_segmenter_of_another_kind_is_dropped_and_rebuilt_not_skipped() {
+    fn a_held_multiclass_segmenter_meeting_a_landscape_input_is_dropped_and_landscape_built() {
         let link = link();
         let script = Shared::default();
-        super::super::lock(&script)
-            .kinds
-            .extend([SegmenterKind::Multiclass, SegmenterKind::Landscape]);
-        let thread = start(&link, &script, false);
-        let multiclass = step_kind(&link, stamp(1, 1), SegmenterKind::Multiclass).0;
-        assert_eq!(multiclass.built, Some(stamp(1, 1)));
-        let rebuilt = step_kind(&link, stamp(1, 2), SegmenterKind::Landscape).0;
-        assert_eq!(rebuilt.built, Some(stamp(1, 2)), "{rebuilt:?}");
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(slot));
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise");
+        let switched = step_kind(&link, stamp(1, 2), SegmenterKind::Multiclass).0;
+        assert_eq!(switched.successes, [0, 1], "premise: multiclass held");
+        let rebuilt = step_kind(&link, stamp(1, 3), SegmenterKind::Landscape).0;
+        assert_eq!(rebuilt.built, Some(stamp(1, 3)), "{rebuilt:?}");
         {
             let script = super::super::lock(&script);
             assert_eq!((script.built, script.alive), (2, 1));
-            assert!(script.zero_on_entry.is_empty(), "nothing was run");
         }
-        let ran = step_kind(&link, stamp(1, 3), SegmenterKind::Landscape).0;
-        assert_eq!(ran.successes, 1);
+        let ran = step_kind(&link, stamp(1, 4), SegmenterKind::Landscape).0;
+        assert_eq!(ran.successes, [1, 0]);
         let mut out = empty_pair();
-        assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(0));
+        assert_eq!(link.store.copy_for(stamp(1, 4), &mut out), Some(0));
         stop(&link, thread);
     }
 
@@ -2031,14 +2424,12 @@ mod tests {
     fn a_panic_in_the_build_after_a_mismatch_drop_is_a_build_failure() {
         let link = link();
         let script = Shared::default();
-        {
-            let mut script = super::super::lock(&script);
-            script.kinds.push_back(SegmenterKind::Multiclass);
-            script.panics_at_build = Some(2);
-        }
-        let thread = start(&link, &script, false);
-        let built = step_kind(&link, stamp(1, 1), SegmenterKind::Multiclass).0;
-        assert_eq!(built.built, Some(stamp(1, 1)));
+        super::super::lock(&script).panics_at_build = Some(2);
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(slot));
+        assert!(step(&link, stamp(1, 0)).0.built.is_some(), "premise");
+        let switched = step_kind(&link, stamp(1, 1), SegmenterKind::Multiclass).0;
+        assert_eq!(switched.successes, [0, 1], "premise: multiclass held");
         let failed = step_kind(&link, stamp(1, 2), SegmenterKind::Landscape).0;
         assert_eq!(
             failed.failure,
@@ -2075,6 +2466,7 @@ mod tests {
             segmenter: &mut segmenter,
             previous: &mut previous,
             buffers: &mut buffers,
+            slot: None,
         };
         let input = (stamp(1, 2), SegmenterKind::Landscape);
         let outcome = taken.step(&store, &mut make, input, store.count());

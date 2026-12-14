@@ -36,7 +36,9 @@ use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
 use crate::instance::{InstanceLock, Refusal, SharedLock};
-use crate::pipeline::{landmark_factory, segmenter_factory, yunet_factory};
+use garim_vision::SegmenterKind;
+
+use crate::pipeline::{landmark_factory, multiclass_shape_check, segmenter_factory, yunet_factory};
 use crate::platform::{Settled, StartEnvironment};
 
 /// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
@@ -208,6 +210,9 @@ pub fn parse(
                 model,
                 landmark_model: landmark,
                 segmenter_model: segmenter,
+                // No development flag for it (the multiclass model runs
+                // only from the macOS installation).
+                multiclass_model: None,
             });
             Ok(if self_check {
                 Mode::SelfCheck(paths)
@@ -429,6 +434,7 @@ fn tell(messages: &mut dyn Write, locale: Locale, id: &str) {
 /// landmark and background models, so only a development start without
 /// `--landmark-model` or `--segmenter-model` skips one, and says so; a
 /// named model whose file is missing or cannot be built fails the check.
+/// Last, the multiclass model where it is installed ([`check_multiclass`]).
 /// Each failure is logged where it happens; each model built is dropped at
 /// once.
 fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
@@ -438,7 +444,7 @@ fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
     };
     let landmarks = install::landmark_source(&paths);
     let segmenter = install::segmenter_source(&paths);
-    yunet_factory(install::detector_source(paths))()?;
+    yunet_factory(install::detector_source(paths.clone()))()?;
     tracing::info!("self-check: runtime loaded and detector ready");
     match landmarks {
         Some(source) => {
@@ -454,6 +460,26 @@ fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
         }
         None => tracing::info!("self-check: no background model was given; not checked"),
     }
+    check_multiclass(&paths)
+}
+
+/// The multiclass model, when it is installed (`install::segmenter_start`:
+/// the macOS layout and the file present): its digest and one build on the
+/// CPU provider, no run and no CoreML cache; logs its line when it is
+/// ready. Not installed: nothing, no line.
+///
+/// # Errors
+///
+/// `stage: Segment`, `Fatal`, as `pipeline::multiclass_shape_check`.
+fn check_multiclass(paths: &Paths) -> Result<(), StageError> {
+    if install::segmenter_start(paths) != SegmenterKind::Multiclass {
+        return Ok(());
+    }
+    let Some(source) = install::multiclass_source(paths) else {
+        return Ok(());
+    };
+    multiclass_shape_check(&paths.runtime_library, &source)?;
+    tracing::info!("self-check: multiclass background model ready");
     Ok(())
 }
 
@@ -518,6 +544,7 @@ mod tests {
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
             segmenter_model: None,
+            multiclass_model: None,
         })));
         assert_eq!(
             parsed(&[
@@ -588,6 +615,7 @@ mod tests {
                 model: PathBuf::from("m.onnx"),
                 landmark_model: Some(PathBuf::from("l.onnx")),
                 segmenter_model: None,
+                multiclass_model: None,
             })))
         );
         assert_eq!(
@@ -634,6 +662,7 @@ mod tests {
                 model: PathBuf::from("m.onnx"),
                 landmark_model: None,
                 segmenter_model: Some(PathBuf::from("s.onnx")),
+                multiclass_model: None,
             })))
         );
         assert_eq!(
@@ -696,6 +725,7 @@ mod tests {
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
             segmenter_model: None,
+            multiclass_model: None,
         };
         assert_eq!(parsed(&list), Ok(Mode::Idle(Some(paths.clone()))));
         assert_eq!(parsed(&["--onnxruntime", "/lib/ort"]), at(1));
@@ -1044,6 +1074,93 @@ mod tests {
     /// event per line.
     fn logged(body: impl FnOnce()) -> String {
         crate::test_log::captured(body)
+    }
+
+    const MULTICLASS_READY: &str = "self-check: multiclass background model ready";
+
+    /// Paths with the test's ONNX Runtime library and `multiclass` as the
+    /// installed multiclass model; the other models are not looked at.
+    fn with_multiclass(multiclass: Option<PathBuf>) -> Paths {
+        let library = std::env::var_os("GARIM_ONNXRUNTIME_TEST_LIBRARY")
+            .map(PathBuf::from)
+            .expect("GARIM_ONNXRUNTIME_TEST_LIBRARY");
+        Paths {
+            runtime_library: library,
+            model: PathBuf::from("unused.onnx"),
+            landmark_model: None,
+            segmenter_model: None,
+            multiclass_model: multiclass,
+        }
+    }
+
+    fn bundled_multiclass() -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/selfie_multiclass")
+            .join(install::MULTICLASS_FILE)
+    }
+
+    #[test]
+    fn the_self_check_builds_the_installed_multiclass_model() {
+        let paths = with_multiclass(Some(bundled_multiclass()));
+        let mut result = None;
+        let text = logged(|| result = Some(check_multiclass(&paths)));
+        assert_eq!(result, Some(Ok(())));
+        assert_eq!(text.matches(MULTICLASS_READY).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_damaged_multiclass_file_fails_the_self_check() {
+        let scratch = Scratch::new("self-check-multiclass");
+        std::fs::create_dir_all(scratch.dir()).unwrap();
+        let damaged = scratch.dir().join(install::MULTICLASS_FILE);
+        std::fs::write(&damaged, b"not the bundled model").unwrap();
+        let paths = with_multiclass(Some(damaged));
+        let mut result = None;
+        let text = logged(|| result = Some(check_multiclass(&paths)));
+        assert_eq!(
+            result,
+            Some(Err(StageError {
+                stage: Stage::Segment,
+                recovery: garim_core::Recovery::Fatal,
+            }))
+        );
+        assert!(!text.contains(MULTICLASS_READY), "{text}");
+    }
+
+    /// A broken multiclass file fails the self-check command only, as a
+    /// broken model of the installation does: a release build refuses
+    /// `--self-check` (a real start never builds the models here; there the
+    /// pipeline falls back to the landscape model and the cover goes on),
+    /// and the command's failure is exit 1 with the background model's line.
+    #[test]
+    fn a_broken_multiclass_file_fails_only_the_self_check_command() {
+        assert_eq!(parse(args(&["--self-check"]), false), at(1));
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let failed = Err(StageError {
+            stage: Stage::Segment,
+            recovery: garim_core::Recovery::Fatal,
+        });
+        let mut code = None;
+        let text = logged(|| code = Some(self_check_exit(failed, &done)));
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert!(
+            text.contains("self-check failed: no background model"),
+            "{text}"
+        );
+    }
+
+    /// Not installed (another layout, a development start, or no file): no
+    /// build, no line, no failure.
+    #[test]
+    fn the_self_check_skips_a_multiclass_model_that_is_not_installed() {
+        let scratch = Scratch::new("self-check-no-multiclass");
+        for multiclass in [None, Some(scratch.dir().join("missing.onnx"))] {
+            let paths = with_multiclass(multiclass);
+            let mut result = None;
+            let text = logged(|| result = Some(check_multiclass(&paths)));
+            assert_eq!(result, Some(Ok(())));
+            assert_eq!(text, "", "{paths:?}");
+        }
     }
 
     #[test]
