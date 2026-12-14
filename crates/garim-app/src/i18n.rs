@@ -1309,8 +1309,9 @@ mod tests {
         }
     }
 
-    /// ui-spec section 4's names and `design/tokens.json`'s colour names,
-    /// accepted text (2026-12-02), character for character.
+    /// ui-spec section 4's names, the mask row's two titles and
+    /// `design/tokens.json`'s colour names: accepted text, character for
+    /// character.
     #[test]
     fn the_accepted_korean_controls_text_is_exact() {
         let korean = Strings::new(Locale::Ko);
@@ -1319,7 +1320,8 @@ mod tests {
             ("controls-style-mask", "마스크"),
             ("controls-style-mosaic", "모자이크"),
             ("controls-style-emoji", "이모지"),
-            ("controls-mask-colour", "마스크 색"),
+            ("controls-mask-shape", "마스크 종류"),
+            ("controls-mask-colour", "마스크 색상"),
             ("controls-mosaic-size", "모자이크 크기"),
             ("controls-emoji", "이모지"),
             ("controls-mosaic-fine", "잘게"),
@@ -1337,15 +1339,15 @@ mod tests {
         }
     }
 
-    /// The emoji's, the picker's and the mask shapes' Korean and every
-    /// English string are drafts.
+    /// The emoji's, the picker's and the mask shapes' ordinals' Korean and
+    /// every English string are drafts.
     #[test]
     fn the_controls_drafts_are_marked() {
         for id in CONTROLS_IDS {
             assert!(marked_draft(EN_CONTROLS, id), "en {id}");
             let draft_in_korean = id.starts_with("controls-emoji-")
                 || id.starts_with("picker-")
-                || id.starts_with("controls-mask-shape")
+                || id.starts_with("controls-mask-shape-")
                 || [
                     "controls-background-change",
                     "controls-style-off",
