@@ -1318,9 +1318,10 @@ mod tests {
         drop(guard);
         let text = backgrounds.current_entry_text();
         assert!(
-            text.contains("id: 3, decoded: Some(CoverPicture { width: "),
+            text.starts_with("Some(Entry { id: 3, decoded: Some(CoverPicture { width: "),
             "{text}"
         );
+        assert_eq!(Backgrounds::none().current_entry_text(), "None");
     }
 
     /// A start with no picture (the tests' source builds its artwork so)
@@ -1332,7 +1333,7 @@ mod tests {
         let mut make = cover_factory(artwork_with(&backgrounds), small());
         assert_eq!(drawn(&mut make, None, small()), MASK_COLOUR_PIXEL);
         assert_eq!(drawn(&mut make, Some(1), small()), MASK_COLOUR_PIXEL);
-        assert!(!backgrounds.current_entry_text().contains("fitted: Some"));
+        assert_eq!(backgrounds.current_entry_text(), "None");
     }
 
     /// The window's worker decodes a picked picture and fits it to the size

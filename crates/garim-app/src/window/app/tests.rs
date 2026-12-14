@@ -17206,7 +17206,7 @@ impl PickRig {
 }
 
 /// A picture of one pixel whose width is `width`: the tests tell decodes
-/// apart by it in the slot's `Debug`.
+/// apart by it in the current entry's print ([`current_entry`]).
 fn picture_of_width(width: u32) -> garim_render::CoverPicture {
     let bgra = [0x10, 0x20, 0x30, 0xFF].repeat(width as usize);
     garim_render::CoverPicture::new(width, 1, bgra.into()).expect("a picture")
