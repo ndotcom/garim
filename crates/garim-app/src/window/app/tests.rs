@@ -3425,7 +3425,6 @@ fn the_saved_file_loads_back_as_the_choice() {
     let scratch = Scratch::new("round-trip");
     let loaded = UserSettings {
         face_lost: FaceLost::AsIs,
-        face_lost_fill: garim_core::WholeFrameFill::Image,
         margin: CoverMargin::VeryGenerous,
         ..UserSettings::default()
     };
@@ -3758,12 +3757,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (
-                &UserSettings::default(),
-                None,
-                FillSection::default(),
-                Covering::On,
-            ),
+            (&UserSettings::default(), None, Covering::On),
             None,
         );
     })
@@ -5175,7 +5169,6 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
     let detail = label("settings-freeze-detail");
     assert_eq!(freeze.description(), Some(detail.as_str()));
-    assert!(tree.texts().contains(&label("settings-face-lost-note")));
     let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
     assert!(bounds(link).top() >= above, "the link is not last");
 }
@@ -5403,7 +5396,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None, FillSection::default(), Covering::On),
+            (&user, None, Covering::On),
             None,
         );
     };
@@ -5577,30 +5570,31 @@ fn choosing_blur_or_cover_asks_nothing_and_reaches_the_keeper() {
     );
 }
 
-/// With a picture, a stored 배경 이미지 reaches the keeper as the image fill;
-/// without one (every other test here), as the solid fill.
+/// 영상을 끄기 reaches the keeper as the solid cover, with a picture ready
+/// or not; a picture is named only under the 이미지 background with one
+/// ready.
 #[test]
-fn choosing_cover_sends_the_stored_image_only_when_the_picture_exists() {
-    let user = UserSettings {
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    };
-    let chosen = UserSettings {
-        face_lost: FaceLost::Cover,
-        ..user
-    };
-    for (picture, fill) in [
-        (true, WholeFrameFill::Image),
-        (false, WholeFrameFill::Solid),
-    ] {
-        let (ctx, mut app, seen) = on_settings(user);
-        app.ready = picture.then(|| app.saved.user.background_picture.id());
-        choose_item(&ctx, &mut app, "settings-face-lost-cover");
-        assert_eq!(app.saved.user, chosen);
-        assert_eq!(
-            next_start(&app, &seen).face_lost,
-            FaceLostSetting::WholeFrameCover(fill)
-        );
+fn choosing_cover_asks_for_the_solid_cover() {
+    for background in [BackgroundEffect::None, BackgroundEffect::Picture] {
+        for picture in [true, false] {
+            let user = UserSettings {
+                background,
+                ..UserSettings::default()
+            };
+            let (ctx, mut app, seen) = on_settings(user);
+            app.ready = picture.then(|| app.saved.user.background_picture.id());
+            choose_item(&ctx, &mut app, "settings-face-lost-cover");
+            let case = format!("{background:?} {picture}");
+            assert_eq!(app.saved.user.face_lost, FaceLost::Cover, "{case}");
+            let asked = next_start(&app, &seen);
+            assert_eq!(
+                asked.face_lost,
+                FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+                "{case}"
+            );
+            let named = background == BackgroundEffect::Picture && picture;
+            assert_eq!(asked.render.picture.is_some(), named, "{case}");
+        }
     }
 }
 
@@ -7440,7 +7434,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             strings,
             Screen::About,
             &facts,
-            (&user, None, FillSection::default(), Covering::On),
+            (&user, None, Covering::On),
             None,
         );
     };
@@ -12104,12 +12098,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (
-                &UserSettings::default(),
-                None,
-                FillSection::default(),
-                Covering::On,
-            ),
+            (&UserSettings::default(), None, Covering::On),
             None,
         );
     });
@@ -17790,7 +17779,6 @@ fn back_returns_to_the_main_screen() {
 #[derive(Debug, PartialEq)]
 struct Arrival {
     screen: Screen,
-    picker_from: PickerFrom,
     back: Option<Screen>,
     left_main: bool,
     entry_value_set: bool,
@@ -17799,7 +17787,6 @@ struct Arrival {
 fn arrival(app: &App) -> Arrival {
     Arrival {
         screen: app.screen,
-        picker_from: app.picker_from,
         back: app.back_target(),
         left_main: app.left_main,
         entry_value_set: app.update_at_entry.is_some(),
@@ -17909,10 +17896,7 @@ fn opening_on_main_changes_nothing() {
     let base = settled_on_main(&ctx, &mut app);
     let held = egui::Id::unique("held");
     ctx.memory_mut(|memory| memory.request_focus(held));
-    let wish = Some(ReturnWish {
-        to: PickerFrom::Main,
-        ring: true,
-    });
+    let wish = Some(ReturnWish { ring: true });
     app.return_wish = wish;
     app.open_on(&ctx, StartScreen::Main);
     assert_eq!(ctx.memory(|memory| memory.focused()), Some(held));
@@ -18204,48 +18188,14 @@ fn the_picker_shows_what_the_main_view_shows() {
     }
 }
 
-// Settings' 가릴 화면 rows and the picker opened from Settings.
+// Settings' face-lost rows, and the return from the picker.
 
-/// The pick tests' settings under 화면 전체를 가리기 with `fill`.
-fn covering_with(fill: WholeFrameFill) -> UserSettings {
-    UserSettings {
-        face_lost: FaceLost::Cover,
-        face_lost_fill: fill,
-        ..under_the_picture()
-    }
-}
-
-/// An app with pictures storing [`covering_with`] `fill`, on Settings
-/// after one pass.
-fn on_settings_covering(fill: WholeFrameFill) -> (egui::Context, App) {
-    let ctx = themed();
-    let mut app = with_pictures(System::Macos);
-    app.saved = Saved::new(covering_with(fill), CameraChoice::Automatic, None);
-    app.set_screen(&ctx, Screen::Settings);
-    pass_of(&ctx, &mut app);
-    (ctx, app)
-}
-
-/// `app`, on Settings showing the picture line, on the picker opened by
-/// its link, after one pass there.
-fn picker_from_settings(ctx: &egui::Context, app: &mut App) {
+/// `app`, on the main screen showing the link, on the picker opened by
+/// it, after one pass there.
+fn picker_by_link(ctx: &egui::Context, app: &mut App) {
     press(ctx, app, LINK_ID);
     assert_eq!(app.screen, Screen::Picker, "the link opened nothing");
     pass_of(ctx, app);
-}
-
-/// The picker opened from the main window (`false`) or from Settings.
-fn on_a_picker_from(settings: bool) -> (egui::Context, App) {
-    if settings {
-        let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
-        picker_from_settings(&ctx, &mut app);
-        (ctx, app)
-    } else {
-        let ctx = themed();
-        let mut app = with_pictures(System::Macos);
-        on_the_picker(&ctx, &mut app);
-        (ctx, app)
-    }
 }
 
 fn focus_of(tree: &Tree) -> Option<String> {
@@ -18253,14 +18203,6 @@ fn focus_of(tree: &Tree) -> Option<String> {
         .as_ref()
         .and_then(|node| node.label())
         .map(str::to_owned)
-}
-
-/// The place of [`START`], the stored picture, in the pictures' order.
-fn start_index() -> usize {
-    BackgroundPicture::ALL
-        .iter()
-        .position(|picture| *picture == START)
-        .expect("one of ALL")
 }
 
 /// A setup step (camera access not yet answered) is pending from now on.
@@ -18287,30 +18229,26 @@ fn choosing_a_setting_asks_for_another_pass() {
 }
 
 #[test]
-fn a_screen_change_and_a_hide_clear_the_reveal_and_the_link_focus_flags() {
-    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
-    let wish = ReturnWish {
-        to: PickerFrom::Settings,
-        ring: false,
-    };
-    let link = settings_view::fill_link();
-    app.reveal_face_lost = true;
+fn a_screen_change_and_a_hide_clear_the_link_focus_flags() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let wish = ReturnWish { ring: false };
+    let link = controls::background_link();
     app.return_wish = Some(wish);
     app.ring_withheld = Some(link);
-    app.set_screen(&ctx, Screen::About);
-    assert!(!app.reveal_face_lost && app.return_wish.is_none());
+    app.set_screen(&ctx, Screen::Settings);
+    assert!(app.return_wish.is_none());
     assert_eq!(app.ring_withheld, None);
-    app.reveal_face_lost = true;
     app.return_wish = Some(wish);
     app.ring_withheld = Some(link);
     app.hide(&ctx);
-    assert!(!app.reveal_face_lost && app.return_wish.is_none());
+    assert!(app.return_wish.is_none());
     assert_eq!(app.ring_withheld, None);
 }
 
-/// A window short enough that the fill block with its picture line and
-/// one row do not fit in the list together.
-const SHORT: f32 = 300.0;
+/// A window short enough that the face-lost group's rows do not all fit
+/// in the list's view.
+const SHORT: f32 = 180.0;
 
 fn short_pass(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Tree {
     frame_high(ctx, (SHORT, true), events, |ui| app.both(ui))
@@ -18320,15 +18258,14 @@ fn in_short_view(rect: Rect) -> bool {
     rect.top() >= tokens::size::TOPBAR && rect.bottom() <= SHORT
 }
 
-/// An app with pictures on Settings in the short window, storing 화면
-/// 전체를 강하게 흐리기 with the fill 이미지, its face-lost group focused by
-/// Tab.
+/// An app with pictures on Settings in the short window, storing 영상
+/// 전체를 흐리게 하기, its face-lost group focused by Tab.
 fn short_settings_focused() -> (egui::Context, App) {
     let ctx = themed();
     let mut app = with_pictures(System::Macos);
     let user = UserSettings {
         face_lost: FaceLost::Blur,
-        ..covering_with(WholeFrameFill::Image)
+        ..UserSettings::default()
     };
     app.saved = Saved::new(user, CameraChoice::Automatic, None);
     app.set_screen(&ctx, Screen::Settings);
@@ -18350,282 +18287,35 @@ fn after_a_face_lost_change_the_chosen_row_is_brought_into_view() {
         (FREEZE_ID, FaceLost::Freeze),
     ];
     for (id, value) in steps {
+        let name = app.strings.label(id);
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        let before = bounds_of(&tree, Role::RadioButton, &name);
+        assert!(!in_short_view(before), "premise: {id} already in view");
         short_pass(&ctx, &mut app, key(Key::ArrowDown));
         assert_eq!(app.saved.user.face_lost, value);
-        // The pass that takes the reveal, then the one that shows it.
         short_pass(&ctx, &mut app, Vec::new());
         let tree = short_pass(&ctx, &mut app, Vec::new());
-        let row = bounds_of(&tree, Role::RadioButton, &app.strings.label(id));
+        let row = bounds_of(&tree, Role::RadioButton, &name);
         assert!(in_short_view(row), "{id}: {row:?}");
     }
 }
 
-/// A stated limit, not the wanted behaviour: in a window too short to show
-/// the list, an arrow that steps from 화면 전체를 가리기 to 마지막 화면에서
-/// 멈추기 has the scroll to the stepped row worked out while the fill block
-/// is still open. In the next pass the block closes, the rows below it move
-/// up by its height, and the stepped row lies above the view for that one
-/// pass; the pass after brings it back. If the scroll is ever computed from
-/// the closed layout, the "out of view for one pass" assertion is the one to
-/// flip.
+/// In a window too short to show the list, an arrow held from 영상을 끄기
+/// to 마지막 장면에서 멈추기 leaves the stepped row in view on every pass
+/// after the one that took the arrow: no rows open or close under it.
 #[test]
-fn a_held_arrow_leaves_the_stepped_row_for_one_pass_then_returns() {
+fn a_held_arrow_keeps_the_stepped_row_in_view() {
     let (ctx, mut app) = short_settings_focused();
     short_pass(&ctx, &mut app, key(Key::ArrowDown));
     assert_eq!(app.saved.user.face_lost, FaceLost::Cover);
     let freeze = app.strings.label(FREEZE_ID);
     short_pass(&ctx, &mut app, key(Key::ArrowDown));
     assert_eq!(app.saved.user.face_lost, FaceLost::Freeze);
-    let left = short_pass(&ctx, &mut app, Vec::new());
-    let left = bounds_of(&left, Role::RadioButton, &freeze);
-    assert!(!in_short_view(left), "out of view for one pass: {left:?}");
-    let back = short_pass(&ctx, &mut app, Vec::new());
-    let back = bounds_of(&back, Role::RadioButton, &freeze);
-    assert!(in_short_view(back), "back in view: {back:?}");
-}
-
-#[test]
-fn the_settings_link_opens_the_picker() {
-    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
-    press(&ctx, &mut app, LINK_ID);
-    assert_eq!(app.screen, Screen::Picker);
-}
-
-#[test]
-fn the_settings_link_does_nothing_under_the_refusal() {
-    let mut run = reading();
-    give_pictures(&mut run.app);
-    let user = covering_with(WholeFrameFill::Image);
-    run.app.saved = Saved::new(user, CameraChoice::Automatic, None);
-    run.app.set_screen(&run.ctx, Screen::Settings);
-    pass_of(&run.ctx, &mut run.app);
-    click_as_quit_is_refused(&mut run, LINK_ID);
-    assert_eq!(run.app.screen, Screen::Settings);
-}
-
-#[test]
-fn under_a_setup_step_settings_offers_no_link() {
-    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
-    let link = app.strings.label(LINK_ID);
-    assert!(node_of(&pass_of(&ctx, &mut app), Role::Link, &link).is_some());
-    step_pending(&mut app);
-    let tree = pass_of(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Settings);
-    assert!(node_of(&tree, Role::Link, &link).is_none());
-}
-
-#[test]
-fn without_pictures_settings_offers_no_link() {
-    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
-    app.backgrounds = None;
-    let tree = pass_of(&ctx, &mut app);
-    assert!(node_of(&tree, Role::Link, &app.strings.label(LINK_ID)).is_none());
-    let name = app.strings.label(picker_view::PICTURE_IDS[start_index()]);
-    assert!(tree.texts().contains(&name), "no picture line");
-}
-
-#[test]
-fn back_on_a_picker_opened_from_settings_returns_to_settings() {
-    let (ctx, mut app) = on_a_picker_from(true);
-    press(&ctx, &mut app, "window-back");
-    assert_eq!(app.screen, Screen::Settings);
-}
-
-#[test]
-fn escape_on_a_picker_opened_from_settings_returns_to_settings() {
-    let (ctx, mut app) = on_a_picker_from(true);
-    escape(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Settings);
-}
-
-#[test]
-fn escape_and_the_bars_back_agree_on_the_pickers_origin() {
-    for settings in [false, true] {
-        for by_escape in [false, true] {
-            let (ctx, mut app) = on_a_picker_from(settings);
-            let target = app.back_target();
-            if by_escape {
-                escape(&ctx, &mut app);
-            } else {
-                press(&ctx, &mut app, "window-back");
-            }
-            assert_eq!(Some(app.screen), target, "{settings} {by_escape}");
-        }
-    }
-}
-
-#[test]
-fn the_pickers_back_target_follows_its_origin() {
-    assert_eq!(Screen::Picker.back(), None);
-    let (_, app) = on_a_picker_from(false);
-    assert_eq!(app.back_target(), Some(Screen::Main));
-    let (_, app) = on_a_picker_from(true);
-    assert_eq!(app.back_target(), Some(Screen::Settings));
-}
-
-/// After a picker opened from Settings has left for the main screen (by a
-/// setup step, or by a hide and the tray's Open), the main row's link
-/// opens a picker whose Back goes to the main screen.
-#[test]
-fn the_main_row_link_after_a_picker_from_settings_returns_to_main() {
-    for by_step in [true, false] {
-        let (ctx, mut app) = on_a_picker_from(true);
-        if by_step {
-            step_pending(&mut app);
-            pass_of(&ctx, &mut app);
-            app.access_now = Some(Access::Granted);
-        } else {
-            let record = tray_on(&mut app);
-            app.hide(&ctx);
-            record.borrow_mut().queued.push(TrayEvent::Open);
-        }
-        pass_of(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Main, "{by_step}");
-        app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
-        press(&ctx, &mut app, LINK_ID);
-        assert_eq!(app.screen, Screen::Picker, "{by_step}");
-        pass_of(&ctx, &mut app);
-        press(&ctx, &mut app, "window-back");
-        assert_eq!(app.screen, Screen::Main, "{by_step}");
-    }
-}
-
-#[test]
-fn a_setup_step_sends_a_picker_opened_from_settings_to_the_main_screen() {
-    let (ctx, mut app) = on_a_picker_from(true);
-    step_pending(&mut app);
-    pass_of(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Main);
-}
-
-#[test]
-fn tray_open_during_a_picker_opened_from_settings_goes_to_the_main_screen() {
-    let (ctx, mut app) = on_a_picker_from(true);
-    let record = tray_on(&mut app);
-    record.borrow_mut().queued.push(TrayEvent::Open);
-    pass_of(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Main);
-}
-
-#[test]
-fn returning_from_the_picker_focuses_the_settings_link() {
-    for by_escape in [false, true] {
-        let (ctx, mut app) = on_a_picker_from(true);
-        let link = app.strings.label(LINK_ID);
-        if by_escape {
-            escape(&ctx, &mut app);
-        } else {
-            press(&ctx, &mut app, "window-back");
-        }
-        assert_eq!(app.screen, Screen::Settings, "{by_escape}");
-        let tree = pass_of(&ctx, &mut app);
-        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
-        // The ring only after a return made with a key.
-        let (_, node) = node_of(&tree, Role::Link, &link).expect("no link");
-        assert_eq!(ring_round(&tree, bounds(node)), by_escape, "{by_escape}");
-        // Escape first gives up the link's focus, then goes back.
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Settings, "{by_escape}");
-        assert_eq!(ctx.memory(|memory| memory.focused()), None);
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Main, "{by_escape}");
-    }
-}
-
-/// Tab in the short window until the node named `name` has the focus;
-/// panics after twelve.
-fn short_tab_to(ctx: &egui::Context, app: &mut App, name: &str) {
-    for _ in 0..12 {
-        let tree = short_pass(ctx, app, key(Key::Tab));
-        if focus_of(&tree).as_deref() == Some(name) {
-            return;
-        }
-    }
-    panic!("Tab never reached {name}");
-}
-
-/// A click at `at` in the short window: the move, the press and the
-/// release in three passes.
-fn short_click(ctx: &egui::Context, app: &mut App, at: Pos2) {
-    let button = |pressed| Event::PointerButton {
-        pos: at,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    short_pass(ctx, app, vec![Event::PointerMoved(at)]);
-    short_pass(ctx, app, vec![button(true)]);
-    short_pass(ctx, app, vec![button(false)]);
-}
-
-/// In the short window, where the picture line lies below the fold while
-/// Settings is at the top, the link reached by Tab, the list then wheeled
-/// back to the top, opens the picker by Enter; back from it (Escape, or
-/// the bar's Back), the link has the focus and lies in the list's view in
-/// the pass after.
-#[test]
-fn returning_from_the_picker_brings_the_link_into_view() {
-    for by_escape in [false, true] {
-        let ctx = themed();
-        let mut app = with_pictures(System::Macos);
-        let user = covering_with(WholeFrameFill::Image);
-        app.saved = Saved::new(user, CameraChoice::Automatic, None);
-        app.set_screen(&ctx, Screen::Settings);
-        let link = app.strings.label(LINK_ID);
+    for pass in 0..2 {
         let tree = short_pass(&ctx, &mut app, Vec::new());
-        let at_top = bounds_of(&tree, Role::Link, &link);
-        assert!(!in_short_view(at_top), "already in view: {at_top:?}");
-        short_tab_to(&ctx, &mut app, &link);
-        // The wheel moves the list back up; the link keeps the focus, as the
-        // pointer presses nothing.
-        for _ in 0..20 {
-            let tree = short_pass(&ctx, &mut app, Vec::new());
-            if !in_short_view(bounds_of(&tree, Role::Link, &link)) {
-                break;
-            }
-            let mut events = wheel(40.0);
-            events[0] = Event::PointerMoved(pos2(tokens::size::WINDOW_WIDTH / 2.0, SHORT / 2.0));
-            short_pass(&ctx, &mut app, events);
-        }
-        let tree = short_pass(&ctx, &mut app, Vec::new());
-        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
-        let wheeled = bounds_of(&tree, Role::Link, &link);
-        assert!(!in_short_view(wheeled), "not wheeled away: {wheeled:?}");
-        short_pass(&ctx, &mut app, key(Key::Enter));
-        assert_eq!(app.screen, Screen::Picker, "{by_escape}");
-        let tree = short_pass(&ctx, &mut app, Vec::new());
-        if by_escape {
-            short_pass(&ctx, &mut app, key(Key::Escape));
-        } else {
-            let back = app.strings.label("window-back");
-            let at = bounds(tree.named(&back).expect("no Back")).center();
-            short_click(&ctx, &mut app, at);
-        }
-        assert_eq!(app.screen, Screen::Settings, "{by_escape}");
-        // The pass in which the link gains the focus and asks the list to
-        // scroll, then the one laid out at the list's new offset.
-        let tree = short_pass(&ctx, &mut app, Vec::new());
-        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
-        let tree = short_pass(&ctx, &mut app, Vec::new());
-        assert_eq!(focus_of(&tree).as_ref(), Some(&link), "{by_escape}");
-        let rect = bounds_of(&tree, Role::Link, &link);
-        assert!(in_short_view(rect), "{by_escape}: {rect:?}");
+        let row = bounds_of(&tree, Role::RadioButton, &freeze);
+        assert!(in_short_view(row), "pass {pass}: {row:?}");
     }
-}
-
-/// A setup step pending as Escape lands on Settings: the link is not
-/// offered, nothing is focused, and the wish to focus it is dropped.
-#[test]
-fn returning_without_the_link_focuses_nothing() {
-    let (ctx, mut app) = on_a_picker_from(true);
-    step_pending(&mut app);
-    escape(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Settings);
-    assert!(app.return_wish.is_none(), "the wish outlived the pass");
-    let tree = pass_of(&ctx, &mut app);
-    assert!(node_of(&tree, Role::Link, &app.strings.label(LINK_ID)).is_none());
-    assert_eq!(focus_of(&tree), None);
-    assert_eq!(ctx.memory(|memory| memory.focused()), None);
 }
 
 // The return from the picker: the focus on the link that opened it, its
@@ -18650,19 +18340,14 @@ const RETURNS: [Return; 4] = [
     Return::PointerBack,
 ];
 
-/// An app on `system` with pictures, on the picker opened from Settings'
-/// picture line (`settings`) or from the main screen's link, after one
-/// pass there. The stored settings show both links.
-fn picker_on(system: System, settings: bool) -> (egui::Context, App) {
+/// An app on `system` with pictures, on the picker opened from the main
+/// screen's link, after one pass there.
+fn picker_on(system: System) -> (egui::Context, App) {
     let ctx = themed();
     let mut app = with_pictures(system);
-    let user = covering_with(WholeFrameFill::Image);
-    app.saved = Saved::new(user, CameraChoice::Automatic, None);
-    if settings {
-        app.set_screen(&ctx, Screen::Settings);
-    }
+    app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
     pass_of(&ctx, &mut app);
-    picker_from_settings(&ctx, &mut app);
+    picker_by_link(&ctx, &mut app);
     (ctx, app)
 }
 
@@ -18707,7 +18392,7 @@ fn link_focus_and_ring(tree: &Tree, app: &App) -> (bool, bool) {
 fn returning_from_the_picker_focuses_the_main_link() {
     for system in SYSTEMS {
         for how in RETURNS {
-            let (ctx, mut app) = picker_on(system, false);
+            let (ctx, mut app) = picker_on(system);
             return_by(&ctx, &mut app, how);
             assert_eq!(app.screen, Screen::Main, "{system:?} {how:?}");
             let tree = pass_of(&ctx, &mut app);
@@ -18717,14 +18402,15 @@ fn returning_from_the_picker_focuses_the_main_link() {
     }
 }
 
-/// Every kind of return to the picker's origin (Settings when `settings`)
-/// on every system: the link has the focus, with the ring unless the
-/// return was made with the pointer, and keeps both in the pass after.
-fn assert_ring_only_without_the_pointer(settings: bool) {
+/// Every kind of return to the main screen on every system: the link has
+/// the focus, with the ring unless the return was made with the pointer,
+/// and keeps both in the pass after.
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer() {
     for system in SYSTEMS {
         for how in RETURNS {
-            let case = format!("{system:?} {settings} {how:?}");
-            let (ctx, mut app) = picker_on(system, settings);
+            let case = format!("{system:?} {how:?}");
+            let (ctx, mut app) = picker_on(system);
             return_by(&ctx, &mut app, how);
             let tree = pass_of(&ctx, &mut app);
             let (focused, ring) = link_focus_and_ring(&tree, &app);
@@ -18738,68 +18424,52 @@ fn assert_ring_only_without_the_pointer(settings: bool) {
 }
 
 #[test]
-fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer() {
-    assert_ring_only_without_the_pointer(false);
-}
-
-#[test]
-fn a_return_to_settings_shows_no_ring_only_after_the_pointer() {
-    assert_ring_only_without_the_pointer(true);
-}
-
-#[test]
 fn tab_after_a_pointer_return_goes_on_from_the_link() {
     for system in SYSTEMS {
-        for settings in [false, true] {
-            let case = format!("{system:?} {settings}");
-            // Where Tab goes from the link focused by a keyboard return.
-            let (ctx, mut app) = picker_on(system, settings);
-            return_by(&ctx, &mut app, Return::Escape);
-            pass_of(&ctx, &mut app);
-            let after_key = focus_of(&frame(&ctx, key(Key::Tab), |ui| app.both(ui)));
-            let (ctx, mut app) = picker_on(system, settings);
-            return_by(&ctx, &mut app, Return::PointerBack);
-            pass_of(&ctx, &mut app);
-            let after_pointer = focus_of(&frame(&ctx, key(Key::Tab), |ui| app.both(ui)));
-            assert!(after_pointer.is_some(), "{case}");
-            assert_ne!(after_pointer, Some(app.strings.label(LINK_ID)), "{case}");
-            assert_eq!(after_pointer, after_key, "{case}");
-        }
+        let case = format!("{system:?}");
+        // Where Tab goes from the link focused by a keyboard return.
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::Escape);
+        pass_of(&ctx, &mut app);
+        let after_key = focus_of(&frame(&ctx, key(Key::Tab), |ui| app.both(ui)));
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        pass_of(&ctx, &mut app);
+        let after_pointer = focus_of(&frame(&ctx, key(Key::Tab), |ui| app.both(ui)));
+        assert!(after_pointer.is_some(), "{case}");
+        assert_ne!(after_pointer, Some(app.strings.label(LINK_ID)), "{case}");
+        assert_eq!(after_pointer, after_key, "{case}");
     }
 }
 
 #[test]
 fn tabbing_away_and_back_shows_the_ring() {
     for system in SYSTEMS {
-        for settings in [false, true] {
-            let case = format!("{system:?} {settings}");
-            let (ctx, mut app) = picker_on(system, settings);
-            return_by(&ctx, &mut app, Return::PointerBack);
-            let tree = pass_of(&ctx, &mut app);
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
-            frame(&ctx, key(Key::Tab), |ui| app.both(ui));
-            frame(&ctx, shift_tab(), |ui| app.both(ui));
-            let tree = pass_of(&ctx, &mut app);
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
-        }
+        let case = format!("{system:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        frame(&ctx, shift_tab(), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
     }
 }
 
 #[test]
 fn a_key_press_after_a_pointer_return_shows_the_ring() {
     for system in SYSTEMS {
-        for settings in [false, true] {
-            let case = format!("{system:?} {settings}");
-            let (ctx, mut app) = picker_on(system, settings);
-            return_by(&ctx, &mut app, Return::PointerBack);
-            let tree = pass_of(&ctx, &mut app);
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
-            // A lone Shift: neither activates the link nor moves the focus.
-            let tree = frame(&ctx, key(Key::ShiftLeft), |ui| app.both(ui));
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
-            let tree = pass_of(&ctx, &mut app);
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
-        }
+        let case = format!("{system:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+        // A lone Shift: neither activates the link nor moves the focus.
+        let tree = frame(&ctx, key(Key::ShiftLeft), |ui| app.both(ui));
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
     }
 }
 
@@ -18817,7 +18487,7 @@ fn returning_to_a_main_screen_without_the_link_focuses_nothing() {
             };
             for &how in returns {
                 let label = format!("{system:?} {case} {how:?}");
-                let (ctx, mut app) = picker_on(system, false);
+                let (ctx, mut app) = picker_on(system);
                 match case {
                     "blur" => {
                         let user = UserSettings {
@@ -18851,7 +18521,7 @@ fn returning_to_a_main_screen_without_the_link_focuses_nothing() {
 #[test]
 fn a_setup_step_met_on_the_return_drops_the_wish_for_good() {
     for system in SYSTEMS {
-        let (ctx, mut app) = picker_on(system, false);
+        let (ctx, mut app) = picker_on(system);
         step_pending(&mut app);
         escape(&ctx, &mut app);
         assert_eq!(app.screen, Screen::Main, "{system:?}");
@@ -18892,7 +18562,7 @@ fn no_return_and_no_wish_under_a_dialog() {
 #[test]
 fn hiding_the_window_drops_the_wish() {
     for system in SYSTEMS {
-        let (ctx, mut app) = picker_on(system, false);
+        let (ctx, mut app) = picker_on(system);
         let record = tray_on(&mut app);
         return_by(&ctx, &mut app, Return::PointerBack);
         assert!(app.return_wish.is_some(), "{system:?}: no wish");
@@ -18906,12 +18576,23 @@ fn hiding_the_window_drops_the_wish() {
     }
 }
 
+/// The tray's Open while the picker is shown goes to the main screen.
+#[test]
+fn tray_open_during_the_picker_goes_to_the_main_screen() {
+    let (ctx, mut app) = picker_on(System::Macos);
+    assert_eq!(app.screen, Screen::Picker, "premise");
+    let record = tray_on(&mut app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
 /// A setup step closes the picker without going back: no wish, and when
 /// the step ends nothing takes the focus.
 #[test]
 fn a_picker_closed_by_a_setup_step_focuses_nothing() {
     for system in SYSTEMS {
-        let (ctx, mut app) = picker_on(system, false);
+        let (ctx, mut app) = picker_on(system);
         step_pending(&mut app);
         pass_of(&ctx, &mut app);
         assert_eq!(app.screen, Screen::Main, "{system:?}");
@@ -18924,8 +18605,7 @@ fn a_picker_closed_by_a_setup_step_focuses_nothing() {
 }
 
 /// Back from About (by the pointer, and by Tab and Enter) is not a return
-/// from the picker: no wish, and nothing focused on Settings, which shows
-/// the picture line's link.
+/// from the picker: no wish, and nothing focused on Settings.
 #[test]
 fn back_from_about_makes_no_wish() {
     for system in SYSTEMS {
@@ -18933,8 +18613,7 @@ fn back_from_about_makes_no_wish() {
             let case = format!("{system:?} {how:?}");
             let ctx = themed();
             let mut app = with_pictures(system);
-            let user = covering_with(WholeFrameFill::Image);
-            app.saved = Saved::new(user, CameraChoice::Automatic, None);
+            app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
             app.set_screen(&ctx, Screen::Settings);
             pass_of(&ctx, &mut app);
             app.set_screen(&ctx, Screen::About);
@@ -18943,40 +18622,9 @@ fn back_from_about_makes_no_wish() {
             assert_eq!(app.screen, Screen::Settings, "{case}");
             assert!(app.return_wish.is_none(), "{case}");
             let tree = pass_of(&ctx, &mut app);
-            let link = app.strings.label(LINK_ID);
-            assert!(
-                node_of(&tree, Role::Link, &link).is_some(),
-                "{case}: no link"
-            );
             assert_eq!(focus_of(&tree), None, "{case}");
             assert!(app.return_wish.is_none(), "{case}");
         }
-    }
-}
-
-/// Escape from a picker opened from Settings while a setup step is
-/// pending lands on Settings without its link (no way to the picker under
-/// a step): the wish is dropped then, and when the step ends the link is
-/// drawn again and not focused.
-#[test]
-fn a_return_to_settings_under_a_setup_step_focuses_nothing_when_it_ends() {
-    for system in SYSTEMS {
-        let (ctx, mut app) = picker_on(system, true);
-        step_pending(&mut app);
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Settings, "{system:?}");
-        assert!(app.return_wish.is_none(), "{system:?}");
-        for _ in 0..3 {
-            pass_of(&ctx, &mut app);
-        }
-        app.access_now = Some(Access::Granted);
-        assert!(app.setup().is_none(), "{system:?}: still a step");
-        pass_of(&ctx, &mut app);
-        let tree = pass_of(&ctx, &mut app);
-        let link = app.strings.label(LINK_ID);
-        assert!(node_of(&tree, Role::Link, &link).is_some(), "{system:?}");
-        assert_eq!(focus_of(&tree), None, "{system:?}");
-        assert!(app.return_wish.is_none(), "{system:?}");
     }
 }
 
@@ -18988,49 +18636,47 @@ fn a_return_to_settings_under_a_setup_step_focuses_nothing_when_it_ends() {
 #[test]
 fn the_link_shows_no_ring_after_a_pointer_click_elsewhere() {
     for system in SYSTEMS {
-        for settings in [false, true] {
-            let case = format!("{system:?} {settings}");
-            let (ctx, mut app) = picker_on(system, settings);
-            return_by(&ctx, &mut app, Return::PointerBack);
-            let tree = pass_of(&ctx, &mut app);
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
-            let link = app.strings.label(LINK_ID);
-            let (_, node) = node_of(&tree, Role::Link, &link).expect("no link");
-            let rect = bounds(node);
-            let at = pos2(rect.left() - 8.0, rect.center().y);
-            let button = |pressed| Event::PointerButton {
-                pos: at,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            let steps = [
-                vec![Event::PointerMoved(at)],
-                vec![button(true)],
-                vec![button(false)],
-            ];
-            let mut seen = Vec::new();
-            for events in steps {
-                seen.push(link_focus_and_ring(
-                    &frame(&ctx, events, |ui| app.both(ui)),
-                    &app,
-                ));
-            }
-            for _ in 0..2 {
-                seen.push(link_focus_and_ring(&pass_of(&ctx, &mut app), &app));
-            }
-            // Focused through the press, unfocused from the click (the
-            // release) on; never a ring, the press's pass included.
-            let expected = [
-                (true, false),
-                (true, false),
-                (false, false),
-                (false, false),
-                (false, false),
-            ];
-            assert_eq!(seen, expected, "{case}");
-            assert_eq!(ctx.memory(|memory| memory.focused()), None, "{case}");
+        let case = format!("{system:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+        let link = app.strings.label(LINK_ID);
+        let (_, node) = node_of(&tree, Role::Link, &link).expect("no link");
+        let rect = bounds(node);
+        let at = pos2(rect.left() - 8.0, rect.center().y);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [
+            vec![Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ];
+        let mut seen = Vec::new();
+        for events in steps {
+            seen.push(link_focus_and_ring(
+                &frame(&ctx, events, |ui| app.both(ui)),
+                &app,
+            ));
         }
+        for _ in 0..2 {
+            seen.push(link_focus_and_ring(&pass_of(&ctx, &mut app), &app));
+        }
+        // Focused through the press, unfocused from the click (the
+        // release) on; never a ring, the press's pass included.
+        let expected = [
+            (true, false),
+            (true, false),
+            (false, false),
+            (false, false),
+            (false, false),
+        ];
+        assert_eq!(seen, expected, "{case}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None, "{case}");
     }
 }
 
@@ -19041,8 +18687,7 @@ fn refocus_after_as_is_lands_on_the_face_lost_group() {
         ..UserSettings::default()
     };
     let (ctx, mut app, _) = on_settings(user);
-    let fill = app.strings.label("settings-face-lost-fill");
-    assert!(node_of(&pass_of(&ctx, &mut app), Role::RadioGroup, &fill).is_some());
+    pass_of(&ctx, &mut app);
     open_confirmation(&ctx, &mut app);
     press_button(&ctx, &mut app, "confirm-as-is-keep");
     pass_of(&ctx, &mut app);
@@ -19051,136 +18696,30 @@ fn refocus_after_as_is_lands_on_the_face_lost_group() {
     assert_eq!(focus_of(&tree).as_deref(), Some(FACE_LOST_GROUP));
 }
 
-/// Whether `tree` paints a rect filled with `texture`.
-fn paints_texture(tree: &Tree, texture: egui::TextureId) -> bool {
-    let mut found = false;
-    each_shape(tree, &mut |shape| {
-        if let egui::Shape::Rect(rect) = shape
-            && rect.fill_texture_id() == texture
-        {
-            found = true;
-        }
-    });
-    found
-}
-
+/// Settings draws no picture under any face-lost choice, so it makes no
+/// thumbnail.
 #[test]
-fn the_first_pass_with_the_picture_line_draws_its_thumbnail() {
-    let ctx = themed();
-    let mut app = with_pictures(System::Macos);
-    let user = covering_with(WholeFrameFill::Image);
-    app.saved = Saved::new(user, CameraChoice::Automatic, None);
-    app.set_screen(&ctx, Screen::Settings);
-    let tree = pass_of(&ctx, &mut app);
-    let texture = app.thumbs.texture(start_index()).expect("not made");
-    assert!(paints_texture(&tree, texture.id()));
-}
-
-#[test]
-fn a_thumbnail_that_failed_asks_for_no_pass() {
-    // Settings asks for passes of its own (the poll, the logic); the
-    // failed thumbnail adds none to those of a list without the line.
-    // Every pass of both runs is at one time, so a delay computed from the
-    // pass's time is the same in both.
-    let at = Instant::now();
-    let asked_by = |fill: WholeFrameFill| {
+fn settings_makes_no_thumbnail() {
+    for face_lost in [
+        FaceLost::Blur,
+        FaceLost::Cover,
+        FaceLost::Freeze,
+        FaceLost::AsIs,
+    ] {
         let ctx = themed();
         let mut app = with_pictures(System::Macos);
-        let mut sources = BackgroundPicture::ALL.map(crate::artwork::encoded);
-        sources[start_index()] = crate::artwork::Encoded::Png(b"not a png");
-        app.thumbs = BackgroundThumbs::from_sources(sources);
-        app.saved = Saved::new(covering_with(fill), CameraChoice::Automatic, None);
+        let user = UserSettings {
+            face_lost,
+            ..under_the_picture()
+        };
+        app.saved = Saved::new(user, CameraChoice::Automatic, None);
         app.set_screen(&ctx, Screen::Settings);
-        let pass = |app: &mut App| frame(&ctx, Vec::new(), |ui| app.both_at(ui, at));
-        pass(&mut app);
-        pass(&mut app);
-        assert!(app.thumbs.texture(start_index()).is_none());
-        let seen = repaints(&ctx);
-        pass(&mut app);
-        pass(&mut app);
-        seen.lock().expect("the list").clone()
-    };
-    assert_eq!(
-        asked_by(WholeFrameFill::Image),
-        asked_by(WholeFrameFill::Solid)
-    );
-}
-
-#[test]
-fn a_picker_opened_from_settings_starts_the_demand_and_returning_ends_it() {
-    let (ctx, mut app) = on_settings_covering(WholeFrameFill::Image);
-    assert!(!app.wanted(Some(true)));
-    picker_from_settings(&ctx, &mut app);
-    assert!(app.wanted(Some(true)));
-    assert!(!app.left_main);
-    press(&ctx, &mut app, "window-back");
-    assert_eq!(app.screen, Screen::Settings);
-    assert!(app.left_main);
-    pass_of(&ctx, &mut app);
-    assert!(!app.left_main, "the demand was not ended");
-    assert!(!app.wanted(Some(true)));
-}
-
-/// With 배경 그대로 and the cover 이미지, a picture picked on the picker
-/// opened from Settings becomes the picture the covers draw: the running
-/// loop's cover is built naming it.
-#[test]
-fn a_pick_made_from_settings_changes_the_face_lost_cover() {
-    let built = Built::default();
-    let user = UserSettings {
-        background: BackgroundEffect::None,
-        ..covering_with(WholeFrameFill::Image)
-    };
-    let mut run = reading_stored_into(user, true, Arc::clone(&built));
-    let backgrounds = Backgrounds::of(START.id(), Some(picture_of_width(100)));
-    let rig = picks_on(&mut run.app, &backgrounds, |_| None);
-    let ctx = run.ctx.clone();
-    run.app.set_screen(&ctx, Screen::Settings);
-    pass_of(&ctx, &mut run.app);
-    picker_from_settings(&ctx, &mut run.app);
-    let lake = run.app.strings.label("picker-picture-lake");
-    let tree = pass_of(&ctx, &mut run.app);
-    let at = bounds(tree.named(&lake).expect("no tile")).center();
-    click(&ctx, at, |ui| run.app.both(ui));
-    assert_eq!(
-        run.app.saved.user.background_picture,
-        BackgroundPicture::Lake
-    );
-    rig.release(BackgroundPicture::Lake);
-    pass_of(&ctx, &mut run.app);
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
-    // A keeper turn after the last settings: they are the loop's.
-    assert!(run.app.keeper.wait_for_turn(GUARD));
-    let before = run
-        .app
-        .keeper
-        .view()
-        .status
-        .map_or(0, |status| status.composed_frames);
-    run.deliver(100);
-    await_view(&run, |view| {
-        view.status
-            .is_some_and(|status| status.composed_frames > before)
-    });
-    let lake = Some(BackgroundPicture::Lake.id());
-    assert_eq!(*built.lock().expect("the built settings"), lake);
-}
-
-#[test]
-fn settings_makes_only_the_chosen_thumbnail() {
-    for fill in [WholeFrameFill::Solid, WholeFrameFill::Image] {
-        let (ctx, mut app) = on_settings_covering(fill);
         for _ in 0..3 {
             pass_of(&ctx, &mut app);
         }
         let made: Vec<usize> = (0..BackgroundPicture::ALL.len())
             .filter(|index| app.thumbs.texture(*index).is_some())
             .collect();
-        let expected = if fill == WholeFrameFill::Image {
-            vec![start_index()]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(made, expected, "{fill:?}");
+        assert_eq!(made, Vec::<usize>::new(), "{face_lost:?}");
     }
 }

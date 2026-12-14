@@ -9,10 +9,10 @@
 //! which retrying cannot fix: it is `Fatal`, and every cover build then
 //! fails with it, so the loop sends the neutral frame (ADR-0004), never a
 //! plain fill that the user did not choose. The background picture is
-//! different: the whole-frame cover has an honest fallback, the solid
-//! fill, which sends no camera pixel either. So a background that does not
-//! decode leaves no picture, and `UserSettings::pipeline` then asks for
-//! the solid fill, so what is reported is what is drawn.
+//! different: the 이미지 background effect has an honest fallback, a
+//! backdrop in the mask colour, which sends no camera pixel either. So a
+//! background that does not decode leaves no picture, and the effect draws
+//! that colour. The face-lost cover (영상을 끄기) draws no picture.
 
 use std::fmt;
 use std::num::NonZeroU8;
@@ -45,7 +45,7 @@ const MASK: Png = Png {
 };
 
 /// A bundled background picture: the defaults of 배경 이미지, drawn by the
-/// 이미지 background and the face-lost cover's 이미지 fill. The first is the
+/// 이미지 background alone. The first is the
 /// one used until another is chosen. The photos are CC0
 /// (`assets/backgrounds/photos/SOURCES.md`); the drawn scenes are Garim's
 /// own (`assets/backgrounds/README.md`).
@@ -189,9 +189,8 @@ pub(crate) fn emoji_png(choice: EmojiChoice) -> &'static [u8] {
     EMOJI[index].bytes
 }
 
-/// What [`load`] decodes: the cover pictures, and the whole-frame cover's
-/// background at its own size, fitted to a frame size by
-/// [`cover_factory`].
+/// What [`load`] decodes: the cover pictures, and the background effect's
+/// picture at its own size, fitted to a frame size by [`cover_factory`].
 #[derive(Clone, Debug)]
 pub struct BundledArtwork {
     /// The mask and emoji, with no whole-frame picture (it is fitted per
@@ -200,7 +199,7 @@ pub struct BundledArtwork {
     /// The background pictures, shared by every clone of this artwork: a
     /// picture installed through one clone is the one the next factory made
     /// from any clone draws. Holds none when the background did not decode:
-    /// the whole-frame cover then draws, and asks for, the solid fill.
+    /// the background effect then draws its backdrop in the mask colour.
     pub backgrounds: Backgrounds,
 }
 
@@ -278,8 +277,8 @@ impl Backgrounds {
         })))
     }
 
-    /// A slot that holds no picture: every cover draws the solid colour and
-    /// no factory fits anything.
+    /// A slot that holds no picture: the background effect draws its
+    /// backdrop in the mask colour and no factory fits anything.
     pub fn none() -> Backgrounds {
         Backgrounds::default()
     }
@@ -562,9 +561,9 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// Which picture a build draws follows `RenderSettings::picture`: `None`
 /// or the own picture's id, the own picture; another id, that picture from
 /// the slot (current or previous) if it is fitted to `size`, and it becomes
-/// the own picture; otherwise no picture, so the cover draws the solid
-/// colour: a named picture that is not available is never answered with
-/// another one, and never with an error.
+/// the own picture; otherwise no picture, so the background effect draws
+/// its backdrop in the mask colour: a named picture that is not available
+/// is never answered with another one, and never with an error.
 ///
 /// A cover built while the hold's switch is on (`mask_hold` under the
 /// health-mask style, the condition under which the landmark stage runs)

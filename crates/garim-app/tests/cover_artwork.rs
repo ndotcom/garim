@@ -382,8 +382,7 @@ fn with_background(background: Option<CoverPicture>) -> BundledArtwork {
 }
 
 /// A loop on `artwork` whose model finds nothing and errs on the frames
-/// `fails` names, with 배경 이미지 stored and the face-lost settings asked
-/// for as the window asks for them.
+/// `fails` names, with the whole-frame cover's 이미지 fill asked for.
 fn image_cover_loop(artwork: BundledArtwork, fails: fn(u32) -> bool) -> Harness {
     image_cover_loop_with(artwork, fails, Step::Fail(DETECT_RETRY), PACED)
 }
@@ -396,12 +395,7 @@ fn image_cover_loop_with(
     failure: Step,
     limits: Limits,
 ) -> Harness {
-    let user = UserSettings {
-        face_lost: FaceLost::Cover,
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    };
-    let face_lost = user.pipeline(artwork.has_background()).face_lost;
+    let face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
     let mut harness = Setup {
         detect: script(move |n| if fails(n) { failure } else { NOTHING }),
         settings: settings(face_lost),
@@ -429,9 +423,28 @@ fn image_cover_follows_cover_policy_when_model_returns_nothing() {
     assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(image)));
 }
 
+/// 영상을 끄기 as the window asks for it, with a background picture that
+/// decodes: the whole frame is the solid fill, and that is what is
+/// reported.
 #[test]
-fn image_cover_without_a_picture_sends_and_reports_the_solid_fill() {
-    let mut harness = image_cover_loop(with_background(None), |_| false);
+fn the_cover_option_sends_and_reports_the_solid_fill() {
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    let face_lost = user.pipeline(true).face_lost;
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        settings: settings(face_lost),
+        limits: PACED,
+        ..Setup::default()
+    }
+    .start_with_cover(cover_factory(
+        Ok(with_background(Some(quadrants()))),
+        size(),
+    ));
+    harness.next();
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
     let sent = harness.send(2, 600);
     let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
     assert_eq!(sent.policy, PolicyOutput::FaceNotFound(solid));
@@ -518,7 +531,7 @@ fn the_stored_background_picture_is_the_one_a_cover_draws() {
     assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
 }
 
-/// 마지막 화면에서 멈추기 as the settings send it: the freeze, and the cover
+/// 마지막 장면에서 멈추기 as the settings send it: the freeze, and the cover
 /// told to keep its last covered frame.
 fn freeze_settings() -> Settings {
     let user = UserSettings {
@@ -692,13 +705,14 @@ fn artwork_on(backgrounds: &Backgrounds) -> BundledArtwork {
     }
 }
 
-/// 영상에서 얼굴을 못 찾을 때 → 가리기 with the 이미지 fill: a picture in use.
-fn image_fill_user() -> UserSettings {
-    UserSettings {
-        face_lost: FaceLost::Cover,
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    }
+/// The pipeline's settings with the whole-frame cover's 이미지 fill and
+/// picture `id` named: a picture in use, drawn as the whole frame, where
+/// these tests can read it.
+fn image_fill(id: NonZeroU8) -> Settings {
+    let mut settings = UserSettings::default().pipeline_with(Some(id));
+    settings.face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    settings.render.picture = Some(id);
+    settings
 }
 
 /// A loop on the real factory over `backgrounds`, started with `settings`,
@@ -720,9 +734,8 @@ fn picture_loop(backgrounds: &Backgrounds, settings: Settings) -> Harness {
 #[test]
 fn a_pick_while_streaming_swaps_the_picture_without_a_neutral_frame() {
     let backgrounds = with_background(Some(plain(PIC_A))).backgrounds;
-    let user = image_fill_user();
     let first = BackgroundPicture::default().id();
-    let mut harness = picture_loop(&backgrounds, user.pipeline_with(Some(first)));
+    let mut harness = picture_loop(&backgrounds, image_fill(first));
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
     let sent = harness.send(2, 600);
@@ -741,13 +754,7 @@ fn a_pick_while_streaming_swaps_the_picture_without_a_neutral_frame() {
         let sent = harness.send(n, millis);
         assert!(picture_alone(&sent, PIC_A), "frame {n}: {sent:?}");
     }
-    let picked = UserSettings {
-        background_picture: studio,
-        ..user
-    };
-    harness
-        .pipeline()
-        .set_settings(picked.pipeline_with(Some(studio.id())));
+    harness.pipeline().set_settings(image_fill(studio.id()));
     for (n, millis) in [(5, 700), (6, 733)] {
         let sent = harness.send(n, millis);
         assert!(!is_neutral(&sent) && sent.policy == image, "frame {n}");
@@ -768,16 +775,13 @@ fn a_loop_started_between_the_slot_and_the_settings_draws_the_old_picture() {
         backgrounds.install(id(2), plain(PIC_B), fitted(PIC_B)),
         Installed::Fitted
     );
-    let user = image_fill_user();
-    let mut harness = picture_loop(&backgrounds, user.pipeline_with(Some(id(1))));
+    let mut harness = picture_loop(&backgrounds, image_fill(id(1)));
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
         assert!(picture_alone(&sent, PIC_A), "frame {n}: {sent:?}");
     }
-    harness
-        .pipeline()
-        .set_settings(user.pipeline_with(Some(id(2))));
+    harness.pipeline().set_settings(image_fill(id(2)));
     let sent = harness.send(4, 666);
     assert!(picture_alone(&sent, PIC_B), "{sent:?}");
 }
@@ -828,9 +832,7 @@ fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_s
     drop(cover_factory(Ok(artwork_on(&backgrounds)), size()));
     backgrounds.install(id(2), plain(PIC_B), fitted(PIC_B));
     backgrounds.install(id(3), plain(PIC_C), fitted(PIC_C));
-    let user = image_fill_user();
-    let started = user.pipeline_with(Some(id(1)));
-    let mut harness = picture_loop(&backgrounds, started);
+    let mut harness = picture_loop(&backgrounds, image_fill(id(1)));
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
@@ -838,9 +840,7 @@ fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_s
         let black = filled(&sent, whole_frame(), WHOLE_FRAME_BLACK);
         assert!(black, "frame {n}: {sent:?}");
     }
-    harness
-        .pipeline()
-        .set_settings(user.pipeline_with(Some(id(3))));
+    harness.pipeline().set_settings(image_fill(id(3)));
     let sent = harness.send(4, 666);
     assert!(picture_alone(&sent, PIC_C), "{sent:?}");
 }
@@ -864,9 +864,7 @@ fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_so
         backgrounds.install(id(2), plain(PIC_B), Some((earlier, fit))),
         Installed::Fitted
     );
-    let user = image_fill_user();
-    let started = user.pipeline_with(Some(id(1)));
-    let mut harness = picture_loop(&backgrounds, started);
+    let mut harness = picture_loop(&backgrounds, image_fill(id(1)));
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
@@ -874,15 +872,13 @@ fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_so
         let black = filled(&sent, whole_frame(), WHOLE_FRAME_BLACK);
         assert!(black, "frame {n}: {sent:?}");
     }
-    harness
-        .pipeline()
-        .set_settings(user.pipeline_with(Some(id(2))));
+    harness.pipeline().set_settings(image_fill(id(2)));
     let sent = harness.send(4, 666);
     assert!(picture_alone(&sent, PIC_B), "{sent:?}");
     harness.wait_status(|status| status.sent == 5);
 }
 
-/// 마지막 화면에서 멈추기 under 모자이크 (whose hold keeps the covered frames
+/// 마지막 장면에서 멈추기 under 모자이크 (whose hold keeps the covered frames
 /// the freeze may send) with `background`, picture 1 ready.
 fn freeze_user(background: BackgroundEffect) -> UserSettings {
     UserSettings {
