@@ -586,11 +586,15 @@ elsewhere together and run there.
 - Written from Microsoft's DirectShow documentation, not the base classes.
   Three functions are adapted from libdshowcapture (LGPL-2.1-or-later, see
   `THIRD_PARTY.md`; the upstream notice is repeated in the two source files,
-  with the date of the adaptation; the licence text is
-  `platform/windows/LICENSES/LGPL-2.1-or-later.txt`, installed as
-  `licenses\LGPL-2.1-or-later.txt`):
+  with the date of the adaptation):
   the `VIDEO_STREAM_CONFIG_CAPS` filling (with a 1 s maximum interval), the
-  `IKsPropertySet::Get` pin-category answer and `QuerySupported`.
+  `IKsPropertySet::Get` pin-category answer and `QuerySupported`. Garim
+  takes the adapted code under version 3 of that licence, as its "any later
+  version" allows, and conveys it in the GPL-3.0-or-later filter with none
+  of version 3's additional permissions; the two texts are
+  `platform/windows/LICENSES/LGPL-2.1-or-later.txt` and
+  `platform/windows/LICENSES/LGPL-3.0-or-later.txt`, installed under
+  `licenses\` by those file names.
 - Live source, as Microsoft's "Filter States" page describes it: no sample
   while paused, `GetState` answers `VFW_S_CANT_CUE`. The streaming thread
   exists from the first Run to Stop; a filter that is loaded but not run has
@@ -818,8 +822,8 @@ prepare and check it; none builds anything.
   each model its file, `LICENSE`, `NOTICE` if any and `MODEL_CARD.md`;
   nothing else under `models/`), and the licence texts under `licenses\`
   (the assets' and the models' at their repository paths; `LICENSE`,
-  `THIRD_PARTY.md`, `THIRD_PARTY_LICENSES.html` and
-  `LGPL-2.1-or-later.txt` directly under it; ONNX Runtime's under
+  `THIRD_PARTY.md`, `THIRD_PARTY_LICENSES.html`, `LGPL-2.1-or-later.txt`
+  and `LGPL-3.0-or-later.txt` directly under it; ONNX Runtime's under
   `onnxruntime\`; Inno Setup's under `inno-setup\` when a Setup program is
   compiled; `THIRD_PARTY_LICENSES.html` must have been generated first).
   It also writes `licenses\SOURCE.txt`, one line `<repository URL> <tag>`
