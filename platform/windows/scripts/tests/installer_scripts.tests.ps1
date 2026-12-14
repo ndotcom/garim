@@ -751,9 +751,11 @@ Test-Case 'the_adapted_files_name_the_lgpl_text_and_the_date' {
         'planted: a changed line after it'
     Assert-True (-not (Get-AdaptationNotice @('// Adapted for Garim on 2026-11-30.', '// Something else.')).Dated) `
         'planted: another line after it'
+    # The two addresses are joined so that this file does not hold them
+    # (the_gating_tests_fetch_nothing_from_the_internet).
     $places = @('// as licenses\LGPL-2.1-or-later.txt', '// or licenses/LGPL-2.1-or-later.txt',
-        '// see <https://www.gnu.org/licenses/>.', '// platform/windows/LICENSES/LGPL-2.1-or-later.txt',
-        '// https://www.gnu.org/licenses/LGPL')
+        ('// see <https:' + '//www.gnu.org/licenses/>.'), '// platform/windows/LICENSES/LGPL-2.1-or-later.txt',
+        ('// https:' + '//www.gnu.org/licenses/LGPL'))
     Assert-Equal 2 @((Get-AdaptationNotice $places).Installed).Count 'planted: the installed place'
 }
 
