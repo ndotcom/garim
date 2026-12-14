@@ -89,6 +89,9 @@ licences-selfie-multiclass-purpose = 사람과 배경을 나눠요
 licences-onnx-runtime = ONNX Runtime
 # draft (licences screen): not yet confirmed by the maintainer
 licences-onnx-runtime-purpose = 모델을 실행해요
+# A licence line in words; keep the identifier as it is.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-onnx-runtime-licence = MIT, 포함된 구성 요소의 고지와 함께
 # A name.
 licences-pretendard = Pretendard
 # draft (licences screen): not yet confirmed by the maintainer
@@ -101,6 +104,9 @@ licences-noto-emoji-purpose = 얼굴을 가리는 이모지예요
 licences-lucide = Lucide
 # draft (licences screen): not yet confirmed by the maintainer
 licences-lucide-purpose = 창의 아이콘이에요
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-lucide-licence = ISC, Feather에서 온 아이콘은 MIT
 # A name.
 licences-mediapipe = MediaPipe
 # draft (licences screen): not yet confirmed by the maintainer
@@ -113,11 +119,17 @@ licences-seed-purpose = 창의 색, 글자, 간격이에요
 licences-fluent-pseudo = fluent-pseudo
 # draft (licences screen): not yet confirmed by the maintainer
 licences-fluent-pseudo-purpose = 시험용 언어의 악센트예요
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-fluent-pseudo-licence = Apache-2.0 또는 MIT
 # draft (licences screen): not yet confirmed by the maintainer
 licences-photographs = 배경 사진
 # The three titles are the picker's own (controls.ftl); keep them equal.
 # draft (licences screen): not yet confirmed by the maintainer
 licences-photographs-purpose = 배경 이미지의 거실 사진, 바다, 호수예요
+# A licence line in words; keep "CC0 1.0" and "Wikimedia Commons" as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs-licence = CC0 1.0 (Wikimedia Commons에 게시된 대로)
 # A name.
 licences-libdshowcapture = libdshowcapture
 # draft (licences screen): not yet confirmed by the maintainer
@@ -126,6 +138,8 @@ licences-libdshowcapture-purpose = Windows 카메라 필터의 일부예요
 licences-splitmix = splitmix
 # draft (licences screen): not yet confirmed by the maintainer
 licences-splitmix-purpose = Windows 카메라 필터의 일부예요
+# draft (licences screen): not yet confirmed by the maintainer
+licences-splitmix-licence = 퍼블릭 도메인
 # A name.
 licences-inno-setup = Inno Setup
 # draft (licences screen): not yet confirmed by the maintainer

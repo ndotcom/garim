@@ -104,6 +104,9 @@ licences-selfie-multiclass-purpose = Tells the person from the background
 licences-onnx-runtime = ONNX Runtime
 # draft (licences screen): not yet confirmed by the maintainer
 licences-onnx-runtime-purpose = Runs the models
+# A licence line in words; keep the identifier as it is.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-onnx-runtime-licence = MIT, with the notices of the parts it includes
 # A name.
 licences-pretendard = Pretendard
 # draft (licences screen): not yet confirmed by the maintainer
@@ -116,6 +119,9 @@ licences-noto-emoji-purpose = The emoji that cover a face
 licences-lucide = Lucide
 # draft (licences screen): not yet confirmed by the maintainer
 licences-lucide-purpose = The window's icons
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-lucide-licence = ISC; MIT for the icons from Feather
 # A name.
 licences-mediapipe = MediaPipe
 # draft (licences screen): not yet confirmed by the maintainer
@@ -128,11 +134,17 @@ licences-seed-purpose = The window's colours, type and spacing
 licences-fluent-pseudo = fluent-pseudo
 # draft (licences screen): not yet confirmed by the maintainer
 licences-fluent-pseudo-purpose = The accents of the test language
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-fluent-pseudo-licence = Apache-2.0 or MIT
 # draft (licences screen): not yet confirmed by the maintainer
 licences-photographs = Background photographs
 # The three titles are the picker's own (controls.ftl); keep them equal.
 # draft (licences screen): not yet confirmed by the maintainer
 licences-photographs-purpose = Living room photo, Sea and Lake among the background pictures
+# A licence line in words; keep "CC0 1.0" and "Wikimedia Commons" as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs-licence = CC0 1.0, as published on Wikimedia Commons
 # A name.
 licences-libdshowcapture = libdshowcapture
 # draft (licences screen): not yet confirmed by the maintainer
@@ -141,6 +153,8 @@ licences-libdshowcapture-purpose = Part of the Windows camera filter
 licences-splitmix = splitmix
 # draft (licences screen): not yet confirmed by the maintainer
 licences-splitmix-purpose = Part of the Windows camera filter
+# draft (licences screen): not yet confirmed by the maintainer
+licences-splitmix-licence = Public domain
 # A name.
 licences-inno-setup = Inno Setup
 # draft (licences screen): not yet confirmed by the maintainer

@@ -29,9 +29,10 @@ use crate::view_model::{AppName, Message};
 /// one message that takes `$version` and `$date`.
 pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
 
-/// The licence screen's sentence about where the licence texts are
-/// ([`Strings::licences_notice_texts`]), the one message that takes
-/// `$address`.
+/// The licence screen's sentence that Garim's own licence text comes with
+/// Garim and that the GNU General Public License can also be read at an
+/// address ([`Strings::licences_notice_texts`]); it says nothing of where
+/// the listed parts' texts are. The one message that takes `$address`.
 pub(crate) const LICENCES_NOTICE_TEXTS_ID: &str = "licences-notice-texts";
 
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
@@ -502,7 +503,12 @@ mod tests {
     /// The licence screen's messages in `about.ftl`, each with whether it
     /// is a name: a work's own name, the same in both languages and
     /// unmarked; every other is a draft in both languages.
-    const LICENCES_STRINGS: [(&str, bool); 36] = [
+    const LICENCES_STRINGS: [(&str, bool); 41] = [
+        ("licences-onnx-runtime-licence", false),
+        ("licences-lucide-licence", false),
+        ("licences-fluent-pseudo-licence", false),
+        ("licences-photographs-licence", false),
+        ("licences-splitmix-licence", false),
         ("licences-heading", false),
         ("licences-notice-terms", false),
         (LICENCES_NOTICE_TEXTS_ID, false),

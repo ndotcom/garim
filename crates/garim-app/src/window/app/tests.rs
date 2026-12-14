@@ -20344,7 +20344,7 @@ fn the_licence_screen_reaches_its_last_line_by_keyboard_alone() {
         let tree = pass_tall(&ctx, &mut app, height, Vec::new());
         assert!(
             !shown_in(&tree, &last, height),
-            "{system:?}: premise: it fits"
+            "{system:?}: premise broken: the last line is in view before any key"
         );
         let title = app.strings.label(info_view::LICENCES_ID);
         let found = regions(&tree);

@@ -10,8 +10,13 @@
 //! - The table lists what ships on the system it is drawn for and nothing
 //!   else; the tests tie it to the bundle script, the model manifest, the
 //!   asset licence files and `THIRD_PARTY.md`.
-//! - The licence names and the attributions are quotations, kept here as
+//! - The screen quotes an attribution only where a licence file or a
+//!   record in the tree gives the line, and then the line whole; it claims
+//!   nothing about where the listed parts' licence texts are.
+//! - Licence identifiers and the attributions are quotations, kept here as
 //!   they are; their nodes carry `en` where the window is not in English.
+//!   A licence line in words goes through the translations and carries no
+//!   tag.
 
 use egui::{Response, Ui};
 
@@ -51,9 +56,11 @@ pub(crate) struct Entry {
 /// How an entry's licence is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Licence {
-    /// A licence's own name, in English on every screen.
+    /// A licence's identifier, or a name a licence gives itself, shown as
+    /// it is on every screen.
     Named(&'static str),
-    /// A message, for an entry that stands for many works.
+    /// A licence line in words (more than one licence, a dedication, where
+    /// a work was published), translated as any other text.
     Message(&'static str),
 }
 
@@ -71,30 +78,36 @@ pub(crate) enum Ships {
 impl Ships {
     /// Whether `system`'s packages carry the entry.
     fn on(self, system: System) -> bool {
-        match self {
-            Ships::Everywhere => true,
-            Ships::MacosAndWindows => system != System::Linux,
-            Ships::Windows => system == System::Windows,
+        match (self, system) {
+            (Ships::Everywhere, _) => true,
+            (Ships::MacosAndWindows, System::Macos | System::Windows) => true,
+            (Ships::MacosAndWindows, System::Linux) => false,
+            (Ships::Windows, System::Windows) => true,
+            (Ships::Windows, System::Macos | System::Linux) => false,
         }
     }
 }
 
-/// An entry that ships everywhere and names its licence.
+/// An entry that ships everywhere.
 const fn work(
     key: &'static str,
     (name, purpose): (&'static str, &'static str),
-    licence: &'static str,
+    licence: Licence,
     attribution: &'static [&'static str],
 ) -> Entry {
     Entry {
         key,
         name,
         purpose,
-        licence: Licence::Named(licence),
+        licence,
         attribution,
         ships: Ships::Everywhere,
     }
 }
+
+/// The two licence identifiers most entries show.
+const MIT: Licence = Licence::Named("MIT");
+const APACHE: Licence = Licence::Named("Apache-2.0");
 
 /// [`work`] shipped only by the systems `ships` names.
 const fn shipped(ships: Ships, entry: Entry) -> Entry {
@@ -109,13 +122,13 @@ const ENTRIES: &[Entry] = &[
     work(
         "yunet",
         ("licences-yunet", "licences-yunet-purpose"),
-        "MIT",
+        MIT,
         &["Copyright (c) 2020 Shiqi Yu <shiqi.yu@gmail.com>"],
     ),
     work(
         "face_landmarks_detector",
         ("licences-face-landmarks", "licences-face-landmarks-purpose"),
-        "Apache-2.0",
+        APACHE,
         &[],
     ),
     work(
@@ -124,7 +137,7 @@ const ENTRIES: &[Entry] = &[
             "licences-selfie-landscape",
             "licences-selfie-landscape-purpose",
         ),
-        "Apache-2.0",
+        APACHE,
         &[],
     ),
     work(
@@ -133,7 +146,7 @@ const ENTRIES: &[Entry] = &[
             "licences-selfie-multiclass",
             "licences-selfie-multiclass-purpose",
         ),
-        "Apache-2.0",
+        APACHE,
         &[],
     ),
     shipped(
@@ -141,14 +154,14 @@ const ENTRIES: &[Entry] = &[
         work(
             "onnxruntime",
             ("licences-onnx-runtime", "licences-onnx-runtime-purpose"),
-            "MIT, with the notices of the parts it includes",
+            Licence::Message("licences-onnx-runtime-licence"),
             &[],
         ),
     ),
     work(
         "pretendard",
         ("licences-pretendard", "licences-pretendard-purpose"),
-        "SIL Open Font License 1.1",
+        Licence::Named("SIL Open Font License 1.1"),
         &[
             "Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard), with Reserved Font Name Pretendard.",
         ],
@@ -156,13 +169,13 @@ const ENTRIES: &[Entry] = &[
     work(
         "noto-emoji",
         ("licences-noto-emoji", "licences-noto-emoji-purpose"),
-        "Apache-2.0",
+        APACHE,
         &["Copyright 2013 Google, Inc. All Rights Reserved."],
     ),
     work(
         "lucide",
         ("licences-lucide", "licences-lucide-purpose"),
-        "ISC; MIT for the icons from Feather",
+        Licence::Message("licences-lucide-licence"),
         &[
             "Copyright (c) 2026 Lucide Icons and Contributors",
             "Copyright (c) 2013-present Cole Bemis",
@@ -171,26 +184,26 @@ const ENTRIES: &[Entry] = &[
     work(
         "mediapipe",
         ("licences-mediapipe", "licences-mediapipe-purpose"),
-        "Apache-2.0",
+        APACHE,
         &["Copyright 2020 The MediaPipe Authors."],
     ),
     work(
         "seed",
         ("licences-seed", "licences-seed-purpose"),
-        "Apache-2.0",
+        APACHE,
         &["SEED Design, Copyright 2025 주식회사 당근마켓"],
     ),
     work(
         "fluent-pseudo",
         ("licences-fluent-pseudo", "licences-fluent-pseudo-purpose"),
-        "Apache-2.0 or MIT",
+        Licence::Message("licences-fluent-pseudo-licence"),
         &["Copyright 2017 Mozilla"],
     ),
     work(
         "photographs",
         ("licences-photographs", "licences-photographs-purpose"),
-        "CC0 1.0",
-        &["Wikimedia Commons"],
+        Licence::Message("licences-photographs-licence"),
+        &[],
     ),
     shipped(
         Ships::Windows,
@@ -200,7 +213,7 @@ const ENTRIES: &[Entry] = &[
                 "licences-libdshowcapture",
                 "licences-libdshowcapture-purpose",
             ),
-            "LGPL-2.1-or-later",
+            Licence::Named("LGPL-2.1-or-later"),
             &[],
         ),
     ),
@@ -209,7 +222,7 @@ const ENTRIES: &[Entry] = &[
         work(
             "splitmix",
             ("licences-splitmix", "licences-splitmix-purpose"),
-            "public domain",
+            Licence::Message("licences-splitmix-licence"),
             &[],
         ),
     ),
@@ -218,18 +231,16 @@ const ENTRIES: &[Entry] = &[
         work(
             "inno-setup",
             ("licences-inno-setup", "licences-inno-setup-purpose"),
-            "Inno Setup License",
+            Licence::Named("Inno Setup License"),
             &[],
         ),
     ),
-    Entry {
-        key: "rust-libraries",
-        name: "licences-rust-libraries",
-        purpose: "licences-rust-libraries-purpose",
-        licence: Licence::Message("licences-rust-libraries-licence"),
-        attribution: &[],
-        ships: Ships::Everywhere,
-    },
+    work(
+        "rust-libraries",
+        ("licences-rust-libraries", "licences-rust-libraries-purpose"),
+        Licence::Message("licences-rust-libraries-licence"),
+        &[],
+    ),
 ];
 
 /// The scroll area's salt of 오픈소스 라이선스.
@@ -274,16 +285,30 @@ pub(crate) fn licences(ui: &mut Ui, strings: &Strings, system: System, warning: 
     });
 }
 
-/// One entry, padded as a row: its name and, after it on the same line
-/// while it fits, what it is for; under them, muted, its licence and each
-/// attribution line, those quoted in English tagged `en` when `english`.
+/// One entry, padded as a row: its name and what it is for, beside it when
+/// the whole of it fits there, else on its own line under the name (a
+/// phrase cut after its first words beside the name reads as broken);
+/// under them, muted, its licence and each attribution line, those quoted
+/// in English tagged `en` when `english`.
 fn entry_block(ui: &mut Ui, strings: &Strings, entry: &Entry, english: bool) {
     padded(ui, ROW, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = space::X2;
-            label(ui, &strings.label(entry.name), &tokens::T5_REGULAR, false);
-            label(ui, &strings.label(entry.purpose), &tokens::T4_REGULAR, true);
-        });
+        let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
+        let (name_token, purpose_token) = (&tokens::T5_REGULAR, &tokens::T4_REGULAR);
+        let room = ui.available_width();
+        let beside = one_line_width(ui, &name, name_token)
+            + space::X2
+            + one_line_width(ui, &purpose, purpose_token)
+            <= room;
+        if beside {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::X2;
+                label(ui, &name, name_token, false);
+                label(ui, &purpose, purpose_token, true);
+            });
+        } else {
+            label(ui, &name, name_token, false);
+            label(ui, &purpose, purpose_token, true);
+        }
         let (licence, quoted) = match entry.licence {
             Licence::Named(name) => (name.to_owned(), english),
             Licence::Message(id) => (strings.label(id), false),
@@ -293,6 +318,19 @@ fn entry_block(ui: &mut Ui, strings: &Strings, entry: &Entry, english: bool) {
             quotation(ui, line, english);
         }
     });
+}
+
+/// The width `text` takes in `token`'s style on one line.
+fn one_line_width(ui: &Ui, text: &str, token: &TextToken) -> f32 {
+    egui::WidgetText::from(fonts::rich(text, token))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x
 }
 
 /// `text` muted in `t3-regular`, its node tagged `en` when `english`.

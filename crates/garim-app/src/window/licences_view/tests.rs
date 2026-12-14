@@ -84,13 +84,11 @@ enum Quote {
     FirstTwoLines,
     /// A substring of the one `THIRD_PARTY.md` row keyed by this.
     InRow(&'static str),
-    /// A substring of the file.
-    Within,
 }
 
 /// Every entry that shows an attribution, the file it is quoted from and
 /// how.
-const QUOTED: [(&str, &str, Quote); 8] = [
+const QUOTED: [(&str, &str, Quote); 7] = [
     ("yunet", "models/yunet/LICENSE", Quote::Lines),
     (
         "pretendard",
@@ -109,11 +107,6 @@ const QUOTED: [(&str, &str, Quote); 8] = [
         "fluent-pseudo",
         "THIRD_PARTY.md",
         Quote::InRow("crates/garim-app/src/i18n.rs"),
-    ),
-    (
-        "photographs",
-        "assets/backgrounds/photos/SOURCES.md",
-        Quote::Within,
     ),
 ];
 
@@ -323,6 +316,7 @@ fn the_licence_screen_lists_every_shipped_work_and_nothing_else() {
         let rowed = COVERS.iter().any(|(owner, _)| owner == key);
         assert!(exempt || rowed, "{key} matches no record");
     }
+    assert_systems_follow_the_records(&rows);
 }
 
 /// The camera filter's two adapted works and the setup program ship on
@@ -351,7 +345,7 @@ fn the_windows_only_entries_and_onnx_runtime_follow_the_system() {
 
 /// Every attribution is quoted from its record: whole trimmed lines of its
 /// licence file, Pretendard's two first lines joined, or a substring of
-/// its `THIRD_PARTY.md` row or of the photographs' sources.
+/// its `THIRD_PARTY.md` row.
 #[test]
 fn each_attribution_is_quoted_from_its_licence_file() {
     for entry in ENTRIES {
@@ -374,7 +368,6 @@ fn each_attribution_is_quoted_from_its_licence_file() {
                 Quote::InRow(row) => third_party_rows()
                     .iter()
                     .any(|(at, line)| at == row && line.contains(shown)),
-                Quote::Within => text.contains(shown),
             };
             assert!(found, "{key}: {shown:?} is not in {path}");
         }
@@ -389,6 +382,94 @@ fn each_model_entrys_licence_is_the_manifests() {
             panic!("{name}: no licence name");
         };
         assert_eq!(shown, licence, "{name}");
+    }
+}
+
+/// The two licence names with spaces that are shown as they are: names
+/// the licences give themselves.
+const NAMES_WITH_SPACES: [&str; 2] = ["SIL Open Font License 1.1", "Inno Setup License"];
+
+/// A licence shown as it is, in English on every screen, is a licence's
+/// identifier or one of [`NAMES_WITH_SPACES`], never English prose: prose
+/// goes through the translations.
+#[test]
+fn every_named_licence_is_an_identifier_not_prose() {
+    for entry in ENTRIES {
+        let Licence::Named(name) = entry.licence else {
+            continue;
+        };
+        if NAMES_WITH_SPACES.contains(&name) {
+            continue;
+        }
+        assert!(!name.contains(' '), "{}: {name:?} is prose", entry.key);
+        let words = name.split(|c: char| !c.is_ascii_alphabetic());
+        for word in words {
+            // Not `or`: SPDX's `-or-later` is part of an identifier.
+            let prose = ["with", "for", "the", "public"].contains(&word);
+            assert!(!prose, "{}: {name:?} holds {word:?}", entry.key);
+        }
+    }
+}
+
+/// The photographs show no attribution (CC0 asks none, and the site is no
+/// author); their licence line names CC0 1.0 and where they were
+/// published, in both languages.
+#[test]
+fn the_photographs_show_no_attribution_and_their_licence_names_the_site() {
+    let photographs = entry("photographs");
+    assert!(photographs.attribution.is_empty(), "an attribution");
+    for locale in [Locale::En, Locale::Ko] {
+        let line = licence_text(photographs, &Strings::new(locale));
+        assert!(line.contains("CC0 1.0"), "{locale:?}: {line}");
+        assert!(line.contains("Wikimedia Commons"), "{locale:?}: {line}");
+    }
+}
+
+/// Where the records say an entry ships: an entry for macOS and Windows
+/// only covers rows of the table "Bundled at packaging time", which says
+/// the Linux packages carry none of it; a Windows-only entry covers only
+/// rows keyed under `platform/windows/` or the Inno Setup row; and every
+/// row keyed under `platform/windows/` belongs to a Windows-only entry.
+fn assert_systems_follow_the_records(rows: &[(String, String)]) {
+    let third_party = read("THIRD_PARTY.md");
+    let (_, packaged) = third_party
+        .split_once("## Bundled at packaging time")
+        .expect("no table of what is bundled at packaging time");
+    let covers = |key: &str| -> &[&str] {
+        COVERS
+            .iter()
+            .find(|(owner, _)| *owner == key)
+            .map_or(&[], |(_, rows)| rows)
+    };
+    for entry in ENTRIES {
+        match entry.ships {
+            Ships::Everywhere => {}
+            Ships::MacosAndWindows => {
+                let linux = "The Linux packages carry none of it yet";
+                assert!(packaged.contains(linux), "{}: no Linux sentence", entry.key);
+                for row in covers(entry.key) {
+                    assert!(PACKAGED_PREFIXES.contains(row), "{}: {row}", entry.key);
+                }
+            }
+            Ships::Windows => {
+                let rows = covers(entry.key);
+                assert!(!rows.is_empty(), "{}: covers no row", entry.key);
+                for row in rows {
+                    let windows = row.starts_with("platform/windows/") || *row == "Inno Setup";
+                    assert!(windows, "{}: {row}", entry.key);
+                }
+            }
+        }
+    }
+    for (row, _) in rows
+        .iter()
+        .filter(|(row, _)| row.starts_with("platform/windows/"))
+    {
+        let owner = COVERS
+            .iter()
+            .find(|(_, covered)| covered.contains(&row.as_str()))
+            .unwrap_or_else(|| panic!("{row} belongs to no entry"));
+        assert_eq!(entry(owner.0).ships, Ships::Windows, "{row}");
     }
 }
 
@@ -434,9 +515,11 @@ fn licence_text(entry: &Entry, strings: &Strings) -> String {
     }
 }
 
-/// Each entry that ships on the system shows its name, what it is for, its
-/// licence and its attribution lines, each painted once, top to bottom in
-/// the table's order, in both languages and on every system.
+/// Each entry that ships on the system shows its name, painted exactly
+/// once, top to bottom in the table's order; and what it is for, its
+/// licence and its attribution lines, each painted at least once (two
+/// segmenters share a purpose, and a licence's name repeats across
+/// entries); in both languages and on every system.
 #[test]
 fn each_entry_shows_its_name_purpose_licence_and_attribution() {
     for system in [System::Macos, System::Windows, System::Linux] {
@@ -452,15 +535,16 @@ fn each_entry_shows_its_name_purpose_licence_and_attribution() {
                     "{case}: {} has no purpose",
                     entry.key
                 );
+                let once = painted_texts(&tree, &name).len();
+                assert_eq!(once, 1, "{case}: {name} painted {once} times");
                 let licence = licence_text(entry, &strings);
-                let texts = [name, purpose, licence];
+                let texts = [purpose, licence];
                 let texts = texts
                     .iter()
                     .map(String::as_str)
                     .chain(entry.attribution.iter().copied());
                 for text in texts {
                     let painted = painted_texts(&tree, text).len();
-                    // Two segmenters share their purpose; two Windows parts too.
                     assert!(painted >= 1, "{case}: {text} painted {painted} times");
                 }
                 let top = bounds(node_showing(&tree, &strings.label(entry.name))).top();
@@ -525,6 +609,37 @@ fn the_english_and_korean_text_nodes_carry_their_language() {
             }
             let purpose = strings.label(entry.purpose);
             assert_eq!(node_showing(&tree, &purpose).language(), None, "{locale:?}");
+        }
+    }
+}
+
+/// At the window's width, in Korean and in the pseudo locale, a purpose
+/// that shares its name's line is whole on it: one that does not fit
+/// beside the name stands on its own line under it, never split with its
+/// first part beside the name.
+#[test]
+fn a_purpose_beside_its_name_is_never_split() {
+    for locale in [Locale::Ko, Locale::Pseudo] {
+        let (tree, strings) = drawn(System::Windows, locale);
+        for entry in entries(System::Windows) {
+            let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
+            let [named] = painted_texts(&tree, &name)[..] else {
+                panic!("{locale:?}: {name} not painted once");
+            };
+            let name_rect = named.galley.rect.translate(named.pos.to_vec2());
+            // Two entries share a purpose: the one nearest under or beside
+            // this name is its own.
+            let own = painted_texts(&tree, &purpose)
+                .into_iter()
+                .filter(|shape| shape.pos.y >= name_rect.top() - 0.5)
+                .min_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
+                .unwrap_or_else(|| panic!("{locale:?}: {purpose} not painted"));
+            let beside = own.pos.y < name_rect.bottom() - 0.5;
+            let rows = own.galley.rows.len();
+            assert!(
+                !beside || rows == 1,
+                "{locale:?}: {purpose} split over {rows} rows beside {name}"
+            );
         }
     }
 }
