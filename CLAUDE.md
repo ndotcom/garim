@@ -23,9 +23,10 @@ open (the preview), and sleeps afterwards.
    seconds (1 second beside other masked faces) or be held for up to 60
    seconds under "the last covered frame held still"; this is not on
    purpose (a limit the maintainer accepted on 2026-12-07; ADR-0025).
-   Under the emoji style a found face is covered by its emoji (or blurred
-   when the emoji cannot be drawn), and what the emoji does not reach,
-   lags behind or leaves transparent stays visible. A brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
+   Under the emoji style a found face is covered by its emoji or by the
+   picture the user chose in its place (or blurred when that cannot be
+   drawn or no picture is held), and what the emoji or picture does not
+   reach, lags behind or leaves transparent stays visible. A brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid black frame), the last
    covered frame held still (for at most 60 seconds, then the solid
@@ -57,8 +58,11 @@ open (the preview), and sleeps afterwards.
    fetch Microsoft's C++ runtime from Microsoft when it is missing and
    the user presses the button for it (ADR-0010's amendment of
    2026-12-08).
-4. **Nothing persists images.** No frame, crop or landmark is written to disk
-   outside explicit, user-triggered debug exports. Never log pixel data.
+4. **Nothing persists camera images.** No frame, crop or landmark is written to disk
+   outside explicit, user-triggered debug exports; the one picture Garim
+   writes is the cover the user chose (`own-cover.png` in the
+   configuration directory), made by Garim from the file they picked
+   (ADR-0030). Never log pixel data.
 5. **License hygiene.** Every bundled model has a license we may redistribute
    under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (the Face Landmarker,
    the Selfie Segmenter's landscape file and the multiclass selfie

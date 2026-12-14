@@ -104,8 +104,9 @@ guess, or by picking the first thing that works.
 - Integration tests feed recorded synthetic frame sequences through the
   whole pipeline and assert coverage on every output frame.
 - IPC and file parsers (driver ring header, update manifest,
-  `MANIFEST.toml`) get `cargo fuzz` targets; they read data from other
-  processes or the network.
+  `MANIFEST.toml`, the reader of the user's own picture) get
+  `cargo fuzz` targets; they read data from other processes, the
+  network or a file the user picked.
 - Benchmarks (`criterion`) for every hot-path function with a budget in
   `crates/garim-core/benches/BUDGETS.md`; a change that regresses a budget
   does not merge without a decision.

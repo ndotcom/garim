@@ -14,8 +14,14 @@ informed: [contributors]
 > something to draw is accepted; it is cropped to a square around its
 > centre; a sideways JPEG is drawn sideways in 0.1.0; `rfd` and a direct
 > `png` dependency; a missing copy leaves the choice and blurs the face.
-> The sentences this needs in the rule files are shown to the maintainer
-> as sentences and are entered only on their word.
+> The sentences this needs in the rule files (`CLAUDE.md` invariants 1
+> and 4; `privacy-invariants.md` on the 이모지 style, on `Holding` and in
+> review item 2; `engineering.md`'s fuzzed parsers) were shown to the
+> maintainer as sentences, present beside proposed, and approved on
+> 2026-12-15 ("승인"); they are entered with this record. A picture
+> under the line is not counted among the cases of a bare face sent on
+> purpose, and a file on a network volume is accepted ("응 그렇게들
+> 해줘", the same day, to those two recommendations).
 
 ## Context and Problem Statement
 
@@ -94,8 +100,7 @@ Chosen: **1, (a), (i)**.
   makes the system fetch it. Garim itself opens no connection, the read
   is the user's own act on a file they named, and the bytes go nowhere
   but into the cover, so such a file is accepted (invariant 3 is about
-  Garim's own IP use). The maintainer is asked whether they would
-  rather refuse it; until they say so it is accepted.
+  Garim's own IP use).
 
 ### Consequences
 
