@@ -59,13 +59,34 @@ pub enum Refused {
 }
 
 /// The normalised square of a picture: straight RGBA, row-major, no
-/// padding, at most 512 a side. Its `Debug` prints the side only.
+/// padding, 1 to 512 a side. Made by [`read`] and [`load`], or by
+/// [`Square::new`], which checks the same shape; its fields are private,
+/// so [`save`] is never handed a square of another shape. Its `Debug`
+/// prints the side only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Square {
+    side: u32,
+    rgba: Vec<u8>,
+}
+
+impl Square {
+    /// `rgba` as a square of `side`: `None` unless `side` is 1 to 512
+    /// (`garim_render::OWN_SIDE`) and `rgba.len() == side * side * 4`.
+    pub fn new(side: u32, rgba: Vec<u8>) -> Option<Square> {
+        let length = usize::try_from(side).ok()?.pow(2).checked_mul(4)?;
+        ((1..=garim_render::OWN_SIDE).contains(&side) && rgba.len() == length)
+            .then_some(Square { side, rgba })
+    }
+
     /// The side in pixels, 1 to 512.
-    pub side: u32,
-    /// `side * side * 4` bytes.
-    pub rgba: Vec<u8>,
+    pub fn side(&self) -> u32 {
+        self.side
+    }
+
+    /// The pixels: `side * side * 4` bytes of straight RGBA.
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
 }
 
 impl std::fmt::Debug for Square {
@@ -102,7 +123,7 @@ fn square_of(bytes: &[u8]) -> Result<Square, Refused> {
     if !artwork.draws_anything() {
         return Err(Refused::Empty);
     }
-    Ok(Square { side, rgba })
+    Square::new(side, rgba).ok_or(Refused::NotAPicture)
 }
 
 /// At most `MAX_BYTES` of `file`; one byte more is `TooLarge`.
@@ -291,11 +312,7 @@ fn stored_square(bytes: &[u8]) -> Result<Square, Refused> {
     }
     decoder.set_transformations(Transformations::IDENTITY);
     let (_, _, rgba) = first_frame(decoder)?;
-    let expected = usize::try_from(side).map_or(0, |side| side * side * 4);
-    if rgba.len() != expected {
-        return Err(Refused::NotAPicture);
-    }
-    Ok(Square { side, rgba })
+    Square::new(side, rgba).ok_or(Refused::NotAPicture)
 }
 
 /// Removes the stored copy in `dir`; a missing copy is `Ok`.

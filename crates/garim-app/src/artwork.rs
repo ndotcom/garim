@@ -466,14 +466,15 @@ pub struct OwnPicture {
 }
 
 impl OwnPicture {
-    /// `square` made ready: `None` when [`Artwork::new`] refuses it (a
-    /// side outside 1 to 1024, or a length that is not `side * side * 4`)
-    /// or when no pixel of it has alpha above 0; the caller reports that
-    /// as `own_cover::Refused::Empty`. Allocates the renderer's copy and
-    /// visits every pixel; not for the frame path.
-    pub fn new(square: Square) -> Option<OwnPicture> {
-        let Square { side, rgba } = square;
-        let artwork = Artwork::new(side, rgba.clone())?;
+    /// `square` made ready, borrowed, so the caller can still save it:
+    /// `None` when no pixel of it has alpha above 0 (or should
+    /// [`Artwork::new`] refuse it, which it does not for a [`Square`]'s
+    /// shape); the caller reports that as `own_cover::Refused::Empty`.
+    /// Copies the pixels twice (the renderer's premultiplied copy and the
+    /// tile's) and visits every pixel; not for the frame path.
+    pub fn new(square: &Square) -> Option<OwnPicture> {
+        let side = square.side();
+        let artwork = Artwork::new(side, square.rgba().to_vec())?;
         if !artwork.draws_anything() {
             return None;
         }
@@ -481,7 +482,7 @@ impl OwnPicture {
         Some(OwnPicture {
             side,
             artwork: Arc::new(artwork),
-            rgba: rgba.into(),
+            rgba: Arc::from(square.rgba()),
             disc,
         })
     }
@@ -580,7 +581,8 @@ pub fn load_with(
     own_dir: Option<&Path>,
 ) -> Result<BundledArtwork, StageError> {
     let own = OwnCovers::default();
-    if let Some(picture) = own_dir.and_then(own_cover::load).and_then(OwnPicture::new) {
+    let stored = own_dir.and_then(own_cover::load);
+    if let Some(picture) = stored.as_ref().and_then(OwnPicture::new) {
         own.install(picture);
     }
     Ok(BundledArtwork {
@@ -1566,10 +1568,7 @@ mod tests {
     fn bundled_square(png: &Png) -> Square {
         let icon = eframe::icon_data::from_png_bytes(png.bytes).unwrap();
         assert_eq!(icon.width, icon.height, "{}", png.name);
-        Square {
-            side: icon.width,
-            rgba: icon.rgba,
-        }
+        Square::new(icon.width, icon.rgba).unwrap()
     }
 
     /// A square of `side` (odd) transparent but for its centre pixel.
@@ -1577,7 +1576,7 @@ mod tests {
         let mut rgba = vec![0; (side * side * 4) as usize];
         let centre = (4 * (side * side / 2)) as usize;
         rgba[centre..centre + 4].copy_from_slice(&[1, 2, 3, 255]);
-        Square { side, rgba }
+        Square::new(side, rgba).unwrap()
     }
 
     #[test]
@@ -1585,8 +1584,10 @@ mod tests {
         let discs: Vec<f32> = EMOJI
             .iter()
             .map(|png| {
-                let Square { side, rgba } = bundled_square(png);
-                Artwork::new(side, rgba).unwrap().centred_opaque_disc()
+                let square = bundled_square(png);
+                Artwork::new(square.side(), square.rgba().to_vec())
+                    .unwrap()
+                    .centred_opaque_disc()
             })
             .collect();
         let least = discs.iter().copied().fold(f32::INFINITY, f32::min);
@@ -1598,7 +1599,7 @@ mod tests {
 
     /// `square` made ready for an install.
     fn prepared(square: Square) -> OwnPicture {
-        OwnPicture::new(square).unwrap()
+        OwnPicture::new(&square).unwrap()
     }
 
     #[test]
@@ -1614,10 +1615,7 @@ mod tests {
         assert!(!own.covers_little(), "nothing held");
         own.install(prepared(centre_only(9)));
         assert!(own.covers_little());
-        own.install(prepared(Square {
-            side: 4,
-            rgba: vec![255; 64],
-        }));
+        own.install(prepared(Square::new(4, vec![255; 64]).unwrap()));
         assert!(!own.covers_little());
     }
 
@@ -1635,7 +1633,7 @@ mod tests {
         assert!(artwork.draws_anything());
         let (pick, side, rgba) = shared.tile().unwrap();
         assert_eq!((pick, side), (second, 5));
-        assert_eq!(&*rgba, centre_only(5).rgba.as_slice());
+        assert_eq!(&*rgba, centre_only(5).rgba());
         shared.clear();
         assert!(own.current().is_none() && own.tile().is_none());
         assert!(!own.covers_little());
@@ -1652,31 +1650,14 @@ mod tests {
         assert_eq!(own.current().map(|(held, _)| held), Some(pick));
     }
 
-    #[test]
-    fn a_square_the_renderer_refuses_is_not_a_picture() {
-        let wrong = Square {
-            side: 3,
-            rgba: vec![255; 8],
-        };
-        assert!(OwnPicture::new(wrong).is_none());
-        let too_large = Square {
-            side: 1025,
-            rgba: vec![255; 1025 * 1025 * 4],
-        };
-        assert!(OwnPicture::new(too_large).is_none());
-    }
-
     /// A wholly transparent square is refused before anything is
     /// installed: the slot keeps what it held.
     #[test]
     fn a_wholly_transparent_square_is_not_a_picture() {
         let own = OwnCovers::default();
         let held = own.install(prepared(centre_only(3)));
-        let clear = Square {
-            side: 3,
-            rgba: vec![0; 36],
-        };
-        assert!(OwnPicture::new(clear).is_none());
+        let clear = Square::new(3, vec![0; 36]).unwrap();
+        assert!(OwnPicture::new(&clear).is_none());
         assert_eq!(own.current().map(|(pick, _)| pick), Some(held));
         assert_eq!(own.tile().map(|(_, side, _)| side), Some(3));
     }

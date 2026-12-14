@@ -191,16 +191,16 @@ fn a_png_of_each_colour_type_and_depth_becomes_rgba8() {
     ];
     for (name, bytes, expected) in cases {
         let square = read_bytes(&bytes).unwrap_or_else(|kind| panic!("{name}: {kind:?}"));
-        assert_eq!(square.side, 2, "{name}");
-        assert_eq!(square.rgba, expected, "{name}");
+        assert_eq!(square.side(), 2, "{name}");
+        assert_eq!(square.rgba(), expected.as_slice(), "{name}");
     }
     let pixel = |x: u32, y: u32| [x as u8 * 30, y as u8 * 30, 7, 0xFF];
     let square = read_bytes(&interlaced_png(pixel)).unwrap();
-    assert_eq!(square.side, 8);
+    assert_eq!(square.side(), 8);
     let expected: Vec<u8> = (0..8)
         .flat_map(|y| (0..8).flat_map(move |x| pixel(x, y)))
         .collect();
-    assert_eq!(square.rgba, expected, "interlaced");
+    assert_eq!(square.rgba(), expected.as_slice(), "interlaced");
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn an_animated_png_gives_its_still() {
     writer.write_image_data(&first.repeat(4)).unwrap();
     writer.write_image_data(&second.repeat(4)).unwrap();
     writer.finish().unwrap();
-    assert_eq!(read_bytes(&bytes).unwrap().rgba, first.repeat(4));
+    assert_eq!(read_bytes(&bytes).unwrap().rgba(), first.repeat(4));
 }
 
 #[test]
@@ -237,8 +237,8 @@ fn a_wide_photograph_is_cropped_to_its_centre() {
         &opaque(&pixels),
     ))
     .unwrap();
-    assert_eq!(square.side, 10);
-    assert_eq!(square.rgba, opaque(&[middle; 100]));
+    assert_eq!(square.side(), 10);
+    assert_eq!(square.rgba(), opaque(&[middle; 100]));
 }
 
 /// A PNG's signature and header chunk for `width` x 1, and nothing after:
@@ -294,7 +294,7 @@ fn a_stream_of_exactly_the_limit_is_read() {
     let mut bytes = rgba_png(1, &[1, 2, 3, 255]);
     let padded = usize::try_from(MAX_BYTES).unwrap();
     bytes.resize(padded, 0);
-    assert_eq!(read_bytes(&bytes).map(|it| it.side), Ok(1));
+    assert_eq!(read_bytes(&bytes).map(|it| it.side()), Ok(1));
     bytes.push(0);
     assert_eq!(read_bytes(&bytes), Err(Refused::TooLarge));
 }
@@ -349,7 +349,7 @@ fn a_picture_with_one_opaque_pixel_is_accepted() {
     let mut rgba = [0, 0, 0, 0].repeat(25);
     rgba[48..52].copy_from_slice(&[1, 2, 3, 255]);
     let square = read_bytes(&rgba_png(5, &rgba)).unwrap();
-    assert_eq!((square.side, square.rgba), (5, rgba));
+    assert_eq!((square.side(), square.rgba()), (5, rgba.as_slice()));
 }
 
 #[test]
@@ -376,10 +376,10 @@ fn a_jpeg_becomes_an_opaque_square() {
     // rest); the centre square is x 6 to 25.
     for name in ["baseline.jpg", "progressive.jpg", "cmyk.jpg"] {
         let square = read_bytes(&fixture(name)).unwrap_or_else(|kind| panic!("{name}: {kind:?}"));
-        assert_eq!(square.side, 20, "{name}");
-        assert_eq!(square.rgba.len(), 20 * 20 * 4, "{name}");
+        assert_eq!(square.side(), 20, "{name}");
+        assert_eq!(square.rgba().len(), 20 * 20 * 4, "{name}");
         let opaque = square
-            .rgba
+            .rgba()
             .as_chunks::<4>()
             .0
             .iter()
@@ -388,7 +388,7 @@ fn a_jpeg_becomes_an_opaque_square() {
     }
     for name in ["baseline.jpg", "progressive.jpg"] {
         let square = read_bytes(&fixture(name)).unwrap();
-        let centre = &square.rgba[4 * (10 * 20 + 10)..][..3];
+        let centre = &square.rgba()[4 * (10 * 20 + 10)..][..3];
         let green = [30, 180, 60];
         let near = centre
             .iter()
@@ -396,6 +396,15 @@ fn a_jpeg_becomes_an_opaque_square() {
             .all(|(&got, want)| got.abs_diff(want) <= 12);
         assert!(near, "{name}: {centre:?}");
     }
+    // The CMYK copy went through a colour profile on its way in, so its
+    // green is not the source's: green is the dominant channel at the
+    // centre, ahead of red and of blue by at least `CMYK_MARGIN`.
+    const CMYK_MARGIN: u8 = 40;
+    let square = read_bytes(&fixture("cmyk.jpg")).unwrap();
+    let centre = &square.rgba()[4 * (10 * 20 + 10)..];
+    let (red, green, blue) = (centre[0], centre[1], centre[2]);
+    let ahead = green.saturating_sub(red.max(blue));
+    assert!(ahead >= CMYK_MARGIN, "cmyk.jpg: {red}, {green}, {blue}");
 }
 
 /// `jpeg` up to the end of its first scan header, with the frame header's
@@ -479,7 +488,7 @@ fn set_mode(path: &std::path::Path, mode: u32) {
 /// A square of `side` whose pixels vary, some of them transparent.
 fn varied(side: u32) -> Square {
     let rgba = (0..side * side * 4).map(|i| (i * 7 % 251) as u8).collect();
-    Square { side, rgba }
+    Square::new(side, rgba).unwrap()
 }
 
 #[test]
@@ -661,4 +670,14 @@ fn a_copy_that_is_not_a_regular_file_is_refused_without_opening_it() {
         std::os::unix::fs::symlink(&target, scratch.copy()).unwrap();
         refused_in(&scratch);
     }
+}
+
+#[test]
+fn a_square_is_made_only_in_its_shape() {
+    assert!(Square::new(1, vec![0; 4]).is_some());
+    assert!(Square::new(512, vec![0; 512 * 512 * 4]).is_some());
+    assert!(Square::new(0, Vec::new()).is_none());
+    assert!(Square::new(513, vec![0; 513 * 513 * 4]).is_none());
+    assert!(Square::new(2, vec![0; 15]).is_none());
+    assert!(Square::new(2, vec![0; 17]).is_none());
 }

@@ -38,10 +38,7 @@ fn bgra([r, g, b, a]: [u8; 4]) -> [u8; 4] {
 
 /// A flat 8x8 picture of `colour`.
 fn flat(colour: [u8; 4]) -> Square {
-    Square {
-        side: 8,
-        rgba: colour.repeat(64),
-    }
+    Square::new(8, colour.repeat(64)).unwrap()
 }
 
 /// The user's settings with 이모지 and the own picture chosen.
@@ -90,26 +87,58 @@ fn shows(sent: &garim_vcam::fake::Sent, colour: [u8; 4]) -> bool {
 }
 
 /// Face A covered by a blur: covered, no camera pixel in its box, neither
-/// picture anywhere, not the neutral frame.
+/// picture anywhere, not the neutral frame, and not one flat colour in
+/// its box (a solid fill would be). That it is the region blur itself,
+/// pixel for pixel, is pinned in `garim-render`
+/// (`own_with_no_picture_blurs_the_region`); here the loop is checked to
+/// reach it.
 fn blurred(sent: &garim_vcam::fake::Sent, n: u32) -> bool {
+    let mut colours = face_box(sent);
+    colours.sort_unstable();
+    colours.dedup();
     sent.policy == PolicyOutput::Covered
         && !is_neutral(sent)
         && bare_pixels(sent, n, face_a()) == 0
         && !shows(sent, A)
         && !shows(sent, B)
+        && colours.len() > 1
+}
+
+/// The pixels of face A's box in `sent`, row by row.
+fn face_box(sent: &garim_vcam::fake::Sent) -> Vec<[u8; 4]> {
+    let area = face_a();
+    (area.y..area.y + area.height as i32)
+        .flat_map(|y| (area.x..area.x + area.width as i32).map(move |x| LandmarkPoint { x, y }))
+        .map(|point| pixel_at(sent, point))
+        .collect()
+}
+
+/// Face A's box in each of `frames` as a loop with the default emoji
+/// (Grinning) draws it, the same frames at the same times: what a factory
+/// that handed the own choice the default emoji would send.
+fn grinning_boxes(frames: &[(u32, u64)]) -> Vec<Vec<[u8; 4]>> {
+    let user = UserSettings {
+        emoji: EmojiChoice::Grinning,
+        ..own_user()
+    };
+    let mut harness = own_loop(&OwnCovers::default(), sent_settings(&user, None));
+    frames
+        .iter()
+        .map(|&(n, millis)| face_box(&harness.send(n, millis)))
+        .collect()
 }
 
 #[test]
 fn a_second_pick_reaches_the_running_cover() {
     let own = OwnCovers::default();
-    let first = own.install(OwnPicture::new(flat(A)).unwrap());
+    let first = own.install(OwnPicture::new(&flat(A)).unwrap());
     let user = own_user();
     let mut harness = own_loop(&own, sent_settings(&user, Some(first)));
     let sent = harness.send(1, 0);
     assert_eq!(sent.policy, PolicyOutput::Covered);
     assert_eq!(pixel_at(&sent, FACE_CENTRE), bgra(A));
 
-    let second = own.install(OwnPicture::new(flat(B)).unwrap());
+    let second = own.install(OwnPicture::new(&flat(B)).unwrap());
     assert_ne!(first, second);
     harness
         .pipeline()
@@ -127,7 +156,7 @@ fn a_first_pick_at_run_time_replaces_the_blur() {
     let sent = harness.send(1, 0);
     assert!(blurred(&sent, 1), "{sent:?}");
 
-    let pick = own.install(OwnPicture::new(flat(A)).unwrap());
+    let pick = own.install(OwnPicture::new(&flat(A)).unwrap());
     harness
         .pipeline()
         .set_settings(sent_settings(&user, Some(pick)));
@@ -140,12 +169,15 @@ fn a_first_pick_at_run_time_replaces_the_blur() {
 /// never neutral.
 #[test]
 fn with_no_picture_held_the_own_choice_blurs_a_found_face() {
+    const FRAMES: [(u32, u64); 3] = [(1, 0), (2, 33), (3, 66)];
+    let grinning = grinning_boxes(&FRAMES);
     let own = OwnCovers::default();
     let mut harness = own_loop(&own, sent_settings(&own_user(), None));
-    for (n, millis) in [(1, 0), (2, 33), (3, 66)] {
+    for ((n, millis), emoji) in FRAMES.into_iter().zip(grinning) {
         let sent = harness.send(n, millis);
         assert!(blurred(&sent, n), "frame {n}: {sent:?}");
         assert_ne!(pixel_at(&sent, FACE_CENTRE), camera_pixel(n, 62, 36));
+        assert_ne!(face_box(&sent), emoji, "frame {n}: the default emoji");
     }
 }
 
@@ -155,17 +187,20 @@ fn with_no_picture_held_the_own_choice_blurs_a_found_face() {
 #[test]
 fn clear_returns_the_face_to_the_blur_until_the_choice_changes() {
     let own = OwnCovers::default();
-    let pick = own.install(OwnPicture::new(flat(A)).unwrap());
+    let pick = own.install(OwnPicture::new(&flat(A)).unwrap());
     let user = own_user();
     let mut harness = own_loop(&own, sent_settings(&user, Some(pick)));
     assert_eq!(pixel_at(&harness.send(1, 0), FACE_CENTRE), bgra(A));
 
     own.clear();
     harness.pipeline().set_settings(sent_settings(&user, None));
+    let grinning = grinning_boxes(&[(1, 0), (2, 33), (3, 66)]);
     let blur = send_composed(&mut harness, 2, 33);
     assert!(blurred(&blur, 2), "{blur:?}");
+    assert_ne!(face_box(&blur), grinning[1], "frame 2: the default emoji");
     let again = send_composed(&mut harness, 3, 66);
     assert!(blurred(&again, 3), "{again:?}");
+    assert_ne!(face_box(&again), grinning[2], "frame 3: the default emoji");
 
     let cat = UserSettings {
         emoji: EmojiChoice::Cat,

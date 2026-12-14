@@ -15,9 +15,10 @@ mod own_cover;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(square) = own_cover::read(data) {
-        assert!((1..=512).contains(&square.side));
-        let side = square.side as usize;
-        assert_eq!(square.rgba.len(), side * side * 4);
-        assert!(garim_render::Artwork::new(square.side, square.rgba).is_some());
+        let side = square.side();
+        assert!((1..=512).contains(&side));
+        let pixels = side as usize;
+        assert_eq!(square.rgba().len(), pixels * pixels * 4);
+        assert!(garim_render::Artwork::new(side, square.rgba().to_vec()).is_some());
     }
 });
