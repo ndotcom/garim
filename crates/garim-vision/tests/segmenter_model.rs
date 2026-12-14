@@ -4,7 +4,10 @@
 //! (`GARIM_ONNXRUNTIME_TEST_LIBRARY`), through the matte runner of
 //! `garim_vision::hooks`, which refuses a model without exactly one input
 //! `input_1` f32 `[n, 144, 256, 3]` and one output `segment_back` f32
-//! `[n, 144, 256, 1]`.
+//! `[n, 144, 256, 1]`; and the second one (`models/selfie_multiclass/`,
+//! ADR-0028's amendment of 2026-12-14), which `MulticlassSegmenter` loads
+//! only with one input `input_29` f32 `[n, 256, 256, 3]` and one output
+//! `Identity` f32 `[n, 256, 256, 6]`.
 
 #![expect(
     clippy::unwrap_used,
@@ -19,11 +22,17 @@ use std::path::Path;
 use common::library_path;
 use garim_vision::hooks::{MATTE_INPUT_LEN, MATTE_LEN, MatteRunner};
 use garim_vision::runtime::onnx_runtime;
+use garim_vision::{MulticlassSegmenter, Provider, SegmenterLoadError};
+
+fn model_bytes(relative: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models")
+        .join(relative);
+    std::fs::read(path).unwrap()
+}
 
 fn segmenter_model_bytes() -> Vec<u8> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../models/selfie_segmenter_landscape/selfie_segmenter_landscape.onnx");
-    std::fs::read(path).unwrap()
+    model_bytes("selfie_segmenter_landscape/selfie_segmenter_landscape.onnx")
 }
 
 #[test]
@@ -37,4 +46,15 @@ fn the_bundled_segmenter_model_has_the_expected_input_and_output() {
         matte.iter().all(|w| (0.0..=1.0).contains(w)),
         "a weight outside [0, 1] or not finite"
     );
+}
+
+#[test]
+fn the_bundled_multiclass_model_has_the_expected_input_and_output() {
+    let runtime = onnx_runtime(&library_path()).unwrap();
+    let multiclass = model_bytes("selfie_multiclass/selfie_multiclass_256x256.onnx");
+    assert!(MulticlassSegmenter::new(runtime, &multiclass, Provider::Cpu).is_ok());
+    assert!(matches!(
+        MulticlassSegmenter::new(runtime, &segmenter_model_bytes(), Provider::Cpu),
+        Err(SegmenterLoadError::UnexpectedModel)
+    ));
 }
