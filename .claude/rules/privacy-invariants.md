@@ -415,8 +415,8 @@ that weakens one needs an ADR and explicit user approval.
    kept and reused across runs. Before a build Garim removes everything
    else directly under `coreml/` (an entry of another version, and any
    file or link a user put there; a link is removed, never followed), and
-   it removes the one entry after a build that failed, once, before
-   trying again. It lists and removes nothing unless `coreml/` and its
+   it removes the one entry after each build that failed (at most two in
+   one call: it tries once more, and the second failure is final). It lists and removes nothing unless `coreml/` and its
    parent are real directories, and it never names or removes anything
    outside `coreml/`. Apple's runtime keeps a cache of its own for the
    same compiled model, which Garim neither names nor removes (its place
