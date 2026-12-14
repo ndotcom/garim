@@ -267,6 +267,13 @@ const ROWS: &[Row] = &[
         Mark,
         "select::list's 1 pt edge against the block under it",
     ),
+    pair(
+        "stroke-neutral-contrast",
+        "bg-layer-basement",
+        Mark,
+        "select::list's 1 pt edge against the band between Settings' groups, where the list \
+         lies over it",
+    ),
     // The strip on the preview: a translucent band whose ground is the camera
     // picture. Light text over a picture is measured where the picture gives
     // the least contrast (WCAG failure F83), which for white text on a
@@ -677,7 +684,8 @@ const DECORATION: &[(&str, &str)] = &[
     (
         "bg-layer-basement",
         "chrome::frame and egui's panel fill, behind the bar and the block, and \
-         settings_view::divider, the band between Settings' groups: nothing is drawn on it",
+         settings_view::divider, the band between Settings' groups: nothing is drawn on it \
+         (an open select's list may lie over it; its edge's row is above)",
     ),
     (
         "fg-disabled",
