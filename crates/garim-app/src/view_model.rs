@@ -20,7 +20,7 @@
 use std::time::{Duration, Instant};
 
 use garim_capture::Access;
-use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
+use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput};
 use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, SessionState, SetupFailure};
 
@@ -400,7 +400,6 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-normal-camera",
     "state-strip-face-lost-blurred",
     "state-strip-face-lost-solid",
-    "state-strip-face-lost-image",
     "state-strip-face-lost-frozen",
     "state-strip-face-lost-as-is",
     "state-strip-mask-standing",
@@ -799,8 +798,6 @@ pub enum Row {
     FaceNotFoundBlurred,
     /// Face not found; a black frame is sent.
     FaceNotFoundSolid,
-    /// Face not found; the background image is sent.
-    FaceNotFoundImage,
     /// Face not found; the last frame the cover drew covered is sent again
     /// as a still (마지막 장면에서 멈추기). Past its bound the frame is
     /// published as the black cover, which is [`Row::FaceNotFoundSolid`].
@@ -1291,12 +1288,7 @@ fn row_for_policy(policy: Option<PolicyOutput>) -> Row {
     match policy {
         Some(PolicyOutput::Covered | PolicyOutput::Holding) => Row::FaceCovered,
         Some(PolicyOutput::FaceNotFound(StrongBlur)) => Row::FaceNotFoundBlurred,
-        Some(PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => {
-            Row::FaceNotFoundSolid
-        }
-        Some(PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => {
-            Row::FaceNotFoundImage
-        }
+        Some(PolicyOutput::FaceNotFound(WholeFrameCover)) => Row::FaceNotFoundSolid,
         Some(PolicyOutput::FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
         Some(PolicyOutput::NotCovering) => Row::NotCoveringShownHere,
         Some(PolicyOutput::FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
@@ -1353,7 +1345,6 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
         ),
         Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
-        | Row::FaceNotFoundImage
         | Row::FaceNotFoundFrozen
         | Row::BareFaceSent => named(looking, "state-badge-looking-for-face-with-app", garim_app),
         // No app takes this loop's frames, so no app is named.
@@ -1426,7 +1417,6 @@ fn tone_for(row: Row) -> Tone {
         | Row::CameraAccessAsking
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
-        | Row::FaceNotFoundImage
         | Row::FaceNotFoundFrozen
         | Row::NoPerson
         | Row::Preparing => Tone::Neutral,
@@ -1503,7 +1493,6 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .map(|app| Message::with_app("state-strip-normal-camera", app)),
         Row::FaceNotFoundBlurred => plain("state-strip-face-lost-blurred"),
         Row::FaceNotFoundSolid => plain("state-strip-face-lost-solid"),
-        Row::FaceNotFoundImage => plain("state-strip-face-lost-image"),
         Row::FaceNotFoundFrozen => plain("state-strip-face-lost-frozen"),
         Row::BareFaceSent => plain("state-strip-face-lost-as-is"),
         Row::BareFaceShownHere => plain("state-strip-as-is-not-sent"),
@@ -2002,10 +1991,7 @@ mod tests {
 
     const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
     const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
-    const IMAGE: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
     const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
@@ -2225,7 +2211,7 @@ mod tests {
                     ..no_loop(&base)
                 },
             ];
-            for policy in [AS_IS, BLUR, SOLID, IMAGE, FREEZE, PolicyOutput::NoPerson] {
+            for policy in [AS_IS, BLUR, SOLID, FREEZE, PolicyOutput::NoPerson] {
                 all.push(Facts {
                     picture: Some(policy),
                     ..base.clone()
@@ -2473,17 +2459,7 @@ mod tests {
         assert_eq!(view(&showing(SOLID)), expected);
     }
 
-    #[test]
-    fn face_not_found_image_cover_strip() {
-        let expected = face_not_found(
-            Row::FaceNotFoundImage,
-            Tone::Neutral,
-            "state-strip-face-lost-image",
-        );
-        assert_eq!(view(&showing(IMAGE)), expected);
-    }
-
-    /// A notice, as the blur's and the image's: neutral, the live picture,
+    /// A notice, as the blur's and the black cover's: neutral, the live picture,
     /// no close.
     #[test]
     fn face_not_found_freeze_strip() {
@@ -3121,7 +3097,6 @@ mod tests {
             Row::FaceCovered,
             Row::FaceNotFoundBlurred,
             Row::FaceNotFoundSolid,
-            Row::FaceNotFoundImage,
             Row::FaceNotFoundFrozen,
             Row::NoPerson,
             Row::Preparing,
@@ -3572,7 +3547,6 @@ mod tests {
                 "state-strip-face-lost-blurred",
             ),
             (SOLID, Row::FaceNotFoundSolid, "state-strip-face-lost-solid"),
-            (IMAGE, Row::FaceNotFoundImage, "state-strip-face-lost-image"),
             (
                 FREEZE,
                 Row::FaceNotFoundFrozen,
@@ -3988,7 +3962,6 @@ mod tests {
         for (policy, strip) in [
             (BLUR, "state-strip-face-lost-blurred"),
             (SOLID, "state-strip-face-lost-solid"),
-            (IMAGE, "state-strip-face-lost-image"),
             (FREEZE, "state-strip-face-lost-frozen"),
         ] {
             let input = guided(reader_less(showing(policy)));
@@ -4174,13 +4147,12 @@ mod tests {
         chosen
     }
 
-    const POLICIES: [Option<PolicyOutput>; 11] = [
+    const POLICIES: [Option<PolicyOutput>; 10] = [
         None,
         COVERED,
         Some(PolicyOutput::Holding),
         Some(BLUR),
         Some(SOLID),
-        Some(IMAGE),
         Some(FREEZE),
         Some(AS_IS),
         Some(NOT_COVERING),
@@ -4203,7 +4175,7 @@ mod tests {
         pairs
     }
 
-    /// The inputs of the exhaustive test: 3 liveness x 41 (picture,
+    /// The inputs of the exhaustive test: 3 liveness x 37 (picture,
     /// composed) pairs x 4 published x 3 readers x 2 waited-for reader
     /// (`reader_lately`) x 6 sessions x 3 capture
     /// errors (none, permission, busy) x 2 inference x 2 start x 2 transport
@@ -4357,8 +4329,7 @@ mod tests {
         match policy {
             Some(Covered | Holding) => Row::FaceCovered,
             Some(FaceNotFound(StrongBlur)) => Row::FaceNotFoundBlurred,
-            Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => Row::FaceNotFoundSolid,
-            Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => Row::FaceNotFoundImage,
+            Some(FaceNotFound(WholeFrameCover)) => Row::FaceNotFoundSolid,
             Some(FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
             Some(PolicyOutput::NotCovering) => Row::NotCoveringShownHere,
             Some(FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
@@ -4385,7 +4356,6 @@ mod tests {
             Row::Resting => ("state-badge-resting", None),
             Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
-            | Row::FaceNotFoundImage
             | Row::FaceNotFoundFrozen
             | Row::BareFaceSent => ("state-badge-looking-for-face", garim_app),
             Row::BareFaceShownHere => ("state-badge-looking-for-face", None),
@@ -4578,7 +4548,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 2 * 4 * 2 * 425_088);
+        assert_eq!(count, 2 * 2 * 4 * 2 * 383_616);
         // The recovery rows' facts are swept on their own, below, with and
         // without the camera group shown.
         for input in recovery_facts(&facts()) {
@@ -5073,7 +5043,7 @@ mod tests {
     }
 
     /// Every row, in the order of [`Row`]'s declaration.
-    const ROWS: [Row; 27] = [
+    const ROWS: [Row; 26] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -5098,7 +5068,6 @@ mod tests {
         Row::FaceCovered,
         Row::FaceNotFoundBlurred,
         Row::FaceNotFoundSolid,
-        Row::FaceNotFoundImage,
         Row::NoPerson,
         Row::Preparing,
     ];
@@ -5248,7 +5217,6 @@ mod tests {
             PolicyOutput::Holding,
             BLUR,
             SOLID,
-            IMAGE,
             FREEZE,
             PolicyOutput::NoPerson,
         ];
@@ -5504,7 +5472,6 @@ mod tests {
             PolicyOutput::Holding,
             BLUR,
             SOLID,
-            IMAGE,
             FREEZE,
             PolicyOutput::NoPerson,
         ];
@@ -5934,7 +5901,6 @@ mod tests {
             PolicyOutput::Holding,
             BLUR,
             SOLID,
-            IMAGE,
             FREEZE,
             PolicyOutput::NoPerson,
         ];
@@ -6030,12 +5996,11 @@ mod tests {
         }
     }
 
-    const PICTURE_STATES: [PolicyOutput; 8] = [
+    const PICTURE_STATES: [PolicyOutput; 7] = [
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         BLUR,
         SOLID,
-        IMAGE,
         FREEZE,
         AS_IS,
         PolicyOutput::NoPerson,

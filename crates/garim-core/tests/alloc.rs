@@ -45,7 +45,7 @@ use garim_core::{
     FaceLostSetting, FacePose, FaceTrack, Fallback, FrameBuffer, FrameMut, FrameSize, FrameStamp,
     LandmarkPoint, LandmarkTarget, MaskReadiness, Matte, Observation, OutputLoan, PersonSignal,
     PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError,
-    TrackId, WholeFrameFill, compose, compose_with_matte,
+    TrackId, compose, compose_with_matte,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -209,7 +209,7 @@ fn the_counter_sees_an_allocation() {
 fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
     use FaceLostSetting::{ShowAsIs, StrongBlur, WholeFrameCover};
     use PolicyOutput::{Covered, FaceNotFound, Holding, Neutral, NoPerson};
-    const SOLID: FaceLostSetting = WholeFrameCover(WholeFrameFill::Solid);
+    const SOLID: FaceLostSetting = WholeFrameCover;
 
     let buffer = frame_720p();
     let stamp = |generation: u64, millis: u64| {

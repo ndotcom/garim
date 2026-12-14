@@ -426,7 +426,8 @@ impl<C: Capture, M> Source<C, M> {
     /// Whether the covers this source's loops build can draw the
     /// background picture: its artwork loaded and holds one. The value to
     /// hand `UserSettings::pipeline`, so a stored 배경 이미지 is asked for
-    /// only when it is what the cover draws. Never fails.
+    /// only when the covers hold it and the background effect is 이미지.
+    /// Never fails.
     pub fn has_whole_frame_picture(&self) -> bool {
         self.artwork
             .as_ref()

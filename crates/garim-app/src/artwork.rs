@@ -625,10 +625,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
-    use garim_core::{
-        CaptureTime, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PixelRect,
-        PolicyOutput, WholeFrameFill,
-    };
+    use garim_core::{CaptureTime, CoverStyle, FrameBuffer, PixelFormat, PixelRect, PolicyOutput};
     use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize};
 
     use super::*;
@@ -887,8 +884,8 @@ mod tests {
         assert!(size(load_with(BackgroundPicture::default()).unwrap()).contains(photo));
         let frame = FrameSize::new(1920, 1080).unwrap();
         let mut make = cover_factory(load(), frame);
-        let mut cover = make(render(CoverStyle::Mosaic)).unwrap();
-        let pixels = whole_frame_cover(&mut cover, frame);
+        let mut cover = make(picture_effect()).unwrap();
+        let pixels = background_alone(&mut cover, frame);
         for (point, holds) in LIVING_ROOM {
             let mean = block_mean(&pixels, 1920, point);
             assert!(holds(mean), "{point:?}: {mean:?}");
@@ -903,8 +900,8 @@ mod tests {
         let size = FrameSize::new(1280, 720).unwrap();
         let drawn = |artwork| {
             let mut make = cover_factory(artwork, size);
-            let mut cover = make(render(CoverStyle::Mosaic)).unwrap();
-            let out = whole_frame_cover(&mut cover, size);
+            let mut cover = make(picture_effect()).unwrap();
+            let out = background_alone(&mut cover, size);
             pixel_at(&out, 1280, 640, 700)
         };
         let floor = [0xcb, 0xd6, 0xdd, 0xff];
@@ -934,8 +931,8 @@ mod tests {
     }
 
     /// A one-colour picture fits to that colour at every size; a picture
-    /// fitted to another size than the cover's is not drawn (the solid
-    /// fill is), so this fails unless the factory fits at its own size.
+    /// fitted to another size than the cover's is not drawn (the mask
+    /// colour is), so this fails unless the factory fits at its own size.
     #[test]
     fn the_factory_fits_every_size_it_is_given() {
         let picture = CoverPicture::new(3, 2, [0x0A, 0x0B, 0x0C, 0xFF].repeat(6).into());
@@ -946,8 +943,8 @@ mod tests {
         for (width, height) in [(64, 36), (128, 72), (1280, 720), (7, 5)] {
             let size = FrameSize::new(width, height).unwrap();
             let mut make = cover_factory(Ok(artwork.clone()), size);
-            let mut cover = make(render(CoverStyle::Mosaic)).unwrap();
-            let out = whole_frame_cover(&mut cover, size);
+            let mut cover = make(picture_effect()).unwrap();
+            let out = background_alone(&mut cover, size);
             assert!(
                 out.as_chunks::<4>()
                     .0
@@ -958,17 +955,17 @@ mod tests {
         }
     }
 
-    /// The frame `cover` draws when no face is found under the image fill.
-    fn whole_frame_cover(cover: &mut FrameCover, size: FrameSize) -> Vec<u8> {
+    /// The frame `cover` draws under `NoPerson` with no matte: built with
+    /// the background effect 이미지 ([`picture_effect`]), the picture alone
+    /// (ADR-0028, item 4), or the mask colour when the cover holds none.
+    fn background_alone(cover: &mut FrameCover, size: FrameSize) -> Vec<u8> {
         let input = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
         let frame = input.frame(
             fixed_generation(1),
             0,
             CaptureTime::from_duration(std::time::Duration::ZERO),
         );
-        let policy =
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-        let plan = fake_plan(frame.stamp(), policy, &[]);
+        let plan = fake_plan(frame.stamp(), PolicyOutput::NoPerson, &[]);
         let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
         run_cover(cover, frame, &plan, out.frame_mut()).unwrap();
         out.frame_mut().plane_mut().0.to_vec()
@@ -1107,10 +1104,12 @@ mod tests {
     const B: [u8; 4] = [0x1A, 0x1B, 0x1C, 0xFF];
     const C: [u8; 4] = [0x2A, 0x2B, 0x2C, 0xFF];
     const D: [u8; 4] = [0x3A, 0x3B, 0x3C, 0xFF];
-    /// What the whole-frame cover draws with no picture: pure black,
-    /// whatever [`render`]'s colour (ADR-0004, amendment of 2026-12-14).
-    /// Written out here, not taken from the renderer.
-    const SOLID: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+    /// What the background effect 이미지 draws with no picture: its backdrop
+    /// in [`render`]'s mask colour (ADR-0028, item 5), never another
+    /// picture. The whole-frame cover takes no picture, so a missing picture
+    /// is seen through this backdrop. Written out here, not taken from the
+    /// renderer.
+    const MASK_COLOUR_PIXEL: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
 
     fn id(n: u8) -> NonZeroU8 {
         NonZeroU8::new(n).unwrap()
@@ -1142,8 +1141,8 @@ mod tests {
         })
     }
 
-    /// The one colour of the whole-frame cover `make` builds for settings
-    /// naming `picture`, at `size`.
+    /// The one colour of the frame the cover `make` builds under 이미지 for
+    /// settings naming `picture` draws alone, at `size`.
     fn drawn(
         make: &mut impl FnMut(RenderSettings) -> Result<FrameCover, StageError>,
         picture: Option<u8>,
@@ -1151,10 +1150,10 @@ mod tests {
     ) -> [u8; 4] {
         let settings = RenderSettings {
             picture: picture.and_then(NonZeroU8::new),
-            ..render(CoverStyle::Mosaic)
+            ..picture_effect()
         };
         let mut cover = make(settings).unwrap();
-        let out = whole_frame_cover(&mut cover, size);
+        let out = background_alone(&mut cover, size);
         let pixels = out.as_chunks::<4>().0;
         assert!(pixels.iter().all(|p| *p == pixels[0]), "not one colour");
         pixels[0]
@@ -1184,15 +1183,15 @@ mod tests {
     }
 
     /// A named picture that is not available is answered with no picture
-    /// (the solid black), never another picture and never an `Err`.
+    /// (the backdrop in the mask colour), never another picture and never an `Err`.
     #[test]
     fn a_named_picture_the_slot_does_not_hold_draws_the_solid_colour() {
         let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
         let mut make = cover_factory(artwork_with(&backgrounds), small());
-        assert_eq!(drawn(&mut make, Some(5), small()), SOLID);
+        assert_eq!(drawn(&mut make, Some(5), small()), MASK_COLOUR_PIXEL);
         // Held but not fitted for this size: not drawn either.
         backgrounds.install(id(2), plain(B), fitted(B, other_size()));
-        assert_eq!(drawn(&mut make, Some(2), small()), SOLID);
+        assert_eq!(drawn(&mut make, Some(2), small()), MASK_COLOUR_PIXEL);
         assert_eq!(drawn(&mut make, None, small()), A);
     }
 
@@ -1250,7 +1249,7 @@ mod tests {
         );
         let mut second = cover_factory(artwork_with(&backgrounds), other_size());
         assert_eq!(drawn(&mut second, None, other_size()), A);
-        assert_eq!(drawn(&mut second, Some(2), other_size()), SOLID);
+        assert_eq!(drawn(&mut second, Some(2), other_size()), MASK_COLOUR_PIXEL);
         assert_eq!(backgrounds.size(), Some(other_size()));
     }
 
@@ -1297,14 +1296,14 @@ mod tests {
     }
 
     /// A start with no picture (the tests' source builds its artwork so)
-    /// draws the solid black and fits nothing.
+    /// draws the mask colour and fits nothing.
     #[test]
     fn a_factory_made_from_no_pictures_fits_nothing() {
         let backgrounds = Backgrounds::none();
         assert!(!backgrounds.has_picture());
         let mut make = cover_factory(artwork_with(&backgrounds), small());
-        assert_eq!(drawn(&mut make, None, small()), SOLID);
-        assert_eq!(drawn(&mut make, Some(1), small()), SOLID);
+        assert_eq!(drawn(&mut make, None, small()), MASK_COLOUR_PIXEL);
+        assert_eq!(drawn(&mut make, Some(1), small()), MASK_COLOUR_PIXEL);
         assert!(!format!("{backgrounds:?}").contains("fitted: Some"));
     }
 
@@ -1317,6 +1316,14 @@ mod tests {
         assert_eq!(fitted.map(|(size, _)| size), Some(small()));
         let (_, fitted) = decode_for_pick(BackgroundPicture::Studio, None).unwrap();
         assert!(fitted.is_none());
+    }
+
+    /// [`render`] of 모자이크 with the background effect 이미지.
+    fn picture_effect() -> RenderSettings {
+        RenderSettings {
+            background: BackgroundEffect::Picture,
+            ..render(CoverStyle::Mosaic)
+        }
     }
 
     fn render(style: CoverStyle) -> RenderSettings {

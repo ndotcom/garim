@@ -35,7 +35,6 @@ state-badge-not-covering-with-app = 얼굴 안 가리는 중 · { $app }
 state-strip-normal-camera = { $app }에는 얼굴이 그대로 보이고 있어요
 state-strip-face-lost-blurred = 얼굴을 못 찾아서 화면을 흐리게 했어요
 state-strip-face-lost-solid = 얼굴을 못 찾아서 검은 화면을 보내고 있어요
-state-strip-face-lost-image = 얼굴을 못 찾아서 배경 이미지를 보내고 있어요
 state-strip-face-lost-frozen = 얼굴을 못 찾아서 마지막 화면을 멈춰 보내고 있어요
 state-strip-face-lost-as-is = 얼굴을 못 찾아서 화면이 그대로 나가고 있어요
 # draft (mask hold): not yet confirmed by the maintainer

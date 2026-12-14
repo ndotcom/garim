@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 마지막 화면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
+//! 마지막 장면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
 //! last frame it drew `Covered` with every face detected, sends it again
 //! while it is at most `FREEZE_BOUND` old by capture time, and otherwise
 //! draws the solid cover and says so (`CoverInput::drew_solid_instead`).
@@ -10,7 +10,6 @@ use garim_core::test_support::{fake_plan, fixed_generation, run_cover_reporting}
 use garim_core::{
     CaptureGeneration, CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks,
     FaceLostSetting, FrameBuffer, LandmarkPoint, PixelRect, PolicyOutput, StageError, TrackId,
-    WholeFrameFill,
 };
 use garim_render::FrameCover;
 
@@ -149,10 +148,7 @@ fn the_kept_frame_is_written_only_from_covered_output_with_every_face_detected()
         (PolicyOutput::FaceNotFound(ShowAsIs), vec![]),
         (PolicyOutput::NoPerson, vec![]),
         (PolicyOutput::FaceNotFound(StrongBlur), vec![]),
-        (
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            vec![],
-        ),
+        (PolicyOutput::FaceNotFound(WholeFrameCover), vec![]),
         (PolicyOutput::Neutral, vec![detected(FACE)]),
     ];
     for (i, (policy, regions)) in not_kept.iter().enumerate() {
