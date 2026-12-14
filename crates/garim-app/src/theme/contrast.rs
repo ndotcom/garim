@@ -611,7 +611,13 @@ const OWN_TEST: &[(&str, &str)] = &[
 /// (`controls::shape_group`, `stroke-neutral-weak` on the block): each
 /// button is identified by its outline in `fg-neutral`, which meets the
 /// text's 4.5 on the block, and WCAG's Understanding of 1.4.11 asks no 3:1
-/// of a boundary where the control is identified by its icon.
+/// of a boundary where the control is identified by its icon. So are the
+/// 1-point lines of `controls::mask_row` and `settings_view::divider`
+/// (`stroke-neutral-weak` on the block): 1.4.11 asks 3:1 of user interface
+/// components and of graphics needed to understand the content, and a
+/// line between groups is neither: in Settings the headings identify the
+/// groups; in the mask row the shape buttons and the swatches identify
+/// themselves.
 const DECORATION: &[(&str, &str)] = &[
     (
         "palette-gray-300",

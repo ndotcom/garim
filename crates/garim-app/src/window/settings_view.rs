@@ -392,7 +392,8 @@ pub(crate) fn settings_view(
 /// is not used then: the rows stay editable, the choice is kept and used
 /// once covering is on, and Settings disables no row),
 /// 가리는 범위, 언어 and its note while it applies, 자동 업데이트 where the
-/// system offers it, 가림 정보. The camera
+/// system offers it, 가림 정보; a [`divider`] after each group, its notes
+/// included, and none before the first. The camera
 /// comes first because every other setting acts on its picture, as OBS's
 /// capture source lists its device first, Chromium's camera page its
 /// device list above the rest, and Signal's devices section its camera
@@ -406,13 +407,25 @@ fn list(
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut out = SettingsOutput::default();
+    let mut drawn_before = false;
     if let Some(section) = camera {
         out.camera = camera_rows(ui, strings, camera_group(), section.items);
         if section.note {
             note(ui, &strings.label(CAMERA_NOTE_ID));
         }
+        // A section with no items draws no rows; only its note counts.
+        drawn_before = !section.items.labels.is_empty() || section.note;
     }
+    // A line stands after a group, before whatever follows it: none is
+    // first or last.
+    let mut between_groups = |ui: &mut Ui| {
+        if drawn_before {
+            divider(ui);
+        }
+        drawn_before = true;
+    };
     let mut next = *user;
+    between_groups(ui);
     face_lost_rows(ui, strings, (user, &fill), &mut next, &mut out);
     // "A brief loss keeps the face covered" is untrue while covering is
     // off, so the off note stands in its place.
@@ -423,10 +436,12 @@ fn list(
     }
     // Shown whatever the style: the sentence names the style it is about.
     note(ui, &strings.label(MASK_NOTE_ID));
+    between_groups(ui);
     let margin = Id::unique("garim-settings-margin");
     if let Some(choice) = choice_rows(ui, strings, margin, MARGIN_ID, MARGINS, user.margin) {
         next.margin = choice.value;
     }
+    between_groups(ui);
     let group = Id::unique("garim-settings-language");
     if let Some(choice) = choice_rows(ui, strings, group, LANGUAGE_ID, LANGUAGES, user.language) {
         next.language = choice.value;
@@ -436,6 +451,7 @@ fn list(
         note(ui, &strings.label(LANGUAGE_NOTE_ID));
     }
     if auto_update {
+        between_groups(ui);
         let group = Id::unique("garim-settings-auto-update");
         let current = user.auto_update;
         if let Some(choice) = choice_rows(ui, strings, group, AUTO_UPDATE_ID, AUTO_UPDATES, current)
@@ -444,9 +460,29 @@ fn list(
         }
     }
     out.chosen = (next != *user).then_some(next);
-    ui.add_space(space::X4);
+    // 가림 정보 brings its own padding; the line's strip is the space
+    // before it.
+    between_groups(ui);
     out.about_clicked = about_row(ui, strings);
     out
+}
+
+/// A 1-point line in `stroke-neutral-weak` after one of the list's groups,
+/// inset as the rows' text, at the top of a strip `1 + space-x2`
+/// high: the group above keeps its own bottom padding over the line, and
+/// the strip and the next header's top padding stand under it (Signal
+/// Desktop's settings draw a line under each group but the last, with
+/// space on both sides). Space and paint only: no node, nothing to hover
+/// or focus. Its y is not rounded; egui puts the rect's edges on the pixel
+/// grid, as it does the mask row's divider.
+fn divider(ui: &mut Ui) {
+    let top = ui.cursor().min;
+    let width = (ui.available_width() - 2.0 * space::X4).max(0.0);
+    ui.add_space(1.0 + space::X2);
+    let line = Rect::from_min_size(pos2(top.x + space::X4, top.y), vec2(width, 1.0));
+    let palette = tokens::palette(ui.ctx().theme());
+    ui.painter()
+        .rect_filled(line, 0, palette.stroke_neutral_weak.color32());
 }
 
 /// One radio setting: its header (`.list-header`) and one row (`.row`)

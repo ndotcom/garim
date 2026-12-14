@@ -4882,6 +4882,10 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
         CameraChoice::Automatic,
         Some(scratch.file()),
     );
+    // The list is taller than the 588-point window and this item lies
+    // below it in English: a mouse user scrolls to it first.
+    let name = app.strings.label("settings-margin-snug");
+    wheel_until_node_at_rest(&ctx, &mut app, Role::RadioButton, &name);
     choose_item(&ctx, &mut app, "settings-margin-snug");
     assert_eq!(app.saved.user, margin(CoverMargin::Snug));
     assert_eq!(
@@ -4979,6 +4983,44 @@ fn wheel_until_node_inside(ctx: &egui::Context, app: &mut App, role: Role, name:
         frame(ctx, wheel(-120.0), |ui| app.both(ui));
     }
     panic!("{name} cannot be reached");
+}
+
+/// Turns the mouse wheel over the list until the node of `role` named
+/// `name` lies inside the window, then lets the list come to rest (egui
+/// spreads a wheel's scroll over the passes after it, so a click aimed
+/// earlier falls where the row was). Panics unless the node came to rest
+/// wholly between the top bar and the window's bottom.
+fn wheel_until_node_at_rest(ctx: &egui::Context, app: &mut App, role: Role, name: &str) {
+    let rect_now = |app: &mut App| {
+        let tree = pass_of(ctx, app);
+        let (_, node) = node_of(&tree, role, name).unwrap_or_else(|| panic!("no {name}"));
+        bounds(node)
+    };
+    let inside =
+        |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT;
+    for _ in 0..20 {
+        if inside(rect_now(app)) {
+            break;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    let mut last = rect_now(app);
+    let mut rested = false;
+    for _ in 0..60 {
+        let now = rect_now(app);
+        if now == last {
+            rested = true;
+            break;
+        }
+        last = now;
+    }
+    assert!(rested, "{name} never came to rest: last at {last:?}");
+    assert!(
+        inside(last),
+        "{name} came to rest at {last:?}, not inside the window's content {}..{}",
+        tokens::size::TOPBAR,
+        tokens::WINDOW_HEIGHT
+    );
 }
 
 #[test]
@@ -5790,6 +5832,8 @@ fn the_confirmation_and_the_refusal_dialog_never_show_together() {
     assert_eq!(run.app.saved.user, UserSettings::default());
 }
 
+/// The click on a row under the dialog is taken by the modal's backdrop,
+/// which closes the dialog; the list never sees it.
 #[test]
 fn nothing_navigates_or_is_chosen_under_the_confirmation() {
     let (ctx, mut app, _) = on_settings(UserSettings::default());
@@ -5800,6 +5844,11 @@ fn nothing_navigates_or_is_chosen_under_the_confirmation() {
     escape(&ctx, &mut app);
     assert!(app.confirm.is_none(), "Escape did not close it");
     assert_eq!(app.screen, Screen::Settings, "Escape went on to leave");
+    // The list is taller than the 588-point window and the row lies below
+    // it: it is scrolled into view, and let come to rest, while no dialog
+    // stands, so the click under the dialog lands where the row is.
+    let snug = app.strings.label("settings-margin-snug");
+    wheel_until_node_at_rest(&ctx, &mut app, Role::RadioButton, &snug);
     open_confirmation(&ctx, &mut app);
     choose_item(&ctx, &mut app, "settings-margin-snug");
     assert_eq!(app.saved.user, UserSettings::default());
@@ -6479,6 +6528,10 @@ fn the_list_is_ignored_in_the_pass_that_first_shows_the_confirmation() {
     // accessibility client in the pass of the press.
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
     let snug = app.strings.label("settings-margin-snug");
+    // The list is taller than the 588-point window and the row lies below
+    // it: it is scrolled into view, and let come to rest, before the press,
+    // so the release lands where the row is.
+    wheel_until_node_at_rest(&ctx, &mut app, Role::RadioButton, &snug);
     let at = item_at(&ctx, &mut app, &snug);
     let tree = frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
     let (target, _) =

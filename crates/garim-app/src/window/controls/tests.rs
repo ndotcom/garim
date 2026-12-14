@@ -468,10 +468,14 @@ fn a_mode_change_shows_the_new_middle_control_in_the_same_pass() {
 
 #[test]
 fn the_chosen_name_follows_the_choice_in_the_same_pass() {
-    let tree = clicked_tree(&english(), &user(CoverStyle::Mask), "Blue");
-    assert_eq!(painted_texts(&tree, "Blue").len(), 1);
+    let start = UserSettings {
+        emoji: EmojiChoice::Grinning,
+        ..user(CoverStyle::Emoji)
+    };
+    let tree = clicked_tree(&english(), &start, "Dog");
+    assert_eq!(painted_texts(&tree, "Dog").len(), 1);
     assert!(
-        painted_texts(&tree, "White").is_empty(),
+        painted_texts(&tree, "Grinning").is_empty(),
         "the old name is painted"
     );
 }
@@ -480,20 +484,7 @@ fn the_chosen_name_follows_the_choice_in_the_same_pass() {
 fn every_chosen_name_fits_uncut_in_english_and_korean() {
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::new(locale);
-        let mut cases: Vec<(UserSettings, &str)> = SWATCHES
-            .into_iter()
-            .zip(SWATCH_IDS)
-            .map(|(colour, id)| {
-                (
-                    UserSettings {
-                        colour,
-                        ..user(CoverStyle::Mask)
-                    },
-                    id,
-                )
-            })
-            .collect();
-        cases.extend(EMOJI.into_iter().zip(EMOJI_IDS).map(|(emoji, id)| {
+        let cases = EMOJI.into_iter().zip(EMOJI_IDS).map(|(emoji, id)| {
             (
                 UserSettings {
                     emoji,
@@ -501,7 +492,7 @@ fn every_chosen_name_fits_uncut_in_english_and_korean() {
                 },
                 id,
             )
-        }));
+        });
         for (settings, id) in cases {
             let name = strings.label(id);
             let (tree, _) = shown(&strings, &settings);
@@ -610,44 +601,30 @@ fn nothing_outside_the_slot_moves_between_modes() {
 #[test]
 fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
     let strings = english();
-    for (settings, name, group) in [
-        (
-            UserSettings {
-                colour: Swatch::Sky,
-                ..user(CoverStyle::Mask)
-            },
-            "Sky",
-            "Mask colour",
-        ),
-        (
-            UserSettings {
-                emoji: EmojiChoice::Cat,
-                ..user(CoverStyle::Emoji)
-            },
-            "Cat",
-            "Emoji",
-        ),
-    ] {
-        let (tree, whole) = shown(&strings, &settings);
-        let painted = painted_texts(&tree, name);
-        let [text] = painted[..] else {
-            panic!("{name} painted {} times", painted.len());
-        };
-        let at = painted_rect(text);
-        let right = whole.right() - space::X4;
-        assert!(
-            (at.right() - right).abs() < 0.5,
-            "{name}: {at:?} vs {right}"
-        );
-        let middle = bounds(group_named(&tree, group));
-        assert!(at.bottom() <= middle.top(), "{name}: not in the label row");
-        let nodes = tree
-            .nodes
-            .iter()
-            .filter(|node| node.label() == Some(name) || node.value() == Some(name))
-            .count();
-        assert_eq!(nodes, 1, "{name}: only the item carries the name");
-    }
+    let settings = UserSettings {
+        emoji: EmojiChoice::Cat,
+        ..user(CoverStyle::Emoji)
+    };
+    let name = "Cat";
+    let (tree, whole) = shown(&strings, &settings);
+    let painted = painted_texts(&tree, name);
+    let [text] = painted[..] else {
+        panic!("{name} painted {} times", painted.len());
+    };
+    let at = painted_rect(text);
+    let right = whole.right() - space::X4;
+    assert!(
+        (at.right() - right).abs() < 0.5,
+        "{name}: {at:?} vs {right}"
+    );
+    let middle = bounds(group_named(&tree, "Emoji"));
+    assert!(at.bottom() <= middle.top(), "{name}: not in the label row");
+    let nodes = tree
+        .nodes
+        .iter()
+        .filter(|node| node.label() == Some(name) || node.value() == Some(name))
+        .count();
+    assert_eq!(nodes, 1, "{name}: only the item carries the name");
     // No chosen name for the segmented controls.
     let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
     assert_eq!(painted_texts(&tree, "Medium").len(), 1);
@@ -1416,8 +1393,9 @@ fn the_link_always_shows_its_chevron() {
     }
 }
 
-/// The chosen colour's or emoji's name and the refusal's sentence stand at
-/// the same place as the link and never carry a chevron.
+/// The chosen emoji's name and the refusal's sentence stand at the same
+/// place as the link and never carry a chevron (nor does the mask row's
+/// label row, which paints no name).
 #[test]
 fn plain_right_end_texts_carry_no_chevron() {
     let strings = english();
@@ -1988,30 +1966,69 @@ fn texts_in(tree: &Tree, area: Rect) -> Vec<String> {
     found
 }
 
+/// The mask slot paints its label and nothing else: neither shape is named,
+/// and the chosen colour's name is carried by its swatch only.
 #[test]
-fn the_label_row_names_the_colour_and_no_shape() {
-    let ordinals = ["First", "Second", "첫 번째", "두 번째"];
+fn the_label_row_names_no_shape_and_no_colour() {
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::new(locale);
-        let mut seen = Vec::new();
+        let expected = [strings.label("controls-mask-colour")];
         for kind in ALL_MASK_SHAPES {
-            let settings = UserSettings {
-                mask_shape: kind,
-                ..user(CoverStyle::Mask)
-            };
-            let (tree, whole) = shown(&strings, &settings);
-            let texts = texts_in(&tree, slot_of(&tree, whole));
-            for ordinal in ordinals {
-                assert!(!texts.iter().any(|text| text == ordinal), "{texts:?}");
+            for colour in SWATCHES {
+                let settings = UserSettings {
+                    mask_shape: kind,
+                    colour,
+                    ..user(CoverStyle::Mask)
+                };
+                let (tree, whole) = shown(&strings, &settings);
+                let texts = texts_in(&tree, slot_of(&tree, whole));
+                assert_eq!(texts, expected, "{locale:?} {kind:?} {colour:?}");
             }
-            seen.push(texts);
         }
-        let mut expected = vec![
-            strings.label("controls-mask-colour"),
-            strings.label("controls-colour-white"),
-        ];
-        expected.sort();
-        assert_eq!(seen, [expected.clone(), expected], "{locale:?}");
+        // In the pass of a click on another colour too, and no colour's
+        // name is painted anywhere, not only inside the slot.
+        let start = user(CoverStyle::Mask);
+        let (_, whole) = shown(&strings, &start);
+        let blue = strings.label("controls-colour-blue");
+        let tree = clicked_tree(&strings, &start, &blue);
+        assert_eq!(
+            toggled(&tree, group_named(&tree, &expected[0])),
+            [blue.as_str()]
+        );
+        let texts = texts_in(&tree, slot_of(&tree, whole));
+        assert_eq!(texts, expected, "{locale:?}: the pass of the click");
+        for id in SWATCH_IDS {
+            let name = strings.label(id);
+            assert!(painted_texts(&tree, &name).is_empty(), "{locale:?}: {name}");
+        }
+    }
+}
+
+/// With no name at its right, the mask row's label is laid out to the
+/// row's whole width, not to the half a chosen name would leave it.
+#[test]
+fn the_mask_label_may_take_the_whole_row() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let label = strings.label("controls-mask-colour");
+        let (tree, whole) = shown(&strings, &user(CoverStyle::Mask));
+        let slot = slot_of(&tree, whole);
+        let mut widths = Vec::new();
+        each_shape(&tree, &mut |shape| {
+            if let Shape::Text(text) = shape
+                && text.galley.job.text == label
+            {
+                widths.push(text.galley.job.wrap.max_width);
+            }
+        });
+        let [width] = widths[..] else {
+            panic!("{locale:?}: the label painted {} times", widths.len());
+        };
+        assert!(
+            (width - slot.width()).abs() < 0.5,
+            "{locale:?}: {width} vs {}",
+            slot.width()
+        );
     }
 }
 

@@ -25,8 +25,9 @@
 //! - Each control is a [`group`] (one Tab stop, arrows inside). The chosen
 //!   item is marked by a tick or the segment's fill, never by a ring; the
 //!   ring is keyboard focus only. Nothing clips the ring or the badge.
-//! - The chosen colour's or emoji's name at the right of the label row is
-//!   painted text without a node: the chosen item already carries it. So
+//! - The chosen emoji's name at the right of the label row is painted text
+//!   without a node: the chosen item already carries it (the chosen
+//!   colour's name is not painted at all; its swatch carries it). So
 //!   is the reason at the right of the 배경 label row while 흐림 and 이미지
 //!   are refused: the disabled items' descriptions carry the reason. The
 //!   one exception is the link 이미지 바꾸기 at the right of the 배경 label
@@ -754,7 +755,7 @@ fn row_items<'a>(area: Rect, names: &'a [String]) -> Vec<Item<'a>> {
 }
 
 /// 마스크: two shape buttons, a divider, the six swatches, in one row under
-/// the label row of 마스크 색, which names the colours (the shape group has
+/// the label row of 마스크 색, which labels the colours (the shape group has
 /// no visible label: the two designs are not named, only chosen). Returns
 /// the index pressed in each group, the shape's first, if any.
 fn mask_row(
@@ -765,7 +766,7 @@ fn mask_row(
 ) -> (Option<usize>, Option<usize>) {
     let palette = tokens::palette(ui.ctx().theme());
     let label = strings.label("controls-mask-colour");
-    let rects = mask_row_rects(label_row(ui, slot, &label, true));
+    let rects = mask_row_rects(label_row(ui, slot, &label, false));
     // First, so that Tab reaches the shapes before the colours.
     let shape_changed = shape_group(ui, strings, rects.shapes, shape);
     let divider = palette.stroke_neutral_weak.color32();
@@ -785,7 +786,6 @@ fn mask_row(
             swatch(painter, SWATCHES[index], item.rect, look, palette);
         },
     );
-    chosen_name(ui, slot, &names[changed.unwrap_or(chosen)]);
     (shape_changed, changed)
 }
 
