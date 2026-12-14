@@ -15,7 +15,8 @@ paths:
   `garim-capture` from its trait onward): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
   Two exceptions: the Motion-JPEG decoder's own allocation inside the
   Linux backend (ADR-0016), and the allocations `ort` and ONNX Runtime
-  make inside a run (ADR-0007); Garim's own code around the run stays
+  make inside a run (ADR-0007), an execution provider's own threads and
+  buffers included; Garim's own code around the run stays
   allocation-free.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
