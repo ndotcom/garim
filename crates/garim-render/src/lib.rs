@@ -26,6 +26,7 @@ mod kept;
 mod mask_draw;
 mod mask_geometry;
 mod mosaic;
+mod own_square;
 mod placement;
 mod region_blur;
 mod settings;
@@ -36,7 +37,8 @@ pub use artwork::{Artwork, CoverArtwork};
 pub use composite::{MATTE_HEIGHT, MATTE_SIZES, MATTE_WIDTH};
 pub use frame_cover::FrameCover;
 pub use mask_geometry::{MaskShape, MaskTestPoints};
+pub use own_square::{OWN_SIDE, square_rgba};
 pub use settings::{
-    BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MaskKind, MosaicSize, RenderSettings,
+    BackgroundEffect, Bgr, EmojiChoice, MASK_WHITE, MaskKind, MosaicSize, OwnPick, RenderSettings,
 };
 pub use whole_frame::{CoverPicture, FittedPicture};

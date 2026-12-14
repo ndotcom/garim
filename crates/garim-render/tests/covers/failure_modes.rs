@@ -31,10 +31,14 @@ impl Pipeline {
     }
 
     fn with_style(camera: &FrameBuffer, style: CoverStyle) -> Pipeline {
+        Pipeline::with_cover(cover(camera.size(), settings(style)))
+    }
+
+    fn with_cover(cover: garim_render::FrameCover) -> Pipeline {
         Pipeline {
             policy: CoverPolicy::new(),
             plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
-            cover: cover(camera.size(), settings(style)),
+            cover,
             person: PersonSignal::Present,
         }
     }
@@ -101,7 +105,22 @@ fn emoji_follows_cover_policy_when_model_returns_nothing() {
     follows_cover_policy_when_model_returns_nothing(CoverStyle::Emoji);
 }
 
+/// The user's own picture under 이모지, held by the cover (ADR-0015,
+/// amendment of 2026-12-15).
+#[test]
+fn own_follows_cover_policy_when_model_returns_nothing() {
+    follows_cover_policy_with(own_cover);
+}
+
+fn own_cover(size: garim_core::FrameSize) -> garim_render::FrameCover {
+    cover_with(size, own_choice(), artwork_with_own(Some(own_picture())))
+}
+
 fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
+    follows_cover_policy_with(|size| cover(size, settings(style)));
+}
+
+fn follows_cover_policy_with(make: impl Fn(garim_core::FrameSize) -> garim_render::FrameCover) {
     let camera = pattern(size(64, 36));
     let settings_under_test = [
         FaceLostSetting::StrongBlur,
@@ -109,7 +128,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
         FaceLostSetting::ShowAsIs,
     ];
     for setting in settings_under_test {
-        let mut pipeline = Pipeline::with_style(&camera, style);
+        let mut pipeline = Pipeline::with_cover(make(camera.size()));
         let mut slot = uniform(camera.size(), [0; 4]);
         // The start-up wait: nothing found within one grace period is neutral.
         let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
@@ -118,7 +137,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
         assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
         assert_eq!(output.fallback(), None);
         let expected = draw(
-            &mut cover(camera.size(), settings(style)),
+            &mut make(camera.size()),
             &camera,
             PolicyOutput::FaceNotFound(setting),
             &[],
@@ -251,7 +270,16 @@ fn emoji_sends_neutral_frame_when_model_errors_or_times_out() {
     sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::Emoji);
 }
 
+#[test]
+fn own_sends_neutral_frame_when_model_errors_or_times_out() {
+    sends_neutral_frame_with(own_cover);
+}
+
 fn sends_neutral_frame_when_model_errors_or_times_out(style: CoverStyle) {
+    sends_neutral_frame_with(|size| cover(size, settings(style)));
+}
+
+fn sends_neutral_frame_with(make: impl Fn(garim_core::FrameSize) -> garim_render::FrameCover) {
     let camera = pattern(size(64, 36));
     let face = [detected_face()];
     let errors = [
@@ -270,11 +298,16 @@ fn sends_neutral_frame_when_model_errors_or_times_out(style: CoverStyle) {
         },
     ];
     for error in errors {
-        let mut pipeline = Pipeline::with_style(&camera, style);
+        let mut pipeline = Pipeline::with_cover(make(camera.size()));
         let mut slot = uniform(camera.size(), [0; 4]);
         let setting = FaceLostSetting::ShowAsIs;
         let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
         assert_eq!(covered.policy(), PolicyOutput::Covered);
+        // The face was covered before the error: not the camera picture.
+        let bare = output_positions(&covered).all(|(x, y)| {
+            output_pixel(&covered, x, y) == opaque(pixel(&camera, x as u32, y as u32))
+        });
+        assert!(!bare, "the covered frame is the camera picture");
         let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
         assert!(output.is_neutral());
         assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));

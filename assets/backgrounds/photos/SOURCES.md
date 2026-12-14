@@ -47,12 +47,11 @@ Notes on provenance:
   repository (cropped and re-encoded, so it differs from Commons'):
   `86f9cd8f1c16fae49c048a82c158616766bc58d1`. If the review fails or
   Commons removes the picture, the default becomes `lake.jpg` and this
-  file is removed. Does not yet meet the rule below as written: no
-  capture shows licence wording on the photo's own page; the licence of
-  that time is attested by Commons' `Unsplash` template. What closes it:
-  the archived licence page of 2017-05-02
-  (https://web.archive.org/web/20170502220910/https://unsplash.com/license)
-  read and quoted here.
+  file is removed. Accepted by the maintainer on 2026-12-15 on this
+  evidence (Commons' CC0 tag read from the API, the date before 5 June
+  2017, the `Unsplash` template's sentence), Commons' own review still
+  pending. No capture shows licence wording on the photo's own page, so
+  the rule below is met by the maintainer's acceptance, not as written.
 - `lounge.jpg` (not compiled in). Read from the Commons API on 2026-12-11
   17:07 UTC: source https://unsplash.com/photos/mn7WovAjoPo; date on
   Commons 2017-01-20; uploaded to Commons on 2017-08-16 with the
@@ -62,12 +61,13 @@ Notes on provenance:
   https://unsplash.com/photos/zciUmoL1GKo; date on Commons 2017-01-25;
   uploaded to Commons on 2017-08-25 with the `Unsplash` template; Commons'
   licence review is pending. SHA-1 of the file in this repository:
-  `93340ea7092f0b08ca754e82bbf21cca85f30e45`. Does not yet meet the rule
-  below as written: no capture shows licence wording on the photo's own
-  page; the licence of that time is attested by Commons' `Unsplash`
-  template. What closes it: the archived licence page of 2017-05-02
-  (https://web.archive.org/web/20170502220910/https://unsplash.com/license)
-  read and quoted here.
+  `93340ea7092f0b08ca754e82bbf21cca85f30e45`. If the review fails or
+  Commons removes the picture, this file is removed. Accepted by the
+  maintainer on 2026-12-15 on this evidence (Commons' CC0 tag read from
+  the API, the date before 5 June 2017, the `Unsplash` template's
+  sentence), Commons' own review still pending. No capture shows licence
+  wording on the photo's own page, so the rule below is met by the
+  maintainer's acceptance, not as written.
 - `lake.jpg`. Read from the Commons API on 2026-12-11 17:07 UTC: the
   author's own work (`{{own}}`, `{{self|cc-zero}}`), dated and uploaded by
   the author on 2011-11-30; no `Unsplash` template and no review category.

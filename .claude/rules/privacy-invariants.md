@@ -28,12 +28,16 @@ that weakens one needs an ADR and explicit user approval.
   recordings, not shown in general; ten other recordings with larger
   faces do not show it absent. It is not on purpose: a bare face is sent on purpose
   only under "show as is" and under 비활성 (below).
-  Under the 이모지 style (ADR-0015's amendment of 2026-12-11, approved
-  that day) a found face is covered by its emoji with nothing under it,
-  and a part of the face the emoji does not reach, lags behind or leaves
-  transparent stays visible; a face whose emoji cannot be drawn is
-  blurred over its region. A frame so
-  drawn is a covered frame, not the raw frame.
+  Under the 이모지 style (ADR-0015's amendments of 2026-12-11 and
+  2026-12-15, each approved that day) a found face is covered by its
+  emoji, or by the picture the user chose in its place, with nothing
+  under it, and a part of the face the emoji or picture does not reach,
+  lags behind or leaves transparent stays visible; a face whose emoji
+  or picture cannot be drawn, or whose picture is not held, is blurred
+  over its region. The user's own picture is not measured as the six
+  bundled ones were: one whose fully opaque centre is smaller than the
+  least of theirs makes the status line say so while it covers. A frame
+  so drawn is a covered frame, not the raw frame.
 - `NotCovering`: the user has chosen 비활성 (ADR-0004's amendment of
   2026-12-13, approved that day). No face is covered; the camera picture
   is sent with the background effect, if one is chosen. The status line
@@ -50,8 +54,9 @@ that weakens one needs an ADR and explicit user approval.
   Under the health-mask style the enlarged region of a briefly lost
   face is blurred, not filled; or the picture stands.
   Under the 이모지 style the enlarged region of a held or remembered
-  face carries the emoji, which follows its enlargement, with nothing
-  under it.
+  face carries the emoji or the user's picture, which follows its
+  enlargement, with nothing under it, or is blurred when no picture is
+  held.
 - `FaceNotFound`: no face is detected or held after the grace period and
   the person signal does not say nobody is there (`Unknown` today). The
   output follows the user's setting: strong blur of the whole frame
@@ -357,6 +362,13 @@ that weakens one needs an ADR and explicit user approval.
    attributes about them, such as `/dev/video*`, `/sys/class/video4linux`
    and `/sys/module/v4l2loopback` on Linux, which is what capture and the
    virtual camera are; maintainer, 2026-12-02.)
+   Also allowed (maintainer, 2026-12-15: "승인"; ADR-0030): reading the
+   one file the user picks in the system's open panel, when they pick
+   it (macOS and Windows), and writing and reading `own-cover.png` in
+   the configuration directory, written through a sibling file
+   `own-cover.png.<pid>.tmp` that exists only until it is renamed over
+   it (removed on failure, and a left-over one of a killed process
+   removed at the next write or start).
    One file outside the config dir is written by Garim itself, on Linux
    only: the autostart entry
    `<configuration home>/autostart/garim-camera-helper.desktop`, written
@@ -400,6 +412,31 @@ that weakens one needs an ADR and explicit user approval.
    directory's mode has no group or other bit at all, and its path holds
    no `..`; access control lists are not read. A log line gives counts
    only, never a name or a path.
+   One more place holds files that Garim causes to be written outside
+   the config dir, on macOS, while the background effect's multiclass
+   model is used: Garim's own cache directory, `<the user's cache
+   directory>/<Garim's bundle identifier>/coreml/` (maintainer,
+   2026-12-14: "응 승인", to the sentence then shown; the final wording
+   shown to them before the change that carries it merged: see ADR-0007's
+   amendment of 2026-12-14). Garim creates that directory and its parent
+   when they are missing, private to the user, and in it ONE entry whose
+   name is formed from the bundled model's hash, the settings and the
+   versions of the runtime, of the `ort` crate and of Garim. Into that
+   entry ONNX Runtime's CoreML provider writes the bundled model's
+   converted and compiled form (its graph and weights, about 32 MB): no
+   frame, crop, matte or landmark, and nothing of the user's. The entry is
+   kept and reused across runs. Before a build Garim removes everything
+   else directly under `coreml/` (an entry of another version, and any
+   file or link a user put there; a link is removed, never followed), and
+   it removes the one entry after each build that failed (at most two in
+   one call: it tries once more, and the second failure is final). It lists and removes nothing unless `coreml/` and its
+   parent are real directories, and it never names or removes anything
+   outside `coreml/`. Apple's runtime keeps a cache of its own for the
+   same compiled model, which Garim neither names nor removes (its place
+   and size in an installed Garim are measured on the test build and
+   recorded in the amendment). None of this is removed when Garim is
+   removed by dragging the app to the bin. A log line gives kinds, counts
+   and times only, never a name or a path.
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through,
    with covering on and with it off?

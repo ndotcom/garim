@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use crate::window::tray::TrayHandle;
 
+mod coreml_cache;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg_attr(
@@ -93,6 +94,7 @@ mod update_unpack;
 )]
 mod windows;
 
+pub(crate) use coreml_cache::{coreml_dir, entry_name, make_entry, remove_entry, sweep_siblings};
 pub use lock_watch::LockWatch;
 pub(crate) use update_bundle::{BundleRefusal, UpdateExpected};
 #[expect(
@@ -1188,11 +1190,14 @@ pub fn current_thread_class() -> ThreadClass {
     ThreadClass
 }
 
-/// Creates the update directory `dir` and its parent when missing, each
-/// for the user only (mode 0700 on Unix; plain directories elsewhere), and
-/// not recursively: the parent's parent must exist. Something already at
-/// either path is accepted here, whatever it is; [`check_private_dir`]
-/// judges it once a file is open in it (ADR-0029). Fails with the system's
+/// Creates the directory `dir` and its parent when missing, each for the
+/// user only (mode 0700 on Unix; plain directories elsewhere), and not
+/// recursively: the parent's parent must exist. Called for the update
+/// directory, and for the CoreML cache directory and its entry
+/// (`coreml_cache`). Something already at either path is accepted here,
+/// whatever it is; the caller judges it: [`check_private_dir`] once a file
+/// is open in the update directory (ADR-0029), `coreml_cache` before and
+/// after it makes its directories. Fails with the system's
 /// error when a directory cannot be made, and with `InvalidInput` when
 /// `dir` has no last name (`/`, or a path ending in `..`).
 #[cfg(unix)]

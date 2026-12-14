@@ -23,12 +23,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use garim_app::install::{SEGMENTER_SHA256, YUNET_SHA256};
-use garim_app::pipeline::{BackgroundState, Segment, SegmenterSource, segmenter_factory_or_none};
+use garim_app::install::{MULTICLASS_SHA256, SEGMENTER_SHA256, YUNET_SHA256};
+use garim_app::pipeline::{
+    AnySegmenter, BackgroundState, MulticlassSource, Segment, SegmenterChoice, SegmenterSource,
+    landscape_factory, multiclass_preparation, segmenter_factory_or_none,
+};
 use garim_core::{CoverStyle, PolicyOutput, Recovery, Stage, StageError};
 use garim_render::BackgroundEffect;
 use garim_vcam::fake::Sent;
-use garim_vision::{SEGMENT_INPUT_LEN, SEGMENT_LEN};
+use garim_vision::{
+    MulticlassSegmenter, Provider, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_MAX_INPUT_LEN,
+    SEGMENT_MAX_LEN, SegmenterKind,
+};
 use sha2::{Digest, Sha256};
 use support::*;
 
@@ -263,4 +269,125 @@ fn no_matte_until_cannot_run(harness: &mut Harness, background: BackgroundEffect
         }
     }
     panic!("the background never read cannot run");
+}
+
+fn multiclass_model() -> PathBuf {
+    repository_file("models/selfie_multiclass/selfie_multiclass_256x256.onnx")
+}
+
+/// The loop's one segmenter type says the kind of the model it holds, so
+/// the stage sizes its input and matte by it.
+#[test]
+fn an_any_segmenter_says_its_models_kind() {
+    let runtime = garim_vision::runtime::onnx_runtime(&library_path()).unwrap();
+    let landscape = std::fs::read(bundled_model()).unwrap();
+    let multiclass = std::fs::read(multiclass_model()).unwrap();
+    let mut segmenters = [
+        AnySegmenter::Landscape(garim_vision::Segmenter::new(runtime, &landscape).unwrap()),
+        AnySegmenter::Multiclass(
+            MulticlassSegmenter::new(runtime, &multiclass, Provider::Cpu).unwrap(),
+        ),
+    ];
+    let input = vec![0.0f32; SEGMENT_MAX_INPUT_LEN];
+    let retry = Err(StageError {
+        stage: Stage::Segment,
+        recovery: Recovery::Retry,
+    });
+    for (segmenter, kind) in segmenters
+        .iter_mut()
+        .zip([SegmenterKind::Landscape, SegmenterKind::Multiclass])
+    {
+        assert_eq!(segmenter.kind(), kind);
+        let mut out = vec![f32::NAN; SEGMENT_MAX_LEN];
+        assert_eq!(segmenter.segment(&input, &mut out), Ok(()), "{kind:?}");
+        assert!(
+            out[..kind.len()].iter().all(|p| (0.0..=1.0).contains(p)),
+            "{kind:?}"
+        );
+        assert!(
+            out[kind.len()..].iter().all(|p| p.is_nan()),
+            "{kind:?}: past its part"
+        );
+        let short = &input[..kind.input_len() - 1];
+        assert_eq!(segmenter.segment(short, &mut out), retry, "{kind:?} input");
+        let mut short = vec![f32::NAN; kind.len() - 1];
+        assert_eq!(
+            segmenter.segment(&input, &mut short),
+            retry,
+            "{kind:?} output"
+        );
+    }
+}
+
+/// A multiclass file that is present but not the bundled one: the run
+/// starts on the landscape model, which draws; the loop's preparation of
+/// the multiclass model is refused by the hash check (no retry) and the run
+/// falls back for the process; no frame is neutral and the stage never
+/// reads "cannot run". The hash check comes before Garim's cache directory
+/// is named, so this test touches no cache.
+#[test]
+fn a_damaged_multiclass_file_falls_back_to_the_landscape_model_with_no_neutral_frame() {
+    let damaged = TempFile::new(
+        "a_damaged_multiclass_file_falls_back",
+        b"not the bundled multiclass model",
+    );
+    let choice = Arc::new(SegmenterChoice::new(SegmenterKind::Multiclass));
+    let out_of_range = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&out_of_range);
+    // The preparation's runs would reach this probe; it never makes one.
+    let prepared = Probe::new(None);
+    let multiclass = MulticlassSource {
+        model: damaged.0.clone(),
+        model_sha256: MULTICLASS_SHA256,
+    };
+    let mut harness = Setup {
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        shared_choice: Some(Arc::clone(&choice)),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start_with_segmenter_and_preparation(
+        move |probe| {
+            let mut make = landscape_factory(Some(source(bundled_model(), SEGMENTER_SHA256)));
+            move || {
+                make()
+                    .map(|inner| ProbedSegmenter::new(inner, Arc::clone(&probe), Arc::clone(&seen)))
+            }
+        },
+        multiclass_preparation(
+            Some(&source(bundled_model(), SEGMENTER_SHA256)),
+            Some(multiclass),
+        )
+        .map(|mut prepare| {
+            let (probe, seen) = (Arc::clone(&prepared), Arc::clone(&out_of_range));
+            move || {
+                prepare()
+                    .map(|inner| ProbedSegmenter::new(inner, Arc::clone(&probe), Arc::clone(&seen)))
+            }
+        }),
+    );
+    assert!(is_neutral(&harness.next()));
+    let mut covered = 0;
+    for n in 1..=60 {
+        harness.deliver(n, u64::from(n) * 100);
+        harness.detector.release();
+        let sent = harness.next_composed();
+        assert!(!is_neutral(&sent), "{n}");
+        assert_eq!(sent.policy, PolicyOutput::Covered, "{n}");
+        let status = harness.status_now();
+        assert_ne!(status.background, BackgroundState::CannotRun, "{n}");
+        if status.matte_available && face_covered(&sent) {
+            covered += 1;
+        }
+        if covered >= 3 && choice.kind() == SegmenterKind::Landscape {
+            break;
+        }
+    }
+    assert!(covered >= 3, "the landscape model never drew");
+    assert_eq!(choice.kind(), SegmenterKind::Landscape);
+    assert_eq!(
+        harness.segmenter.builds(),
+        1,
+        "one landscape build; the refused one was the preparation's"
+    );
+    assert!(!out_of_range.load(Ordering::SeqCst), "a value out of range");
 }

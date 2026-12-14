@@ -166,6 +166,25 @@ fn golden_emoji_turned_minus_35_degrees() {
     );
 }
 
+/// The user's own picture (`own_picture()`: two colours, a transparent
+/// corner) in place of an emoji, the eyes turned as in `golden_emoji`'s
+/// neighbour with a roll.
+#[test]
+fn golden_own_picture() {
+    let camera = pattern(size(160, 90));
+    let plan = fake_plan(
+        frame(&camera).stamp(),
+        PolicyOutput::Covered,
+        &faces(Some((25, -9))),
+    );
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    let artwork = artwork_with_own(Some(own_picture()));
+    let mut cover = cover_with(camera.size(), own_choice(), artwork);
+    garim_core::test_support::run_cover(&mut cover, frame(&camera), &plan, out.frame_mut())
+        .unwrap();
+    assert_golden("covered_own_picture", &out);
+}
+
 /// Held faces have no landmarks: upright.
 #[test]
 fn golden_holding_emoji() {

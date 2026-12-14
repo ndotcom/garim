@@ -18441,6 +18441,7 @@ fn record_a_loop_start(backgrounds: &Backgrounds, size: FrameSize) {
     let covers = garim_render::CoverArtwork {
         mask: Arc::clone(&grey),
         emoji: std::array::from_fn(|_| Arc::clone(&grey)),
+        own: None,
         whole_frame: None,
     };
     let artwork = crate::artwork::BundledArtwork {

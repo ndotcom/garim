@@ -319,6 +319,9 @@ fn variant_counts() -> [(usize, usize); 13] {
         | EmojiChoice::Cat
         | EmojiChoice::Dog
         | EmojiChoice::Panda => 6,
+        // `ALL_EMOJI` lists the six bundled choices; `Own` is written by
+        // name and not read back.
+        EmojiChoice::Own(_) => 6,
     };
     let face_lost = |it: FaceLost| match it {
         FaceLost::Blur | FaceLost::Cover | FaceLost::Freeze | FaceLost::AsIs => 4,

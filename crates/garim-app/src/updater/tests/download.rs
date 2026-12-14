@@ -806,6 +806,15 @@ fn the_scan_sees_a_caller() {
     let writable =
         "fn ij() {\n    NSFileManager::defaultManager().isWritableFileAtPath(&path);\n}\n";
     let elsewhere = format!("pub(crate) trait Other {{\n{open}\n}}\n");
+    // The CoreML cache shares the update's private-directory maker and tree
+    // remover, and nothing else; its own sweep is not the update's.
+    let shared = "fn ja() {\n    super::make_private_dir(coreml)?;\n    \
+                  Ok(meta) if meta.is_dir() => super::update_dir::remove_tree(path),\n    \
+                  let at = update_swap::AtPath::Unknown;\n    \
+                  super::make_private_dir(&dir)?; let w = Wanted::new();\n}\n";
+    let own_sweep = "fn jb() {\n    let swept = crate::platform::sweep_siblings(coreml, &name);\n    \
+                     let swept = crate::platform::sweep(&dir, rule);\n}\n";
+    let sweep_used = "use crate::platform::sweep;\n";
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
         ("settings.rs", call.to_owned()),
@@ -880,6 +889,9 @@ fn the_scan_sees_a_caller() {
         ("platform/mod.rs", call.to_owned()),
         ("updater/tests/wire.rs", call.to_owned()),
         ("window/app/tests.rs", call.to_owned()),
+        ("platform/coreml_cache.rs", shared.to_owned()),
+        ("pipeline/segment.rs", own_sweep.to_owned()),
+        ("pipeline/segment.rs", sweep_used.to_owned()),
     ]
     .into_iter()
     .map(|(name, text)| (name.to_owned(), text))
@@ -938,6 +950,11 @@ fn the_scan_sees_a_caller() {
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
             format!("updater/other.rs: {}", open.trim()),
+            "platform/coreml_cache.rs: let at = update_swap::AtPath::Unknown;".to_owned(),
+            "platform/coreml_cache.rs: super::make_private_dir(&dir)?; let w = Wanted::new();"
+                .to_owned(),
+            "pipeline/segment.rs: let swept = crate::platform::sweep(&dir, rule);".to_owned(),
+            "pipeline/segment.rs: use crate::platform::sweep;".to_owned(),
         ]
     );
 }
@@ -968,7 +985,11 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
 /// declarations are allowed: the line `mod download;`, the re-export of
 /// the signed name's rule as `is_update_file_name`, and the blocks of
-/// `trait GetBody` and `struct Opened` to their closing `}`.
+/// `trait GetBody` and `struct Opened` to their closing `}`. In
+/// `platform/coreml_cache.rs` a line's calls of `super::make_private_dir(`
+/// and `super::update_dir::remove_tree(` are allowed and nothing else of
+/// that file is: these two are the private-directory maker and the tree
+/// remover the CoreML cache shares with the update directory.
 fn callers(files: &[(String, String)]) -> Vec<String> {
     const OWN: [&str; 9] = [
         "updater/download.rs",
@@ -991,9 +1012,17 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
         }
         let seam = name == "updater/mod.rs";
         let updater = name.starts_with("updater/");
+        let shared = name == "platform/coreml_cache.rs";
+        let only_shared = |line: &String| {
+            let rest = line
+                .replace("super::make_private_dir(", "")
+                .replace("super::update_dir::remove_tree(", "");
+            shared && calling_lines(&rest, false, false).is_empty()
+        };
         found.extend(
             calling_lines(&text.replace("\r\n", "\n"), seam, updater)
                 .into_iter()
+                .filter(|line| !only_shared(line))
                 .map(|line| format!("{name}: {line}")),
         );
     }
@@ -1010,13 +1039,16 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 /// those files cannot be skipped whole. A line that also names another of
 /// the names without defining it is still a call.
 fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
-    // `::sweep` and not `sweep(`: the check's helper `may_sweep(` is not a
-    // caller, and a path to the sweep names it after `::`.
+    // `::sweep(` and `::sweep;`, not `sweep(`: the check's helper
+    // `may_sweep(` is not a caller, and a path to the update's sweep names
+    // it after `::`, called or imported. The CoreML cache's own
+    // `sweep_siblings` is another function, pinned by its tests to remove
+    // only entries under `coreml/`, and is not matched.
     // `AtPath` is matched only after `::`, a space, `{`, `(` or `<`, or
     // before `::`, never alone: the system's `isWritableFileAtPath` holds
     // it. The crate's own `install` module (ADR-0019) is why the sequence
     // is matched as `updater::install`, not `install::`.
-    const NAMES: [&str; 54] = [
+    const NAMES: [&str; 55] = [
         "download::",
         "GetBody",
         "Opened",
@@ -1035,7 +1067,8 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "readers_taken",
         "update_dir(",
         "update_dir::",
-        "::sweep",
+        "::sweep(",
+        "::sweep;",
         "is_update_file_name",
         "unpack_update",
         "RunTool",

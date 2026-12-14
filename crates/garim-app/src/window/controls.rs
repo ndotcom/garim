@@ -251,7 +251,7 @@ pub(crate) struct EmojiPictures {
 impl EmojiPictures {
     /// The bundled pictures, not yet decoded.
     pub(crate) fn new() -> EmojiPictures {
-        EmojiPictures::from_sources(EMOJI.map(crate::artwork::emoji_png))
+        EmojiPictures::from_sources(crate::artwork::bundled_emoji_pngs())
     }
 
     fn from_sources(sources: [&'static [u8]; 6]) -> EmojiPictures {
