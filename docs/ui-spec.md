@@ -1256,9 +1256,11 @@ A row opens on the first press (a held Enter does not open repeatedly).
    응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든
    환영해요."; then three address rows, each a name at the left and the
    address in full at the right: GitHub (`github.com/ndotcom`), 홈페이지
-   (`netwalk.me`) and 이메일 (the e-mail address). (libadwaita and KDE
-   show such an address only in a tooltip; Garim keeps it in full: it
-   can be read and typed elsewhere on Linux, where nothing opens.)
+   (`netwalk.me`) and 이메일 (the e-mail address). (libadwaita labels a link row by a name and shows the address only in
+   a tooltip; KDE shows an application's own homepage and bug address in
+   full, and for people uses named buttons with the address in a tooltip.
+   Garim keeps the address in full: it can be read and typed elsewhere
+   on Linux, where nothing opens.)
 3. **버전.** The 버전 row with the update check of ADR-0026 (below); with
    no update key compiled in, the plain row with the version.
 
@@ -1292,23 +1294,36 @@ being left only when the focus was inside it; in this toolkit a click
 focuses nothing, so that condition is "opened by keyboard"; the ring
 follows the last input, as the picker's rule already says.)
 
-**A screen of text taller than its view** (the story; 만든이 on Linux,
-where its rows are plain text) has nothing Tab can reach in its body, so
-the scroll area is itself one Tab stop after the bar's buttons, named by
+**A screen of text taller than its view** has nothing Tab can reach in
+its body, so, when its content is taller than its view (the story always
+is; 만든이 on Linux, where its rows are plain text, only in a longer text
+or a smaller window than the minimum), the scroll area is itself one Tab
+stop after the bar's buttons, named by
 the screen's title, with a focus ring at its edge. While it has the
 focus: Down and Up scroll by a line of the body text; Page Down, Page Up,
 Space and Shift+Space by a view less one line; Home and End to the ends;
-no arrow moves the focus off it. (ACT rule 0ssw9k and axe-core's
+Left and Right do nothing, and no arrow moves the focus off it. A click
+on the text neither gives nor takes its focus; the wheel scrolls as
+before. (ACT rule 0ssw9k and axe-core's
 `scrollable-region-focusable`; Chrome 132 makes a scroller without
 focusable children focusable.) The 버전 screen needs none: at the
-window's minimum size its whole block is in view with the button.
+window's minimum size its whole block is in view with the button; when
+the button takes the keyboard focus its block is brought into view with
+it (which does something only in a window smaller than the minimum), and
+nothing scrolls when a result arrives.
 
 **After a screen is opened by pointer**, for 500 ms a pointer press on
 the screen's body does nothing: the second click of a double click on a
-row would otherwise press what lies under it on the new screen (지금 확인:
-a network check nobody asked for; an address row). Keys and accessibility
-actions are not held back; a screen opened by keyboard has no such wait;
-the bar's Back is never held back. (Chromium's views ignore input on a
+row would otherwise press what lies under it on the new screen: an
+address row on 만든이 (the case that occurs at the window's real sizes),
+and 지금 확인 on 버전 (a network check nobody asked for) in a window
+smaller than the minimum (at every size the window can have, that click
+lands on no control of the 버전 screen). What is dropped: a click whose
+press came inside the 500 ms, whenever it is released, and a key or
+accessibility action that falls in the very pass of such a release. Keys
+and accessibility actions are otherwise not held back; a screen opened by
+keyboard has no such wait; the bar's Back is never held back; the guard
+is forgotten at every screen change and when the window is hidden. (Chromium's views ignore input on a
 view for the system's double-click interval after it is shown; the same
 fixed value as the camera select's guard in 7.)
 
