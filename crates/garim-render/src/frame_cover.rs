@@ -49,6 +49,13 @@ pub(crate) const FATAL: StageError = StageError {
     recovery: Recovery::Fatal,
 };
 
+/// The whole-frame solid cover: pure black, opaque (BGRA). Fixed, whatever
+/// the mask's colour (ADR-0004, amendment of 2026-12-14). It fills the
+/// frame for `WholeFrameFill::Solid`, for `WholeFrameFill::Image` when the
+/// cover holds no picture, and for the freeze when no kept frame may be
+/// sent. It is not the neutral frame (mid-grey, `garim_core`).
+const WHOLE_FRAME_SOLID: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+
 /// The columns `x0..x1` and rows `y0..y1` of a rectangle inside the frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Span {
@@ -107,8 +114,8 @@ impl Span {
 /// draws the artwork's [`crate::FittedPicture`], copied row by row with
 /// alpha 0xFF, so every pixel is the picture's and none the camera's. With
 /// no picture, or one fitted to another size than the cover's (dropped
-/// when the cover is built), it draws the solid cover colour, which holds
-/// no camera pixel either. [`WholeFrameFill::Solid`] ignores the picture.
+/// when the cover is built), it draws the whole-frame solid cover, black,
+/// which holds no camera pixel either. [`WholeFrameFill::Solid`] ignores the picture.
 ///
 /// `FaceLostSetting::Freeze` (마지막 화면에서 멈추기): with
 /// [`RenderSettings::keep_covered`], the cover keeps a copy of the last
@@ -117,7 +124,8 @@ impl Span {
 /// or `NoPerson` frame, and never after an `Err`. Under the freeze it sends
 /// that copy while it is of the frame's capture generation and at most
 /// [`FREEZE_BOUND`](garim_core::FREEZE_BOUND) older by capture time;
-/// otherwise it draws the solid cover colour over every pixel and calls
+/// otherwise it draws the whole-frame solid cover, black, over every pixel
+/// and calls
 /// [`CoverInput::drew_solid_instead`]. Either way no pixel of the current
 /// camera frame is read. A new capture generation drops the copy. The copy
 /// can hold a face, or part of one, that its frame did not cover.
@@ -577,8 +585,9 @@ impl FrameCover {
     }
 
     /// The picture when `choice` is `Image` and the cover holds one (always
-    /// of the cover's size, `new` drops any other), else the solid colour.
-    /// Neither holds a camera pixel.
+    /// of the cover's size, `new` drops any other), else the solid black
+    /// ([`WHOLE_FRAME_SOLID`], not the mask colour). Neither holds a camera
+    /// pixel.
     fn draw_whole_frame(
         &self,
         choice: WholeFrameFill,
@@ -590,14 +599,15 @@ impl FrameCover {
             }
             (WholeFrameFill::Image | WholeFrameFill::Solid, _) => {
                 let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
-                fill(out, span, self.settings.colour.pixel())
+                fill(out, span, WHOLE_FRAME_SOLID)
             }
         }
     }
 
     /// The kept frame when it may be sent for this frame, else the solid
-    /// fill over every pixel, reported to `compose`. Reads no pixel of the
-    /// camera frame, only its generation and time.
+    /// black ([`WHOLE_FRAME_SOLID`]) over every pixel, reported to
+    /// `compose`. Reads no pixel of the camera frame, only its generation
+    /// and time.
     fn draw_freeze(
         &self,
         input: &CoverInput<'_>,
@@ -609,7 +619,7 @@ impl FrameCover {
             Some(pixels) => copy_rows(pixels, self.row_bytes, out),
             None => {
                 let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
-                fill(out, span, self.settings.colour.pixel())?;
+                fill(out, span, WHOLE_FRAME_SOLID)?;
                 input.drew_solid_instead();
                 Ok(())
             }
@@ -779,7 +789,7 @@ impl Cover for FrameCover {
 }
 
 /// What the background effect of `settings` draws behind the person (the
-/// picture, or the solid cover colour when the cover has none); `None`
+/// picture, or the mask colour when the cover has none); `None`
 /// under 그대로.
 fn backdrop(settings: RenderSettings, artwork: &CoverArtwork) -> Option<Backdrop<'_>> {
     match settings.background {
