@@ -1,9 +1,14 @@
-# The About screen (docs/ui-spec.md section 7.1). One message per
-# identifier in `window::about_view::ABOUT_IDS`. English is the source and
-# the fallback language.
+# The three information screens Settings opens (The story behind Garim,
+# Made by, Version) and Settings' licence row. One message per identifier
+# in `window::info_view::ABOUT_IDS`. English is the source and the
+# fallback language.
 
-# draft (A4-6): not yet confirmed by the maintainer
-about-title = About Garim
+# The maintainer's story, README.md's text under its heading, one message
+# per paragraph; keep its typographic dash and apostrophe.
+about-readme-1 = I recently went on a blind date with someone special—someone I really hope things work out with. Not long ago, she mentioned that wearing a mask through seven hours of video classes every day was really taking a toll on her skin.
+about-readme-2 = I kept wondering what I could do to help. Since writing code is pretty much the only thing I’m good at, I decided to build this myself. I figured it might make things a little easier if it looked like you were wearing a mask on screen without actually having to put one on.
+about-readme-3 = Knowing there are probably others dealing with the same problem, I decided to make it free for everyone. Instead of paying a fee, if this tool helps you out even a little, please take a moment to wish us luck. Enjoy!
+
 # draft (A4-6): not yet confirmed by the maintainer
 about-story = Why Garim was made
 
@@ -15,9 +20,18 @@ about-story-3 = Others must have the same trouble, so it is free for anyone. I h
 
 # draft (A4-6): not yet confirmed by the maintainer
 about-author = Made by
-about-author-name = Sunghoon Yoon
+# draft (U4a): not yet confirmed by the maintainer
+about-name-label = Name
+# The maintainer's name in the one form they gave, the same in every
+# language.
+about-author-name = 윤성훈(Sunghoon Yoon)
+# draft (U4a): not yet confirmed by the maintainer
+about-nickname-label = Nickname
+about-nickname = N.com
 # draft (A4-6): not yet confirmed by the maintainer
 about-author-line = I build websites and applications and do consulting. Development enquiries are always welcome.
+# A name, the same in every language.
+about-github = GitHub
 # draft (A4-6): not yet confirmed by the maintainer
 about-homepage = Homepage
 # draft (A4-6): not yet confirmed by the maintainer

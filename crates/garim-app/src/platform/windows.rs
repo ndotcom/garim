@@ -918,6 +918,7 @@ mod tests {
         let addresses = [
             Address::Homepage,
             Address::Email,
+            Address::Github,
             Address::Releases,
             Address::CameraSettings,
             Address::CameraExtensionSettings,

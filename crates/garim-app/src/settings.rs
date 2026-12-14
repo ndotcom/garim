@@ -253,8 +253,8 @@ pub enum FaceLost {
 }
 
 /// The two choices of 자동 업데이트 (ADR-0029): whether Garim asks about a
-/// newer version by itself, about once a day. A press of the button in
-/// About asks under either.
+/// newer version by itself, about once a day. A press of the button on
+/// 버전 asks under either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AutoUpdate {
     /// 켜기, the default.

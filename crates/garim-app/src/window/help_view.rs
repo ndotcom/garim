@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The body of the Help screen (도움말): one page of headed sections
 //! (`docs/ui-spec.md` section 2, item 5), drawn in the window under a top
-//! bar with a back button, as Settings and About are.
+//! bar with a back button, as Settings and its information screens are.
 //!
 //! Invariants:
 //! - Help opens no address, starts nothing and returns nothing: it is
-//!   fixed text. Its headings and paragraphs are drawn with About's own
-//!   helpers, so the two screens read alike.
+//!   fixed text. Its headings and paragraphs are drawn with the information
+//!   screens' own helpers ([`super::info_view`]), so the screens read alike.
 //! - While a bare face is sent or may be held by a reader, the state
-//!   table's warning for it stands above the page, as on Settings and
-//!   About ([`super::settings_view::warning_strip`]).
+//!   table's warning for it stands above the page, as on Settings and its
+//!   information screens ([`super::settings_view::warning_strip`]).
 //! - The page is one keyboard stop: a focusable group node named by the
 //!   screen's title that contains every heading and paragraph, built as
 //!   [`super::group`] builds a radio group. While it has the keyboard focus
@@ -25,8 +25,8 @@ use egui::{Event, Id, Key, Rect, Sense, Ui, UiBuilder, vec2};
 
 use crate::i18n::Strings;
 use crate::theme::tokens::{self, radius};
-use crate::window::about_view::{ROW, header, padded, text};
 use crate::window::group::{focus_ring, keyboard_mark, pointer_acted_in};
+use crate::window::info_view::{ROW, header, padded, text};
 use crate::window::settings_view::warning_strip;
 
 /// One line step, in points: Chromium's `kPixelsPerLineStep`
@@ -169,10 +169,10 @@ pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
     }
 }
 
-/// The sections of [`SECTIONS`], top to bottom: each heading as About's
-/// section headers, each paragraph as About's paragraphs.
+/// The sections of [`SECTIONS`], top to bottom: each heading as the
+/// information screens' headers, each paragraph as their paragraphs.
 fn page(ui: &mut Ui, strings: &Strings) {
-    // The rows carry their own padding, as on About.
+    // The rows carry their own padding, as on the information screens.
     ui.spacing_mut().item_spacing.y = 0.0;
     for section in &SECTIONS {
         header(ui, &strings.label(section.heading));

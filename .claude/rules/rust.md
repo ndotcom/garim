@@ -56,8 +56,10 @@ paths:
   binary (the camera-privacy settings page, the System Settings pane of
   the camera extension's switch, the homepage, `mailto:` the e-mail
   address, the GitHub releases page
-  `https://github.com/ndotcom/garim/releases/latest`; the second and the
-  last added on the maintainer's word of 2026-12-08, "응", ADR-0007) and
+  `https://github.com/ndotcom/garim/releases/latest`, the maker's GitHub
+  address `https://github.com/ndotcom`; the second and the releases page
+  added on the maintainer's word of 2026-12-08, "응", the maker's GitHub
+  address on their word of 2026-12-14, "열리게"; ADR-0007) and
   never one built from input or read from a file (issue #220); and the
   same module may tell the user that the window cannot be opened: one
   `MessageBoxW` call through `windows-sys`, on the main thread, once,

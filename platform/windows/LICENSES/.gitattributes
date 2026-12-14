@@ -1,0 +1,4 @@
+# The licence texts here are their upstream's bytes, with a SHA-256 in
+# platform/windows/scripts/package.ps1 that the installer script tests check;
+# keep them on every OS.
+* -text
