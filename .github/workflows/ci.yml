@@ -845,7 +845,8 @@ jobs:
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
           --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml --i18n i18n
       # Loads ONNX Runtime and the models from the bundle's own places and
-      # builds the detector, the landmarker and the background model; no
+      # builds the detector, the landmarker and the two background models
+      # (the multiclass one on the CPU, as a shape check); no
       # camera, no window, no lock. The telemetry switches are in the
       # workflow's env (and main sets them itself). The self-check logs to
       # stderr, hence 2>&1 before tee.
@@ -854,7 +855,7 @@ jobs:
         run: |
           set -euo pipefail
           platform/macos/build/HostBundle/Garim.app/Contents/MacOS/Garim --self-check 2>&1 | tee "$RUNNER_TEMP/self-check.log"
-          for line in 'self-check: runtime loaded and detector ready' 'self-check: landmarker ready' 'self-check: background model ready'; do
+          for line in 'self-check: runtime loaded and detector ready' 'self-check: landmarker ready' 'self-check: background model ready' 'self-check: multiclass background model ready'; do
             if ! grep -qF "$line" "$RUNNER_TEMP/self-check.log"; then
               echo "::error::the bundle's self-check did not print '$line'"
               exit 1
