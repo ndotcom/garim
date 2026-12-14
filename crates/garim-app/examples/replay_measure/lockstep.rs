@@ -681,6 +681,9 @@ mod runs {
             signals,
             guard: setup.guard,
             matte: None,
+            choice: Arc::new(garim_app::pipeline::SegmenterChoice::new(
+                garim_vision::SegmenterKind::Landscape,
+            )),
         };
         let options = lockstep_options(setup.words);
         let Ok(measured) = replay_with(&options, replay, None) else {
