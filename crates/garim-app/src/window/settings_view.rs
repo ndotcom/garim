@@ -288,6 +288,47 @@ pub(crate) fn language_group_shown(ctx: &Context) -> bool {
         .unwrap_or(false)
 }
 
+/// Asks the list, when it is next drawn, to scroll to its end, focusing
+/// nothing.
+pub(crate) fn reveal_end(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(end_wanted(), true));
+}
+
+/// Whether the list's end, when it was last drawn after [`reveal_end`],
+/// already lay in view. Reading it clears it.
+pub(crate) fn end_shown(ctx: &Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp::<bool>(end_revealed()))
+        .unwrap_or(false)
+}
+
+/// Where [`reveal_end`]'s ask waits for the list's next draw.
+fn end_wanted() -> Id {
+    Id::unique("garim-settings-end")
+}
+
+/// Where the asked draw leaves [`end_shown`]'s answer.
+fn end_revealed() -> Id {
+    end_wanted().with("revealed")
+}
+
+/// At the list's end: when [`reveal_end`] asked, records whether the end
+/// is in view and brings it there by the least scroll.
+fn reveal_end_if_asked(ui: &Ui) {
+    let asked = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(end_wanted()))
+        .unwrap_or(false);
+    if !asked {
+        return;
+    }
+    let end = ui.cursor().min;
+    let shown = ui.clip_rect().bottom() >= end.y - 0.5;
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(end_revealed(), shown));
+    let last = Rect::from_min_max(pos2(end.x, end.y - 1.0), pos2(end.x + 1.0, end.y));
+    group::bring_into_view(ui, last);
+}
+
 /// Where [`reveal_language_group`]'s ask waits for the group's next draw.
 fn reveal_wanted() -> Id {
     language_select().with("reveal")
@@ -470,6 +511,7 @@ fn list(
         }
     }
     licence_rows(ui, strings);
+    reveal_end_if_asked(ui);
     out
 }
 

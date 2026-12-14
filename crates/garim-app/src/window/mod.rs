@@ -30,9 +30,6 @@ pub(crate) mod group;
 pub(crate) mod help_view;
 pub(crate) mod icons;
 pub(crate) mod info_view;
-// `help_view` and `theme::fonts` still import the shared pieces by this
-// name.
-pub(crate) use info_view as about_view;
 pub mod main_view;
 pub mod pass;
 pub(crate) mod picker_view;

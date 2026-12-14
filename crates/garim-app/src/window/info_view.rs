@@ -3,7 +3,9 @@
 //! drawn in the same window under a top bar with a back button
 //! (`docs/ui-spec.md` section 7.1): 가림을 만든 이유 ([`story`]), 만든이
 //! ([`maker`]) and 버전 ([`version`]); and the pieces they, Settings'
-//! licence row and Help share.
+//! licence row and Help share. The names `AboutAction`, `ABOUT_IDS`, the
+//! `garim-about-*` widget ids and the `about-*` messages keep the word of
+//! the file their texts live in, `about.ftl`.
 //!
 //! Invariants:
 //! - While a bare face is sent or may be held by a reader, the state
@@ -26,12 +28,25 @@
 //!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
 //!   view never asks for a check itself, and reports no press while a
 //!   check runs. Its sentence says who asks ([`UpdateNote`]), as plain
-//!   text: no icon, badge or warning colour.
+//!   text: no icon, badge or warning colour. When the keyboard gives the
+//!   button the focus, the block from the button to its last line is
+//!   brought into view, and again each time a new result line appears
+//!   while the button has the focus (once per result, so the wheel is not
+//!   fought).
+//! - A screen whose scroll area holds no Tab stop and whose text is taller
+//!   than its view (가림을 만든 이유; 만든이 on Linux) makes the area one
+//!   Tab stop after the bar's buttons: a scroll-view node named by the
+//!   screen's title, its ring drawn while it has the focus. While it has
+//!   the focus the arrows, Page Up and Down, Space and Shift+Space, Home
+//!   and End scroll it; no arrow moves the focus off it (the web's rule
+//!   for a scrollable region with nothing focusable inside: ACT rule
+//!   0ssw9k, axe-core's `scrollable-region-focusable`, and Chrome 132's
+//!   focusable scrollers, which become focusable only then).
 
 use egui::accesskit::{Live, Role};
 use egui::{
-    Align, Color32, CornerRadius, Id, Layout, Margin, Response, Sense, TextWrapMode, Ui,
-    WidgetInfo, pos2, vec2,
+    Align, Color32, CornerRadius, Event, Id, Key, Layout, Margin, Rect, Response, Sense,
+    TextWrapMode, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::i18n::Strings;
@@ -194,12 +209,23 @@ pub(crate) const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 
 /// `warning`, when given, as a strip at the top that stays put, then
 /// `body` in a scroll area of its own named by `salt`; what `body`
-/// returned.
-fn screen<R>(ui: &mut Ui, salt: &str, warning: Option<&str>, body: impl FnOnce(&mut Ui) -> R) -> R {
+/// returned. With `region` (the screen's title, given only where the body
+/// holds no Tab stop), the area becomes a Tab stop of its own while its
+/// content is taller than its view ([`region_stop`]).
+fn screen<R>(
+    ui: &mut Ui,
+    (salt, region): (&str, Option<&str>),
+    warning: Option<&str>,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
-    egui::ScrollArea::vertical()
+    let id = region_id(salt);
+    // Read before the area, from the focus of the last pass, so the scroll
+    // they ask lands in this very pass.
+    let keys = region.and_then(|_| region_keys(ui, id));
+    let output = egui::ScrollArea::vertical()
         .id_salt(salt)
         .auto_shrink([false; 2])
         // `scroll_to_*` only (the wheel is unchanged), as on Settings: an
@@ -208,11 +234,133 @@ fn screen<R>(ui: &mut Ui, salt: &str, warning: Option<&str>, body: impl FnOnce(&
         // the window, its focus ring unseen, for one more pass.
         .animated(false)
         .show(ui, |ui| {
+            if let Some(keys) = keys {
+                let delta = keys.delta(ui.clip_rect().height());
+                ui.scroll_with_delta(vec2(0.0, delta));
+            }
             // The rows carry their own padding, as the CSS's do.
             ui.spacing_mut().item_spacing.y = 0.0;
             body(ui)
-        })
-        .inner
+        });
+    if let Some(title) = region {
+        region_stop(ui, id, title, output.inner_rect, output.content_size);
+    }
+    output.inner
+}
+
+/// The widget id of the scrolling region of the screen whose area is named
+/// by `salt`.
+fn region_id(salt: &str) -> Id {
+    Id::unique(("garim-info-region", salt))
+}
+
+/// The scroll area's salt of 가림을 만든 이유 and of 만든이.
+const STORY_SALT: &str = "garim-info-story";
+const MAKER_SALT: &str = "garim-info-maker";
+
+/// A scroll to an end: more than any screen can be tall, finite so that no
+/// infinity reaches egui's arithmetic.
+const TO_AN_END: f32 = 1.0e6;
+
+/// The ring's distance inside the region's edge, as the rows' ring.
+const REGION_RING_INSET: f32 = RING_INSET;
+
+/// The scrolling asked by the keys of one pass, counted per kind.
+#[derive(Clone, Copy, Default)]
+struct RegionKeys {
+    /// Line steps; positive towards the top.
+    lines: f32,
+    /// Page steps; positive towards the top.
+    pages: f32,
+    /// Home (positive) or End (negative), the last one pressed.
+    end: f32,
+}
+
+impl RegionKeys {
+    /// The delta for egui's `scroll_with_delta` (positive moves the content
+    /// down, towards its top) when `visible` points show: a line is a line
+    /// of the body text, a page the view less one line.
+    fn delta(self, visible: f32) -> f32 {
+        let line = tokens::T5_REGULAR.line_height;
+        let page = (visible - line).max(line);
+        self.lines * line + self.pages * page + self.end * TO_AN_END
+    }
+}
+
+/// The region's keys of this pass (repeats included, so a held key keeps
+/// scrolling), taken from the input while the region `id` has the focus:
+/// Up and Down, Page Up and Page Down, Space and Shift+Space, Home and End.
+/// Left and Right are taken and do nothing; for any arrow egui's own move
+/// of the focus is cancelled, as `group::step` cancels it, so no arrow
+/// moves the focus off the region. `None` without the focus, under a modal
+/// layer, or when no such key was pressed.
+fn region_keys(ui: &Ui, id: Id) -> Option<RegionKeys> {
+    let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+    let layer = ui.layer_id();
+    if !focused || !ui.ctx().memory(|memory| memory.allows_interaction(layer)) {
+        return None;
+    }
+    let mut keys = RegionKeys::default();
+    let (mut taken, mut arrow) = (false, false);
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            let shifted = modifiers.shift_only();
+            if !modifiers.is_none() && !(shifted && *key == Key::Space) {
+                return true;
+            }
+            match key {
+                Key::ArrowUp => keys.lines += 1.0,
+                Key::ArrowDown => keys.lines -= 1.0,
+                Key::ArrowLeft | Key::ArrowRight => {}
+                Key::PageUp => keys.pages += 1.0,
+                Key::PageDown => keys.pages -= 1.0,
+                Key::Space if shifted => keys.pages += 1.0,
+                Key::Space => keys.pages -= 1.0,
+                Key::Home => keys.end = 1.0,
+                Key::End => keys.end = -1.0,
+                _ => return true,
+            }
+            taken = true;
+            arrow |= matches!(
+                key,
+                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+            );
+            false
+        });
+    });
+    if arrow {
+        ui.ctx()
+            .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    taken.then_some(keys)
+}
+
+/// The region's Tab stop over `area`, made after the scroll area so that
+/// whether its `content` is taller than the view is known in the same
+/// pass, and so it comes after the bar's buttons: focusable, taking no
+/// pointer press (the wheel stays the area's), its node a scroll view
+/// named `title`, its ring drawn inside its edge while it has the focus
+/// (it gets the focus only by Tab). None while the content fits.
+fn region_stop(ui: &mut Ui, id: Id, title: &str, area: Rect, content: Vec2) {
+    if content.y <= area.height() + 0.5 {
+        return;
+    }
+    let response = ui.interact(area, id, Sense::focusable_noninteractive());
+    response.widget_info(|| WidgetInfo::labeled(Role::ScrollView, true, title));
+    if response.has_focus() {
+        let palette = tokens::palette(ui.ctx().theme());
+        let ring = area.shrink(REGION_RING_INSET);
+        focus_ring(ui.painter(), ring, radius::R2, palette);
+    }
 }
 
 /// One paragraph of a story, `t5-regular`, padded as a row.
@@ -224,10 +372,12 @@ fn paragraph(ui: &mut Ui, strings: &Strings, id: &str) {
 
 /// Draws 가림을 만든 이유 into `ui`: `warning`, when given, as a strip at
 /// the top that stays put, then the README's three paragraphs and, under
-/// the heading 가림을 만든 이야기, the maker's note in its three. Asks for
-/// nothing. Never fails.
+/// the heading 가림을 만든 이야기, the maker's note in its three; a region
+/// Tab stop while the text is taller than its view. Asks for nothing.
+/// Never fails.
 pub(crate) fn story(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
-    screen(ui, "garim-info-story", warning, |ui| {
+    let title = strings.label(settings_view::STORY_ID);
+    screen(ui, (STORY_SALT, Some(title.as_str())), warning, |ui| {
         for id in README_IDS {
             paragraph(ui, strings, id);
         }
@@ -250,7 +400,10 @@ pub(crate) fn maker(
     system: System,
     warning: Option<&str>,
 ) -> Option<AboutAction> {
-    screen(ui, "garim-info-maker", warning, |ui| {
+    // On Linux the addresses are text: nothing inside takes the focus.
+    let title = strings.label(AUTHOR_ID);
+    let region = (system == System::Linux).then_some(title.as_str());
+    screen(ui, (MAKER_SALT, region), warning, |ui| {
         for (label, value) in [
             (NAME_LABEL_ID, AUTHOR_NAME_ID),
             (NICKNAME_LABEL_ID, NICKNAME_ID),
@@ -304,13 +457,19 @@ pub(crate) fn version(
     warning: Option<&str>,
     update: Option<&ResultShown>,
 ) -> Option<AboutAction> {
-    screen(ui, "garim-info-version", warning, |ui| match update {
-        None => {
-            row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION));
-            None
-        }
-        Some(update) => update_rows(ui, strings, system, update),
-    })
+    // Without a key the row fits any view; with one the button is a stop.
+    screen(
+        ui,
+        ("garim-info-version", None),
+        warning,
+        |ui| match update {
+            None => {
+                row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION));
+                None
+            }
+            Some(update) => update_rows(ui, strings, system, update),
+        },
+    )
 }
 
 /// The version row with 지금 확인 at its end, the sentence under it (also
@@ -319,9 +478,11 @@ pub(crate) fn version(
 /// is, the result line ([`result_line`]), and with
 /// a newer version the releases page's row (a link on macOS and Windows,
 /// plain text on Linux).
-/// The button is brought into view with its sentence when the keyboard
-/// gives it the focus. What was asked: the press of the button (never
-/// while checking), or the releases page.
+/// The block, from the button to its last line, is brought into view when
+/// the keyboard gives the button the focus, and when a new result line
+/// appears while the button has the focus ([`block_into_view`]). What was
+/// asked: the press of the button (never while checking), or the releases
+/// page.
 fn update_rows(
     ui: &mut Ui,
     strings: &Strings,
@@ -343,8 +504,7 @@ fn update_rows(
         button = Some(weak_button(ui, &name, &sentence, enabled));
         plain(ui, VERSION);
     });
-    let below = egui::Frame::NONE.inner_margin(ROW).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    padded(ui, ROW, |ui| {
         text(ui, &sentence, &tokens::T3_REGULAR, true);
     });
     if shown.note == UpdateNote::NotByItself {
@@ -355,15 +515,14 @@ fn update_rows(
         });
     }
     let mut asked = None;
-    if let Some((response, from_keyboard)) = button {
-        if from_keyboard {
-            bring_into_view(ui, response.rect.union(below.response.rect));
-        }
-        if enabled && pressed(ui, &response) {
-            asked = Some(AboutAction::CheckForUpdates);
-        }
+    if let Some((response, _)) = &button
+        && enabled
+        && pressed(ui, response)
+    {
+        asked = Some(AboutAction::CheckForUpdates);
     }
-    result_line(ui, strings, shown);
+    let result_top = ui.cursor().min.y;
+    let new_result = result_line(ui, strings, shown);
     if matches!(look, UpdateLook::Newer { .. }) {
         let name = strings.label(UPDATE_RELEASES_ID);
         if system == System::Linux {
@@ -377,7 +536,28 @@ fn update_rows(
             asked = Some(AboutAction::Open(Address::Releases));
         }
     }
+    if let Some((response, from_keyboard)) = button {
+        if from_keyboard {
+            block_into_view(ui, response.rect.top());
+        } else if response.has_focus() && new_result {
+            // The news is what the keyboard's user waits for: from the
+            // result line down, as much as the view holds.
+            block_into_view(ui, result_top);
+        }
+    }
     asked
+}
+
+/// Brings the update block into view from `top` to the end of what was
+/// laid out so far, as much of it as the view holds from `top` down, so
+/// the line at `top` (the focused button, or a new result) is never
+/// scrolled away.
+fn block_into_view(ui: &Ui, top: f32) {
+    let end = ui.cursor().min.y.max(top + 1.0);
+    let height = (end - top).min(ui.clip_rect().height());
+    let left = ui.max_rect().left();
+    let block = Rect::from_min_size(pos2(left, top), vec2(1.0, height.max(1.0)));
+    bring_into_view(ui, block);
 }
 
 /// `.btn.weak.s` (the reference design's small weak button): `name` in
@@ -436,10 +616,11 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
 /// of a node's live setting too. A node without a live property takes its
 /// nearest live ancestor's, so the line is not live only while no node
 /// above it is: no ancestor of the result line may be given a live
-/// property. Nothing for `Idle`.
-fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
+/// property. Nothing for `Idle`. Whether the line drawn is new: its node
+/// was not the one drawn in the last pass that drew a result line.
+fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) -> bool {
     let (key, line) = match &shown.look {
-        UpdateLook::Idle => return,
+        UpdateLook::Idle => return false,
         UpdateLook::Checking => ("checking", strings.label(UPDATE_CHECKING_ID)),
         UpdateLook::UpToDate => ("latest", strings.label(UPDATE_LATEST_ID)),
         UpdateLook::Newer { version, released } => {
@@ -465,6 +646,16 @@ fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
                 .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
         }
     });
+    // The node's name, kept from pass to pass in egui's temporary memory
+    // (dropped with the context, never written): a line differs from the
+    // last one drawn exactly when its node is another.
+    let drawn = (key, shown.presses, shown.finished);
+    let last = Id::unique("garim-update-result-drawn");
+    ui.ctx().data_mut(|data| {
+        let before = data.get_temp::<(&'static str, u64, u64)>(last);
+        data.insert_temp(last, drawn);
+        before != Some(drawn)
+    })
 }
 
 /// `.row`'s padding: 12 above and below, 16 at the sides.
@@ -587,7 +778,7 @@ const GLYPH: f32 = 18.0;
 mod tests {
     use super::*;
     use crate::i18n::Locale;
-    use crate::window::test_support::{Tree, each_shape, frame, themed};
+    use crate::window::test_support::{Tree, each_shape, frame, key, themed};
     use egui::epaint::{Shape, TextShape};
 
     /// The one text shape painted in `tree`.
@@ -647,5 +838,105 @@ mod tests {
         texts
             .last()
             .is_some_and(|long| rows(long) > rows(&texts[0]))
+    }
+
+    /// A filler taller than the area, above whatever `draw` draws.
+    const FILLER: f32 = 400.0;
+    /// The scroll area's height.
+    const AREA: f32 = 160.0;
+
+    /// One pass of `draw` in a scroll area [`AREA`] tall, under a
+    /// [`FILLER`]; the tree, and the area's clip into `clip`.
+    fn under_a_filler(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        clip: &std::cell::Cell<egui::Rect>,
+        draw: &mut dyn FnMut(&mut Ui),
+    ) -> Tree {
+        frame(ctx, events, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("garim-test-filler")
+                .max_height(AREA)
+                .auto_shrink([false; 2])
+                .animated(false)
+                .show(ui, |ui| {
+                    clip.set(ui.clip_rect());
+                    ui.add_space(FILLER);
+                    draw(ui);
+                });
+        })
+    }
+
+    /// The bounds of the node named or valued `text`.
+    fn rect_showing(tree: &Tree, text: &str) -> egui::Rect {
+        let node = tree
+            .nodes
+            .iter()
+            .find(|node| node.label() == Some(text) || node.value() == Some(text))
+            .unwrap_or_else(|| panic!("no {text}"));
+        crate::window::test_support::bounds(node)
+    }
+
+    /// An address row below the view, reached by Tab, is brought wholly
+    /// into the area's view.
+    #[test]
+    fn a_link_row_reached_by_tab_is_brought_into_view() {
+        let ctx = themed();
+        let clip = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            link_row(ui, Id::unique("garim-test-row"), "Homepage", HOMEPAGE);
+        };
+        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        let before = rect_showing(&tree, "Homepage");
+        assert!(
+            !clip.get().contains_rect(before),
+            "premise: {before:?} in view"
+        );
+        under_a_filler(&ctx, key(egui::Key::Tab), &clip, &mut draw);
+        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        let after = rect_showing(&tree, "Homepage");
+        assert!(
+            clip.get().expand(0.5).contains_rect(after),
+            "{after:?} not in {:?}",
+            clip.get()
+        );
+    }
+
+    /// 지금 확인 below the view, reached by Tab, is brought into view with
+    /// its sentence.
+    #[test]
+    fn the_check_button_reached_by_tab_is_brought_into_view_with_its_sentence() {
+        let ctx = themed();
+        let strings = Strings::for_system(Locale::En, System::Macos);
+        let shown = ResultShown {
+            look: UpdateLook::Idle,
+            presses: 0,
+            finished: 0,
+            live: false,
+            note: UpdateNote::Pressed,
+        };
+        let clip = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            update_rows(ui, &strings, System::Macos, &shown);
+        };
+        let (button, sentence) = (
+            strings.label(UPDATE_CHECK_ID),
+            strings.label(UPDATE_SENTENCE_ID),
+        );
+        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        let before = rect_showing(&tree, &sentence);
+        assert!(
+            !clip.get().contains_rect(before),
+            "premise: {before:?} in view"
+        );
+        under_a_filler(&ctx, key(egui::Key::Tab), &clip, &mut draw);
+        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        for text in [&button, &sentence] {
+            let rect = rect_showing(&tree, text);
+            assert!(
+                clip.get().expand(0.5).contains_rect(rect),
+                "{text}: {rect:?}"
+            );
+        }
     }
 }

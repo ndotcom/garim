@@ -409,10 +409,10 @@ mod tests {
     use super::*;
     use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
-    use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
+    use crate::window::info_view::ABOUT_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use proptest::prelude::*;

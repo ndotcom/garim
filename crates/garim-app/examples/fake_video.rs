@@ -50,7 +50,9 @@
 //! scrolled to the language group with its select's list open, for pictures of
 //! the list (`--language` and `--theme` choose which), and `language-row` as
 //! Settings scrolled so that the language group's heading and field show,
-//! with the list closed and nothing focused. `--screen picker` needs
+//! with the list closed and nothing focused, and `settings-end` as Settings
+//! scrolled to its end (the information rows, the licence note and the
+//! copyright line), nothing focused. `--screen picker` needs
 //! `--background image --model present`, where the main screen draws the
 //! link; a `--screen` other than `main` is refused beside `--setup`, whose
 //! screen stands in place of the main screen and the picker. `--theme
@@ -137,7 +139,7 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
-    [--screen main | settings | picker | story | maker | version | help | language | language-row] [--theme light | dark] \
+    [--screen main | settings | settings-end | picker | story | maker | version | help | language | language-row] [--theme light | dark] \
     [--face square | generated] [--mask-shape first | second]";
 
 /// What the detector reports.
@@ -455,6 +457,7 @@ fn start_named(name: &str) -> Option<StartScreen> {
         "help" => StartScreen::Help,
         "language" => StartScreen::LanguageList,
         "language-row" => StartScreen::LanguageRow,
+        "settings-end" => StartScreen::SettingsEnd,
         _ => return None,
     })
 }
@@ -924,6 +927,7 @@ mod tests {
             ("help", StartScreen::Help),
             ("language", StartScreen::LanguageList),
             ("language-row", StartScreen::LanguageRow),
+            ("settings-end", StartScreen::SettingsEnd),
         ];
         for (name, start) in names {
             let options = parsed(&["emoji", "--screen", name]).unwrap();

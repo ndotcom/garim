@@ -1524,6 +1524,57 @@ fn a_press_on_each_info_row_reports_it() {
     assert!(outs.iter().all(|out| out.opened.is_none()), "{outs:?}");
 }
 
+/// A secondary and a middle click on each information row report nothing.
+#[test]
+fn a_secondary_or_middle_click_on_an_info_row_reports_nothing() {
+    for id in OPENING_ROWS.into_iter().chain([info_view::LICENCES_ID]) {
+        for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let mut screen = Screen::new(Locale::En, UserSettings::default());
+            let tree = screen.pass(Vec::new());
+            let at = rect_of(&tree, &screen.label(id)).center();
+            let event = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut outs = Vec::new();
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![event(true)],
+                vec![event(false)],
+            ] {
+                screen.pass(events);
+                outs.push(screen.out.opened);
+            }
+            assert_eq!(outs, [None, None, None], "{id} {button:?}");
+        }
+    }
+}
+
+/// In the pseudo locale, at the window's one width (its narrowest), each
+/// of the four information rows keeps every text painted on it inside it:
+/// nothing runs past the row's end or onto the next row.
+#[test]
+fn the_info_rows_fit_in_the_pseudo_locale_at_the_narrowest_width() {
+    let (tree, strings) = whole_settings(&themed(), Locale::Pseudo, EVERYTHING, Vec::new());
+    let rows = info_rects(&tree, &strings);
+    for row in rows {
+        assert!(row.right() <= size::WINDOW_WIDTH + 0.5, "{row:?}");
+        let mut texts = 0;
+        each_shape(&tree, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                let at = text.galley.rect.translate(text.pos.to_vec2());
+                if at.intersects(row.shrink(1.0)) {
+                    texts += 1;
+                    assert!(row.expand(0.5).contains_rect(at), "{at:?} out of {row:?}");
+                }
+            }
+        });
+        assert!(texts > 0, "{row:?}: nothing painted");
+    }
+}
+
 /// Tabs until the node named `name` has the focus; panics after 12.
 fn tab_to_name(screen: &mut Screen, name: &str) {
     for _ in 0..12 {
@@ -1569,9 +1620,9 @@ fn a_divider_stands_between_groups_and_never_first_or_last() {
             // last stands above the information rows, the list's last.
             let lines = dividers(&tree, theme);
             let first = header_rect(&tree, &strings, CAMERA_ID);
-            let about = rect_of(&tree, &strings.label(STORY_ID));
+            let story = rect_of(&tree, &strings.label(STORY_ID));
             assert!(lines.iter().all(|line| line.top() > first.bottom()));
-            assert!(lines.iter().all(|line| line.bottom() <= about.top()));
+            assert!(lines.iter().all(|line| line.bottom() <= story.top()));
         }
     }
 }

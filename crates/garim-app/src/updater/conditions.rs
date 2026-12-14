@@ -60,7 +60,7 @@ pub(crate) struct Snapshot {
     /// No capture loop exists (the keeper's phase is idle).
     pub(crate) no_loop: bool,
     /// The window is visible to the user on ANY screen (main, Settings, the
-    /// picker, About): NOT the keeper's demand for a preview, which ends
+    /// picker, Settings' information screens): NOT the keeper's demand for a preview, which ends
     /// when the main screen is left.
     pub(crate) window_shown: bool,
     /// A zip whose size and hash were verified in this run is present.
@@ -103,7 +103,7 @@ pub(crate) enum Blocked {
 /// to `IdleMinutes::tick` as `holds` and installs only when that returns true.
 /// A pressed one can meet two short-lived blocks: a press made within
 /// seconds of a start is told `Blocked::Setup` while the launch's own
-/// request of the camera's setup is still alive, and a press made on About
+/// request of the camera's setup is still alive, and a press made on 버전
 /// is told `Blocked::Loop` while the main screen's preview is ending. For
 /// either the caller asks again on later passes for a short bound before it
 /// gives up.

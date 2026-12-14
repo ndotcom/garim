@@ -150,10 +150,6 @@ use crate::window::settings_view::{
 use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
-/// The product's name as the main screen's bar shows it
-/// (`chrome::APP_NAME_ID`).
-const APP_NAME_ID: &str = "window-app-name";
-
 /// How often a shown window asks for a pass when nothing else wakes it:
 /// about one camera frame at 30 fps, well inside the keeper's lease.
 /// LinuxBroadcast polls its loop the same way
@@ -202,6 +198,20 @@ const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
 /// double-click time Microsoft documents. The keyboard and accessibility
 /// clients wait too: a disabled egui widget takes no focus and no action.
 const CONFIRM_ARMS_AFTER: Duration = Duration::from_millis(500);
+
+/// How long, in seconds of egui's input time, a pointer press on an
+/// information screen's body does nothing after the screen was opened by
+/// the pointer: the second click of a double click on a row in Settings
+/// lands on whatever lies there on the new screen (버전's 지금 확인, an
+/// address row). Chromium's views ignore pointer input for the system's
+/// double-click interval after they are shown
+/// (`ui/views/input_event_activation_protector.cc`); egui exposes no
+/// system interval and its own 0.3 s is shorter than the systems'
+/// defaults, so the fixed 500 ms of [`CONFIRM_ARMS_AFTER`] is used, as for
+/// the camera select. The press is what is judged, so a press inside the
+/// interval presses nothing however late it is released; keys, assistive
+/// clients and the bar's Back are not held back.
+const POINTER_GUARD: f64 = 0.5;
 
 /// How long a choice must stand before the settings file is written, so a
 /// held arrow key writes once, not once per repeat: Firefox's delay for
@@ -372,6 +382,10 @@ pub enum StartScreen {
     /// language group brought into view, its list closed and nothing
     /// focused: for the example's pictures of the group's heading and field.
     LanguageRow,
+    /// Settings, as the title bar's Settings button opens it, scrolled to
+    /// its end, nothing focused: for the example's pictures of the
+    /// information rows, the licence note and the copyright line.
+    SettingsEnd,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -1104,6 +1118,17 @@ impl Screen {
         }
     }
 
+    /// The row of Settings that opens this screen, for an information
+    /// screen.
+    fn info_row(self) -> Option<InfoRow> {
+        match self {
+            Screen::Story => Some(InfoRow::Story),
+            Screen::Maker => Some(InfoRow::Maker),
+            Screen::Version => Some(InfoRow::Version),
+            Screen::Main | Screen::Settings | Screen::Help | Screen::Picker => None,
+        }
+    }
+
     /// Whether the screen shows the live preview, and so counts as the
     /// main view for the loop's demand: the main screen and the picker.
     fn main_like(self) -> bool {
@@ -1111,16 +1136,32 @@ impl Screen {
     }
 }
 
-/// A return from the picker asks the focus for the main screen's link that
-/// opened it, as focus returns to the control that opened a view
-/// (WAI-ARIA's dialog pattern; `AdwNavigationView` gives the focus back on
-/// every return, whatever the input).
+/// A return asks the focus for the control that opened the screen left, as
+/// focus returns to the control that opened a view (WAI-ARIA's dialog
+/// pattern). `AdwNavigationView` gives the focus back to the page shown
+/// again only when the focus was inside the page being left
+/// (`adw-navigation-view.c`, `switch_page`). From the picker the main
+/// screen's link always takes it. From an information screen its row takes
+/// it only when the screen was opened without the pointer and Back came
+/// without it: in egui a click focuses nothing, so only then was the focus
+/// on the row, and only then would its ring be right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ReturnWish {
     /// The return was not made with the pointer, so the focus shows its
     /// ring: the ring follows the last input (Chromium's `:focus-visible`,
     /// Windows' programmatic focus), and is kept for keyboard focus only.
     ring: bool,
+    /// The control that takes the focus.
+    to: ReturnTo,
+}
+
+/// Where a [`ReturnWish`] gives the focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReturnTo {
+    /// The main screen's link to the picker.
+    MainLink,
+    /// Settings' row of an information screen.
+    InfoRow(InfoRow),
 }
 
 /// The drawn passes of Settings in which [`StartScreen::LanguageList`] may
@@ -1142,6 +1183,9 @@ enum ListWish {
     /// nothing focused and the list closed; `passes` drawn passes of the
     /// wish have passed so far.
     Reveal { passes: u32 },
+    /// [`StartScreen::SettingsEnd`]: the list scrolls to its end, nothing
+    /// focused; `passes` drawn passes of the wish have passed so far.
+    End { passes: u32 },
 }
 
 /// The user's settings and their way to the settings file.
@@ -1429,11 +1473,27 @@ struct App {
     /// What the window shows; changed only by [`App::set_screen`]. Hiding
     /// keeps it.
     screen: Screen,
-    /// Back from the picker: the link that opened it takes the keyboard
+    /// Back from the picker, or from an information screen opened and left
+    /// without the pointer: the control that opened it takes the keyboard
     /// focus in the first pass that would draw its screen, and the wish is
-    /// dropped by that pass whether or not the link was drawn. Cleared on
-    /// any screen change and on hiding.
+    /// dropped by that pass whether or not the control was drawn. Cleared
+    /// on any screen change and on hiding.
     return_wish: Option<ReturnWish>,
+    /// The information screen shown was opened from its row without the
+    /// pointer (Enter, Space or an assistive client's click). Read and
+    /// cleared by [`App::go_back`]; cleared on any screen change and on
+    /// hiding, so the tray's Help or a hidden window leaves no return.
+    info_opened_by_keyboard: bool,
+    /// The input time (egui's `InputState::time`) until which a pointer
+    /// press on an information screen's body does nothing, set when the
+    /// screen is opened by the pointer ([`POINTER_GUARD`]). Cleared on any
+    /// screen change and on hiding.
+    guard_until: Option<f64>,
+    /// A primary press that began before [`App::guard_until`] is down: its
+    /// release acts on nothing. Kept across screen changes and hiding, so a
+    /// press held across Back and a keyboard reopen still presses nothing;
+    /// cleared by the primary release.
+    guarded_press: bool,
     /// The link that holds a focus this App gave it after a return made
     /// with the pointer: its ring is not drawn until that link loses the
     /// focus or a key is pressed ([`App::restore_ring`]). Cleared on any
@@ -1695,6 +1755,9 @@ impl App {
             refocus_face_lost: false,
             screen: Screen::Main,
             return_wish: None,
+            info_opened_by_keyboard: false,
+            guard_until: None,
+            guarded_press: false,
             ring_withheld: None,
             left_main: false,
             focused_at_end: None,
@@ -1845,6 +1908,8 @@ impl App {
         self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
+        self.info_opened_by_keyboard = false;
+        self.guard_until = None;
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -1875,16 +1940,21 @@ impl App {
                 self.set_screen(ctx, Screen::Settings);
                 self.list_wish = Some(ListWish::Reveal { passes: 0 });
             }
-            StartScreen::Story | StartScreen::Maker | StartScreen::Version => {
-                let row = match start {
-                    StartScreen::Story => InfoRow::Story,
-                    StartScreen::Maker => InfoRow::Maker,
-                    _ => InfoRow::Version,
-                };
+            StartScreen::SettingsEnd => {
                 self.set_screen(ctx, Screen::Settings);
-                self.set_screen(ctx, Screen::of(row));
+                self.list_wish = Some(ListWish::End { passes: 0 });
             }
+            StartScreen::Story => self.open_from_settings(ctx, InfoRow::Story),
+            StartScreen::Maker => self.open_from_settings(ctx, InfoRow::Maker),
+            StartScreen::Version => self.open_from_settings(ctx, InfoRow::Version),
         }
+    }
+
+    /// Settings, then the screen its information `row` opens, as the list
+    /// opens it.
+    fn open_from_settings(&mut self, ctx: &egui::Context, row: InfoRow) {
+        self.set_screen(ctx, Screen::Settings);
+        self.set_screen(ctx, Screen::of(row));
     }
 
     /// One full pass at `now`: the preview's pass, the window painted from
@@ -2745,26 +2815,43 @@ impl App {
 
     /// Goes back one screen ([`App::back_target`]); nothing on the main
     /// screen. Back from the picker asks the focus for the link that opened
-    /// it ([`ReturnWish`]), its ring withheld when `by_pointer`.
+    /// it ([`ReturnWish`]), its ring withheld when `by_pointer`. Back from an
+    /// information screen asks the focus, with its ring, for its row in
+    /// Settings, only when the screen was opened without the pointer and
+    /// `by_pointer` is false. The state is read before [`App::set_screen`],
+    /// which clears it, and the wish is set after it, which clears wishes.
     fn go_back(&mut self, ctx: &egui::Context, by_pointer: bool) {
-        let from_picker = self.screen == Screen::Picker;
+        let left = self.screen;
+        let by_keyboard = std::mem::take(&mut self.info_opened_by_keyboard);
         if let Some(back) = self.back_target() {
             self.set_screen(ctx, back);
-            // After `set_screen`, which clears the focus wishes.
-            self.return_wish = from_picker.then_some(ReturnWish { ring: !by_pointer });
+            self.return_wish = if left == Screen::Picker {
+                Some(ReturnWish {
+                    ring: !by_pointer,
+                    to: ReturnTo::MainLink,
+                })
+            } else {
+                left.info_row()
+                    .filter(|_| by_keyboard && !by_pointer)
+                    .map(|row| ReturnWish {
+                        ring: true,
+                        to: ReturnTo::InfoRow(row),
+                    })
+            };
         }
     }
 
-    /// Takes the wish; when `drawn`, gives `id` the focus and records
-    /// whether its ring is withheld. The wish is dropped either way, so it
-    /// cannot outlive the first pass that would draw the link. Called
-    /// before the paint: asked after it, egui would count the link focused
-    /// from the pass before and it would never gain the focus.
-    fn grant_return(&mut self, ctx: &egui::Context, id: Id, drawn: bool) {
+    /// Takes the wish; when it is for `to` and `drawn`, gives `id` the
+    /// focus and records whether its ring is withheld. The wish is dropped
+    /// either way, so it cannot outlive the first pass that would draw its
+    /// control. Called before the paint: asked after it, egui would count
+    /// the control focused from the pass before and it would never gain the
+    /// focus.
+    fn grant_return(&mut self, ctx: &egui::Context, to: ReturnTo, id: Id, drawn: bool) {
         let Some(wish) = self.return_wish.take() else {
             return;
         };
-        if drawn {
+        if drawn && wish.to == to {
             ctx.memory_mut(|memory| memory.request_focus(id));
             self.ring_withheld = (!wish.ring).then_some(id);
         }
@@ -2776,7 +2863,24 @@ impl App {
     fn grant_main_return(&mut self, ctx: &egui::Context, can_pick: bool, free: bool) {
         let background = self.saved.user.background;
         let drawn = controls::link_drawn(background, self.has_segmenter, can_pick) && free;
-        self.grant_return(ctx, controls::background_link(), drawn);
+        let link = controls::background_link();
+        self.grant_return(ctx, ReturnTo::MainLink, link, drawn);
+    }
+
+    /// [`App::grant_return`] for Settings' information row a return asks
+    /// for, before Settings' paint; dropped under a dialog, as the main
+    /// link's is.
+    fn grant_info_return(&mut self, ctx: &egui::Context) {
+        let Some(ReturnWish {
+            to: ReturnTo::InfoRow(row),
+            ..
+        }) = self.return_wish
+        else {
+            return;
+        };
+        let free = self.screen == Screen::Settings && !self.dialog_open();
+        let id = settings_view::info_row(row);
+        self.grant_return(ctx, ReturnTo::InfoRow(row), id, free);
     }
 
     /// Shows a withheld ring again once its link has lost the focus or
@@ -2967,11 +3071,16 @@ impl App {
     /// screen's action is
     /// taken before the bar's Back ([`App::take_about`]); the list's after
     /// the dialogs ran, so a confirmation asked for here is first shown in
-    /// the next pass.
+    /// the next pass. That screen's action is also dropped in the pass that
+    /// releases a press the pointer guard marked ([`App::pointer_guard`]).
+    /// A return's focus for Settings' row is granted before the paint
+    /// ([`App::grant_info_return`]).
     fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));
         }
+        let guarded = self.pointer_guard(ui);
+        self.grant_info_return(ui.ctx());
         let facts = self.unseen(now);
         // The list is read, and the group's items built, once in this pass:
         // the view draws them and a click is mapped over the very same
@@ -3008,7 +3117,7 @@ impl App {
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
-        if let Some(action) = asked.filter(|_| !blocked) {
+        if let Some(action) = asked.filter(|_| !blocked && !guarded) {
             self.take_about(action);
         }
         if bar.back_clicked && !blocked {
@@ -3056,6 +3165,12 @@ impl App {
                 settings_view::reveal_language_group(ctx);
                 Some(ListWish::Reveal { passes: passes + 1 })
             }
+            Some(ListWish::End { passes }) if passes > 0 && settings_view::end_shown(ctx) => None,
+            Some(ListWish::End { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::End { passes }) => {
+                settings_view::reveal_end(ctx);
+                Some(ListWish::End { passes: passes + 1 })
+            }
             Some(ListWish::Open { passes }) => {
                 if ctx.input(|input| input.focused) {
                     let click = egui::accesskit::ActionRequest {
@@ -3096,6 +3211,32 @@ impl App {
                 (self.updates.ask_update)(Trigger::Press, self.auto_on());
             }
         }
+    }
+
+    /// One pass of the pointer guard ([`POINTER_GUARD`]), in every drawn
+    /// pass of a sub-screen: a primary press made, by this pass's input
+    /// time, before the guard's end marks the press; the pass that carries
+    /// its release drops the body's action (it is the click), and the
+    /// release clears the mark after it was read. A press and its release
+    /// in one pass are marked and dropped in that pass. Whether this pass's
+    /// action is dropped.
+    fn pointer_guard(&mut self, ui: &Ui) -> bool {
+        let (time, down, up) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (
+                input.time,
+                pointer.primary_pressed(),
+                pointer.primary_released(),
+            )
+        });
+        if down && self.guard_until.is_some_and(|end| time < end) {
+            self.guarded_press = true;
+        }
+        let dropped = self.guarded_press && up;
+        if up {
+            self.guarded_press = false;
+        }
+        dropped
     }
 
     /// The update row for this pass of 버전, from one read of the seam's
@@ -3183,8 +3324,14 @@ impl App {
             });
             ctx.request_repaint();
         }
-        if let Some((row, _)) = list.opened {
+        if let Some((row, by_pointer)) = list.opened {
             self.set_screen(ctx, Screen::of(row));
+            // After `set_screen`, which clears both.
+            self.info_opened_by_keyboard = !by_pointer;
+            if by_pointer {
+                let time = ctx.input(|input| input.time);
+                self.guard_until = Some(time + POINTER_GUARD);
+            }
         }
     }
 
@@ -3248,6 +3395,8 @@ impl App {
         self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
+        self.info_opened_by_keyboard = false;
+        self.guard_until = None;
         self.open_after_request = None;
         self.update_at_entry = None;
         self.set_window_visible(ctx, false);
@@ -3835,7 +3984,7 @@ fn paint_sub(
         Screen::Maker => info_view::AUTHOR_ID,
         Screen::Version => info_view::VERSION_ID,
         // Never passed; the product's name, as the main screen's bar shows.
-        Screen::Main | Screen::Picker => APP_NAME_ID,
+        Screen::Main | Screen::Picker => chrome::APP_NAME_ID,
     };
     let title = strings.label(title_id);
     let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });

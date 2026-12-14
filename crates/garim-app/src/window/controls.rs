@@ -84,7 +84,7 @@ const BADGE_TICK: f32 = 9.0;
 /// `.icon.s16`: the tick in a swatch's centre.
 const SWATCH_TICK: f32 = 16.0;
 /// The box of the link's chevron: the bar's icon box, as the box of
-/// Settings' row to About.
+/// Settings' rows to its information screens.
 const CHEVRON_BOX: f32 = 18.0;
 /// The width of the line between the shape buttons and the swatches.
 const DIVIDER: f32 = 1.0;
