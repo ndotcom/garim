@@ -60,13 +60,17 @@ impl MulticlassSegmenter {
     /// # Errors
     ///
     /// [`SegmenterLoadError::Session`] when ONNX Runtime refuses the bytes
-    /// or a buffer cannot be made, and
+    /// or a buffer cannot be made, and, with [`Provider::CoreMl`], when the
+    /// provider cannot be registered (a library without CoreML), cannot
+    /// compile the model, or its cache path is not UTF-8;
     /// [`SegmenterLoadError::UnexpectedModel`] for another model's input or
-    /// output. Each is permanent for those bytes and that provider.
+    /// output. Each is permanent for those bytes and that provider, except
+    /// that a CoreML cache entry the runtime cannot use fails too: the
+    /// caller removes the entry and may try once more.
     pub fn new(
         runtime: &OnnxRuntime,
         model: &[u8],
-        provider: Provider,
+        provider: Provider<'_>,
     ) -> Result<MulticlassSegmenter, SegmenterLoadError> {
         let session =
             load_session_on(runtime, model, provider).map_err(SegmenterLoadError::Session)?;
