@@ -7935,7 +7935,7 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     let mut imports = product_src_lines(&everywhere, imports_covering);
     imports.sort();
     let expected_imports = [
-        "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};",
+        "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};",
         "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize};",
         "garim-app/src/window/controls.rs: use garim_core::{CoverStyle, Covering};",
         "garim-app/src/window/settings_view.rs: use garim_core::{CoverMargin, Covering};",

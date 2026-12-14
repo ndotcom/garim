@@ -101,9 +101,10 @@ pub struct CoverArtwork {
     pub mask: Arc<Artwork>,
     /// The six emoji, in the order of [`crate::EmojiChoice`].
     pub emoji: [Arc<Artwork>; 6],
-    /// The picture of 화면 전체를 가리기 → 배경 이미지, fitted to the frame
-    /// size of the covers it is handed to. `None`, or a picture fitted to
-    /// another size than the cover's, draws the solid fill instead.
+    /// The background effect's picture (배경 이미지, ADR-0028), fitted to
+    /// the frame size of the covers it is handed to. `None`, or a picture
+    /// fitted to another size than the cover's, draws the backdrop in the
+    /// mask colour instead. The whole-frame cover does not use it.
     pub whole_frame: Option<FittedPicture>,
 }
 

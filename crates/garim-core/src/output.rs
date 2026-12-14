@@ -30,7 +30,7 @@ use crate::error::{Recovery, Stage, StageError};
 use crate::frame::{Frame, FrameMut};
 use crate::matte::Matte;
 use crate::pose::FacePose;
-use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput, WholeFrameFill};
+use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput};
 
 pub use sealed::{OutputFrame, Published};
 
@@ -200,7 +200,7 @@ impl<'a> CoverInput<'a> {
     /// Says that the cover drew the solid whole-frame cover over every pixel
     /// in place of what the plan asked. [`compose`] honours it only for a
     /// plan of `FaceNotFound(Freeze)`, sealing the frame as
-    /// `FaceNotFound(WholeFrameCover(Solid))`; under any other plan it sends
+    /// `FaceNotFound(WholeFrameCover)`; under any other plan it sends
     /// the neutral frame with [`Fallback::CoverFailed`] (stage `Render`,
     /// `Retry`). An `Err` from the same call wins over it.
     pub fn drew_solid_instead(&self) {
@@ -327,7 +327,7 @@ pub trait Cover {
     /// picture (the camera picture, or its composite) is copied unchanged
     /// only outside the regions, and every pixel of every region is drawn
     /// over; under `FaceNotFound(StrongBlur)` only blurred camera pixels are
-    /// written, over the background picture under 이미지; under `FaceNotFound(WholeFrameCover(_))` no camera pixel
+    /// written, over the background picture under 이미지; under `FaceNotFound(WholeFrameCover)` no camera pixel
     /// is written; under `FaceNotFound(Freeze)` the cover writes either a
     /// frame it drew earlier under that rule (a `Covered` frame in which
     /// every region was a detected face, of the same capture generation, at
@@ -464,7 +464,7 @@ fn refusal(
 /// cover errs, all of `out` is filled again and the error is recorded as
 /// [`Fallback::CoverFailed`]. A cover that reports the solid fill
 /// ([`CoverInput::drew_solid_instead`]) under a `FaceNotFound(Freeze)` plan
-/// has its frame sealed as `FaceNotFound(WholeFrameCover(Solid))`; a cover
+/// has its frame sealed as `FaceNotFound(WholeFrameCover)`; a cover
 /// that reports it stood ([`CoverInput::stood`]) under a `Covered` or
 /// `Holding` plan with a stand request has its frame sealed with the plan's
 /// policy and [`OutputFrame::stood`]; any other report, or two different
@@ -540,8 +540,7 @@ const COVER_REPORT_REFUSED: StageError = StageError {
 /// machine still decides every frame; a note relabels nothing.
 fn policy_drawn(plan: &CoverPlan, drawn: Drawn) -> Result<(PolicyOutput, Note), StageError> {
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     let planned = plan.policy();
     let covering = matches!(planned, PolicyOutput::Covered | PolicyOutput::Holding);
     let stand = plan.stand().is_some();
@@ -578,7 +577,7 @@ mod tests {
     };
     use crate::geometry::PixelRect;
     use crate::pose::FacePose;
-    use crate::signal::{FaceLostSetting, PolicyOutput, WholeFrameFill};
+    use crate::signal::{FaceLostSetting, PolicyOutput};
     use crate::test_support::{FakeCover, fake_plan, fake_plan_standing, fixed_generation};
     use crate::track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
     use proptest::prelude::*;
@@ -1047,8 +1046,7 @@ mod tests {
     fn compose_calls_cover_for_every_face_not_found_setting() {
         for setting in [
             FaceLostSetting::StrongBlur,
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+            FaceLostSetting::WholeFrameCover,
             FaceLostSetting::ShowAsIs,
             FaceLostSetting::Freeze,
         ] {
@@ -1062,8 +1060,7 @@ mod tests {
     }
 
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
     /// The marker cover, which then says it drew the solid cover when
     /// `reports` and returns `result`.
@@ -1125,7 +1122,6 @@ mod tests {
             PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur),
             PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs),
             PolicyOutput::NoPerson,
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
             SOLID,
         ] {
             let expected = (PolicyOutput::Neutral, Some(CLAIMED), false);
@@ -1150,8 +1146,7 @@ mod tests {
             PolicyOutput::Covered,
             PolicyOutput::Holding,
             PolicyOutput::FaceNotFound(StrongBlur),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+            PolicyOutput::FaceNotFound(WholeFrameCover),
             PolicyOutput::FaceNotFound(ShowAsIs),
             PolicyOutput::FaceNotFound(Freeze),
             PolicyOutput::NoPerson,
@@ -1242,14 +1237,13 @@ mod tests {
         stood: true,
     };
 
-    fn every_policy() -> [PolicyOutput; 9] {
+    fn every_policy() -> [PolicyOutput; 8] {
         use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
         [
             PolicyOutput::Covered,
             PolicyOutput::Holding,
             PolicyOutput::FaceNotFound(StrongBlur),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+            PolicyOutput::FaceNotFound(WholeFrameCover),
             PolicyOutput::FaceNotFound(ShowAsIs),
             PolicyOutput::FaceNotFound(Freeze),
             PolicyOutput::NoPerson,

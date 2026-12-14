@@ -11,17 +11,14 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks, FaceLostSetting,
-    FrameBuffer, LandmarkPoint, Matte, PixelRect, PolicyOutput, TrackId, WholeFrameFill,
+    FrameBuffer, LandmarkPoint, Matte, PixelRect, PolicyOutput, TrackId,
 };
 use garim_render::hooks::soft_edge_matte;
 use garim_render::{BackgroundEffect, Bgr, FrameCover, RenderSettings};
 
 use crate::common::*;
 
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
-const IMAGE: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
 const EVERY_EFFECT: [BackgroundEffect; 3] = [
     BackgroundEffect::None,
@@ -98,22 +95,20 @@ fn bytes(buffer: &FrameBuffer) -> Vec<u8> {
     frame(buffer).plane().0.to_vec()
 }
 
-/// Cases (a) to (d) of the black cover for one cover's settings; the cover
-/// holds no whole-frame picture (`artwork()`).
+/// Cases (a) to (c) of the black cover for one cover's settings; the cover
+/// holds no background picture (`artwork()`).
 fn assert_black_fills(settings: RenderSettings, case: &str) {
     let camera = pattern(size(40, 30));
     let fresh = || cover(camera.size(), settings);
     let start = Duration::from_secs(5);
-    // (a) the solid whole-frame cover; (b) the picture cover with no picture.
-    for policy in [SOLID, IMAGE] {
-        let (out, _) = drawn(&mut fresh(), &camera, start, (policy, &[]), None);
-        assert_black(&out, &format!("{case}, {policy:?}"));
-    }
-    // (c) the freeze with no kept frame.
+    // (a) the solid whole-frame cover.
+    let (out, _) = drawn(&mut fresh(), &camera, start, (SOLID, &[]), None);
+    assert_black(&out, &format!("{case}, {SOLID:?}"));
+    // (b) the freeze with no kept frame.
     let (out, solid) = drawn(&mut fresh(), &camera, start, (FREEZE, &[]), None);
     assert_eq!(solid, Some(true), "{case}, freeze: not reported");
     assert_black(&out, &format!("{case}, freeze with nothing kept"));
-    // (d) a kept frame, sent inside the bound and black past it. Under an
+    // (c) a kept frame, sent inside the bound and black past it. Under an
     // effect only a frame drawn with a matte is kept.
     let mut cover = fresh();
     let matte = (settings.background != BackgroundEffect::None).then(soft_edge_matte);

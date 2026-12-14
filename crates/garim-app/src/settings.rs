@@ -110,7 +110,7 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
-use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};
+use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};
 use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MaskKind, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
@@ -189,8 +189,8 @@ impl Default for UserSettings {
 impl UserSettings {
     /// What the pipeline takes. `whole_frame_picture` says whether the
     /// covers can draw the background picture
-    /// (`Source::has_whole_frame_picture`). 영상을 끄기 always asks for
-    /// the solid fill, which draws no picture. The background is sent as
+    /// (`Source::has_whole_frame_picture`). 영상을 끄기 is the whole-frame
+    /// cover, a solid black frame, which draws no picture. The background is sent as
     /// stored, a picture or not: the effect has no solid choice, "none"
     /// would send the room, and the cover draws the mask colour for a
     /// picture it does not have (ADR-0028, item 5). The picture itself is
@@ -210,7 +210,7 @@ impl UserSettings {
         let in_use = self.background == BackgroundEffect::Picture;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
-            FaceLost::Cover => FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover,
             FaceLost::Freeze => FaceLostSetting::Freeze,
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };

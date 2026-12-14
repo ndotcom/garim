@@ -2,8 +2,8 @@
 //! Golden images: the renderer's plain fill and one per style under
 //! `Covered`, 마스크 and 이모지 also
 //! turned by a usable eye line, `Holding` for the mosaic and the emoji, the
-//! strong blur, the whole-frame cover (solid, and with a picture) and the
-//! freeze, at 160x90 on the generated
+//! strong blur, the whole-frame cover, the background picture alone and
+//! the freeze, at 160x90 on the generated
 //! pattern with the synthetic artwork of `common.rs`
 //! (`tests/fixtures/SOURCES.md`). Stored as binary PAM (`P7`, RGB_ALPHA)
 //! under `tests/snapshots/`, so standard image tools open them.
@@ -15,7 +15,7 @@
 use garim_core::test_support::fake_plan;
 use garim_core::{
     CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, LandmarkPoint,
-    PolicyOutput, TrackId, WholeFrameFill,
+    PolicyOutput, TrackId,
 };
 
 use crate::common::*;
@@ -190,7 +190,7 @@ fn golden_strong_blur() {
 
 #[test]
 fn golden_whole_frame_cover() {
-    let fill = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let fill = FaceLostSetting::WholeFrameCover;
     golden(
         "whole_frame_cover",
         CoverStyle::Mosaic,

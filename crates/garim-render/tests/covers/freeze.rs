@@ -10,7 +10,6 @@ use garim_core::test_support::{fake_plan, fixed_generation, run_cover_reporting}
 use garim_core::{
     CaptureGeneration, CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks,
     FaceLostSetting, FrameBuffer, LandmarkPoint, PixelRect, PolicyOutput, StageError, TrackId,
-    WholeFrameFill,
 };
 use garim_render::FrameCover;
 
@@ -149,10 +148,7 @@ fn the_kept_frame_is_written_only_from_covered_output_with_every_face_detected()
         (PolicyOutput::FaceNotFound(ShowAsIs), vec![]),
         (PolicyOutput::NoPerson, vec![]),
         (PolicyOutput::FaceNotFound(StrongBlur), vec![]),
-        (
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            vec![],
-        ),
+        (PolicyOutput::FaceNotFound(WholeFrameCover), vec![]),
         (PolicyOutput::Neutral, vec![detected(FACE)]),
     ];
     for (i, (policy, regions)) in not_kept.iter().enumerate() {

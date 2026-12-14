@@ -674,7 +674,7 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
             let expected = match (policy, effect) {
                 (
                     PolicyOutput::FaceNotFound(
-                        FaceLostSetting::WholeFrameCover(_) | FaceLostSetting::Freeze,
+                        FaceLostSetting::WholeFrameCover | FaceLostSetting::Freeze,
                     ),
                     _,
                 ) => draw_m(&mut bg_cover(plain), &camera, policy, regions, None),

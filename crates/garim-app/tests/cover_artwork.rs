@@ -3,8 +3,9 @@
 //! draws the file its name says, the emoji sources are the recorded
 //! files, and in the loop the pictures are drawn over the fill, or, when
 //! they cannot be loaded, every frame is neutral. The whole-frame cover
-//! draws the background picture while no face is found, and the solid fill
-//! when there is none, and reports which.
+//! draws black while no face is found, whatever background picture is
+//! stored, and reports it; the background effect 이미지 draws the stored
+//! picture, and a picked one replaces it.
 
 #![expect(
     clippy::unwrap_used,
@@ -34,7 +35,7 @@ use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
     CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, LandmarkPoint, PixelFormat,
-    PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
+    PolicyOutput, Recovery, Stage, StageError,
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
@@ -381,13 +382,6 @@ fn with_background(background: Option<CoverPicture>) -> BundledArtwork {
     }
 }
 
-/// A loop on `artwork` whose model finds nothing and errs on the frames
-/// `fails` names, with the whole-frame cover's 이미지 fill asked for.
-fn image_cover_loop(artwork: BundledArtwork, fails: fn(u32) -> bool) -> Harness {
-    let face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    cover_loop_with(artwork, face_lost, fails, Step::Fail(DETECT_RETRY), PACED)
-}
-
 /// A loop on `artwork` under `face_lost` whose model finds nothing and does
 /// `failure` on the frames `fails` names, under `limits`; its start-up
 /// frame read.
@@ -408,21 +402,6 @@ fn cover_loop_with(
     harness.next();
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     harness
-}
-
-#[test]
-fn image_cover_follows_cover_policy_when_model_returns_nothing() {
-    let mut harness = image_cover_loop(with_background(Some(quadrants())), |_| false);
-    let sent = harness.send(2, 600);
-    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
-    let expected: Vec<u8> = (0..HEIGHT)
-        .flat_map(|y| (0..WIDTH).flat_map(move |x| quadrant_pixel(x, y)))
-        .collect();
-    assert!(sent.bytes == expected, "the frame is not the picture");
-    assert_eq!(bare_pixels(&sent, 2, whole_frame()), 0);
-    let status = harness.wait_status(|status| status.sent == 3);
-    assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(image)));
 }
 
 /// 영상을 끄기 as the window asks for it, with a background picture that
@@ -448,7 +427,7 @@ fn the_cover_option_sends_and_reports_the_solid_fill() {
     harness.next();
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     let sent = harness.send(2, 600);
-    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let solid = FaceLostSetting::WholeFrameCover;
     assert_eq!(sent.policy, PolicyOutput::FaceNotFound(solid));
     assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK));
     let status = harness.wait_status(|status| status.sent == 3);
@@ -459,7 +438,7 @@ fn the_cover_option_sends_and_reports_the_solid_fill() {
 /// or time-out sends the neutral frame, not the black frame.
 #[test]
 fn whole_frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
-    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let solid = FaceLostSetting::WholeFrameCover;
     let mut harness = cover_loop_with(
         with_background(Some(quadrants())),
         solid,
@@ -501,16 +480,6 @@ const STUDIO_FLOOR: [u8; 4] = [0xcb, 0xd6, 0xdd, 0xff];
 /// frame's last row, outside [`FACE_A_REGION`].
 const ON_THE_FLOOR: LandmarkPoint = LandmarkPoint { x: 64, y: 70 };
 
-/// The pixel at [`ON_THE_FLOOR`] of the face-lost cover with the 이미지 fill
-/// drawn from `artwork`.
-fn face_lost_picture_pixel(artwork: BundledArtwork) -> [u8; 4] {
-    let mut harness = image_cover_loop(artwork, |_| false);
-    let sent = harness.send(2, 600);
-    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
-    pixel_at(&sent, ON_THE_FLOOR)
-}
-
 /// The pixel at [`ON_THE_FLOOR`] of a frame under 배경 이미지 drawn from
 /// `artwork` while the segmenter yields no matte (every build fails), so
 /// the picture stands alone outside face A's cover.
@@ -533,13 +502,11 @@ fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8
 }
 
 /// The picture the source decodes (the stored `background-picture`) is the
-/// one both the face-lost cover's 이미지 fill and the 이미지 background draw.
+/// one the 이미지 background draws.
 #[test]
-fn the_stored_background_picture_is_the_one_a_cover_draws() {
+fn the_stored_background_picture_is_the_one_the_background_draws() {
     let studio = || load_with(BackgroundPicture::Studio);
-    assert_eq!(face_lost_picture_pixel(studio().unwrap()), STUDIO_FLOOR);
     assert_eq!(no_matte_background_pixel(studio()), STUDIO_FLOOR);
-    assert_ne!(face_lost_picture_pixel(load().unwrap()), STUDIO_FLOOR);
     assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
 }
 
@@ -583,8 +550,7 @@ fn freeze_loop_finding(found: impl Fn(u32) -> bool + Send + Sync + 'static) -> H
 }
 
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 /// No face ever found, so nothing was kept: the cover draws the solid fill
 /// and says so through the output thread's wrapper, and the frame is sent

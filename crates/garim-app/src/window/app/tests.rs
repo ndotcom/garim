@@ -31,7 +31,6 @@ use garim_capture::fake::{FakePicture, Layout};
 use garim_core::{
     CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLostSetting,
     Frame, FrameMut, FrameSize, PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
-    WholeFrameFill,
 };
 use garim_render::{EmojiChoice, MosaicSize};
 use garim_vcam::{ReaderCount, SessionState};
@@ -5587,11 +5586,7 @@ fn choosing_cover_asks_for_the_solid_cover() {
             let case = format!("{background:?} {picture}");
             assert_eq!(app.saved.user.face_lost, FaceLost::Cover, "{case}");
             let asked = next_start(&app, &seen);
-            assert_eq!(
-                asked.face_lost,
-                FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-                "{case}"
-            );
+            assert_eq!(asked.face_lost, FaceLostSetting::WholeFrameCover, "{case}");
             let named = background == BackgroundEffect::Picture && picture;
             assert_eq!(asked.render.picture.is_some(), named, "{case}");
         }

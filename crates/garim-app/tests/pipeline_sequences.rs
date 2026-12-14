@@ -166,7 +166,7 @@ fn keeps_the_tag(sent: &Sent) -> bool {
         sent.policy,
         PolicyOutput::Neutral
             | PolicyOutput::FaceNotFound(
-                FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover(_)
+                FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover
             )
     );
     !whole_frame && sent.bytes[..3] != [sequences::MARKER; 3]

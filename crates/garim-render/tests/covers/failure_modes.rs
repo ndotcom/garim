@@ -7,8 +7,7 @@
 use garim_core::{
     CoverMargin, CoverPlan, CoverPolicy, CoverStyle, FaceLandmarks, FaceLostSetting, FaceTrack,
     Fallback, FrameBuffer, LandmarkPoint, Observation, OutputFrame, OutputLoan, PersonSignal,
-    PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill,
-    compose,
+    PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, compose,
 };
 
 use crate::common::*;
@@ -106,8 +105,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
     let camera = pattern(size(64, 36));
     let settings_under_test = [
         FaceLostSetting::StrongBlur,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+        FaceLostSetting::WholeFrameCover,
         FaceLostSetting::ShowAsIs,
     ];
     for setting in settings_under_test {
@@ -131,7 +129,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
             let camera_pixel = opaque(pixel(&camera, x as u32, y as u32));
             equal_to_camera += usize::from(got == camera_pixel);
             match setting {
-                FaceLostSetting::WholeFrameCover(_) => assert_eq!(got, WHOLE_FRAME_BLACK),
+                FaceLostSetting::WholeFrameCover => assert_eq!(got, WHOLE_FRAME_BLACK),
                 FaceLostSetting::ShowAsIs => assert_eq!(got, camera_pixel),
                 FaceLostSetting::StrongBlur => {
                     assert_eq!(got, pixel(&expected, x as u32, y as u32));
@@ -171,30 +169,6 @@ fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
     pipeline
 }
 
-/// With 배경 이미지 and a picture, nothing found past the start-up wait
-/// draws the picture: every pixel is the fitted picture's, none the
-/// camera's.
-#[test]
-fn image_cover_follows_cover_policy_when_model_returns_nothing() {
-    let camera = pattern(size(64, 36));
-    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    let mut pipeline = pipeline_with_picture(&camera);
-    let mut slot = uniform(camera.size(), [0; 4]);
-    let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
-    assert!(first.is_neutral());
-    let output = pipeline.run(&camera, (1, 600), Ok(&[]), setting, &mut slot);
-    assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
-    for (x, y) in output_positions(&output) {
-        let block = (x / 8 + y / 6) % 2 == 0;
-        let expected = if block {
-            [0x30, 0x90, 0x50, 0xFF]
-        } else {
-            [0x90, 0x30, 0x70, 0xFF]
-        };
-        assert_eq!(output_pixel(&output, x, y), expected, "({x}, {y})");
-    }
-}
-
 /// Under the background effect 이미지 with a picture, a face-model error
 /// after a covered frame is the neutral frame, not the picture and not the
 /// camera (ADR-0028, item 5: the face models' faults keep the neutral
@@ -224,7 +198,7 @@ fn background_picture_sends_neutral_frame_when_model_errors_or_times_out() {
 #[test]
 fn whole_frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     let camera = pattern(size(64, 36));
-    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let setting = FaceLostSetting::WholeFrameCover;
     let face = [detected_face()];
     for recovery in [Recovery::Retry, Recovery::Restart] {
         let error = StageError {
@@ -485,8 +459,7 @@ fn compose_sends_neutral_for_a_frame_of_another_size() {
 }
 
 const FREEZE: FaceLostSetting = FaceLostSetting::Freeze;
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 impl Pipeline {
     /// 모자이크 with the frame kept for 마지막 화면에서 멈추기.

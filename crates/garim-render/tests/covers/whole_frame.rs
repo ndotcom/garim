@@ -5,18 +5,13 @@
 //! draws it alone: the effect 이미지 under `NoPerson` with no matte
 //! (ADR-0028, item 4), which copies the fitted picture with alpha 0xFF.
 
-use garim_core::{
-    FaceLostSetting, FrameBuffer, FrameMut, FrameSize, PixelFormat, PolicyOutput, WholeFrameFill,
-};
+use garim_core::{FaceLostSetting, FrameBuffer, FrameMut, FrameSize, PixelFormat, PolicyOutput};
 use garim_render::{BackgroundEffect, CoverPicture, FittedPicture, RenderSettings};
 use proptest::prelude::*;
 
 use crate::common::*;
 
-const IMAGE: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 /// `style` under the background effect 이미지.
 fn picture_effect(style: garim_core::CoverStyle) -> RenderSettings {
@@ -83,18 +78,6 @@ fn the_solid_fill_ignores_a_picture() {
         artwork,
     );
     let out = draw(&mut cover, &camera, SOLID, &[]);
-    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
-}
-
-#[test]
-fn no_picture_draws_the_solid_fill() {
-    let camera = pattern(size(32, 18));
-    let out = draw_with(
-        settings(garim_core::CoverStyle::Mosaic),
-        &camera,
-        IMAGE,
-        &[],
-    );
     assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 }
 

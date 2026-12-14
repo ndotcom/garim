@@ -972,10 +972,6 @@ mod tests {
             korean.label("state-strip-other-feeder"),
             "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요"
         );
-        assert_eq!(
-            korean.label("state-strip-face-lost-image"),
-            "얼굴을 못 찾아서 배경 이미지를 보내고 있어요"
-        );
         // The Korean is the maintainer's accepted text; the English a draft.
         let solid = "state-strip-face-lost-solid";
         assert_eq!(

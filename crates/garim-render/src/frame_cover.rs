@@ -12,7 +12,7 @@
 
 use garim_core::{
     Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut, FrameSize,
-    PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
+    PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError,
 };
 
 mod masks;
@@ -51,9 +51,9 @@ pub(crate) const FATAL: StageError = StageError {
 
 /// The whole-frame solid cover: pure black, opaque (BGRA). Fixed, whatever
 /// the mask's colour (ADR-0004, amendment of 2026-12-14). It fills the
-/// frame for `WholeFrameFill::Solid`, for `WholeFrameFill::Image` when the
-/// cover holds no picture, and for the freeze when no kept frame may be
-/// sent. It is not the neutral frame (mid-grey, `garim_core`).
+/// frame for `FaceLostSetting::WholeFrameCover`, and for the freeze when no
+/// kept frame may be sent. It is not the neutral frame (mid-grey,
+/// `garim_core`).
 const WHOLE_FRAME_SOLID: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
 
 /// The columns `x0..x1` and rows `y0..y1` of a rectangle inside the frame.
@@ -110,15 +110,11 @@ impl Span {
 /// in the cover: a rebuilt cover, or a new capture generation, starts
 /// every track afresh, whose first frame is placed unfiltered.
 ///
-/// [`WholeFrameFill::Image`] (<https://github.com/ndotcom/garim/issues/50>)
-/// draws the artwork's [`crate::FittedPicture`], copied row by row with
-/// alpha 0xFF, so every pixel is the picture's and none the camera's. With
-/// no picture, or one fitted to another size than the cover's (dropped
-/// when the cover is built), it draws the whole-frame solid cover, black,
-/// which holds no camera pixel either. [`WholeFrameFill::Solid`] ignores
-/// the picture.
+/// `FaceLostSetting::WholeFrameCover` (영상을 끄기) draws the whole-frame
+/// solid cover, black, over every pixel; it takes no picture and holds no
+/// camera pixel (ADR-0004, amendment of 2026-12-14).
 ///
-/// `FaceLostSetting::Freeze` (마지막 화면에서 멈추기): with
+/// `FaceLostSetting::Freeze` (마지막 장면에서 멈추기): with
 /// [`RenderSettings::keep_covered`], the cover keeps a copy of the last
 /// frame it drew `Covered` in which every region was a face detected in
 /// that frame, after the draw succeeded; never a `Holding`, `FaceNotFound`
@@ -208,9 +204,9 @@ impl FrameCover {
     /// with a background effect two frame-sized pictures (the composite and
     /// the blurred camera, about 7.4 MB at 1280x720, 16.6 MB at 1920x1080
     /// and 66 MB at 3840x2160), made once per cover; a new frame size is a
-    /// new cover. A
-    /// whole-frame picture fitted to another size than `size` is dropped
-    /// (the solid fill is drawn instead), not refused.
+    /// new cover. The
+    /// background effect's picture fitted to another size than `size` is
+    /// dropped (이미지's backdrop is then the mask colour), not refused.
     /// Fails (stage `Render`, `Fatal`) only when a scratch size for `size`
     /// overflows.
     pub fn new(
@@ -241,7 +237,9 @@ impl FrameCover {
             .as_ref()
             .is_some_and(|p| p.size() != size)
         {
-            tracing::debug!("whole-frame picture of another size dropped: the solid fill is drawn");
+            tracing::debug!(
+                "background picture of another size dropped: the backdrop is the mask colour"
+            );
             artwork.whole_frame = None;
         }
         tracing::debug!(
@@ -383,8 +381,8 @@ impl FrameCover {
             PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => {
                 self.draw_lost_blur(input, out)
             }
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(choice)) => {
-                self.draw_whole_frame(choice, out)
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover) => {
+                self.draw_whole_frame(out)
             }
             // Covering switched off is drawn as the scene with nobody is:
             // the camera picture with the background effect, no region.
@@ -584,24 +582,11 @@ impl FrameCover {
         kept.for_stand(frame.generation(), frame.time(), request.not_before)
     }
 
-    /// The picture when `choice` is `Image` and the cover holds one (always
-    /// of the cover's size, `new` drops any other), else the solid black
-    /// ([`WHOLE_FRAME_SOLID`], not the mask colour). Neither holds a camera
-    /// pixel.
-    fn draw_whole_frame(
-        &self,
-        choice: WholeFrameFill,
-        out: &mut FrameMut<'_>,
-    ) -> Result<(), StageError> {
-        match (choice, &self.artwork.whole_frame) {
-            (WholeFrameFill::Image, Some(picture)) => {
-                copy_rows(picture.bgra(), self.row_bytes, out)
-            }
-            (WholeFrameFill::Image | WholeFrameFill::Solid, _) => {
-                let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
-                fill(out, span, WHOLE_FRAME_SOLID)
-            }
-        }
+    /// The solid black ([`WHOLE_FRAME_SOLID`], not the mask colour) over
+    /// every pixel; no camera pixel.
+    fn draw_whole_frame(&self, out: &mut FrameMut<'_>) -> Result<(), StageError> {
+        let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
+        fill(out, span, WHOLE_FRAME_SOLID)
     }
 
     /// The kept frame when it may be sent for this frame, else the solid
