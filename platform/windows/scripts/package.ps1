@@ -134,6 +134,15 @@ $LgplText = 'platform/windows/LICENSES/LGPL-2.1-or-later.txt'
 $LgplTextInstalled = 'licenses\LGPL-2.1-or-later.txt'
 $LgplTextSha256 = 'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551'
 
+# The LGPL-3.0 text, of the version under which Garim takes that adapted
+# code (as "any later version" allows): gnulib's doc/COPYING.LESSERv3, the
+# FSF's text byte for byte. Where it lies, where it is installed, and its
+# SHA-256; the two source files name the repository path; a test holds all
+# of it.
+$Lgpl3Text = 'platform/windows/LICENSES/LGPL-3.0-or-later.txt'
+$Lgpl3TextInstalled = 'licenses\LGPL-3.0-or-later.txt'
+$Lgpl3TextSha256 = 'e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118'
+
 $Utf8NoBom = New-Object Text.UTF8Encoding($false)
 
 # A file's lines, the same whether it was checked out with LF or CRLF.
