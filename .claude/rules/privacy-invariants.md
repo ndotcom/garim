@@ -371,6 +371,34 @@ that weakens one needs an ADR and explicit user approval.
    killed process removed at the next write), so that a desktop never
    reads half an entry (entered by the coordinator on 2026-12-02 on the
    maintainer's word to proceed; to be reviewed by them).
+   Garim also deletes in one place outside the config dir, on macOS: its
+   update directory, `<the user's cache directory>/<Garim's bundle
+   identifier>/update` (maintainer, 2026-12-14: "응", to this sentence
+   as it was shown to them; the clause on a listing that fails was added
+   after, as a precision the privacy reviewer found, and removes nothing
+   more). It does so at a start that has taken the one-instance lock and
+   opens the window (the only such start today; a start with no window,
+   when one is built, sweeps too), and only when its program runs from
+   `/Applications/Garim.app`. It deletes there: an entry named `new`,
+   `old` or `refused` (in any ASCII letter case): a directory with
+   everything under it, anything that is not a directory by itself (a
+   link is removed, never followed); and anything that is not a
+   directory whose name ends in `.zip` (in lower case) and consists only
+   of ASCII letters, digits, `.`, `_` and `-` (at most 250 bytes), or
+   such a name followed by `.part` (a directory of such a name is left).
+   Everything else there is left and counted (a listing that fails
+   partway ends the sweep: what was removed stays removed, and one
+   warning is logged without counts). The update directory itself and
+   the directories above it are never removed. When removing such a
+   directory fails, Garim gives every directory of that tree that it can
+   reach, its top included, mode 0700 and tries once more; the modes
+   stay if that fails too. It writes nothing else, and in this version
+   creates nothing there. Nothing is swept unless the update directory,
+   its parent and that parent's parent are real directories of one owner
+   whose mode bits give neither group nor others write, the update
+   directory's mode has no group or other bit at all, and its path holds
+   no `..`; access control lists are not read. A log line gives counts
+   only, never a name or a path.
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through,
    with covering on and with it off?

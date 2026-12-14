@@ -164,6 +164,11 @@ fn open_window(
     // Only a start that opens the window's loop reaches this, so a start by
     // the camera that hands over never begins the check (ADR-0029).
     garim_app::platform::start_self_check(updates.self_check());
+    // After the lock, and like the check above never in a start by the
+    // camera (ADR-0029, "Amendment, 2026-12-14 (fourth): which start sweeps
+    // the update directory"); on a thread of its own, so the window does
+    // not wait for it.
+    garim_app::platform::clear_update_leftovers();
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -720,6 +725,43 @@ mod tests {
             let ordered = bound.is_some() && bound < started && started < parts && parts < seam;
             assert!(ordered, "{ending:?}: {body}");
             assert_eq!(file.matches("start_self_check(").count(), 1, "{file}");
+        }
+    }
+
+    /// Whether `main`, compacted, calls the sweep of the update directory
+    /// once, in `open_window`, after the marker is read (so after the lock
+    /// step) and before the window runs.
+    fn clears_leftovers_in_order(file: &str) -> bool {
+        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let Some(start) = file.find("fnopen_window(") else {
+            return false;
+        };
+        let Some(end) = file[start..].find("fnfallback_theme_for(") else {
+            return false;
+        };
+        let body = &file[start..start + end];
+        let read = body.find("letmarker=garim_app::platform::restart_marker();");
+        let cleared = body.find(call);
+        let run = body.find("garim_app::window::run(settled,parts)");
+        let once = file.matches(concat!("clear_update_", "leftovers(")).count() == 1;
+        once && read.is_some() && read < cleared && cleared < run
+    }
+
+    /// The window's start alone sweeps the update directory: after the lock
+    /// step (`open_window` is reached only with the lock taken, never by a
+    /// start by the camera) and before the window. A copy with the call
+    /// moved before the marker is read is refused.
+    #[test]
+    fn the_leftovers_are_cleared_in_the_window_start_after_the_marker_and_before_the_window() {
+        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let read = "letmarker=garim_app::platform::restart_marker();";
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            assert!(clears_leftovers_in_order(&file), "{ending:?}: {file}");
+            let planted = file
+                .replacen(call, "", 1)
+                .replacen(read, &format!("{call}{read}"), 1);
+            assert!(!clears_leftovers_in_order(&planted), "{ending:?}");
         }
     }
 
