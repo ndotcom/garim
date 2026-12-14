@@ -246,6 +246,9 @@ struct SegmentStage {
     /// This frame fell back to the landscape model: it posts nothing (its
     /// box was filled for the model left). Cleared at each frame's start.
     fell_back: bool,
+    /// This frame stored the fall-back, by any of its three ways: its one
+    /// line is logged after the mailbox's section. Taken by `frame_on`.
+    announce: bool,
 }
 
 /// What the caller of a rule does after it: nothing more, or fall back to
@@ -310,6 +313,7 @@ impl SegmentStage {
             anchor: None,
             reported: BackgroundState::Off,
             fell_back: false,
+            announce: false,
         }
     }
 
@@ -376,6 +380,13 @@ impl SegmentStage {
         if (filled && !posted) || closed_now || wait_began {
             self.own.fill(0.0);
         }
+        if std::mem::take(&mut self.announce) {
+            // After the section: no line is written under the mailbox's lock.
+            tracing::warn!(
+                kind = "landscape",
+                "the background effect fell back to another model"
+            );
+        }
         self.reported = self.state(now, timeout);
     }
 
@@ -434,7 +445,7 @@ impl SegmentStage {
                 if self.closed == (Closed::Older { preparing: true })
                     && self.past_bound(step, now) =>
             {
-                self.choice.fall_back();
+                self.store_fall_back();
                 After::Nothing
             }
             _ => After::Nothing,
@@ -451,7 +462,7 @@ impl SegmentStage {
     /// own box is zeroed, the failure count restarts, the stage is open and
     /// this frame posts nothing.
     fn fall_back(&mut self, desk: &mut Desk<'_>, link: &MatteLink) {
-        self.choice.fall_back();
+        self.store_fall_back();
         desk.switch_off();
         // The mailbox's lock, then the store's, as `generation_seen` holds
         // them.
@@ -460,10 +471,19 @@ impl SegmentStage {
         self.failures = Failures::default();
         (self.closed, self.wait_from) = (Closed::Open, None);
         (self.ran, self.fell_back) = (false, true);
-        tracing::warn!(
-            kind = "landscape",
-            "the background effect fell back to another model"
-        );
+    }
+
+    /// Stores the fall-back in the run's choice, the one thing all three
+    /// ways of falling back share. Only from the multiclass model: then the
+    /// failure count, which was that model's, restarts, and the frame's one
+    /// line is asked for; a choice already at the landscape model is left,
+    /// with its count.
+    fn store_fall_back(&mut self) {
+        if self.choice.kind() == SegmenterKind::Multiclass {
+            self.choice.fall_back();
+            self.failures = Failures::default();
+            self.announce = true;
+        }
     }
 
     /// Applies a report by the state it finds; `settled` is whether no step
@@ -566,7 +586,7 @@ impl SegmentStage {
         }
         let hung = Closed::Hung { step: step.stamp };
         if preparing(step) {
-            self.choice.fall_back();
+            self.store_fall_back();
             self.closed = hung;
             return After::Nothing;
         }
@@ -3852,13 +3872,6 @@ mod tests {
         overrun_then(Outcome::Failed(FailureKind::Build));
     }
 
-    /// As the error: the matte thread reports a panic in a build as `Build`
-    /// (`a_panic_in_the_build_after_a_mismatch_drop_is_a_build_failure`).
-    #[test]
-    fn an_overrun_preparation_that_panics_reopens_with_the_landscape_model() {
-        overrun_then(Outcome::Failed(FailureKind::Build));
-    }
-
     /// A preparation held past its bound, then `outcome`: the stage
     /// reopens, its count unchanged, and the next post is a landscape
     /// build.
@@ -3897,7 +3910,10 @@ mod tests {
     }
 
     /// Two `Restart`s of the multiclass model, then a preparation past its
-    /// bound: hung, not closed by the rule; the overrun is not counted.
+    /// bound: hung, not closed by the rule; the overrun is not counted and
+    /// the count, which was the model left behind's, restarts. The landscape
+    /// model then has the rule's three chances: its first two `Restart`s do
+    /// not close the stage, the third does.
     #[test]
     fn two_multiclass_restarts_then_an_overrun_is_hung_not_closed() {
         let mut p = Protocol::multiclass_built();
@@ -3928,8 +3944,90 @@ mod tests {
         assert_eq!(state, Background::Starting);
         assert_eq!(p.on(n, bound), Background::NotAnswering);
         assert!(p.hung(), "hung, not closed");
-        assert_eq!(p.count(), 2, "the overrun is not counted");
+        assert_eq!(p.count(), 0, "the count restarts with the fall-back");
         assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+        // The late session returns; the stage reopens and posts landscape.
+        p.finish(Outcome::Built);
+        let (mut n, mut millis) = (n + 1, bound + 100);
+        p.on(n, millis);
+        for restarts in 1..=3 {
+            // A landscape build, then a run that fails `Restart`.
+            for outcome in [Outcome::Built, Outcome::Failed(FailureKind::Restart)] {
+                (n, millis) = (n + 1, millis + 200);
+                p.on(n, millis);
+                assert_eq!(p.take_kind().0, SegmenterKind::Landscape, "{restarts}");
+                p.finish(outcome);
+            }
+            (n, millis) = (n + 1, millis + 200);
+            p.on(n, millis);
+            assert_eq!(p.count(), restarts, "{restarts}");
+            let closed = p.stage.closed == Closed::ByRule;
+            assert_eq!(closed, restarts == 3, "closed after {restarts}");
+        }
+    }
+
+    /// A preparation stuck across an off and on restarts the count where it
+    /// stores the fall-back, as the overrun of a preparation does.
+    #[test]
+    fn a_fall_back_across_an_off_and_on_restarts_the_count() {
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        p.off();
+        p.on(2, 100);
+        // A count left from before (the edge keeps the stretch, not the
+        // count; set here as a count the stage could carry).
+        p.stage.failures.count = 2;
+        let bound = 100 + preparation_millis();
+        p.frames(3, 200, bound);
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape, "premise");
+        assert_eq!(p.count(), 0);
+    }
+
+    /// Each fall-back logs one line, with the kind and nothing else, after
+    /// the mailbox's section: at a preparation's overrun, at a preparation
+    /// stuck across an off and on, and by a failure; a later frame logs no
+    /// second one.
+    #[test]
+    fn each_fall_back_logs_one_line_with_the_kind() {
+        let line = "the background effect fell back to another model";
+        let count = |text: &str| text.matches(line).count();
+        // The overrun.
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        let bound = preparation_millis();
+        let (n, _) = p.frames(2, 100, bound - 1);
+        let text = crate::test_log::captured(|| {
+            p.on(n, bound);
+        });
+        assert_eq!(count(&text), 1, "{text}");
+        assert!(text.contains("kind=\"landscape\""), "{text}");
+        let text = crate::test_log::captured(|| {
+            p.on(n + 1, bound + 100);
+        });
+        assert_eq!(count(&text), 0, "{text}");
+        // Across an off and on.
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        p.off();
+        let bound = 100 + preparation_millis();
+        let (n, _) = p.frames(2, 100, bound - 1);
+        let text = crate::test_log::captured(|| {
+            p.on(n, bound);
+            p.on(n + 1, bound + 100);
+        });
+        assert_eq!(count(&text), 1, "{text}");
+        // By a failure.
+        let mut p = Protocol::multiclass_built();
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Fatal));
+        let text = crate::test_log::captured(|| {
+            p.on(3, 200);
+            p.on(4, 300);
+        });
+        assert_eq!(count(&text), 1, "{text}");
     }
 
     /// A built segmenter, a success and a `Fatal` written between the last

@@ -865,7 +865,12 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() 
         let mut n = 1;
         while harness.status_now().background != BackgroundState::CannotRun {
             assert!(n < 60, "{background:?}: never closed");
-            assert!(!is_neutral(&step(&mut harness, n)), "{background:?} {n}");
+            let sent = step(&mut harness, n);
+            // A bare camera frame is neither: it has no cover over face A.
+            let with_matte = status_of_last_sent(&harness).matte_available;
+            let drawn = no_matte_output(&sent, n, background) || with_matte;
+            assert!(drawn && !is_neutral(&sent), "{background:?} {n}");
+            assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{background:?} {n}");
             n += 1;
         }
         for n in n..n + 3 {
@@ -898,9 +903,12 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() 
     }
 }
 
-/// While the multiclass model is being prepared every frame is byte for
-/// byte the frame of a run with no segmenter: ADR-0028's output without a
-/// matte, neither the neutral frame nor the camera's.
+/// While the multiclass model is being prepared, up to just before its
+/// bound, every frame is byte for byte the frame of a run with no
+/// segmenter at all (the product's factory given no model): ADR-0028's
+/// output without a matte, neither the neutral frame nor the camera's. The
+/// stage never reads not answering meanwhile and the choice stays
+/// multiclass: a preparation is not held to the one-second bound.
 #[test]
 fn frames_during_preparation_equal_the_no_matte_output() {
     for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
@@ -909,23 +917,29 @@ fn frames_during_preparation_equal_the_no_matte_output() {
             ..multiclass(background)
         }
         .start();
-        let mut without = Setup {
-            segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
-            ..setup(background)
-        }
-        .start();
+        let mut without = setup(background)
+            .start_with_segmenter(|_| garim_app::pipeline::segmenter_factory_or_none(None));
         assert!(is_neutral(&preparing.next()) && is_neutral(&without.next()));
-        for n in 1..=10 {
-            let sent = step(&mut preparing, n);
-            assert_eq!(
-                sent.bytes,
-                step(&mut without, n).bytes,
-                "{background:?} {n}"
-            );
+        let bound = 100 + preparation_millis();
+        // Frame 1 at 100 ms is the switch-on and the preparation's input;
+        // the others half a second apart, the last just before the bound.
+        let times = [100].into_iter().chain((600..bound).step_by(500));
+        for (n, millis) in (1..).zip(times.chain([bound - 1])) {
+            let sent = step_at(&mut preparing, n, millis);
+            let other = step_at(&mut without, n, millis);
+            assert_eq!(sent.bytes, other.bytes, "{background:?} {n} at {millis} ms");
             assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
+            let state = preparing.status_now().background;
+            assert_ne!(state, BackgroundState::NotAnswering, "{background:?} {n}");
+            if n == 1 {
+                preparing.segmenter.wait_held(1);
+            }
         }
-        preparing.segmenter.wait_held(1);
-        assert_eq!(preparing.status_now().background, BackgroundState::Starting);
+        assert_eq!(
+            preparing.choice.kind(),
+            SegmenterKind::Multiclass,
+            "{background:?}"
+        );
         preparing.finish();
     }
 }
@@ -1079,8 +1093,11 @@ fn a_preparation_held_past_its_bound_is_not_answering_then_reopens_with_the_land
     harness.segmenter.wait_alive(1);
 }
 
-/// A preparation that answers within its bound is never reported as not
-/// answering, and the multiclass model then runs.
+/// A preparation that answers within its bound, held past the hold bound,
+/// is never reported as not answering, and the multiclass model then runs.
+/// It is released three seconds in; the frames after it, 100 ms apart, all
+/// come before the preparation bound, and the test waits for the build to
+/// have returned before it delivers them, so no frame races the report.
 #[test]
 fn a_preparation_held_under_its_bound_is_never_reported_hung() {
     let mut harness = Setup {
@@ -1091,17 +1108,17 @@ fn a_preparation_held_under_its_bound_is_never_reported_hung() {
     assert!(is_neutral(&harness.next()));
     step_at(&mut harness, 1, 100);
     harness.segmenter.wait_held(1);
+    let released = 3100;
     let bound = 100 + preparation_millis();
-    let n = never_not_answering(&mut harness, 2, 600, bound);
+    let n = never_not_answering(&mut harness, 2, 600, released);
     harness.segmenter.release();
-    let (mut n, mut millis) = (n, bound - 50);
+    harness.segmenter.wait_alive(1);
+    let (mut n, mut millis) = (n, released);
     while harness.status_now().background != BackgroundState::Running {
-        assert!(n < 40, "never running");
-        assert_ne!(
-            harness.status_now().background,
-            BackgroundState::NotAnswering
-        );
+        assert!(millis < bound, "not running before the bound");
         step_at(&mut harness, n, millis);
+        let state = harness.status_now().background;
+        assert_ne!(state, BackgroundState::NotAnswering, "{n} at {millis} ms");
         (n, millis) = (n + 1, millis + 100);
     }
     assert_eq!(
@@ -1239,4 +1256,209 @@ fn switching_off_and_on_during_a_preparation_keeps_starting_until_the_preparatio
         harness.segmenter.segmenter_kinds(),
         [SegmenterKind::Multiclass, SegmenterKind::Landscape]
     );
+}
+
+/// A preparation whose build panics falls back, as a build's error does,
+/// and the landscape model serves; no frame is neutral meanwhile.
+#[test]
+fn a_panicking_preparation_falls_back_and_the_landscape_model_serves() {
+    let mut harness = Setup {
+        segmenter_builds: script(|k| {
+            if k == 0 {
+                SegmentBuild::Panic
+            } else {
+                SegmentBuild::Ok
+            }
+        }),
+        ..multiclass(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let mut n = 1;
+    while harness.status_now().background != BackgroundState::Running {
+        assert!(n < 30, "never running");
+        assert!(!is_neutral(&step(&mut harness, n)), "{n}");
+        n += 1;
+    }
+    assert_eq!(
+        harness.segmenter.segmenter_kinds(),
+        [SegmenterKind::Multiclass, SegmenterKind::Landscape]
+    );
+    assert_eq!(harness.choice.kind(), SegmenterKind::Landscape);
+}
+
+/// A segmenter of the multiclass kind that reports every run to the probe
+/// and answers 1.0 everywhere on its kind's part.
+struct Square;
+
+impl garim_app::pipeline::Segment for Square {
+    fn segment(
+        &mut self,
+        _: &[f32],
+        probabilities: &mut [f32],
+    ) -> Result<(), garim_core::StageError> {
+        let own = probabilities.len().min(SegmenterKind::Multiclass.len());
+        probabilities[..own].fill(1.0);
+        Ok(())
+    }
+
+    fn kind(&self) -> SegmenterKind {
+        SegmenterKind::Multiclass
+    }
+}
+
+/// The probing wrapper says the kind of what it wraps: a wrapped
+/// multiclass segmenter is built once and runs, not dropped and built again
+/// at every input as one of another kind.
+#[test]
+fn the_probing_wrapper_forwards_the_kind_of_what_it_wraps() {
+    let mut harness = multiclass(BackgroundEffect::Blur).start_with_segmenter(|probe| {
+        move || {
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probed = ProbedSegmenter::new(Square, std::sync::Arc::clone(&probe), flag);
+            Ok::<_, garim_core::StageError>(probed)
+        }
+    });
+    assert!(is_neutral(&harness.next()));
+    let mut n = 1;
+    while harness.status_now().background != BackgroundState::Running {
+        assert!(n < 20, "never running");
+        step(&mut harness, n);
+        n += 1;
+    }
+    assert_eq!(harness.segmenter.builds(), 1);
+}
+
+/// A fall-back holds across a loop restart: a second loop started with the
+/// same run's choice (as each loop of one `Source` is) builds the landscape
+/// model only.
+#[test]
+fn a_fall_back_holds_across_a_loop_restart() {
+    let choice = std::sync::Arc::new(garim_app::pipeline::SegmenterChoice::new(
+        SegmenterKind::Multiclass,
+    ));
+    let fatal_first = script(|k| {
+        if k == 0 {
+            SegmentBuild::Fail(SEGMENT_FATAL)
+        } else {
+            SegmentBuild::Ok
+        }
+    });
+    let mut first = Setup {
+        shared_choice: Some(std::sync::Arc::clone(&choice)),
+        segmenter_builds: fatal_first,
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&first.next()));
+    let mut n = 1;
+    while first.status_now().background != BackgroundState::Running {
+        assert!(n < 30, "never running");
+        step(&mut first, n);
+        n += 1;
+    }
+    first.finish();
+    assert_eq!(choice.kind(), SegmenterKind::Landscape, "premise");
+    let mut second = Setup {
+        shared_choice: Some(std::sync::Arc::clone(&choice)),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&second.next()));
+    let mut n = 1;
+    while second.status_now().background != BackgroundState::Running {
+        assert!(n < 30, "never running");
+        step(&mut second, n);
+        n += 1;
+    }
+    assert_eq!(
+        second.segmenter.segmenter_kinds(),
+        [SegmenterKind::Landscape]
+    );
+}
+
+/// After a fall-back by three unanswered multiclass runs the smoothing
+/// starts clean: the landscape model's first matte (weights 1.0) is byte
+/// for byte the one of a run that started with it. The multiclass runs
+/// answer 0.0, each held past the hold bound and then released.
+#[test]
+fn the_first_landscape_matte_after_three_unanswered_runs_equals_a_fresh_start() {
+    const CHECK: u32 = 60;
+    let held = |n| {
+        if n == CHECK {
+            Step::Hold([Some(face_a()), None])
+        } else {
+            one(face_a())
+        }
+    };
+    let cover = |n| {
+        if n == CHECK {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    };
+    let mut fell_back = Setup {
+        segment: script(|_| SegmentStep::Probabilities(1.0)),
+        multiclass_segment: Some(script(|n| {
+            if n >= 2 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Probabilities(0.0)
+            }
+        })),
+        detect: script(held),
+        cover: script(cover),
+        ..multiclass(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&fell_back.next()));
+    // Frames 200 ms apart: each held run is unanswered within six.
+    let mut n = 1;
+    for hang in 1..=3 {
+        while fell_back.status_now().background != BackgroundState::NotAnswering {
+            assert!(n < 40, "hang {hang} never declared");
+            step_at(&mut fell_back, n, u64::from(n) * 200);
+            n += 1;
+        }
+        fell_back.segmenter.release();
+        if hang < 3 {
+            while fell_back.status_now().background == BackgroundState::NotAnswering {
+                assert!(n < 40, "hang {hang} never reopened");
+                step_at(&mut fell_back, n, u64::from(n) * 200);
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(fell_back.choice.kind(), SegmenterKind::Landscape);
+    let after = check_frame(&mut fell_back, n, CHECK);
+    let mut fresh = Setup {
+        segment: script(|_| SegmentStep::Probabilities(1.0)),
+        detect: script(held),
+        cover: script(cover),
+        ..setup(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&fresh.next()));
+    let started = check_frame(&mut fresh, 1, CHECK);
+    assert_eq!(after.bytes, started.bytes);
+}
+
+/// Frames `n` to `check - 1`, 200 ms apart, the status then reading
+/// running; then frame `check`, composed once its own run has begun (so
+/// the run before stored its matte): that frame as sent.
+fn check_frame(harness: &mut Harness, n: u32, check: u32) -> Sent {
+    for n in n..check {
+        step_at(harness, n, u64::from(n) * 200);
+    }
+    let state = harness.status_now().background;
+    assert_eq!(state, BackgroundState::Running, "before the check");
+    harness.segmenter.wait_frame(check - 1);
+    harness.deliver(check, u64::from(check) * 200);
+    harness.segmenter.wait_frame(check);
+    harness.detector.release();
+    harness.cover.wait_held(1);
+    harness.skip_sent();
+    harness.cover.release();
+    harness.next()
 }

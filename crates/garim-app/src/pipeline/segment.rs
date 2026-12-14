@@ -22,8 +22,10 @@ use super::Segment;
 use super::yunet::{loaded_runtime, timed, verified_model};
 
 /// Which model the background effect's stage uses, for one Garim run.
-/// Starts at `Multiclass` when the multiclass model file is installed,
-/// else `Landscape`. It only ever goes from `Multiclass` to `Landscape`.
+/// Starts where its maker says: the product's source makes it at
+/// `Landscape`, until the change that wires the multiclass model's provider
+/// starts it at `Multiclass` when that model is installed. It only ever
+/// goes from `Multiclass` to `Landscape`.
 /// The inference thread alone writes it; the matte thread's factory reads
 /// it. `Ordering::Relaxed` is enough and is used: every store happens
 /// inside a mailbox section and the factory reads only after the matte

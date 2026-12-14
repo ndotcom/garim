@@ -1575,6 +1575,10 @@ pub struct Setup {
     pub segmenter_builds: Script<SegmentBuild>,
     /// Where the run's choice of segmenter starts; landscape by default.
     pub segmenter_choice: SegmenterKind,
+    /// A run's choice to share with this loop in place of a new one from
+    /// `segmenter_choice`, as one `Source` shares its choice with each
+    /// loop it starts.
+    pub shared_choice: Option<Arc<SegmenterChoice>>,
     /// The scripted segmenter's step per input's frame number when it is of
     /// the multiclass kind; `None`: `segment` for both kinds.
     pub multiclass_segment: Option<Script<SegmentStep>>,
@@ -1601,6 +1605,7 @@ impl Default for Setup {
             segment: script(|_| SegmentStep::Probabilities(1.0)),
             segmenter_builds: script(|_| SegmentBuild::Ok),
             segmenter_choice: SegmenterKind::Landscape,
+            shared_choice: None,
             multiclass_segment: None,
             whole_frame: None,
             stamp_kind: false,
@@ -1728,6 +1733,13 @@ impl Setup {
         (probe, make)
     }
 
+    /// The run's choice: the shared one, or a new one at `segmenter_choice`.
+    fn choice(&self) -> Arc<SegmenterChoice> {
+        self.shared_choice
+            .clone()
+            .unwrap_or_else(|| Arc::new(SegmenterChoice::new(self.segmenter_choice)))
+    }
+
     /// The scripted segmenter's probe, factory and the run's choice, which
     /// the factory reads at each build as the product's does.
     fn scripted_segmenter(
@@ -1738,7 +1750,7 @@ impl Setup {
         Arc<SegmenterChoice>,
     ) {
         let probe = Probe::new(self.counter);
-        let choice = Arc::new(SegmenterChoice::new(self.segmenter_choice));
+        let choice = self.choice();
         let make = segmenter_factory(
             &probe,
             (Arc::clone(&self.segment), self.multiclass_segment.clone()),
@@ -1779,7 +1791,7 @@ impl Setup {
             counted.change(|state| state.builds += 1);
             built()
         };
-        let choice = Arc::new(SegmenterChoice::new(self.segmenter_choice));
+        let choice = self.choice();
         let segmenter = (probe, make_segmenter, choice);
         self.launch(
             detector,
@@ -2212,6 +2224,8 @@ impl Setup {
             open_fake(&capture, self.capture_size, NonZeroU8::MIN).unwrap();
         let made: Made = Arc::default();
         let slot = Arc::clone(&made);
+        // Before the camera's script moves out of `self`.
+        let choice = self.choice();
         let (size, ring, fails, script) = (self.size, self.ring, self.camera_fails, self.camera);
         let make_camera = move || {
             if let Some(error) = fails {
@@ -2223,7 +2237,6 @@ impl Setup {
             Ok(virtual_camera)
         };
         let (clock, read_clock) = scripted_clock(self.clock_panics_at, self.inference_clock_panics);
-        let choice = Arc::new(SegmenterChoice::new(self.segmenter_choice));
         let make_segmenter = segmenter_factory(
             &Probe::new(None),
             (Arc::clone(&self.segment), self.multiclass_segment.clone()),
@@ -2521,6 +2534,10 @@ impl<S: Segment> Segment for ProbedSegmenter<S> {
             self.out_of_range.store(true, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    fn kind(&self) -> SegmenterKind {
+        self.inner.kind()
     }
 }
 

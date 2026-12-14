@@ -41,7 +41,7 @@ use garim_core::{
     StageError,
 };
 use garim_render::{CoverArtwork, FrameCover, RenderSettings};
-use garim_vision::hooks::{MATTE_HEIGHT, MATTE_INPUT_LEN, MATTE_LEN, MATTE_WIDTH, matte_input};
+use garim_vision::{SegmenterKind, segmenter_input_for};
 
 use crate::delay::{Slept, SleptTotals};
 use crate::locked;
@@ -99,6 +99,8 @@ struct Slots {
 /// in [`MatteTable::new`]. Its `Debug` prints no weight.
 pub(crate) struct MatteTable {
     slots: Mutex<Slots>,
+    /// The kind of every matte kept, and so their length.
+    kind: SegmenterKind,
 }
 
 impl fmt::Debug for MatteTable {
@@ -113,22 +115,29 @@ fn order(stamp: FrameStamp) -> (CaptureTime, u64) {
 }
 
 impl MatteTable {
-    pub(crate) fn new() -> MatteTable {
+    /// A table of `kind`'s mattes.
+    pub(crate) fn new(kind: SegmenterKind) -> MatteTable {
         let slots = (0..TABLE_SLOTS)
             .map(|_| Slot {
                 made: None,
-                weights: vec![0.0; MATTE_LEN].into_boxed_slice(),
+                weights: vec![0.0; kind.len()].into_boxed_slice(),
             })
             .collect();
         MatteTable {
             slots: Mutex::new(Slots { slots, first: None }),
+            kind,
         }
     }
 
+    /// The kind of the mattes kept.
+    pub(crate) fn kind(&self) -> SegmenterKind {
+        self.kind
+    }
+
     /// Copies `weights` into an empty slot, or over the oldest matte by
-    /// [`order`]. Weights of another length are not put.
+    /// [`order`]. Weights of another length than the kind's are not put.
     pub(crate) fn put(&self, made: Made, weights: &[f32]) {
-        if weights.len() != MATTE_LEN {
+        if weights.len() != self.kind.len() {
             return;
         }
         let (generation, time) = (made.stamp.generation(), made.stamp.time());
@@ -268,10 +277,11 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
-    pub(crate) fn new() -> Mailbox {
+    /// A mailbox for inputs of `kind`.
+    pub(crate) fn new(kind: SegmenterKind) -> Mailbox {
         let mailbox = Mailbox {
             mail: Mutex::new(Mail {
-                input: vec![0.0; MATTE_INPUT_LEN].into_boxed_slice(),
+                input: vec![0.0; kind.input_len()].into_boxed_slice(),
                 stamp: None,
                 handover: Duration::ZERO,
                 stop: false,
@@ -473,10 +483,11 @@ impl Drop for MatteWorker {
 }
 
 /// The matte thread's loop: take, run, put, until stopped with nothing
-/// waiting. Its buffers are made once, here.
+/// waiting. Its buffers are made once, here, of the table's kind.
 fn run_mail(mut segment: Segmenter, mailbox: &Mailbox, sink: &MatteSink) {
-    let mut input = vec![0.0; MATTE_INPUT_LEN].into_boxed_slice();
-    let mut weights = vec![0.0; MATTE_LEN].into_boxed_slice();
+    let kind = sink.table.kind();
+    let mut input = vec![0.0; kind.input_len()].into_boxed_slice();
+    let mut weights = vec![0.0; kind.len()].into_boxed_slice();
     while let Some((stamp, handover)) = mailbox.take(&mut input) {
         MatteTotals::bump(&sink.totals.runs);
         let began = Instant::now();
@@ -525,6 +536,8 @@ enum Route {
 /// The detector wrapper's matte side: its buffers are made with the
 /// wrapper, never per frame.
 pub(crate) struct Segmenting {
+    /// The table's kind: what the input is filled for.
+    kind: SegmenterKind,
     every: u64,
     calls: Arc<AtomicU64>,
     input: Box<[f32]>,
@@ -537,12 +550,13 @@ impl SegmentingParts {
     /// turns segmenting off for this detector and is counted (the detector
     /// itself is still built, as the product's would be).
     pub(crate) fn build(&self) -> Option<Segmenting> {
+        let kind = self.sink.table.kind();
         let route = match &self.route {
             RouteParts::Mailbox(mailbox) => Route::Mailbox(Arc::clone(mailbox)),
             RouteParts::Inline(make) => match make() {
                 Ok(segment) => Route::Inline {
                     segment,
-                    weights: vec![0.0; MATTE_LEN].into_boxed_slice(),
+                    weights: vec![0.0; kind.len()].into_boxed_slice(),
                 },
                 Err(_) => {
                     MatteTotals::bump(&self.sink.totals.rebuild_failed);
@@ -551,9 +565,10 @@ impl SegmentingParts {
             },
         };
         Some(Segmenting {
+            kind,
             every: u64::from(self.every.get()),
             calls: Arc::clone(&self.calls),
-            input: vec![0.0; MATTE_INPUT_LEN].into_boxed_slice(),
+            input: vec![0.0; kind.input_len()].into_boxed_slice(),
             route,
             sink: self.sink.clone(),
         })
@@ -581,7 +596,7 @@ impl Segmenting {
             return;
         }
         let began = Instant::now();
-        let prepared = matte_input(frame, &mut self.input);
+        let prepared = segmenter_input_for(self.kind, frame, &mut self.input);
         match &mut self.route {
             Route::Mailbox(mailbox) if prepared => {
                 totals
@@ -727,7 +742,7 @@ impl CoverMatteParts {
     /// is still built, as it would be without `--composite`.
     pub(crate) fn build(&self) -> CoverMatte {
         let compositor = self.composite.as_ref().and_then(|parts| {
-            let built = Compositor::new(parts);
+            let built = Compositor::new(parts, self.table.kind());
             if built.is_err() {
                 MatteTotals::bump(&self.totals.compositor_build_failed);
             }
@@ -827,8 +842,9 @@ pub(crate) struct Compositor {
     blur: Box<dyn Cover + Send>,
     plan: CoverPlan,
     blurred: FrameBuffer,
-    /// The matte copied out of the table for this frame.
+    /// The matte copied out of the table for this frame, of `kind`.
     matte: Box<[f32]>,
+    kind: SegmenterKind,
 }
 
 const RENDER_FATAL: StageError = StageError {
@@ -839,21 +855,23 @@ const RENDER_FATAL: StageError = StageError {
 impl Compositor {
     /// The product's `FrameCover` with the run's settings, keeping no frame
     /// (no freeze, no hold: it never stands), drawing a whole-frame blur.
-    fn new(parts: &CompositeParts) -> Result<Compositor, StageError> {
+    fn new(parts: &CompositeParts, kind: SegmenterKind) -> Result<Compositor, StageError> {
         let render = RenderSettings {
             keep_covered: false,
             mask_hold: false,
             ..parts.render
         };
         let blur = FrameCover::new(parts.size, render, parts.covers.clone())?;
-        Compositor::with_blur(Box::new(blur), parts.size)
+        Compositor::with_blur(Box::new(blur), parts.size, kind)
     }
 
-    /// With `blur` as the second cover, for frames of `size`. The plan is
-    /// built once: the cover reads no stamp of a plan without masks.
+    /// With `blur` as the second cover, for frames of `size` and mattes of
+    /// `kind`. The plan is built once: the cover reads no stamp of a plan
+    /// without masks.
     pub(crate) fn with_blur(
         blur: Box<dyn Cover + Send>,
         size: FrameSize,
+        kind: SegmenterKind,
     ) -> Result<Compositor, StageError> {
         let blurred = FrameBuffer::new(PixelFormat::Bgra8, size).map_err(|_| RENDER_FATAL)?;
         let own = blurred.frame(
@@ -866,7 +884,8 @@ impl Compositor {
             blur,
             plan: fake_plan(own.stamp(), strong, &[]),
             blurred,
-            matte: vec![0.0; MATTE_LEN].into_boxed_slice(),
+            matte: vec![0.0; kind.len()].into_boxed_slice(),
+            kind,
         })
     }
 
@@ -881,7 +900,7 @@ impl Compositor {
                 0,
                 CaptureTime::from_duration(Duration::ZERO),
             );
-            blend(out, &view, &self.matte).then_some(())
+            blend(out, &view, &self.matte, self.kind).then_some(())
         }));
         match drawn {
             Ok(Some(())) => Ok(()),
@@ -902,28 +921,35 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Blends `blurred` under `out` by `matte`, in place: output pixel (x, y)
-/// reads the matte bilinearly at u = 256 x / W, v = 144 y / H (the inverse
-/// of `matte_input`'s mapping, so the matte lines up with what the model
-/// was fed), w in [0, 1]; each of B, G, R becomes w out + (1 - w) blurred,
-/// rounded; alpha is left. False, with `out` untouched, when the sizes or
-/// the matte's length do not fit.
-pub(crate) fn blend(out: &mut FrameMut<'_>, blurred: &Frame<'_>, matte: &[f32]) -> bool {
+/// Blends `blurred` under `out` by `matte` of `kind`, in place: output
+/// pixel (x, y) reads the matte bilinearly at u = mw x / W, v = mh y / H,
+/// the matte's own width and height (the inverse of the input's mapping
+/// for that kind, so the matte lines up with what the model was fed), w in
+/// [0, 1]; each of B, G, R becomes w out + (1 - w) blurred, rounded; alpha
+/// is left. False, with `out` untouched, when the sizes or the matte's
+/// length do not fit.
+pub(crate) fn blend(
+    out: &mut FrameMut<'_>,
+    blurred: &Frame<'_>,
+    matte: &[f32],
+    kind: SegmenterKind,
+) -> bool {
     let size = out.size();
-    if blurred.size() != size || matte.len() != MATTE_LEN {
+    if blurred.size() != size || matte.len() != kind.len() {
         return false;
     }
+    let (matte_width, matte_height) = (kind.width(), kind.height());
     let (width, height) = (size.width() as f32, size.height() as f32);
-    let rows = matte.as_chunks::<MATTE_WIDTH>().0;
+    let row_of = |index: usize| &matte[index * matte_width..(index + 1) * matte_width];
     for y in 0..size.height() {
-        let (y0, y1, fy) = neighbours(y as f32 * MATTE_HEIGHT as f32 / height, MATTE_HEIGHT);
+        let (y0, y1, fy) = neighbours(y as f32 * matte_height as f32 / height, matte_height);
         let (Some(row), Some(under)) = (out.row_mut(y), blurred.row(y)) else {
             return false;
         };
-        let (top, bottom) = (&rows[y0], &rows[y1]);
+        let (top, bottom) = (row_of(y0), row_of(y1));
         let pixels = row.as_chunks_mut::<4>().0.iter_mut();
         for (x, (pixel, below)) in pixels.zip(under.as_chunks::<4>().0).enumerate() {
-            let (x0, x1, fx) = neighbours(x as f32 * MATTE_WIDTH as f32 / width, MATTE_WIDTH);
+            let (x0, x1, fx) = neighbours(x as f32 * matte_width as f32 / width, matte_width);
             let upper = lerp(top[x0], top[x1], fx);
             let lower = lerp(bottom[x0], bottom[x1], fx);
             let w = lerp(upper, lower, fy).clamp(0.0, 1.0);
@@ -962,13 +988,13 @@ impl MatteRun {
         ask: &crate::args::MatteAsk,
     ) -> Result<MatteRun, String> {
         let sink = MatteSink {
-            table: Arc::new(MatteTable::new()),
+            table: Arc::new(MatteTable::new(ask.kind)),
             totals: Arc::new(MatteTotals::default()),
         };
         let (route, mailbox, worker) = match ask.thread {
             crate::args::MatteThread::Inference => (RouteParts::Inline(setup.make), None, None),
             crate::args::MatteThread::Own => {
-                let mailbox = Arc::new(Mailbox::new());
+                let mailbox = Arc::new(Mailbox::new(ask.kind));
                 let worker = MatteWorker::start(setup.make, Arc::clone(&mailbox), sink.clone())?;
                 (
                     RouteParts::Mailbox(Arc::clone(&mailbox)),

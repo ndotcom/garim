@@ -10,6 +10,7 @@ use std::time::Duration;
 use garim_app::settings::FaceLost;
 use garim_core::{FrameSize, Recovery};
 use garim_render::{BackgroundEffect, MaskKind};
+use garim_vision::SegmenterKind;
 
 use crate::Failure;
 use crate::delay::{Delay, Delays, MOST_JITTER};
@@ -139,6 +140,8 @@ pub(crate) struct MatteAsk {
     /// `--composite blur`: blend a whole-frame blur under the cover by the
     /// matte.
     pub(crate) composite: bool,
+    /// `--segmenter-kind`: which model's sizes the `--matte` model has.
+    pub(crate) kind: SegmenterKind,
 }
 
 impl fmt::Debug for MatteAsk {
@@ -147,6 +150,7 @@ impl fmt::Debug for MatteAsk {
             .field("every", &self.every)
             .field("thread", &self.thread)
             .field("composite", &self.composite)
+            .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
 }
@@ -168,6 +172,7 @@ struct MatteWords {
     every: Option<String>,
     thread: Option<String>,
     composite: Option<String>,
+    kind: Option<String>,
 }
 
 impl MatteWords {
@@ -178,6 +183,7 @@ impl MatteWords {
             "--matte-every" => &mut self.every,
             "--matte-thread" => &mut self.thread,
             "--composite" => &mut self.composite,
+            "--segmenter-kind" => &mut self.kind,
             _ => return None,
         })
     }
@@ -190,6 +196,7 @@ impl MatteWords {
                 (self.every.is_some(), "--matte-every"),
                 (self.thread.is_some(), "--matte-thread"),
                 (self.composite.is_some(), "--composite"),
+                (self.kind.is_some(), "--segmenter-kind"),
             ];
             return match given.iter().find(|(given, _)| *given) {
                 Some((_, flag)) => Err(format!("{flag} needs --matte")),
@@ -220,11 +227,21 @@ impl MatteWords {
             Some("blur") => true,
             Some(word) => return Err(format!("--composite must be blur, not {word:?}")),
         };
+        let kind = match self.kind.as_deref() {
+            None | Some("landscape") => SegmenterKind::Landscape,
+            Some("multiclass") => SegmenterKind::Multiclass,
+            Some(word) => {
+                return Err(format!(
+                    "--segmenter-kind must be landscape or multiclass, not {word:?}"
+                ));
+            }
+        };
         Ok(Some(MatteAsk {
             model,
             every,
             thread,
             composite,
+            kind,
         }))
     }
 }
@@ -562,6 +579,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         &matte_words.every,
         &matte_words.thread,
         &matte_words.composite,
+        &matte_words.kind,
     ]
     .iter()
     .any(|word| word.is_some());
@@ -1174,6 +1192,30 @@ mod tests {
                 "{twice}"
             );
         }
+    }
+
+    #[test]
+    fn the_segmenter_kind_parses_with_landscape_by_default() {
+        let kind = |line: &str| parsed(line).unwrap().matte.map(|ask| ask.kind);
+        assert_eq!(kind("--matte s"), Some(SegmenterKind::Landscape));
+        let given = kind("--matte s --segmenter-kind landscape");
+        assert_eq!(given, Some(SegmenterKind::Landscape));
+        let given = kind("--segmenter-kind multiclass --matte s");
+        assert_eq!(given, Some(SegmenterKind::Multiclass));
+        let twice = "--matte s --segmenter-kind multiclass --segmenter-kind multiclass";
+        assert!(parsed(twice).unwrap_err().ends_with("is given twice"));
+    }
+
+    #[test]
+    fn the_segmenter_kind_refuses_other_values_and_needs_matte() {
+        assert_eq!(
+            parsed("--matte s --segmenter-kind square").err(),
+            Some("--segmenter-kind must be landscape or multiclass, not \"square\"".to_owned())
+        );
+        assert_eq!(
+            parsed("--segmenter-kind multiclass").err(),
+            Some("--segmenter-kind needs --matte".to_owned())
+        );
     }
 
     #[test]

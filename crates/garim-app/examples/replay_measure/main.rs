@@ -321,7 +321,7 @@ use garim_core::{
     MESH_POINTS, MeshPoint, PixelFormat, PolicyConfig, Recovery, StageError,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
-use garim_vision::{Detection, DetectionRule, LandmarkCrop};
+use garim_vision::{Detection, DetectionRule, LandmarkCrop, SegmenterKind};
 
 use args::{HEIGHT, Mode, Options, WIDTH};
 use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
@@ -348,6 +348,7 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--cover-error-at <frames>]
          [--export-dir <empty directory> --export-max-frames <n>] [--lockstep]
          [--matte <segmenter .onnx> [--matte-every <n>] [--matte-thread inference|own] [--composite blur]]
+         [--segmenter-kind landscape|multiclass (with --matte)]
          [--background blur|image --segmenter <selfie_segmenter_landscape .onnx>]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 --background runs the product's background effect (blur, or image: the
@@ -367,6 +368,10 @@ send n is the n-th after it. The runs are those of the segmenter's own
 call, at most one per replayed frame.
 --matte runs a person-segmentation model (one input 256x144 RGB, one
 channel out) through garim-vision's test hook inside the real pipeline,
+on the CPU provider; --segmenter-kind multiclass runs the multiclass model
+instead (one input 256x256 RGB in [-1, 1], six channels out, reduced to
+one person weight), with its input, matte and blend sized for it
+(default landscape);
 to measure what it costs the face cover; nothing of it reaches the
 product's policy or cover. --matte-every counts the detect calls that
 reached the real detector and returned, a failed one included (it is
@@ -2020,7 +2025,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let segmenter = options
         .matte
         .as_ref()
-        .map(|ask| segmenter_factory(&options.library, &ask.model))
+        .map(|ask| segmenter_factory(&options.library, &ask.model, ask.kind))
         .transpose()?;
     let start = times[options.start_at];
     let offsets = times[options.start_at..]
@@ -2050,12 +2055,21 @@ fn read_matte_model(path: &str) -> Result<Arc<[u8]>, Failure> {
 /// detector's factory initialised from `library`; one runner is built and
 /// dropped here, so a model that does not load stops the tool before the
 /// run, as `check_models` does for the others.
-fn segmenter_factory(library: &str, model: &str) -> Result<matte::SegmenterFactory, Failure> {
+fn segmenter_factory(
+    library: &str,
+    model: &str,
+    kind: SegmenterKind,
+) -> Result<matte::SegmenterFactory, Failure> {
     let bytes = read_matte_model(model)?;
     let runtime = garim_vision::runtime::onnx_runtime(std::path::Path::new(library))
         .map_err(|_| Failure::Setup("the runtime for --matte did not load".to_owned()))?;
     let make: matte::SegmenterFactory = Arc::new(move || {
-        let mut runner = garim_vision::hooks::MatteRunner::new(runtime, &bytes)?;
+        let mut runner = match kind {
+            SegmenterKind::Landscape => garim_vision::hooks::MatteRunner::new(runtime, &bytes)?,
+            SegmenterKind::Multiclass => {
+                garim_vision::hooks::MatteRunner::new_multiclass(runtime, &bytes)?
+            }
+        };
         Ok(
             Box::new(move |input: &[f32], weights: &mut [f32]| runner.run(input, weights))
                 as matte::Segmenter,
@@ -2674,6 +2688,50 @@ mod tests {
         assert_eq!(mask_blurred_for(4, &flagged(6, true)), None);
         assert_eq!(mask_blurred_for(4, &flagged(6, false)), None);
         assert_eq!(mask_blurred_for(4, &flagged(4, true)), None);
+    }
+
+    #[test]
+    fn the_usage_text_names_the_segmenter_kind() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "[--segmenter-kind landscape|multiclass (with --matte)]",
+            "--segmenter-kind multiclass runs the multiclass model",
+        ] {
+            assert!(usage.contains(words), "{words}");
+        }
+    }
+
+    /// The `--matte` factory builds each kind from its own model on the CPU
+    /// provider, runs it on an input of that kind's length into weights in
+    /// [0, 1], and refuses the other kind's model.
+    #[test]
+    fn the_matte_factory_builds_each_kind_from_its_model() {
+        let Some(library) = std::env::var_os("GARIM_ONNXRUNTIME_TEST_LIBRARY") else {
+            panic!("GARIM_ONNXRUNTIME_TEST_LIBRARY is not set");
+        };
+        let library = library.to_str().unwrap().to_owned();
+        let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let landscape = models
+            .join("selfie_segmenter_landscape")
+            .join(garim_app::install::SEGMENTER_FILE);
+        let multiclass = models.join("selfie_multiclass/selfie_multiclass_256x256.onnx");
+        let path = |path: &PathBuf| path.to_str().unwrap().to_owned();
+        for (kind, model, other) in [
+            (SegmenterKind::Landscape, &landscape, &multiclass),
+            (SegmenterKind::Multiclass, &multiclass, &landscape),
+        ] {
+            let make = segmenter_factory(&library, &path(model), kind)
+                .unwrap_or_else(|_| panic!("{kind:?}"));
+            let mut run = make().unwrap();
+            let input = vec![0.5; kind.input_len()];
+            let mut weights = vec![-1.0; kind.len()];
+            run(&input, &mut weights).unwrap();
+            assert!(weights.iter().all(|w| (0.0..=1.0).contains(w)), "{kind:?}");
+            assert!(
+                segmenter_factory(&library, &path(other), kind).is_err(),
+                "{kind:?} with the other kind's model"
+            );
+        }
     }
 
     #[test]
@@ -4952,7 +5010,7 @@ mod tests {
             every: std::num::NonZeroU32::new(every).unwrap(),
             calls: Arc::new(AtomicU64::new(0)),
             sink: matte::MatteSink {
-                table: Arc::new(matte::MatteTable::new()),
+                table: Arc::new(matte::MatteTable::new(SegmenterKind::Landscape)),
                 totals: Arc::new(matte::MatteTotals::default()),
             },
             route: matte::RouteParts::Inline(make),
@@ -5055,7 +5113,9 @@ mod tests {
         blur: Option<Box<dyn Cover + Send>>,
     ) -> MarkingCover<C> {
         let size = FrameSize::new(40, 30).unwrap();
-        let compositor = blur.map(|blur| matte::Compositor::with_blur(blur, size).unwrap());
+        let compositor = blur.map(|blur| {
+            matte::Compositor::with_blur(blur, size, SegmenterKind::Landscape).unwrap()
+        });
         MarkingCover {
             inner,
             log: Arc::clone(&recorders.log),
@@ -5281,7 +5341,7 @@ mod tests {
     #[test]
     fn a_composited_frame_still_reads_its_corner_index_and_mark() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         // A matte of 0 everywhere: the whole picture is the background.
         put_matte(&table, 3, 0.0);
         let mut cover = matte_cover(ShowsFrame(3), &recorders, &table, Some(Box::new(Fill(50))));
@@ -5301,7 +5361,7 @@ mod tests {
         for blur in [None, Some(Box::new(Fill(50)) as Box<dyn Cover + Send>)] {
             let composite = blur.is_some();
             let recorders = test_recorders(0, 8);
-            let table = Arc::new(matte::MatteTable::new());
+            let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
             put_matte(&table, 5, 0.0);
             // The output carries frame 2 for a plan made for frame 5.
             let mut cover = matte_cover(ShowsFrame(2), &recorders, &table, blur);
@@ -5329,7 +5389,7 @@ mod tests {
     #[test]
     fn an_unreadable_corner_reads_unknown_and_is_not_composited() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 4, 0.0);
         // The marker fills every byte, the corners included.
         let mut cover = matte_cover(
@@ -5355,7 +5415,7 @@ mod tests {
     #[test]
     fn a_whole_frame_policy_reads_whole_and_is_not_composited() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 4, 0.0);
         let mut cover = matte_cover(ShowsFrame(4), &recorders, &table, Some(Box::new(Fill(50))));
         let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
@@ -5371,7 +5431,7 @@ mod tests {
     #[test]
     fn a_frame_with_no_matte_reads_none_and_is_left_as_drawn() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         // A matte of a later frame only.
         put_matte(&table, 6, 0.0);
         let mut cover = matte_cover(ShowsFrame(4), &recorders, &table, Some(Box::new(Fill(50))));
@@ -5390,7 +5450,7 @@ mod tests {
     #[test]
     fn a_composite_panic_is_caught_and_reads_panicked() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 3, 0.0);
         let mut cover = matte_cover(ShowsFrame(3), &recorders, &table, Some(Box::new(Panicking)));
         let bytes = cover_at(&mut cover, 3, PolicyOutput::Covered);
@@ -5430,7 +5490,7 @@ mod tests {
         assert_eq!(cover_at(&mut plain, 3, PolicyOutput::Covered), expected);
         // The matte alone, with a matte found, looks it up and draws nothing.
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 3, 0.0);
         let mut looked_up = matte_cover(ShowsFrame(3), &recorders, &table, None);
         assert_eq!(cover_at(&mut looked_up, 3, PolicyOutput::Covered), expected);
@@ -5446,6 +5506,7 @@ mod tests {
             every: std::num::NonZeroU32::MIN,
             thread: args::MatteThread::Inference,
             composite,
+            kind: SegmenterKind::Landscape,
         }
     }
 
@@ -5756,7 +5817,7 @@ mod tests {
         );
         // The weights live in the table and are never handed to the report:
         // a table full of a sentinel value prints none of it.
-        let table = matte::MatteTable::new();
+        let table = matte::MatteTable::new(SegmenterKind::Landscape);
         put_matte(&table, 0, 0.123_456);
         assert!(!format!("{table:?}").contains("0.123"));
         assert!(!text.contains("0.123"));
@@ -5943,7 +6004,7 @@ mod tests {
     #[test]
     fn the_real_compositor_draws_a_frame() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 3, 0.5);
         let parts = matte::CoverMatteParts {
             table: Arc::clone(&table),
@@ -5977,7 +6038,7 @@ mod tests {
         // (its downscale factor overflows) before anything is allocated.
         let too_wide = FrameSize::new(400_000, 1).unwrap();
         let parts = matte::CoverMatteParts {
-            table: Arc::new(matte::MatteTable::new()),
+            table: Arc::new(matte::MatteTable::new(SegmenterKind::Landscape)),
             composite: Some(real_composite_parts(too_wide)),
             totals: Arc::clone(&totals),
         };

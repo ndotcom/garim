@@ -689,8 +689,8 @@ pub(super) fn smoothing(previous: Option<FrameStamp>, input: FrameStamp) -> Smoo
 
 /// Applies `step` to `state` from `probabilities`, value by value; false
 /// for `Unchanged` (no matte this input). The caller hands slices of one
-/// kind's length (a debug assertion says so); unequal ones are walked to
-/// the shorter, never a panic.
+/// kind's length: a debug build asserts it; a release build walks unequal
+/// slices to the shorter, never a panic.
 pub(super) fn smooth(step: Smoothing, probabilities: &[f32], state: &mut [f32]) -> bool {
     debug_assert_eq!(probabilities.len(), state.len());
     let pairs = state.iter_mut().zip(probabilities);
@@ -704,8 +704,9 @@ pub(super) fn smooth(step: Smoothing, probabilities: &[f32], state: &mut [f32]) 
 
 /// `smoothstep(low, high)` of each state value, times 255 and rounded, into
 /// `alpha`: exactly 0 at or below `low`, 255 at or above `high`; NaN gives
-/// 0. `(low, high)` is [`smoothstep_bounds`] of the kind; the caller hands
-/// slices of one kind's length (a debug assertion says so).
+/// 0. `(low, high)` is [`smoothstep_bounds`] of the kind. The caller hands
+/// slices of one kind's length: a debug build asserts it; a release build
+/// walks unequal slices to the shorter, never a panic.
 pub(super) fn matte_alpha(state: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
     debug_assert_eq!(state.len(), alpha.len());
     for (a, &s) in alpha.iter_mut().zip(state) {
@@ -907,6 +908,8 @@ impl<S: Segment> Taken<'_, S> {
             .is_some_and(|held| held.kind() != kind)
         {
             *self.segmenter = None;
+            *self.previous = None;
+            self.buffers.forget();
         }
         // After the drop: a panic in the build that follows is `Build`.
         let building = self.segmenter.is_none();
@@ -1334,8 +1337,14 @@ mod tests {
     /// weight, or `None`.
     fn given_for(store: &MatteStore, frame: FrameStamp) -> Option<(u64, u8)> {
         let mut out = empty_pair();
-        let found = store.copy_for(frame, &mut out)?;
-        let out = &out[found];
+        let found = store.copy_for(frame, &mut out);
+        let stamped = out.iter().filter(|matte| matte.stamp().is_some()).count();
+        assert_eq!(
+            stamped,
+            usize::from(found.is_some()),
+            "only the one written is stamped"
+        );
+        let out = &out[found?];
         Some((out.stamp().map_or(0, FrameStamp::sequence), out.alpha()[0]))
     }
 
@@ -1866,7 +1875,7 @@ mod tests {
         let buffers = stop(&link, thread);
         assert!(all(&buffers.own, 0.0), "no picture kept after the panic");
         assert!(all(&buffers.state, 0.0) && all(&buffers.probabilities, 0.0));
-        assert_eq!(buffers.work[0].stamp(), None);
+        assert!(buffers.work.iter().all(|matte| matte.stamp().is_none()));
     }
 
     #[test]
@@ -1891,8 +1900,10 @@ mod tests {
         let buffers = stop(&link, thread);
         assert!(all(&buffers.state, 0.0), "state");
         assert!(all(&buffers.probabilities, 0.0), "probabilities");
-        assert_eq!(buffers.work[0].stamp(), None, "working matte");
-        assert!(buffers.work[0].alpha().iter().all(|&a| a == 0));
+        for matte in &buffers.work {
+            assert_eq!(matte.stamp(), None, "working matte");
+            assert!(matte.alpha().iter().all(|&a| a == 0));
+        }
     }
 
     /// A forget zeroes the probabilities (the next run finds them zero) and
@@ -2033,5 +2044,41 @@ mod tests {
         );
         assert_eq!(super::super::lock(&script).alive, 0, "the old one dropped");
         stop(&link, thread);
+    }
+
+    /// A segmenter of another kind than its input is dropped with the
+    /// smoothing's past: the step itself forgets the previous stamp and
+    /// zeroes the state, the probabilities and both working mattes, whatever
+    /// its callers do around it.
+    #[test]
+    fn a_mismatch_drop_forgets_the_previous_stamp_and_the_state() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 1;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        let mut previous = Some(stamp(1, 1));
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.state.fill(0.5);
+        buffers.probabilities.fill(0.5);
+        buffers.work[1] = matte_of_kind(SegmenterKind::Multiclass, 1, 7);
+        let mut make = || {
+            super::super::lock(&script).alive += 1;
+            Ok(Fake(Arc::clone(&script), SegmenterKind::Landscape))
+        };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            previous: &mut previous,
+            buffers: &mut buffers,
+        };
+        let input = (stamp(1, 2), SegmenterKind::Landscape);
+        let outcome = taken.step(&store, &mut make, input, store.count());
+        assert_eq!(outcome, Outcome::Built);
+        assert_eq!(previous, None);
+        assert!(all(&buffers.state, 0.0) && all(&buffers.probabilities, 0.0));
+        assert!(buffers.work.iter().all(|matte| matte.stamp().is_none()));
+        assert_eq!(
+            segmenter.as_ref().map(Segment::kind),
+            Some(SegmenterKind::Landscape)
+        );
     }
 }
