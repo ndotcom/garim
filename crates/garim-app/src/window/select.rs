@@ -41,23 +41,39 @@
 //!   consumed and egui's spatial focus move is cancelled in the same pass,
 //!   as `group.rs` does for a radio group.
 //! - The control is one focusable `ComboBox` node labelled by the caller's
-//!   node, whose value is the chosen entry's whole label; the open list is a `ListBox` child of it, its rows
-//!   `ListBoxOption`s with a selected state, clickable but not focusable,
+//!   node, whose value is the chosen entry's whole label; the open list is
+//!   a `ListBox` child of it, its rows `ListBoxOption`s with a selected state, clickable but not focusable,
 //!   and the highlighted row is the control's active descendant.
 //! - A label is never cut: one that does not fit wraps, and the field or
 //!   the row that shows it grows to `ROW_MIN` or its lines with
 //!   `space::X3` above and below, whichever is taller; the chevron and the
 //!   tick stay centred on that height. The open list still shows at most
 //!   [`ROWS_SHOWN`] times `ROW_MIN` of height and scrolls.
+//! - A control character in a label is drawn, and described, as a space.
+//! - The caller's key, which says what the entries are, is stored in every
+//!   pass in which the control is drawn. If the list was open at the end of
+//!   the pass before and the key differs, the list closes at the top of the
+//!   pass, before any input is acted on: no list is drawn, the pass's keys
+//!   are taken and dropped (its arrows move no focus), and nothing is
+//!   committed. A change while the list is closed does nothing.
+//! - After a close by a change, presses and releases where the list stood
+//!   (its rectangle grown by the interaction radius) reach nothing for half
+//!   a second of the input's time, counted from that pass; a close by the
+//!   user leaves no such guard. The guard is an area that already exists
+//!   while the list is open, on the order between the page and the list;
+//!   it paints nothing and is no Tab stop. A guard whose time has passed is
+//!   dropped when the control is next drawn.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::accesskit::Role;
 use egui::text::TextWrapping;
 use egui::{
-    Align, Color32, Context, Event, FontSelection, Frame, Galley, Id, InnerResponse, Key, Painter,
-    PointerButton, Popup, PopupCloseBehavior, PopupKind, Pos2, Rect, Response, ScrollArea, Sense,
-    Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    Align, Area, Color32, Context, Event, FontSelection, Frame, Galley, Id, InnerResponse, Key,
+    Order, Painter, PointerButton, Popup, PopupCloseBehavior, PopupKind, Pos2, Rect, Response,
+    ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
 use crate::theme::fonts;
@@ -96,9 +112,13 @@ pub(crate) struct Entry<'a> {
 
 /// A select-only drop-down `id` filling the available width, one row high
 /// or taller when the chosen label wraps, showing `entries[chosen]` and
-/// labelled by the node `labelled_by`. Returns the index committed in this pass, if any (it may equal
-/// `chosen`). With `enabled` false nothing opens or commits and an open
-/// list closes. `entries` empty draws an empty field that never opens.
+/// labelled by the node `labelled_by`. Returns the index committed in this
+/// pass, if any (it may equal `chosen`). With `enabled` false nothing opens
+/// or commits and an open list closes. `entries` empty draws an empty field
+/// that never opens. `key` says what the entries are (the caller hashes
+/// them in order, with what tells two entries of one label apart): when it
+/// differs from the last pass's while the list is open, the list closes
+/// and nothing is committed in that pass.
 pub(crate) fn select(
     ui: &mut Ui,
     id: Id,
@@ -106,6 +126,7 @@ pub(crate) fn select(
     entries: &[Entry<'_>],
     chosen: usize,
     enabled: bool,
+    key: u64,
 ) -> Option<usize> {
     let width = ui.available_width();
     // Laid out before the field is placed: a label that wraps makes it taller.
@@ -121,10 +142,15 @@ pub(crate) fn select(
         Sense::hover()
     };
     let response = ui.interact(rect, id, sense);
-    let mut state = load(ui.ctx(), id);
+    let now = ui.input(|input| input.time);
+    let mut state = load(ui.ctx(), id, now);
     let before = state.highlight;
     let count = entries.len();
-    let mut committed = take_input(ui, &response, (count, chosen, enabled), &mut state);
+    let mut committed = if closed_by_change(ui, id, (key, now), &mut state) {
+        None
+    } else {
+        take_input(ui, &response, (count, chosen, enabled), &mut state)
+    };
     let open = Popup::is_id_open(ui.ctx(), list_id(id));
     let opening = open && !state.was_open;
     if opening {
@@ -139,6 +165,9 @@ pub(crate) fn select(
         pass = list(ui, &response, entries, chosen, &mut state, reveal);
         committed = committed.or(pass.picked);
     }
+    let radius = ui.style().interaction.interact_radius;
+    state.list_rect = pass.rect.map(|list| list.expand(radius));
+    guard(ui, id, &state, now);
     // A press or release in the field or in the list clears the keyboard
     // ring, as the web's `:focus-visible` does.
     let pointer_inside = pointer_acted_in(ui, rect) || pass.pointer;
@@ -153,6 +182,57 @@ pub(crate) fn select(
     describe(ui, (id, labelled_by, rect), entries, chosen, &state, shown);
     ui.data_mut(|data| data.insert_temp(state_id(id), state));
     committed
+}
+
+/// Stores `key` and, when the list was open at the end of the pass before
+/// and `key` differs from the one stored then, closes the list, takes this
+/// pass's keys without acting on them (so that its arrows still move no
+/// focus) and guards where the list stood until [`GUARD`] after `now`.
+/// Returns whether it closed the list: the caller then reads no other input
+/// and draws no list in this pass, because after a change the highlight and
+/// a row's position can mean another entry.
+fn closed_by_change(ui: &Ui, id: Id, (key, now): (u64, f64), state: &mut State) -> bool {
+    let stored = std::mem::replace(&mut state.key, key);
+    let changed = state.was_open && is_open(ui.ctx(), id) && stored != key;
+    if changed {
+        Popup::close_id(ui.ctx(), list_id(id));
+        keys(ui, true, false);
+        state.guard = state.list_rect.map(|rect| (rect, now + GUARD));
+    }
+    changed
+}
+
+/// How long, in seconds of the input's time, a press where a list closed by
+/// a change stood reaches nothing. The list vanished by the system's doing,
+/// so a press aimed at a row would land on what stood under it. Chromium's
+/// views drop input for the system's double-click interval after a view is
+/// shown or moved (`ui/views/input_event_activation_protector.cc`, typically
+/// half a second); egui exposes no such interval, so it is fixed here.
+const GUARD: f64 = 0.5;
+
+/// The area over the list's rectangle, grown by the interaction radius:
+/// shown, taking nothing, while the list is open, so that egui already
+/// knows it (an area is never hit in the pass it first appears in); and
+/// taking presses and releases, with nothing under it reached, while
+/// [`State::guard`] runs, with a repaint asked for at its end. It paints
+/// nothing, allocates nothing, is no Tab stop, and lies on the order above
+/// the page and under the open list.
+fn guard(ui: &Ui, id: Id, state: &State, now: f64) {
+    let (rect, guarding) = match (state.guard, state.list_rect) {
+        (Some((rect, until)), _) => {
+            let left = Duration::from_secs_f64((until - now).max(0.0));
+            ui.ctx().request_repaint_after(left);
+            (rect, true)
+        }
+        (None, Some(rect)) => (rect, false),
+        (None, None) => return,
+    };
+    Area::new(guard_id(id))
+        .order(Order::Middle)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .interactable(guarding)
+        .show(ui.ctx(), |ui| ui.set_min_size(rect.size()));
 }
 
 /// This pass's keys and clicks. While the control has the focus its plain
@@ -216,6 +296,8 @@ struct ListPass {
     described: bool,
     /// The pointer was pressed or released inside the list.
     pointer: bool,
+    /// The list's rectangle, its frame included.
+    rect: Option<Rect>,
 }
 
 /// Whether `id`'s list is open: what the window asks before its own rule
@@ -239,6 +321,14 @@ struct State {
     /// brought into view, and the list opens in the first pass that shows
     /// it whole, within this many more passes.
     pending: u8,
+    /// The caller's key of the last pass in which the control was drawn.
+    key: u64,
+    /// The open list's rectangle in the last pass, grown by the interaction
+    /// radius; `None` when no list was drawn.
+    list_rect: Option<Rect>,
+    /// Where a list closed by a change stood, and the input time until
+    /// which presses there reach nothing.
+    guard: Option<(Rect, f64)>,
 }
 
 /// The passes after a click on a cut field in which the list may still
@@ -250,14 +340,25 @@ fn state_id(id: Id) -> Id {
     id.with("garim-select-state")
 }
 
-fn load(ctx: &Context, id: Id) -> State {
-    ctx.data(|data| data.get_temp(state_id(id)).unwrap_or_default())
+/// The control's state, a guard whose time has passed by `now` dropped, so
+/// that it never returns when the control is drawn again later.
+fn load(ctx: &Context, id: Id, now: f64) -> State {
+    let mut state: State = ctx.data(|data| data.get_temp(state_id(id)).unwrap_or_default());
+    if state.guard.is_some_and(|(_, until)| until <= now) {
+        state.guard = None;
+    }
+    state
 }
 
 /// The id of `id`'s popup, the one place both [`select`] and [`is_open`]
 /// derive it.
 fn list_id(id: Id) -> Id {
     id.with("garim-select-list")
+}
+
+/// The id of the area that guards where `id`'s list stood.
+fn guard_id(id: Id) -> Id {
+    id.with("garim-select-guard")
 }
 
 /// The id of the row of entry `index` in `id`'s list.
@@ -443,6 +544,7 @@ fn list(
         picked,
         described,
         pointer,
+        rect: Some(shown.response.rect),
     }
 }
 
@@ -617,12 +719,26 @@ fn paint_row(painter: &Painter, rect: Rect, text: Arc<Galley>, look: RowLook) {
 /// what tells two entries apart.
 fn wrapped(ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
     let colour = tokens::palette(ui.ctx().theme()).fg_neutral.color32();
+    let text = spaced(text);
     let rich = WidgetText::from(fonts::rich(text, &tokens::T5_REGULAR).color(colour));
     let style = ui.ctx().global_style();
     let job = rich.into_layout_job(&style, FontSelection::Default, Align::Min);
     let mut job = Arc::unwrap_or_clone(job);
     job.wrap = TextWrapping::wrap_at_width(width.max(0.0));
     ui.painter().layout_job(job)
+}
+
+/// `label` with every control character as a space. A label can be a
+/// device's name, which nothing checks: a line break in it would wrap
+/// without bound, and a tab or a bell has no glyph. What is drawn and what
+/// is read aloud are the same text.
+fn spaced(label: &str) -> Cow<'_, str> {
+    if label.chars().any(char::is_control) {
+        let each = |c: char| if c.is_control() { ' ' } else { c };
+        Cow::Owned(label.chars().map(each).collect())
+    } else {
+        Cow::Borrowed(label)
+    }
 }
 
 /// The height of a field or a row showing `text`: `ROW_MIN`, or the text
@@ -643,7 +759,8 @@ fn paint_text(painter: &Painter, text: Arc<Galley>, at: Pos2) {
 /// A row's node: a `ListBoxOption` named by its label, selected when it is
 /// the chosen entry (not toggled), with its language when it has one.
 fn describe_row(ui: &Ui, row: &Response, entry: &Entry<'_>, chosen: bool) {
-    row.widget_info(|| WidgetInfo::labeled(Role::ListBoxOption, true, entry.label));
+    let label = spaced(entry.label);
+    row.widget_info(|| WidgetInfo::labeled(Role::ListBoxOption, true, &*label));
     ui.ctx().accesskit_node_builder(row.id, |node| {
         node.set_selected(chosen);
         if let Some(language) = entry.language {
@@ -677,7 +794,7 @@ fn describe(
             node.set_disabled();
         }
         if let Some(entry) = shown {
-            node.set_value(entry.label);
+            node.set_value(spaced(entry.label));
             if let Some(language) = entry.language {
                 node.set_language(language);
             }
@@ -694,7 +811,7 @@ mod tests {
     use super::*;
     use crate::window::icons::{self, Icon};
     use crate::window::test_support::{
-        Tree, bounds, click, each_shape, frame_high, key, painted_texts, themed,
+        Tree, bounds, click, each_shape, key, painted_texts, themed,
     };
     use egui::accesskit::{Action, ActionRequest, Node, Role, TreeId};
     use egui::epaint::{ColorMode, CornerRadius, RectShape};
@@ -726,7 +843,19 @@ mod tests {
         focused: bool,
         /// The control stands on a scrolled page instead of at `field()`.
         page: bool,
+        /// What the entries are beside their labels: the key hashes both,
+        /// as a caller's key hashes its devices and their labels.
+        devices: u64,
         returned: Vec<usize>,
+        /// The input time of the next pass; `None` lets egui advance it by
+        /// a sixtieth of a second a pass.
+        time: Option<f64>,
+        /// A button on the page at this rect, drawn before the control.
+        under: Option<Rect>,
+        /// The clicks that button took.
+        under_clicks: usize,
+        /// The repaint delay the last pass asked for.
+        repaint: Duration,
     }
 
     fn window() -> Window {
@@ -742,7 +871,12 @@ mod tests {
             height: tokens::WINDOW_HEIGHT,
             focused: true,
             page: false,
+            devices: 0,
             returned: Vec::new(),
+            time: None,
+            under: None,
+            under_clicks: 0,
+            repaint: Duration::MAX,
         }
     }
 
@@ -763,6 +897,11 @@ mod tests {
         fn draw(&mut self, ui: &mut Ui) {
             let before = Rect::from_min_size(pos2(LEFT, 10.0), vec2(100.0, 30.0));
             ui.put(before, egui::Button::new("Before"));
+            if let Some(under) = self.under
+                && ui.put(under, egui::Button::new("Under")).clicked()
+            {
+                self.under_clicks += 1;
+            }
             if self.drawn && self.page {
                 // A page taller than the window, scrolled by the wheel, with
                 // the control `top` points down it.
@@ -795,17 +934,55 @@ mod tests {
                 })
                 .collect();
             let (chosen, enabled) = (self.chosen, self.enabled);
-            let picked = select(ui, control(), label(), &entries, chosen, enabled);
+            let mut key = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&(&self.labels, self.devices), &mut key);
+            let key = std::hash::Hasher::finish(&key);
+            let picked = select(ui, control(), label(), &entries, chosen, enabled, key);
             if let Some(index) = picked {
                 self.returned.push(index);
                 self.chosen = index;
             }
         }
 
+        /// One pass, as `test_support::frame_high` runs it, at `self.time`
+        /// when it is set; the pass's repaint delay is kept in `repaint`.
         fn pass(&mut self, events: Vec<Event>) -> Tree {
             let ctx = self.ctx.clone();
-            let (height, focused) = (self.height, self.focused);
-            frame_high(&ctx, (height, focused), events, |ui| self.draw(ui))
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, self.height));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                focused: self.focused,
+                time: self.time,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| self.draw(ui));
+            output.textures_delta.clear();
+            let root = output.viewport_output.get(&egui::ViewportId::ROOT);
+            self.repaint = root.map_or(Duration::MAX, |root| root.repaint_delay);
+            let update = output.platform_output.accesskit_update.take();
+            let (pairs, focus) = update.map_or((Vec::new(), None), |update| {
+                (update.nodes, Some(update.focus))
+            });
+            let focus = pairs
+                .iter()
+                .find(|(id, _)| Some(*id) == focus)
+                .map(|(_, node)| node.clone());
+            let (ids, nodes) = pairs.into_iter().unzip();
+            Tree {
+                nodes,
+                ids,
+                uploads: Vec::new(),
+                focus,
+                shapes: output.shapes,
+                commands: output.platform_output.commands,
+            }
+        }
+
+        /// [`Window::pass`] at the input time `time`.
+        fn pass_at(&mut self, time: f64, events: Vec<Event>) -> Tree {
+            self.time = Some(time);
+            self.pass(events)
         }
 
         fn click(&mut self, at: Pos2) -> Tree {
@@ -1392,6 +1569,360 @@ mod tests {
         assert!(window.returned.is_empty());
     }
 
+    // Entries that change.
+
+    /// The list's frames painted in this pass, by their floating fill.
+    fn floating_frames(tree: &Tree) -> usize {
+        let floating = tokens::palette(egui::Theme::Light)
+            .bg_layer_floating
+            .color32();
+        let mut count = 0;
+        each_shape(tree, &mut |shape| {
+            if let Shape::Rect(shape) = shape
+                && shape.fill == floating
+            {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    /// The pass's tree has no list: no `ListBox` node and no frame painted.
+    fn no_list_drawn(tree: &Tree) -> bool {
+        tree.of_role(Role::ListBox).is_none() && floating_frames(tree) == 0
+    }
+
+    #[test]
+    fn entries_that_change_while_open_close_the_list() {
+        let changes: [fn(&mut Vec<String>); 3] = [
+            |labels| labels.push("Deutsch".to_owned()),
+            |labels| {
+                labels.pop();
+            },
+            |labels| labels.swap(1, 2),
+        ];
+        for (at, change) in changes.into_iter().enumerate() {
+            let mut window = window();
+            window.opened();
+            change(&mut window.labels);
+            let tree = window.pass(Vec::new());
+            assert!(!window.open(), "change {at}: still open");
+            assert!(no_list_drawn(&tree), "change {at}: a list is drawn");
+            window.pass(Vec::new());
+            assert!(!window.open(), "change {at}: open again");
+            assert!(window.returned.is_empty(), "change {at}");
+        }
+    }
+
+    #[test]
+    fn the_same_labels_under_another_key_close_the_list() {
+        let mut window = window();
+        window.opened();
+        window.devices = 1;
+        let tree = window.pass(Vec::new());
+        assert!(!window.open());
+        assert!(no_list_drawn(&tree));
+        assert!(window.returned.is_empty());
+    }
+
+    #[test]
+    fn unchanged_entries_keep_an_open_list_open() {
+        let mut window = window();
+        window.opened();
+        for _ in 0..3 {
+            window.pass(Vec::new());
+            assert!(window.open());
+        }
+    }
+
+    /// Entries A, B, C with the highlight on B.
+    fn abc_opened() -> (Window, Tree) {
+        let mut window = window();
+        window.labels = ["A", "B", "C"].map(str::to_owned).to_vec();
+        window.chosen = 1;
+        let tree = window.opened();
+        assert_eq!(highlighted(&tree).as_deref(), Some("B"));
+        (window, tree)
+    }
+
+    fn reorder(window: &mut Window) {
+        window.labels = ["A", "C", "B"].map(str::to_owned).to_vec();
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn entries_that_change_in_the_pass_of_an_enter_or_a_row_click_commit_nothing() {
+        for pressed in [Key::Enter, Key::Space] {
+            let (mut window, _) = abc_opened();
+            reorder(&mut window);
+            let tree = window.pass(key(pressed));
+            assert!(window.returned.is_empty(), "{pressed:?}");
+            assert!(!window.open(), "{pressed:?}");
+            assert!(no_list_drawn(&tree), "{pressed:?}");
+            window.pass(Vec::new());
+            assert!(!window.open(), "{pressed:?}: opened");
+        }
+        let (mut window, tree) = abc_opened();
+        let at = row(&tree, "B").center();
+        window.pass(vec![Event::PointerMoved(at)]);
+        window.pass(vec![button(at, true)]);
+        reorder(&mut window);
+        let tree = window.pass(vec![button(at, false)]);
+        assert!(window.returned.is_empty());
+        assert!(!window.open());
+        assert!(no_list_drawn(&tree));
+        window.pass(Vec::new());
+        assert!(window.returned.is_empty());
+        assert!(!window.open());
+    }
+
+    #[test]
+    fn an_arrow_in_the_pass_the_key_changes_keeps_the_focus() {
+        for pressed in [
+            Key::ArrowDown,
+            Key::ArrowUp,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ] {
+            let mut window = window();
+            window.opened();
+            window.devices += 1;
+            window.pass(key(pressed));
+            assert!(!window.open(), "{pressed:?}: open");
+            window.pass(Vec::new());
+            assert_eq!(focused_widget(&window), Some("control"), "{pressed:?}");
+            assert!(!window.open(), "{pressed:?}: opened");
+        }
+    }
+
+    #[test]
+    fn entries_changed_while_closed_then_opened_stay_open() {
+        let mut window = window();
+        window.focus();
+        window.labels.pop();
+        window.pass(Vec::new());
+        window.pass(key(Key::ArrowDown));
+        for _ in 0..3 {
+            window.pass(Vec::new());
+            assert!(window.open());
+        }
+    }
+
+    #[test]
+    fn down_in_the_pass_the_entries_change_opens_the_list() {
+        let mut window = window();
+        window.focus();
+        window.labels.pop();
+        window.pass(key(Key::ArrowDown));
+        window.pass(Vec::new());
+        assert!(window.open());
+    }
+
+    // The guard where a list closed by a change stood.
+
+    /// A time well past the passes run without one, so the guard's tests
+    /// read every instant they act at.
+    const T: f64 = 10.0;
+
+    /// The list opened by keys and settled, a button on the page under it
+    /// at the rect `under` makes of the painted list, and one pass at `T`
+    /// that draws the button. The painted list's rect.
+    fn with_a_button_under_the_list(under: fn(Rect) -> Rect) -> (Window, Rect) {
+        let mut window = window();
+        let tree = window.settled();
+        let list = painted_list(&tree);
+        window.under = Some(under(list));
+        window.pass_at(T, Vec::new());
+        assert!(window.open());
+        (window, list)
+    }
+
+    /// A button over the middle of the list.
+    fn under_the_middle(list: Rect) -> Rect {
+        Rect::from_center_size(list.center(), vec2(120.0, 30.0))
+    }
+
+    /// The pointer moves to `at`, presses and releases, in three passes 20
+    /// milliseconds apart from `time`.
+    fn click_at(window: &mut Window, at: Pos2, time: f64) {
+        window.pass_at(time, vec![Event::PointerMoved(at)]);
+        window.pass_at(time + 0.02, vec![button(at, true)]);
+        window.pass_at(time + 0.04, vec![button(at, false)]);
+    }
+
+    /// The key changes at `T + 0.02`, in a pass of its own.
+    fn change(window: &mut Window) {
+        window.devices += 1;
+        window.pass_at(T + 0.02, Vec::new());
+        assert!(!window.open(), "the change left the list open");
+    }
+
+    #[test]
+    fn a_press_right_after_the_list_vanished_reaches_nothing_under_it() {
+        // The change in the pass right before the press.
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        let at = list.center();
+        window.pass_at(T + 0.01, vec![Event::PointerMoved(at)]);
+        change(&mut window);
+        window.pass_at(T + 0.04, vec![button(at, true)]);
+        window.pass_at(T + 0.06, vec![button(at, false)]);
+        window.pass_at(T + 0.08, Vec::new());
+        assert_eq!(window.under_clicks, 0, "change before the press");
+        assert!(window.returned.is_empty());
+        // The change in the move pass of a three-pass click.
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        window.devices += 1;
+        click_at(&mut window, list.center(), T + 0.02);
+        window.pass_at(T + 0.08, Vec::new());
+        assert_eq!(window.under_clicks, 0, "change in the move pass");
+        assert!(window.returned.is_empty());
+    }
+
+    #[test]
+    fn a_press_just_inside_the_guards_edge_reaches_nothing_under_it() {
+        let across_the_bottom = |list: Rect| {
+            Rect::from_min_max(
+                pos2(list.left() + 20.0, list.bottom() - 20.0),
+                pos2(list.left() + 200.0, list.bottom() + 30.0),
+            )
+        };
+        let (mut window, list) = with_a_button_under_the_list(across_the_bottom);
+        change(&mut window);
+        // 2 points inside the guard's edge, which lies the interaction
+        // radius beyond the list's: just outside the list itself.
+        let radius = window.ctx.global_style().interaction.interact_radius;
+        assert!(radius > 2.0, "{radius}");
+        let at = pos2(list.left() + 100.0, list.bottom() + radius - 2.0);
+        click_at(&mut window, at, T + 0.04);
+        assert_eq!(window.under_clicks, 0);
+    }
+
+    #[test]
+    fn the_guard_ends_after_its_time() {
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        change(&mut window);
+        click_at(&mut window, list.center(), T + 0.3);
+        assert_eq!(window.under_clicks, 0, "taken within the guard's time");
+        // Past 500 ms from the change, a few passes later.
+        click_at(&mut window, list.center(), T + 0.6);
+        assert_eq!(window.under_clicks, 1, "not taken after the guard's time");
+    }
+
+    #[test]
+    fn the_guard_asks_for_a_repaint_at_its_end() {
+        let (mut window, _) = with_a_button_under_the_list(under_the_middle);
+        window.devices += 1;
+        window.pass_at(T + 0.02, Vec::new());
+        assert!(
+            window.repaint <= Duration::from_millis(501),
+            "{:?}",
+            window.repaint
+        );
+        window.pass_at(T + 0.3, Vec::new());
+        assert!(
+            window.repaint <= Duration::from_millis(221),
+            "{:?}",
+            window.repaint
+        );
+    }
+
+    #[test]
+    fn the_guard_does_not_return_when_the_select_is_drawn_again_after_its_time() {
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        change(&mut window);
+        window.drawn = false;
+        window.pass_at(T + 0.1, Vec::new());
+        window.drawn = true;
+        click_at(&mut window, list.center(), T + 2.0);
+        assert_eq!(window.under_clicks, 1);
+    }
+
+    #[test]
+    fn a_list_closed_by_the_user_leaves_no_guard() {
+        let closes = [
+            key(Key::Escape),
+            key(Key::Enter),
+            vec![button(pos2(400.0, 500.0), true)],
+        ];
+        for (at, events) in closes.into_iter().enumerate() {
+            let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+            window.pass_at(T + 0.02, events);
+            window.pass_at(T + 0.04, vec![button(pos2(400.0, 500.0), false)]);
+            assert!(!window.open(), "close {at}: still open");
+            click_at(&mut window, list.center(), T + 0.06);
+            assert_eq!(
+                window.under_clicks, 1,
+                "close {at}: the click was not taken"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_is_taken_on_the_first_press_after_opening_with_the_guard_warmed() {
+        let mut window = window();
+        window.chosen = 0;
+        window.pass(Vec::new());
+        window.click(window.field().center());
+        let tree = window.pass(Vec::new());
+        let second = row(&tree, LABELS[1]).center();
+        let tree = window.pass(vec![Event::PointerMoved(second)]);
+        assert_eq!(highlighted(&tree).as_deref(), Some(LABELS[1]));
+        window.pass(vec![button(second, true)]);
+        window.pass(vec![button(second, false)]);
+        assert_eq!(window.returned, [1]);
+        assert!(!window.open());
+    }
+
+    /// The names of the widgets the focus is on after each of three Tabs.
+    fn tab_stops(window: &mut Window, from: f64) -> Vec<Option<String>> {
+        (1..=3)
+            .map(|step| {
+                let tree = window.pass_at(from + 0.02 * f64::from(step), key(Key::Tab));
+                let focus = tree.focus.as_ref().and_then(|node| node.label());
+                focus.map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_guard_is_no_tab_stop_and_adds_no_named_node() {
+        let (mut guarded, list) = with_a_button_under_the_list(under_the_middle);
+        change(&mut guarded);
+        let with_guard = guarded.pass_at(T + 0.04, Vec::new());
+        // Its layer is the page's neighbour above, under any popup; its
+        // widget takes a click and never a drag.
+        let layer = guarded.ctx.layer_id_at(list.center()).expect("no layer");
+        assert_eq!(layer.order, egui::Order::Middle);
+        let area = guarded.ctx.read_response(guard_id(control()).with("move"));
+        let sense = area.expect("no guard widget").sense;
+        assert!(sense.senses_click() && !sense.senses_drag(), "{sense:?}");
+        let (mut free, _) = with_a_button_under_the_list(under_the_middle);
+        free.pass_at(T + 0.02, key(Key::Escape));
+        let without = free.pass_at(T + 0.04, Vec::new());
+        for (id, node) in with_guard.ids.iter().zip(&with_guard.nodes) {
+            if without.ids.contains(id) {
+                continue;
+            }
+            assert_eq!(node.label(), None, "{node:?}");
+            assert_eq!(node.value(), None, "{node:?}");
+            let role = node.role();
+            let generic = matches!(role, Role::GenericContainer | Role::Unknown);
+            assert!(generic, "{role:?}");
+        }
+        assert_eq!(
+            tab_stops(&mut guarded, T + 0.04),
+            tab_stops(&mut free, T + 0.04)
+        );
+    }
+
     // The nodes.
 
     #[test]
@@ -1631,6 +2162,21 @@ mod tests {
             (english.height() - size::ROW_MIN).abs() < 0.5,
             "{english:?}"
         );
+    }
+
+    #[test]
+    fn a_control_character_in_a_label_is_drawn_and_described_as_a_space() {
+        let mut window = window();
+        window.labels[1] = "A\nB\tC\u{7}D".to_owned();
+        let tree = window.settled();
+        let clean = "A B C D";
+        assert!(painted_texts(&tree, &window.labels[1]).is_empty());
+        // The field and the row.
+        assert_eq!(painted_texts(&tree, clean).len(), 2);
+        assert_eq!(combo(&tree).value(), Some(clean));
+        let option = row(&tree, clean);
+        assert!((option.height() - size::ROW_MIN).abs() < 0.5, "{option:?}");
+        assert!((combo_bounds(&tree).height() - size::ROW_MIN).abs() < 0.5);
     }
 
     #[test]

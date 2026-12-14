@@ -584,9 +584,16 @@ fn language_rows(
         top: 0,
         bottom: space::X3 as i8,
     };
+    // What the entries are: the choices, in order. The list is fixed, so the
+    // key never changes and an open list is never closed by it.
+    let mut key = std::hash::DefaultHasher::new();
+    for choice in LANGUAGES {
+        std::hash::Hash::hash(choice.label_id, &mut key);
+    }
+    let key = std::hash::Hasher::finish(&key);
     let field = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         let id = language_select();
-        select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled)
+        select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled, key)
     });
     let wanted = ui.data_mut(|data| data.remove_temp::<bool>(reveal_wanted()));
     if wanted.is_some() {
