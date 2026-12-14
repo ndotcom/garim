@@ -113,6 +113,63 @@ guess, or by picking the first thing that works.
 - Tests are deterministic: no sleeps, no real camera, no network, no clock.
   Flaky tests are fixed or deleted the same day, never retried into green.
 
+## How often to build and test (maintainer, 2026-12-15)
+
+The maintainer asked whether every task needs its own build and whether
+several could share one ("문서화도 필요해 보여", after the answer below).
+What was unclear: how much to run, by whom, and when. Precedents, read
+at the source: rust-lang/rust tells contributors to run `x check` while
+working and leaves the full suite to the merge queue ("it would take too
+many resources to run the full test suite for each commit on every PR",
+rustc-dev-guide, tests/ci); Servo and Tokio have authors run the tests
+of the area they changed and leave the rest to CI; rust-analyzer, the
+other way, expects the whole `cargo test` before a push. rust-lang
+batches small low-risk pull requests into one tested "rollup" and keeps
+risky ones out (`rollup=never`; forge.rust-lang.org/release/rollups);
+a failed batch has to be split by hand, and batching pays only "when
+most pull requests pass" (Mergify's batches page). sccache does not
+cache a workspace's own incremental crates and needs matching absolute
+paths (its `docs/Rust.md`), and the rustc guide calls a build directory
+shared between checkouts "not recommended". Cargo's own default is
+incremental compilation on for local work; CI guides turn it off
+(Swatinem/rust-cache). Garim follows rust-lang for the inner loop and
+rust-analyzer for one whole run before a merge, because a value one
+crate mirrors from another has been missed by narrow tests (#608).
+
+- **Per piece of a task: the narrowest test.** Written first, seen
+  failing, then passing (`cargo nextest run -p <crate> -E 'test(x)'`).
+  This is not what makes work slow and is never batched away.
+- **By the author, once, at the end of a task:** `cargo fmt --all
+  --check`, `cargo lint`, and the tests of the crates it changed and of
+  the crates that depend on them (`cargo nextest run -E
+  'rdeps(<crate>)'`). Not the whole workspace.
+- **By the orchestrator, once per pull request, at the head that will
+  merge (main merged in):** the whole workspace's tests, with the
+  output saved and read for failures, leaks and slow tests. This is the
+  one local whole run; it is not repeated by the worker before it or by
+  a reviewer after it. A reviewer agent reads; it does not build.
+- **CI is the gate**, on every system; a pull request merges on a real
+  `ci-ok` at its exact head.
+- **One build tree per lane, kept.** A worker builds in its lane's
+  standing worktree (the branch checked out there), not in a fresh
+  worktree with an empty `target`: a cold build costs about a quarter of
+  an hour and several gigabytes, and was the largest loss measured on
+  2026-12-15. A fresh worktree is for reading, for docs, and for work
+  that must not disturb the standing one. Build output is removed when
+  the disk needs it (`orchestration.md`), not as a habit.
+- **One compiling cargo at a time on the development Mac**, by explicit
+  hand-over between sessions; the shorter runs above are what keep the
+  queue short.
+- **Small changes of one kind go together.** Several docs or rule
+  edits, or several small fixes of one lane with no bearing on the
+  cover policy, are put into one branch and verified once. A change
+  that could let a face through uncovered, a new dependency, a driver
+  or IPC change is never batched with others: when a batch fails, its
+  cause must be found by splitting it.
+- Incremental compilation locally: off today; a lane may measure it on
+  in its standing tree and report the times and the disk it costs
+  before it becomes the default.
+
 ## Performance method
 
 - Measure first (`/bench`), change second, measure again. No optimisation
