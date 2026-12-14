@@ -68,3 +68,32 @@ a public asset of another public project (Garim has no release yet): the
 redirect to the tagged release, then to GitHub's signed, time-limited
 asset URL on `release-assets.githubusercontent.com`. They name that public
 asset and hold no user data. Copied as sent.
+
+## The own-picture reader's JPEGs (`crates/garim-app/tests/fixtures/own_cover/`, ADR-0030)
+
+Three 32x20 JPEGs of three flat colour blocks (x below 8: red 200,30,30;
+x 8 to 23: green 30,180,60; the rest: blue 40,60,200), for the tests in
+`crates/garim-app/src/own_cover/tests.rs`: synthetic, no picture of
+anything. Licence: GPL-3.0-or-later, as the repository. Made on
+2026-12-15 on macOS 26 with libjpeg-turbo 3.2.0's `cjpeg` and `jpegtran`
+(Homebrew) and the system's `sips` (sips-316), on macOS 26.6.2. The
+source, `blocks.ppm` (not committed; SHA-256
+`9d078f7a5a0ddca40ec852713d24e1ac05467781e90eca7e436ef7c9b59363c7`), was
+written by the first command. The commands:
+
+```sh
+python3 -c 'open("blocks.ppm","wb").write(b"P6\n32 20\n255\n"+bytes(b for y in range(20) for x in range(32) for b in ((200,30,30) if x<8 else (30,180,60) if x<24 else (40,60,200))))'
+cjpeg -quality 95 -baseline -outfile baseline.jpg blocks.ppm
+cjpeg -quality 95 -progressive -outfile progressive.jpg blocks.ppm
+sips -s format jpeg -m "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc" baseline.jpg --out cmyk-with-profile.jpg
+jpegtran -copy none -outfile cmyk.jpg cmyk-with-profile.jpg
+```
+
+`jpegtran -copy none` drops the embedded colour profile (Apple's), so
+`cmyk.jpg` holds four components, an Adobe marker and no profile.
+
+| Path | What | SHA-256 |
+| --- | --- | --- |
+| `crates/garim-app/tests/fixtures/own_cover/baseline.jpg` | baseline, 743 bytes | `4c0ffbbdc0f43f57d1fb18b74eff1a15ea4968545a1e5af31bca473e97f03981` |
+| `crates/garim-app/tests/fixtures/own_cover/progressive.jpg` | progressive, 585 bytes | `14c90c5ebcb1e205037dcf33cbeba92b7575be598929e0302685cb4d03ef9ada` |
+| `crates/garim-app/tests/fixtures/own_cover/cmyk.jpg` | CMYK, 806 bytes | `95e60659c21726103c499998e509bed349d60a7d3a659e9ccf7c3545b54ddfb5` |
