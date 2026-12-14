@@ -17212,12 +17212,11 @@ fn picture_of_width(width: u32) -> garim_render::CoverPicture {
     garim_render::CoverPicture::new(width, 1, bgra.into()).expect("a picture")
 }
 
-/// The slot's current entry as its `Debug` prints it.
+/// The slot's current entry as its `Debug` prints it, read under the
+/// slot's lock: the window's pick worker takes that lock, and the derived
+/// `Debug` of `Backgrounds` prints no fields while it is held.
 fn current_entry(backgrounds: &Backgrounds) -> String {
-    let text = format!("{backgrounds:?}");
-    let start = text.find("current:").expect("a current field");
-    let end = text.find("previous:").expect("a previous field");
-    text[start..end].to_owned()
+    backgrounds.current_entry_text()
 }
 
 /// Whether the slot's current picture is `picture`, from the decode whose
