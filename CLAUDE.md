@@ -60,9 +60,9 @@ open (the preview), and sleeps afterwards.
 4. **Nothing persists images.** No frame, crop or landmark is written to disk
    outside explicit, user-triggered debug exports. Never log pixel data.
 5. **License hygiene.** Every bundled model has a license we may redistribute
-   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (the Face Landmarker
-   and the Selfie Segmenter's landscape file; with NOTICE where upstream
-   has one) and MIT YuNet. Non-commercial or unlicensed
+   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (the Face Landmarker,
+   the Selfie Segmenter's landscape file and the multiclass selfie
+   segmenter; with NOTICE where upstream has one) and MIT YuNet. Non-commercial or unlicensed
    weights (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0,
    MatAnyone, Robust Video Matting's released weights (trained on a
    dataset whose agreement limits such models to non-commercial use),

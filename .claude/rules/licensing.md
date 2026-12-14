@@ -29,10 +29,9 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
 
 ## Model weights (`models/`)
 - Bundled: YuNet (MIT model / Apache-2.0 zoo; ADR-0006), the Face
-  Landmarker (ADR-0024) and the Selfie Segmenter's landscape file
-  (Garim's own conversion, ADR-0028). Named by ADR-0028's amendment of
-  2026-12-14 and added under the rule below: the multiclass selfie
-  segmenter. Planned for phase 4, added under the rule below: MediaPipe
+  Landmarker (ADR-0024), the Selfie Segmenter's landscape file and the
+  multiclass selfie segmenter (Garim's own conversions, ADR-0028 and its
+  amendment of 2026-12-14). Planned for phase 4, added under the rule below: MediaPipe
   assets (BlazePose; Apache-2.0, with NOTICE where upstream has one);
   MediaPipe's canonical face model is
   not a model under `models/`: what the product needs of it is Rust

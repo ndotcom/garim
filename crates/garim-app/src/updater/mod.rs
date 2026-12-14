@@ -27,13 +27,6 @@ use ureq::http::Uri;
 
 /// The signed file name's rule, for the sweep of the update directory
 /// (`platform`), which takes it as a parameter.
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "read by the update's install, which is not built"
-    )
-)]
 pub(crate) use manifest::is_file_name as is_update_file_name;
 use manifest::{ReadError, Verdict};
 pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
@@ -50,6 +43,14 @@ pub(crate) mod conditions;
 )]
 mod download;
 mod fetch;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nothing in the product constructs the install's machine"
+    )
+)]
+mod install;
 mod manifest;
 mod redirect;
 pub(crate) mod schedule;
