@@ -1039,11 +1039,50 @@ theme the band is black on the layer's #16171b.
 | 영상에서 얼굴을 못 찾을 때 | Four options, each with a description under its name (the maintainer's names and sentences, 2026-12-14; accepted Korean text; English drafts): 영상 전체를 흐리게 하기 (default): "얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요." / 영상을 끄기: "얼굴을 찾을 수 없으면 화면 통째로 검은색으로 바꿔요." (a solid black frame; it has no rows under it) / 마지막 장면에서 멈추기: "너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요." (their sentence alone; it does not state the option's limit: ADR-0004) / 그대로 보여주기: "얼굴을 찾을 수 없어도 지금 영상 그대로 나가요." Choosing 그대로 보여주기 asks first (7.0), and the confirmation keeps its own explicit text. No note stands under the group (two were removed on the maintainer's word of 2026-12-14: "잠깐 놓친 정도면 계속 가려 둬요." and "마스크는 하관을 가려 줘요."), except, while covering is 비활성: "가리는 방식이 비활성인 동안에는 쓰이지 않아요" (kept; their "응"). The names until 2026-12-14 were 화면 전체를 강하게 흐리기, 화면 전체를 가리기 and 마지막 화면에서 멈추기. |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
-| 언어 | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
+| Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
 | 자동 업데이트 (macOS only; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS only. Until the install is built it checks and tells only. (Entered by the coordinator on 2026-12-13; wording to be reviewed by the maintainer.) |
 | 가림 정보 | version; opens About (7.1) |
+
+**The select** (the language group; one design on every system). A field
+that shows the chosen entry with a down chevron at its right; a click, or
+Down, Up, Enter or Space on the focused field, opens a list of the entries
+with the highlight on the chosen one and changes nothing. The list opens
+below the field, above it when the field is low in the window, never
+outside the window.
+
+| Where | Key | What it does |
+| --- | --- | --- |
+| closed field | Down, Up, Enter, Space | opens the list, highlight on the chosen entry |
+| open list | Down, Up | moves the highlight; stops at the ends |
+| open list | Home, End | highlight to the first, the last entry |
+| open list | Enter, Space | chooses the highlighted entry and closes |
+| open list | Escape | closes without choosing; the window does not go back a screen |
+| open list | Tab | closes without choosing and moves the focus on |
+
+Sources disagree on arrows on the closed field and on Tab (the WAI-ARIA
+select-only combobox example, WinUI, Win32); Garim opens on arrows and
+cancels on Tab, because a choice here has a visible effect and is made by
+an explicit act. There is no type-ahead while the list is three entries.
+An open list also closes when its field scrolls out of view, when the
+window loses focus, under a dialog and on another screen; a click on a
+field cut by the edge of Settings' list brings it into view and opens it.
+
+- The list's edge is `stroke-neutral-contrast`, a strong 1-pt line: the
+  only neutral stroke that reaches the 3:1 a boundary needs (WCAG 1.4.11)
+  where the list's fill equals the page's and Garim draws no shadows.
+- The list fades in over about 0.2 s (the toolkit's default for a new
+  area).
+- The title in English with a globe goes beyond W3C's internationalisation
+  advice, which recommends the globe without text; it is the maintainer's
+  decision. Each language is listed in its own name, as W3C advises.
+- For a screen reader the field is a combo box labelled by the title, with
+  its value and expanded state, over a list box of options. The title
+  carries the language `en` in every window language but English, and each
+  entry its own. Limit: the accessibility adapter passes a node's language
+  to Windows' UI Automation but not to VoiceOver on macOS, so WCAG 3.1.2
+  is not claimed for macOS.
 
 Settings is a list in the same window: one row per setting, grouped in
 blocks; rows end in a radio mark, a switch, or the current value and a
