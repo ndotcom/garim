@@ -847,6 +847,30 @@ Test-Case 'only_the_adapted_files_are_labelled_lgpl' {
     Assert-Equal 'src\filter.cpp|src\media_types.cpp' (@($lgpl | Sort-Object) -join '|') 'files labelled LGPL'
 }
 
+# The strings of $Wanted that the one line of $Lines naming both
+# libdshowcapture and platform/windows/src/filter.cpp (THIRD_PARTY.md's row
+# for the adapted functions) does not contain, compared ordinally; or one
+# message when there is not exactly one such line.
+function Get-MissingInAdaptedRow([string[]]$Lines, [string[]]$Wanted) {
+    $rows = @($Lines | Where-Object { $_.Contains('libdshowcapture') -and $_.Contains('platform/windows/src/filter.cpp') })
+    if ($rows.Count -ne 1) { return @("$($rows.Count) rows name libdshowcapture and filter.cpp") }
+    return @($Wanted | Where-Object { -not $rows[0].Contains($_) })
+}
+
+Test-Case 'third_party_names_both_lgpl_texts' {
+    $wanted = @($LgplText, $Lgpl3Text, $LgplTextInstalled, $Lgpl3TextInstalled, 'GPL-3.0-or-later AND LGPL-2.1-or-later')
+    $lines = Read-SourceLines (Join-Path $repository 'THIRD_PARTY.md')
+    Assert-Equal '' (@(Get-MissingInAdaptedRow $lines $wanted) -join ' | ') 'THIRD_PARTY.md row of the adapted functions lacks'
+    $row = '| platform/windows/src/filter.cpp | libdshowcapture | platform/windows/LICENSES/LGPL-2.1-or-later.txt |'
+    Assert-Equal 'platform/windows/LICENSES/LGPL-3.0-or-later.txt' `
+        (@(Get-MissingInAdaptedRow @('# x', $row) @('platform/windows/LICENSES/LGPL-2.1-or-later.txt',
+                    'platform/windows/LICENSES/LGPL-3.0-or-later.txt')) -join '|') 'planted: a row without the 3.0 path'
+    Assert-Equal '2 rows name libdshowcapture and filter.cpp' (@(Get-MissingInAdaptedRow @($row, $row) @('x')) -join '|') `
+        'planted: two rows'
+    Assert-Equal '0 rows name libdshowcapture and filter.cpp' (@(Get-MissingInAdaptedRow @('# x', '| other |') @('x')) -join '|') `
+        'planted: no row'
+}
+
 # The first difference between upstream's quoted notice $Quoted and the
 # lines before the first #include of $Lines, or '' when the notice is there
 # line for line. Its first line must occur exactly once in that header. A
