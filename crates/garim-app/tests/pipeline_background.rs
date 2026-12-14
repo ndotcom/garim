@@ -22,10 +22,11 @@ mod support;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use garim_app::pipeline::{BackgroundState, Status};
-use garim_core::{CoverStyle, FaceLostSetting, PolicyOutput};
+use garim_app::pipeline::{BackgroundState, PREPARATION_BOUND, Status};
+use garim_core::{CoverStyle, FaceLostSetting, PixelRect, PolicyOutput};
 use garim_render::{BackgroundEffect, Bgr};
 use garim_vcam::fake::Sent;
+use garim_vision::SegmenterKind;
 use support::*;
 
 /// The picture background's one colour, told apart from the cover's.
@@ -783,4 +784,459 @@ fn switching_off_and_on_within_one_frame_keeps_the_stage() {
     }
     harness.wait_status(|status| status.background == BackgroundState::CannotRun);
     assert_eq!(harness.segmenter.builds(), 1);
+}
+// --- The multiclass kind (the scripted segmenter of that kind) ---
+
+/// [`setup`] with the run's choice starting at the multiclass model.
+fn multiclass(background: BackgroundEffect) -> Setup {
+    Setup {
+        segmenter_choice: SegmenterKind::Multiclass,
+        ..setup(background)
+    }
+}
+
+/// The whole frame, for counting camera pixels in it.
+const WHOLE: PixelRect = PixelRect {
+    x: 0,
+    y: 0,
+    width: WIDTH,
+    height: HEIGHT,
+};
+
+/// The mandatory "model returns nothing" case for the multiclass kind: an
+/// all-zero square matte is a matte; the picture everywhere outside the
+/// cover, the cover over face A, no bare pixel, and the kind is kept.
+#[test]
+fn background_follows_cover_policy_when_multiclass_model_returns_nothing() {
+    let mut harness = Setup {
+        segment: script(|_| SegmentStep::Probabilities(0.0)),
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        ..multiclass(BackgroundEffect::Picture)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..=6 {
+        harness.deliver(n, u64::from(n) * 100);
+        // The first input after the switch-on is only built.
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.detector.release();
+        let sent = harness.next_composed();
+        assert!(!is_neutral(&sent), "{n}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{n}");
+        if n == 1 {
+            assert!(picture_alone(&sent, PICTURE_PIXEL), "{n}");
+        } else if n >= 3 {
+            assert!(face_covered(&sent), "{n}");
+            assert!(filled(&sent, rect(0, 0, 24), PICTURE), "{n}");
+            let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
+            assert!(status.matte_available, "{n}");
+        }
+    }
+    assert_eq!(
+        harness.segmenter.segmenter_kinds(),
+        [SegmenterKind::Multiclass]
+    );
+    assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass);
+}
+
+/// The mandatory "model errors or times out" case for the multiclass kind:
+/// never a neutral frame. Runs that fail `Retry` from frame 5 on make the
+/// multiclass model fall back at the third, the landscape model's own
+/// three then close the stage; every frame after is drawn as having no
+/// matte. A run that does not answer reads not answering after the hold
+/// bound, every frame after start-up drawn as having no matte.
+#[test]
+fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() {
+    for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
+        let mut harness = Setup {
+            segment: script(|n| {
+                if n >= 5 {
+                    SegmentStep::Fail(SEGMENT_RETRY)
+                } else {
+                    SegmentStep::Probabilities(1.0)
+                }
+            }),
+            ..multiclass(background)
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        let mut n = 1;
+        while harness.status_now().background != BackgroundState::CannotRun {
+            assert!(n < 60, "{background:?}: never closed");
+            assert!(!is_neutral(&step(&mut harness, n)), "{background:?} {n}");
+            n += 1;
+        }
+        for n in n..n + 3 {
+            let sent = step(&mut harness, n);
+            assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
+        }
+        assert_eq!(
+            harness.segmenter.segmenter_kinds(),
+            [SegmenterKind::Multiclass, SegmenterKind::Landscape],
+            "{background:?}"
+        );
+
+        let mut harness = Setup {
+            segment: script(|_| SegmentStep::Hold),
+            ..multiclass(background)
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        for n in 1..=15 {
+            let sent = step(&mut harness, n);
+            assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
+            if n == 2 {
+                harness.segmenter.wait_held(1);
+            }
+        }
+        let status = harness.status_now();
+        assert_eq!(status.background, BackgroundState::NotAnswering);
+        assert!(status.background_waiting);
+        harness.finish();
+    }
+}
+
+/// While the multiclass model is being prepared every frame is byte for
+/// byte the frame of a run with no segmenter: ADR-0028's output without a
+/// matte, neither the neutral frame nor the camera's.
+#[test]
+fn frames_during_preparation_equal_the_no_matte_output() {
+    for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
+        let mut preparing = Setup {
+            segmenter_builds: script(|_| SegmentBuild::Hold),
+            ..multiclass(background)
+        }
+        .start();
+        let mut without = Setup {
+            segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+            ..setup(background)
+        }
+        .start();
+        assert!(is_neutral(&preparing.next()) && is_neutral(&without.next()));
+        for n in 1..=10 {
+            let sent = step(&mut preparing, n);
+            assert_eq!(
+                sent.bytes,
+                step(&mut without, n).bytes,
+                "{background:?} {n}"
+            );
+            assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
+        }
+        preparing.segmenter.wait_held(1);
+        assert_eq!(preparing.status_now().background, BackgroundState::Starting);
+        preparing.finish();
+    }
+}
+
+/// Under [`SHORT_WAIT`]: frames from 1 until the status reads running,
+/// then frame `check`, composed with the matte of its own run or the one
+/// before it (each made of weights 1.0): that frame as sent.
+fn first_matte_frame(harness: &mut Harness, check: u32) -> Sent {
+    let mut n = 1;
+    while status_after(harness, n).background != BackgroundState::Running {
+        n += 1;
+        assert!(n < check - 1, "never running");
+    }
+    send_paced(harness, check - 1);
+    harness.segmenter.wait_frame(check - 1);
+    harness.deliver(check, u64::from(check) * 100);
+    harness.segmenter.wait_frame(check);
+    harness.detector.release();
+    harness.cover.wait_held(1);
+    harness.skip_sent();
+    harness.cover.release();
+    harness.next()
+}
+
+/// A preparation that fails falls back, and the landscape model's first
+/// matte is byte for byte the one of a run that started with it.
+#[test]
+fn a_failed_preparation_falls_back_and_the_first_matte_equals_a_fresh_landscape_start() {
+    const CHECK: u32 = 40;
+    let held = |n| {
+        if n == CHECK {
+            Step::Hold([Some(face_a()), None])
+        } else {
+            one(face_a())
+        }
+    };
+    let cover = |n| {
+        if n == CHECK {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    };
+    let fell_back = Setup {
+        segmenter_builds: script(|k| {
+            if k == 0 {
+                SegmentBuild::Fail(SEGMENT_FATAL)
+            } else {
+                SegmentBuild::Ok
+            }
+        }),
+        multiclass_segment: Some(script(|_| SegmentStep::Probabilities(0.0))),
+        detect: script(held),
+        cover: script(cover),
+        limits: SHORT_WAIT,
+        ..multiclass(BackgroundEffect::Blur)
+    };
+    let fresh = Setup {
+        detect: script(held),
+        cover: script(cover),
+        limits: SHORT_WAIT,
+        ..setup(BackgroundEffect::Blur)
+    };
+    let mut fell_back = fell_back.start();
+    let after = first_matte_frame(&mut fell_back, CHECK);
+    assert_eq!(fell_back.choice.kind(), SegmenterKind::Landscape);
+    let mut fresh = fresh.start();
+    let started = first_matte_frame(&mut fresh, CHECK);
+    assert!(!whole_blur(&after, CHECK), "a matte of 1.0 was offered");
+    assert_eq!(after.bytes, started.bytes);
+}
+
+/// Delivers frame `n` captured at `millis` and returns the frame composed
+/// for it, as [`step`] does at its own times.
+fn step_at(harness: &mut Harness, n: u32, millis: u64) -> Sent {
+    harness.deliver(n, millis);
+    harness.next_composed()
+}
+
+/// The preparation bound in milliseconds.
+fn preparation_millis() -> u64 {
+    u64::try_from(PREPARATION_BOUND.as_millis()).unwrap()
+}
+
+/// Frames from `n` on, half a second apart from `from` (each gap under the
+/// hold bound, so none moves the anchor) and before `to`, none read as not
+/// answering: a status read may lag by a frame, never lead. Half-second
+/// frames keep a held build's real wait short. Returns the next number.
+fn never_not_answering(harness: &mut Harness, n: u32, from: u64, to: u64) -> u32 {
+    let mut n = n;
+    for millis in (from..to).step_by(500) {
+        let sent = step_at(harness, n, millis);
+        assert!(no_matte_output(&sent, n, BackgroundEffect::Blur), "{n}");
+        let state = harness.status_now().background;
+        assert_ne!(state, BackgroundState::NotAnswering, "{n} at {millis} ms");
+        n += 1;
+    }
+    n
+}
+
+/// Frames from `n` on, from `millis` on, 100 ms apart, until the status
+/// reads running (at most 20). Returns the next number and time.
+fn until_running_at(harness: &mut Harness, n: u32, millis: u64) -> (u32, u64) {
+    let (mut n, mut millis) = (n, millis);
+    let first = n;
+    while harness.status_now().background != BackgroundState::Running {
+        assert!(n < first + 20, "never running");
+        assert!(!is_neutral(&step_at(harness, n, millis)), "{n}");
+        (n, millis) = (n + 1, millis + 100);
+    }
+    (n, millis)
+}
+
+/// A preparation held past its bound reads not answering, and only then
+/// (the step was taken at frame 1, 100 ms, the switch-on); the choice has
+/// fallen back. When it returns its late session is not used: the
+/// landscape input that follows drops it and builds the landscape model.
+#[test]
+fn a_preparation_held_past_its_bound_is_not_answering_then_reopens_with_the_landscape_model_and_drops_the_late_session()
+ {
+    let mut harness = Setup {
+        segmenter_builds: script(|k| {
+            if k == 0 {
+                SegmentBuild::Hold
+            } else {
+                SegmentBuild::Ok
+            }
+        }),
+        ..multiclass(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    step_at(&mut harness, 1, 100);
+    harness.segmenter.wait_held(1);
+    let bound = 100 + preparation_millis();
+    let n = never_not_answering(&mut harness, 2, 600, bound);
+    assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass, "before");
+    step_at(&mut harness, n, bound);
+    assert_eq!(
+        harness.choice.kind(),
+        SegmenterKind::Landscape,
+        "at the bound"
+    );
+    harness.wait_status(|status| status.background == BackgroundState::NotAnswering);
+    harness.segmenter.release();
+    until_running_at(&mut harness, n + 1, bound + 100);
+    assert_eq!(
+        harness.segmenter.segmenter_kinds(),
+        [SegmenterKind::Multiclass, SegmenterKind::Landscape]
+    );
+    harness.segmenter.wait_alive(1);
+}
+
+/// A preparation that answers within its bound is never reported as not
+/// answering, and the multiclass model then runs.
+#[test]
+fn a_preparation_held_under_its_bound_is_never_reported_hung() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Hold),
+        ..multiclass(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    step_at(&mut harness, 1, 100);
+    harness.segmenter.wait_held(1);
+    let bound = 100 + preparation_millis();
+    let n = never_not_answering(&mut harness, 2, 600, bound);
+    harness.segmenter.release();
+    let (mut n, mut millis) = (n, bound - 50);
+    while harness.status_now().background != BackgroundState::Running {
+        assert!(n < 40, "never running");
+        assert_ne!(
+            harness.status_now().background,
+            BackgroundState::NotAnswering
+        );
+        step_at(&mut harness, n, millis);
+        (n, millis) = (n + 1, millis + 100);
+    }
+    assert_eq!(
+        harness.segmenter.segmenter_kinds(),
+        [SegmenterKind::Multiclass]
+    );
+    assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass);
+}
+
+/// From a failed preparation to the landscape model's first matte, no
+/// frame is the neutral frame or shows a camera pixel (each matte is all
+/// zero: under the blur the whole frame is blurred, under the picture the
+/// picture stands everywhere outside the cover).
+#[test]
+fn a_fall_back_never_sends_the_neutral_frame_or_the_camera_frame() {
+    for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
+        let mut harness = Setup {
+            segment: script(|_| SegmentStep::Probabilities(0.0)),
+            segmenter_builds: script(|k| {
+                if k == 0 {
+                    SegmentBuild::Fail(SEGMENT_FATAL)
+                } else {
+                    SegmentBuild::Ok
+                }
+            }),
+            ..multiclass(background)
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        let mut n = 1;
+        let mut running = 0;
+        while running < 3 {
+            assert!(n < 40, "{background:?}: never running");
+            let sent = step(&mut harness, n);
+            assert!(!is_neutral(&sent), "{background:?} {n}");
+            assert_eq!(bare_pixels(&sent, n, WHOLE), 0, "{background:?} {n}");
+            if harness.status_now().background == BackgroundState::Running {
+                running += 1;
+            }
+            n += 1;
+        }
+        assert_eq!(harness.choice.kind(), SegmenterKind::Landscape);
+    }
+}
+
+/// After a fall-back the multiclass model is not built again in the run:
+/// a switch-off and on builds the landscape model.
+#[test]
+fn the_multiclass_kind_is_not_built_again_after_a_fall_back() {
+    let mut harness = Setup {
+        segmenter_builds: script(|k| {
+            if k == 0 {
+                SegmentBuild::Fail(SEGMENT_FATAL)
+            } else {
+                SegmentBuild::Ok
+            }
+        }),
+        ..multiclass(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let mut n = 1;
+    let until_running = |harness: &mut Harness, n: &mut u32| {
+        let first = *n;
+        while harness.status_now().background != BackgroundState::Running {
+            assert!(*n < first + 20, "never running");
+            step(harness, *n);
+            *n += 1;
+        }
+    };
+    until_running(&mut harness, &mut n);
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::None).settings);
+    step(&mut harness, n);
+    harness.segmenter.wait_alive(0);
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::Blur).settings);
+    n += 1;
+    until_running(&mut harness, &mut n);
+    assert_eq!(
+        harness.segmenter.segmenter_kinds(),
+        [
+            SegmenterKind::Multiclass,
+            SegmenterKind::Landscape,
+            SegmenterKind::Landscape
+        ]
+    );
+}
+
+/// The effect switched off and on while the multiclass model is prepared:
+/// the stage reads starting until the preparation bound after the
+/// switch-on, then not answering, and the choice falls back at that bound.
+/// When the preparation returns, its session is dropped (the edge's drop)
+/// and the landscape model is built.
+#[test]
+fn switching_off_and_on_during_a_preparation_keeps_starting_until_the_preparation_bound() {
+    let mut harness = Setup {
+        segmenter_builds: script(|k| {
+            if k == 0 {
+                SegmentBuild::Hold
+            } else {
+                SegmentBuild::Ok
+            }
+        }),
+        ..multiclass(BackgroundEffect::Blur)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    step_at(&mut harness, 1, 100);
+    harness.segmenter.wait_held(1);
+    step_at(&mut harness, 2, 200);
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::None).settings);
+    step_at(&mut harness, 3, 300);
+    harness
+        .pipeline()
+        .set_settings(setup(BackgroundEffect::Blur).settings);
+    // Frame 4, at 400 ms, is the switch-on.
+    let bound = 400 + preparation_millis();
+    let n = never_not_answering(&mut harness, 4, 400, bound);
+    assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass, "before");
+    step_at(&mut harness, n, bound);
+    assert_eq!(
+        harness.choice.kind(),
+        SegmenterKind::Landscape,
+        "at the bound"
+    );
+    harness.wait_status(|status| status.background == BackgroundState::NotAnswering);
+    harness.segmenter.release();
+    until_running_at(&mut harness, n + 1, bound + 100);
+    assert_eq!(
+        harness.segmenter.segmenter_kinds(),
+        [SegmenterKind::Multiclass, SegmenterKind::Landscape]
+    );
 }
