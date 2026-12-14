@@ -184,6 +184,18 @@ mod tests {
         assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
     }
 
+    /// The case 8-bit premultiplied storage loses: at alpha 1 every
+    /// colour premultiplies to 0 or 1.
+    #[test]
+    fn a_uniform_picture_at_alpha_one_is_reduced_exactly() {
+        let colour = [0x37, 0xC1, 0x05, 1];
+        let (side, rgba) = square_rgba(700, 600, &picture(700, 600, |_, _| colour)).unwrap();
+        assert_eq!(side, OWN_SIDE);
+        for px in rgba.as_chunks::<4>().0 {
+            assert_eq!(*px, colour);
+        }
+    }
+
     #[test]
     fn a_wrong_length_or_empty_picture_is_none() {
         assert_eq!(square_rgba(0, 4, &[]), None);
@@ -200,11 +212,11 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(8))]
 
         /// A uniform picture of any colour and any alpha above 0 comes back
-        /// exactly, reduced or not: 8-bit premultiplied steps would lose
-        /// the colour at low alpha.
+        /// exactly when reduced: 8-bit premultiplied steps would lose the
+        /// colour at low alpha.
         #[test]
         fn a_uniform_picture_comes_back_exactly(
-            width in 1_u32..600, height in 1_u32..600,
+            width in 513_u32..600, height in 513_u32..600,
             r: u8, g: u8, b: u8, a in 1_u8..=255,
         ) {
             let (side, rgba) = square_rgba(width, height, &picture(width, height, |_, _| [r, g, b, a])).unwrap();
@@ -213,10 +225,12 @@ mod tests {
         }
 
         /// The output is a square of the shorter side, at most 512; an
-        /// opaque uniform picture stays uniform.
+        /// opaque uniform picture stays uniform. Most cases reduce (the
+        /// shorter side above 512 in about three of four); the rest are
+        /// cropped only.
         #[test]
         fn the_output_is_a_square_of_the_shorter_side_at_most_512(
-            width in 1_u32..640, height in 1_u32..640,
+            width in 513_u32..700, height in 450_u32..700,
         ) {
             let input = picture(width, height, |_, _| [0x12, 0x34, 0x56, 0xFF]);
             let (side, rgba) = square_rgba(width, height, &input).unwrap();
