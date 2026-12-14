@@ -246,10 +246,13 @@ amendment of that day). A settings file that still says `whole-face`
 reads as 모자이크, the remaining style that covers the whole region, with
 one warning in the log naming the key; the window says nothing about it.
 The colour row is shown under 마스크 only. The colour chosen there is
-also the colour of the whole-frame solid cover and of the solid frame
-that stands in for "the last covered frame held still", under every
-style, and of the corner fallback of 모자이크; there is no second place to
-choose it.
+also the colour of the corner fallback of 모자이크, under every style, and
+of the background effect's backdrop when its picture cannot be drawn;
+there is no second place to choose it. It is NOT the colour of the
+whole-frame solid cover, nor of the solid frame that stands in for "the
+last covered frame held still": both are pure black, whatever is chosen
+here (maintainer, 2026-12-14: "검은색으로", "순수검정"; ADR-0004's
+amendment of that day).
 
 THE MASK'S SHAPE (maintainer, 2026-12-13: "UI에서 마스크 선택기능도
 추가해야 하잖아", sketched as "ㅇㅇ|ㅇㅇㅇㅇㅇ": the shape first, the
