@@ -217,7 +217,55 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         "bg-layer-floating",
         Text,
-        "settings_view::warning_strip",
+        "settings_view::warning_strip; select::paint_row's label",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-layer-floating",
+        Mark,
+        "select::paint_row's tick on the chosen row",
+    ),
+    pair(
+        "stroke-focus-ring",
+        "bg-layer-floating",
+        Mark,
+        "group::focus_ring inside select::paint_row's highlighted row, against the list around it",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-neutral-weak",
+        Text,
+        "select::paint_row's label on the highlighted row (its fill over the floating layer)",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-neutral-weak",
+        Mark,
+        "select::paint_row's tick on the highlighted row",
+    ),
+    // 3.0002:1 in light, as the segment's ring on the track: it meets by
+    // that much.
+    pair(
+        "stroke-focus-ring",
+        "bg-neutral-weak",
+        Mark,
+        "group::focus_ring inside select::paint_row's highlighted row, against its fill",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-neutral-weak-pressed",
+        Text,
+        "select::paint_field, hovered or held: the label and the chevron (a mark, held to the \
+         text's 4.5)",
+    ),
+    // The open list's edge: in the light theme the floating layer is the
+    // block's white and no shadow is drawn, so the edge is what sets the
+    // list apart (1.4.11's boundary).
+    pair(
+        "stroke-neutral-contrast",
+        BLOCK,
+        Mark,
+        "select::list's 1 pt edge against the block under it",
     ),
     // The strip on the preview: a translucent band whose ground is the camera
     // picture. Light text over a picture is measured where the picture gives
@@ -329,14 +377,15 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         "bg-neutral-weak",
         Text,
-        "about_view::weak_button, enabled",
+        "about_view::weak_button, enabled; select::paint_field: the label and the chevron (a \
+         mark, held to the text's 4.5)",
     ),
     pair(
         "stroke-focus-ring",
         BLOCK,
         Mark,
         "group::focus_ring round rows, swatches, tiles, links and setup_view::brand_button; \
-         chrome's Painted::button",
+         chrome's Painted::button; select::paint_field",
     ),
     pair(
         "stroke-focus-ring",
@@ -615,7 +664,11 @@ const OWN_TEST: &[(&str, &str)] = &[
 /// 1-point line of `controls::mask_row` (`stroke-neutral-weak` on the
 /// block): 1.4.11 asks 3:1 of user interface components and of graphics
 /// needed to understand the content, and a line between groups is
-/// neither: the shape buttons and the swatches identify themselves.
+/// neither: the shape buttons and the swatches identify themselves. So is
+/// the closed select's field (`select::paint_field`, `bg-neutral-weak` on
+/// the block, with no edge): it is identified by its icon, the chevron, and
+/// its text in `fg-neutral`, which meet the text's 4.5 on its fill; its
+/// fill's token is placed by other rows.
 const DECORATION: &[(&str, &str)] = &[
     (
         "palette-gray-300",
