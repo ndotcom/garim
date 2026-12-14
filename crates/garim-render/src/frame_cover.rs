@@ -115,7 +115,8 @@ impl Span {
 /// alpha 0xFF, so every pixel is the picture's and none the camera's. With
 /// no picture, or one fitted to another size than the cover's (dropped
 /// when the cover is built), it draws the whole-frame solid cover, black,
-/// which holds no camera pixel either. [`WholeFrameFill::Solid`] ignores the picture.
+/// which holds no camera pixel either. [`WholeFrameFill::Solid`] ignores
+/// the picture.
 ///
 /// `FaceLostSetting::Freeze` (마지막 화면에서 멈추기): with
 /// [`RenderSettings::keep_covered`], the cover keeps a copy of the last
@@ -125,10 +126,9 @@ impl Span {
 /// that copy while it is of the frame's capture generation and at most
 /// [`FREEZE_BOUND`](garim_core::FREEZE_BOUND) older by capture time;
 /// otherwise it draws the whole-frame solid cover, black, over every pixel
-/// and calls
-/// [`CoverInput::drew_solid_instead`]. Either way no pixel of the current
-/// camera frame is read. A new capture generation drops the copy. The copy
-/// can hold a face, or part of one, that its frame did not cover.
+/// and calls [`CoverInput::drew_solid_instead`]. Either way no pixel of the
+/// current camera frame is read. A new capture generation drops the copy.
+/// The copy can hold a face, or part of one, that its frame did not cover.
 ///
 /// The health-mask style's hold ([`RenderSettings::mask_hold`] with
 /// [`CoverStyle::Mask`]; ADR-0004, amendment of 2026-12-05): each region is

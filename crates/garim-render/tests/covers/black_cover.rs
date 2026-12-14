@@ -10,8 +10,8 @@ use garim_core::test_support::{
     fake_plan, fixed_generation, run_cover_reporting, run_cover_with_matte,
 };
 use garim_core::{
-    CaptureTime, CoverRegion, FREEZE_BOUND, FaceLandmarks, FaceLostSetting, FrameBuffer,
-    LandmarkPoint, Matte, PixelRect, PolicyOutput, TrackId, WholeFrameFill,
+    CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks, FaceLostSetting,
+    FrameBuffer, LandmarkPoint, Matte, PixelRect, PolicyOutput, TrackId, WholeFrameFill,
 };
 use garim_render::hooks::soft_edge_matte;
 use garim_render::{BackgroundEffect, Bgr, FrameCover, RenderSettings};
@@ -138,18 +138,28 @@ fn assert_black_fills(settings: RenderSettings, case: &str) {
 /// Every style, every background effect and two mask colours: the
 /// whole-frame solid cover, the picture cover with no picture, and the
 /// freeze's fall-back (nothing kept, or the kept frame past its bound) are
-/// black at every pixel.
+/// black at every pixel. 마스크 is also run with its hold on, the default
+/// style's real settings.
 #[test]
 fn the_whole_frame_and_freeze_fills_are_black_under_every_style_and_background_effect() {
-    for style in EVERY_STYLE {
+    let held_mask = RenderSettings {
+        mask_hold: true,
+        ..keeping(CoverStyle::Mask)
+    };
+    let every_style = EVERY_STYLE.map(keeping).into_iter().chain([held_mask]);
+    for style in every_style {
         for background in EVERY_EFFECT {
             for colour in [WHITE, COLOUR] {
                 let settings = RenderSettings {
                     colour,
                     background,
-                    ..keeping(style)
+                    ..style
                 };
-                assert_black_fills(settings, &format!("{style:?} {background:?} {colour:?}"));
+                let case = format!(
+                    "{:?} hold {} {background:?} {colour:?}",
+                    style.style, style.mask_hold
+                );
+                assert_black_fills(settings, &case);
             }
         }
     }
@@ -164,7 +174,7 @@ fn the_background_backdrop_without_a_picture_keeps_the_mask_colour() {
         let settings = RenderSettings {
             colour,
             background: BackgroundEffect::Picture,
-            ..settings(garim_core::CoverStyle::Mosaic)
+            ..settings(CoverStyle::Mosaic)
         };
         let mut cover = cover(camera.size(), settings);
         let face = [region(FACE)];
