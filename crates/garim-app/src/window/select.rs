@@ -41,17 +41,21 @@
 //!   consumed and egui's spatial focus move is cancelled in the same pass,
 //!   as `group.rs` does for a radio group.
 //! - The control is one focusable `ComboBox` node labelled by the caller's
-//!   node, whose value is the chosen entry's whole label (the field cuts it
-//!   with an ellipsis); the open list is a `ListBox` child of it, its rows
+//!   node, whose value is the chosen entry's whole label; the open list is a `ListBox` child of it, its rows
 //!   `ListBoxOption`s with a selected state, clickable but not focusable,
 //!   and the highlighted row is the control's active descendant.
+//! - A label is never cut: one that does not fit wraps, and the field or
+//!   the row that shows it grows to `ROW_MIN` or its lines with
+//!   `space::X3` above and below, whichever is taller; the chevron and the
+//!   tick stay centred on that height. The open list still shows at most
+//!   [`ROWS_SHOWN`] times `ROW_MIN` of height and scrolls.
 
 use std::sync::Arc;
 
 use egui::accesskit::Role;
 use egui::text::TextWrapping;
 use egui::{
-    Align, Color32, Context, Event, FontSelection, Frame, Id, InnerResponse, Key, Painter,
+    Align, Color32, Context, Event, FontSelection, Frame, Galley, Id, InnerResponse, Key, Painter,
     PointerButton, Popup, PopupCloseBehavior, PopupKind, Pos2, Rect, Response, ScrollArea, Sense,
     Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
@@ -72,6 +76,10 @@ const EDGE: f32 = 1.0;
 /// chosen row below it.
 const MARK: f32 = 18.0;
 
+/// A row's label and tick inset from its sides, so that they line up with
+/// the field's label and chevron across the list's margin and edge.
+const ROW_INSET: f32 = space::X4 - space::X1 - EDGE;
+
 /// The tick's side: the swatches' tick, so its stroke is 2 points as an
 /// icon's at 24 is.
 const TICK: f32 = 16.0;
@@ -86,9 +94,9 @@ pub(crate) struct Entry<'a> {
     pub language: Option<&'a str>,
 }
 
-/// A select-only drop-down `id` filling the available width, one row high,
-/// showing `entries[chosen]` and labelled by the node `labelled_by`.
-/// Returns the index committed in this pass, if any (it may equal
+/// A select-only drop-down `id` filling the available width, one row high
+/// or taller when the chosen label wraps, showing `entries[chosen]` and
+/// labelled by the node `labelled_by`. Returns the index committed in this pass, if any (it may equal
 /// `chosen`). With `enabled` false nothing opens or commits and an open
 /// list closes. `entries` empty draws an empty field that never opens.
 pub(crate) fn select(
@@ -99,8 +107,12 @@ pub(crate) fn select(
     chosen: usize,
     enabled: bool,
 ) -> Option<usize> {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), size::ROW_MIN), Sense::hover());
+    let width = ui.available_width();
+    // Laid out before the field is placed: a label that wraps makes it taller.
+    let text = entries
+        .get(chosen)
+        .map(|entry| wrapped(ui, entry.label, width - 2.0 * space::X4 - MARK - space::X2));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height_for(text.as_ref())), Sense::hover());
     let had_focus = ui.ctx().memory(|memory| memory.had_focus_last_frame(id));
     // A disabled control is no Tab stop.
     let sense = if enabled {
@@ -131,7 +143,7 @@ pub(crate) fn select(
     // ring, as the web's `:focus-visible` does.
     let pointer_inside = pointer_acted_in(ui, rect) || pass.pointer;
     let ring = keyboard_mark(ui, id, had_focus, pointer_inside, false);
-    paint_field(ui, &response, entries.get(chosen), ring);
+    paint_field(ui, &response, text, ring);
     let focused = ui.ctx().memory(|memory| memory.has_focus(id));
     if focused && !had_focus && !pointer_inside {
         bring_into_view(ui, rect);
@@ -483,8 +495,10 @@ fn list_box(
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let mut clicked = None;
     let mut placed = Vec::with_capacity(entries.len());
+    let width = ui.available_width() - 2.0 * ROW_INSET - MARK - space::X2;
     for (index, entry) in entries.iter().enumerate() {
-        let (rect, row) = row(ui, id, index);
+        let text = wrapped(ui, entry.label, width);
+        let (rect, row) = row(ui, id, index, height_for(Some(&text)));
         if row.clicked() {
             clicked = Some(index);
         }
@@ -493,20 +507,20 @@ fn list_box(
             state.by_key = false;
         }
         describe_row(ui, &row, entry, index == chosen);
-        placed.push(rect);
+        placed.push((rect, text));
     }
-    if let Some(rect) = placed.get(state.highlight)
+    if let Some((rect, _)) = placed.get(state.highlight)
         && reveal
     {
         bring_into_view(ui, *rect);
     }
-    for (index, (rect, entry)) in placed.iter().zip(entries).enumerate() {
+    for (index, (rect, text)) in placed.into_iter().enumerate() {
         let look = RowLook {
             highlighted: index == state.highlight,
             ring: index == state.highlight && state.by_key,
             chosen: index == chosen,
         };
-        paint_row(ui.painter(), *rect, entry, look);
+        paint_row(ui.painter(), rect, text, look);
     }
     // A `Ui`'s node has no bounds of its own: give the list the part of it
     // that the scroll area shows.
@@ -517,11 +531,11 @@ fn list_box(
     clicked
 }
 
-/// One row of the list, `ROW_MIN` high and as wide as the list: its rect
+/// One row of the list, `height` high and as wide as the list: its rect
 /// and its response, clickable and not focusable.
-fn row(ui: &mut Ui, id: Id, index: usize) -> (Rect, Response) {
+fn row(ui: &mut Ui, id: Id, index: usize, height: f32) -> (Rect, Response) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     (rect, ui.interact(rect, row_id(id, index), Sense::CLICK))
 }
 
@@ -536,10 +550,10 @@ fn bounds(rect: Rect) -> accesskit::Rect {
 }
 
 /// The field: filled `bg-neutral-weak` (`bg-neutral-weak-pressed` while
-/// hovered or held), the chosen label in `t5-regular` `fg-neutral` on one
-/// line cut with an ellipsis, the chevron at the right, and the focus ring
-/// while the focus came from the keyboard.
-fn paint_field(ui: &Ui, response: &Response, shown: Option<&Entry<'_>>, ring: bool) {
+/// hovered or held), the chosen label laid out by [`wrapped`], the chevron
+/// at the right, centred on the field's height, and the focus ring while
+/// the focus came from the keyboard.
+fn paint_field(ui: &Ui, response: &Response, text: Option<Arc<Galley>>, ring: bool) {
     let palette = tokens::palette(ui.ctx().theme());
     let (rect, painter) = (response.rect, ui.painter());
     let fill = if response.hovered() || response.is_pointer_button_down_on() {
@@ -549,10 +563,12 @@ fn paint_field(ui: &Ui, response: &Response, shown: Option<&Entry<'_>>, ring: bo
     };
     painter.rect_filled(rect, radius::R2_5, fill.color32());
     let colour = palette.fg_neutral.color32();
-    if let Some(entry) = shown {
-        let width = rect.width() - 2.0 * space::X4 - MARK - space::X2;
-        let at = pos2(rect.left() + space::X4, rect.center().y);
-        one_line(painter, entry.label, at, width, colour);
+    if let Some(text) = text {
+        paint_text(
+            painter,
+            text,
+            pos2(rect.left() + space::X4, rect.center().y),
+        );
     }
     let centre = pos2(rect.right() - space::X4 - MARK / 2.0, rect.center().y);
     icons::paint(painter, Icon::ChevronDown, centre, MARK, colour);
@@ -571,10 +587,10 @@ struct RowLook {
 }
 
 /// A row: the highlighted one filled `bg-neutral-weak`, with the focus ring
-/// inside it when asked; the label in `t5-regular` `fg-neutral` cut with an
-/// ellipsis; the tick at the right of the chosen entry. The label and the
-/// tick line up with the field's label and chevron above.
-fn paint_row(painter: &Painter, rect: Rect, entry: &Entry<'_>, look: RowLook) {
+/// inside it when asked; the label laid out by [`wrapped`]; the tick at the
+/// right of the chosen entry, centred on the row's height. The label and
+/// the tick line up with the field's label and chevron above.
+fn paint_row(painter: &Painter, rect: Rect, text: Arc<Galley>, look: RowLook) {
     let palette = tokens::palette(painter.ctx().theme());
     if look.highlighted {
         painter.rect_filled(rect, radius::R2, palette.bg_neutral_weak.color32());
@@ -585,33 +601,43 @@ fn paint_row(painter: &Painter, rect: Rect, entry: &Entry<'_>, look: RowLook) {
         let inner = 2.0 * RING;
         focus_ring(painter, rect.shrink(inner), radius::R2 - inner, palette);
     }
-    let colour = palette.fg_neutral.color32();
-    let inset = space::X4 - space::X1 - EDGE;
-    let width = rect.width() - 2.0 * inset - MARK - space::X2;
-    one_line(
+    paint_text(
         painter,
-        entry.label,
-        pos2(rect.left() + inset, rect.center().y),
-        width,
-        colour,
+        text,
+        pos2(rect.left() + ROW_INSET, rect.center().y),
     );
     if look.chosen {
-        let centre = pos2(rect.right() - inset - MARK / 2.0, rect.center().y);
-        tick(painter, centre, TICK, colour);
+        let centre = pos2(rect.right() - ROW_INSET - MARK / 2.0, rect.center().y);
+        tick(painter, centre, TICK, palette.fg_neutral.color32());
     }
 }
 
-/// `text` in `t5-regular` on one line, its left edge and vertical centre at
-/// `at`, cut with an ellipsis at `width`.
-fn one_line(painter: &Painter, text: &str, at: Pos2, width: f32, colour: Color32) {
+/// `text` in `t5-regular` `fg-neutral`, wrapped at `width`: a label that
+/// does not fit takes more lines and is never cut, because its end can be
+/// what tells two entries apart.
+fn wrapped(ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
+    let colour = tokens::palette(ui.ctx().theme()).fg_neutral.color32();
     let rich = WidgetText::from(fonts::rich(text, &tokens::T5_REGULAR).color(colour));
-    let style = painter.ctx().global_style();
+    let style = ui.ctx().global_style();
     let job = rich.into_layout_job(&style, FontSelection::Default, Align::Min);
     let mut job = Arc::unwrap_or_clone(job);
-    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
-    let galley = painter.layout_job(job);
-    let pos = at - vec2(0.0, galley.size().y / 2.0);
-    painter.galley(pos, galley, Color32::PLACEHOLDER);
+    job.wrap = TextWrapping::wrap_at_width(width.max(0.0));
+    ui.painter().layout_job(job)
+}
+
+/// The height of a field or a row showing `text`: `ROW_MIN`, or the text
+/// with `space::X3` above and below it when that is taller.
+fn height_for(text: Option<&Arc<Galley>>) -> f32 {
+    let lines = text.map_or(0.0, |text| text.size().y);
+    size::ROW_MIN.max(2.0 * space::X3 + lines)
+}
+
+/// `text` with its left edge at `at.x`, centred on `at.y`. In a field or a
+/// row of [`height_for`] that puts a wrapped label `space::X3` from the
+/// top, and a one-line label where a `ROW_MIN` row centres it.
+fn paint_text(painter: &Painter, text: Arc<Galley>, at: Pos2) {
+    let pos = at - vec2(0.0, text.size().y / 2.0);
+    painter.galley(pos, text, Color32::PLACEHOLDER);
 }
 
 /// A row's node: a `ListBoxOption` named by its label, selected when it is
@@ -1537,30 +1563,113 @@ mod tests {
         }
     }
 
+    const LONG: &str = "English, as it is written in a land far away";
+
+    /// The galley's rows read together: what is painted, wrapped or not.
+    fn painted_whole(text: &egui::epaint::TextShape) -> String {
+        let rows = text.galley.rows.iter().map(|row| row.text());
+        rows.collect::<Vec<_>>().join("")
+    }
+
     #[test]
-    fn the_chosen_label_is_cut_on_one_line_and_the_value_keeps_it_whole() {
-        let long = "English, as it is written in a land far away";
+    fn a_long_label_wraps_and_the_value_keeps_it_whole() {
         for theme in THEMES {
             let mut window = themed_window(theme);
             window.width = 160.0;
-            window.labels[1] = long.to_owned();
+            window.labels[1] = LONG.to_owned();
             let tree = window.pass(Vec::new());
-            let texts = painted_texts(&tree, long);
+            let texts = painted_texts(&tree, LONG);
             assert_eq!(texts.len(), 1, "{theme:?}");
             let text = texts[0];
-            assert!(text.galley.elided, "{theme:?}: not cut");
-            assert_eq!(text.galley.rows.len(), 1, "{theme:?}");
+            assert!(!text.galley.elided, "{theme:?}: cut");
+            assert!(text.galley.rows.len() > 1, "{theme:?}: one line");
+            assert_eq!(painted_whole(text).replace(' ', ""), LONG.replace(' ', ""));
             let colour = text.galley.job.sections[0].format.color;
-            assert_eq!(
-                colour,
-                tokens::palette(theme).fg_neutral.color32(),
+            let fg = tokens::palette(theme).fg_neutral.color32();
+            assert_eq!(colour, fg, "{theme:?}");
+            let field = combo_bounds(&tree);
+            let high = 2.0 * space::X3 + text.galley.size().y;
+            assert!((field.height() - high).abs() < 0.5, "{theme:?}: {field:?}");
+            assert!(
+                (text.pos.y - field.top() - space::X3).abs() < 0.5,
                 "{theme:?}"
             );
             let right = text.visual_bounding_rect().right();
-            let chevron = window.field().right() - space::X4 - 18.0;
+            let chevron = field.right() - space::X4 - MARK;
             assert!(right <= chevron, "{theme:?}: {right} over {chevron}");
-            assert_eq!(combo(&tree).value(), Some(long), "{theme:?}");
+            let centre = pos2(field.right() - space::X4 - MARK / 2.0, field.center().y);
+            let painted = icons::is_painted(&tree, Icon::ChevronDown, centre, MARK, fg);
+            assert!(painted, "{theme:?}: the chevron is not centred");
+            assert_eq!(combo(&tree).value(), Some(LONG), "{theme:?}");
         }
+    }
+
+    #[test]
+    fn a_long_label_wraps_in_its_row_with_the_tick_centred() {
+        let mut window = window();
+        window.width = 160.0;
+        window.labels[1] = LONG.to_owned();
+        let tree = window.settled();
+        let frame = list_frame(&tree, egui::Theme::Light).rect;
+        let texts = painted_texts(&tree, LONG);
+        let inside = texts.iter().find(|text| frame.contains(text.pos));
+        let text = inside.expect("no row paints the long label");
+        assert!(!text.galley.elided, "cut");
+        assert!(text.galley.rows.len() > 1, "one line");
+        let chosen = row(&tree, LONG);
+        let high = 2.0 * space::X3 + text.galley.size().y;
+        assert!((chosen.height() - high).abs() < 0.5, "{chosen:?}");
+        assert!((text.pos.y - chosen.top() - space::X3).abs() < 0.5);
+        let fg = tokens::palette(egui::Theme::Light).fg_neutral.color32();
+        let ticks = ticks_in(&tree, chosen, 2.0, fg);
+        assert_eq!(ticks.len(), 1, "{ticks:?}");
+        let off = (ticks[0].center().y - chosen.center().y).abs();
+        assert!(off < 0.5, "the tick is {off} off the row's centre");
+        // The other rows stay one row high.
+        let english = row(&tree, LABELS[0]);
+        assert!(
+            (english.height() - size::ROW_MIN).abs() < 0.5,
+            "{english:?}"
+        );
+    }
+
+    #[test]
+    fn a_one_line_label_keeps_the_field_and_its_row_one_row_high() {
+        let mut window = window();
+        let tree = window.settled();
+        let field = combo_bounds(&tree);
+        assert!((field.height() - size::ROW_MIN).abs() < 0.5, "{field:?}");
+        assert!(near(field, window.field()), "{field:?}");
+        for label in LABELS {
+            let at = row(&tree, label);
+            assert!((at.height() - size::ROW_MIN).abs() < 0.5, "{label}: {at:?}");
+        }
+        let texts = painted_texts(&tree, LABELS[1]);
+        let in_field = texts.iter().find(|text| field.contains(text.pos));
+        let text = in_field.expect("no label painted in the field");
+        assert_eq!(text.galley.rows.len(), 1);
+        assert!((text.pos.y - field.top() - space::X3).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_list_with_a_four_line_row_shows_at_most_six_rows_high_and_scrolls() {
+        let mut window = long_window(6);
+        window.labels[2] = "Camera ".repeat(16).trim_end().to_owned();
+        let tree = window.opened();
+        let list = list_bounds(&tree);
+        let tall = row(&tree, &window.labels[2]);
+        let texts = painted_texts(&tree, &window.labels[2]);
+        let text = texts.first().expect("the long row is not painted");
+        assert!(
+            text.galley.rows.len() >= 4,
+            "{} lines",
+            text.galley.rows.len()
+        );
+        let high = 2.0 * space::X3 + text.galley.size().y;
+        assert!((tall.height() - high).abs() < 0.5, "{tall:?}");
+        assert!(list.height() <= 6.0 * size::ROW_MIN + 0.5, "{list:?}");
+        let last = row(&tree, "Entry 5");
+        assert!(last.bottom() > list.bottom() + 1.0, "{last:?} {list:?}");
     }
 
     #[test]
