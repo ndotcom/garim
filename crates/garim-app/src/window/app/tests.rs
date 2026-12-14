@@ -18030,6 +18030,10 @@ fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
             wheel_until_inside(ctx, app, &name);
             press(ctx, app, "settings-about");
         }
+        StartScreen::LanguageRow => {
+            press(ctx, app, "window-settings");
+            language_field_at_rest(ctx, app);
+        }
         StartScreen::LanguageList => {
             press(ctx, app, "window-settings");
             open_language_by_click(ctx, app);
@@ -18101,6 +18105,40 @@ fn the_language_list_start_ends_at_its_bound_in_a_window_never_focused() {
     assert!(!language_open(&ctx));
     pass_of(&ctx, &mut app);
     assert!(!language_open(&ctx), "the dropped wish opened the list");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// The example's start on the language row: Settings, scrolled so that the
+/// language group's heading and field are both in view, with the list
+/// closed and nothing focused, so a picture shows neither a list nor a ring.
+#[test]
+fn opening_on_the_language_row_shows_the_heading_and_the_field_with_the_list_closed() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageRow);
+    assert_eq!(app.screen, Screen::Settings);
+    let mut tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(language_field(&tree)), "in view before any pass");
+    for _ in 0..4 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    assert_eq!(app.screen, Screen::Settings);
+    // The heading is the Label node that names the select; its text is
+    // the node's value.
+    let combo = tree.of_role(Role::ComboBox).expect("no language select");
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    let heading = heading.expect("no heading");
+    assert_eq!(
+        (heading.role(), heading.value()),
+        (Role::Label, Some("Language"))
+    );
+    let heading = bounds(heading);
+    assert!(in_view(heading), "the heading is out of view: {heading:?}");
+    assert!(in_view(language_field(&tree)), "the field is out of view");
+    assert!(!language_open(&ctx), "the list is open");
+    assert!(tree.of_role(Role::ListBox).is_none(), "a list is drawn");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None, "the wish outlived the view");
     assert_eq!(app.saved.user, UserSettings::default());
 }
 

@@ -40,8 +40,8 @@ use std::sync::Arc;
 use egui::TextWrapMode;
 use egui::accesskit::{Live, Role};
 use egui::{
-    Color32, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Sense, Stroke,
-    Ui, WidgetInfo, WidgetText, pos2, vec2,
+    Color32, Context, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Sense,
+    Stroke, Ui, WidgetInfo, WidgetText, pos2, vec2,
 };
 use garim_core::{CoverMargin, Covering};
 
@@ -266,6 +266,32 @@ pub(crate) fn face_lost_group() -> Id {
 /// ([`crate::window::select::is_open`]) before its own rule for Escape.
 pub(crate) fn language_select() -> Id {
     Id::unique("garim-settings-language")
+}
+
+/// Asks the language group, when it is next drawn, to scroll the list by
+/// the least that shows its heading and its field together, without
+/// focusing the select (a focused select brings only its field into view,
+/// which can leave the heading above the visible part).
+pub(crate) fn reveal_language_group(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(reveal_wanted(), true));
+}
+
+/// Whether the language group, when it was last drawn after
+/// [`reveal_language_group`], already lay wholly in view. Reading it
+/// clears it.
+pub(crate) fn language_group_shown(ctx: &Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp::<bool>(reveal_shown()))
+        .unwrap_or(false)
+}
+
+/// Where [`reveal_language_group`]'s ask waits for the group's next draw.
+fn reveal_wanted() -> Id {
+    language_select().with("reveal")
+}
+
+/// Where the asked draw leaves [`language_group_shown`]'s answer.
+fn reveal_shown() -> Id {
+    language_select().with("revealed")
 }
 
 /// The 카메라 group's id, so the caller can give it the keyboard focus
@@ -527,7 +553,8 @@ fn face_lost_rows(
 
 /// The language group: the heading ([`language_heading`]), then the select over
 /// [`LANGUAGES`] showing `current`, inset as a row's text is and with a
-/// row's padding under it, acting only while `enabled`. Returns the choice
+/// row's padding under it, acting only while `enabled`; scrolled into view
+/// when [`reveal_language_group`] asked for it. Returns the choice
 /// committed in this pass when it differs from `current`.
 fn language_rows(
     ui: &mut Ui,
@@ -535,7 +562,7 @@ fn language_rows(
     current: LanguageChoice,
     enabled: bool,
 ) -> Option<LanguageChoice> {
-    let heading = language_heading(ui, strings);
+    let (heading, top) = language_heading(ui, strings);
     let window = strings.locale();
     let labels: Vec<String> = LANGUAGES
         .iter()
@@ -557,14 +584,21 @@ fn language_rows(
         top: 0,
         bottom: space::X3 as i8,
     };
-    let picked = egui::Frame::NONE
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            let id = language_select();
-            select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled)
-        })
-        .inner;
-    picked
+    let field = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        let id = language_select();
+        select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled)
+    });
+    let wanted = ui.data_mut(|data| data.remove_temp::<bool>(reveal_wanted()));
+    if wanted.is_some() {
+        let span = top.union(field.response.rect);
+        let shown = ui.clip_rect().contains_rect(span);
+        if !shown {
+            group::bring_into_view(ui, span);
+        }
+        ui.data_mut(|data| data.insert_temp(reveal_shown(), shown));
+    }
+    field
+        .inner
         .and_then(|index| LANGUAGES.get(index))
         .map(|choice| choice.value)
         .filter(|value| *value != current)
@@ -585,8 +619,9 @@ fn written_in(choice: LanguageChoice, window: Locale) -> Option<&'static str> {
 /// globe in an 18-point box in `fg-neutral`, then the title. The title is
 /// the English word in every locale, so its text is a `Label` node of its
 /// own, tagged `en` in every locale but English (the pseudo locale's
-/// included). Returns that node's id, which labels the select.
-fn language_heading(ui: &mut Ui, strings: &Strings) -> Id {
+/// included). Returns that node's id, which labels the select, and the
+/// heading's whole rect, its padding included.
+fn language_heading(ui: &mut Ui, strings: &Strings) -> (Id, Rect) {
     let palette = tokens::palette(ui.ctx().theme());
     let title = strings.label(LANGUAGE_ID);
     let width = ui.available_width();
@@ -613,7 +648,7 @@ fn language_heading(ui: &mut Ui, strings: &Strings) -> Id {
         ui.ctx()
             .accesskit_node_builder(id, |node| node.set_language("en"));
     }
-    id
+    (id, whole)
 }
 
 /// The globe's box: the bar's icon box, as the chevrons'.

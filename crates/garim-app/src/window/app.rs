@@ -361,6 +361,10 @@ pub enum StartScreen {
     /// the language group with its select's list open: for the example's
     /// pictures of the list.
     LanguageList,
+    /// Settings, as the title bar's Settings button opens it, with the
+    /// language group brought into view, its list closed and nothing
+    /// focused: for the example's pictures of the group's heading and field.
+    LanguageRow,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -1101,11 +1105,12 @@ struct ReturnWish {
 
 /// The drawn passes of Settings in which [`StartScreen::LanguageList`] may
 /// still try to open the list (a window the system has not focused yet
-/// lets no control act); after them the wish is dropped.
+/// lets no control act), or [`StartScreen::LanguageRow`] may still try to
+/// bring the language group into view; after them the wish is dropped.
 const LIST_WISH_PASSES: u32 = 120;
 
-/// The step of [`StartScreen::LanguageList`] the next drawn pass of
-/// Settings carries out ([`App::carry_list_wish`]).
+/// The step of [`StartScreen::LanguageList`] or [`StartScreen::LanguageRow`]
+/// the next drawn pass of Settings carries out ([`App::carry_list_wish`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ListWish {
     /// The language select takes the focus and brings itself into view.
@@ -1113,6 +1118,10 @@ enum ListWish {
     /// The select's list opens; `passes` drawn passes of the wish, its
     /// focus step included, have passed so far.
     Open { passes: u32 },
+    /// [`StartScreen::LanguageRow`]: the language group scrolls into view,
+    /// nothing focused and the list closed; `passes` drawn passes of the
+    /// wish have passed so far.
+    Reveal { passes: u32 },
 }
 
 /// The user's settings and their way to the settings file.
@@ -1422,10 +1431,10 @@ struct App {
     /// focus once a pass has drawn it. Cleared on leaving Settings and on
     /// hiding.
     focus_camera_group: bool,
-    /// The example's start on the open language list
-    /// ([`StartScreen::LanguageList`]), still to be carried out over the
-    /// next drawn passes of Settings. Cleared on leaving Settings and on
-    /// hiding.
+    /// The example's start on the open language list or on the language
+    /// group ([`StartScreen::LanguageList`], [`StartScreen::LanguageRow`]),
+    /// still to be carried out over the next drawn passes of Settings.
+    /// Cleared on leaving Settings and on hiding.
     list_wish: Option<ListWish>,
     /// The last facts said a start failed: a list is asked on the edge
     /// into a failed start, while none was made.
@@ -1840,6 +1849,10 @@ impl App {
                 self.set_screen(ctx, Screen::Settings);
                 // After `set_screen`, which clears the focus wishes.
                 self.list_wish = Some(ListWish::Focus);
+            }
+            StartScreen::LanguageRow => {
+                self.set_screen(ctx, Screen::Settings);
+                self.list_wish = Some(ListWish::Reveal { passes: 0 });
             }
             StartScreen::About => {
                 self.set_screen(ctx, Screen::Settings);
@@ -2985,7 +2998,10 @@ impl App {
     /// only then) and the list is not open, it is clicked as an
     /// accessibility Click clicks it. The wish ends once the list is open,
     /// after [`LIST_WISH_PASSES`] passes, or under a dialog, where the
-    /// select would refuse.
+    /// select would refuse. [`StartScreen::LanguageRow`]'s wish asks, in
+    /// each pass, the language group to scroll itself into view, and ends
+    /// once a pass found it wholly in view, at the same bound, or under a
+    /// dialog.
     fn carry_list_wish(&mut self, ctx: &egui::Context) {
         let id = settings_view::language_select();
         self.list_wish = match self.list_wish.take() {
@@ -2996,6 +3012,16 @@ impl App {
             }
             Some(ListWish::Open { .. }) if select::is_open(ctx, id) => None,
             Some(ListWish::Open { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Reveal { passes })
+                if passes > 0 && settings_view::language_group_shown(ctx) =>
+            {
+                None
+            }
+            Some(ListWish::Reveal { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Reveal { passes }) => {
+                settings_view::reveal_language_group(ctx);
+                Some(ListWish::Reveal { passes: passes + 1 })
+            }
             Some(ListWish::Open { passes }) => {
                 if ctx.input(|input| input.focused) {
                     let click = egui::accesskit::ActionRequest {
