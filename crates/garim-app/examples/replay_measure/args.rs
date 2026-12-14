@@ -76,6 +76,11 @@ pub(crate) struct BackgroundAsk {
     /// The segmenter's model file as given; read by the product's factory
     /// at each build, checked against the bundled model's digest.
     pub(crate) segmenter: String,
+    /// `--multiclass`: the multiclass model's file as given; the run then
+    /// starts at that model, built by the product's factory (CoreML where
+    /// the library has it), and falls back to `segmenter`'s as the product
+    /// does.
+    pub(crate) multiclass: Option<String>,
 }
 
 impl fmt::Debug for BackgroundAsk {
@@ -92,12 +97,11 @@ impl fmt::Debug for BackgroundAsk {
 /// frame finds a matte depends on real time, as `--matte-thread own`'s
 /// results do). `matte_given` is whether any matte flag was given.
 fn background_ask(
-    effect: Option<String>,
-    segmenter: Option<String>,
+    (effect, segmenter, multiclass): (Option<String>, Option<String>, Option<String>),
     matte_given: bool,
     lockstep: bool,
 ) -> Result<Option<BackgroundAsk>, String> {
-    if effect.is_none() && segmenter.is_none() {
+    if effect.is_none() && segmenter.is_none() && multiclass.is_none() {
         return Ok(None);
     }
     if matte_given {
@@ -114,6 +118,14 @@ fn background_ask(
                 .to_owned(),
         );
     }
+    if multiclass.is_some() {
+        if effect.is_none() {
+            return Err("--multiclass needs --background".to_owned());
+        }
+        if segmenter.is_none() {
+            return Err("--multiclass needs --segmenter".to_owned());
+        }
+    }
     let (effect, segmenter) = match (effect, segmenter) {
         (Some(effect), Some(segmenter)) => (effect, segmenter),
         (Some(_), None) => return Err("--background needs --segmenter".to_owned()),
@@ -124,7 +136,11 @@ fn background_ask(
         "image" => BackgroundEffect::Picture,
         word => return Err(format!("--background must be blur or image, not {word:?}")),
     };
-    Ok(Some(BackgroundAsk { effect, segmenter }))
+    Ok(Some(BackgroundAsk {
+        effect,
+        segmenter,
+        multiclass,
+    }))
 }
 
 /// What `--matte`, `--matte-every`, `--matte-thread` and `--composite`
@@ -520,7 +536,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     ] = [const { None }; 7];
     let [mut start_at, mut face_lost, mut mask_kind] = [const { None }; 3];
     let [mut export_dir, mut export_max] = [const { None }; 2];
-    let [mut background, mut segmenter] = [const { None }; 2];
+    let [mut background, mut segmenter, mut multiclass] = [const { None }; 3];
     let mut paths = Vec::new();
     let [mut frame_section, mut lockstep] = [false; 2];
     let mut delay_words = DelayWords::default();
@@ -555,6 +571,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--export-max-frames" => &mut export_max,
             "--background" => &mut background,
             "--segmenter" => &mut segmenter,
+            "--multiclass" => &mut multiclass,
             word => match delay_words
                 .slot(word)
                 .or(fault_words.slot(word))
@@ -583,7 +600,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     ]
     .iter()
     .any(|word| word.is_some());
-    let background = background_ask(background, segmenter, matte_given, lockstep)?;
+    let background = background_ask((background, segmenter, multiclass), matte_given, lockstep)?;
     let matte = matte_words.ask(lockstep)?;
     // Checked where the export is read: nothing this tool composites may
     // reach disk, so the pair is refused whichever export flag is given.
@@ -1391,6 +1408,75 @@ mod tests {
             let line = format!("--lockstep {background}");
             assert_eq!(parsed(&line).err(), refused, "{line}");
         }
+    }
+
+    /// A line that is valid with the multiclass model.
+    const MULTICLASS: &str = "--background blur --segmenter s --multiclass f";
+
+    #[test]
+    fn the_multiclass_file_parses_with_a_background_and_a_segmenter() {
+        let ask = parsed(MULTICLASS).unwrap().background.unwrap();
+        assert_eq!(ask.multiclass.as_deref(), Some("f"));
+        assert_eq!(ask.segmenter, "s");
+        let without = parsed("--background blur --segmenter s").unwrap();
+        assert_eq!(without.background.unwrap().multiclass, None);
+        assert!(
+            parsed(&format!("{MULTICLASS} --multiclass f"))
+                .unwrap_err()
+                .ends_with("is given twice")
+        );
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_without_a_background() {
+        for line in ["--segmenter s --multiclass f", "--multiclass f"] {
+            assert_eq!(
+                parsed(line).err(),
+                Some("--multiclass needs --background".to_owned()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_without_a_segmenter() {
+        assert_eq!(
+            parsed("--background blur --multiclass f").err(),
+            Some("--multiclass needs --segmenter".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_with_a_matte_flag() {
+        let refused = Some(
+            "--background and --segmenter cannot be used with --matte, --matte-every, \
+             --matte-thread or --composite: they run another segmenter"
+                .to_owned(),
+        );
+        for matte in ["--matte m", "--matte-every 2", "--composite blur"] {
+            let line = format!("{MULTICLASS} {matte}");
+            assert_eq!(parsed(&line).err(), refused, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_with_lockstep() {
+        assert_eq!(
+            parsed(&format!("--lockstep {MULTICLASS}")).err(),
+            Some(
+                "--background and --segmenter cannot run with --lockstep: their results \
+                 depend on real time"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// The multiclass path, as the model's, stays out of `Debug`.
+    #[test]
+    fn the_multiclass_path_is_not_in_the_debug_text() {
+        let line = "--background blur --segmenter s --multiclass /home/person-name/mc.onnx";
+        let text = format!("{:?}", parsed(line).unwrap());
+        assert!(!text.contains("person-name"), "{text}");
     }
 
     #[test]

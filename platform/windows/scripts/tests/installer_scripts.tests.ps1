@@ -87,7 +87,8 @@ function New-FakeTree([string]$Name) {
         'assets\fonts\pretendard\OFL.txt', 'assets\fonts\pretendard\Pretendard.otf',
         'assets\covers\emoji\LICENSE', 'assets\covers\emoji\LICENSE-2.0.txt', 'assets\covers\emoji\mask.png',
         'assets\covers\health-mask\LICENSE', 'assets\covers\health-mask\LICENSE-2.0.txt',
-        'assets\icons\LICENSE', 'platform\windows\LICENSES\LGPL-2.1-or-later.txt'
+        'assets\icons\LICENSE', 'platform\windows\LICENSES\LGPL-2.1-or-later.txt',
+        'platform\windows\LICENSES\LGPL-3.0-or-later.txt'
     )
     foreach ($file in $files) { Write-TestFile (Join-Path $repo $file) $file }
     Write-TestFile (Join-Path $repo 'models\MANIFEST.toml') $FakeManifest
@@ -154,7 +155,7 @@ $expectedStage = @(
     'models\yunet\LICENSE', 'models\yunet\MODEL_CARD.md', 'models\yunet\yunet.onnx',
     'models\face\LICENSE', 'models\face\NOTICE', 'models\face\MODEL_CARD.md', 'models\face\face.onnx',
     'licenses\LICENSE', 'licenses\THIRD_PARTY.md', 'licenses\THIRD_PARTY_LICENSES.html',
-    'licenses\LGPL-2.1-or-later.txt',
+    'licenses\LGPL-2.1-or-later.txt', 'licenses\LGPL-3.0-or-later.txt',
     'licenses\assets\fonts\pretendard\OFL.txt',
     'licenses\assets\covers\emoji\LICENSE', 'licenses\assets\covers\emoji\LICENSE-2.0.txt',
     'licenses\assets\covers\health-mask\LICENSE', 'licenses\assets\covers\health-mask\LICENSE-2.0.txt',
@@ -226,6 +227,10 @@ Test-Case 'stage_list_fails_on_a_missing_licence' {
     $tree = New-FakeTree 'missing lgpl text'
     Remove-Item -LiteralPath (Join-Path $tree.Repo 'platform\windows\LICENSES\LGPL-2.1-or-later.txt')
     Assert-Throws { Get-FakeStageList $tree 'x64' } 'missing: .*LICENSES[\\/]LGPL-2\.1-or-later\.txt \(for'
+
+    $tree = New-FakeTree 'missing lgpl 3 text'
+    Remove-Item -LiteralPath (Join-Path $tree.Repo 'platform\windows\LICENSES\LGPL-3.0-or-later.txt')
+    Assert-Throws { Get-FakeStageList $tree 'x64' } 'missing: .*LICENSES[\\/]LGPL-3\.0-or-later\.txt \(for'
 }
 
 Test-Case 'the_required_asset_licences_match_the_release_script' {
@@ -235,12 +240,26 @@ Test-Case 'the_required_asset_licences_match_the_release_script' {
     Assert-Equal (@($RequiredAssetLicences | Sort-Object) -join '|') ($named -join '|') 'required asset licences'
 }
 
-Test-Case 'the_lgpl_text_is_upstreams_file' {
+Test-Case 'the_lgpl_texts_are_their_upstreams_files' {
     $path = Join-Path $repository ($LgplText -replace '/', '\')
     Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "no file at $path"
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
     Assert-Equal $LgplTextSha256 $hash 'SHA-256 of the LGPL text'
     Assert-Equal ('licenses\' + [IO.Path]::GetFileName($LgplText)) $LgplTextInstalled 'installed name'
+
+    # Version 3's text: gnulib's doc/COPYING.LESSERv3, the FSF's text.
+    Assert-Equal 'platform/windows/LICENSES/LGPL-3.0-or-later.txt' $Lgpl3Text 'path of the LGPL-3.0 text'
+    Assert-Equal 'e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118' $Lgpl3TextSha256 'recorded SHA-256 of the LGPL-3.0 text'
+    $path3 = Join-Path $repository ($Lgpl3Text -replace '/', '\')
+    Assert-True (Test-Path -LiteralPath $path3 -PathType Leaf) "no file at $path3"
+    $hash3 = (Get-FileHash -Algorithm SHA256 -LiteralPath $path3).Hash.ToLowerInvariant()
+    Assert-Equal $Lgpl3TextSha256 $hash3 'SHA-256 of the LGPL-3.0 text'
+    Assert-Equal ('licenses\' + [IO.Path]::GetFileName($Lgpl3Text)) $Lgpl3TextInstalled 'installed name of the LGPL-3.0 text'
+    $lines3 = Read-SourceLines $path3
+    Assert-Equal 'GNU LESSER GENERAL PUBLIC LICENSE' $lines3[0].Trim() 'line 1 of the LGPL-3.0 text'
+    Assert-True ($lines3[1].Contains('Version 3, 29 June 2007')) "line 2 of the LGPL-3.0 text: '$($lines3[1])'"
+    Assert-True ($LgplText -cne $Lgpl3Text) 'the two LGPL texts have one path'
+    Assert-True ($LgplTextSha256 -cne $Lgpl3TextSha256) 'the two LGPL texts have one SHA-256'
 }
 
 Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory' {
@@ -253,6 +272,8 @@ Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory
     # The fake tree writes each file's relative path as its content.
     Assert-Equal 'platform\windows\LICENSES\LGPL-2.1-or-later.txt' `
         ([IO.File]::ReadAllText((Join-Path $stage 'licenses\LGPL-2.1-or-later.txt'))) 'staged LGPL text'
+    Assert-Equal 'platform\windows\LICENSES\LGPL-3.0-or-later.txt' `
+        ([IO.File]::ReadAllText((Join-Path $stage 'licenses\LGPL-3.0-or-later.txt'))) 'staged LGPL-3.0 text'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $stage 'licenses\RUNTIME.txt'))) 'no runtime record'
     $runtimeFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -like 'vcruntime*' -or $_.Name -like 'msvcp*' })
     Assert-Equal 0 $runtimeFiles.Count 'no Microsoft runtime file staged'
@@ -711,39 +732,80 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
 # licenses/ in small letters at the start of the line or after a space, a
 # backtick, a quote, ( or <, so neither the repository's LICENSES/ nor an
 # address such as gnu.org's /licenses/ counts.
+# Spdx, the first line trimmed ('' when there is none); Text, the comment
+# lines before the first #include without their // and the whitespace after
+# it, trimmed, blank ones dropped, joined with single spaces, so that a
+# sentence is found however it is wrapped.
 # A trailing CR (or space) on a line is ignored.
 function Get-AdaptationNotice([string[]]$Lines) {
     $paths = New-Object Collections.Generic.List[string]
     $installed = New-Object Collections.Generic.List[string]
+    $text = New-Object Collections.Generic.List[string]
     $dated = $false
     foreach ($raw in $Lines) {
         $line = $raw.TrimEnd()
         if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
         if ($line -match 'licenses\\' -or $line -cmatch '(^|[\s`''"(<])licenses/') { $installed.Add($line) }
         if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { continue }
+        $words = $line.Substring(2).Trim()
+        if ($words -ne '') { $text.Add($words) }
         foreach ($match in [regex]::Matches($line, 'platform/windows/LICENSES/[A-Za-z0-9._-]*[A-Za-z0-9_-]')) {
             $paths.Add($match.Value)
         }
         if ($line -ceq '// Adapted for Garim on 2026-11-30.') { $dated = $true }
         elseif ($dated -and $line -cnotmatch '^// Changed on [0-9]{4}-[0-9]{2}-[0-9]{2}: ') { $dated = $false }
     }
-    return [pscustomobject]@{ Paths = $paths.ToArray(); Dated = $dated; Installed = $installed.ToArray() }
+    $spdx = ''
+    if ($Lines.Count -gt 0) { $spdx = $Lines[0].Trim() }
+    return [pscustomobject]@{
+        Paths = $paths.ToArray(); Dated = $dated; Installed = $installed.ToArray(); Spdx = $spdx; Text = $text -join ' '
+    }
 }
 
-function Assert-AdaptationNotice([string[]]$Lines, [string]$Expected, [string]$What) {
+# The sentence both adapted files hold: the licence version under which
+# Garim takes the adapted code, as their five comment lines read joined.
+$AdaptedCodeFooting = @(
+    'Garim takes the adapted code under version 3 of the GNU Lesser General',
+    'Public License, as "any later version" allows, and conveys it in this',
+    'GPL-3.0-or-later program with none of that version''s additional',
+    'permissions (GPL-3.0 section 7); version 3''s text is',
+    'platform/windows/LICENSES/LGPL-3.0-or-later.txt.'
+) -join ' '
+
+function Assert-AdaptationNotice([string[]]$Lines, [string]$Expected, [string]$Expected3, [string]$What) {
     $notice = Get-AdaptationNotice $Lines
-    Assert-Equal $Expected (@($notice.Paths) -join '|') "${What}: licence paths in the header"
+    Assert-Equal "$Expected|$Expected3" (@($notice.Paths) -join '|') "${What}: licence paths in the header"
+    Assert-Equal '// SPDX-License-Identifier: GPL-3.0-or-later AND LGPL-2.1-or-later' $notice.Spdx "${What}: first line"
+    Assert-True ($notice.Text.Contains($AdaptedCodeFooting)) "${What}: no sentence '$AdaptedCodeFooting' in the header"
     Assert-True $notice.Dated "${What}: no line '// Adapted for Garim on 2026-11-30.' ending the header"
     Assert-Equal '' (@($notice.Installed) -join ' | ') "${What}: header lines naming the installed place"
 }
 
-Test-Case 'the_adapted_files_name_the_lgpl_text_and_the_date' {
+Test-Case 'the_adapted_files_name_the_lgpl_texts_the_footing_and_the_date' {
     $src = Join-Path $repository 'platform\windows\src'
     foreach ($leaf in 'filter.cpp', 'media_types.cpp') {
         $lines = Read-SourceLines (Join-Path $src $leaf)
-        Assert-AdaptationNotice $lines $LgplText $leaf
-        Assert-AdaptationNotice @($lines | ForEach-Object { $_ + "`r" }) $LgplText "$leaf with CR"
+        Assert-AdaptationNotice $lines $LgplText $Lgpl3Text $leaf
+        Assert-AdaptationNotice @($lines | ForEach-Object { $_ + "`r" }) $LgplText $Lgpl3Text "$leaf with CR"
     }
+    $twice = Get-AdaptationNotice @('// platform/windows/LICENSES/LGPL-2.1-or-later.txt and',
+        '// platform/windows/LICENSES/LGPL-2.1-or-later.txt', '#include "a.h"')
+    Assert-True ((@($twice.Paths) -join '|') -cne "$LgplText|$Lgpl3Text") 'planted: the 2.1 path twice'
+    $rewrapped = @('// SPDX-License-Identifier: GPL-3.0-or-later', '//',
+        '// Garim takes the adapted code under version 3 of the',
+        '//   GNU Lesser General Public License, as "any later version" allows, and',
+        '// conveys it in this GPL-3.0-or-later program with none of that',
+        '// version''s additional permissions (GPL-3.0 section 7); version 3''s text',
+        '// is platform/windows/LICENSES/LGPL-3.0-or-later.txt.', '#include "a.h"')
+    Assert-True ((Get-AdaptationNotice $rewrapped).Text.Contains($AdaptedCodeFooting)) 'planted: the sentence wrapped elsewhere'
+    $changed = [string[]]$rewrapped.Clone()
+    $changed[2] = $changed[2].Replace('Garim takes', 'Garim took')
+    Assert-True (-not (Get-AdaptationNotice $changed).Text.Contains($AdaptedCodeFooting)) 'planted: one changed word'
+    $notAnd = (Get-AdaptationNotice $rewrapped).Spdx
+    Assert-True ($notAnd -cne '// SPDX-License-Identifier: GPL-3.0-or-later AND LGPL-2.1-or-later') "planted: first line '$notAnd'"
+    $after = @('// SPDX-License-Identifier: GPL-3.0-or-later', '#include "a.h"') + $rewrapped[2..6]
+    Assert-True (-not (Get-AdaptationNotice $after).Text.Contains($AdaptedCodeFooting)) 'planted: the sentence after #include'
+    Assert-Equal '' (Get-AdaptationNotice @()).Spdx 'planted: no lines'
     $planted = Get-AdaptationNotice @('// The text is platform/windows/LICENSES/Other-1.0.txt.', '//',
         '// Adapted for Garim on 2026-11-30.', '', '#include "a.h"', '// platform/windows/LICENSES/After.txt')
     Assert-Equal 'platform/windows/LICENSES/Other-1.0.txt' (@($planted.Paths) -join '|') 'planted: another path'
@@ -762,6 +824,51 @@ Test-Case 'the_adapted_files_name_the_lgpl_text_and_the_date' {
     $installed = @((Get-AdaptationNotice $places).Installed)
     Assert-Equal 4 $installed.Count 'planted: lines naming the installed place'
     Assert-Equal ($counted -join '|') ($installed -join '|') 'planted: the lines naming the installed place'
+}
+
+# Only the two files that hold adapted libdshowcapture code name the LGPL
+# in their SPDX line; every other source of the filter, the probe and the
+# tests is Garim's own.
+Test-Case 'only_the_adapted_files_are_labelled_lgpl' {
+    $windows = Join-Path $repository 'platform\windows'
+    $extensions = @('.cpp', '.h', '.rc', '.in', '.def', '.rs')
+    $labelled = 0
+    $lgpl = @()
+    foreach ($dir in 'src', 'probe', 'tests') {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $windows $dir) -Recurse -File)) {
+            if ($extensions -notcontains $file.Extension) { continue }
+            $first = (Read-SourceLines $file.FullName)[0]
+            if (-not $first.Contains('SPDX-License-Identifier')) { continue }
+            $labelled++
+            if ($first.Contains('LGPL')) { $lgpl += $file.FullName.Substring($windows.Length + 1) }
+        }
+    }
+    Assert-True ($labelled -ge 30) "only $labelled files under src, probe and tests carry an SPDX line"
+    Assert-Equal 'src\filter.cpp|src\media_types.cpp' (@($lgpl | Sort-Object) -join '|') 'files labelled LGPL'
+}
+
+# The strings of $Wanted that the one line of $Lines naming both
+# libdshowcapture and platform/windows/src/filter.cpp (THIRD_PARTY.md's row
+# for the adapted functions) does not contain, compared ordinally; or one
+# message when there is not exactly one such line.
+function Get-MissingInAdaptedRow([string[]]$Lines, [string[]]$Wanted) {
+    $rows = @($Lines | Where-Object { $_.Contains('libdshowcapture') -and $_.Contains('platform/windows/src/filter.cpp') })
+    if ($rows.Count -ne 1) { return @("$($rows.Count) rows name libdshowcapture and filter.cpp") }
+    return @($Wanted | Where-Object { -not $rows[0].Contains($_) })
+}
+
+Test-Case 'third_party_names_both_lgpl_texts' {
+    $wanted = @($LgplText, $Lgpl3Text, $LgplTextInstalled, $Lgpl3TextInstalled, 'GPL-3.0-or-later AND LGPL-2.1-or-later')
+    $lines = Read-SourceLines (Join-Path $repository 'THIRD_PARTY.md')
+    Assert-Equal '' (@(Get-MissingInAdaptedRow $lines $wanted) -join ' | ') 'THIRD_PARTY.md row of the adapted functions lacks'
+    $row = '| platform/windows/src/filter.cpp | libdshowcapture | platform/windows/LICENSES/LGPL-2.1-or-later.txt |'
+    Assert-Equal 'platform/windows/LICENSES/LGPL-3.0-or-later.txt' `
+        (@(Get-MissingInAdaptedRow @('# x', $row) @('platform/windows/LICENSES/LGPL-2.1-or-later.txt',
+                    'platform/windows/LICENSES/LGPL-3.0-or-later.txt')) -join '|') 'planted: a row without the 3.0 path'
+    Assert-Equal '2 rows name libdshowcapture and filter.cpp' (@(Get-MissingInAdaptedRow @($row, $row) @('x')) -join '|') `
+        'planted: two rows'
+    Assert-Equal '0 rows name libdshowcapture and filter.cpp' (@(Get-MissingInAdaptedRow @('# x', '| other |') @('x')) -join '|') `
+        'planted: no row'
 }
 
 # The first difference between upstream's quoted notice $Quoted and the

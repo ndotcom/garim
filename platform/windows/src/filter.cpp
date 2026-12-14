@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later AND LGPL-2.1-or-later
 //
 // Written from Microsoft's DirectShow documentation (IBaseFilter, IPin,
 // IAMStreamConfig, IKsPropertySet, "Filter States", "Live Sources"), except
@@ -31,6 +31,12 @@
 // That is LGPL-2.1-or-later; the licence text, that repository's COPYING
 // file at that commit, is platform/windows/LICENSES/LGPL-2.1-or-later.txt.
 // The adapted functions are listed in THIRD_PARTY.md.
+//
+// Garim takes the adapted code under version 3 of the GNU Lesser General
+// Public License, as "any later version" allows, and conveys it in this
+// GPL-3.0-or-later program with none of that version's additional
+// permissions (GPL-3.0 section 7); version 3's text is
+// platform/windows/LICENSES/LGPL-3.0-or-later.txt.
 //
 // Adapted for Garim on 2026-11-30.
 

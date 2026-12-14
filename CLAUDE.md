@@ -157,12 +157,16 @@ Platform drivers are built separately and only on their OS:
   frame: reuse buffers, no `clone()` of frames, measure with criterion
   before and after. Two exceptions: the Motion-JPEG decoder's own
   allocation inside the Linux backend (ADR-0016), and the allocations
-  `ort` and ONNX Runtime make inside a run (ADR-0007); Garim's own code
+  `ort` and ONNX Runtime make inside a run (ADR-0007), an execution
+  provider's own threads and buffers included; Garim's own code
   around the run stays allocation-free. Target: 720p30; on macOS the
   reference machine is an Apple M1 (maintainer, 2026-12-04), on Windows
   and Linux a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
-  second runtime (ADR-0007). Never hard-require a GPU.
+  second runtime (ADR-0007). Never hard-require a GPU. The background
+  effect's multiclass model is run only through the CoreML execution
+  provider (macOS); where that cannot run it, the landscape model runs on
+  the CPU as before (ADR-0028's amendment of 2026-12-14).
 - `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (thirteen
   exceptions, in `main`, in a test-only counting allocator, in
   `garim-app`'s `harden` module (with two calls that narrow where

@@ -280,3 +280,32 @@ change is checked against the byte it replaces.
 
 SHA-256 of the bytes, as provenance only (no test checks it):
 `95fbbd034abec1a7aee05f154cf6ab4a4e812af7d129ad576c4a910a299d883a`.
+
+## The synthetic scaled multiclass models (`tests/coreml_session.rs`, `scaled_fixture`)
+
+A family of small ONNX models with the multiclass segmenter's input and
+output names and shapes (`input_29` f32 `[1, 256, 256, 3]`, `Identity` f32
+`[1, 256, 256, 6]`) and ONE weight: a scalar f32 initializer `c`. The
+graph has two nodes: `Mul(input_29, c)` into `scaled`, then
+`Concat(input_29, scaled)` on axis 3 into `Identity`, so the six logits of
+a pixel are its R, G, B and then R, G, B times `c`. Two of these models
+with different `c` differ in their weight only, with the same tensor
+names: the case in which ONNX Runtime's CoreML cache, keyed by those names,
+would run one model's compiled form for the other (ADR-0028, amendment of
+2026-12-14). The tests use `c` = 1 and `c` = -2. It is not a model of
+anything and is not bundled. Garim's own work, made on 2026-12-14, under
+the repository's licence (GPL-3.0-or-later).
+
+The bytes are not stored at all, neither as a constant nor on disk: the
+test builds them in code each time with a small writer of protobuf's wire
+format (ModelProto: `ir_version` 8, the graph, `opset_import` of the
+default domain at 18; GraphProto: the two NodeProtos, the name
+`multiclass_scaled_fixture`, the initializer, and the input's and the
+output's ValueInfoProto with element type FLOAT and the four fixed
+dimensions; the `Concat` node carries the INT attribute `axis` 3; the
+initializer is a TensorProto of data type FLOAT, no dimensions, one value
+in `float_data`, named `c`). That the bytes are this graph is shown by
+`the_scaled_fixture_runs_on_the_cpu_as_described`, which runs each model on
+ONNX Runtime's CPU provider and checks every weight against the formula;
+whether CoreML builds these graphs is not known in advance, and the CoreML
+test says so and is skipped where it does not.

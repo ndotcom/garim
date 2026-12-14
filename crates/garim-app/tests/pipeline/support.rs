@@ -22,8 +22,9 @@ use std::time::Duration;
 
 use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
-    Clock, Detect, Landmarks, Limits, MaskGate, MaskReady, Pipeline, Preview, PreviewImage,
-    PreviewReader, Readiness, Segment, SegmenterChoice, Settings, Status,
+    Clock, Detect, Landmarks, Limits, MaskGate, MaskReady, Pipeline, Preparing, Preview,
+    PreviewImage, PreviewReader, Readiness, Segment, SegmenterChoice, SegmenterSide, Settings,
+    Status,
 };
 use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
@@ -534,6 +535,9 @@ pub struct Probe {
     /// Per build of the scripted segmenter's factory (the first 16), the
     /// kind it built ([`segmenter_code`]; 0: no such build).
     segmenter_kinds: [AtomicU8; 16],
+    /// Builds of the scripted preparation made on a thread other than the
+    /// loop's worker (`garim-matte-prepare`): zero in every product run.
+    pub off_worker: AtomicU64,
 }
 
 /// A segmenter kind as one byte for [`Probe::segmenter_kinds`]; 0 is none.
@@ -628,7 +632,7 @@ struct ProbeState {
 }
 
 impl Probe {
-    fn new(counter: Option<fn() -> u64>) -> Arc<Probe> {
+    pub fn new(counter: Option<fn() -> u64>) -> Arc<Probe> {
         Arc::new(Probe {
             state: Mutex::new(ProbeState::default()),
             changed: Condvar::new(),
@@ -643,6 +647,7 @@ impl Probe {
             rects: std::array::from_fn(|_| AtomicU64::new(0)),
             built_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
             segmenter_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
+            off_worker: AtomicU64::new(0),
         })
     }
 
@@ -823,6 +828,12 @@ impl Probe {
 
     pub fn calls(&self) -> u64 {
         self.lock().calls
+    }
+
+    /// Waits until `calls` calls were counted (on the preparation's
+    /// probe: preparations that returned a segmenter).
+    pub fn wait_calls(&self, calls: u64) {
+        self.wait(|state| state.calls >= calls);
     }
 
     pub fn builds(&self) -> u64 {
@@ -1583,6 +1594,13 @@ pub struct Setup {
     /// The scripted segmenter's step per input's frame number when it is of
     /// the multiclass kind; `None`: `segment` for both kinds.
     pub multiclass_segment: Option<Script<SegmentStep>>,
+    /// The loop's preparation of the multiclass model, by preparation
+    /// number ([`Setup::preparation`]); `None`: the loop has no worker and
+    /// never asks.
+    pub prepare: Option<Script<PrepareStep>>,
+    /// The source's one-preparation-at-a-time mark, shared with another
+    /// loop of the same source; `None`: a new one.
+    pub preparing: Option<Arc<Preparing>>,
     /// A whole-frame picture of this colour in the artwork: the picture
     /// background's backdrop, told apart from the cover's colour.
     pub whole_frame: Option<[u8; 4]>,
@@ -1608,6 +1626,8 @@ impl Default for Setup {
             segmenter_choice: SegmenterKind::Landscape,
             shared_choice: None,
             multiclass_segment: None,
+            prepare: None,
+            preparing: None,
             whole_frame: None,
             stamp_kind: false,
             detector_builds: script(|_| None),
@@ -1640,6 +1660,13 @@ pub struct Harness {
     pub landmarker: Arc<Probe>,
     /// The scripted segmenter's own probe; its runs are its calls.
     pub segmenter: Arc<Probe>,
+    /// The scripted preparation's probe ([`Setup::preparation`]): its
+    /// builds are the preparations made, its holds those held; a prepared
+    /// segmenter's runs and its life (`alive`) are counted on `segmenter`.
+    pub preparation: Arc<Probe>,
+    /// The source's one-preparation-at-a-time mark, for a second loop of
+    /// the same source (`Setup::preparing`).
+    pub preparing: Arc<Preparing>,
     /// The run's choice of segmenter, as the loop shares it.
     pub choice: Arc<SegmenterChoice>,
     /// What the scripted gate was asked.
@@ -1734,6 +1761,19 @@ impl Setup {
         (probe, make)
     }
 
+    /// This setup with a preparation of the multiclass model scripted by
+    /// `steps` (its segmenter answers `multiclass_segment`, else
+    /// `segment`), and the run's choice allowing that model: the loop
+    /// starts on the landscape model and switches when a preparation is
+    /// ready.
+    pub fn preparation(self, steps: Script<PrepareStep>) -> Setup {
+        Setup {
+            prepare: Some(steps),
+            segmenter_choice: SegmenterKind::Multiclass,
+            ..self
+        }
+    }
+
     /// The run's choice: the shared one, or a new one at `segmenter_choice`.
     fn choice(&self) -> Arc<SegmenterChoice> {
         self.shared_choice
@@ -1741,14 +1781,28 @@ impl Setup {
             .unwrap_or_else(|| Arc::new(SegmenterChoice::new(self.segmenter_choice)))
     }
 
-    /// The scripted segmenter's probe, factory and the run's choice, which
-    /// the factory reads at each build as the product's does.
+    /// The scripted segmenter's probe and its landscape factory, the run's
+    /// choice, and the side given to `Pipeline::start`: with
+    /// [`Setup::preparation`], the scripted preparation (counted on the
+    /// returned preparation probe) under the source's mark.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the parts `launch` takes, named once for their one caller"
+    )]
     fn scripted_segmenter(
         &self,
     ) -> (
         Arc<Probe>,
         impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<>,
         Arc<SegmenterChoice>,
+        (
+            Arc<Probe>,
+            Arc<Preparing>,
+            SegmenterSide<
+                ScriptedSegmenter,
+                impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<>,
+            >,
+        ),
     ) {
         let probe = Probe::new(self.counter);
         let choice = self.choice();
@@ -1756,9 +1810,20 @@ impl Setup {
             &probe,
             (Arc::clone(&self.segment), self.multiclass_segment.clone()),
             Arc::clone(&self.segmenter_builds),
-            Arc::clone(&choice),
         );
-        (probe, make, choice)
+        let prepared = Probe::new(None);
+        let preparing = self.preparing.clone().unwrap_or_default();
+        let multiclass = self
+            .multiclass_segment
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.segment));
+        let prepare = self
+            .prepare
+            .clone()
+            .map(|steps| preparation_factory(&prepared, &probe, multiclass, steps));
+        let side =
+            SegmenterSide::with_preparation(Arc::clone(&choice), Arc::clone(&preparing), prepare);
+        (probe, make, choice, (prepared, preparing, side))
     }
 
     /// Starts with the factory `make` returns in place of the scripted
@@ -1768,8 +1833,24 @@ impl Setup {
     /// a wrapper such as [`ProbedSegmenter`].
     pub fn start_with_segmenter<S, F>(self, make: impl FnOnce(Arc<Probe>) -> F) -> Harness
     where
-        S: Segment + 'static,
+        S: Segment + Send + 'static,
         F: FnMut() -> Result<S, StageError> + Send + 'static,
+    {
+        self.start_with_segmenter_and_preparation(make, None::<fn() -> Result<S, StageError>>)
+    }
+
+    /// As [`Setup::start_with_segmenter`], with `prepare` as the loop's
+    /// preparation of the multiclass model (`None`: no worker), under the
+    /// source's mark (`Setup::preparing`, or a new one).
+    pub fn start_with_segmenter_and_preparation<S, F, P>(
+        self,
+        make: impl FnOnce(Arc<Probe>) -> F,
+        prepare: Option<P>,
+    ) -> Harness
+    where
+        S: Segment + Send + 'static,
+        F: FnMut() -> Result<S, StageError> + Send + 'static,
+        P: FnMut() -> Result<S, StageError> + Send + 'static,
     {
         let detector = Probe::new(self.counter);
         let make_detector = detector_factory(
@@ -1793,7 +1874,15 @@ impl Setup {
             built()
         };
         let choice = self.choice();
-        let segmenter = (probe, make_segmenter, choice);
+        let preparing: Arc<Preparing> = self.preparing.clone().unwrap_or_default();
+        let side =
+            SegmenterSide::with_preparation(Arc::clone(&choice), Arc::clone(&preparing), prepare);
+        let segmenter = (
+            probe,
+            make_segmenter,
+            choice,
+            (Probe::new(None), preparing, side),
+        );
         self.launch(
             detector,
             make_detector,
@@ -1876,10 +1965,15 @@ impl Setup {
         )
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "the segmenter's parts as `scripted_segmenter` names them"
+    )]
     fn launch<
         D: Detect + 'static,
         L: Landmarks + 'static,
-        S: Segment + 'static,
+        S: Segment + Send + 'static,
+        P: FnMut() -> Result<S, StageError> + Send + 'static,
         C: Cover + 'static,
     >(
         self,
@@ -1889,10 +1983,11 @@ impl Setup {
             Arc<Probe>,
             impl FnMut() -> Result<L, StageError> + Send + 'static,
         ),
-        (segmenter, make_segmenter, choice): (
+        (segmenter, make_segmenter, choice, (preparation, preparing, side)): (
             Arc<Probe>,
             impl FnMut() -> Result<S, StageError> + Send + 'static,
             Arc<SegmenterChoice>,
+            (Arc<Probe>, Arc<Preparing>, SegmenterSide<S, P>),
         ),
         cover: Arc<Probe>,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
@@ -1943,7 +2038,7 @@ impl Setup {
                 make_detector,
                 make_landmarker,
                 make_segmenter,
-                Arc::clone(&choice),
+                side,
                 gate,
                 make_cover,
                 self.settings,
@@ -1959,7 +2054,7 @@ impl Setup {
                 make_detector,
                 make_landmarker,
                 make_segmenter,
-                Arc::clone(&choice),
+                side,
                 gate,
                 make_cover,
                 self.settings,
@@ -1985,6 +2080,8 @@ impl Setup {
             cover,
             landmarker,
             segmenter,
+            preparation,
+            preparing,
             choice,
             gate: gate_record,
             preview,
@@ -2242,7 +2339,6 @@ impl Setup {
             &Probe::new(None),
             (Arc::clone(&self.segment), self.multiclass_segment.clone()),
             Arc::clone(&self.segmenter_builds),
-            Arc::clone(&choice),
         );
         let pipeline = Pipeline::start(
             receivers.remove(0),
@@ -2409,6 +2505,73 @@ pub enum SegmentStep {
     Panic,
     /// Wait until released (one of the probe's holds), then answer 1.0.
     Hold,
+    /// Answer [`pattern_for`] of the segmenter's kind: outputs that are
+    /// not uniform and differ by kind, so a matte of one kind can be told
+    /// from the other's and from a blend of both.
+    Pattern,
+}
+
+/// The probability [`SegmentStep::Pattern`] writes at index `i` for a
+/// segmenter of `kind`: a ramp of period 5 for landscape, of period 9 for
+/// multiclass.
+pub fn pattern_for(kind: SegmenterKind, i: usize) -> f32 {
+    match kind {
+        SegmenterKind::Landscape => (i % 5) as f32 / 4.0,
+        SegmenterKind::Multiclass => (i % 9) as f32 / 8.0,
+    }
+}
+
+/// One preparation of the multiclass model by the loop's worker
+/// ([`Setup::preparation`]), by the preparation's number (from 0).
+#[derive(Clone, Copy, Debug)]
+pub enum PrepareStep {
+    /// A multiclass segmenter, at once.
+    Ready,
+    /// The preparation fails.
+    Fail,
+    Panic,
+    /// Wait until released (one of the preparation probe's holds), then a
+    /// segmenter.
+    Hold,
+}
+
+/// The scripted preparation: each call is counted on `probe` (its builds,
+/// its holds, and how many ran on a thread other than the worker's,
+/// [`Probe::off_worker`]); a segmenter is of the multiclass kind, answers
+/// `script`, and reports its runs to `runs` (the segmenter's probe, so a
+/// test waits for a frame's run whichever model ran it).
+pub fn preparation_factory(
+    probe: &Arc<Probe>,
+    runs: &Arc<Probe>,
+    script: Script<SegmentStep>,
+    steps: Script<PrepareStep>,
+) -> impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<> {
+    let (probe, runs) = (Arc::clone(probe), Arc::clone(runs));
+    move || {
+        let mut call = 0;
+        probe.change(|state| {
+            call = state.builds;
+            state.builds += 1;
+        });
+        if std::thread::current().name() != Some("garim-matte-prepare") {
+            probe.off_worker.fetch_add(1, Ordering::SeqCst);
+        }
+        match steps(u32::try_from(call).unwrap()) {
+            PrepareStep::Ready => {}
+            PrepareStep::Fail => return Err(SEGMENT_FATAL),
+            PrepareStep::Panic => panic!("scripted preparation panic"),
+            PrepareStep::Hold => probe.hold(),
+        }
+        // Counted alive where its drop counts it down: the runs' probe.
+        runs.change(|state| state.alive += 1);
+        // A preparation that returned a segmenter (`Probe::wait_calls`).
+        probe.change(|state| state.calls += 1);
+        Ok(ScriptedSegmenter {
+            script: Arc::clone(&script),
+            probe: Arc::clone(&runs),
+            kind: SegmenterKind::Multiclass,
+        })
+    }
 }
 
 /// A segmenter build.
@@ -2489,6 +2652,11 @@ impl Segment for ScriptedSegmenter {
                 self.probe.hold();
                 probabilities.fill(1.0);
             }
+            SegmentStep::Pattern => {
+                for (i, p) in probabilities.iter_mut().enumerate() {
+                    *p = pattern_for(self.kind, i);
+                }
+            }
         }
         Ok(())
     }
@@ -2550,11 +2718,12 @@ pub fn segmenter_factory(
     probe: &Arc<Probe>,
     (script, multiclass): (Script<SegmentStep>, Option<Script<SegmentStep>>),
     builds: Script<SegmentBuild>,
-    choice: Arc<SegmenterChoice>,
 ) -> impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<> {
     let probe = Arc::clone(probe);
     move || {
-        let kind = choice.kind();
+        // The matte thread's factory is landscape-only, as the product's
+        // is: a multiclass segmenter comes from the preparation.
+        let kind = SegmenterKind::Landscape;
         let mut build = 0;
         probe.change(|state| {
             build = state.builds;
@@ -2809,7 +2978,10 @@ impl Harness {
 }
 
 impl Drop for Harness {
+    /// Finishes, then releases a held preparation: `finish` leaves it held,
+    /// so a test can stop a loop while its worker is still preparing.
     fn drop(&mut self) {
         self.finish();
+        self.preparation.release_all();
     }
 }

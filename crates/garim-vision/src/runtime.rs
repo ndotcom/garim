@@ -220,22 +220,54 @@ pub(crate) fn load_session(
 /// Where a session's model runs. Only [`crate::MulticlassSegmenter`] takes
 /// one; every other model is loaded by `load_session` and runs on the CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Provider {
+pub enum Provider<'a> {
     /// ONNX Runtime's CPU provider, as every model Garim runs: one intra-op
     /// thread, no spinning.
     Cpu,
+    /// ONNX Runtime's CoreML provider (ADR-0028, amendment of 2026-12-14):
+    /// the ML Program format on the CPU and GPU, asked for with
+    /// `error_on_failure`, so a library or system without CoreML fails the
+    /// build instead of running on the CPU unseen. A registered provider may
+    /// still leave some nodes to the CPU provider; nothing here can tell.
+    CoreMl {
+        /// The directory the runtime keeps its converted and compiled model
+        /// in. The caller makes it, names it after the model's bytes and
+        /// the settings (the runtime's own cache key is weaker), and
+        /// removes it; this crate only hands it on. Must be UTF-8.
+        cache: &'a Path,
+    },
 }
 
 /// A session of `runtime` over `model` that runs on `provider`. For
-/// [`Provider::Cpu`] it is exactly [`load_session`].
+/// [`Provider::Cpu`] it is exactly [`load_session`]. For
+/// [`Provider::CoreMl`] the same builder with the CoreML provider as the
+/// measurement chose it (ML Program, CPU and GPU), its cache directory,
+/// and `error_on_failure`; a cache path that is not UTF-8 is refused
+/// before anything is built, never passed on changed.
 pub(crate) fn load_session_on(
     runtime: &OnnxRuntime,
     model: &[u8],
-    provider: Provider,
+    provider: Provider<'_>,
 ) -> Result<ort::session::Session, ort::Error> {
-    match provider {
-        Provider::Cpu => load_session(runtime, model),
-    }
+    use ort::ep::{CoreML, coreml};
+    let cache = match provider {
+        Provider::Cpu => return load_session(runtime, model),
+        Provider::CoreMl { cache } => cache
+            .to_str()
+            .ok_or_else(|| ort::Error::new("the CoreML cache path is not UTF-8"))?,
+    };
+    let core_ml = CoreML::default()
+        .with_model_format(coreml::ModelFormat::MLProgram)
+        .with_compute_units(coreml::ComputeUnits::CPUAndGPU)
+        .with_model_cache_dir(cache)
+        .build()
+        .error_on_failure();
+    ort::session::Session::builder(runtime.environment())?
+        .with_intra_threads(1)?
+        .with_intra_op_spinning(false)?
+        .with_execution_providers([core_ml])
+        .map_err(ort::Error::<()>::from)?
+        .commit_from_memory(model)
 }
 
 #[cfg(test)]
