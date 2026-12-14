@@ -22,6 +22,10 @@ paths:
 - Concurrency: one capture thread, one inference thread, one output thread,
   and one matte thread, started with the loop and fed by the inference
   thread through such a mailbox only while 배경 is not 그대로 (ADR-0028),
+  and one thread that prepares the background effect's second model,
+  started with the loop, waiting until the effect is wanted and
+  preparing one session at a time (ADR-0028's amendment of 2026-12-15;
+  maintainer, 2026-12-15: "승인"),
   connected by bounded channels; drop frames rather than queue them. A
   one-slot mailbox in which the newest frame replaces a waiting one is
   such a bounded hand-off.
