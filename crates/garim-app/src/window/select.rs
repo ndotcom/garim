@@ -1932,6 +1932,7 @@ mod tests {
         };
         let (mut window, field) = with_a_button_by_the_field(above);
         let radius = window.ctx.global_style().interaction.interact_radius;
+        assert!(radius > 2.0, "{radius}");
         let at = pos2(field.left() + 100.0, field.top() - radius + 2.0);
         vanish_and_press(&mut window, at);
         assert_eq!(window.under_clicks, 0);

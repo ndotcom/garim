@@ -460,25 +460,27 @@ fn the_camera_group_vanishing_under_its_open_list_guards_where_the_list_stood() 
 /// is reported, and the same click after the guard's time is taken.
 #[test]
 fn the_camera_group_vanishing_under_its_open_list_guards_where_its_field_stood() {
-    let row = vanished_field_press(|field| field.center());
-    assert!(row, "no other face-lost row where the field's centre stood");
+    vanished_field_press(|field| field.center());
 }
 
-/// The same 2 points inside the field's top edge. (Above the field, where
-/// only its grown margin reaches, stands a heading here and nothing to
-/// click: `select.rs` proves that margin with a button placed there.)
+/// The same 2 points inside the field's top edge. The face-lost group's
+/// heading is as high as the camera group's (one line of the same style,
+/// the same padding), so after the drop the first face-lost row starts
+/// where the field did, and the press lands on it. (Above the field, where
+/// only its grown margin reaches, stands that heading and nothing to click:
+/// `select.rs` proves the margin with a button placed there.)
 #[test]
 fn the_camera_group_vanishing_guards_the_fields_top_edge() {
     vanished_field_press(|field| pos2(field.center().x, field.top() + 2.0));
 }
 
 /// The camera list open on a screen storing 영상을 끄기; the group dropped
-/// for the pass right before a press at `at` of the field's old rectangle:
-/// nothing is reported and the user is
-/// unchanged. When a face-lost row that is not chosen and does not ask
-/// stands there after the drop, the same click after the guard's time
-/// chooses it. Returns whether such a row stood there.
-fn vanished_field_press(at: impl Fn(Rect) -> egui::Pos2) -> bool {
+/// for the pass right before a press at `at` of the field's old rectangle.
+/// A face-lost row that is not chosen and does not ask first must stand
+/// at `at` after the drop (each of the two ways it can fail has its own
+/// message). The press reports nothing and leaves the user unchanged; the
+/// same click after the guard's time chooses that row.
+fn vanished_field_press(at: impl Fn(Rect) -> egui::Pos2) {
     let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
     screen.user = covering();
     let tree = screen.open_camera();
@@ -491,7 +493,11 @@ fn vanished_field_press(at: impl Fn(Rect) -> egui::Pos2) -> bool {
         tree.named(&name)
             .is_some_and(|node| bounds(node).contains(at))
     });
-    let choice = under.filter(|choice| !choice.asks_first && choice.value != screen.user.face_lost);
+    let choice = under.unwrap_or_else(|| panic!("no face-lost row at {at:?} after the drop"));
+    assert!(
+        !choice.asks_first && choice.value != screen.user.face_lost,
+        "the face-lost row at {at:?} asks first or is already chosen"
+    );
     let button = |pressed| egui::Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Primary,
@@ -509,9 +515,6 @@ fn vanished_field_press(at: impl Fn(Rect) -> egui::Pos2) -> bool {
         assert!(!out.ask_as_is, "{at:?}");
     }
     assert_eq!(screen.user, covering(), "{at:?}");
-    let Some(choice) = choice else {
-        return false;
-    };
     // 36 passes of a sixtieth of a second: past the guard's half second.
     for _ in 0..36 {
         screen.pass(Vec::new());
@@ -521,7 +524,6 @@ fn vanished_field_press(at: impl Fn(Rect) -> egui::Pos2) -> bool {
         ..covering()
     };
     assert_eq!(click(&mut screen)[1].chosen, Some(expected), "{at:?}");
-    true
 }
 
 /// A screen storing 영상을 끄기 with its camera list open, the centre of

@@ -9428,17 +9428,21 @@ fn choose_camera_opens_settings_with_the_camera_select_focused() {
 fn the_camera_focus_wish_ends_when_a_listing_shows_no_group() {
     let (mut app, _) = cams_app(vec![("a", "Desk")], CameraChoice::Automatic, None);
     let ctx = themed();
-    full(&ctx, &mut app, Some(true), false);
+    // No start is asked for (no full pass of the main screen): a failed
+    // start would ask a listing of its own, which could land after the
+    // list planted below and replace it. Entering Settings asks the only
+    // one, and the keeper lists on no timer.
     app.open_camera_group(&ctx);
     pass_of(&ctx, &mut app);
     let listed = app
         .keeper
-        .wait_for_view(|view| view.cameras_listed > 0, 100);
+        .wait_for_view(|view| view.cameras_listed == 1, 100);
     assert!(listed.is_some(), "no listing was made");
     let tree = pass_of(&ctx, &mut app);
     assert!(camera_combo(&tree, &app).is_none(), "the group is shown");
     assert!(!app.focus_camera_group, "the wish is still pending");
-    // A later listing shows the group.
+    // A later listing shows the group: planted, as the window reads it,
+    // since this source lists one camera only.
     let two = crate::keeper::camera_list(crate::keeper::Listing {
         entries: TWO
             .iter()
@@ -9452,6 +9456,11 @@ fn the_camera_focus_wish_ends_when_a_listing_shows_no_group() {
     app.cameras.list = Some(Arc::new(two));
     pass_of(&ctx, &mut app);
     let tree = pass_of(&ctx, &mut app);
+    assert_eq!(
+        app.keeper.view().cameras_listed,
+        1,
+        "another listing landed"
+    );
     assert!(
         camera_combo(&tree, &app).is_some(),
         "the group is not shown"
