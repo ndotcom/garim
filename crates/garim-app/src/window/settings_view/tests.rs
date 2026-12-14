@@ -455,6 +455,52 @@ fn the_camera_group_vanishing_under_its_open_list_guards_where_the_list_stood() 
     assert_eq!(outputs[1].chosen, Some(expected));
 }
 
+/// The same vanishing, a press at the centre of the select's old FIELD:
+/// what moved up under it is a face-lost row that is not chosen; nothing
+/// is reported, and the same click after the guard's time is taken.
+#[test]
+fn the_camera_group_vanishing_under_its_open_list_guards_where_its_field_stood() {
+    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
+    screen.user = covering();
+    let tree = screen.open_camera();
+    let at = bounds(camera_combo(&tree, &screen.strings).1).center();
+    screen.camera = None;
+    let tree = screen.pass(Vec::new());
+    let under = FACE_LOST.iter().find(|choice| {
+        let name = screen.label(choice.label_id);
+        tree.named(&name)
+            .is_some_and(|node| bounds(node).contains(at))
+    });
+    let choice = under.expect("no face-lost row where the field stood");
+    assert!(!choice.asks_first && choice.value != screen.user.face_lost);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click = |screen: &mut Screen| {
+        screen.pass(vec![egui::Event::PointerMoved(at), button(true)]);
+        let pressed = screen.out;
+        screen.pass(vec![button(false)]);
+        [pressed, screen.out]
+    };
+    for out in click(&mut screen) {
+        assert_eq!(out.chosen, None);
+        assert!(!out.ask_as_is);
+    }
+    assert_eq!(screen.user, covering());
+    // 36 passes of a sixtieth of a second: past the guard's half second.
+    for _ in 0..36 {
+        screen.pass(Vec::new());
+    }
+    let expected = UserSettings {
+        face_lost: choice.value,
+        ..covering()
+    };
+    assert_eq!(click(&mut screen)[1].chosen, Some(expected));
+}
+
 /// A screen storing 영상을 끄기 with its camera list open, the centre of
 /// the first face-lost row under the list that is not the stored choice
 /// and does not ask first, and that row's value.

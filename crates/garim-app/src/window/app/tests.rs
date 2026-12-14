@@ -18369,6 +18369,15 @@ fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
             press(ctx, app, "window-settings");
             open_language_by_click(ctx, app);
         }
+        StartScreen::CameraRow => press(ctx, app, "window-settings"),
+        StartScreen::CameraList => {
+            press(ctx, app, "window-settings");
+            // The group shows only once a listing holds it.
+            let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+            if let Some(field) = camera_combo(&tree, app).map(bounds) {
+                click(ctx, field.center(), |ui| app.both(ui));
+            }
+        }
     }
 }
 
@@ -18471,6 +18480,62 @@ fn opening_on_the_language_row_shows_the_heading_and_the_field_with_the_list_clo
     assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
     assert_eq!(app.list_wish, None, "the wish outlived the view");
     assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// Opened on the camera list: once a listing shows the group, the camera
+/// select's list opens within a few passes, its field in view; nothing
+/// is chosen and the wish ends.
+#[test]
+fn opening_on_the_camera_list_shows_settings_with_the_list_open() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.open_on(&ctx, StartScreen::CameraList);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let opened = (0..6).any(|_| {
+        pass_of(&ctx, &mut app);
+        camera_list_open(&ctx)
+    });
+    assert!(opened, "the camera list did not open");
+    let tree = pass_of(&ctx, &mut app);
+    let field = bounds(camera_combo(&tree, &app).expect("no camera select"));
+    assert!(in_view(field), "the field is out of view: {field:?}");
+    assert!(camera_list_open(&ctx), "the list closed again");
+    assert_eq!(app.list_wish, None, "the wish outlived the opening");
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// Opened on the camera row: once a listing shows the group, its heading
+/// and field are in view, the list closed and nothing focused.
+#[test]
+fn opening_on_the_camera_row_shows_the_heading_and_the_field_with_the_list_closed() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.open_on(&ctx, StartScreen::CameraRow);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..3 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    let heading = bounds(heading.expect("no heading"));
+    assert!(in_view(heading), "the heading is out of view: {heading:?}");
+    assert!(in_view(bounds(combo)), "the field is out of view");
+    assert!(!camera_list_open(&ctx), "the list is open");
+    assert!(tree.of_role(Role::ListBox).is_none(), "a list is drawn");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None);
 }
 
 #[test]

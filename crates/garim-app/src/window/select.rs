@@ -67,7 +67,7 @@
 //!   time (a repaint is asked for then); a guard whose time has passed is
 //!   dropped when the control is next drawn. A caller that stops drawing
 //!   the control while its list may be open says so ([`vanished`]): a list
-//!   open in the pass before is guarded the same way.
+//!   open in the pass before is guarded the same way, its field with it.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -223,6 +223,7 @@ fn finish(
     }
     state.was_open = Popup::is_id_open(ui.ctx(), list_id(id));
     state.pass = ui.ctx().cumulative_pass_nr();
+    state.field_rect = Some(rect);
     let shown = (enabled, state.was_open && pass.described);
     describe(ui, (id, labelled_by, rect), entries, chosen, &state, shown);
     ui.data_mut(|data| data.insert_temp(state_id(id), state));
@@ -356,7 +357,9 @@ pub(crate) fn vanished(ctx: &Context, id: Id) {
     let mut state = load(ctx, id, now);
     let pass = ctx.cumulative_pass_nr();
     if state.was_open && state.pass + 1 == pass {
-        state.guard = state.list_rect.map(|rect| (rect, now + GUARD));
+        // The field goes with its list, and what stood under it moves too.
+        let stood = |list: Rect| state.field_rect.map_or(list, |field| list.union(field));
+        state.guard = state.list_rect.map(|list| (stood(list), now + GUARD));
     }
     state.was_open = false;
     state.list_rect = None;
@@ -394,6 +397,8 @@ struct State {
     /// Where a list closed by a change stood, and the input time until
     /// which presses there reach nothing.
     guard: Option<(Rect, f64)>,
+    /// The field's rectangle in the last pass that drew it.
+    field_rect: Option<Rect>,
     /// egui's number of the last pass that drew the control or was told
     /// it was not drawn: [`vanished`] guards only a list open in the pass
     /// right before.
@@ -1876,6 +1881,44 @@ mod tests {
         assert_eq!(window.under_clicks, 0, "taken within the guard's time");
         click_at(&mut window, list.center(), T + 0.6);
         assert_eq!(window.under_clicks, 1, "not taken after the guard's time");
+    }
+
+    /// The vanished guard covers the field and the list together, down to
+    /// the list's bottom edge, from the first press after the call. (The
+    /// area's own widget keeps the list's size for that pass; its content,
+    /// sized to the whole guard in the pass, is what covers the rest.)
+    #[test]
+    fn a_vanished_select_guards_down_to_its_old_lists_bottom() {
+        let near_the_bottom = |list: Rect| {
+            Rect::from_min_max(
+                pos2(list.left() + 20.0, list.bottom() - 20.0),
+                pos2(list.left() + 200.0, list.bottom() - 2.0),
+            )
+        };
+        let (mut window, list) = with_a_button_under_the_list(near_the_bottom);
+        window.drawn = false;
+        window.vanish = true;
+        window.pass_at(T + 0.02, Vec::new());
+        // The press in the pass right after the call: egui hit-tests it
+        // against the widgets of the pass that called.
+        let at = pos2(list.left() + 100.0, list.bottom() - 8.0);
+        window.pass_at(T + 0.04, vec![Event::PointerMoved(at), button(at, true)]);
+        window.pass_at(T + 0.06, vec![button(at, false)]);
+        assert_eq!(window.under_clicks, 0);
+    }
+
+    /// A pass without the control and without [`vanished`] lies between
+    /// the open list and the call: the list was not open in the pass
+    /// right before, so nothing is guarded.
+    #[test]
+    fn vanished_after_passes_without_the_control_does_nothing() {
+        let (mut window, list) = with_a_button_under_the_list(under_the_middle);
+        window.drawn = false;
+        window.pass_at(T + 0.02, Vec::new());
+        window.vanish = true;
+        window.pass_at(T + 0.04, Vec::new());
+        click_at(&mut window, list.center(), T + 0.06);
+        assert_eq!(window.under_clicks, 1);
     }
 
     #[test]

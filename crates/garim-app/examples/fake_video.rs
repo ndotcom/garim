@@ -49,7 +49,15 @@
 //! scrolled to the language group with its select's list open, for pictures of
 //! the list (`--language` and `--theme` choose which), and `language-row` as
 //! Settings scrolled so that the language group's heading and field show,
-//! with the list closed and nothing focused. `--screen picker` needs
+//! with the list closed and nothing focused; `camera` as Settings with the
+//! camera group's list open, and `camera-row` with the group's heading and
+//! field shown, its list closed and nothing focused (both show the group
+//! only with `--cameras`). `--cameras long | absent` makes the fake list
+//! cameras with invented names, for pictures of that group: `long` lists
+//! four (a short name, two of one name, one of 64 Hangul characters) and
+//! stores the 64-character one; `absent` lists two and stores a camera it
+//! does not hold, which the group shows as not connected. The harness's
+//! feed starts the loop whatever is chosen. `--screen picker` needs
 //! `--background image --model present`, where the main screen draws the
 //! link; a `--screen` other than `main` is refused beside `--setup`, whose
 //! screen stands in place of the main screen and the picker. `--theme
@@ -112,17 +120,19 @@ use std::time::{Duration, Instant};
 
 use garim_app::artwork::Backgrounds;
 use garim_app::i18n::{self, LanguageChoice, Strings};
+use garim_app::keeper::{CameraChoice, Listing, LoopSource, RetryHandle, Started};
+use garim_app::pipeline::Settings;
 use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
 use garim_app::settings::{ALL_MASK_SHAPES, UserSettings};
 use garim_app::source::Source;
 use garim_app::updater::{FailureKind, UpdateState};
 use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
-use garim_capture::Access;
 use garim_capture::fake::FakeCapture;
+use garim_capture::{Access, Device, DeviceId};
 use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, StageError};
 use garim_render::{BackgroundEffect, EmojiChoice};
-use garim_vcam::{DriverSetup, SetupFailure};
+use garim_vcam::{DriverSetup, ReaderCount, SetupFailure};
 use garim_vision::hooks::{FaceSpec, plausible_face};
 use support::{
     Feed, FeedSource, GateStep, LandmarkStep, PointSets, SEGMENT_FATAL, SegmentBuild, Setup,
@@ -136,8 +146,9 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
-    [--screen main | settings | picker | about | help | language | language-row] [--theme light | dark] \
-    [--face square | generated] [--mask-shape first | second]";
+    [--screen main | settings | picker | about | help | language | language-row | camera | camera-row] \
+    [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
+    [--cameras long | absent]";
 
 /// What the detector reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,9 +353,101 @@ enum Screen {
     Unreadable,
 }
 
+/// The cameras `--cameras` lists, for pictures of Settings' camera group.
+/// The names are invented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cameras {
+    /// Four cameras: a short name, two of one name, and one of 64 Hangul
+    /// characters, which is stored.
+    Long,
+    /// Two cameras, and a stored one the listing does not hold.
+    Absent,
+}
+
+/// A name of 64 characters, the most a label keeps, in Hangul and spaces.
+fn long_name() -> String {
+    format!("{}회의실 카메라들", "회의실 카메라 ".repeat(7))
+}
+
+/// The listing for `cameras`, its first camera the default, and the stored
+/// choice beside it.
+fn demo_cameras(cameras: Cameras) -> (Listing, CameraChoice) {
+    let device = |id: &str, name: &str| Device {
+        id: DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    };
+    let chosen = |id: &str, name: &str| CameraChoice::Chosen {
+        id: DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    };
+    let long = long_name();
+    let (entries, stored) = match cameras {
+        Cameras::Long => (
+            vec![
+                device("demo-side", "Side Camera"),
+                device("demo-desk-1", "Desk Camera"),
+                device("demo-desk-2", "Desk Camera"),
+                device("demo-long", &long),
+            ],
+            chosen("demo-long", &long),
+        ),
+        Cameras::Absent => (
+            vec![
+                device("demo-desk", "Desk Camera"),
+                device("demo-side", "Side Camera"),
+            ],
+            chosen("demo-gone", "Hallway Camera"),
+        ),
+    };
+    let default = entries.first().map(|device| device.id.clone());
+    (Listing { entries, default }, stored)
+}
+
+/// The harness's source, listing `cameras`; everything else passes through.
+/// The harness's feed opens whatever is chosen, so a stored camera the
+/// listing does not hold still starts the demo's loop.
+struct ListedSource {
+    inner: FeedSource,
+    cameras: Cameras,
+}
+
+impl ListedSource {
+    fn new(inner: FeedSource, cameras: Cameras) -> ListedSource {
+        ListedSource { inner, cameras }
+    }
+}
+
+impl LoopSource for ListedSource {
+    fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+        self.inner.start(settings)
+    }
+
+    fn attach(&mut self, retry: RetryHandle) {
+        self.inner.attach(retry);
+    }
+
+    fn access(&self) -> Option<Access> {
+        self.inner.access()
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.inner.readers()
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.inner.set_camera(camera);
+    }
+
+    fn cameras(&self) -> Option<Listing> {
+        Some(demo_cameras(self.cameras).0)
+    }
+}
+
 /// The command line, checked.
 #[derive(Debug, PartialEq)]
 struct Options {
+    /// The cameras listed; `None` lists none, as the fake capture.
+    cameras: Option<Cameras>,
     user: UserSettings,
     setup: Option<Screen>,
     /// What the update check answers; `None` draws no row, as the product
@@ -364,8 +467,16 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
     let (mut background, mut model) = (None, None);
     let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
+    let mut cameras = None;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--cameras" if cameras.is_none() => {
+                cameras = Some(match arguments.next()?.as_str() {
+                    "long" => Cameras::Long,
+                    "absent" => Cameras::Absent,
+                    _ => return None,
+                });
+            }
             "--mask-shape" if mask_shape.is_none() => {
                 mask_shape = Some(match arguments.next()?.as_str() {
                     "first" => ALL_MASK_SHAPES[0],
@@ -401,7 +512,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                 });
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
-            | "--theme" | "--face" | "--mask-shape" => return None,
+            | "--theme" | "--face" | "--mask-shape" | "--cameras" => return None,
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
@@ -427,6 +538,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         return None;
     }
     Some(Options {
+        cameras,
         user: UserSettings {
             language: language.unwrap_or_default(),
             background,
@@ -452,6 +564,8 @@ fn start_named(name: &str) -> Option<StartScreen> {
         "help" => StartScreen::Help,
         "language" => StartScreen::LanguageList,
         "language-row" => StartScreen::LanguageRow,
+        "camera" => StartScreen::CameraList,
+        "camera-row" => StartScreen::CameraRow,
         _ => return None,
     })
 }
@@ -587,6 +701,7 @@ fn main() -> ExitCode {
             start,
             theme,
             face,
+            cameras,
             ..
         },
     ) = match parsed {
@@ -621,6 +736,15 @@ fn main() -> ExitCode {
         feeds,
         started: 0,
     };
+    // Without `--cameras` the fake lists no camera and the default is
+    // stored, so Settings shows no camera group.
+    let (source, camera): (Box<dyn LoopSource>, CameraChoice) = match cameras {
+        Some(cameras) => (
+            Box::new(ListedSource::new(source, cameras)),
+            demo_cameras(cameras).1,
+        ),
+        None => (Box::new(source), CameraChoice::Automatic),
+    };
     std::thread::Builder::new()
         .name("fake-video-feeder".to_owned())
         .spawn(move || feed(&received))
@@ -632,10 +756,11 @@ fn main() -> ExitCode {
     let parts = garim_app::window::Parts {
         strings: Strings::new(locale),
         system_languages,
-        source: Box::new(source),
+        source,
         user,
-        // The example stores no camera: it starts on the default one.
-        camera: garim_app::keeper::CameraChoice::Automatic,
+        // Nothing is read from a file: the stored camera is the default,
+        // or `--cameras`' choice.
+        camera,
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,
@@ -897,6 +1022,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_cameras_option_names_each_listing_and_defaults_to_none() {
+        assert_eq!(parsed(&[]).unwrap().cameras, None);
+        for (name, cameras) in [("long", Cameras::Long), ("absent", Cameras::Absent)] {
+            let options = parsed(&["--cameras", name, "--screen", "camera"]).unwrap();
+            assert_eq!(options.cameras, Some(cameras), "{name}");
+            assert_eq!(options.start, StartScreen::CameraList, "{name}");
+        }
+        let refused: [&[&str]; 4] = [
+            &["--cameras", "nope"],
+            &["--cameras"],
+            &["--cameras", "long", "--cameras", "absent"],
+            &["--cameras=long"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// `long`: four cameras, one named with 64 Hangul characters (the most
+    /// a label keeps), two of one Latin name, one short; the 64-character
+    /// one stored and listed.
+    #[test]
+    fn the_long_listing_holds_a_64_character_name_twins_and_a_short_one() {
+        let (listing, stored) = demo_cameras(Cameras::Long);
+        let names: Vec<&str> = listing.entries.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+        let long = names
+            .iter()
+            .find(|name| name.chars().count() == 64)
+            .expect("no 64-character name");
+        assert!(long.chars().all(|c| !c.is_ascii_alphabetic()), "{long}");
+        assert_eq!(names[1], names[2], "no two cameras of one name");
+        assert!(names.iter().any(|name| name.chars().count() < 16));
+        let CameraChoice::Chosen { id, name } = stored else {
+            panic!("the default is stored");
+        };
+        assert_eq!(name, *long);
+        assert!(listing.entries.iter().any(|d| d.id == id && d.name == name));
+    }
+
+    /// `absent`: two cameras listed, the stored one not among them.
+    #[test]
+    fn the_absent_listing_stores_a_camera_it_does_not_hold() {
+        let (listing, stored) = demo_cameras(Cameras::Absent);
+        assert_eq!(listing.entries.len(), 2);
+        let CameraChoice::Chosen { id, .. } = stored else {
+            panic!("the default is stored");
+        };
+        assert!(listing.entries.iter().all(|d| d.id != id));
+    }
+
+    /// The wrapper lists the demo's cameras and passes the rest through.
+    #[test]
+    fn the_listed_source_lists_the_demo_cameras() {
+        let (feeds, _received) = mpsc::channel();
+        let inner = FeedSource {
+            setups: loop_setups(Face::Square, Model::Missing).unwrap(),
+            feeds,
+            started: 0,
+        };
+        let source = ListedSource::new(inner, Cameras::Long);
+        let listing = source.cameras().expect("no listing");
+        assert_eq!(listing.entries.len(), 4);
+        assert_eq!(listing.default, Some(listing.entries[0].id.clone()));
+        assert!(source.access().is_none());
+        assert!(source.readers().is_none());
+    }
+
     /// The arguments under which the picker may be opened at start: where
     /// the main screen draws the link to it.
     const PICKER: [&str; 6] = [
@@ -918,6 +1112,8 @@ mod tests {
             ("help", StartScreen::Help),
             ("language", StartScreen::LanguageList),
             ("language-row", StartScreen::LanguageRow),
+            ("camera", StartScreen::CameraList),
+            ("camera-row", StartScreen::CameraRow),
         ];
         for (name, start) in names {
             let options = parsed(&["emoji", "--screen", name]).unwrap();
