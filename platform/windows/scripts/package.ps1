@@ -216,8 +216,10 @@ function Get-NativeFilterName([string]$Arch) {
 # Step 1. What is installed, as (Source, Destination relative to the
 # installation directory). Of models\ only what MANIFEST.toml names is
 # installed: the manifest, each model's file, LICENSE, NOTICE (if any) and
-# MODEL_CARD.md. Licence texts lie under licenses\ at their repository
-# paths, as in the macOS bundle's Resources/licenses. $InnoSetupLicence is
+# MODEL_CARD.md. Licence texts lie under licenses\: the assets' and the
+# models' at their repository paths, as in the macOS bundle's
+# Resources/licenses; the GPL text, the LGPL text, ONNX Runtime's and Inno
+# Setup's at the places named below. $InnoSetupLicence is
 # empty when no installer is compiled (its notice travels with the Setup
 # program only).
 function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [string]$OnnxRuntimeDir,
@@ -249,6 +251,7 @@ function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [st
     foreach ($name in 'LICENSE', 'THIRD_PARTY.md', 'THIRD_PARTY_LICENSES.html') {
         $list.Add((New-StageEntry (Join-Path $Repository $name) "licenses\$name"))
     }
+    $list.Add((New-StageEntry (Join-Path $Repository $LgplText) $LgplTextInstalled))
     foreach ($entry in @(Get-AssetLicences $Repository)) { $list.Add($entry) }
     foreach ($name in 'LICENSE', 'ThirdPartyNotices.txt') {
         $list.Add((New-StageEntry (Join-Path $OnnxRuntimeDir $name) "licenses\onnxruntime\$name"))
