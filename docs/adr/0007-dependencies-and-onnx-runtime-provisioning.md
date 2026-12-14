@@ -523,3 +523,32 @@ to remove. The preparation bound of 5 s covers the whole build (reading and
 hashing the model, the sweep, up to two builds) and is confirmed on the
 test build before this change leaves draft.
 
+## Amendment, 2026-12-15: when the CoreML session is built
+
+The background effect now starts on the landscape model and switches to
+the multiclass model when its session is ready (ADR-0028's amendment of
+this day; the maintainer's decision of 2026-12-14). For this record that
+changes three things said above.
+
+**Which thread builds.** The session with the CoreML provider is built and
+prepared on a thread of its own (one per loop), not on the thread that runs
+it, and is then handed to that thread. `ort` declares its session, run
+options and tensors `Send` (2.0.0-rc.15: `session/mod.rs`,
+`session/run_options.rs`, `value/mod.rs`); whether the CoreML provider
+tolerates it at run time the source does not say, so a test builds and
+prepares a real session on one thread, runs it on another and compares the
+output with a session built and run on one thread (equal, bit for bit, on
+the development Mac and on the macOS runner).
+
+**How often.** A session is built at each opening of the effect's stage
+and again after a counted failure of a multiclass run, so the file work of
+one build (the entry made, other entries swept, the entry removed after a
+failed build, at most two builds) can happen several times in a run; it
+is one build at a time for a source, so two preparations no longer share
+an entry.
+
+**The bound.** No frame waits for a build any more, so the preparation
+bound of 5 s bounds nothing in the product; it and the state it belonged to
+are removed in a following change (ADR-0028). A build that never returns
+leaves one waiting thread and the landscape model.
+
