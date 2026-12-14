@@ -1083,24 +1083,33 @@ an explicit act. There is no type-ahead while the list is three entries.
 2026-12-14). Its entries are the camera row's values above: 기본 카메라 (named
 when the list says which camera that is), each listed camera, and last a
 stored camera that is not listed, as "… · 연결되지 않음". What differs from
-the language select:
+the language select (whose rules it shares: the wrap below is the
+control's, and the language's labels are simply one line today):
 
 - A label too long for the field WRAPS: the field and the list's rows grow
   by lines and nothing is cut (the applications read keep one line with an
   end cut: Firefox, Jitsi, Microsoft's combo box guidance). Garim departs
   because the END of its labels carries what tells cameras apart or says
   one is gone: " (2)", "· 연결되지 않음", the name inside "기본 카메라 (…)".
-  A list longer than six rows scrolls.
+  The list shows at most the height of six one-line rows and scrolls
+  beyond it, so with rows of several lines fewer are in view.
 - When the cameras change while the list is open, the list closes without
   choosing. The comparison is by which cameras the entries are (ids and
-  names), not by labels: two cameras of one name returning in the other
-  order are a change. A highlight and a click are positions, and a camera
+  names) and by the labels in order, not by labels alone: two cameras of
+  one name returning in the other order are a change, and so is a default
+  whose named camera changes. A highlight and a click are positions, and a camera
   chosen by accident opens that camera.
 - For half a second after such a close, a press where the list stood
   reaches nothing, so that it cannot land on what stood under the list
   (the face-lost options, 그대로 보여주기 among them). The same holds when
   the camera group itself disappears under its open list, there over the
   field's old place too. A list the user closed leaves no such guard.
+  Its side effects, accepted: for that half second the wheel does nothing
+  over that rectangle; the guard has a margin of a few points, so after
+  the group vanished the field's edge nearest the list is under it (after
+  a change of cameras the field itself stays clickable and reopens the
+  list); with a list that opened upward the top bar's back arrow can be
+  under it.
   (Chromium's views ignore input on a view for the system's double-click
   interval after it is shown or moved; Firefox drops a click that comes
   before its notification delay; Garim uses a fixed 500 ms.) Known and
