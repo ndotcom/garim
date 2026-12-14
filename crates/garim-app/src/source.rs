@@ -102,8 +102,8 @@ use crate::keeper::{
     CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
 };
 use crate::pipeline::{
-    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, SegmenterChoice,
-    SegmenterSource, landmark_factory_or_none, segmenter_factory_or_none, yunet_factory,
+    self, DetectorSource, LandmarkSource, Limits, MulticlassSource, Pipeline, Preview,
+    SegmenterChoice, SegmenterSource, background_factory, landmark_factory_or_none, yunet_factory,
 };
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -177,9 +177,14 @@ pub struct Source<C: Capture, M> {
     /// none or could not be found, and then every segmenter build of the
     /// loop fails. Read only by `start`.
     segmenter: Option<SegmenterSource>,
+    /// The multiclass model, from the same paths; `None` where the layout
+    /// does not offer it (every layout but macOS's) or no installation was
+    /// found. Read only by `start`.
+    multiclass: Option<MulticlassSource>,
     /// The background model of this run, made once with the source and
     /// shared by every loop it starts, so a fall-back holds for the run.
-    /// It starts at the landscape model.
+    /// It starts at the landscape model; the real source starts it where
+    /// the installation says (`install::segmenter_start`).
     segmenter_choice: Arc<SegmenterChoice>,
     /// Given by the caller (`RealSource::new`); its background slot is
     /// shared with the window, so each start's covers fit the picture last
@@ -406,6 +411,7 @@ impl<C: Capture, M> Source<C, M> {
             detector,
             landmarks: None,
             segmenter: None,
+            multiclass: None,
             segmenter_choice: Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             artwork,
             make_camera,
@@ -909,12 +915,20 @@ fn open_real(
     let paths = paths.map_or_else(install::installed, Ok);
     let landmarks = paths.as_ref().ok().and_then(install::landmark_source);
     let segmenter = paths.as_ref().ok().and_then(install::segmenter_source);
+    let multiclass = paths.as_ref().ok().and_then(install::multiclass_source);
+    // One look at the multiclass file's presence, here, once per source:
+    // no read and no hash (the factory checks the bytes at the build).
+    let start = paths
+        .as_ref()
+        .map_or(SegmenterKind::Landscape, install::segmenter_start);
     let detector = paths.map(install::detector_source);
     let make_camera: MakeSystemCamera = garim_vcam::system_camera;
     let mut source = Source::from_parts(SystemCapture, detector, artwork, make_camera)
         .sharing_grants_with(access);
     source.landmarks = landmarks;
     source.segmenter = segmenter;
+    source.multiclass = multiclass;
+    source.segmenter_choice = Arc::new(SegmenterChoice::new(start));
     match garim_vcam::system_reader_watch() {
         // One per process, and kept until exit by the watch's own
         // contract, so leaking loses nothing; it also means the watch's
@@ -996,7 +1010,11 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
-            segmenter_factory_or_none(self.segmenter.clone()),
+            background_factory(
+                self.segmenter.clone(),
+                self.multiclass.clone(),
+                Arc::clone(&self.segmenter_choice),
+            ),
             Arc::clone(&self.segmenter_choice),
             pipeline::MaskReady::new(),
             cover_factory(self.artwork.clone(), size),
