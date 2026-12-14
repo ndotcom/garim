@@ -33,8 +33,8 @@ behaviour are in section 10 and need ADRs.
 1. **Main window**: top bar, preview with the state badge, three controls.
 2. **Tray icon and native menu**.
 3. **Notice** (a strip in the window and the tray icon): a meeting app is using the normal camera.
-4. **Settings**: one screen, with **About** (the maker's note) behind
-   its last row.
+4. **Settings**: one screen, with three info screens (the maker's story,
+   the maker, the version) behind its last rows (7.1).
 5. **Help**: a screen of the main window, opened from the main window or
    the tray menu; Garim opens no web address for it. In 0.1.0 it is ONE
    page of headed sections (about eight short answers; each section can
@@ -203,7 +203,7 @@ resizable in height only. From top to bottom:
   picture, never an illustration. When no app is connected it starts only
   if the user opened the window, and the camera light is on while it runs;
   it stops when the window is closed, hidden to the tray or minimised,
-  and while Settings or About replaces the main view (with a meeting app
+  and while Settings or one of its info screens replaces the main view (with a meeting app
   reading Garim Camera the camera stays on for it, as when hidden).
   The picture is shown as it is sent, not mirrored (maintainer,
   2026-12-02).
@@ -754,7 +754,7 @@ under the maintainer's delegation; wording to be reviewed by them):
   "가가 나을 것 같네" to the restart without a wait before it). When the
   driver reports "switched on, but this Garim cannot see the camera",
   Garim restarts itself with no press while its window shows its main
-  screen (not Settings, About or Help), is not hidden to the tray and
+  screen (not Settings, an info screen or Help), is not hidden to the tray and
   not minimised, the frontmost application is neither System Settings
   nor the system's password dialog (if the frontmost application cannot
   be read, not on that pass), no loop of this Garim is running or
@@ -918,7 +918,7 @@ this is what the product does until the later slices:
   Microsoft's back button all return to the previous place); the preview is
   the main view's own, with its badge, strip and bare-face warning, and
   the strip's buttons work; the screen counts as the main view for the
-  camera's demand (Settings, About and Help end it as before); any setup
+  camera's demand (Settings, its info screens and Help end it as before); any setup
   step sends the window to the main screen; the Settings shortcut is not
   offered on it.
 - The grid: NINE default pictures for now, in four columns: the
@@ -1025,7 +1025,8 @@ operating-system notification needs a permission and can be switched off.
 A band separates the groups (maintainer, 2026-12-14: "구분선 1px 이거
 하라는게 아니라 ui 컴포넌트중에 굵은 구분선 있잖아 그거 하자구"): 8 px
 high, the list's full width, filled with `bg-layer-basement`, between
-one group and the next and before the 가림 정보 row; none above the
+one group and the next and before the four info rows (one band before
+the four, none between them: they are one group); none above the
 first group, none after the last, none inside a group. SEED has no
 8 px divider component; this is the way its documentation gives
 (`daangn/seed-design`, branch `dev` at 07b0ddaa, the Divider page:
@@ -1043,7 +1044,10 @@ theme the band is black on the layer's #16171b.
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
 | 자동 업데이트 (macOS only; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS only. Until the install is built it checks and tells only. (Entered by the coordinator on 2026-12-13; wording to be reviewed by the maintainer.) |
-| 가림 정보 | version; opens About (7.1) |
+| 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
+| 만든이 | opens its screen (7.1); a chevron |
+| 버전 | opens its screen (7.1); the version at its right, then the chevron |
+| 오픈소스 라이선스 | text: opens nothing until the licence screen is built (no chevron, no link role, no pointer cursor, no Tab stop); at its right `GPL-3.0-or-later`; under it, as plain muted text, the licence sentence and the copyright line of 7.1 |
 
 **The select** (the language group; one design on every system). A field
 that shows the chosen entry with a down chevron at its right; a click, or
@@ -1163,7 +1167,7 @@ image there too
 The image is a whole-frame substitute like the solid frame: no pixel of the
 camera picture is sent.
 
-The list scrolls when it is taller than the window. Keyboard focus brings its group or row into view by the least scroll (a group that gains the focus, the item an arrow steps to, the 가림 정보 row); a pointer click does not scroll. (Entered on the maintainer's word of 2026-12-02 to proceed; wording, and the Korean of the note above, to be reviewed by them.)
+The list scrolls when it is taller than the window. Keyboard focus brings its group or row into view by the least scroll (a group that gains the focus, the item an arrow steps to, an info row); a pointer click does not scroll. (Entered on the maintainer's word of 2026-12-02 to proceed; wording, and the Korean of the note above, to be reviewed by them.)
 
 ### 7.0a The 가릴 화면 rows (removed)
 
@@ -1209,13 +1213,23 @@ once.
   얼굴을 못 찾을 때 group.
 - A setting already stored as 그대로 보여주기 is shown as the chosen
   option; the window's and the tray's bare-face warnings (sections 4
-  and 5) say so while it is in effect, on Settings and About too.
+  and 5) say so while it is in effect, on Settings and its info screens too.
 
-### 7.1 About (가림 정보)
+### 7.1 The info rows' screens (가림을 만든 이유, 만든이, 버전)
 
-Opened from the last row of Settings, in the same window. Top to bottom:
+Until 2026-12-15 one row, 가림 정보, opened one screen, About, with all
+of this. By the maintainer's request of 2026-12-14 it is four rows at the
+end of Settings (the table in 7) and three screens; nothing About showed
+is dropped but its title. Each screen is a sub-screen of Settings: the
+top bar with Back and the screen's title (the row's own name), the
+bare-face warning strip under the bar while it applies, one scroll area.
+A row opens on the first press (a held Enter does not open repeatedly).
 
-1. **가림을 만든 이야기**, the maker's note, in the first person:
+1. **가림을 만든 이유** ("The story behind Garim"). First the maker's
+   story as the repository's README tells it, three paragraphs, verbatim,
+   Korean in the Korean window and English in the English one. Then the
+   heading **가림을 만든 이야기** ("Why Garim was made") and under it the
+   note About carried, in the first person:
 
    > 소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데,
    > 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.
@@ -1231,30 +1245,72 @@ Opened from the last row of Settings, in the same window. Top to bottom:
    was giving her skin trouble. It stayed with me. I thought: what if she
    did not have to wear one, as long as the screen showed one? So I made
    Garim. Others must have the same trouble, so it is free for anyone.
-   I hope it helps."
-2. **만든이**: 윤성훈 (English window: Sunghoon Yoon; maintainer,
-   2026-12-09). "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요.
-   개발 문의는 언제든 환영해요." Two rows: 홈페이지 (`netwalk.me`) and
-   이메일 (`sh@netwalk.me`).
-3. 버전 · 오픈소스 라이선스. The 버전 row carries the update check of
-   ADR-0026 (below). After it, 오픈소스 라이선스: a plain row whose value
-   is GPL-3.0-or-later (the workspace's own licence field), and under it
-   one sentence, the same on every system: "가림은 GNU General Public
-   License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에
-   포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은
-   가림과 함께 들어 있어요." ("Garim is released under the GNU General
-   Public License, version 3 or later, and comes with no warranty. The
-   parts it includes keep their own licences; the licence texts come
-   with Garim.") Both are drafts. It names no folder, opens nothing and
-   reads nothing (it stays text-only: maintainer, 2026-12-09). Under the
-   licences sentence, one more muted line of plain text, the same on
-   every system and in both languages, not a link: `Copyright © 2026
-   Netwalk Studio` (the maintainer's text; their words of 2026-12-09:
-   "Netwalk Studio 로 하자. 내 브랜드임"). The year is part of the text,
-   not read from a clock; the first release of a later year adds that
-   year and keeps 2026 (GNU Maintainers' guide 6.5: "Don't delete old
-   year numbers"), together with the macOS bundle's line. 문제 진단 is
-   not in 0.1.0.
+   I hope it helps." Neither text is rewritten or merged; that both
+   stand on one screen, and in which order, is the maintainer's to
+   confirm on the picture.
+2. **만든이.** In this order: a row 이름 ("Name") with the name in ONE
+   form in both languages, as the maintainer wrote it on 2026-12-14
+   (the Korean name with its Latin form in brackets; this replaces the
+   form of 2026-12-09, which showed one or the other by language); a row
+   닉네임 ("Nickname") with the nickname; the sentence "웹사이트와
+   응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든
+   환영해요."; then three address rows, each a name at the left and the
+   address in full at the right: GitHub (`github.com/ndotcom`), 홈페이지
+   (`netwalk.me`) and 이메일 (the e-mail address). (libadwaita and KDE
+   show such an address only in a tooltip; Garim keeps it in full: it
+   can be read and typed elsewhere on Linux, where nothing opens.)
+3. **버전.** The 버전 row with the update check of ADR-0026 (below); with
+   no update key compiled in, the plain row with the version.
+
+The fourth row's texts, in Settings under 오픈소스 라이선스 until the
+licence screen is built: its value GPL-3.0-or-later (the workspace's own
+licence field), and under it one sentence, the same on every system:
+"가림은 GNU General Public License 버전 3 또는 그 이후 버전으로
+배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의
+라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요." ("Garim is
+released under the GNU General Public License, version 3 or later, and
+comes with no warranty. The parts it includes keep their own licences;
+the licence texts come with Garim.") Both are drafts. Under it one more
+muted line of plain text, the same on every system and in both
+languages, not a link: `Copyright © 2026 Netwalk Studio` (the
+maintainer's text; their words of 2026-12-09: "Netwalk Studio 로 하자.
+내 브랜드임"). The year is part of the text, not read from a clock; the
+first release of a later year adds that year and keeps 2026 (GNU
+Maintainers' guide 6.5: "Don't delete old year numbers"), together with
+the macOS bundle's line. 문제 진단 is not in 0.1.0.
+
+**Back, and where the focus goes.** Back from one of the three screens
+returns to Settings at the scroll position it had. The focus returns to
+the row that opened the screen, with its ring, only when the screen was
+opened WITHOUT the pointer (Enter, Space or an accessibility action on
+the row) AND Back came without the pointer (Escape; Enter, Space or an
+accessibility action on the bar's Back). In every other case nothing is
+focused, as after any pointer use. This differs from the picker's return
+(4.4), which gives the focus back to what opened it on every return.
+(libadwaita's navigation view restores the focused widget of the page
+being left only when the focus was inside it; in this toolkit a click
+focuses nothing, so that condition is "opened by keyboard"; the ring
+follows the last input, as the picker's rule already says.)
+
+**A screen of text taller than its view** (the story; 만든이 on Linux,
+where its rows are plain text) has nothing Tab can reach in its body, so
+the scroll area is itself one Tab stop after the bar's buttons, named by
+the screen's title, with a focus ring at its edge. While it has the
+focus: Down and Up scroll by a line of the body text; Page Down, Page Up,
+Space and Shift+Space by a view less one line; Home and End to the ends;
+no arrow moves the focus off it. (ACT rule 0ssw9k and axe-core's
+`scrollable-region-focusable`; Chrome 132 makes a scroller without
+focusable children focusable.) The 버전 screen needs none: at the
+window's minimum size its whole block is in view with the button.
+
+**After a screen is opened by pointer**, for 500 ms a pointer press on
+the screen's body does nothing: the second click of a double click on a
+row would otherwise press what lies under it on the new screen (지금 확인:
+a network check nobody asked for; an address row). Keys and accessibility
+actions are not held back; a screen opened by keyboard has no such wait;
+the bar's Back is never held back. (Chromium's views ignore input on a
+view for the system's double-click interval after it is shown; the same
+fixed value as the camera select's guard in 7.)
 
 - The update check (ADR-0026, ADR-0029; Garim downloads and installs
   nothing; on macOS it also checks by itself about once a day while the
@@ -1306,15 +1362,15 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   the user sees where they are sent before leaving Garim; it hands the
   constant `https://github.com/ndotcom/garim/releases/latest` to the
   browser and nothing taken from the file (on Linux the address is plain
-  text, as for the other rows). Whenever About is open the row
+  text, as for the other rows). Whenever the 버전 screen is open the row
   shows this run's last check: nothing if none was made; checking, while
   one runs; up to date; a newer version with its date and the releases
   row; or that it could not check. It is this RUN's: nothing is stored,
   and after a new start the row shows nothing until a check is made.
-  Leaving About, a dialog over it, or hiding the window do not forget
+  Leaving the 버전 screen, a dialog over it, or hiding the window do not forget
   it (ADR-0029, section 8). For a screen reader, a result that is
-  already there when About is opened is part of the page and is not
-  announced; one that arrives while About is open is announced politely.
+  already there when the screen is opened is part of the page and is not
+  announced; one that arrives while it is open is announced politely.
   No "last checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
   Precedents (read by the UI lane for its design): the checking line
   and a result with no last-checked time: Sparkle, WinSparkle, KeePassXC
@@ -1327,15 +1383,15 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   other outside rows do. (Wording to be reviewed by the maintainer.)
 - The note is the maker's own words: translators keep its plain,
   spoken tone and do not embellish it.
-- On macOS and Windows the 홈페이지 and 이메일 rows are links: the whole
+- On macOS and Windows the GitHub, 홈페이지 and 이메일 rows are links: the whole
   row, the address shown at its end followed by an external-link glyph;
   role link, the address as its description. A click, or Enter or Space
   on the focused row, hands the address to the system's browser or mail
-  client (`https://netwalk.me`, `mailto:` the e-mail address). Garim
+  client (`https://github.com/ndotcom`, `https://netwalk.me`, `mailto:` the e-mail address; the closed list of `rust.md`, the GitHub address on the maintainer's "열리게" of 2026-12-14). Garim
   itself opens no connection (invariant 3, ADR-0010). Nothing is opened
   while a dialog is up. A failure is silent in the window (one line in
   the log). The address is not copyable.
-- On Linux the two rows are plain text until ADR-0010's rule for child
+- On Linux the three rows are plain text until ADR-0010's rule for child
   processes is met.
 - 버전 is plain text on every system.
 - The note is shown only here: not in first run, not in the main window.
