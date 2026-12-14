@@ -2871,7 +2871,7 @@ fn told_settings(app: &mut App) -> Rc<RefCell<Vec<pipeline::Settings>>> {
 fn sent_as(app: &App, user: UserSettings, covering: Covering) -> pipeline::Settings {
     pipeline::Settings {
         covering,
-        ..user.pipeline_with(app.ready)
+        ..user.pipeline_with(app.ready, None)
     }
 }
 
@@ -3209,7 +3209,7 @@ fn a_start_always_covers() {
         let ctx = themed();
         let mut app = saving(user, None);
         assert_eq!(app.covering, Covering::On, "{user:?}");
-        assert_eq!(app.pipeline_settings(), user.pipeline_with(app.ready));
+        assert_eq!(app.pipeline_settings(), user.pipeline_with(app.ready, None));
         // The first settings the app sends say covering is on.
         let told = told_settings(&mut app);
         let other = if user.style == CoverStyle::Mask {
@@ -18414,6 +18414,7 @@ fn record_a_loop_start(backgrounds: &Backgrounds, size: FrameSize) {
     let artwork = crate::artwork::BundledArtwork {
         covers,
         backgrounds: backgrounds.clone(),
+        own: crate::artwork::OwnCovers::default(),
     };
     let _factory = crate::artwork::cover_factory(Ok(artwork), size);
 }

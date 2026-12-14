@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::num::{NonZeroU8, NonZeroU32};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use garim_core::{FrameSize, Recovery, Stage, StageError};
@@ -24,7 +25,7 @@ use garim_render::{
     RenderSettings,
 };
 
-use crate::own_cover::Square;
+use crate::own_cover::{self, Square};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -220,6 +221,9 @@ pub struct BundledArtwork {
     /// from any clone draws. Holds none when the background did not decode:
     /// the background effect then draws its backdrop in the mask colour.
     pub backgrounds: Backgrounds,
+    /// The user's own picture, shared by every clone of this artwork as
+    /// the backgrounds are; read by each cover build.
+    pub own: OwnCovers,
 }
 
 impl BundledArtwork {
@@ -524,9 +528,11 @@ impl OwnCovers {
     }
 }
 
-/// [`load_with`] the first default, [`BackgroundPicture::LivingRoom`].
+/// [`load_with`] the first default, [`BackgroundPicture::LivingRoom`],
+/// and no stored own picture (so no test or example reads the
+/// developer's own copy).
 pub fn load() -> Result<BundledArtwork, StageError> {
-    load_with(BackgroundPicture::default())
+    load_with(BackgroundPicture::default(), None)
 }
 
 /// Decodes the bundled mask, six emoji and `picture`, the background (one
@@ -544,10 +550,23 @@ pub fn load() -> Result<BundledArtwork, StageError> {
 /// which one by its file name. A background that does not decode is not
 /// an error: it logs a warning naming the picture and leaves
 /// [`BundledArtwork::backgrounds`] holding none.
-pub fn load_with(picture: BackgroundPicture) -> Result<BundledArtwork, StageError> {
+///
+/// With `own_dir`, the configuration directory, the stored copy of the
+/// user's own picture is loaded from it (`own_cover::load`) into
+/// [`BundledArtwork::own`]; a missing or refused copy leaves the slot
+/// empty, and a cover for the own choice then blurs the face.
+pub fn load_with(
+    picture: BackgroundPicture,
+    own_dir: Option<&Path>,
+) -> Result<BundledArtwork, StageError> {
+    let own = OwnCovers::default();
+    if let Some(square) = own_dir.and_then(own_cover::load) {
+        own.install(square);
+    }
     Ok(BundledArtwork {
         covers: load_from(&MASK, &EMOJI)?,
         backgrounds: Backgrounds::of(picture.id(), background(picture)),
+        own,
     })
 }
 
@@ -712,6 +731,12 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// its backdrop in the mask colour: a named picture that is not available
 /// is never answered with another one, and never with an error.
 ///
+/// Each build also takes the user's own picture that
+/// [`BundledArtwork::own`] holds at that moment, whatever pick the
+/// settings name: the newest picture, or none, and then a cover for the
+/// own choice blurs the face (ADR-0030). A new pick is a change of
+/// settings, so the loop builds a cover that holds it.
+///
 /// A cover built while the hold's switch is on (`mask_hold` under the
 /// health-mask style, the condition under which the landmark stage runs)
 /// gets the shape of its settings' mask kind
@@ -736,14 +761,14 @@ pub fn cover_factory(
 ) -> impl FnMut(RenderSettings) -> Result<FrameCover, StageError> + Send + 'static {
     let mut made = artwork.and_then(|artwork| {
         let own = artwork.backgrounds.fit_for(size)?;
-        Ok((artwork.covers, artwork.backgrounds, own))
+        Ok((artwork.covers, artwork.backgrounds, own, artwork.own))
     });
     move |render| {
-        let (covers, backgrounds, own) = made.as_mut().map_err(|error| *error)?;
+        let (covers, backgrounds, own, own_covers) = made.as_mut().map_err(|error| *error)?;
         let whole_frame = picture_for(render.picture, own, backgrounds, size);
         let covers = CoverArtwork {
             whole_frame,
-            own: None,
+            own: own_covers.current().map(|(_, artwork)| artwork),
             ..covers.clone()
         };
         FrameCover::new(size, render, covers)?.with_own_mask()
@@ -1029,7 +1054,7 @@ mod tests {
         let size = |artwork: BundledArtwork| format!("{:?}", artwork.backgrounds);
         let photo = "id: 1, decoded: Some(CoverPicture { width: 1920, height: 1080, .. })";
         assert!(size(load().unwrap()).contains(photo));
-        assert!(size(load_with(BackgroundPicture::default()).unwrap()).contains(photo));
+        assert!(size(load_with(BackgroundPicture::default(), None).unwrap()).contains(photo));
         let frame = FrameSize::new(1920, 1080).unwrap();
         let mut make = cover_factory(load(), frame);
         let mut cover = make(picture_effect()).unwrap();
@@ -1053,7 +1078,7 @@ mod tests {
             pixel_at(&out, 1280, 640, 700)
         };
         let floor = [0xcb, 0xd6, 0xdd, 0xff];
-        assert_eq!(drawn(load_with(BackgroundPicture::Studio)), floor);
+        assert_eq!(drawn(load_with(BackgroundPicture::Studio, None)), floor);
         assert_ne!(drawn(load()), floor);
     }
 
@@ -1071,7 +1096,7 @@ mod tests {
             BackgroundPicture::Studio,
         ] {
             let start = std::time::Instant::now();
-            let artwork = load_with(picture).unwrap();
+            let artwork = load_with(picture, None).unwrap();
             let took = start.elapsed();
             assert!(artwork.has_background());
             println!("{}: {took:?}", picture.name());
@@ -1286,6 +1311,7 @@ mod tests {
         Ok(BundledArtwork {
             covers: load_from(&MASK, &EMOJI).unwrap(),
             backgrounds: backgrounds.clone(),
+            own: OwnCovers::default(),
         })
     }
 
