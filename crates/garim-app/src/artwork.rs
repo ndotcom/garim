@@ -731,7 +731,7 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// its backdrop in the mask colour: a named picture that is not available
 /// is never answered with another one, and never with an error.
 ///
-/// Each build also takes the user's own picture that
+/// Each build for the own choice also takes the user's own picture that
 /// [`BundledArtwork::own`] holds at that moment, whatever pick the
 /// settings name: the newest picture, or none, and then a cover for the
 /// own choice blurs the face (ADR-0030). A new pick is a change of
@@ -768,7 +768,12 @@ pub fn cover_factory(
         let whole_frame = picture_for(render.picture, own, backgrounds, size);
         let covers = CoverArtwork {
             whole_frame,
-            own: own_covers.current().map(|(_, artwork)| artwork),
+            // Asked only for the own choice: the first lock of a mutex
+            // allocates on macOS, and a build for another choice draws
+            // no own picture.
+            own: matches!(render.emoji, EmojiChoice::Own(_))
+                .then(|| own_covers.current().map(|(_, artwork)| artwork))
+                .flatten(),
             ..covers.clone()
         };
         FrameCover::new(size, render, covers)?.with_own_mask()
