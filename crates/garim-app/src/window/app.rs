@@ -365,6 +365,14 @@ pub enum StartScreen {
     /// language group brought into view, its list closed and nothing
     /// focused: for the example's pictures of the group's heading and field.
     LanguageRow,
+    /// Settings, as the title bar's Settings button opens it, with the
+    /// camera select's list open once a listing shows the group: for the
+    /// example's pictures of the camera list.
+    CameraList,
+    /// Settings, as the title bar's Settings button opens it: the camera
+    /// group stands first, so once a listing shows it its heading and field
+    /// are in view, the list closed and nothing focused.
+    CameraRow,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -1103,21 +1111,22 @@ struct ReturnWish {
     ring: bool,
 }
 
-/// The drawn passes of Settings in which [`StartScreen::LanguageList`] may
-/// still try to open the list (a window the system has not focused yet
+/// The drawn passes of Settings in which [`StartScreen::LanguageList`] or
+/// [`StartScreen::CameraList`] may still try to open the list (a window the system has not focused yet
 /// lets no control act), or [`StartScreen::LanguageRow`] may still try to
 /// bring the language group into view; after them the wish is dropped.
 const LIST_WISH_PASSES: u32 = 120;
 
-/// The step of [`StartScreen::LanguageList`] or [`StartScreen::LanguageRow`]
-/// the next drawn pass of Settings carries out ([`App::carry_list_wish`]).
+/// The step of [`StartScreen::LanguageList`], [`StartScreen::CameraList`]
+/// or [`StartScreen::LanguageRow`] the next drawn pass of Settings carries
+/// out ([`App::carry_list_wish`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ListWish {
-    /// The language select takes the focus and brings itself into view.
-    Focus,
+    /// The select `select` takes the focus and brings itself into view.
+    Focus { select: Id },
     /// The select's list opens; `passes` drawn passes of the wish, its
     /// focus step included, have passed so far.
-    Open { passes: u32 },
+    Open { select: Id, passes: u32 },
     /// [`StartScreen::LanguageRow`]: the language group scrolls into view,
     /// nothing focused and the list closed; `passes` drawn passes of the
     /// wish have passed so far.
@@ -1427,8 +1436,8 @@ struct App {
     focused_at_end: Option<Id>,
     /// The keeper's list of cameras as last read.
     cameras: Cameras,
-    /// 카메라 선택 opened Settings: the camera group takes the keyboard
-    /// focus once a pass has drawn it. Cleared on leaving Settings and on
+    /// 카메라 선택 opened Settings: the camera select's field takes the
+    /// keyboard focus once a pass has drawn it. Cleared on leaving Settings and on
     /// hiding.
     focus_camera_group: bool,
     /// The example's start on the open language list or on the language
@@ -1848,12 +1857,21 @@ impl App {
             StartScreen::LanguageList => {
                 self.set_screen(ctx, Screen::Settings);
                 // After `set_screen`, which clears the focus wishes.
-                self.list_wish = Some(ListWish::Focus);
+                let select = settings_view::language_select();
+                self.list_wish = Some(ListWish::Focus { select });
             }
             StartScreen::LanguageRow => {
                 self.set_screen(ctx, Screen::Settings);
                 self.list_wish = Some(ListWish::Reveal { passes: 0 });
             }
+            StartScreen::CameraList => {
+                self.set_screen(ctx, Screen::Settings);
+                let select = settings_view::camera_group();
+                self.list_wish = Some(ListWish::Focus { select });
+            }
+            // The camera group stands first in the list: Settings opened
+            // shows it as soon as a listing does.
+            StartScreen::CameraRow => self.set_screen(ctx, Screen::Settings),
             StartScreen::About => {
                 self.set_screen(ctx, Screen::Settings);
                 self.set_screen(ctx, Screen::About);
@@ -2137,8 +2155,9 @@ impl App {
         }
     }
 
-    /// 카메라 선택: Settings, with the camera group to take the keyboard
-    /// focus (which also brings it into view) once a pass has drawn it.
+    /// 카메라 선택: Settings, with the camera select's field to take the
+    /// keyboard focus (which also brings it into view) once a pass has
+    /// drawn it.
     fn open_camera_group(&mut self, ctx: &egui::Context) {
         self.set_screen(ctx, Screen::Settings);
         self.focus_camera_group = true;
@@ -2667,8 +2686,16 @@ impl App {
             }
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it. An open
-            // language list takes the Escape that closes it.
-            let list_open = select::is_open(ui.ctx(), settings_view::language_select());
+            // list, the language's or the camera's, takes the Escape that
+            // closes it. The check on the lists is defensive: while a list
+            // is open some widget holds the focus, so `focused_at_end`
+            // alone keeps this Escape from going back.
+            let list_open = [
+                settings_view::language_select(),
+                settings_view::camera_group(),
+            ]
+            .into_iter()
+            .any(|id| select::is_open(ui.ctx(), id));
             if first_escape(ui)
                 && !self.dialog_open()
                 && !list_open
@@ -2991,9 +3018,11 @@ impl App {
         }
     }
 
-    /// Before Settings' paint, one step of [`StartScreen::LanguageList`] per
-    /// drawn pass: first the language select takes the focus (it brings
-    /// itself into view, which the list lands in the next pass); then, in
+    /// Before Settings' paint, one step of [`StartScreen::LanguageList`] or
+    /// [`StartScreen::CameraList`] per drawn pass: first the wish's select
+    /// takes the focus (it brings itself into view, which the list lands in
+    /// the next pass; the camera's is drawn only once a listing shows its
+    /// group, and the clicks below wait for it within the bound); then, in
     /// each pass while the window has the system's focus (the select acts
     /// only then) and the list is not open, it is clicked as an
     /// accessibility Click clicks it. The wish ends once the list is open,
@@ -3003,15 +3032,14 @@ impl App {
     /// once a pass found it wholly in view, at the same bound, or under a
     /// dialog.
     fn carry_list_wish(&mut self, ctx: &egui::Context) {
-        let id = settings_view::language_select();
         self.list_wish = match self.list_wish.take() {
             _ if self.dialog_open() => None,
-            Some(ListWish::Focus) => {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-                Some(ListWish::Open { passes: 1 })
+            Some(ListWish::Focus { select }) => {
+                ctx.memory_mut(|memory| memory.request_focus(select));
+                Some(ListWish::Open { select, passes: 1 })
             }
-            Some(ListWish::Open { .. }) if select::is_open(ctx, id) => None,
-            Some(ListWish::Open { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Open { select, .. }) if select::is_open(ctx, select) => None,
+            Some(ListWish::Open { passes, .. }) if passes >= LIST_WISH_PASSES => None,
             Some(ListWish::Reveal { passes })
                 if passes > 0 && settings_view::language_group_shown(ctx) =>
             {
@@ -3022,29 +3050,40 @@ impl App {
                 settings_view::reveal_language_group(ctx);
                 Some(ListWish::Reveal { passes: passes + 1 })
             }
-            Some(ListWish::Open { passes }) => {
+            Some(ListWish::Open { select, passes }) => {
                 if ctx.input(|input| input.focused) {
                     let click = egui::accesskit::ActionRequest {
                         action: egui::accesskit::Action::Click,
                         target_tree: egui::accesskit::TreeId::ROOT,
-                        target_node: id.accesskit_id(),
+                        target_node: select.accesskit_id(),
                         data: None,
                     };
                     let event = egui::Event::AccessKitActionRequest(click);
                     ctx.input_mut(|input| input.events.push(event));
                 }
-                Some(ListWish::Open { passes: passes + 1 })
+                Some(ListWish::Open {
+                    select,
+                    passes: passes + 1,
+                })
             }
             None => None,
         };
     }
 
-    /// After a sub-screen's paint: the camera group takes the focus asked
-    /// for by 카메라 선택 once it is drawn (`camera_shown`).
+    /// After a sub-screen's paint: the camera select's field takes the
+    /// focus asked for by 카메라 선택 once it is drawn (`camera_shown`); it
+    /// brings itself into view in the next pass, as a control the keyboard
+    /// focuses does, and its list stays closed. On Settings, a listing that
+    /// shows no group ends the wish there, so a later listing that shows
+    /// one does not take the focus from wherever the user has gone.
     fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool) {
         if camera_shown && std::mem::take(&mut self.focus_camera_group) {
-            let group = settings_view::camera_group();
-            ctx.memory_mut(|memory| memory.request_focus(group));
+            let field = settings_view::camera_group();
+            ctx.memory_mut(|memory| memory.request_focus(field));
+        }
+        let listed = self.cameras.listed_since_open(self.cameras.seen);
+        if self.screen == Screen::Settings && listed && !camera_shown {
+            self.focus_camera_group = false;
         }
     }
 
