@@ -254,11 +254,11 @@ impl UserSettings {
 /// whole-frame cover's fill, which is [`UserSettings::face_lost_fill`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceLost {
-    /// 화면 전체를 강하게 흐리기, the default.
+    /// 영상 전체를 흐리게 하기, the default.
     Blur,
     /// 화면 전체를 가리기.
     Cover,
-    /// 마지막 화면에서 멈추기: the last covered frame, for at most
+    /// 마지막 장면에서 멈추기: the last covered frame, for at most
     /// `garim_core::FREEZE_BOUND`, then the solid cover.
     Freeze,
     /// 그대로 보여주기.

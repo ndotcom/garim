@@ -17,7 +17,7 @@ settings-camera-note-in-use = The camera in use changes after the video app disc
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost = When no face is found
 # draft (A4-6): not yet confirmed by the maintainer
-settings-face-lost-blur = Blur the whole picture strongly
+settings-face-lost-blur = Blur the whole picture
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-cover = Cover the whole picture
 # draft (fill row): not yet confirmed by the maintainer
@@ -27,15 +27,11 @@ settings-face-lost-fill-solid = Solid colour
 # draft (fill row): not yet confirmed by the maintainer
 settings-face-lost-fill-image = Image
 # draft (F3): not yet confirmed by the maintainer
-settings-face-lost-freeze = Freeze on the last picture
+settings-face-lost-freeze = Freeze on the last scene
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-as-is = Show as is
-# draft (A4-6): not yet confirmed by the maintainer
-settings-face-lost-note = A brief loss keeps the face covered.
 # draft (covering off): not yet confirmed by the maintainer
 settings-face-lost-off-note = Not used while Cover style is Off
-# draft (mask style): not yet confirmed by the maintainer
-settings-mask-note = The mask covers the lower half of your face.
 # draft (face-lost lines): not yet confirmed by the maintainer
 settings-blur-detail = When no face is found, the whole picture is blurred strongly.
 # draft (face-lost lines): not yet confirmed by the maintainer
@@ -43,7 +39,7 @@ settings-cover-detail = When no face is found, a solid colour or an image covers
 # draft (F3): not yet confirmed by the maintainer
 settings-freeze-detail = When the face cannot be covered, such as when you turn far aside, the picture pauses on the last covered scene.
 # draft (A4-6): not yet confirmed by the maintainer
-settings-as-is-detail = When no face is found, the picture goes out uncovered.
+settings-as-is-detail = Even when no face is found, the picture goes out as it is, uncovered.
 # draft (A4-6): not yet confirmed by the maintainer
 confirm-as-is-title = Show the picture as is when no face is found?
 # draft (A4-6): not yet confirmed by the maintainer

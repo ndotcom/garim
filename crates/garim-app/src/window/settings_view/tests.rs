@@ -262,43 +262,39 @@ fn the_camera_note_is_drawn_only_when_asked() {
     );
 }
 
-/// The sentence about the mask names its style, so it is drawn whatever
-/// style is chosen, directly after the brief-loss note.
+/// While covering is on, no note stands under 영상에서 얼굴을 못 찾을 때,
+/// whatever style is chosen: the band below the group starts at the bottom
+/// of 그대로 보여주기's row, and no text lies between the two.
 #[test]
-fn the_mask_note_is_shown_under_every_style() {
+fn the_face_lost_group_ends_with_its_last_row_while_covering_is_on() {
     let styles = [CoverStyle::Mask, CoverStyle::Mosaic, CoverStyle::Emoji];
+    let theme = egui::Theme::Light;
     for locale in [Locale::En, Locale::Ko] {
-        let strings = Strings::for_system(locale, System::Macos);
-        let (lost, mask) = (
-            strings.label(FACE_LOST_NOTE_ID),
-            strings.label(MASK_NOTE_ID),
-        );
         for style in styles {
             let user = UserSettings {
                 style,
                 ..UserSettings::default()
             };
-            let tree = settings_in(locale, &user, &english_start());
-            let shows = |node: &&egui::accesskit::Node, text: &str| {
-                node.label() == Some(text) || node.value() == Some(text)
-            };
-            let top_of = |text: &str| {
-                let node = tree.nodes.iter().find(|node| shows(node, text));
-                node.map(|node| bounds(node).top())
-            };
-            let (Some(lost_top), Some(mask_top)) = (top_of(&lost), top_of(&mask)) else {
-                panic!("{locale:?} {style:?}: {:?}", tree.texts());
-            };
-            // Directly after: no other named node starts between the two.
+            let mut screen = Screen::new(locale, user);
+            screen.ctx.set_theme(theme);
+            let tree = screen.pass(Vec::new());
+            let row = rect_of(&tree, &screen.label("settings-face-lost-as-is"));
+            let band = dividers(&tree, theme)
+                .into_iter()
+                .find(|band| band.top() >= row.bottom() - 0.01)
+                .unwrap_or_else(|| panic!("{locale:?} {style:?}: no band below"));
+            let context = format!("{locale:?} {style:?}: {row:?} {band:?}");
+            assert!((band.top() - row.bottom()).abs() < 0.01, "{context}");
             let between: Vec<_> = tree
                 .nodes
                 .iter()
-                .filter(|node| (lost_top..mask_top).contains(&bounds(node).top()))
-                .filter(|node| !shows(node, &lost))
+                .filter(|node| {
+                    let top = bounds(node).top();
+                    top >= row.bottom() - 0.01 && top < band.bottom()
+                })
                 .filter_map(|node| node.label().or(node.value()))
                 .collect();
-            assert!(lost_top < mask_top, "{locale:?} {style:?}");
-            assert!(between.is_empty(), "{locale:?} {style:?}: {between:?}");
+            assert!(between.is_empty(), "{context}: {between:?}");
         }
     }
 }
@@ -1233,7 +1229,7 @@ fn face_lost_rects(tree: &Tree, strings: &Strings) -> Vec<(String, Rect)> {
 const NARROW: f32 = 80.0;
 
 /// The gap under 화면 전체를 가리기 is as tall as the block drawn in it:
-/// 마지막 화면에서 멈추기 starts where the 이미지 row ends, or the picture
+/// 마지막 장면에서 멈추기 starts where the 이미지 row ends, or the picture
 /// line under it; in both languages, at the window's width and at one where
 /// the block's header wraps.
 #[test]
@@ -1278,21 +1274,17 @@ fn the_fill_block_fills_its_gap_exactly() {
 }
 
 /// While covering is off the face-lost rows say, in one note under them,
-/// that the setting is not used then, and not that a brief loss keeps the
-/// face covered, which is then untrue; they stay editable. While covering
-/// is on it is the other way round.
+/// that the setting is not used then; they stay editable. While covering
+/// is on the note is not shown.
 #[test]
 fn the_face_lost_rows_say_they_are_unused_while_covering_is_off() {
     for locale in [Locale::En, Locale::Ko] {
         let mut screen = Screen::new(locale, UserSettings::default());
         let note = screen.strings.label("settings-face-lost-off-note");
-        let brief_loss = screen.strings.label(FACE_LOST_NOTE_ID);
         let tree = screen.pass(Vec::new());
         assert!(!tree.texts().contains(&note), "{locale:?}: shown while on");
-        assert!(tree.texts().contains(&brief_loss), "{locale:?}: on");
         screen.covering = Covering::Off;
         let tree = screen.pass(Vec::new());
-        assert!(!tree.texts().contains(&brief_loss), "{locale:?}: off");
         let shown: Vec<_> = tree
             .nodes
             .iter()
@@ -1349,20 +1341,24 @@ fn without_the_cover_the_block_is_exactly_as_before() {
 // The lines between the groups.
 
 /// The parts of Settings that are not always shown: the camera section
-/// (whether it has rows, whether its note stands), the 언어 note and the
-/// 자동 업데이트 group.
+/// (whether it has rows, whether its note stands), the 언어 note, the
+/// 자동 업데이트 group, and covering, off of which the face-lost group
+/// ends with its note.
 #[derive(Clone, Copy, Debug)]
 struct Optional {
     camera: Option<(bool, bool)>,
     language_note: bool,
     auto_update: bool,
+    covering: Covering,
 }
 
-/// Every group shown, each with its note, and the 가릴 화면 block.
+/// Every group shown, each with its note, and the 가릴 화면 block; covering
+/// on.
 const EVERYTHING: Optional = Optional {
     camera: Some((true, true)),
     language_note: true,
     auto_update: true,
+    covering: Covering::On,
 };
 
 /// One pass of the whole Settings body in `locale` showing `optional`,
@@ -1404,7 +1400,13 @@ fn whole_settings(
             link: true,
             ..no_fill()
         };
-        let parts = (&user, section, fill, optional.auto_update, Covering::On);
+        let parts = (
+            &user,
+            section,
+            fill,
+            optional.auto_update,
+            optional.covering,
+        );
         settings_view(ui, &strings, parts, &english_start(), None);
     });
     (tree, strings)
@@ -1431,7 +1433,7 @@ fn blocks(optional: Optional) -> Vec<Block> {
     }
     blocks.push(Block {
         header: Some(FACE_LOST_ID),
-        last_note: Some(MASK_NOTE_ID),
+        last_note: (optional.covering == Covering::Off).then_some(FACE_LOST_OFF_NOTE_ID),
     });
     blocks.push(Block {
         header: Some(MARGIN_ID),
@@ -1583,11 +1585,17 @@ fn the_divider_count_follows_the_shown_groups() {
     for locale in [Locale::En, Locale::Ko] {
         for camera in cameras {
             for auto_update in [true, false] {
-                for language_note in [true, false] {
+                for (language_note, covering) in [
+                    (true, Covering::On),
+                    (true, Covering::Off),
+                    (false, Covering::On),
+                    (false, Covering::Off),
+                ] {
                     let optional = Optional {
                         camera,
                         language_note,
                         auto_update,
+                        covering,
                     };
                     for theme in [egui::Theme::Light, egui::Theme::Dark] {
                         let ctx = in_theme(theme);

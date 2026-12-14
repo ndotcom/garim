@@ -1358,29 +1358,30 @@ mod tests {
         }
     }
 
-    /// The listed ids, the freeze option's line among them, are accepted
-    /// Korean, character for character, with no draft mark, and each
-    /// English line of them is a marked draft; the lines under the blur and
-    /// cover options are drafts in both languages and marked as such.
+    /// The listed ids, the blur, freeze and as-is options' lines among
+    /// them, are accepted Korean, character for character, with no draft
+    /// mark, and each English line of them is a marked draft; the line
+    /// under the cover option is a draft in both languages and marked as
+    /// such.
     #[test]
     fn the_settings_list_text_is_exact_and_its_drafts_marked() {
         let korean = Strings::new(Locale::Ko);
         for (id, text) in [
             ("settings-face-lost", "영상에서 얼굴을 못 찾을 때"),
-            ("settings-face-lost-blur", "화면 전체를 강하게 흐리기"),
+            ("settings-face-lost-blur", "영상 전체를 흐리게 하기"),
             ("settings-face-lost-cover", "화면 전체를 가리기"),
             ("settings-face-lost-fill", "가릴 화면"),
             ("settings-face-lost-fill-solid", "단색"),
             ("settings-face-lost-fill-image", "이미지"),
+            ("settings-face-lost-freeze", "마지막 장면에서 멈추기"),
             ("settings-face-lost-as-is", "그대로 보여주기"),
             (
-                "settings-face-lost-note",
-                "잠깐 놓친 정도면 계속 가려 둬요.",
+                "settings-blur-detail",
+                "얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요.",
             ),
-            ("settings-mask-note", "마스크는 하관을 가려 줘요."),
             (
                 "settings-as-is-detail",
-                "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.",
+                "얼굴을 찾을 수 없어도 지금 영상 그대로 나가요.",
             ),
             (
                 "settings-freeze-detail",
@@ -1409,20 +1410,13 @@ mod tests {
             assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
             assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
         }
-        for (id, text) in [
-            (
-                "settings-blur-detail",
-                "얼굴을 못 찾으면 화면 전체를 강하게 흐려요.",
-            ),
-            (
-                "settings-cover-detail",
-                "얼굴을 못 찾으면 단색이나 이미지로 화면 전체를 가려요.",
-            ),
-        ] {
-            assert_eq!(korean.label(id), text, "{id}");
-            assert!(marked_draft(KO_SETTINGS, id), "{id} is not marked");
-            assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
-        }
+        let cover = "settings-cover-detail";
+        assert_eq!(
+            korean.label(cover),
+            "얼굴을 못 찾으면 단색이나 이미지로 화면 전체를 가려요."
+        );
+        assert!(marked_draft(KO_SETTINGS, cover), "{cover} is not marked");
+        assert!(marked_draft(EN_SETTINGS, cover), "en {cover} is not marked");
     }
 
     /// ui-spec 7.1's English source text for the maker's note, copied from

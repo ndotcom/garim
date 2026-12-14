@@ -5175,7 +5175,6 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
     let detail = label("settings-freeze-detail");
     assert_eq!(freeze.description(), Some(detail.as_str()));
-    assert!(tree.texts().contains(&label("settings-face-lost-note")));
     let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
     assert!(bounds(link).top() >= above, "the link is not last");
 }

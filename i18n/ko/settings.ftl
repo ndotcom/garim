@@ -14,23 +14,20 @@ settings-camera-absent = { $name } · 연결되지 않음
 # draft (camera picker): not yet confirmed by the maintainer
 settings-camera-note-in-use = 지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요
 settings-face-lost = 영상에서 얼굴을 못 찾을 때
-settings-face-lost-blur = 화면 전체를 강하게 흐리기
+settings-face-lost-blur = 영상 전체를 흐리게 하기
 settings-face-lost-cover = 화면 전체를 가리기
 settings-face-lost-fill = 가릴 화면
 settings-face-lost-fill-solid = 단색
 settings-face-lost-fill-image = 이미지
-settings-face-lost-freeze = 마지막 화면에서 멈추기
+settings-face-lost-freeze = 마지막 장면에서 멈추기
 settings-face-lost-as-is = 그대로 보여주기
-settings-face-lost-note = 잠깐 놓친 정도면 계속 가려 둬요.
 # draft (covering off): not yet confirmed by the maintainer
 settings-face-lost-off-note = 가리는 방식이 비활성인 동안에는 쓰이지 않아요
-settings-mask-note = 마스크는 하관을 가려 줘요.
-# draft (face-lost lines): not yet confirmed by the maintainer
-settings-blur-detail = 얼굴을 못 찾으면 화면 전체를 강하게 흐려요.
+settings-blur-detail = 얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요.
 # draft (face-lost lines): not yet confirmed by the maintainer
 settings-cover-detail = 얼굴을 못 찾으면 단색이나 이미지로 화면 전체를 가려요.
 settings-freeze-detail = 너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요.
-settings-as-is-detail = 얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.
+settings-as-is-detail = 얼굴을 찾을 수 없어도 지금 영상 그대로 나가요.
 confirm-as-is-title = 얼굴을 못 찾으면 화면을 그대로 보여줄까요?
 confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.
 confirm-as-is-keep = 가린 채로 두기

@@ -85,9 +85,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     FILL_ID,
     FILL[0].label_id,
     FILL[1].label_id,
-    FACE_LOST_NOTE_ID,
     FACE_LOST_OFF_NOTE_ID,
-    MASK_NOTE_ID,
     BLUR_DETAIL_ID,
     COVER_DETAIL_ID,
     FREEZE_DETAIL_ID,
@@ -119,7 +117,6 @@ const CAMERA_DEFAULT_NAMED_ID: &str = "settings-camera-default-named";
 const CAMERA_ABSENT_ID: &str = "settings-camera-absent";
 const CAMERA_NOTE_ID: &str = "settings-camera-note-in-use";
 const FACE_LOST_ID: &str = "settings-face-lost";
-const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
 /// Under the face-lost rows while covering is off: the setting is kept and
 /// used again once covering is on.
 const FACE_LOST_OFF_NOTE_ID: &str = "settings-face-lost-off-note";
@@ -127,7 +124,6 @@ const FACE_LOST_OFF_NOTE_ID: &str = "settings-face-lost-off-note";
 const FILL_ID: &str = "settings-face-lost-fill";
 /// The picture line's way to the picker: the main view's link text.
 const CHANGE_PICTURE_ID: &str = "controls-background-change";
-const MASK_NOTE_ID: &str = "settings-mask-note";
 const BLUR_DETAIL_ID: &str = "settings-blur-detail";
 const COVER_DETAIL_ID: &str = "settings-cover-detail";
 const AS_IS_DETAIL_ID: &str = "settings-as-is-detail";
@@ -154,7 +150,7 @@ pub(crate) struct Choice<T> {
     pub(crate) detail_id: Option<&'static str>,
 }
 
-/// 영상에서 얼굴을 못 찾을 때, in ui-spec 7's order, 마지막 화면에서 멈추기
+/// 영상에서 얼굴을 못 찾을 때, in ui-spec 7's order, 마지막 장면에서 멈추기
 /// before 그대로 보여주기 so the one option that asks stays last. Only the
 /// option that sends a bare face asks first (Signal and Firefox ask only
 /// before a setting that lowers a protection); every option carries a line
@@ -391,12 +387,12 @@ pub(crate) fn settings_view(
 }
 
 /// The rows, top to bottom: 카메라 and its note while it applies (when
-/// the group is shown), 영상에서 얼굴을 못 찾을 때 and its notes (while
-/// covering is off the brief-loss note gives way to one saying the setting
-/// is not used then: the rows stay editable, the choice is kept and used
-/// once covering is on, and Settings disables no row),
+/// the group is shown), 영상에서 얼굴을 못 찾을 때 (with a note while
+/// covering is off, saying the setting is not used then: the rows stay
+/// editable, the choice is kept and used once covering is on, and Settings
+/// disables no row; with no note while covering is on),
 /// 가리는 범위, 언어 and its note while it applies, 자동 업데이트 where the
-/// system offers it, 가림 정보; a [`divider`] after each group, its notes
+/// system offers it, 가림 정보; a [`divider`] after each group, its note
 /// included, and none before the first. The camera
 /// comes first because every other setting acts on its picture, as OBS's
 /// capture source lists its device first, Chromium's camera page its
@@ -431,15 +427,12 @@ fn list(
     let mut next = *user;
     between_groups(ui);
     face_lost_rows(ui, strings, (user, &fill), &mut next, &mut out);
-    // "A brief loss keeps the face covered" is untrue while covering is
-    // off, so the off note stands in its place.
-    if covering == Covering::On {
-        note(ui, &strings.label(FACE_LOST_NOTE_ID));
-    } else {
+    // The setting is not used while covering is off; the rows stay
+    // editable, so a note says so. While covering is on the group ends
+    // with its last row.
+    if covering != Covering::On {
         note(ui, &strings.label(FACE_LOST_OFF_NOTE_ID));
     }
-    // Shown whatever the style: the sentence names the style it is about.
-    note(ui, &strings.label(MASK_NOTE_ID));
     between_groups(ui);
     let margin = Id::unique("garim-settings-margin");
     if let Some(choice) = choice_rows(ui, strings, margin, MARGIN_ID, MARGINS, user.margin) {
