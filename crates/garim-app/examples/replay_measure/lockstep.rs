@@ -684,6 +684,8 @@ mod runs {
             choice: Arc::new(garim_app::pipeline::SegmenterChoice::new(
                 garim_vision::SegmenterKind::Landscape,
             )),
+            preparing: Arc::default(),
+            preparation: None::<fn() -> Result<garim_vision::Segmenter, StageError>>,
         };
         let options = lockstep_options(setup.words);
         let Ok(measured) = replay_with(&options, replay, None) else {
