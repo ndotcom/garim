@@ -507,10 +507,11 @@ struct Output<V, C, F> {
     /// covering was read on again, for the one line
     /// [`Output::note_not_covering_skip`] logs per run of skips. A bit.
     skipping: bool,
-    /// The output's own copy of its pair's matte (ADR-0028): stamped only
-    /// between a pair composed with a matte and the next attempt to send;
-    /// all zero whenever unstamped.
-    matte: Matte,
+    /// The output's own copy of its pair's matte (ADR-0028), one matte of
+    /// each kind's size (`matte::mattes`): one is stamped only between a
+    /// pair composed with it and the next attempt to send; each is all zero
+    /// whenever unstamped.
+    matte: [Matte; 2],
     /// Capture time since which no frame with a matte available was sent
     /// while the effect is on; `None` while it is off and before the
     /// loop's first pair.
@@ -521,13 +522,14 @@ struct Output<V, C, F> {
     waiting: bool,
 }
 
-/// `matte` is the output's matte copy, made with the loop's other buffers.
+/// `matte` is the output's matte copy, one of each size, made with the
+/// loop's other buffers.
 pub(super) fn run<V, C, F>(
     context: &Context,
     make_camera: impl FnOnce() -> Result<V, StageError>,
     make_cover: F,
     preview: Option<PreviewTap>,
-    matte: Matte,
+    matte: [Matte; 2],
 ) where
     V: VirtualCamera,
     C: Cover,
@@ -599,7 +601,12 @@ where
     C: Cover,
     F: FnMut(RenderSettings) -> Result<C, StageError>,
 {
-    fn new(camera: V, make_cover: F, preview: Option<PreviewTap>, matte: Matte) -> Output<V, C, F> {
+    fn new(
+        camera: V,
+        make_cover: F,
+        preview: Option<PreviewTap>,
+        matte: [Matte; 2],
+    ) -> Output<V, C, F> {
         Output {
             signals: camera.signals(),
             camera,
@@ -833,8 +840,10 @@ where
         // The matte of this frame, or of the one before it, if the store
         // keeps one; with none the frame is drawn as having no matte.
         let store = &context.shared.background.store;
-        let had = effect_on
-            && matches!(&pair.frame, Ok(frame) if store.copy_for(frame.stamp(), &mut self.matte));
+        let had = match &pair.frame {
+            Ok(frame) if effect_on => store.copy_for(frame.stamp(), &mut self.matte),
+            _ => None,
+        };
         // The kind is the one render field the pair's trust test read, so
         // the pair is drawn with a cover of its own kind; every other field
         // is the current style, so a colour click shows on the next frame.
@@ -879,8 +888,10 @@ where
     /// Clears the matte copy when it holds one; an unstamped copy is all
     /// zero, so this is a check, not a write.
     fn drop_matte(&mut self) {
-        if self.matte.stamp().is_some() {
-            self.matte.clear();
+        for matte in &mut self.matte {
+            if matte.stamp().is_some() {
+                matte.clear();
+            }
         }
     }
 
@@ -914,7 +925,7 @@ where
     }
 
     /// Composes `pair` with its own plan under `render`, with the matte copy
-    /// when `had`, and hands it to the transport, inside the panic
+    /// `had` names (the one `copy_for` wrote), and hands it to the transport, inside the panic
     /// boundary: `None` after a panic, an `Err` when the cover cannot be
     /// built. The flag is check 2 of the covering rule: the shared settings
     /// are read again after the draw, and a pair planned with covering off
@@ -943,7 +954,7 @@ where
         render: RenderSettings,
         now: CaptureTime,
         limit: Duration,
-        had: bool,
+        had: Option<usize>,
     ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>, bool), StageError>> {
         let wait = context.limits.capture_timeout;
         catch(|| {
@@ -956,7 +967,8 @@ where
             };
             let (mut seen, mut skipped) = (None, false);
             let preview = &mut self.preview;
-            let matte = had.then_some(&self.matte);
+            let matte = had.and_then(|index| self.matte.get(index));
+            let had = matte.is_some();
             note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
             let result = self.camera.send_with(|loan| {
                 let id = loan.id();
@@ -1390,6 +1402,11 @@ mod tests {
         Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT).unwrap()
     }
 
+    /// The output's copy: one matte of each size.
+    fn mattes() -> [Matte; 2] {
+        super::super::matte::mattes().unwrap()
+    }
+
     fn context(size: FrameSize) -> Context {
         let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
         Context {
@@ -1414,7 +1431,7 @@ mod tests {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
-        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, matte());
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, mattes());
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
         assert!(!output.force_neutral && !output.neutral_after_start);
@@ -1442,7 +1459,7 @@ mod tests {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
-        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, matte());
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, mattes());
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
         output.held = Some(Held { epoch: 0, ..held() });
@@ -1486,7 +1503,7 @@ mod tests {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let cover = |_| -> Result<NoDraw, StageError> { Ok(NoDraw) };
-        let mut output = Output::new(FakeCamera::new(size).unwrap(), cover, None, matte());
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), cover, None, mattes());
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
         let pair = Pair {
@@ -1635,7 +1652,7 @@ mod tests {
         let make = move |_| Ok(cover());
         // The ring lets a test read each sent frame's policy and fallback.
         let camera = FakeCamera::new(context.size).unwrap().with_ring(64);
-        let mut output = Output::new(camera, make, preview, matte());
+        let mut output = Output::new(camera, make, preview, mattes());
         output.start(context);
         output.send_neutral(context, NeutralCause::StartUp);
         output
@@ -2122,7 +2139,7 @@ mod tests {
     ) -> Output<FakeCamera, NoDraw, impl FnMut(RenderSettings) -> Result<NoDraw, StageError>> {
         let make = |_| Err(BUILD_FAILED);
         let camera = FakeCamera::new(context.size).unwrap().with_ring(64);
-        let mut output = Output::new(camera, make, None, matte());
+        let mut output = Output::new(camera, make, None, mattes());
         output.start(context);
         output.send_neutral(context, NeutralCause::StartUp);
         output
@@ -2302,7 +2319,7 @@ mod tests {
     fn the_start_up_neutral_not_delivered_makes_the_next_new_feed() {
         let context = context(FrameSize::new(64, 48).unwrap());
         let camera = FakeCamera::new(context.size).unwrap();
-        let mut output = Output::new(camera, |_| Ok(NoDraw), None, matte());
+        let mut output = Output::new(camera, |_| Ok(NoDraw), None, mattes());
         output.camera.set_room(false);
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
@@ -2361,7 +2378,7 @@ mod tests {
     fn both_owed_flags_name_after_send_error() {
         let context = context(FrameSize::new(64, 48).unwrap());
         let camera = FakeCamera::new(context.size).unwrap();
-        let mut output = Output::new(camera, |_| Ok(NoDraw), None, matte());
+        let mut output = Output::new(camera, |_| Ok(NoDraw), None, mattes());
         output.camera.set_room(false);
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
@@ -2822,13 +2839,13 @@ mod tests {
         let first = rig.pair(0, PolicyOutput::Covered);
         rig.put(stamp_of(&first), 200);
         output.send_pair(&rig.context, &first);
-        assert!(output.matte.stamp().is_some(), "premise: a copy");
+        assert!(output.matte[0].stamp().is_some(), "premise: a copy");
         assert!(rig.status().matte_available);
         rig.set(BackgroundEffect::None);
         let second = rig.pair(33, PolicyOutput::Covered);
         output.send_pair(&rig.context, &second);
-        assert_eq!(output.matte.stamp(), None);
-        assert!(output.matte.alpha().iter().all(|&a| a == 0));
+        assert_eq!(output.matte[0].stamp(), None);
+        assert!(output.matte[0].alpha().iter().all(|&a| a == 0));
         assert!(!rig.status().matte_available);
     }
 
@@ -2843,7 +2860,7 @@ mod tests {
             let first = rig.pair(0, PolicyOutput::Covered);
             rig.put(stamp_of(&first), 200);
             output.send_pair(&rig.context, &first);
-            assert!(output.matte.stamp().is_some(), "premise: a copy");
+            assert!(output.matte[0].stamp().is_some(), "premise: a copy");
             if errors_only {
                 let error = Pair {
                     frame: Err(StageError::capture(CaptureErrorKind::NotFound)),
@@ -2857,8 +2874,8 @@ mod tests {
                 output.send_pair(&rig.context, &next);
                 assert_eq!(rig.last_offered(), None);
             }
-            assert_eq!(output.matte.stamp(), None, "{errors_only}");
-            assert!(output.matte.alpha().iter().all(|&a| a == 0));
+            assert_eq!(output.matte[0].stamp(), None, "{errors_only}");
+            assert!(output.matte[0].alpha().iter().all(|&a| a == 0));
         }
     }
 

@@ -36,9 +36,12 @@ landmark_name=fixture_landmarks.onnx
 landmark_place=models/face_landmarks_detector
 segmenter_name=fixture_segmenter.onnx
 segmenter_place=models/selfie_segmenter_landscape
+multiclass_name=multiclass.onnx
+multiclass_place=models/selfie_multiclass
 licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md
     models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md
+    models/selfie_multiclass/LICENSE models/selfie_multiclass/MODEL_CARD.md
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt
@@ -107,6 +110,8 @@ printf 'not a landmark model: a fixture for check-bundle-test.sh\n' >"$bin/$land
 landmark_hash=$(shasum -a 256 "$bin/$landmark_name" | cut -d' ' -f1)
 printf 'not a segmentation model: a fixture for check-bundle-test.sh\n' >"$bin/$segmenter_name"
 segmenter_hash=$(shasum -a 256 "$bin/$segmenter_name" | cut -d' ' -f1)
+printf 'not a multiclass segmentation model: a fixture for check-bundle-test.sh\n' >"$bin/$multiclass_name"
+multiclass_hash=$(shasum -a 256 "$bin/$multiclass_name" | cut -d' ' -f1)
 
 # The commented entry ahead of the real ones must not be read. The landmark
 # entry comes first, as in the real manifest.
@@ -125,6 +130,11 @@ name    = \"selfie_segmenter_landscape\"
 license = \"Apache-2.0\"
 file    = \"$segmenter_name\"
 sha256  = \"$segmenter_hash\""
+multiclass_entry="[[model]]
+name    = \"selfie_multiclass\"
+license = \"Apache-2.0\"
+file    = \"$multiclass_name\"
+sha256  = \"$multiclass_hash\""
 manifest=$tmp/MANIFEST.toml
 cat >"$manifest" <<EOF
 # [[model]]
@@ -134,6 +144,8 @@ cat >"$manifest" <<EOF
 
 $landmark_entry
 
+$multiclass_entry
+
 $segmenter_entry
 
 $yunet_entry
@@ -142,12 +154,14 @@ EOF
 # CFBundleShortVersionString, 0.0.1.
 workspace=$tmp/Cargo.toml
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2024"\n' >"$workspace"
-# Two copies of the manifest, one without the landmark entry and one
-# without the segmenter's.
+# Three copies of the manifest, each without one entry: the landmark's,
+# the segmenter's or the multiclass segmenter's.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
-printf '%s\n\n%s\n' "$segmenter_entry" "$yunet_entry" >"$no_landmark_manifest"
+printf '%s\n\n%s\n\n%s\n' "$multiclass_entry" "$segmenter_entry" "$yunet_entry" >"$no_landmark_manifest"
 no_segmenter_manifest=$tmp/no-segmenter-MANIFEST.toml
-printf '%s\n\n%s\n' "$landmark_entry" "$yunet_entry" >"$no_segmenter_manifest"
+printf '%s\n\n%s\n\n%s\n' "$landmark_entry" "$multiclass_entry" "$yunet_entry" >"$no_segmenter_manifest"
+no_multiclass_manifest=$tmp/no-multiclass-MANIFEST.toml
+printf '%s\n\n%s\n\n%s\n' "$landmark_entry" "$segmenter_entry" "$yunet_entry" >"$no_multiclass_manifest"
 
 # write_plist <file> <identifier> <executable> <build number>
 write_plist() {
@@ -192,13 +206,15 @@ echo 'fixture notices' >"$runtime_dir/ThirdPartyNotices.txt"
 good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
     "$good/Contents/Resources/models/yunet" "$good/Contents/Resources/$landmark_place" \
-    "$good/Contents/Resources/$segmenter_place" "$good/Contents/Library/SystemExtensions"
+    "$good/Contents/Resources/$segmenter_place" "$good/Contents/Resources/$multiclass_place" \
+    "$good/Contents/Library/SystemExtensions"
 cp "$host_plist" "$good/Contents/Info.plist"
 cp "$bin/main" "$good/Contents/MacOS/Garim"
 cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
 cp "$bin/$landmark_name" "$good/Contents/Resources/$landmark_place/$landmark_name"
 cp "$bin/$segmenter_name" "$good/Contents/Resources/$segmenter_place/$segmenter_name"
+cp "$bin/$multiclass_name" "$good/Contents/Resources/$multiclass_place/$multiclass_name"
 for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
@@ -396,7 +412,7 @@ status=0
 out=$("$check" "$app" --manifest "$no_landmark_manifest" 2>&1) || status=$?
 verdict a_manifest_without_the_landmark_entry_fails 1 \
     "check-bundle: model-once: the manifest's face_landmarks_detector entry has no usable file and sha256" \
-    '!yunet entry' '!selfie_segmenter_landscape entry' '!models/yunet'
+    '!yunet entry' '!selfie_segmenter_landscape entry' '!selfie_multiclass entry' '!models/yunet'
 
 # An unusable entry of one model does not stop the check of the next one.
 fresh a_manifest_without_the_yunet_entry_still_checks_the_landmark_model
@@ -408,6 +424,7 @@ out=$("$check" "$app" --manifest "$tmp/landmark-only-MANIFEST.toml" 2>&1) || sta
 verdict a_manifest_without_the_yunet_entry_still_checks_the_landmark_model 1 \
     "the manifest's yunet entry has no usable file and sha256" \
     "the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
+    "the manifest's selfie_multiclass entry has no usable file and sha256" \
     "Contents/Resources/$landmark_place/$landmark_name does not have"
 
 # The third model, the person segmentation: each verdict names its own
@@ -431,7 +448,8 @@ status=0
 out=$("$check" "$app" --manifest "$no_segmenter_manifest" 2>&1) || status=$?
 verdict a_manifest_without_the_segmenter_entry_fails 1 \
     "check-bundle: model-once: the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
-    '!yunet entry' '!face_landmarks_detector entry' '!models/yunet' '!face_landmarks_detector/'
+    '!yunet entry' '!face_landmarks_detector entry' '!selfie_multiclass entry' '!models/yunet' \
+    '!face_landmarks_detector/'
 
 fresh a_missing_segmenter_licence_fails
 rm "$app/Contents/Resources/licenses/$segmenter_place/LICENSE"
@@ -439,6 +457,29 @@ run_check
 verdict a_missing_segmenter_licence_fails 1 \
     "check-bundle: licences: Contents/Resources/licenses/$segmenter_place/LICENSE is missing" \
     '!models/yunet' '!face_landmarks_detector/'
+
+# The fourth model, the multiclass person segmentation: each verdict names
+# its own place or entry and never the other models'.
+fresh a_bundle_without_the_multiclass_model_fails
+rm "$app/Contents/Resources/$multiclass_place/$multiclass_name"
+run_check
+verdict a_bundle_without_the_multiclass_model_fails 1 \
+    'check-bundle: model-once: no Contents/Resources/models/selfie_multiclass/multiclass.onnx' \
+    '!models/yunet' '!face_landmarks_detector/' '!selfie_segmenter_landscape/'
+
+fresh a_manifest_without_the_multiclass_entry_fails
+status=0
+out=$("$check" "$app" --manifest "$no_multiclass_manifest" 2>&1) || status=$?
+verdict a_manifest_without_the_multiclass_entry_fails 1 \
+    "check-bundle: model-once: the manifest's selfie_multiclass entry has no usable file and sha256" \
+    '!yunet entry' '!face_landmarks_detector entry' '!selfie_segmenter_landscape entry'
+
+fresh a_missing_multiclass_licence_fails
+rm "$app/Contents/Resources/licenses/$multiclass_place/LICENSE"
+run_check
+verdict a_missing_multiclass_licence_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/selfie_multiclass/LICENSE is missing' \
+    '!models/yunet' '!face_landmarks_detector/' '!selfie_segmenter_landscape/'
 
 fresh a_wrong_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$app/Contents/Info.plist"
@@ -1308,7 +1349,7 @@ run_check
 verdict a_missing_health_mask_apache_text_fails 1 \
     'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE-2.0.txt is missing'
 
-for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     fresh "a_missing_model_card_fails_$model"
     rm "$(licenses_of)/models/$model/MODEL_CARD.md"
     run_check
@@ -1448,7 +1489,7 @@ verdict bundle_host_writes_the_source_line 0
 
 status=0
 out=""
-for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     cmp -s "$repository/models/$model/MODEL_CARD.md" "$with_page/models/$model/MODEL_CARD.md" || status=999
 done
 verdict bundle_host_copies_the_model_cards 0
@@ -1480,7 +1521,7 @@ verdict bundle_host_refuses_a_source_of_two_lines 64 'bundle-host: --source must
 two_onnx_tree=$tmp/two-onnx-tree
 mkdir -p "$two_onnx_tree/platform/macos/scripts"
 cp "$bundle" "$scripts/usage-string.sh" "$two_onnx_tree/platform/macos/scripts/"
-for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     mkdir -p "$two_onnx_tree/models/$model"
     echo "fixture $model" >"$two_onnx_tree/models/$model/$model.onnx"
 done

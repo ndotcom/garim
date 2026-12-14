@@ -74,12 +74,12 @@ use std::time::Duration;
 use garim_capture::FrameReceiver;
 use garim_core::{
     CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
-    FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint,
+    FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint,
     Observation, PolicyConfig, Recovery, Stage, StageError,
 };
 use garim_render::{MaskKind, MaskShape, MaskTestPoints, RenderSettings};
 use garim_vcam::VirtualCamera;
-use garim_vision::{Detection, LandmarkCrop, SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_WIDTH};
+use garim_vision::{Detection, LandmarkCrop, SEGMENT_MAX_INPUT_LEN, SegmenterKind};
 
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
@@ -87,7 +87,7 @@ pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
 pub(crate) use segment::segmenter_file_ok;
-pub use segment::{SegmenterSource, segmenter_factory, segmenter_factory_or_none};
+pub use segment::{SegmenterChoice, SegmenterSource, segmenter_factory, segmenter_factory_or_none};
 pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 
@@ -133,10 +133,13 @@ pub trait Landmarks {
 /// to [`Pipeline::start`] at an input it is handed while it holds none, and
 /// never on another thread.
 pub trait Segment {
-    /// One run on `input` (`garim_vision::SEGMENT_INPUT_LEN` values, as
-    /// `garim_vision::segmenter_input` writes them): writes the
-    /// `garim_vision::SEGMENT_LEN` probabilities that each model pixel is
-    /// the person into `probabilities`.
+    /// One run on `input`: writes the probabilities that each model pixel
+    /// is the person into `probabilities`. Both are boxes of the largest
+    /// kind's length (`garim_vision::SEGMENT_MAX_INPUT_LEN` and
+    /// `garim_vision::SEGMENT_MAX_LEN`); a segmenter reads and writes its
+    /// own kind's leading part ([`Segment::kind`]; `input` as
+    /// `garim_vision::segmenter_input_for` writes it for that kind) and
+    /// nothing past it.
     ///
     /// # Errors
     ///
@@ -147,6 +150,11 @@ pub trait Segment {
     /// closes the stage until the effect is switched off and on.
     /// `probabilities` is not read after an `Err`.
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError>;
+
+    /// Which model this is, and so the size of its input and its matte.
+    fn kind(&self) -> SegmenterKind {
+        SegmenterKind::Landscape
+    }
 }
 
 pub use garim_vision::Readiness;
@@ -340,6 +348,18 @@ pub struct Limits {
 /// macOS DAL plugin for 5 s.
 pub const HOLD_BOUND: Duration = Duration::from_secs(1);
 
+/// The bound, in capture time, of the multiclass model's build, which
+/// prepares it (verifies the file, builds the session and runs it once:
+/// the first run of a CoreML session is far slower than the rest,
+/// ADR-0028). Every other build and every run has [`HOLD_BOUND`]. Rule for
+/// its value: long enough to cover the worst preparation measured, as
+/// Kubernetes sets a startup probe's allowance ("long enough to cover the
+/// worst case startup time"); the margin on top (the worst seen, doubled,
+/// rounded up to a whole second) is Garim's own, and it is never above ten
+/// seconds without the maintainer. Five seconds stands until the design's
+/// measurements fix it.
+pub const PREPARATION_BOUND: Duration = Duration::from_secs(5);
+
 impl Limits {
     /// The age limit, in capture time from a frame's capture, for sending a
     /// pair late and for sending a frame again: [`HOLD_BOUND`], or
@@ -400,7 +420,10 @@ impl Pipeline {
     /// reader wants them; a frame sent again offers nothing.
     ///
     /// The matte thread calls `make_segmenter` only when it is handed an
-    /// input while it holds no segmenter. Inputs are posted only while
+    /// input while it holds no segmenter, or one of another kind than the
+    /// input's. `segmenter_choice` is the run's model, made once per run
+    /// and shared by its loops: the inference thread fills each input for
+    /// the kind it names and alone moves it to the landscape model. Inputs are posted only while
     /// `RenderSettings::background` is not `None`, the background stage is
     /// open and no back-off runs: the first input after a switch-on, after
     /// a `Restart`'s back-off, after a panic and after a reopen. A build
@@ -429,6 +452,7 @@ impl Pipeline {
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
+        segmenter_choice: Arc<SegmenterChoice>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -452,6 +476,7 @@ impl Pipeline {
             make_detector,
             make_landmarker,
             make_segmenter,
+            segmenter_choice,
             gate,
             make_cover,
             settings,
@@ -484,6 +509,7 @@ impl Pipeline {
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
+        segmenter_choice: Arc<SegmenterChoice>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -509,9 +535,9 @@ impl Pipeline {
             [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
         // Every buffer of the background effect, made before any thread
         // starts (also while the effect is off), so none is made per frame.
-        let segment_box = vec![0.0f32; SEGMENT_INPUT_LEN].into_boxed_slice();
+        let segment_box = vec![0.0f32; SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
         let matte_buffers = matte::MatteBuffers::new().ok_or(START_FAILED)?;
-        let output_matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).ok_or(START_FAILED)?;
+        let output_mattes = matte::mattes().ok_or(START_FAILED)?;
         let shared =
             Arc::new(Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?);
         let mut pipeline = Pipeline {
@@ -536,7 +562,7 @@ impl Pipeline {
             let _done = OutputDone(&for_output.shared);
             let raised = platform::raise_loop_thread(LoopThread::Output);
             tracing::debug!(?raised, "output thread raised");
-            output::run(&for_output, make_camera, make_cover, tap, output_matte);
+            output::run(&for_output, make_camera, make_cover, tap, output_mattes);
         })?);
         pipeline.inference = Some(spawn("garim-inference", move || {
             let _done = InferenceDone(&context.shared);
@@ -549,7 +575,7 @@ impl Pipeline {
                 make_landmarker,
                 gate,
                 first,
-                segment_box,
+                (segment_box, segmenter_choice),
             );
         })?);
         pipeline.matte = Some(matte::spawn_matte(link, make_segmenter, matte_buffers)?);
@@ -913,6 +939,7 @@ mod tests {
 
     use garim_core::CoverPlan;
 
+    use std::sync::Arc;
     use std::time::Duration;
 
     use garim_core::{
@@ -920,9 +947,13 @@ mod tests {
         Observation,
     };
     use garim_render::{MaskKind, MaskShape, MaskTestPoints};
+    use garim_vision::SegmenterKind;
     use garim_vision::hooks::{FaceSpec, plausible_face};
 
-    use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, Shared, Slot};
+    use super::{
+        HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, SegmenterChoice,
+        Shared, Slot,
+    };
 
     const READY: Readiness = Readiness {
         ready: true,
@@ -1325,6 +1356,7 @@ mod tests {
             move || Err::<garim_vision::YunetDetector, _>(failed),
             move || Err::<garim_vision::Landmarker, _>(failed),
             move || Err::<garim_vision::Segmenter, _>(failed),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             crate::settings::UserSettings::default().pipeline(false),
@@ -1383,6 +1415,7 @@ mod tests {
             || Ok(NoFaces),
             move || Err::<garim_vision::Landmarker, _>(failed),
             make_segmenter,
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
             MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             settings,
@@ -1422,8 +1455,12 @@ mod tests {
                 garim_core::CaptureTime::from_duration(Duration::ZERO),
             )
             .stamp();
-        let mut input = vec![0.5; garim_vision::SEGMENT_INPUT_LEN].into_boxed_slice();
-        assert!(link.mailbox.section(|desk| desk.post(&mut input, stamp)));
+        let mut input = vec![0.5; garim_vision::SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
+        assert!(link.mailbox.section(|desk| desk.post(
+            &mut input,
+            stamp,
+            SegmenterKind::Landscape
+        )));
         let mut matte =
             garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
                 .unwrap();
@@ -1441,6 +1478,7 @@ mod tests {
             preview: None,
         };
         pipeline.stop();
-        assert!(!link.store.copy_for(stamp, &mut matte));
+        let mut out = super::matte::mattes().unwrap();
+        assert_eq!(link.store.copy_for(stamp, &mut out), None);
     }
 }

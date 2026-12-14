@@ -23,7 +23,7 @@ use std::time::Duration;
 use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
     Clock, Detect, Landmarks, Limits, MaskGate, MaskReady, Pipeline, Preview, PreviewImage,
-    PreviewReader, Readiness, Segment, Settings, Status,
+    PreviewReader, Readiness, Segment, SegmenterChoice, Settings, Status,
 };
 use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
@@ -42,7 +42,7 @@ use garim_render::{
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
-use garim_vision::{Detection, LandmarkCrop};
+use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
 /// Bounds every wait; reaching it fails the test.
 pub const GUARD: Duration = Duration::from_secs(5);
@@ -530,6 +530,17 @@ pub struct Probe {
     /// kind of the render settings it was asked for ([`kind_code`]; 0:
     /// no such build).
     built_kinds: [AtomicU8; 16],
+    /// Per build of the scripted segmenter's factory (the first 16), the
+    /// kind it built ([`segmenter_code`]; 0: no such build).
+    segmenter_kinds: [AtomicU8; 16],
+}
+
+/// A segmenter kind as one byte for [`Probe::segmenter_kinds`]; 0 is none.
+fn segmenter_code(kind: SegmenterKind) -> u8 {
+    match kind {
+        SegmenterKind::Landscape => 1,
+        SegmenterKind::Multiclass => 2,
+    }
 }
 
 /// A mask kind as one byte for [`Probe::built_kinds`] and the stamp of
@@ -630,7 +641,24 @@ impl Probe {
             forgets: AtomicU64::new(0),
             rects: std::array::from_fn(|_| AtomicU64::new(0)),
             built_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
+            segmenter_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
         })
+    }
+
+    /// The kind of each build of the scripted segmenter's factory, in
+    /// order, failed builds included.
+    pub fn segmenter_kinds(&self) -> Vec<SegmenterKind> {
+        let codes = self
+            .segmenter_kinds
+            .iter()
+            .map(|code| code.load(Ordering::SeqCst));
+        codes
+            .map_while(|code| match code {
+                1 => Some(SegmenterKind::Landscape),
+                2 => Some(SegmenterKind::Multiclass),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The mask kind of each build of the scripted cover's factory, in
@@ -1545,6 +1573,15 @@ pub struct Setup {
     pub segment: Script<SegmentStep>,
     /// Build `k` (from 0) of the segmenter.
     pub segmenter_builds: Script<SegmentBuild>,
+    /// Where the run's choice of segmenter starts; landscape by default.
+    pub segmenter_choice: SegmenterKind,
+    /// A run's choice to share with this loop in place of a new one from
+    /// `segmenter_choice`, as one `Source` shares its choice with each
+    /// loop it starts.
+    pub shared_choice: Option<Arc<SegmenterChoice>>,
+    /// The scripted segmenter's step per input's frame number when it is of
+    /// the multiclass kind; `None`: `segment` for both kinds.
+    pub multiclass_segment: Option<Script<SegmentStep>>,
     /// A whole-frame picture of this colour in the artwork: the picture
     /// background's backdrop, told apart from the cover's colour.
     pub whole_frame: Option<[u8; 4]>,
@@ -1567,6 +1604,9 @@ impl Default for Setup {
             verdicts: script(|_| [GateStep::NotReady; 2]),
             segment: script(|_| SegmentStep::Probabilities(1.0)),
             segmenter_builds: script(|_| SegmentBuild::Ok),
+            segmenter_choice: SegmenterKind::Landscape,
+            shared_choice: None,
+            multiclass_segment: None,
             whole_frame: None,
             stamp_kind: false,
             detector_builds: script(|_| None),
@@ -1599,6 +1639,8 @@ pub struct Harness {
     pub landmarker: Arc<Probe>,
     /// The scripted segmenter's own probe; its runs are its calls.
     pub segmenter: Arc<Probe>,
+    /// The run's choice of segmenter, as the loop shares it.
+    pub choice: Arc<SegmenterChoice>,
     /// What the scripted gate was asked.
     pub gate: Arc<GateRecord>,
     /// The preview's reader for `Preview::On`, wanting pictures from before
@@ -1691,20 +1733,31 @@ impl Setup {
         (probe, make)
     }
 
-    /// The scripted segmenter's probe and factory.
+    /// The run's choice: the shared one, or a new one at `segmenter_choice`.
+    fn choice(&self) -> Arc<SegmenterChoice> {
+        self.shared_choice
+            .clone()
+            .unwrap_or_else(|| Arc::new(SegmenterChoice::new(self.segmenter_choice)))
+    }
+
+    /// The scripted segmenter's probe, factory and the run's choice, which
+    /// the factory reads at each build as the product's does.
     fn scripted_segmenter(
         &self,
     ) -> (
         Arc<Probe>,
         impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<>,
+        Arc<SegmenterChoice>,
     ) {
         let probe = Probe::new(self.counter);
+        let choice = self.choice();
         let make = segmenter_factory(
             &probe,
-            Arc::clone(&self.segment),
+            (Arc::clone(&self.segment), self.multiclass_segment.clone()),
             Arc::clone(&self.segmenter_builds),
+            Arc::clone(&choice),
         );
-        (probe, make)
+        (probe, make, choice)
     }
 
     /// Starts with the factory `make` returns in place of the scripted
@@ -1738,7 +1791,8 @@ impl Setup {
             counted.change(|state| state.builds += 1);
             built()
         };
-        let segmenter = (probe, make_segmenter);
+        let choice = self.choice();
+        let segmenter = (probe, make_segmenter, choice);
         self.launch(
             detector,
             make_detector,
@@ -1834,9 +1888,10 @@ impl Setup {
             Arc<Probe>,
             impl FnMut() -> Result<L, StageError> + Send + 'static,
         ),
-        (segmenter, make_segmenter): (
+        (segmenter, make_segmenter, choice): (
             Arc<Probe>,
             impl FnMut() -> Result<S, StageError> + Send + 'static,
+            Arc<SegmenterChoice>,
         ),
         cover: Arc<Probe>,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
@@ -1887,6 +1942,7 @@ impl Setup {
                 make_detector,
                 make_landmarker,
                 make_segmenter,
+                Arc::clone(&choice),
                 gate,
                 make_cover,
                 self.settings,
@@ -1902,6 +1958,7 @@ impl Setup {
                 make_detector,
                 make_landmarker,
                 make_segmenter,
+                Arc::clone(&choice),
                 gate,
                 make_cover,
                 self.settings,
@@ -1927,6 +1984,7 @@ impl Setup {
             cover,
             landmarker,
             segmenter,
+            choice,
             gate: gate_record,
             preview,
             size: self.size,
@@ -2166,6 +2224,8 @@ impl Setup {
             open_fake(&capture, self.capture_size, NonZeroU8::MIN).unwrap();
         let made: Made = Arc::default();
         let slot = Arc::clone(&made);
+        // Before the camera's script moves out of `self`.
+        let choice = self.choice();
         let (size, ring, fails, script) = (self.size, self.ring, self.camera_fails, self.camera);
         let make_camera = move || {
             if let Some(error) = fails {
@@ -2179,8 +2239,9 @@ impl Setup {
         let (clock, read_clock) = scripted_clock(self.clock_panics_at, self.inference_clock_panics);
         let make_segmenter = segmenter_factory(
             &Probe::new(None),
-            Arc::clone(&self.segment),
+            (Arc::clone(&self.segment), self.multiclass_segment.clone()),
             Arc::clone(&self.segmenter_builds),
+            Arc::clone(&choice),
         );
         let pipeline = Pipeline::start(
             receivers.remove(0),
@@ -2189,6 +2250,7 @@ impl Setup {
             make_detector,
             make_landmarker,
             make_segmenter,
+            choice,
             gate,
             make_cover,
             self.settings,
@@ -2375,19 +2437,36 @@ pub const SEGMENT_FATAL: StageError = StageError {
     recovery: Recovery::Fatal,
 };
 
-/// A segmenter that answers its script by the frame number of its input.
+/// A segmenter of one kind that answers its script by the frame number of
+/// its input, reading and writing only its kind's leading part of each box.
 pub struct ScriptedSegmenter {
     script: Script<SegmentStep>,
     probe: Arc<Probe>,
+    kind: SegmenterKind,
 }
 
-/// The frame number the harness's tag pixel carries into the segmenter's
-/// input: `segmenter_input` samples frame pixel (0, 0) at model pixel
-/// (0, 0), red, green, blue, each over 255; the tag `[low, 0xA7, high]` in
-/// BGRA reads as red `high`, green `0xA7`, blue `low`. 0 when untagged
-/// (a zero input among them).
+/// The frame number the harness's tag pixel carries into a landscape
+/// segmenter's input: [`input_frame_number_for`] of that kind.
 pub fn input_frame_number(input: &[f32]) -> u32 {
-    let byte = |i: usize| input.get(i).map_or(0, |v| (v * 255.0).round() as u32);
+    input_frame_number_for(SegmenterKind::Landscape, input)
+}
+
+/// The frame number the harness's tag pixel carries into the input of a
+/// segmenter of `kind`: `segmenter_input_for` samples frame pixel (0, 0) at
+/// model pixel (0, 0), red, green, blue, each over 255 (landscape, `v`) or
+/// as `2 v - 1` (multiclass, decoded as `(v + 1) / 2`); the tag
+/// `[low, 0xA7, high]` in BGRA reads as red `high`, green `0xA7`, blue
+/// `low`. 0 when untagged (a zero input among them).
+pub fn input_frame_number_for(kind: SegmenterKind, input: &[f32]) -> u32 {
+    let unit = |v: f32| match kind {
+        SegmenterKind::Landscape => v,
+        SegmenterKind::Multiclass => (v + 1.0) / 2.0,
+    };
+    let byte = |i: usize| {
+        input
+            .get(i)
+            .map_or(0, |&v| (unit(v) * 255.0).round() as u32)
+    };
     if byte(1) == u32::from(TAG) {
         byte(0) << 8 | byte(2)
     } else {
@@ -2397,8 +2476,10 @@ pub fn input_frame_number(input: &[f32]) -> u32 {
 
 impl Segment for ScriptedSegmenter {
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
-        let n = input_frame_number(input);
+        let n = input_frame_number_for(self.kind, input);
         self.probe.enter(n);
+        let own = probabilities.len().min(self.kind.len());
+        let probabilities = &mut probabilities[..own];
         match (self.script)(n) {
             SegmentStep::Probabilities(p) => probabilities.fill(p),
             SegmentStep::Fail(error) => return Err(error),
@@ -2409,6 +2490,10 @@ impl Segment for ScriptedSegmenter {
             }
         }
         Ok(())
+    }
+
+    fn kind(&self) -> SegmenterKind {
+        self.kind
     }
 }
 
@@ -2450,22 +2535,37 @@ impl<S: Segment> Segment for ProbedSegmenter<S> {
         }
         Ok(())
     }
+
+    fn kind(&self) -> SegmenterKind {
+        self.inner.kind()
+    }
 }
 
 /// The scripted segmenter's factory: counts `builds` and `alive` on
-/// `probe`; build `k` (from 0) does as `builds(k)` says.
+/// `probe`; build `k` (from 0) does as `builds(k)` says. Each build is of
+/// the kind `choice` names then (recorded on the probe), and answers the
+/// first script, or for the multiclass kind the second when given.
 pub fn segmenter_factory(
     probe: &Arc<Probe>,
-    script: Script<SegmentStep>,
+    (script, multiclass): (Script<SegmentStep>, Option<Script<SegmentStep>>),
     builds: Script<SegmentBuild>,
+    choice: Arc<SegmenterChoice>,
 ) -> impl FnMut() -> Result<ScriptedSegmenter, StageError> + Send + use<> {
     let probe = Arc::clone(probe);
     move || {
+        let kind = choice.kind();
         let mut build = 0;
         probe.change(|state| {
             build = state.builds;
             state.builds += 1;
         });
+        if let Some(slot) = probe.segmenter_kinds.get(build as usize) {
+            slot.store(segmenter_code(kind), Ordering::SeqCst);
+        }
+        let script = match (kind, &multiclass) {
+            (SegmenterKind::Multiclass, Some(multiclass)) => multiclass,
+            _ => &script,
+        };
         match builds(u32::try_from(build).unwrap()) {
             SegmentBuild::Ok => {}
             SegmentBuild::Fail(error) => return Err(error),
@@ -2478,8 +2578,9 @@ pub fn segmenter_factory(
         }
         probe.change(|state| state.alive += 1);
         Ok(ScriptedSegmenter {
-            script: Arc::clone(&script),
+            script: Arc::clone(script),
             probe: Arc::clone(&probe),
+            kind,
         })
     }
 }

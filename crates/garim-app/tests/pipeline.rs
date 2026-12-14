@@ -1712,6 +1712,9 @@ fn start_refuses_a_capture_timeout_not_below_the_output_limit() {
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
         || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
         || -> Result<garim_vision::Segmenter, StageError> { Err(SEGMENT_FATAL) },
+        std::sync::Arc::new(garim_app::pipeline::SegmenterChoice::new(
+            garim_vision::SegmenterKind::Landscape,
+        )),
         ScriptedGate::default(),
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
@@ -1741,6 +1744,9 @@ fn start_refuses_limits_whose_refresh_is_zero() {
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
         || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
         || -> Result<garim_vision::Segmenter, StageError> { Err(SEGMENT_FATAL) },
+        std::sync::Arc::new(garim_app::pipeline::SegmenterChoice::new(
+            garim_vision::SegmenterKind::Landscape,
+        )),
         ScriptedGate::default(),
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
