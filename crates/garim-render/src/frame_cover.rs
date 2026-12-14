@@ -18,7 +18,7 @@ use garim_core::{
 mod masks;
 
 use crate::MaskShape;
-use crate::artwork::{self, CoverArtwork, Picture};
+use crate::artwork::{self, Artwork, CoverArtwork, Picture};
 use crate::blur::StrongBlur;
 use crate::composite::{self, Backdrop, Composite, Person};
 use crate::kept::{Kept, KeptFrom};
@@ -319,7 +319,11 @@ impl FrameCover {
     /// `picture` is not compared: a change of
     /// it alone keeps the kept frame and the picture the cover was built
     /// with, so a new picture needs a new cover (the caller builds one) for
-    /// no stand to be made on a frame drawn with another picture.
+    /// no stand to be made on a frame drawn with another picture. Likewise
+    /// an `emoji` of another [`crate::OwnPick`] is a change of settings the
+    /// caller answers by building a new cover that holds that pick's
+    /// picture: this cover keeps drawing the own picture it was built with
+    /// (or, holding none, blurring the region).
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings.colour != self.settings.colour {
             artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);
@@ -683,8 +687,10 @@ impl FrameCover {
     /// the frame; none comes from the detector's regions today) leaves the
     /// region blurred instead, so a region is never left with no cover; that
     /// blur reads `frame` and, drawn in region order, can paint over an
-    /// earlier region's emoji where the two overlap. `Err` only from that
-    /// blur.
+    /// earlier region's emoji where the two overlap. The user's own picture
+    /// is drawn as an emoji is; while the cover holds none
+    /// ([`CoverArtwork::own`] is `None`) the region gets that same blur, so
+    /// the face is never left bare. `Err` only from that blur.
     fn draw_artwork(
         &mut self,
         frame: &Frame<'_>,
@@ -693,12 +699,20 @@ impl FrameCover {
         out: &mut FrameMut<'_>,
     ) -> Result<(), StageError> {
         let picture = match self.settings.style {
-            CoverStyle::Mask => Picture::new(self.artwork.mask.side() as usize, &self.tinted_mask),
-            CoverStyle::Emoji => self.artwork.emoji[self.settings.emoji.index()].picture(),
+            CoverStyle::Mask => Some(Picture::new(
+                self.artwork.mask.side() as usize,
+                &self.tinted_mask,
+            )),
+            CoverStyle::Emoji => match self.settings.emoji.index() {
+                Some(index) => self.artwork.emoji.get(index).map(|e| e.picture()),
+                None => self.artwork.own.as_deref().map(Artwork::picture),
+            },
             CoverStyle::Mosaic => return Ok(()),
         };
-        let at = self.slots.place(region, frame.time());
-        let drew = artwork::draw(out, picture, at);
+        let drew = picture.is_some_and(|picture| {
+            let at = self.slots.place(region, frame.time());
+            artwork::draw(out, picture, at)
+        });
         if !drew && self.settings.style == CoverStyle::Emoji {
             let rect = region.rect();
             let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
@@ -905,6 +919,7 @@ mod tests {
         let artwork = CoverArtwork {
             mask: Arc::clone(&picture),
             emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+            own: None,
             whole_frame: None,
         };
         let size = FrameSize::new(8, 6).unwrap();
@@ -1003,6 +1018,7 @@ mod tests {
         let artwork = CoverArtwork {
             mask: Arc::clone(&picture),
             emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+            own: None,
             whole_frame: None,
         };
         FrameCover::new(dental_size(), mask_hold(), artwork)
@@ -1211,6 +1227,7 @@ mod tests {
         CoverArtwork {
             mask: Arc::clone(&picture),
             emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+            own: None,
             whole_frame: None,
         }
     }

@@ -348,6 +348,7 @@ fn the_chosen_emoji_is_drawn() {
     let artwork = CoverArtwork {
         mask: solid(RED),
         emoji: std::array::from_fn(|i| solid(shade(i as u8))),
+        own: None,
         whole_frame: None,
     };
     let area = rect(16, 8, 32, 32);

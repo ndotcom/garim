@@ -28,7 +28,7 @@ use garim_core::{
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
-    FrameCover, MaskShape, MaskTestPoints, MosaicSize, RenderSettings,
+    FrameCover, MaskShape, MaskTestPoints, MosaicSize, OwnPick, RenderSettings,
 };
 
 thread_local! {
@@ -107,7 +107,32 @@ fn settings(style: CoverStyle) -> RenderSettings {
     }
 }
 
-/// A 16x16 synthetic picture, half opaque, as both mask and emoji.
+/// Every style, and 이모지 with the user's own picture, with the picture
+/// held and not (the region then blurred): the settings, and whether the
+/// cover's artwork holds the own picture.
+fn every_look() -> [(RenderSettings, bool); 5] {
+    let own = RenderSettings {
+        emoji: EmojiChoice::Own(OwnPick::STORED),
+        ..settings(CoverStyle::Emoji)
+    };
+    [
+        (settings(CoverStyle::Mosaic), true),
+        (settings(CoverStyle::Mask), true),
+        (settings(CoverStyle::Emoji), true),
+        (own, true),
+        (own, false),
+    ]
+}
+
+/// `artwork` holding the own picture when `held`, else none.
+fn holding_own(artwork: CoverArtwork, held: bool) -> CoverArtwork {
+    CoverArtwork {
+        own: artwork.own.filter(|_| held),
+        ..artwork
+    }
+}
+
+/// A 16x16 synthetic picture, half opaque, as mask, emoji and own picture.
 fn artwork() -> CoverArtwork {
     let rgba = (0..16 * 16)
         .flat_map(|i| {
@@ -122,6 +147,7 @@ fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        own: Some(Arc::clone(&picture)),
         whole_frame: None,
     }
 }
@@ -189,16 +215,17 @@ fn cover_allocates_nothing_after_construction() {
         .iter()
         .map(|policy| fake_plan(frame.stamp(), *policy, &regions))
         .collect();
-    for style in [CoverStyle::Mosaic, CoverStyle::Mask, CoverStyle::Emoji] {
+    for (look, held) in every_look() {
         // Without a whole-frame picture and with one, so the image cover's
         // copy is counted too.
         for artwork in [artwork(), artwork_with_picture(size)] {
-            let mut cover = FrameCover::new(size, settings(style), artwork).unwrap();
+            let artwork = holding_own(artwork, held);
+            let mut cover = FrameCover::new(size, look, artwork).unwrap();
             for plan in &plans {
                 let counted = allocations_in(|| {
                     run_cover(&mut cover, frame, plan, out.frame_mut()).unwrap();
                 });
-                assert_eq!(counted, 0, "{style:?} {:?}", plan.policy());
+                assert_eq!(counted, 0, "{look:?} own {held} {:?}", plan.policy());
             }
         }
     }
@@ -338,13 +365,19 @@ fn artwork_allocates_nothing_with_every_slot_in_use() {
             )
         })
         .collect();
-    for style in [CoverStyle::Mask, CoverStyle::Emoji] {
-        let mut cover = FrameCover::new(size, settings(style), artwork()).unwrap();
+    let looks = every_look();
+    let placed = looks
+        .iter()
+        .filter(|(look, _)| look.style != CoverStyle::Mosaic);
+    for &(look, held) in placed {
+        let artwork = holding_own(artwork(), held);
+        let mut cover = FrameCover::new(size, look, artwork).unwrap();
         for (frame, plan) in &frames {
             let counted = allocations_in(|| {
                 run_cover(&mut cover, *frame, plan, out.frame_mut()).unwrap();
             });
-            assert_eq!(counted, 0, "{style:?} frame {}", frame.sequence());
+            let sequence = frame.sequence();
+            assert_eq!(counted, 0, "{look:?} own {held} frame {sequence}");
         }
     }
 }

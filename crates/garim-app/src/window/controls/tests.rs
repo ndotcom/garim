@@ -703,7 +703,7 @@ fn an_emoji_tile_shows_its_picture_and_the_badge_when_chosen() {
 fn the_emoji_tiles_show_the_pictures_the_cover_draws() {
     let pictures = EmojiPictures::new();
     for (index, choice) in EMOJI.into_iter().enumerate() {
-        let cover = crate::artwork::emoji_png(choice);
+        let cover = crate::artwork::emoji_png(choice).unwrap();
         assert_eq!(pictures.sources[index], cover, "{choice:?}");
         assert!(
             std::ptr::eq(pictures.sources[index], cover),
