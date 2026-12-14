@@ -1047,7 +1047,7 @@ theme the band is black on the layer's #16171b.
 | 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
 | 만든이 | opens its screen (7.1); a chevron |
 | 버전 | opens its screen (7.1); the version at its right, then the chevron |
-| 오픈소스 라이선스 | text: opens nothing until the licence screen is built (no chevron, no link role, no pointer cursor, no Tab stop); at its right `GPL-3.0-or-later`; under it, as plain muted text, the licence sentence and the copyright line of 7.1 |
+| 오픈소스 라이선스 | a link that opens the licence screen of 7.1 (a chevron, the link role, the pointer cursor, a Tab stop, as the first two rows); at its right `GPL-3.0-or-later`; under it, as plain muted text, the licence sentence and the copyright line of 7.1 |
 
 **The select** (the language group; one design on every system). A field
 that shows the chosen entry with a down chevron at its right; a click, or
@@ -1304,15 +1304,36 @@ A row opens on the first press (a held Enter does not open repeatedly).
 3. **버전.** The 버전 row with the update check of ADR-0026 (below); with
    no update key compiled in, the plain row with the version.
 
-The fourth row's texts, in Settings under 오픈소스 라이선스 until the
-licence screen is built: its value GPL-3.0-or-later (the workspace's own
-licence field), and under it one sentence, the same on every system:
-"가림은 GNU General Public License 버전 3 또는 그 이후 버전으로
-배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의
-라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요." ("Garim is
-released under the GNU General Public License, version 3 or later, and
-comes with no warranty. The parts it includes keep their own licences;
-the licence texts come with Garim.") Both are drafts. Under it one more
+The fourth row's texts, in Settings under 오픈소스 라이선스: its value
+GPL-3.0-or-later (the workspace's own licence field), and under it one
+sentence, the same on every system: "가림은 GNU General Public License
+버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른
+구성 요소는 각자의 라이선스를 따라요." ("Garim is released under the GNU
+General Public License, version 3 or later, and comes with no warranty.
+The parts it includes keep their own licences.")
+
+4. **오픈소스 라이선스** (the screen the fourth row opens). First the
+   notice, two sentences: that Garim is free software under the GNU
+   General Public License, version 3 or later, which anyone may share
+   and change, and that it comes with no warranty; then that the parts
+   below keep their own licences, that Garim's licence text comes with
+   Garim, and the address where the GNU General Public License can be
+   read (shown in full as text; the screen opens nothing). Then the
+   copyright line. Then, under the heading 가림에 들어 있는 것, one
+   entry per bundled part: its name, what it is for in one short
+   sentence, its copyright line as its own licence file states it, and
+   its licence; the Rust libraries are one entry that names the
+   generated bundle of their licences. The entries are a fixed list in
+   the program, in step with `THIRD_PARTY.md` and the models' cards; no
+   file is read at run time to draw the screen, and the screen says
+   nothing about where on the disk a part's licence text lies. Entries
+   for parts only one system ships are shown only on that system. The
+   screen is text only: one Tab stop that scrolls by keys, as the first
+   screen. The GNU General Public License's full text is not shown in
+   the window in this slice (the maintainer is asked whether a second
+   row should open it).
+
+Both are drafts. Under it one more
 muted line of plain text, the same on every system and in both
 languages, not a link: `Copyright © 2026 Netwalk Studio` (the
 maintainer's text; their words of 2026-12-09: "Netwalk Studio 로 하자.
