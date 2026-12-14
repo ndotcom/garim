@@ -1071,6 +1071,7 @@ mod tests {
         roots_other_than_lucides_are_refused();
         elements_commands_and_numbers_outside_the_subset_are_refused();
         small_or_flat_or_empty_arcs_are_lines_or_nothing();
+        commas_separate_numbers_and_nothing_else();
         the_large_arc_flag_takes_the_long_way_round();
     }
 
@@ -1156,6 +1157,32 @@ mod tests {
             [vec![pos2(0.0, 0.0), pos2(900.0, 900.0)]]
         );
         assert!(points("M1 2").is_empty());
+    }
+
+    /// A comma between two numbers reads as a space; one that is not
+    /// between two numbers is refused.
+    fn commas_separate_numbers_and_nothing_else() {
+        let strokes = |d: &str| -> Vec<(Vec<Pos2>, bool, Vec<usize>)> {
+            path(d)
+                .unwrap()
+                .strokes
+                .into_iter()
+                .map(|s| (s.points, s.closed, s.joins))
+                .collect()
+        };
+        for (with_commas, spaced) in [
+            ("M1,2 3,4", "M1 2 3 4"),
+            ("M1 2,3 4", "M1 2 3 4"),
+            ("M1 2 L3 , 4", "M1 2 L3 4"),
+            ("M0 0a1,1 0 0,1 2,0", "M0 0a1 1 0 0 1 2 0"),
+        ] {
+            let read = strokes(with_commas);
+            assert!(!read.is_empty(), "{with_commas}");
+            assert_eq!(read, strokes(spaced), "{with_commas}");
+        }
+        for refused in ["M1 2,L3 4", "M1 2L,3 4"] {
+            assert_eq!(path(refused).err(), Some(ParseError::Number), "{refused}");
+        }
     }
 
     #[test]

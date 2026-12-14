@@ -452,9 +452,12 @@ fn close_button(ui: &Ui, strip: Rect, strings: &Strings, palette: &Palette) -> b
         painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
     }
     let white = palette.palette_static_white.color32();
-    icons::paint(painter, Icon::Close, centre, 18.0, white);
+    icons::paint(painter, Icon::Close, centre, CROSS_BOX, white);
     response.clicked()
 }
+
+/// The box the strip's cross is drawn in: the bar's icon box.
+const CROSS_BOX: f32 = 18.0;
 
 /// The gap between the panel's title and its body.
 const TEXT_GAP: f32 = space::X1;

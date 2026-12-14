@@ -7334,7 +7334,6 @@ fn painted(tree: &Tree, text: &str) -> Vec<(Rect, bool)> {
 #[test]
 fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
     use crate::window::icons::{self, Icon};
-    let width = tokens::size::WINDOW_WIDTH;
     let cases = LINKING
         .into_iter()
         .flat_map(|system| [(system, egui::Theme::Light), (system, egui::Theme::Dark)]);
@@ -7354,10 +7353,14 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
                 panic!("{system:?}: {shown} is not painted once");
             };
             assert!(!cut, "{system:?}: {shown} cut");
-            // The glyph's box lies between the address and the row's end.
-            let glyph =
-                Rect::from_x_y_ranges(address.right()..=width - tokens::space::X4, row.y_range());
-            assert!(glyph.width() >= 18.0, "{system:?}: no room for the glyph");
+            // Between the address and the row's end padding: the gap the
+            // row keeps before the glyph, then the glyph's 18-pt box. The
+            // address's painted rect is its ink, which may reach a fraction
+            // of a point past its advance, hence the half point of slack
+            // the window's other painted-rect checks allow.
+            let room = row.right() - tokens::space::X4 - address.right();
+            let wanted = 18.0 + tokens::space::X1 - 0.5;
+            assert!(room >= wanted, "{system:?}: {room} for the gap and glyph");
             let centre = egui::pos2(row.right() - tokens::space::X4 - 9.0, row.center().y);
             assert!(
                 icons::is_painted(&tree, Icon::ExternalLink, centre, 18.0, colour),
