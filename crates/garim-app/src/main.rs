@@ -156,7 +156,7 @@ fn open_window(
         garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
     );
     // Decodes the compiled-in keys and nothing else: no client, no
-    // connection; About draws the row when the keys decode (ADR-0026). The
+    // connection; 버전 draws the row when the keys decode (ADR-0026). The
     // system's answer on the automatic check is passed in as a value.
     let updates = garim_app::updater::UpdateHandle::new(garim_app::platform::auto_update(
         garim_app::platform::SYSTEM,

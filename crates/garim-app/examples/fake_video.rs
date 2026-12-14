@@ -24,7 +24,7 @@
 //! loop runs behind a setup screen, so the picture stands still. A click
 //! there changes no state: the fakes count a request and stay as they
 //! are; "Open System Settings" opens the real pane; "Quit Garim" quits
-//! the example. `--update <look>` draws About's update check row, which
+//! the example. `--update <look>` draws 버전's update check row, which
 //! the product shows only once a key is compiled in, over a seam that
 //! answers without a network (`UpdateSeam::answering`): `idle`, `checking`
 //! (shown at once), and `uptodate`, `newer` (0.2.0, released 2026-12-31)
@@ -42,14 +42,17 @@
 //! is stored for the run and shown as chosen, but the demo's synthetic
 //! preview does not draw it.
 //!
-//! `--screen main | settings | picker | about | help` opens the window on
-//! that screen, entered as the user's own way there enters it: the picker
-//! as from the main screen's link (its Back returns there), About as from
-//! Settings (its Back returns to Settings), and `language` as Settings
+//! `--screen main | settings | picker | story | maker | version | help`
+//! opens the window on that screen, entered as the user's own way there
+//! enters it: the picker as from the main screen's link (its Back returns
+//! there), `story`, `maker` and `version` (가림을 만든 이유, 만든이, 버전)
+//! as from Settings (their Back returns to Settings), and `language` as Settings
 //! scrolled to the language group with its select's list open, for pictures of
 //! the list (`--language` and `--theme` choose which), and `language-row` as
 //! Settings scrolled so that the language group's heading and field show,
-//! with the list closed and nothing focused; `camera` as Settings with the
+//! with the list closed and nothing focused; `settings-end` as Settings
+//! scrolled to its end (the information rows, the licence note and the
+//! copyright line), nothing focused; `camera` as Settings with the
 //! camera group's list open, and `camera-row` with the group's heading and
 //! field shown, its list closed and nothing focused (both are refused
 //! without `--cameras`, under which no group shows). `--cameras long |
@@ -101,7 +104,7 @@
 //! variable, so the ONNX Runtime switches of `main` do not matter here: no
 //! runtime is loaded. Where the system reports no theme and none is
 //! forced, the window is light. It is the real window, so on macOS and
-//! Windows a click on an address in About hands it to the system's browser
+//! Windows a click on an address in 만든이 hands it to the system's browser
 //! or mail client.
 
 #![expect(
@@ -147,7 +150,7 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
-    [--screen main | settings | picker | about | help | language | language-row | camera | camera-row] \
+    [--screen main | settings | settings-end | picker | story | maker | version | help | language | language-row | camera | camera-row] \
     [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
     [--cameras long | absent]";
 
@@ -567,10 +570,13 @@ fn start_named(name: &str) -> Option<StartScreen> {
         "main" => StartScreen::Main,
         "settings" => StartScreen::Settings,
         "picker" => StartScreen::Picker,
-        "about" => StartScreen::About,
+        "story" => StartScreen::Story,
+        "maker" => StartScreen::Maker,
+        "version" => StartScreen::Version,
         "help" => StartScreen::Help,
         "language" => StartScreen::LanguageList,
         "language-row" => StartScreen::LanguageRow,
+        "settings-end" => StartScreen::SettingsEnd,
         "camera" => StartScreen::CameraList,
         "camera-row" => StartScreen::CameraRow,
         _ => return None,
@@ -991,13 +997,14 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 33] = [
+        let refused: [&[&str]; 34] = [
             &["--screen", "camera"],
             &["--screen", "camera-row", "--language", "ko"],
             &["--screen", "nope"],
             &["--screen"],
             &["--screen", "settings", "--screen", "help"],
             &["--screen=about"],
+            &["--screen", "about"],
             &["--theme", "blue"],
             &["--theme"],
             &["--theme", "dark", "--theme", "light"],
@@ -1119,10 +1126,13 @@ mod tests {
         let names = [
             ("main", StartScreen::Main),
             ("settings", StartScreen::Settings),
-            ("about", StartScreen::About),
+            ("story", StartScreen::Story),
+            ("maker", StartScreen::Maker),
+            ("version", StartScreen::Version),
             ("help", StartScreen::Help),
             ("language", StartScreen::LanguageList),
             ("language-row", StartScreen::LanguageRow),
+            ("settings-end", StartScreen::SettingsEnd),
         ];
         for (name, start) in names {
             let options = parsed(&["emoji", "--screen", name]).unwrap();
@@ -1152,7 +1162,7 @@ mod tests {
         let setup = parsed(&["--setup", "install", "--screen", "main"]).unwrap();
         assert_eq!(setup.setup, Some(Screen::Install));
         assert_eq!(setup.start, StartScreen::Main);
-        for start in ["settings", "about", "help"] {
+        for start in ["settings", "story", "maker", "version", "help"] {
             let arguments = ["--setup", "install", "--screen", start];
             assert_eq!(parsed(&arguments), None, "{start}");
         }

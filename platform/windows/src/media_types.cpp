@@ -23,10 +23,11 @@
 //   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301
 //   USA
 //
-// That is LGPL-2.1-or-later; the full licence text is the COPYING file of
-// that repository at that commit (also at
-// https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Listed in
-// THIRD_PARTY.md.
+// That is LGPL-2.1-or-later; the licence text, that repository's COPYING
+// file at that commit, is platform/windows/LICENSES/LGPL-2.1-or-later.txt.
+// Listed in THIRD_PARTY.md.
+//
+// Adapted for Garim on 2026-11-30.
 
 #include "media_types.h"
 
@@ -177,9 +178,10 @@ bool partial_type_admits(const AM_MEDIA_TYPE &partial, Format format) noexcept {
 
 // Adapted from libdshowcapture's OutputPin::GetStreamCaps, Copyright (C) 2023
 // Lain Bailey, LGPL-2.1-or-later: see the notice at the top of this file.
-// Changed: MaxFrameInterval is 1 fps rather than
-// the entry's own interval, so a consumer may ask for a lower rate, and the
-// bit rates follow from it.
+// A change to this function adds a dated line under "Adapted for Garim on".
+// Changed when adapted: MaxFrameInterval is 1 fps rather than the entry's own
+// interval, so a consumer may ask for a lower rate, and the bit rates follow
+// from it.
 void fill_stream_caps(Format format, VIDEO_STREAM_CONFIG_CAPS &caps) noexcept {
   const FormatInfo &entry = info(format);
   caps = {};

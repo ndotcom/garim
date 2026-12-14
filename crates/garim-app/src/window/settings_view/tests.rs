@@ -1102,7 +1102,7 @@ fn choosing_off_writes_the_setting() {
     }
 }
 
-/// The group stands after 언어 and its note, before 가림 정보.
+/// The group stands after 언어 and its note, before 가림을 만든 이유.
 #[test]
 fn the_auto_update_group_sits_after_the_language_group() {
     for locale in [Locale::En, Locale::Ko] {
@@ -1116,10 +1116,13 @@ fn the_auto_update_group_sits_after_the_language_group() {
         let note = bounds(showing(&tree, &note).expect("the language note"));
         let language = bounds(language_combo(&tree).1);
         let group = rect_of(&tree, &screen.label("settings-auto-update"));
-        let about = rect_of(&tree, &screen.label("settings-about"));
+        let story = rect_of(&tree, &screen.label(STORY_ID));
         assert!(language.bottom() <= group.top(), "{locale:?}");
         assert!(note.bottom() <= group.top(), "{locale:?}: under the note");
-        assert!(group.bottom() <= about.top(), "{locale:?}: above 가림 정보");
+        assert!(
+            group.bottom() <= story.top(),
+            "{locale:?}: above the info rows"
+        );
     }
 }
 
@@ -1698,16 +1701,17 @@ fn block_start(tree: &Tree, strings: &Strings, block: &Block) -> f32 {
     }
 }
 
-/// One band after each group, the last before 가림 정보: each 8 high, the
-/// list's full width from edge to edge (가림 정보's row spans it), starting
-/// where its group ends; the next header's text 16 under its bottom edge
-/// (the header's own padding), or 가림 정보's row right under it.
+/// One band after each group, the last before the information rows: each
+/// 8 high, the list's full width from edge to edge (가림을 만든 이유's row
+/// spans it), starting where its group ends; the next header's text 16
+/// under its bottom edge (the header's own padding), or 가림을 만든
+/// 이유's row right under it.
 fn assert_dividers(tree: &Tree, strings: &Strings, optional: Optional, theme: egui::Theme) {
     let context = format!("{optional:?} {theme:?}");
     let lines = dividers(tree, theme);
     let blocks = blocks(optional);
     assert_eq!(lines.len(), blocks.len(), "{context}: {lines:?}");
-    let about = rect_of(tree, &strings.label(ABOUT_ID));
+    let about = rect_of(tree, &strings.label(STORY_ID));
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     for (index, (line, block)) in lines.iter().zip(&blocks).enumerate() {
         let context = format!("{context}, band {index}: {line:?}");
@@ -1734,22 +1738,336 @@ fn in_theme(theme: egui::Theme) -> egui::Context {
     ctx
 }
 
-/// 가림 정보's chevron is Lucide's, in an 18-pt box 16 in from the row's
-/// end, in `fg-neutral`, opaque in both themes.
+/// The three opening rows' names, in the list's order.
+const OPENING_ROWS: [&str; 3] = [STORY_ID, info_view::AUTHOR_ID, info_view::VERSION_ID];
+
+/// Each opening row's chevron is Lucide's, in an 18-pt box 16 in from the
+/// row's end, in `fg-neutral`, opaque in both themes; the licence row has
+/// none.
 #[test]
-fn the_about_rows_chevron_is_lucides_in_fg_neutral_in_both_themes() {
+fn the_info_rows_chevrons_are_lucides_in_fg_neutral_in_both_themes() {
     use crate::window::icons::{self, Icon};
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         let colour = tokens::palette(theme).fg_neutral.color32();
         assert_eq!(colour.a(), 255, "{theme:?}");
         let (tree, strings) = whole_settings(&in_theme(theme), Locale::En, EVERYTHING, Vec::new());
-        let about = rect_of(&tree, &strings.label(ABOUT_ID));
-        let centre = pos2(about.right() - space::X4 - 9.0, about.center().y);
-        assert!(
-            icons::is_painted(&tree, Icon::ChevronRight, centre, 18.0, colour),
-            "{theme:?}"
-        );
+        let chevron = |id: &str| {
+            let row = rect_of(&tree, &strings.label(id));
+            let centre = pos2(row.right() - space::X4 - 9.0, row.center().y);
+            icons::is_painted(&tree, Icon::ChevronRight, centre, 18.0, colour)
+        };
+        for id in OPENING_ROWS {
+            assert!(chevron(id), "{theme:?} {id}");
+        }
+        assert!(!chevron(info_view::LICENCES_ID), "{theme:?}");
     }
+}
+
+/// The four information rows' rects, top to bottom: the three that open a
+/// screen, then the licence row.
+fn info_rects(tree: &Tree, strings: &Strings) -> [Rect; 4] {
+    let ids = [OPENING_ROWS[0], OPENING_ROWS[1], OPENING_ROWS[2]];
+    let [a, b, c] = ids.map(|id| rect_of(tree, &strings.label(id)));
+    [
+        a,
+        b,
+        c,
+        rect_of(tree, &strings.label(info_view::LICENCES_ID)),
+    ]
+}
+
+/// The list ends with 가림을 만든 이유, 만든이, 버전 and 오픈소스 라이선스,
+/// each the list's width and a plain row's height, one right under
+/// another, after 자동 업데이트.
+#[test]
+fn the_list_ends_with_four_info_rows_in_order() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (tree, strings) = whole_settings(&themed(), locale, EVERYTHING, Vec::new());
+        let rows = info_rects(&tree, &strings);
+        let group = group_rect(&tree, &strings, AUTO_UPDATE_ID);
+        assert!(group.bottom() <= rows[0].top(), "{locale:?}");
+        for pair in rows.windows(2) {
+            assert!(
+                (pair[1].top() - pair[0].bottom()).abs() < 0.01,
+                "{locale:?}"
+            );
+        }
+        for row in rows {
+            assert!((row.height() - size::ROW_MIN).abs() < 0.01, "{locale:?}");
+            assert!((row.width() - rows[0].width()).abs() < 0.01, "{locale:?}");
+        }
+    }
+}
+
+/// The three opening rows are links, one Tab stop each, in order; the
+/// licence row is a label with its value, no Tab stop, no focus action and
+/// no pointer cursor over it.
+#[test]
+fn three_info_rows_are_links_with_chevrons_and_the_fourth_is_text() {
+    let (tree, strings) = whole_settings(&themed(), Locale::En, EVERYTHING, Vec::new());
+    for id in OPENING_ROWS {
+        let node = tree.named(&strings.label(id)).expect("a row");
+        assert_eq!(node.role(), Role::Link, "{id}");
+    }
+    let licence = tree
+        .named(&strings.label(info_view::LICENCES_ID))
+        .expect("the licence row");
+    assert_eq!(licence.role(), Role::Label);
+    assert_eq!(licence.value(), Some(info_view::LICENCE));
+    let focusable = licence.supports_action(egui::accesskit::Action::Focus);
+    assert!(!focusable, "the licence row takes the focus");
+    let (_, order) = tab_order(UserSettings::default(), 9);
+    let names: Vec<Option<String>> = OPENING_ROWS
+        .iter()
+        .map(|id| Some(strings.label(id)))
+        .collect();
+    assert_eq!(order[4..7], names[..], "{order:?}");
+    let licence_name = Some(strings.label(info_view::LICENCES_ID));
+    assert!(!order.contains(&licence_name), "{order:?}");
+    // Over the licence row the pointer keeps the default cursor.
+    let ctx = themed();
+    let at = bounds(licence).center();
+    let mut cursor = egui::CursorIcon::Default;
+    let mut draw = |ui: &mut Ui| {
+        whole_settings_into(ui, Locale::En);
+        cursor = ui.ctx().output(|output| output.cursor_icon);
+    };
+    frame_high(
+        &ctx,
+        (2000.0, true),
+        vec![egui::Event::PointerMoved(at)],
+        &mut draw,
+    );
+    frame_high(&ctx, (2000.0, true), Vec::new(), &mut draw);
+    assert_eq!(cursor, egui::CursorIcon::Default);
+}
+
+/// [`whole_settings`]' list with [`EVERYTHING`] shown, drawn into `ui`.
+fn whole_settings_into(ui: &mut Ui, locale: Locale) {
+    let strings = Strings::for_system(locale, System::Macos);
+    let list = listed(&[("a", "Desk"), ("b", "Room")]);
+    let items = camera_items(&strings, Some(&list), &CameraChoice::Automatic);
+    let user = covering();
+    let section = Some(CameraSection {
+        items: &items,
+        note: true,
+    });
+    let parts = (&user, section, true, Covering::On);
+    settings_view(ui, &strings, parts, &english_start(), None, true);
+}
+
+/// 버전 shows this build's version at its end, left of its chevron, and
+/// carries it as its description.
+#[test]
+fn the_version_row_shows_the_version_before_its_chevron() {
+    let (tree, strings) = whole_settings(&themed(), Locale::En, EVERYTHING, Vec::new());
+    let name = strings.label(info_view::VERSION_ID);
+    let row = rect_of(&tree, &name);
+    let version = env!("CARGO_PKG_VERSION");
+    let node = tree.named(&name).expect("the row");
+    assert_eq!(node.description(), Some(version));
+    let [shown] = crate::window::test_support::painted_texts(&tree, version)[..] else {
+        panic!("the version is not painted once");
+    };
+    let at = shown.galley.rect.translate(shown.pos.to_vec2());
+    let chevron_left = row.right() - space::X4 - 18.0;
+    assert!(at.right() <= chevron_left, "{at:?} over the chevron");
+    assert!(row.contains_rect(at), "{at:?} outside {row:?}");
+}
+
+/// The licence row shows the licence's identifier at its end; the licence
+/// note and the copyright line follow it as muted labels, a row's padding
+/// apart, the copyright last of all.
+#[test]
+fn the_licence_row_shows_the_identifier_and_the_note_and_copyright_follow_it() {
+    for locale in [Locale::En, Locale::Ko] {
+        let ctx = themed();
+        let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
+        let row = info_rects(&tree, &strings)[3];
+        let [shown] = crate::window::test_support::painted_texts(&tree, info_view::LICENCE)[..]
+        else {
+            panic!("{locale:?}: the identifier is not painted once");
+        };
+        let at = shown.galley.rect.translate(shown.pos.to_vec2());
+        assert!(row.contains_rect(at), "{locale:?}: {at:?} outside {row:?}");
+        assert!(at.center().x > row.center().x, "{locale:?}: not at the end");
+        let note = note_label(&tree, &strings, info_view::LICENCES_NOTE_ID);
+        let copyright = note_label(&tree, &strings, info_view::COPYRIGHT_ID);
+        let rows = info_view::ROW.sum().y;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        assert!(near(note.top() - row.bottom(), rows / 2.0), "{locale:?}");
+        assert!(near(copyright.top() - note.bottom(), rows), "{locale:?}");
+        let lowest = tree
+            .nodes
+            .iter()
+            .map(|node| bounds(node).bottom())
+            .filter(|bottom| *bottom < 1999.0)
+            .fold(f32::MIN, f32::max);
+        assert!(copyright.bottom() >= lowest - 0.5, "{locale:?}: not last");
+        let muted = tokens::palette(ctx.theme()).fg_neutral_muted.color32();
+        for id in [info_view::LICENCES_NOTE_ID, info_view::COPYRIGHT_ID] {
+            let text = strings.label(id);
+            let painted = crate::window::test_support::painted_texts(&tree, &text);
+            assert_eq!(painted.len(), 1, "{locale:?} {id}");
+            for shape in painted {
+                let colours = shape.galley.job.sections.iter().map(|s| s.format.color);
+                assert!(colours.into_iter().all(|c| c == muted), "{locale:?} {id}");
+            }
+        }
+    }
+}
+
+/// The bounds of the one label node whose value is the message `id`.
+fn note_label(tree: &Tree, strings: &Strings, id: &str) -> Rect {
+    let text = strings.label(id);
+    let found: Vec<&egui::accesskit::Node> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label && node.value() == Some(text.as_str()))
+        .collect();
+    assert_eq!(found.len(), 1, "{id}");
+    bounds(found[0])
+}
+
+/// One band stands before the four rows and none between or after them:
+/// the last band ends where the first row begins.
+#[test]
+fn one_band_stands_before_the_info_rows_and_none_between_them() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (tree, strings) = whole_settings(&in_theme(theme), Locale::En, EVERYTHING, Vec::new());
+        let rows = info_rects(&tree, &strings);
+        let lines = dividers(&tree, theme);
+        let before: Vec<&Rect> = lines
+            .iter()
+            .filter(|line| line.bottom() <= rows[0].top() + 0.01)
+            .collect();
+        assert_eq!(
+            before.len(),
+            lines.len(),
+            "{theme:?}: a band below the first row"
+        );
+        let last = lines.last().expect("a band");
+        assert!((last.bottom() - rows[0].top()).abs() < 0.01, "{theme:?}");
+    }
+}
+
+/// A click on each opening row reports it as opened by the pointer; Enter
+/// on it, and an accessibility click, report it as opened without; the
+/// licence row reports nothing.
+#[test]
+fn a_press_on_each_info_row_reports_it() {
+    let rows = [InfoRow::Story, InfoRow::Maker, InfoRow::Version];
+    for (index, row) in rows.into_iter().enumerate() {
+        let mut screen = Screen::new(Locale::En, UserSettings::default());
+        let tree = screen.pass(Vec::new());
+        let name = screen.label(OPENING_ROWS[index]);
+        let at = rect_of(&tree, &name).center();
+        let (outs, _) = screen.click(at);
+        let opened: Vec<_> = outs.iter().filter_map(|out| out.opened).collect();
+        assert_eq!(opened, [(row, true)], "{row:?} by click");
+        tab_to_name(&mut screen, &name);
+        screen.pass(key(Key::Enter));
+        assert_eq!(screen.out.opened, Some((row, false)), "{row:?} by Enter");
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: info_row(row).accesskit_id(),
+            data: None,
+        };
+        screen.pass(vec![egui::Event::AccessKitActionRequest(request)]);
+        assert_eq!(screen.out.opened, Some((row, false)), "{row:?} by request");
+    }
+    let mut screen = Screen::new(Locale::En, UserSettings::default());
+    let tree = screen.pass(Vec::new());
+    let at = rect_of(&tree, &screen.label(info_view::LICENCES_ID)).center();
+    let (outs, _) = screen.click(at);
+    assert!(outs.iter().all(|out| out.opened.is_none()), "{outs:?}");
+}
+
+/// A secondary and a middle click on each information row report nothing.
+#[test]
+fn a_secondary_or_middle_click_on_an_info_row_reports_nothing() {
+    for id in OPENING_ROWS.into_iter().chain([info_view::LICENCES_ID]) {
+        for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let mut screen = Screen::new(Locale::En, UserSettings::default());
+            let tree = screen.pass(Vec::new());
+            let at = rect_of(&tree, &screen.label(id)).center();
+            let event = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut outs = Vec::new();
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![event(true)],
+                vec![event(false)],
+            ] {
+                screen.pass(events);
+                outs.push(screen.out.opened);
+            }
+            assert_eq!(outs, [None, None, None], "{id} {button:?}");
+        }
+    }
+}
+
+/// In the pseudo locale, at the window's one width (its narrowest), each
+/// of the four information rows keeps every text painted on it inside it:
+/// nothing runs past the row's end or onto the next row.
+#[test]
+fn the_info_rows_fit_in_the_pseudo_locale_at_the_narrowest_width() {
+    let (tree, strings) = whole_settings(&themed(), Locale::Pseudo, EVERYTHING, Vec::new());
+    let rows = info_rects(&tree, &strings);
+    for row in rows {
+        assert!(row.right() <= size::WINDOW_WIDTH + 0.5, "{row:?}");
+        let mut texts = 0;
+        each_shape(&tree, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                let at = text.galley.rect.translate(text.pos.to_vec2());
+                if at.intersects(row.shrink(1.0)) {
+                    texts += 1;
+                    assert!(row.expand(0.5).contains_rect(at), "{at:?} out of {row:?}");
+                }
+            }
+        });
+        assert!(texts > 0, "{row:?}: nothing painted");
+    }
+}
+
+/// Tabs until the node named `name` has the focus; panics after 12.
+fn tab_to_name(screen: &mut Screen, name: &str) {
+    for _ in 0..12 {
+        if screen.tab().as_deref() == Some(name) {
+            return;
+        }
+    }
+    panic!("Tab never reached {name}");
+}
+
+/// A held Enter on a focused row opens it once: its repeats report
+/// nothing.
+#[test]
+fn a_held_enter_on_an_info_row_opens_once() {
+    let mut screen = Screen::new(Locale::En, UserSettings::default());
+    screen.pass(Vec::new());
+    let name = screen.label(info_view::VERSION_ID);
+    tab_to_name(&mut screen, &name);
+    let enter = |repeat| {
+        vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    let mut opened = Vec::new();
+    for repeat in [false, true, true, true] {
+        screen.pass(enter(repeat));
+        opened.extend(screen.out.opened);
+    }
+    assert_eq!(opened, [(InfoRow::Version, false)]);
 }
 
 #[test]
@@ -1759,12 +2077,12 @@ fn a_divider_stands_between_groups_and_never_first_or_last() {
             let (tree, strings) = whole_settings(&in_theme(theme), locale, EVERYTHING, Vec::new());
             assert_dividers(&tree, &strings, EVERYTHING, theme);
             // Nothing above the first line but the first group, and the
-            // last stands above 가림 정보, the list's last row.
+            // last stands above the information rows, the list's last.
             let lines = dividers(&tree, theme);
             let first = header_rect(&tree, &strings, CAMERA_ID);
-            let about = rect_of(&tree, &strings.label(ABOUT_ID));
+            let story = rect_of(&tree, &strings.label(STORY_ID));
             assert!(lines.iter().all(|line| line.top() > first.bottom()));
-            assert!(lines.iter().all(|line| line.bottom() <= about.top()));
+            assert!(lines.iter().all(|line| line.bottom() <= story.top()));
         }
     }
 }
@@ -1815,7 +2133,7 @@ fn the_band_spans_the_lists_full_width() {
             screen.ctx.set_theme(theme);
             let width = size::WINDOW_WIDTH - 100.0;
             let tree = screen.pass_within(width);
-            let about = rect_of(&tree, &screen.label(ABOUT_ID));
+            let about = rect_of(&tree, &screen.label(STORY_ID));
             let bands = dividers(&tree, theme);
             assert!(!bands.is_empty(), "{locale:?} {theme:?}");
             for band in bands {
@@ -1857,7 +2175,9 @@ fn a_divider_is_no_node_and_takes_no_focus() {
             MARGIN_ID,
             LANGUAGE_ID,
             AUTO_UPDATE_ID,
-            ABOUT_ID,
+            OPENING_ROWS[0],
+            OPENING_ROWS[1],
+            OPENING_ROWS[2],
         ]
         .into_iter()
         .map(|id| Some(strings.label(id)))

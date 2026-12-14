@@ -467,3 +467,17 @@ the maintainer on 2026-12-08). On other systems the hook does nothing.
 `garim-vision` itself stays free of platform code and of `unsafe`. The
 library is still loaded only when both switches are set: the hook runs
 after that check, inside the same lock.
+
+## Amendment, 2026-12-14: the maker's GitHub address joins the closed list
+
+The address opener's list (the amendments of 2026-12-02 and 2026-12-08
+above, and the fifth `unsafe` exception of `.claude/rules/rust.md`) gains
+one constant: the maker's GitHub address, `https://github.com/ndotcom`,
+shown in the 만든이 screen beside the homepage and the e-mail address. The
+list is then the camera-privacy settings page, the System Settings pane of
+the camera extension's switch, the homepage, `mailto:` the e-mail address,
+the GitHub releases page and the maker's GitHub address. It is a constant
+in the binary, as the others; nothing is built from input or read from a
+file. The maintainer, 2026-12-14, asked whether that address in 만든이 is
+text only or opens: "열리게".
+

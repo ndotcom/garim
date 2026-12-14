@@ -585,7 +585,10 @@ elsewhere together and run there.
 
 - Written from Microsoft's DirectShow documentation, not the base classes.
   Three functions are adapted from libdshowcapture (LGPL-2.1-or-later, see
-  `THIRD_PARTY.md`; the upstream notice is repeated in the two source files):
+  `THIRD_PARTY.md`; the upstream notice is repeated in the two source files,
+  with the date of the adaptation; the licence text is
+  `platform/windows/LICENSES/LGPL-2.1-or-later.txt`, installed as
+  `licenses\LGPL-2.1-or-later.txt`):
   the `VIDEO_STREAM_CONFIG_CAPS` filling (with a 1 s maximum interval), the
   `IKsPropertySet::Get` pin-category answer and `QuerySupported`.
 - Live source, as Microsoft's "Filter States" page describes it: no sample
@@ -814,10 +817,14 @@ prepare and check it; none builds anything.
   (`-Filters`), what `models/MANIFEST.toml` names (the manifest, and for
   each model its file, `LICENSE`, `NOTICE` if any and `MODEL_CARD.md`;
   nothing else under `models/`), and the licence texts under `licenses\`
-  at their repository paths (`THIRD_PARTY_LICENSES.html` must have been
-  generated first). It also writes `licenses\SOURCE.txt`, one line
-  `<repository URL> <tag>` naming where this version's source is
-  (`-SourceUrl`, required, and the tag `v<version>`). No file of
+  (the assets' and the models' at their repository paths; `LICENSE`,
+  `THIRD_PARTY.md`, `THIRD_PARTY_LICENSES.html` and
+  `LGPL-2.1-or-later.txt` directly under it; ONNX Runtime's under
+  `onnxruntime\`; Inno Setup's under `inno-setup\` when a Setup program is
+  compiled; `THIRD_PARTY_LICENSES.html` must have been generated first).
+  It also writes `licenses\SOURCE.txt`, one line `<repository URL> <tag>`
+  naming where this version's source is (`-SourceUrl`, required, and the
+  tag `v<version>`). No file of
   Microsoft's C++ runtime is staged: the host must be built with the
   static C runtime (`+crt-static`), the filters already link theirs
   statically, and `onnxruntime.dll` needs the Microsoft C++ runtime
