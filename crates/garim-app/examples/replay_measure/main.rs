@@ -311,7 +311,7 @@ use garim_app::pipeline::{
     AnySegmenter, BackgroundState, Detect, DetectorSource, InferenceState, LandmarkSource,
     Landmarks, Limits, MaskGate, MaskReady, MulticlassSource, NeutralCause, Pipeline, Preview,
     Readiness, Segment, SegmenterChoice, SegmenterSource, Settings, Status, StatusHandle, Timing,
-    background_factory, landmark_factory, segmenter_factory_or_none, yunet_factory,
+    landmark_factory, landscape_factory, segmenter_factory_or_none, yunet_factory,
 };
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
@@ -357,6 +357,7 @@ bundled picture) with the product's segmenter factory over the model
 given, checked against the bundled model's digest. The model is built
 twice: once by a check before the run, and again by the pipeline when the
 effect first runs. It is refused with a --matte flag and with --lockstep.
+This build's tool does not run the multiclass model: the option is refused.
 --multiclass (with --background and --segmenter; for macOS) starts the run
 at the multiclass model, built by the product's own factory as the product
 builds it: its digest checked, then a CoreML session where the library has
@@ -1141,7 +1142,11 @@ fn segmenter_stage(
         runs: Arc::new(Mutex::new(Vec::with_capacity(frames))),
         builds: Arc::default(),
     };
-    let mut make = background_factory(landscape, multiclass, Arc::clone(&kept.choice));
+    // The matte thread's factory is landscape-only; the switch to the
+    // multiclass model comes back to this tool with its next change (until
+    // then `--multiclass` is refused at the run's start).
+    drop(multiclass);
+    let mut make = landscape_factory(landscape);
     let (runs, builds) = (Arc::clone(&kept.runs), Arc::clone(&kept.builds));
     let factory = move || {
         make().map(|inner| {
@@ -1158,6 +1163,18 @@ fn segmenter_stage(
 /// A missing `--multiclass` file stops the tool before the run: a mistyped
 /// path must not end as a silent measurement of the landscape model. Its
 /// bytes are checked by the product's factory at the build.
+/// `--multiclass` is refused: this build's tool gives the pipeline no
+/// preparation of the multiclass model, so a run would measure the
+/// landscape model under the multiclass name.
+fn refuse_multiclass(options: &Options) -> Result<(), Failure> {
+    match multiclass_source(options) {
+        Some(_) => Err(Failure::Setup(
+            "--multiclass: this build's tool does not run the multiclass model".to_owned(),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn check_multiclass_file(options: &Options) -> Result<(), Failure> {
     match multiclass_source(options) {
         Some(source) if !source.model.is_file() => Err(Failure::Setup(
@@ -1766,7 +1783,7 @@ fn start<D, L, S, C>(
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
-    S: Segment + 'static,
+    S: Segment + Send + 'static,
     C: Cover + 'static,
 {
     let (camera, receiver, virtual_camera) = open_cameras(size)?;
@@ -1842,7 +1859,7 @@ fn start_pipeline<D, L, S, C>(
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
-    S: Segment + 'static,
+    S: Segment + Send + 'static,
     C: Cover + 'static,
 {
     let Stages {
@@ -2191,6 +2208,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let (paths, times) = args::paths_and_times(&options)?;
     let (detector, landmarks, background_model) = sources(&options);
     check_models(&detector, &landmarks, background_model.as_ref())?;
+    refuse_multiclass(&options)?;
     check_multiclass_file(&options)?;
     // Only with `--multiclass`; held until this function returns, on every
     // way out (`main` returns its exit code; nothing exits the process
@@ -2502,7 +2520,7 @@ fn replay_with<D, L, S, C>(
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
-    S: Segment + 'static,
+    S: Segment + Send + 'static,
     C: Cover + 'static,
 {
     // Sends outnumber frames only by the neutral and repeated ones; each
@@ -6355,9 +6373,11 @@ mod tests {
     }
 
     /// The run's one choice: the `Replay` the real run starts carries the
-    /// very `Arc` kept for the summary (`ptr_eq`), the segmenter's factory
-    /// holds a third share of it (the strong count; nothing else holds
-    /// one), and `finished` hands that same `Arc` to `Measured`. It starts
+    /// very `Arc` kept for the summary (`ptr_eq`); the segmenter's factory,
+    /// landscape-only since the matte thread stopped building the
+    /// multiclass model, holds no share of it (the strong count is the two:
+    /// nothing else holds one); and `finished` hands that same `Arc` to
+    /// `Measured`. It starts
     /// at Multiclass with the option and at Landscape without, and then the
     /// factory has no multiclass part. The one link left to the code is
     /// `replay_with` passing `Replay::choice` on to `Pipeline::start`
@@ -6376,7 +6396,9 @@ mod tests {
                 panic!("the replay was not built");
             };
             assert!(Arc::ptr_eq(&replay.choice, &kept.choice), "{multiclass}");
-            assert_eq!(Arc::strong_count(&kept.choice), 3, "{multiclass}");
+            // Kept's and the replay's: the landscape-only factory holds no
+            // choice.
+            assert_eq!(Arc::strong_count(&kept.choice), 2, "{multiclass}");
             assert_eq!(kept.choice.kind(), kind);
             let choice = Arc::clone(&kept.choice);
             drop(replay);
@@ -6426,6 +6448,29 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// `--multiclass` is refused at the run's start: the matte thread's
+    /// factory is landscape-only and this tool gives no preparation, so a
+    /// run with it would measure the landscape model under the multiclass
+    /// name.
+    #[test]
+    fn the_multiclass_option_is_refused_in_this_build() {
+        assert!(refuse_multiclass(&background_options(false)).is_ok());
+        let Err(Failure::Setup(words)) = refuse_multiclass(&background_options(true)) else {
+            panic!("not refused");
+        };
+        assert_eq!(
+            words,
+            "--multiclass: this build's tool does not run the multiclass model"
+        );
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        assert!(
+            usage.contains(
+                "This build's tool does not run the multiclass model: the option is refused."
+            ),
+            "the usage text says so"
+        );
     }
 
     #[test]

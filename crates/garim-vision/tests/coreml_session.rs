@@ -195,6 +195,54 @@ fn the_coreml_output_equals_the_cpu_output() {
     assert!(worst <= 0.02, "the largest difference is {worst}");
 }
 
+/// Both segmenters may be handed from the thread that built them to
+/// another (the background effect's preparation worker builds the
+/// multiclass one and the matte thread runs it). A compile-time fact.
+#[test]
+fn segmenters_are_send() {
+    fn send<T: Send>() {}
+    send::<MulticlassSegmenter>();
+    send::<garim_vision::Segmenter>();
+}
+
+/// A CoreML session built and prepared on one thread runs on another, and
+/// gives what a session built and run on one thread gives (within the
+/// tolerance of `the_coreml_output_equals_the_cpu_output`), three runs in a
+/// row. Each session has a cache directory of its own.
+#[test]
+fn a_multiclass_session_prepared_on_one_thread_runs_on_another() {
+    let model = bundled_model();
+    let (moved_cache, here_cache) = (Cache::new("moved"), Cache::new("here"));
+    let moved = std::thread::scope(|scope| {
+        scope
+            .spawn(|| on_coreml(&model, &moved_cache, "prepared on one thread"))
+            .join()
+            .unwrap()
+    });
+    let Some(mut moved) = moved else {
+        return;
+    };
+    let Some(mut here) = on_coreml(&model, &here_cache, "built and run on one thread") else {
+        return;
+    };
+    let input = ramp();
+    for run in 0..3 {
+        let (mut on_moved, mut on_here) = (vec![f32::NAN; LEN], vec![f32::NAN; LEN]);
+        moved.run(&input, &mut on_moved).unwrap();
+        here.run(&input, &mut on_here).unwrap();
+        let worst = on_moved
+            .iter()
+            .zip(&on_here)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!("run {run}: the largest difference is {worst}");
+        assert!(
+            worst <= 0.02,
+            "run {run}: the largest difference is {worst}"
+        );
+    }
+}
+
 /// An implementation that never hands the directory to the runtime leaves
 /// it empty after the first build and fails here.
 #[test]

@@ -103,7 +103,8 @@ use crate::keeper::{
 };
 use crate::pipeline::{
     self, DetectorSource, LandmarkSource, Limits, MulticlassSource, Pipeline, Preview,
-    SegmenterChoice, SegmenterSource, background_factory, landmark_factory_or_none, yunet_factory,
+    SegmenterChoice, SegmenterSource, landmark_factory_or_none, landscape_factory,
+    multiclass_preparation, yunet_factory,
 };
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -186,6 +187,10 @@ pub struct Source<C: Capture, M> {
     /// It starts at the landscape model; the real source starts it where
     /// the installation says (`install::segmenter_start`).
     segmenter_choice: Arc<SegmenterChoice>,
+    /// One preparation of the multiclass model at a time for this source,
+    /// shared by every loop it starts. A loop prepares only with a
+    /// multiclass source (`multiclass`), which `from_parts` leaves `None`.
+    preparing: Arc<pipeline::Preparing>,
     /// Given by the caller (`RealSource::new`); its background slot is
     /// shared with the window, so each start's covers fit the picture last
     /// installed.
@@ -413,6 +418,7 @@ impl<C: Capture, M> Source<C, M> {
             segmenter: None,
             multiclass: None,
             segmenter_choice: Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            preparing: Arc::default(),
             artwork,
             make_camera,
             watch: None,
@@ -1011,12 +1017,12 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
-            background_factory(
-                self.segmenter.clone(),
-                self.multiclass.clone(),
+            landscape_factory(self.segmenter.clone()),
+            pipeline::SegmenterSide::with_preparation(
                 Arc::clone(&self.segmenter_choice),
+                Arc::clone(&self.preparing),
+                multiclass_preparation(self.segmenter.as_ref(), self.multiclass.clone()),
             ),
-            Arc::clone(&self.segmenter_choice),
             pipeline::MaskReady::new(),
             cover_factory(self.artwork.clone(), size),
             settings,

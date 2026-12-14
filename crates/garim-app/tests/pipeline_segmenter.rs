@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use garim_app::install::{MULTICLASS_SHA256, SEGMENTER_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
     AnySegmenter, BackgroundState, MulticlassSource, Segment, SegmenterChoice, SegmenterSource,
-    background_factory, segmenter_factory_or_none,
+    landscape_factory, multiclass_preparation, segmenter_factory_or_none,
 };
 use garim_core::{CoverStyle, PolicyOutput, Recovery, Stage, StageError};
 use garim_render::BackgroundEffect;
@@ -320,11 +320,11 @@ fn an_any_segmenter_says_its_models_kind() {
 }
 
 /// A multiclass file that is present but not the bundled one: the run
-/// starts at the multiclass model, its one build is refused by the hash
-/// check (no retry), and the run falls back to the landscape model, which
-/// draws; no frame is neutral and the stage never reads "cannot run". The
-/// hash check comes before Garim's cache directory is named, so this test
-/// touches no cache.
+/// starts on the landscape model, which draws; the loop's preparation of
+/// the multiclass model is refused by the hash check (no retry) and the run
+/// falls back for the process; no frame is neutral and the stage never
+/// reads "cannot run". The hash check comes before Garim's cache directory
+/// is named, so this test touches no cache.
 #[test]
 fn a_damaged_multiclass_file_falls_back_to_the_landscape_model_with_no_neutral_frame() {
     let damaged = TempFile::new(
@@ -332,9 +332,10 @@ fn a_damaged_multiclass_file_falls_back_to_the_landscape_model_with_no_neutral_f
         b"not the bundled multiclass model",
     );
     let choice = Arc::new(SegmenterChoice::new(SegmenterKind::Multiclass));
-    let shared = Arc::clone(&choice);
     let out_of_range = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&out_of_range);
+    // The preparation's runs would reach this probe; it never makes one.
+    let prepared = Probe::new(None);
     let multiclass = MulticlassSource {
         model: damaged.0.clone(),
         model_sha256: MULTICLASS_SHA256,
@@ -344,16 +345,26 @@ fn a_damaged_multiclass_file_falls_back_to_the_landscape_model_with_no_neutral_f
         shared_choice: Some(Arc::clone(&choice)),
         ..setup(BackgroundEffect::Blur)
     }
-    .start_with_segmenter(move |probe| {
-        let mut make = background_factory(
-            Some(source(bundled_model(), SEGMENTER_SHA256)),
+    .start_with_segmenter_and_preparation(
+        move |probe| {
+            let mut make = landscape_factory(Some(source(bundled_model(), SEGMENTER_SHA256)));
+            move || {
+                make()
+                    .map(|inner| ProbedSegmenter::new(inner, Arc::clone(&probe), Arc::clone(&seen)))
+            }
+        },
+        multiclass_preparation(
+            Some(&source(bundled_model(), SEGMENTER_SHA256)),
             Some(multiclass),
-            shared,
-        );
-        move || {
-            make().map(|inner| ProbedSegmenter::new(inner, Arc::clone(&probe), Arc::clone(&seen)))
-        }
-    });
+        )
+        .map(|mut prepare| {
+            let (probe, seen) = (Arc::clone(&prepared), Arc::clone(&out_of_range));
+            move || {
+                prepare()
+                    .map(|inner| ProbedSegmenter::new(inner, Arc::clone(&probe), Arc::clone(&seen)))
+            }
+        }),
+    );
     assert!(is_neutral(&harness.next()));
     let mut covered = 0;
     for n in 1..=60 {
@@ -366,17 +377,17 @@ fn a_damaged_multiclass_file_falls_back_to_the_landscape_model_with_no_neutral_f
         assert_ne!(status.background, BackgroundState::CannotRun, "{n}");
         if status.matte_available && face_covered(&sent) {
             covered += 1;
-            if covered == 3 {
-                break;
-            }
+        }
+        if covered >= 3 && choice.kind() == SegmenterKind::Landscape {
+            break;
         }
     }
-    assert_eq!(covered, 3, "the landscape model never drew");
+    assert!(covered >= 3, "the landscape model never drew");
     assert_eq!(choice.kind(), SegmenterKind::Landscape);
     assert_eq!(
         harness.segmenter.builds(),
-        2,
-        "one refused build, one landscape"
+        1,
+        "one landscape build; the refused one was the preparation's"
     );
     assert!(!out_of_range.load(Ordering::SeqCst), "a value out of range");
 }

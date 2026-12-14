@@ -12,7 +12,6 @@
 //! error's text.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
@@ -22,14 +21,15 @@ use garim_vision::{MulticlassSegmenter, Provider, Segmenter, SegmenterKind, Segm
 use super::Segment;
 use super::yunet::{loaded_runtime, timed, verified_model};
 
-/// Which model the background effect's stage uses, for one Garim run.
-/// Starts where its maker says; the product's source makes it at
-/// `Landscape`. It only ever moves to `Landscape`.
-/// The inference thread alone writes it; a segmenter factory on the matte
-/// thread may read it. `Ordering::Relaxed` is enough and is used: every
-/// store happens inside a mailbox section and a factory reads only after
-/// the matte thread's `next` has taken that lock; the value moves one way,
-/// so a stale read across loops costs at most one more attempt.
+/// Whether the background effect may use the multiclass model, for one
+/// Garim run: `Multiclass`, it may (a loop starts on the landscape model
+/// and switches when a preparation is ready); `Landscape`, it fell back for
+/// this process. It only ever moves to `Landscape`, by `fall_back()`, which
+/// an inference thread calls (an old loop's leftover one too: the value
+/// moves one way, so that is harmless). `Ordering::Relaxed` is enough and
+/// is used: a stale read costs at most one more ask or attempt; a store
+/// may happen outside a mailbox section (a failed preparation read at a
+/// fill), which the one-way value makes harmless too.
 #[derive(Debug)]
 pub struct SegmenterChoice(AtomicU8);
 
@@ -216,41 +216,47 @@ impl Segment for AnySegmenter {
     }
 }
 
-/// The loop's segmenter factory for one run (ADR-0028, amendment of
-/// 2026-12-14). At each call it reads `choice`, and never changes it:
-/// - `Landscape`: as [`segmenter_factory_or_none`] over `segmenter`.
-/// - `Multiclass`: the runtime from `segmenter`'s library; then the
-///   multiclass file, checked against its digest (a mismatch is `Fatal` at
-///   once, never retried); then, in Garim's CoreML cache directory, the
-///   other entries swept, the model's entry made, the CoreML session built
-///   and prepared. A failed build or preparation drops the session, removes
-///   the entry and is tried once more; a second failure is `Fatal`.
+/// The matte thread's segmenter factory (ADR-0028, amendment of
+/// 2026-12-14): the landscape model only, as [`segmenter_factory_or_none`]
+/// over `segmenter`. The matte thread never builds the multiclass model: it
+/// takes it from the loop's preparation ([`multiclass_preparation`]).
 ///
-/// Called on the matte thread, never per frame.
+/// # Errors
+///
+/// As [`segmenter_factory_or_none`].
+pub fn landscape_factory(
+    segmenter: Option<SegmenterSource>,
+) -> impl FnMut() -> Result<AnySegmenter, StageError> + Send + 'static {
+    let mut landscape = segmenter_factory_or_none(segmenter);
+    move || landscape().map(AnySegmenter::Landscape)
+}
+
+/// The loop's preparation of the multiclass model, run on its own thread
+/// (`garim-matte-prepare`), never on the matte thread: the runtime from
+/// `segmenter`'s library; the multiclass file, checked against its digest
+/// (a mismatch is `Fatal` at once, never retried); then, in Garim's CoreML
+/// cache directory, the other entries swept, the model's entry made, the
+/// CoreML session built and prepared. A failed build or preparation drops
+/// the session, removes the entry and is tried once more. `None` without a
+/// multiclass source (every layout but macOS's).
 ///
 /// # Errors
 ///
 /// Every failure is `StageError { stage: Segment, recovery: Fatal }`,
-/// logged by kind without a path; for the multiclass kind the loop then
-/// falls back to the landscape model.
-pub fn background_factory(
-    segmenter: Option<SegmenterSource>,
+/// logged by kind without a path; the loop then falls back to the
+/// landscape model for the process.
+pub fn multiclass_preparation(
+    segmenter: Option<&SegmenterSource>,
     multiclass: Option<MulticlassSource>,
-    choice: Arc<SegmenterChoice>,
-) -> impl FnMut() -> Result<AnySegmenter, StageError> + Send + 'static {
-    let library = segmenter
-        .as_ref()
-        .map(|source| source.runtime_library.clone());
-    let mut landscape = segmenter_factory_or_none(segmenter);
-    move || match choice.kind() {
-        SegmenterKind::Landscape => landscape().map(AnySegmenter::Landscape),
-        SegmenterKind::Multiclass => {
-            multiclass_built(library.as_deref(), multiclass.as_ref()).map(AnySegmenter::Multiclass)
-        }
-    }
+) -> Option<impl FnMut() -> Result<AnySegmenter, StageError> + Send + 'static> {
+    let multiclass = multiclass?;
+    let library = segmenter.map(|source| source.runtime_library.clone());
+    Some(move || {
+        multiclass_built(library.as_deref(), Some(&multiclass)).map(AnySegmenter::Multiclass)
+    })
 }
 
-/// The multiclass arm of [`background_factory`] with the product's build.
+/// The product's multiclass build, run by [`multiclass_preparation`].
 fn multiclass_built(
     library: Option<&Path>,
     source: Option<&MulticlassSource>,
@@ -300,14 +306,13 @@ fn multiclass_built(
 ///
 /// All of it, reading and hashing the model, the sweep (after several
 /// version changes a first run removes the stale entries first) and up to
-/// two builds, falls under `PREPARATION_BOUND`, whose 5 s is to be
-/// confirmed on the test build with that case.
+/// two builds, runs on the loop's preparation thread: nothing waits on it,
+/// the landscape model serves meanwhile.
 ///
-/// Stated limits: two preparations at once (a loop that ended during one,
-/// and the next loop's) share one entry, and both may end `Fatal`, after
-/// which the run falls back to the landscape model; a library without
-/// CoreML fails twice here before that fall-back; a present but damaged
-/// file costs one failed build per run (`install::segmenter_start`).
+/// Stated limits: one preparation runs at a time per source; a library
+/// without CoreML fails twice here before the fall-back; a present but
+/// damaged file costs one failed preparation per run
+/// (`install::segmenter_start`).
 fn multiclass_with<S>(
     source: &MulticlassSource,
     coreml: &Path,
