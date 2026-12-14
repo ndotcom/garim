@@ -850,7 +850,11 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
                 expected,
                 "{case}"
             );
-            assert_eq!(settings.pipeline_with(None, None).render.picture, None, "{case}");
+            assert_eq!(
+                settings.pipeline_with(None, None).render.picture,
+                None,
+                "{case}"
+            );
             let other = UserSettings {
                 background_picture: BackgroundPicture::Hills,
                 ..settings
