@@ -1393,36 +1393,62 @@ fn the_first_matte_comes_as_without_a_multiclass_model_and_one_preparation_is_as
     with.finish();
 }
 
-/// A preparation that returns mid-stream: the stream switches with no effect frame
-/// without a matte (the age rule serves the landscape matte until the
-/// multiclass one comes), the composed switch frame is a matte's, and both
-/// sizes' counters move.
+/// A preparation that returns mid-stream: the stream switches with no
+/// effect frame without a matte (the age rule serves the landscape matte
+/// until the multiclass one comes), and both sizes' counters move. The
+/// composed switch frame is the multiclass run's own matte, unblended with
+/// the landscape state before it: outside the frame-number pixel it equals
+/// the switch frame of a run whose first matte was a multiclass one, and
+/// differs from the landscape frame just before it.
 #[test]
 fn a_switch_mid_stream_leaves_no_effect_frame_without_a_matte() {
+    let (before, at_switch) = switch_frames(Some(5));
+    let before = before.expect("a landscape frame before the switch");
+    let (_, fresh) = switch_frames(None);
+    assert_eq!(at_switch.bytes[4..], fresh.bytes[4..], "unblended");
+    assert_ne!(
+        at_switch.bytes[4..],
+        before.bytes[4..],
+        "the landscape frame"
+    );
+}
+
+/// A run under the picture with patterned mattes and a preparation held
+/// until frame `release` (`None`: ready at once): every frame from 3 on
+/// has a matte and a covered face; returns the frame before the first one
+/// composed with a multiclass matte (when that is from frame 3 on) and
+/// that frame, checking that both sizes' counters moved when held.
+fn switch_frames(release: Option<u32>) -> (Option<Sent>, Sent) {
+    let step = if release.is_some() {
+        PrepareStep::Hold
+    } else {
+        PrepareStep::Ready
+    };
     let mut harness = Setup {
         detect: script(|_| Step::Hold([Some(face_a()), None])),
         segment: script(|_| SegmentStep::Pattern),
-        ..setup(BackgroundEffect::Picture).preparation(script(|_| PrepareStep::Hold))
+        ..setup(BackgroundEffect::Picture).preparation(script(move |_| step))
     }
     .start();
     assert!(is_neutral(&harness.next()));
     let first = step_after_run(&mut harness, 1);
     assert!(picture_alone(&first, PICTURE_PIXEL), "the build frame");
-    // The preparation returns once the landscape model has drawn.
-    harness.preparation.wait_held(1);
-    let mut switched = None;
+    if release.is_some() {
+        harness.preparation.wait_held(1);
+    }
+    let mut previous = None;
     for n in 2..=30 {
         // Frame 1's input was only built; from frame 2 on each is run.
         if n >= 3 {
             harness.segmenter.wait_frame(n - 1);
         }
         let sent = step_after_run(&mut harness, n);
-        if n == 5 {
+        if release == Some(n) {
             harness.preparation.release();
         }
         let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
         // Frame 2 is composed before frame 2's own run stored its matte, as
-        // in a run without a multiclass model; the switch comes later.
+        // in a run without a multiclass model.
         if n >= 3 {
             assert!(face_covered(&sent), "{n}");
             assert!(
@@ -1430,20 +1456,17 @@ fn a_switch_mid_stream_leaves_no_effect_frame_without_a_matte() {
                 "{n}: an effect frame without a matte"
             );
         }
-        if switched.is_none() && status.timing.matte_frames[1] > 0 {
-            switched = Some(n);
+        if status.timing.matte_frames[1] > 0 {
+            if release.is_some() {
+                let timing = status.timing;
+                assert!(timing.matte_frames[0] > 0, "{timing:?}");
+            }
+            assert_eq!(harness.preparation.builds(), 1);
+            return (previous, sent);
         }
-        if switched.is_some_and(|at| n >= at + 2) {
-            break;
-        }
+        previous = (n >= 3).then_some(sent);
     }
-    assert!(switched.is_some(), "never switched");
-    let timing = harness.status_now().timing;
-    assert!(
-        timing.matte_frames[0] > 0 && timing.matte_frames[1] > 0,
-        "{timing:?}"
-    );
-    assert_eq!(harness.preparation.builds(), 1);
+    panic!("never switched");
 }
 
 /// Every multiclass segmenter the loop ran came from the worker's
@@ -1736,7 +1759,38 @@ fn a_stop_during_a_held_preparation_does_not_wait_for_it() {
     step(&mut harness, 1);
     harness.preparation.wait_held(1);
     harness.finish();
+    // The stop returned while the preparation is still held: it has not
+    // returned a segmenter.
+    assert_eq!(harness.preparation.calls(), 0, "still held after the stop");
     harness.preparation.release();
+    harness.preparation.wait_calls(1);
+}
+
+/// The inference thread's end clears "wanted": a preparation that returns
+/// after the loop stopped, while its matte thread still hangs in a run (its
+/// slot still open), is refused and dropped, not kept for a loop that is
+/// gone.
+#[test]
+fn a_preparation_returning_after_the_stop_is_dropped_while_the_slot_is_open() {
+    // Short limits: the stop waits for the hung matte thread only twice
+    // the capture timeout, well within the preparation's hold.
+    let mut harness = Setup {
+        segment: script(|_| SegmentStep::Hold),
+        limits: WATCHDOG,
+        ..preparing(|_| PrepareStep::Hold)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    step(&mut harness, 1);
+    harness.preparation.wait_held(1);
+    harness.deliver(2, 200);
+    harness.segmenter.wait_held(1);
+    // Stops the loop without releasing the hung run: the slot stays open.
+    harness.pipeline.take().unwrap().stop();
+    harness.preparation.release();
+    harness.preparation.wait_calls(1);
+    // The landscape segmenter alone is alive: the prepared one was dropped.
+    harness.segmenter.wait_alive(1);
 }
 
 /// The third mandatory case for the multiclass kind: a face model error

@@ -357,28 +357,10 @@ bundled picture) with the product's segmenter factory over the model
 given, checked against the bundled model's digest. The model is built
 twice: once by a check before the run, and again by the pipeline when the
 effect first runs. It is refused with a --matte flag and with --lockstep.
-This build's tool does not run the multiclass model: the option is refused.
---multiclass (with --background and --segmenter; for macOS) starts the run
-at the multiclass model, built by the product's own factory as the product
-builds it: its digest checked, then a CoreML session where the library has
-the provider, prepared once, under the preparation bound, falling back to
-the --segmenter model as the product does. A missing file stops the tool.
-QUIT GARIM FIRST: the run uses and sweeps Garim's own CoreML cache
-directory (on macOS ~/Library/Caches/me.netwalk.garim/coreml/). The tool
-refuses the option while Garim runs, and HOLDS GARIM'S ONE-INSTANCE LOCK
-UNTIL IT EXITS: Garim cannot be started meanwhile, and a run that is
-stuck blocks Garim's start: end it. Start such a run under a time bound
-and check afterwards that nothing is left running. Do not start the tool
-while Garim is restarting itself (after an update or a repair): a tool
-started in that moment takes the lock and the new Garim does not come up.
-Taking the lock as Garim does, the tool may create Garim's configuration
-directory and its lock file if they do not exist. Elsewhere than macOS
-the run falls back to the landscape model and says so, after making and
-sweeping the same directory under the user's cache directory. The run is
-warm when the cache entry of this build exists, and otherwise spends its
-first seconds preparing (or falls back at the bound); the summary says
-whether it fell back, not why. Apple's runtime keeps its own cache, named
-for this tool's process. How the run differs from the product: frames come
+--multiclass (with --background and --segmenter; for macOS) names the
+multiclass model. This build's tool does not run the multiclass model: the
+option is refused.
+How the run differs from the product: frames come
 from disk as BGRA; the sink is the tool's own and never blocks; no window
 draws on the GPU; no virtual camera and no reader; the preview is on.
 After the verdict it adds
@@ -1117,12 +1099,11 @@ struct Kept {
 }
 
 /// The run's ONE choice of segmenter (multiclass with `--multiclass`, else
-/// landscape) and the product's background factory over `landscape` and
-/// the multiclass source, holding that same choice, each segmenter timed
-/// and counted into what is kept. The runs' vector has room for `frames`
-/// runs, made here before the start, so a run never grows it. Without
-/// `--multiclass` the factory builds the landscape model exactly as
-/// `segmenter_factory_or_none` does.
+/// landscape) and the product's landscape-only factory over `landscape`,
+/// which holds no share of that choice, each segmenter timed and counted
+/// into what is kept. The runs' vector has room for `frames` runs, made
+/// here before the start, so a run never grows it. The factory builds the
+/// landscape model exactly as `segmenter_factory_or_none` does.
 fn segmenter_stage(
     options: &Options,
     landscape: Option<SegmenterSource>,
@@ -1142,9 +1123,8 @@ fn segmenter_stage(
         runs: Arc::new(Mutex::new(Vec::with_capacity(frames))),
         builds: Arc::default(),
     };
-    // The matte thread's factory is landscape-only; the switch to the
-    // multiclass model comes back to this tool with its next change (until
-    // then `--multiclass` is refused at the run's start).
+    // This tool gives the pipeline no preparation of the multiclass model,
+    // so `--multiclass` is refused at the run's start (`refuse_multiclass`).
     drop(multiclass);
     let mut make = landscape_factory(landscape);
     let (runs, builds) = (Arc::clone(&kept.runs), Arc::clone(&kept.builds));
@@ -1160,9 +1140,6 @@ fn segmenter_stage(
     (factory, kept)
 }
 
-/// A missing `--multiclass` file stops the tool before the run: a mistyped
-/// path must not end as a silent measurement of the landscape model. Its
-/// bytes are checked by the product's factory at the build.
 /// `--multiclass` is refused: this build's tool gives the pipeline no
 /// preparation of the multiclass model, so a run would measure the
 /// landscape model under the multiclass name.
@@ -1175,6 +1152,9 @@ fn refuse_multiclass(options: &Options) -> Result<(), Failure> {
     }
 }
 
+/// A missing `--multiclass` file stops the tool before the run: a mistyped
+/// path must not end as a silent measurement of the landscape model. Its
+/// bytes are checked by the product's factory at the build.
 fn check_multiclass_file(options: &Options) -> Result<(), Failure> {
     match multiclass_source(options) {
         Some(source) if !source.model.is_file() => Err(Failure::Setup(
@@ -6374,8 +6354,7 @@ mod tests {
 
     /// The run's one choice: the `Replay` the real run starts carries the
     /// very `Arc` kept for the summary (`ptr_eq`); the segmenter's factory,
-    /// landscape-only since the matte thread stopped building the
-    /// multiclass model, holds no share of it (the strong count is the two:
+    /// which is landscape-only, holds no share of it (the strong count is the two:
     /// nothing else holds one); and `finished` hands that same `Arc` to
     /// `Measured`. It starts
     /// at Multiclass with the option and at Landscape without, and then the
@@ -6533,13 +6512,10 @@ mod tests {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
         for words in [
             "--multiclass <selfie_multiclass_256x256 .onnx>",
-            "QUIT GARIM FIRST",
             "# effect frames:",
             "# segmenter kind at the end:",
-            "HOLDS GARIM'S ONE-INSTANCE LOCK UNTIL IT EXITS",
             "for macOS",
-            "while Garim is restarting itself",
-            "may create Garim's configuration directory and its lock file",
+            "the option is refused",
         ] {
             assert!(usage.contains(words), "{words}");
         }

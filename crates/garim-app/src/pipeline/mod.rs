@@ -755,7 +755,11 @@ impl Pipeline {
         }
         // Never waited for: the stop unparked it long before, so it has
         // usually ended; one inside a preparation ends by itself, finds the
-        // slot closed or not wanted, and drops its result.
+        // slot closed or not wanted, and drops its result. When both other
+        // threads hang (so the inference thread never cleared "wanted" and
+        // the matte thread never closed the slot), its put is accepted and
+        // held until the matte thread's run returns and its end closes and
+        // empties the slot.
         if let Some(prepare) = self.prepare.take() {
             if !prepare.is_finished() {
                 tracing::debug!("preparation thread left to end by itself");

@@ -604,23 +604,29 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
     assert_no_allocation_between_readings(&harness);
 }
 
-/// The switch itself allocates nothing on the matte thread: the slot's
+/// The switch itself allocates nothing: on the matte thread the slot's
 /// first take (its mutex was locked once when it was made), the drop of
-/// the landscape segmenter and the smoothing's reset. The preparation is
-/// held until the landscape model has run past the warm-up, and the window
-/// runs from frame `WARM` through the switch to two frames after the first
-/// one composed with a multiclass matte. (Here and not in the library's
-/// tests: those have no counting allocator, and the library denies
-/// `unsafe`.)
+/// the landscape segmenter and the smoothing's reset; on the inference and
+/// output threads the ask (at the switch-on, frame `ON`) and the move to
+/// multiclass. The effect is switched on after the warm-up; the
+/// preparation is held until the landscape model has run. The inference
+/// thread's window runs from frame `WARM` (the effect still off) to two
+/// frames after the first one composed with a multiclass matte; the output
+/// thread's from the frame after the switch-on (the effect's first frame
+/// allocates on that thread, which is not the switch's and not measured
+/// here); the matte thread's from its first run after the build. (Here and not in the
+/// library's tests: those have no counting allocator, and the library
+/// denies `unsafe`.)
 #[test]
 fn the_slot_allocates_nothing_at_its_first_take() {
-    let mut harness = with_background(BackgroundEffect::Blur)
+    const ON: u32 = WARM + 3;
+    let mut harness = with_background(BackgroundEffect::None)
         .preparation(script(|_| PrepareStep::Hold))
         .start();
     harness.next();
     let run = |harness: &mut Harness, n: u32| {
         harness.deliver(n, 100 * u64::from(n));
-        if n >= 2 {
+        if n > ON {
             harness.segmenter.wait_frame(n);
         }
         harness.next();
@@ -628,10 +634,14 @@ fn the_slot_allocates_nothing_at_its_first_take() {
     };
     let mut n = 1;
     loop {
+        if n == ON {
+            let on = with_background(BackgroundEffect::Blur).settings;
+            harness.pipeline().set_settings(on);
+        }
         let status = run(&mut harness, n);
-        if n == 1 {
+        if n == ON {
             harness.preparation.wait_held(1);
-        } else if n == WARM + 1 {
+        } else if n == ON + 3 {
             harness.preparation.release();
         }
         if status.timing.matte_frames[1] > 0 {
@@ -640,13 +650,19 @@ fn the_slot_allocates_nothing_at_its_first_take() {
         n += 1;
         assert!(n < 40, "never switched");
     }
-    for n in n + 1..=n + 2 {
+    let last = n + 2;
+    for n in n + 1..=last {
         run(&mut harness, n);
     }
-    let matte = harness.segmenter.reading(n + 2) - harness.segmenter.reading(WARM);
+    let between = |probe: &Probe, from: u32| probe.reading(last) - probe.reading(from);
     assert_eq!(
-        matte, 0,
-        "allocations on the matte thread through the switch"
+        (
+            between(&harness.detector, WARM),
+            between(&harness.cover, ON + 1),
+            between(&harness.segmenter, ON + 1)
+        ),
+        (0, 0, 0),
+        "allocations (inference, output, matte) through the ask and the switch"
     );
 }
 

@@ -84,16 +84,16 @@ pub(super) struct Flags {
     /// The effect is on in this loop.
     wanted: AtomicBool,
     /// An ask the worker has not dealt with.
-    pub(super) asked: AtomicBool,
+    asked: AtomicBool,
     /// A preparation of this loop failed.
     failed: AtomicBool,
-    pub(super) stop: AtomicBool,
+    stop: AtomicBool,
     /// The loop's worker; unset: this loop never asks.
     worker: OnceLock<Thread>,
-    pub(super) preparing: Arc<Preparing>,
+    preparing: Arc<Preparing>,
     /// The source's choice: the worker ends once it no longer allows the
     /// multiclass model.
-    pub(super) choice: Arc<SegmenterChoice>,
+    choice: Arc<SegmenterChoice>,
     /// Asks made. One relaxed add per ask (not per frame); read only by
     /// the fill rule's tests, kept in every build because the repository
     /// marks no field or statement as test-only (`repo_conventions.rs`).
@@ -158,6 +158,12 @@ impl Flags {
     #[cfg(test)]
     pub(super) fn asks(&self) -> u32 {
         self.asks.load(Ordering::Relaxed)
+    }
+
+    /// The source's mark, for the stage's tests.
+    #[cfg(test)]
+    pub(super) fn preparing(&self) -> &Preparing {
+        &self.preparing
     }
 
     /// A segmenter waits in the slot.
@@ -228,7 +234,9 @@ impl<S> PreparedSlot<S> {
     }
 
     /// As [`PreparedSlot::take`], with the time since the worker began the
-    /// turn that made it (zero if not known), for the switch's log line.
+    /// turn that made it (not since the ask: the ask is the inference
+    /// thread's), for the switch's log line. Every put stores its turn's
+    /// start, so the zero fallback is never taken.
     pub(super) fn take_timed(&self) -> Option<(S, Duration)> {
         let mut inner = super::lock(&self.inner);
         let ready = inner.ready.take();
@@ -257,20 +265,20 @@ impl<S> PreparedSlot<S> {
         dropped_after(dropped);
     }
 
-    /// [`PreparedSlot::put_since`] with no start of a turn, for tests.
+    /// [`PreparedSlot::put_since`] with the turn begun now, for tests.
     #[cfg(test)]
     pub(super) fn put(&self, segmenter: S) {
-        self.put_since(segmenter, None);
+        self.put_since(segmenter, Instant::now());
     }
 
     /// The worker: keeps `segmenter` while the effect is wanted and the
     /// slot open, with when the worker's turn began; otherwise drops it,
     /// after the lock, on this thread.
-    fn put_since(&self, segmenter: S, since: Option<Instant>) {
+    fn put_since(&self, segmenter: S, since: Instant) {
         let mut inner = super::lock(&self.inner);
         let refused = if self.flags.wanted() && !inner.closed {
             inner.ready = Some(segmenter);
-            inner.since = since;
+            inner.since = Some(since);
             self.flags.waits.store(true, Ordering::Release);
             None
         } else {
@@ -281,8 +289,10 @@ impl<S> PreparedSlot<S> {
     }
 }
 
-/// Drops a multiclass segmenter nobody will run, with one line.
-fn dropped_after<S>(segmenter: Option<S>) {
+/// Drops a multiclass segmenter, with one line that carries how long the
+/// drop took and the kind: one nobody will run (refused, emptied, closed),
+/// and one the matte thread lets go (`matte.rs`'s `dropped`).
+pub(super) fn dropped_after<S>(segmenter: Option<S>) {
     if let Some(segmenter) = segmenter {
         let began = Instant::now();
         drop(segmenter);
@@ -332,7 +342,7 @@ pub(super) fn prepare_loop<S>(
         if let Some(_in_flight) = flags.preparing.try_begin() {
             let began = Instant::now();
             match super::catch(&mut prepare) {
-                Some(Ok(segmenter)) => slot.put_since(segmenter, Some(began)),
+                Some(Ok(segmenter)) => slot.put_since(segmenter, began),
                 Some(Err(_)) | None => flags.set_failed(),
             }
         }
@@ -456,6 +466,8 @@ mod tests {
     #[test]
     fn a_closed_slot_refuses_a_put_and_says_closed() {
         let slot = slot();
+        // With a worker, `closed` is what makes `may_ask` false below.
+        slot.flags.set_worker(std::thread::current());
         slot.flags.set_wanted(true);
         slot.put(1);
         slot.close();
@@ -502,9 +514,6 @@ mod tests {
         }
     }
 
-    /// While one loop's preparation is held, another loop of the same
-    /// source is asked: its worker prepares nothing and clears its ask;
-    /// after the release the next ask prepares.
     /// What a scripted preparation tells the test: it began, and it
     /// returned (the worker then puts its result or marks the failure).
     #[derive(Debug, PartialEq)]
@@ -513,6 +522,9 @@ mod tests {
         Returned,
     }
 
+    /// While one loop's preparation is held, another loop of the same
+    /// source is asked: its worker prepares nothing and clears its ask;
+    /// after the release the next ask prepares.
     #[test]
     fn one_preparation_at_a_time_per_source() {
         let preparing = Arc::new(Preparing::new());
@@ -630,8 +642,10 @@ mod tests {
         assert!(!slot.flags.may_ask());
     }
 
+    /// A stop ends the worker. Whether it ends at once (by the `unpark`) or
+    /// at the next poll is not pinned: either passes.
     #[test]
-    fn a_stop_wakes_a_parked_worker_and_it_ends() {
+    fn a_stop_ends_the_worker() {
         let w = worker(&Arc::new(Preparing::new()), || Ok(1));
         w.end();
     }

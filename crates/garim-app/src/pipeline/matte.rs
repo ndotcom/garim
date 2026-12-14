@@ -20,8 +20,9 @@
 //! Every buffer is made in a constructor; nothing here allocates after it.
 //! No buffer, weight or stamp is logged or printed.
 //!
-//! The matte thread reaches only a [`MatteLink`]: the mailbox, the store
-//! and the loop's halt flags, never the loop's shared state, so a thread
+//! The matte thread reaches only a [`MatteLink`] (the mailbox, the store
+//! and the loop's halt flags) and the loop's [`PreparedSlot`] (where a
+//! prepared multiclass segmenter waits), never the loop's shared state, so a thread
 //! left inside a hung build or run keeps no camera frame, plan or status of
 //! a stopped loop alive. Its own input box is zeroed after every step,
 //! outside the lock, so it holds no picture while it waits; its smoothing
@@ -40,23 +41,17 @@ use super::switch::PreparedSlot;
 use super::{Halt, Segment};
 use crate::platform::{self, LoopThread};
 
-/// Drops a segmenter the matte thread no longer runs; a multiclass one
-/// with one line that carries how long the drop took and the kind.
+/// Drops a segmenter the matte thread no longer runs: a multiclass one
+/// through [`super::switch::dropped_after`], whose one line carries how
+/// long the drop took and the kind (also the drop after a counted
+/// multiclass `Restart` or `Panic`).
 fn dropped<S: Segment>(segmenter: Option<S>) {
-    let Some(segmenter) = segmenter else {
-        return;
-    };
-    if segmenter.kind() != SegmenterKind::Multiclass {
-        return;
+    match segmenter {
+        Some(multiclass) if multiclass.kind() == SegmenterKind::Multiclass => {
+            super::switch::dropped_after(Some(multiclass));
+        }
+        other => drop(other),
     }
-    let began = std::time::Instant::now();
-    drop(segmenter);
-    let drop_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    tracing::info!(
-        drop_ms,
-        kind = "multiclass",
-        "a multiclass session was dropped"
-    );
 }
 
 /// The two kinds, in the order of every pair of mattes here: a kind's
@@ -936,17 +931,12 @@ struct Taken<'a, S> {
 }
 
 impl<S: Segment> Taken<'_, S> {
-    /// At a multiclass input while not holding a multiclass segmenter: the
-    /// ready one is taken from the slot (what is held dropped after, the
-    /// smoothing reset, since one state buffer serves both kinds), or the
-    /// step is "not ready" and nothing held is touched. At a landscape
-    /// input while holding a multiclass segmenter: that one is dropped and
-    /// the smoothing reset. Then builds the landscape segmenter (the input
-    /// is not run) or runs what is held on the own box, smooths and stores
-    /// the matte: a take is followed by the run in the same step. The
-    /// build and the run are under one catch: a panic in the build is
-    /// `Build`, one in the run, the smoothing or the store's `put` is
-    /// `Panic`.
+    /// Builds the landscape segmenter (the input is not run) or runs what
+    /// is held on the own box, smooths and stores the matte, after
+    /// [`Taken::hold_for`] made what is held the input's kind: a take is
+    /// followed by the run in the same step. The build and the run are
+    /// under one catch: a panic in the build is `Build`, one in the run,
+    /// the smoothing or the store's `put` is `Panic`.
     fn step(
         &mut self,
         store: &MatteStore,
@@ -954,24 +944,8 @@ impl<S: Segment> Taken<'_, S> {
         (stamp, kind): (FrameStamp, SegmenterKind),
         store_count: u64,
     ) -> Outcome {
-        let held_kind = self.segmenter.as_ref().map(Segment::kind);
-        if kind == SegmenterKind::Multiclass && held_kind != Some(kind) {
-            let Some((ready, waited)) = self.slot.and_then(PreparedSlot::take_timed) else {
-                return Outcome::NotReady;
-            };
-            dropped(self.segmenter.replace(ready));
-            *self.previous = None;
-            self.buffers.forget();
-            let after_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
-            tracing::info!(
-                after_ms,
-                kind = "multiclass",
-                "the background effect switched model"
-            );
-        } else if kind == SegmenterKind::Landscape && held_kind == Some(SegmenterKind::Multiclass) {
-            dropped(self.segmenter.take());
-            *self.previous = None;
-            self.buffers.forget();
+        if !self.hold_for(kind) {
+            return Outcome::NotReady;
         }
         debug_assert!(
             self.segmenter
@@ -1007,6 +981,46 @@ impl<S: Segment> Taken<'_, S> {
         } else {
             FailureKind::Panic
         }))
+    }
+
+    /// Makes what is held the input's kind, before a step. At a multiclass
+    /// input while not holding a multiclass segmenter: the ready one is
+    /// taken from the slot, what was held dropped after it and the
+    /// smoothing reset (one state buffer serves both kinds); a prepared
+    /// segmenter of another kind is dropped. False ("not ready") when none
+    /// of that kind waits: nothing held is touched. At a landscape input
+    /// while holding a multiclass segmenter: that one is dropped and the
+    /// smoothing reset.
+    fn hold_for(&mut self, kind: SegmenterKind) -> bool {
+        let held_kind = self.segmenter.as_ref().map(Segment::kind);
+        if kind == SegmenterKind::Multiclass && held_kind != Some(kind) {
+            let Some((ready, waited)) = self.slot.and_then(PreparedSlot::take_timed) else {
+                return false;
+            };
+            if ready.kind() != kind {
+                dropped(Some(ready));
+                return false;
+            }
+            dropped(self.segmenter.replace(ready));
+            self.reset_smoothing();
+            // From the start of the worker's turn that prepared it, not from
+            // the ask (the inference thread's, with no time stored).
+            let after_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            tracing::info!(
+                after_ms,
+                kind = "multiclass",
+                "the background effect switched model"
+            );
+        } else if kind == SegmenterKind::Landscape && held_kind == Some(SegmenterKind::Multiclass) {
+            dropped(self.segmenter.take());
+            self.reset_smoothing();
+        }
+        true
+    }
+
+    fn reset_smoothing(&mut self) {
+        *self.previous = None;
+        self.buffers.forget();
     }
 }
 
@@ -2254,6 +2268,74 @@ mod tests {
         stop(&link, thread);
     }
 
+    /// A preparation that handed over a segmenter of another kind than the
+    /// multiclass input's: it is dropped and the step is "not ready"; what
+    /// is held is untouched, and nothing panics.
+    #[test]
+    fn a_prepared_segmenter_of_the_wrong_kind_is_refused() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 2;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut previous = Some(stamp_at(1, 1, 0));
+        let mut buffers = MatteBuffers::new().unwrap();
+        let slot = PreparedSlot::new(wanted_flags());
+        slot.put(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            previous: &mut previous,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+        };
+        let at = stamp_at(1, 2, 10_000_000);
+        let outcome = taken.step(
+            &store,
+            &mut make,
+            (at, SegmenterKind::Multiclass),
+            store.count(),
+        );
+        assert_eq!(outcome, Outcome::NotReady);
+        assert_eq!(
+            super::super::lock(&script).alive,
+            1,
+            "the wrong one dropped"
+        );
+        assert!(
+            segmenter.is_some() && previous.is_some(),
+            "what is held kept"
+        );
+        assert_eq!(slot.take().map(|_| ()), None);
+    }
+
+    /// Drops: records whether the loop already read the matte thread as
+    /// done when it is dropped.
+    struct SeesHalt(Arc<MatteLink>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SeesHalt {
+        fn drop(&mut self) {
+            let done = super::super::lock(&self.0.halt).matte_done;
+            self.1.store(done, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The matte thread's end closes the slot BEFORE the loop is told the
+    /// thread is done: the segmenter waiting in the slot is dropped by the
+    /// close while `matte_done` is still false.
+    #[test]
+    fn the_slot_is_closed_before_the_thread_is_read_as_done() {
+        let link = self::link();
+        let slot = PreparedSlot::new(wanted_flags());
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        slot.put(SeesHalt(Arc::clone(&link), Arc::clone(&seen)));
+        drop(MatteDone(&link, Some(&slot)));
+        assert!(
+            !seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the close came first"
+        );
+        assert!(super::super::lock(&link.halt).matte_done);
+    }
+
     /// The thread's end closes the slot, also when the thread panics: a
     /// put after it is refused.
     #[test]
@@ -2261,6 +2343,8 @@ mod tests {
         let link = link();
         let script = Shared::default();
         let slot = ready_slot(&script);
+        // With a worker, `closed` is what makes `may_ask` false below.
+        slot.flags.set_worker(std::thread::current());
         let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
         stop(&link, thread);
         assert!(!slot.flags.may_ask());
@@ -2268,6 +2352,7 @@ mod tests {
         slot.put(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
         assert!(slot.take().is_none(), "refused after the end");
         let (link, slot) = (self::link(), ready_slot(&script));
+        slot.flags.set_worker(std::thread::current());
         let shared = (Arc::clone(&link), Arc::clone(&slot));
         let panicked = std::thread::spawn(move || {
             let _done = MatteDone(&shared.0, Some(&shared.1));
