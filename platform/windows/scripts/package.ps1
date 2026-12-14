@@ -216,12 +216,12 @@ function Get-NativeFilterName([string]$Arch) {
 # Step 1. What is installed, as (Source, Destination relative to the
 # installation directory). Of models\ only what MANIFEST.toml names is
 # installed: the manifest, each model's file, LICENSE, NOTICE (if any) and
-# MODEL_CARD.md. Licence texts lie under licenses\: the assets' and the
-# models' at their repository paths, as in the macOS bundle's
-# Resources/licenses; the GPL text, the LGPL text, ONNX Runtime's and Inno
-# Setup's at the places named below. $InnoSetupLicence is
-# empty when no installer is compiled (its notice travels with the Setup
-# program only).
+# MODEL_CARD.md. Licence texts lie under licenses\: the root's LICENSE,
+# THIRD_PARTY.md and THIRD_PARTY_LICENSES.html, the assets' and the models'
+# at their repository paths, as in the macOS bundle's Resources/licenses;
+# the LGPL text, ONNX Runtime's and Inno Setup's at the places named below.
+# $InnoSetupLicence is empty when no installer is compiled (its notice
+# travels with the Setup program only).
 function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [string]$OnnxRuntimeDir,
     [string]$FiltersDir, [string]$InnoSetupLicence) {
     $native = Get-NativeFilterName $Arch

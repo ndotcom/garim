@@ -706,8 +706,10 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
 # lines name (a name does not end in a full stop, so a sentence's own is not
 # taken); Dated, whether the line "// Adapted for Garim on 2026-11-30." is
 # there with only "// Changed on YYYY-MM-DD: ..." comment lines after it;
-# Installed, the lines that name the installed licenses\ place. A trailing
-# CR (or space) on a line is ignored.
+# Installed, the lines that name the installed place licenses\LGPL... (or
+# licenses/LGPL..., not preceded by a letter or a slash, so neither the
+# repository's LICENSES/ nor an address such as gnu.org's /licenses/ counts).
+# A trailing CR (or space) on a line is ignored.
 function Get-AdaptationNotice([string[]]$Lines) {
     $paths = New-Object Collections.Generic.List[string]
     $installed = New-Object Collections.Generic.List[string]
@@ -715,7 +717,7 @@ function Get-AdaptationNotice([string[]]$Lines) {
     foreach ($raw in $Lines) {
         $line = $raw.TrimEnd()
         if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
-        if ($line.Contains('licenses\') -or $line.Contains('licenses/')) { $installed.Add($line) }
+        if ($line -cmatch '(^|[^/A-Za-z])licenses[\\/]LGPL') { $installed.Add($line) }
         if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { continue }
         foreach ($match in [regex]::Matches($line, 'platform/windows/LICENSES/[A-Za-z0-9._-]*[A-Za-z0-9_-]')) {
             $paths.Add($match.Value)
@@ -749,8 +751,66 @@ Test-Case 'the_adapted_files_name_the_lgpl_text_and_the_date' {
         'planted: a changed line after it'
     Assert-True (-not (Get-AdaptationNotice @('// Adapted for Garim on 2026-11-30.', '// Something else.')).Dated) `
         'planted: another line after it'
-    Assert-Equal 2 @((Get-AdaptationNotice @('// as licenses\LGPL.txt', '// or licenses/LGPL.txt', '// LICENSES/')).Installed).Count `
-        'planted: the installed place'
+    $places = @('// as licenses\LGPL-2.1-or-later.txt', '// or licenses/LGPL-2.1-or-later.txt',
+        '// see <https://www.gnu.org/licenses/>.', '// platform/windows/LICENSES/LGPL-2.1-or-later.txt',
+        '// https://www.gnu.org/licenses/LGPL')
+    Assert-Equal 2 @((Get-AdaptationNotice $places).Installed).Count 'planted: the installed place'
+}
+
+# The first difference between upstream's quoted notice $Quoted and the
+# lines before the first #include of $Lines, or '' when the notice is there
+# line for line. Its first line must occur exactly once in that header. A
+# trailing CR (or space) on a line is ignored.
+function Get-QuotedNoticeDifference([string[]]$Lines, [string[]]$Quoted) {
+    $header = New-Object Collections.Generic.List[string]
+    foreach ($raw in $Lines) {
+        $line = $raw.TrimEnd()
+        if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
+        $header.Add($line)
+    }
+    $starts = @(for ($i = 0; $i -lt $header.Count; $i++) { if ($header[$i] -ceq $Quoted[0]) { $i } })
+    if ($starts.Count -ne 1) { return "the line '$($Quoted[0])' is in the header $($starts.Count) times" }
+    $start = $starts[0]
+    if ($start + $Quoted.Count -gt $header.Count) { return "the header ends before the quoted notice does" }
+    for ($i = 0; $i -lt $Quoted.Count; $i++) {
+        if ($header[$start + $i] -cne $Quoted[$i]) {
+            return "header line $($start + $i + 1): expected '$($Quoted[$i])', got '$($header[$start + $i])'"
+        }
+    }
+    return ''
+}
+
+Test-Case 'the_adapted_files_quote_upstreams_notice_unchanged' {
+    $quoted = @(
+        '//   Copyright (C) 2023 Lain Bailey <lain@obsproject.com>',
+        '//',
+        '//   This library is free software; you can redistribute it and/or',
+        '//   modify it under the terms of the GNU Lesser General Public',
+        '//   License as published by the Free Software Foundation; either',
+        '//   version 2.1 of the License, or (at your option) any later version.',
+        '//',
+        '//   This library is distributed in the hope that it will be useful,',
+        '//   but WITHOUT ANY WARRANTY; without even the implied warranty of',
+        '//   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU',
+        '//   Lesser General Public License for more details.',
+        '//',
+        '//   You should have received a copy of the GNU Lesser General Public',
+        '//   License along with this library; if not, write to the Free Software',
+        '//   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301',
+        '//   USA'
+    )
+    $src = Join-Path $repository 'platform\windows\src'
+    foreach ($leaf in 'filter.cpp', 'media_types.cpp') {
+        $lines = Read-SourceLines (Join-Path $src $leaf)
+        Assert-Equal '' (Get-QuotedNoticeDifference $lines $quoted) "$leaf quotes upstream's notice"
+        Assert-Equal '' (Get-QuotedNoticeDifference @($lines | ForEach-Object { $_ + "`r" }) $quoted) "$leaf with CR"
+    }
+    $intact = @('// whose header reads:', '//') + $quoted + @('', '#include "a.h"')
+    Assert-Equal '' (Get-QuotedNoticeDifference $intact $quoted) 'planted: intact'
+    $changed = [string[]]$intact.Clone()
+    $changed[4] = $changed[4].Replace('free software', 'fine software')
+    Assert-True ((Get-QuotedNoticeDifference $changed $quoted) -like 'header line 5:*') 'planted: one changed word'
+    Assert-True ((Get-QuotedNoticeDifference $intact[0..9] $quoted) -like '*ends before*') 'planted: truncated'
 }
 
 # Each line of $Lines that begins with $Signature, as (Line, Marked): Marked

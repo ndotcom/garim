@@ -179,9 +179,9 @@ bool partial_type_admits(const AM_MEDIA_TYPE &partial, Format format) noexcept {
 // Adapted from libdshowcapture's OutputPin::GetStreamCaps, Copyright (C) 2023
 // Lain Bailey, LGPL-2.1-or-later: see the notice at the top of this file.
 // A change to this function adds a dated line under "Adapted for Garim on".
-// Changed: MaxFrameInterval is 1 fps rather than
-// the entry's own interval, so a consumer may ask for a lower rate, and the
-// bit rates follow from it.
+// Changed when adapted: MaxFrameInterval is 1 fps rather than the entry's own
+// interval, so a consumer may ask for a lower rate, and the bit rates follow
+// from it.
 void fill_stream_caps(Format format, VIDEO_STREAM_CONFIG_CAPS &caps) noexcept {
   const FormatInfo &entry = info(format);
   caps = {};
