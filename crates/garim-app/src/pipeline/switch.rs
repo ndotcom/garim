@@ -214,7 +214,9 @@ pub(super) struct SlotInner<S> {
 
 impl<S> PreparedSlot<S> {
     /// An empty, open slot. Locks its mutex once, so that Apple systems box
-    /// the primitive here and not at a later take on the matte thread.
+    /// the primitive here and not on the matte thread when its first lock
+    /// of the slot comes before any put (a "drop everything" or its end; a
+    /// take always follows the worker's put, which made it).
     pub(super) fn new(flags: Arc<Flags>) -> PreparedSlot<S> {
         let slot = PreparedSlot {
             inner: Mutex::new(SlotInner {

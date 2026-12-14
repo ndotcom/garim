@@ -605,8 +605,8 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
 }
 
 /// The switch itself allocates nothing: on the matte thread the slot's
-/// first take (its mutex was locked once when it was made), the drop of
-/// the landscape segmenter and the smoothing's reset; on the inference and
+/// first take, the drop of the landscape segmenter and the smoothing's
+/// reset; on the inference and
 /// output threads the ask (at the switch-on, frame `ON`) and the move to
 /// multiclass. The effect is switched on after the warm-up; the
 /// preparation is held until the landscape model has run. The inference
@@ -614,9 +614,12 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
 /// frames after the first one composed with a multiclass matte; the output
 /// thread's from the frame after the switch-on (the effect's first frame
 /// allocates on that thread, which is not the switch's and not measured
-/// here); the matte thread's from its first run after the build. (Here and not in the
-/// library's tests: those have no counting allocator, and the library
-/// denies `unsafe`.)
+/// here); the matte thread's from its first run after the build. (Here
+/// and not in the library's tests: those have no counting allocator, and
+/// the library denies `unsafe`.) This does not pin `PreparedSlot::new`'s
+/// lock-once: the worker's put, on its own thread, always locks the slot
+/// before the matte thread's first take, so the take finds the mutex made
+/// either way.
 #[test]
 fn the_slot_allocates_nothing_at_its_first_take() {
     const ON: u32 = WARM + 3;
