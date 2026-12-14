@@ -64,17 +64,31 @@ struct Seen {
     /// the background was replaced: a whole-frame cover, a held or a stood
     /// frame draws no composite.
     matte: bool,
+    /// The background effect was on when the pair was taken; false for the
+    /// neutral frame.
+    effect: bool,
+    /// The size index `copy_for` gave the offered matte (`MATTE_SIZES`'
+    /// order), only when `matte` is true.
+    matte_index: Option<usize>,
 }
 
 impl Seen {
-    fn of(proof: &Published<'_>, mask_blurred: bool, masked: bool, had: bool) -> Seen {
+    fn of(
+        proof: &Published<'_>,
+        (mask_blurred, masked): (bool, bool),
+        effect: bool,
+        matte_index: Option<usize>,
+    ) -> Seen {
+        let matte = matte_index.is_some() && proof.policy() != PolicyOutput::Neutral;
         Seen {
             policy: proof.policy(),
             fallback: proof.fallback(),
             stood: proof.stood(),
             mask_blurred,
             masked,
-            matte: had && proof.policy() != PolicyOutput::Neutral,
+            matte,
+            effect,
+            matte_index: matte_index.filter(|_| matte),
         }
     }
 }
@@ -968,7 +982,12 @@ where
             let (mut seen, mut skipped) = (None, false);
             let preview = &mut self.preview;
             let matte = had.and_then(|index| self.matte.get(index));
+            // The index, kept before `had` names the presence alone.
+            let matte_index = had.filter(|_| matte.is_some());
             let had = matte.is_some();
+            // `render` is the current settings' style, read once with
+            // `send_pair`'s `effect_on`.
+            let effect = render.background != BackgroundEffect::None;
             note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
             let result = self.camera.send_with(|loan| {
                 let id = loan.id();
@@ -995,7 +1014,12 @@ where
                 let mask_blurred = frame.blurred_instead_of_mask();
                 let masked = mask_drawn(&frame, pair, render, had);
                 let proof = frame.publish(id).ok()?;
-                seen = Some(Seen::of(&proof, mask_blurred, masked, had));
+                seen = Some(Seen::of(
+                    &proof,
+                    (mask_blurred, masked),
+                    effect,
+                    matte_index,
+                ));
                 Some(proof)
             });
             Ok((result, seen, skipped))
@@ -1104,7 +1128,7 @@ where
                 tap.offer(&frame, MaskHint::NoBlur);
             }
             let proof = frame.publish(id).ok()?;
-            seen = Some(Seen::of(&proof, false, false, false));
+            seen = Some(Seen::of(&proof, (false, false), false, None));
             Some(proof)
         });
         self.mask_shown = false;
@@ -1161,6 +1185,15 @@ where
                             // Before `sent` counts this frame: its ordinal.
                             status.neutral_at = status.sent;
                             status.neutral_causes.count(cause);
+                        }
+                        if seen.effect && seen.policy != PolicyOutput::Neutral {
+                            status.timing.effect_frames += 1;
+                            let size = seen.matte_index;
+                            if let Some(slot) =
+                                size.and_then(|i| status.timing.matte_frames.get_mut(i))
+                            {
+                                *slot += 1;
+                            }
                         }
                     }
                     status.sent += 1;
@@ -2802,11 +2835,32 @@ mod tests {
 
         /// Stores a matte of `value` for `stamp`.
         fn put(&self, stamp: FrameStamp, value: u8) {
-            let mut matte = matte();
+            self.put_matte(matte(), stamp, value);
+        }
+
+        /// Stores a matte of the second size (the multiclass model's,
+        /// 256 x 256) of `value` for `stamp`.
+        fn put_square(&self, stamp: FrameStamp, value: u8) {
+            let kind = garim_vision::SegmenterKind::Multiclass;
+            self.put_matte(
+                Matte::new(kind.width(), kind.height()).unwrap(),
+                stamp,
+                value,
+            );
+        }
+
+        fn put_matte(&self, mut matte: Matte, stamp: FrameStamp, value: u8) {
             matte.alpha_mut().fill(value);
             matte.commit(stamp);
             let store = &self.context.shared.background.store;
             assert!(store.put(&matte, store.count()), "premise: stored");
+        }
+
+        /// The background effect's two counts: frames, and frames with a
+        /// matte by size.
+        fn counts(&self) -> (u64, [u64; 2]) {
+            let timing = self.status().timing;
+            (timing.effect_frames, timing.matte_frames)
         }
 
         fn last_offered(&self) -> Option<(u64, u8)> {
@@ -3073,5 +3127,138 @@ mod tests {
         assert_eq!(rig.last_offered(), None);
         assert_eq!(store.locks(), locks, "the store's lock");
         assert!(!rig.status().matte_available);
+    }
+
+    // --- The background effect's counts for the "loop stopped" line ---
+
+    #[test]
+    fn the_effect_off_counts_no_effect_frame() {
+        let mut rig = MatteRig::new(BackgroundEffect::None);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        for k in 0..3 {
+            let pair = rig.pair(k * 33, PolicyOutput::Covered);
+            rig.put(stamp_of(&pair), 200);
+            output.send_pair(&context, &pair);
+        }
+        assert_eq!(
+            rig.status().sent,
+            4,
+            "premise: the start-up frame and three"
+        );
+        assert_eq!(rig.counts(), (0, [0, 0]));
+    }
+
+    #[test]
+    fn every_effect_frame_with_a_matte_is_counted_in_its_sizes_counter() {
+        for (square, expected) in [(false, [3, 0]), (true, [0, 3])] {
+            let mut rig = MatteRig::new(BackgroundEffect::Blur);
+            let context = rig.context.clone();
+            let mut output = records_output(&context, Arc::clone(&rig.offered));
+            for k in 0..3 {
+                let pair = rig.pair(k * 33, PolicyOutput::Covered);
+                if square {
+                    rig.put_square(stamp_of(&pair), 200);
+                } else {
+                    rig.put(stamp_of(&pair), 200);
+                }
+                output.send_pair(&context, &pair);
+            }
+            assert_eq!(rig.counts(), (3, expected), "{square}");
+        }
+    }
+
+    #[test]
+    fn an_effect_frame_without_a_matte_is_counted_only_as_an_effect_frame() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        // A new generation's frames find no matte: two without, then one with.
+        for k in 0..2 {
+            output.send_pair(&context, &rig.pair(k * 33, PolicyOutput::Covered));
+        }
+        let with = rig.pair(66, PolicyOutput::Covered);
+        rig.put(stamp_of(&with), 200);
+        output.send_pair(&context, &with);
+        let (effect, mattes) = rig.counts();
+        assert_eq!(effect, 3);
+        assert_eq!(effect - mattes.iter().sum::<u64>(), 2);
+    }
+
+    /// Not counted: the neutral frame of a neutral plan, a composed frame
+    /// whose compose fell back to neutral (fresh at the take, late after
+    /// its draw), and a frame the driver did not take.
+    #[test]
+    fn a_neutral_frame_and_a_frame_the_driver_did_not_take_are_not_counted() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let neutral = rig.pair(0, PolicyOutput::Neutral);
+        rig.put(stamp_of(&neutral), 200);
+        output.send_pair(&context, &neutral);
+        assert_eq!(
+            rig.status().published,
+            Some(PolicyOutput::Neutral),
+            "premise"
+        );
+        output.camera.set_room(false);
+        let refused = rig.pair(33, PolicyOutput::Covered);
+        rig.put(stamp_of(&refused), 200);
+        output.send_pair(&context, &refused);
+        assert_eq!(rig.status().not_sent, 1, "premise: not taken");
+        assert_eq!(rig.counts(), (0, [0, 0]));
+
+        let now = Arc::clone(&rig.now);
+        let late = move || StandsLate {
+            now: Arc::clone(&now),
+            to: 5000,
+        };
+        let mut output = started(&context, late, None);
+        let fresh = rig.pair(100, PolicyOutput::Covered);
+        rig.put(stamp_of(&fresh), 200);
+        output.send_pair(&context, &fresh);
+        let status = rig.status();
+        assert_eq!(
+            (status.published, status.fallback),
+            (
+                Some(PolicyOutput::Neutral),
+                Some(Fallback::CoverFailed(LATE))
+            ),
+            "premise: the compose fell back"
+        );
+        assert_eq!(rig.counts(), (0, [0, 0]));
+    }
+
+    #[test]
+    fn a_frame_sent_again_is_not_counted() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let pair = rig.pair(0, PolicyOutput::Covered);
+        rig.put(stamp_of(&pair), 200);
+        output.send_pair(&context, &pair);
+        assert!(output.held.is_some(), "premise: held");
+        let before = rig.status();
+        rig.now.store(150, Ordering::SeqCst);
+        assert!(output.refresh_tick(&context), "premise: sent again");
+        let after = rig.status();
+        assert_eq!((after.sent, after.timing.resent), (before.sent + 1, 1));
+        assert_eq!(rig.counts(), (1, [1, 0]));
+    }
+
+    /// "Offered" is the matte's presence, not a composite drawn: a whole
+    /// frame cover with a matte in the store counts it.
+    #[test]
+    fn a_whole_frame_cover_with_a_matte_in_the_store_counts_as_offered() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let cover =
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+        let pair = rig.pair(0, cover);
+        rig.put(stamp_of(&pair), 200);
+        output.send_pair(&context, &pair);
+        assert_eq!(rig.status().published, Some(cover), "premise");
+        assert_eq!(rig.counts(), (1, [1, 0]));
     }
 }
