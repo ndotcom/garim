@@ -11,7 +11,7 @@ use crate::window::test_support::{
 };
 use egui::Key;
 use egui::accesskit::{Role, Toggled};
-use garim_core::{CoverStyle, WholeFrameFill};
+use garim_core::CoverStyle;
 
 use std::collections::BTreeSet;
 
@@ -696,7 +696,7 @@ fn every_face_lost_option_reads_its_line_as_its_description() {
     }
 }
 
-/// With 영상을 끄기 chosen (and an 이미지 fill stored), nothing is drawn
+/// With 영상을 끄기 chosen, nothing is drawn
 /// under its row: the group's items are its four options, no node is named
 /// as a fill choice or a link to the picker would be, and the freeze row
 /// starts where the cover row ends.
@@ -712,7 +712,6 @@ fn the_cover_option_has_no_rows_under_it() {
     for (locale, names) in retired {
         let user = UserSettings {
             face_lost: FaceLost::Cover,
-            face_lost_fill: WholeFrameFill::Image,
             ..UserSettings::default()
         };
         let mut screen = Screen::new(locale, user);
@@ -826,16 +825,14 @@ fn the_face_lost_rows_say_they_are_unused_while_covering_is_off() {
     }
 }
 
-/// Under every option, 영상을 끄기 and a stored 이미지 fill included, the
-/// face-lost group in the list is laid out exactly as [`choice_rows`] lays
-/// it out alone.
+/// Under every option, 영상을 끄기 included, the face-lost group in the
+/// list is laid out exactly as [`choice_rows`] lays it out alone.
 #[test]
 fn the_face_lost_group_is_plain_rows_under_every_option() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     for choice in FACE_LOST {
         let user = UserSettings {
             face_lost: choice.value,
-            face_lost_fill: WholeFrameFill::Image,
             ..UserSettings::default()
         };
         let tree = settings_in(Locale::En, &user, &english_start());

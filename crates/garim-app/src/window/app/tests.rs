@@ -3425,7 +3425,6 @@ fn the_saved_file_loads_back_as_the_choice() {
     let scratch = Scratch::new("round-trip");
     let loaded = UserSettings {
         face_lost: FaceLost::AsIs,
-        face_lost_fill: garim_core::WholeFrameFill::Image,
         margin: CoverMargin::VeryGenerous,
         ..UserSettings::default()
     };
@@ -5572,14 +5571,13 @@ fn choosing_blur_or_cover_asks_nothing_and_reaches_the_keeper() {
 }
 
 /// 영상을 끄기 reaches the keeper as the solid cover, with a picture ready
-/// or not and an 이미지 fill stored; a picture is named only under the 이미지
-/// background with one ready.
+/// or not; a picture is named only under the 이미지 background with one
+/// ready.
 #[test]
 fn choosing_cover_asks_for_the_solid_cover() {
     for background in [BackgroundEffect::None, BackgroundEffect::Picture] {
         for picture in [true, false] {
             let user = UserSettings {
-                face_lost_fill: WholeFrameFill::Image,
                 background,
                 ..UserSettings::default()
             };
@@ -18698,8 +18696,8 @@ fn refocus_after_as_is_lands_on_the_face_lost_group() {
     assert_eq!(focus_of(&tree).as_deref(), Some(FACE_LOST_GROUP));
 }
 
-/// Settings draws no picture under any face-lost choice, the 이미지 fill
-/// stored, so it makes no thumbnail.
+/// Settings draws no picture under any face-lost choice, so it makes no
+/// thumbnail.
 #[test]
 fn settings_makes_no_thumbnail() {
     for face_lost in [
@@ -18712,7 +18710,6 @@ fn settings_makes_no_thumbnail() {
         let mut app = with_pictures(System::Macos);
         let user = UserSettings {
             face_lost,
-            face_lost_fill: WholeFrameFill::Image,
             ..under_the_picture()
         };
         app.saved = Saved::new(user, CameraChoice::Automatic, None);

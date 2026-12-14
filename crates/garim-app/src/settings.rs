@@ -39,7 +39,6 @@
 //! | `mosaic` | `medium`, `fine`, `coarse` |
 //! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
 //! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
-//! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
 //! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio` |
@@ -78,8 +77,12 @@
 //! this process id left, is synced and renamed over the target, so a crash
 //! never leaves a partial file. Keys this build does not know are kept:
 //! `save` re-reads the file's table and overwrites only its own keys, so an
-//! older build does not drop what a newer one wrote. Comments and key order
-//! are not kept; the file is not meant for hand editing. The file is read
+//! older build does not drop what a newer one wrote; the one exception is
+//! `face-lost-fill`, a retired key that nothing reads, which `save` removes
+//! (loading writes nothing, so it stays until the next save). `camera`, a
+//! key this build reads, is removed when the default camera is chosen.
+//! Comments and key order are not kept; the file is not meant for hand
+//! editing. The file is read
 //! once, at start, and every save writes
 //! the stored value back, so an edit made while Garim runs is overwritten
 //! by the next save: edit it while Garim is not running. `rename` replaces a
@@ -142,11 +145,6 @@ pub struct UserSettings {
     pub emoji: EmojiChoice,
     /// 영상에서 얼굴을 못 찾을 때.
     pub face_lost: FaceLost,
-    /// 가릴 화면: the whole-frame cover's fill, kept while another
-    /// face-lost choice is made so it survives a switch away and back.
-    /// [`UserSettings::pipeline`] sends it as stored, except an image when
-    /// no picture exists.
-    pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
     /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
@@ -178,7 +176,6 @@ impl Default for UserSettings {
             mosaic: MosaicSize::default(),
             emoji: EmojiChoice::default(),
             face_lost: FaceLost::Blur,
-            face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
             background: BackgroundEffect::None,
             background_picture: BackgroundPicture::default(),
@@ -241,8 +238,7 @@ impl UserSettings {
     }
 }
 
-/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004), without the
-/// whole-frame cover's fill, which is [`UserSettings::face_lost_fill`].
+/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceLost {
     /// 영상 전체를 흐리게 하기, the default.
@@ -386,9 +382,10 @@ fn camera_from(table: &Table) -> CameraChoice {
 /// Writes `settings` and `camera` to `path` atomically, creating its
 /// directory (`camera` as the key `camera`, removed for
 /// [`CameraChoice::Automatic`]), and keeps the keys of the existing file
-/// this build does not know and the existing file's permissions. On any error the old file is left as it
-/// was, no temp file is left, and the error is returned for the caller to
-/// report.
+/// this build does not know, but for the retired `face-lost-fill`, which it
+/// removes, and the existing file's permissions. On any error the old file
+/// is left as it was, no temp file is left, and the error is returned for
+/// the caller to report.
 pub fn save(path: &Path, settings: &UserSettings, camera: &CameraChoice) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -517,13 +514,6 @@ fn settings_from(table: &Table) -> UserSettings {
             face_lost_name,
             defaults.face_lost,
         ),
-        face_lost_fill: read_key(
-            table,
-            "face-lost-fill",
-            &ALL_FILLS,
-            fill_name,
-            defaults.face_lost_fill,
-        ),
         margin: read_key(table, "margin", &ALL_MARGINS, margin_name, defaults.margin),
         background: read_key(
             table,
@@ -637,6 +627,9 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
             table.insert(CAMERA_KEY.to_owned(), Value::Table(stored));
         }
     }
+    // A retired key that nothing reads; as an unknown key it would otherwise
+    // be carried forward for ever.
+    table.remove("face-lost-fill");
     for (key, name) in [
         ("style", style_name(settings.style)),
         ("colour", swatch_name(settings.colour)),
@@ -644,7 +637,6 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
         ("mosaic", mosaic_name(settings.mosaic)),
         ("emoji", emoji_name(settings.emoji)),
         ("face-lost", face_lost_name(settings.face_lost)),
-        ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
         ("background", background_name(settings.background)),
         ("background-picture", settings.background_picture.name()),
@@ -772,15 +764,6 @@ const fn face_lost_name(face_lost: FaceLost) -> &'static str {
         FaceLost::Cover => "cover",
         FaceLost::Freeze => "freeze",
         FaceLost::AsIs => "as-is",
-    }
-}
-
-const ALL_FILLS: [WholeFrameFill; 2] = [WholeFrameFill::Solid, WholeFrameFill::Image];
-
-const fn fill_name(fill: WholeFrameFill) -> &'static str {
-    match fill {
-        WholeFrameFill::Solid => "solid",
-        WholeFrameFill::Image => "image",
     }
 }
 

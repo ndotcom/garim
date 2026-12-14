@@ -424,13 +424,12 @@ fn image_cover_follows_cover_policy_when_model_returns_nothing() {
 }
 
 /// 영상을 끄기 as the window asks for it, with a background picture that
-/// decodes and the 이미지 fill stored: the whole frame is the solid fill,
-/// and that is what is reported.
+/// decodes: the whole frame is the solid fill, and that is what is
+/// reported.
 #[test]
 fn the_cover_option_sends_and_reports_the_solid_fill() {
     let user = UserSettings {
         face_lost: FaceLost::Cover,
-        face_lost_fill: WholeFrameFill::Image,
         ..UserSettings::default()
     };
     let face_lost = user.pipeline(true).face_lost;

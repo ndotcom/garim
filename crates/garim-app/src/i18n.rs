@@ -976,13 +976,13 @@ mod tests {
             korean.label("state-strip-face-lost-image"),
             "얼굴을 못 찾아서 배경 이미지를 보내고 있어요"
         );
-        // A draft in both languages until the maintainer has seen it.
+        // The Korean is the maintainer's accepted text; the English a draft.
         let solid = "state-strip-face-lost-solid";
         assert_eq!(
             korean.label(solid),
             "얼굴을 못 찾아서 검은 화면을 보내고 있어요"
         );
-        assert!(marked_draft(KO_STATE, solid), "{solid} is not marked");
+        assert!(!marked_draft(KO_STATE, solid), "{solid} is still marked");
         assert!(marked_draft(EN_STATE, solid), "en {solid} is not marked");
         assert_eq!(korean.label("state-badge-not-connected"), "연결 안 됨");
         assert_eq!(
