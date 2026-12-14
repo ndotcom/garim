@@ -129,8 +129,9 @@ files; the `license-auditor` reads that change.
 **How they are drawn, and why not the other ways.** The files are embedded
 at compile time. A small parser of Garim's own reads the closed subset
 these files use (the path commands M, L, H, V, C, A in both cases, and
-`circle`) when an icon is first drawn; each path is painted as one stroke
-of a twelfth of the icon's box (Lucide's 2 on its grid of 24), with a
+`circle`) when an icon is first drawn; each sub-path (one `d` can hold
+several, and a file several paths) is painted as one stroke of a twelfth
+of the icon's box (Lucide's 2 on its grid of 24), with a
 filled circle of half that width at every open end and every join, which
 gives Lucide's round caps and joins (the toolkit's strokes have neither).
 The parser is total: a file outside the subset is an error, the icon is
@@ -160,9 +161,9 @@ Precedent for the chosen way, read at source by the UI lane's research
 (they disagree with the font's and the renderer's users above; the
 pictures decided for Garim): penumbra, an application on the same toolkit,
 keeps path strings and parses a subset when it paints
-(`alexanderalber/penumbra`, `crates/ui/src/icons.rs`, commit cbcf4d1: "24x24
-path data, no fill, stroke 2 with round caps"; "Round caps: a dot at each
-open end"); gamut, another, draws a filled circle of half the stroke's
+(`alexanderalber/penumbra`, `crates/ui/src/icons.rs`, commit cbcf4d1: path
+data on a grid of 24 painted as strokes, with a dot at each open end for
+the round caps); gamut, another, draws a filled circle of half the stroke's
 width at each open end (`dcervelli/gamut`, `src/ui/icon.rs`, commit
 57fd3f9); Android's VectorDrawable keeps path strings and parses them at
 run time (`libs/hwui/PathParser.cpp`).
