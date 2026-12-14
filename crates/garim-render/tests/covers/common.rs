@@ -56,7 +56,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
     }
 }
 
-/// `settings(style)` with the frame kept for 마지막 화면에서 멈추기.
+/// `settings(style)` with the frame kept for 마지막 장면에서 멈추기.
 pub fn keeping(style: CoverStyle) -> RenderSettings {
     RenderSettings {
         keep_covered: true,

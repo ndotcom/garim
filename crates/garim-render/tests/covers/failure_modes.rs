@@ -177,19 +177,22 @@ fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
 fn background_picture_sends_neutral_frame_when_model_errors_or_times_out() {
     let camera = pattern(size(64, 36));
     let setting = FaceLostSetting::StrongBlur;
-    let timed_out = StageError {
-        stage: Stage::Detect,
-        recovery: Recovery::Restart,
-    };
-    let mut pipeline = pipeline_with_picture(&camera);
-    let mut slot = uniform(camera.size(), [0; 4]);
     let face = [detected_face()];
-    let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
-    assert_eq!(covered.policy(), PolicyOutput::Covered);
-    let output = pipeline.run(&camera, (1, 33), Err(timed_out), setting, &mut slot);
-    assert!(output.is_neutral());
-    for (x, y) in output_positions(&output) {
-        assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+    for recovery in [Recovery::Retry, Recovery::Restart] {
+        let error = StageError {
+            stage: Stage::Detect,
+            recovery,
+        };
+        let mut pipeline = pipeline_with_picture(&camera);
+        let mut slot = uniform(camera.size(), [0; 4]);
+        let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+        assert_eq!(covered.policy(), PolicyOutput::Covered);
+        let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
+        assert!(output.is_neutral(), "{recovery:?}");
+        assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));
+        for (x, y) in output_positions(&output) {
+            assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+        }
     }
 }
 
@@ -462,7 +465,7 @@ const FREEZE: FaceLostSetting = FaceLostSetting::Freeze;
 const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 impl Pipeline {
-    /// 모자이크 with the frame kept for 마지막 화면에서 멈추기.
+    /// 모자이크 with the frame kept for 마지막 장면에서 멈추기.
     fn freezing(camera: &FrameBuffer) -> Pipeline {
         let mut pipeline = Pipeline::new(camera);
         pipeline.cover = cover(camera.size(), keeping(CoverStyle::Mosaic));

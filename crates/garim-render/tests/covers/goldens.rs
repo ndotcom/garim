@@ -224,7 +224,7 @@ fn golden_background_picture_alone() {
     assert_golden("whole_frame_image", &out);
 }
 
-/// 마지막 화면에서 멈추기: 모자이크 drawn over `FACES`, both detected, then
+/// 마지막 장면에서 멈추기: 모자이크 drawn over `FACES`, both detected, then
 /// the freeze drawn 1 s later on a uniform camera picture: the golden is
 /// the kept frame.
 #[test]

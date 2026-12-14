@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 마지막 화면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
+//! 마지막 장면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
 //! last frame it drew `Covered` with every face detected, sends it again
 //! while it is at most `FREEZE_BOUND` old by capture time, and otherwise
 //! draws the solid cover and says so (`CoverInput::drew_solid_instead`).

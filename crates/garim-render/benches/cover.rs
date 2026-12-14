@@ -163,7 +163,7 @@ fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
     }
 }
 
-/// 마지막 화면에서 멈추기 at 720p with 모자이크: a covered frame of one
+/// 마지막 장면에서 멈추기 at 720p with 모자이크: a covered frame of one
 /// detected face with the frame kept (the copy into the kept frame on
 /// every call), and the freeze sending that kept frame.
 fn freeze(c: &mut Criterion) {

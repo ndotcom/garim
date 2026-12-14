@@ -724,12 +724,18 @@ fn picture_loop(backgrounds: &Backgrounds, settings: Settings) -> Harness {
     harness
 }
 
-/// Delivers frame `n` and returns the first frame composed after it,
-/// skipping frames sent again: after a settings change a frame sent again
-/// would still show the old picture.
+/// Delivers frame `n` and returns the next sent frame, asserting that it
+/// was composed for its send, not sent again: after a settings change a
+/// frame sent again would still show the old picture. Under `PACED` the
+/// output thread sends a frame again only after `Limits::refresh()` (27 s
+/// of real time) without a pair (`pipeline/output.rs`, its run loop), and
+/// these tests deliver every frame at once, so none is sent again and the
+/// closing counts of sends hold.
 fn send_composed(harness: &mut Harness, n: u32, millis: u64) -> garim_vcam::fake::Sent {
     harness.deliver(n, millis);
-    harness.next_composed()
+    let (sent, resent) = harness.next_resent();
+    assert!(!resent, "frame {n} was sent again: {sent:?}");
+    sent
 }
 
 /// The picture in use stays while the new one is installed; the settings
