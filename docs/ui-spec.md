@@ -186,6 +186,18 @@ resizable in height only. From top to bottom:
   rows of a failed start arrives with the recovery work instead: what it
   does (start the camera again) exists already. It sits in the strip, at
   its trailing end.
+  THE WINDOW'S ICONS are Lucide's (maintainer, 2026-12-14: "Lucide 로
+  가자"; ADR-0005's amendment of that day): the gear, the help mark, the
+  back arrow, the close cross (the bar's, on Windows and Linux, and the
+  notice strip's), the navigation chevron and the mark after an address
+  that opens elsewhere. Each is drawn from its unmodified file as
+  strokes in an 18 pt box, stroke 1.5 pt, in the colour, hit area, name
+  and focus ring its place had before. As built (against the earlier own
+  drawings): gear about 15 pt across (16), help mark 15 (14), back arrow
+  10.5 wide (14), close cross 9 (12), chevron 4.5 × 9 (6 × 12), link mark
+  about 13.5 (12); none needs a larger box (the UI lane's look decision
+  from the built pictures). Garim's own marks stay its own: the tick and
+  its badge, the radio mark, the mask-shape outlines, the tray glyphs.
 - **Preview** (16:9, full content width), with the state badge at its top
   left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only

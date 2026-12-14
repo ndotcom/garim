@@ -6,6 +6,7 @@ use super::*;
 use crate::i18n::Locale;
 use crate::theme::contrast::{luminance, ratio};
 use crate::theme::tokens::{DARK, LIGHT};
+use crate::window::icons::{self, Icon};
 use crate::window::test_support::{Tree, bounds, click, each_shape, frame, painted_texts, themed};
 use egui::accesskit::{Node, Role, Toggled};
 use egui::epaint::{CircleShape, RectShape, TextShape};
@@ -1275,13 +1276,22 @@ fn link(tree: &Tree) -> Option<&Node> {
     tree.of_role(Role::Link)
 }
 
-/// The three-point strokes (the chevron's shape) inside `area`.
+/// The lines inside `area` drawn as Lucide's chevron in an 18-pt box,
+/// wherever it is placed and in whatever colour.
 fn chevrons_in(tree: &Tree, area: Rect) -> usize {
+    let model = icons::shapes(Icon::ChevronRight, Pos2::ZERO, 18.0, Color32::WHITE);
+    let Some(Shape::Path(model)) = model.first() else {
+        panic!("the chevron draws no line")
+    };
     let mut found = 0;
     each_shape(tree, &mut |shape| {
         if let Shape::Path(path) = shape
-            && path.points.len() == 3
+            && path.points.len() == model.points.len()
             && path.points.iter().all(|point| area.contains(*point))
+            && path.points.iter().zip(&model.points).all(|(at, like)| {
+                let moved = *at - path.points[0];
+                (moved - (*like - model.points[0])).length() < 1e-3
+            })
         {
             found += 1;
         }
@@ -1366,6 +1376,24 @@ fn the_link_always_shows_its_chevron() {
         let (tree, _, _) = with_link(&Strings::new(locale));
         let rect = bounds(link(&tree).expect("no link"));
         assert_eq!(chevrons_in(&tree, rect), 1, "{locale:?}");
+    }
+    // Exactly the icon's shapes, at the box's centre at the link's right
+    // end, in `fg-neutral`, opaque in both themes.
+    let strings = english();
+    let user = with_background(BackgroundEffect::Picture);
+    for theme in THEMES {
+        let colour = tokens::palette(theme).fg_neutral.color32();
+        assert_eq!(colour.a(), 255, "{theme:?}");
+        let ctx = themed();
+        ctx.set_theme(theme);
+        let picking = (&strings, &user, true);
+        let (tree, _, _) = draw_link(&ctx, picking, &mut EmojiPictures::new(), vec![]);
+        let rect = bounds(link(&tree).expect("no link"));
+        let centre = pos2(rect.right() - 9.0, rect.center().y);
+        assert!(
+            icons::is_painted(&tree, Icon::ChevronRight, centre, 18.0, colour),
+            "{theme:?}"
+        );
     }
 }
 
