@@ -200,7 +200,9 @@ resizable in height only. From top to bottom:
   - 가리는 방식: 마스크 / 모자이크 / 이모지 / 비활성
   - 마스크 색: two shape buttons, a 1 px divider, then six round
     swatches, all of a swatch's 32 px and at the swatches' 16 px gaps;
-    the selected colour's name at the right end of the label row
+    the selected colour's name is not shown (maintainer, 2026-12-14:
+    the name's text is removed; each swatch keeps its name for a
+    screen reader)
   - 배경: 그대로 / 흐림 / 이미지
   The 배경 row came with the background effect (#676; maintainer,
   2026-12-02, on the layout leaving room for it).
@@ -212,7 +214,7 @@ so changing the mode never moves the other controls or resizes the window.
 
 | 가리는 방식 | Middle control |
 | --- | --- |
-| 마스크 | 마스크 색: two shape buttons, a divider, six swatches; colour name on the right |
+| 마스크 | 마스크 색: two shape buttons, a divider, six swatches; no colour name shown |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six choices, name on the right |
 | 비활성 | no control: one sentence, "얼굴을 가리지 않아요" |
@@ -999,6 +1001,14 @@ operating-system notification needs a permission and can be switched off.
 
 ## 7. Settings (one screen)
 
+A line separates the groups (maintainer, 2026-12-14, with the request
+that removed the colour's name): 1 pt, `stroke-neutral-weak`, inset
+16 px as the rows' text, under each group and before the 가림 정보
+row, with 8 px between it and the next heading's own 16 px; none above
+the first group, none after the last, none inside a group. At a
+fractional display scale it is 1 or 2 physical pixels, as the mask
+row's divider is.
+
 | Setting | Values |
 | --- | --- |
 | 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
@@ -1318,8 +1328,9 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   the ring, and does not take focus away from a control that had it.
   Each item has a name and a selected state; the control has the label
   as its name (a group with no visible label, the mask's shape buttons,
-  has a name of its own); the name shown at the right of the label row is not a
-  separate element (maintainer, 2026-12-02).
+  has a name of its own); the name shown at the right of the label row
+  (the emoji row only; the mask's colour row shows none since
+  2026-12-14) is not a separate element (maintainer, 2026-12-02).
 - Text follows display scaling and a high-contrast theme exists (not in
   0.1.0: 0.1.0 has neither). What 0.1.0 has: every control shows a
   visible focus ring, and the design tokens' contrast is checked by a
