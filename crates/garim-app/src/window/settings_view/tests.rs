@@ -1061,6 +1061,24 @@ fn in_theme(theme: egui::Theme) -> egui::Context {
     ctx
 }
 
+/// 가림 정보's chevron is Lucide's, in an 18-pt box 16 in from the row's
+/// end, in `fg-neutral`, opaque in both themes.
+#[test]
+fn the_about_rows_chevron_is_lucides_in_fg_neutral_in_both_themes() {
+    use crate::window::icons::{self, Icon};
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let colour = tokens::palette(theme).fg_neutral.color32();
+        assert_eq!(colour.a(), 255, "{theme:?}");
+        let (tree, strings) = whole_settings(&in_theme(theme), Locale::En, EVERYTHING, Vec::new());
+        let about = rect_of(&tree, &strings.label(ABOUT_ID));
+        let centre = pos2(about.right() - space::X4 - 9.0, about.center().y);
+        assert!(
+            icons::is_painted(&tree, Icon::ChevronRight, centre, 18.0, colour),
+            "{theme:?}"
+        );
+    }
+}
+
 #[test]
 fn a_divider_stands_between_groups_and_never_first_or_last() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {

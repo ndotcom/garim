@@ -47,6 +47,7 @@ use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{self, CameraItems};
 use crate::window::group::{self, Item, ItemLook, focus_ring};
+use crate::window::icons::{self, Icon};
 
 const WRAP: TextWrapMode = TextWrapMode::Wrap;
 const CUT: TextWrapMode = TextWrapMode::Truncate;
@@ -741,8 +742,8 @@ fn about_row(ui: &mut Ui, strings: &Strings) -> bool {
         focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
     }
     let chevron_centre = pos2(rect.right() - space::X4 - CHEVRON / 2.0, rect.center().y);
-    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
-    chevron(painter, chevron_centre, stroke);
+    let colour = palette.fg_neutral.color32();
+    icons::paint(painter, Icon::ChevronRight, chevron_centre, CHEVRON, colour);
     let version = text(ui, VERSION, &tokens::T4_REGULAR, f32::INFINITY, CUT, true);
     let suffix_right = chevron_centre.x - CHEVRON / 2.0 - space::X1;
     let suffix_left = suffix_right - version.size().x;
@@ -758,19 +759,6 @@ fn about_row(ui: &mut Ui, strings: &Strings) -> bool {
 
 /// The chevron's box: the bar's icon box.
 const CHEVRON: f32 = 18.0;
-
-/// The chevron at the end of a link row, an own drawing in the 18-point
-/// box the bar's icons use: two strokes meeting at a point towards the
-/// trailing edge, 12 points tall. Also drawn after the main view's link
-/// 이미지 바꾸기, which opens another screen as this row does.
-pub(crate) fn chevron(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    let points = vec![
-        centre + vec2(-3.0, -6.0),
-        centre + vec2(3.0, 0.0),
-        centre + vec2(-3.0, 6.0),
-    ];
-    painter.line(points, stroke);
-}
 
 /// `text` on the window's floating surface (`bg-layer-floating`,
 /// `t4-regular` in `fg-neutral`, 12 by 16 of padding, wrapped and never
