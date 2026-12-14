@@ -699,6 +699,95 @@ fn the_fill_rows_show_only_under_the_whole_frame_cover() {
     }
 }
 
+/// The face-lost group drawn in `locale` with the default choice and with
+/// 화면 전체를 가리기 chosen (its fill block open), each with its tree.
+fn face_lost_screens(locale: Locale) -> [(Screen, Tree); 2] {
+    [UserSettings::default(), covering(WholeFrameFill::Solid)].map(|user| {
+        let mut screen = Screen::new(locale, user);
+        let tree = screen.pass(Vec::new());
+        (screen, tree)
+    })
+}
+
+/// Every option of 영상에서 얼굴을 못 찾을 때 has a line under its name, and
+/// the line as painted in the window takes one or two rows.
+#[test]
+fn every_face_lost_option_has_a_line_of_at_most_two_rows() {
+    for locale in [Locale::Ko, Locale::En] {
+        for (screen, tree) in face_lost_screens(locale) {
+            let open = screen.user.face_lost;
+            for choice in FACE_LOST {
+                let id = choice
+                    .detail_id
+                    .unwrap_or_else(|| panic!("{:?}", choice.value));
+                let line = screen.label(id);
+                let painted = crate::window::test_support::painted_texts(&tree, &line);
+                let [galley] = &painted[..] else {
+                    panic!("{locale:?} {open:?}: {id} painted {} times", painted.len());
+                };
+                let rows = galley.galley.rows.len();
+                assert!((1..=2).contains(&rows), "{locale:?} {open:?} {id}: {rows}");
+            }
+        }
+    }
+}
+
+/// Each option's node carries its line as its description; every line
+/// differs from its option's name and from the other options' lines.
+#[test]
+fn every_face_lost_option_reads_its_line_as_its_description() {
+    for locale in [Locale::Ko, Locale::En] {
+        let [(screen, tree), _] = face_lost_screens(locale);
+        let mut lines = BTreeSet::new();
+        for choice in FACE_LOST {
+            let id = choice
+                .detail_id
+                .unwrap_or_else(|| panic!("{:?}", choice.value));
+            let line = screen.label(id);
+            let name = screen.label(choice.label_id);
+            let node = tree.named(&name).unwrap_or_else(|| panic!("no {name}"));
+            assert_eq!(node.description(), Some(line.as_str()), "{locale:?}");
+            assert_ne!(line, name, "{locale:?}");
+            assert!(lines.insert(line), "{locale:?}: {id} repeats a line");
+        }
+    }
+}
+
+/// With 화면 전체를 가리기 chosen, the 가릴 화면 block (its group's bounds and
+/// its painted header) starts at or below the end of the cover row's line,
+/// in both languages: the block is placed under the whole row, not under
+/// its name alone.
+#[test]
+fn the_fill_block_starts_below_the_cover_rows_line() {
+    for locale in [Locale::Ko, Locale::En] {
+        let [_, (screen, tree)] = face_lost_screens(locale);
+        let line = screen.label("settings-cover-detail");
+        let painted = crate::window::test_support::painted_texts(&tree, &line);
+        let [detail] = &painted[..] else {
+            panic!(
+                "{locale:?}: the cover's line painted {} times",
+                painted.len()
+            );
+        };
+        let line_bottom = detail.pos.y + detail.galley.size().y;
+        let header = screen.label(FILL_ID);
+        let group = tree
+            .nodes
+            .iter()
+            .find(|node| node.role() == Role::RadioGroup && node.label() == Some(header.as_str()))
+            .expect("the fill group");
+        let painted = crate::window::test_support::painted_texts(&tree, &header);
+        let [heading] = &painted[..] else {
+            panic!("{locale:?}: {header} painted {} times", painted.len());
+        };
+        let top = bounds(group).top().min(heading.pos.y);
+        assert!(
+            top >= line_bottom,
+            "{locale:?}: block {top}, line ends {line_bottom}"
+        );
+    }
+}
+
 /// The bounds of the node named `name`.
 fn rect_of(tree: &Tree, name: &str) -> Rect {
     bounds(tree.named(name).unwrap_or_else(|| panic!("no {name}")))

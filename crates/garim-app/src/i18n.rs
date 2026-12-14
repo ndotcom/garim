@@ -1358,12 +1358,10 @@ mod tests {
         }
     }
 
-    /// The Settings list's Korean is ui-spec 7's or the maintainer's
-    /// accepted text (2026-12-02; the two notes, 2026-12-09; 가릴 화면 and
-    /// its two choices are ui-spec 7's own words; 자동 업데이트 and its two
-    /// choices, the coordinator's words of 2026-12-13), character
-    /// for character, with no draft mark; every English line of it is a
-    /// draft.
+    /// The listed ids, the freeze option's line among them, are accepted
+    /// Korean, character for character, with no draft mark, and each
+    /// English line of them is a marked draft; the lines under the blur and
+    /// cover options are drafts in both languages and marked as such.
     #[test]
     fn the_settings_list_text_is_exact_and_its_drafts_marked() {
         let korean = Strings::new(Locale::Ko);
@@ -1383,6 +1381,10 @@ mod tests {
             (
                 "settings-as-is-detail",
                 "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.",
+            ),
+            (
+                "settings-freeze-detail",
+                "너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요.",
             ),
             (
                 "confirm-as-is-title",
@@ -1405,6 +1407,20 @@ mod tests {
         ] {
             assert_eq!(korean.label(id), text, "{id}");
             assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
+            assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
+        }
+        for (id, text) in [
+            (
+                "settings-blur-detail",
+                "얼굴을 못 찾으면 화면 전체를 강하게 흐려요.",
+            ),
+            (
+                "settings-cover-detail",
+                "얼굴을 못 찾으면 단색이나 이미지로 화면 전체를 가려요.",
+            ),
+        ] {
+            assert_eq!(korean.label(id), text, "{id}");
+            assert!(marked_draft(KO_SETTINGS, id), "{id} is not marked");
             assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
         }
     }

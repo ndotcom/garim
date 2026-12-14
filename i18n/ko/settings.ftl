@@ -25,8 +25,11 @@ settings-face-lost-note = 잠깐 놓친 정도면 계속 가려 둬요.
 # draft (covering off): not yet confirmed by the maintainer
 settings-face-lost-off-note = 가리는 방식이 비활성인 동안에는 쓰이지 않아요
 settings-mask-note = 마스크는 하관을 가려 줘요.
-# draft (F3): not yet confirmed by the maintainer
-settings-freeze-detail = 얼굴을 가린 마지막 화면에서 멈춰요. 그 화면에서 가려지지 않은 얼굴이나 얼굴 일부는 최대 1분 동안 그대로 보이고, 1분이 지나거나 가리기 설정을 바꾸면 화면 전체를 가려요.
+# draft (face-lost lines): not yet confirmed by the maintainer
+settings-blur-detail = 얼굴을 못 찾으면 화면 전체를 강하게 흐려요.
+# draft (face-lost lines): not yet confirmed by the maintainer
+settings-cover-detail = 얼굴을 못 찾으면 단색이나 이미지로 화면 전체를 가려요.
+settings-freeze-detail = 너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요.
 settings-as-is-detail = 얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.
 confirm-as-is-title = 얼굴을 못 찾으면 화면을 그대로 보여줄까요?
 confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.

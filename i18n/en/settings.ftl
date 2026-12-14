@@ -36,8 +36,12 @@ settings-face-lost-note = A brief loss keeps the face covered.
 settings-face-lost-off-note = Not used while Cover style is Off
 # draft (mask style): not yet confirmed by the maintainer
 settings-mask-note = The mask covers the lower half of your face.
+# draft (face-lost lines): not yet confirmed by the maintainer
+settings-blur-detail = When no face is found, the whole picture is blurred strongly.
+# draft (face-lost lines): not yet confirmed by the maintainer
+settings-cover-detail = When no face is found, a solid colour or an image covers the whole picture.
 # draft (F3): not yet confirmed by the maintainer
-settings-freeze-detail = Stays on the last picture in which faces were covered. A face, or part of one, that the picture did not cover stays visible for up to a minute; after a minute, or when a cover setting changes, the whole picture is covered.
+settings-freeze-detail = When the face cannot be covered, such as when you turn far aside, the picture pauses on the last covered scene.
 # draft (A4-6): not yet confirmed by the maintainer
 settings-as-is-detail = When no face is found, the picture goes out uncovered.
 # draft (A4-6): not yet confirmed by the maintainer
