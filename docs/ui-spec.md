@@ -1330,8 +1330,10 @@ the macOS bundle's line. 문제 진단 is not in 0.1.0.
    read (shown in full as text; the screen opens nothing). Then the
    copyright line. Then, under the heading 가림에 들어 있는 것, one
    entry per bundled part: its name, what it is for in one short
-   sentence, its copyright line as its own licence file states it, and
-   its licence; the Rust libraries are one entry that names the
+   sentence, its licence (an identifier, or for a few a short
+   translated line that says more, such as "CC0 1.0, as published on
+   Wikimedia Commons") and, where its licence file gives one, its
+   copyright line, quoted whole; the Rust libraries are one entry that names the
    generated bundle of their licences. The entries are a fixed list in
    the program, in step with `THIRD_PARTY.md` and the models' cards; no
    file is read at run time to draw the screen, and the screen says
