@@ -1422,6 +1422,68 @@ for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_mul
         "check-bundle: licences: Contents/Resources/licenses/models/$model/MODEL_CARD.md is missing"
 done
 
+# A model's NOTICE is required in the bundle when the directory beside the
+# manifest holds <model>/NOTICE. The tree holds the fixture manifest and,
+# per case, one written NOTICE, removed again by its path when the cases
+# that need it are done. Its name holds a space, so a check that splits the
+# manifest's path fails these cases.
+notice_tree="$tmp/notice tree"
+mkdir -p "$notice_tree"
+cp "$manifest" "$notice_tree/MANIFEST.toml"
+# run_notice_check: the check on $app with the tree's manifest.
+run_notice_check() {
+    status=0
+    out=$("$check" "$app" --manifest "$notice_tree/MANIFEST.toml" 2>&1) || status=$?
+}
+notice_models=(yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass)
+for model in "${notice_models[@]}"; do
+    mkdir -p "$notice_tree/$model"
+    echo "fixture notice of $model" >"$notice_tree/$model/NOTICE"
+    fresh "a_model_notice_in_the_tree_missing_from_the_bundle_fails_$model"
+    run_notice_check
+    others=()
+    for other in "${notice_models[@]}"; do
+        [[ $other == "$model" ]] || others+=("!models/$other/NOTICE")
+    done
+    verdict "a_model_notice_in_the_tree_missing_from_the_bundle_fails ($model)" 1 \
+        "check-bundle: licences: Contents/Resources/licenses/models/$model/NOTICE is missing" "${others[@]}"
+    rm "$notice_tree/$model/NOTICE"
+done
+
+echo 'fixture notice of yunet' >"$notice_tree/yunet/NOTICE"
+fresh an_empty_model_notice_in_the_bundle_fails
+: >"$(licenses_of)/models/yunet/NOTICE"
+run_notice_check
+verdict an_empty_model_notice_in_the_bundle_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/yunet/NOTICE is empty'
+
+fresh a_model_notice_that_is_a_directory_in_the_bundle_fails
+mkdir "$(licenses_of)/models/yunet/NOTICE"
+run_notice_check
+verdict a_model_notice_that_is_a_directory_in_the_bundle_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/yunet/NOTICE is missing'
+
+fresh a_model_notice_in_the_tree_and_the_bundle_passes
+echo 'fixture notice of yunet' >"$(licenses_of)/models/yunet/NOTICE"
+run_notice_check
+verdict a_model_notice_in_the_tree_and_the_bundle_passes 0 '!check-bundle: licences:'
+
+# A manifest named without a directory is read from the working directory,
+# and the NOTICE beside it is still required.
+fresh a_bare_manifest_name_reads_the_notice_beside_it
+status=0
+out=$(cd "$notice_tree" && "$check" "$app" --manifest MANIFEST.toml 2>&1) || status=$?
+verdict a_bare_manifest_name_reads_the_notice_beside_it 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/yunet/NOTICE is missing'
+rm "$notice_tree/yunet/NOTICE"
+
+# A NOTICE in the tree that is not a regular file is not one to ship.
+mkdir "$notice_tree/yunet/NOTICE"
+fresh a_notice_directory_in_the_tree_requires_nothing
+run_notice_check
+verdict a_notice_directory_in_the_tree_requires_nothing 0 '!NOTICE'
+rmdir "$notice_tree/yunet/NOTICE"
+
 fresh a_missing_copyright_fails
 plutil -remove NSHumanReadableCopyright "$app/Contents/Info.plist"
 run_check
@@ -1716,6 +1778,119 @@ run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extensi
     --plist "$host_plist" --out "$tmp/linked-app/HostBundle"
 [[ -f $tmp/victim2/Garim.app/marker && -L $tmp/linked-app/HostBundle/Garim.app ]] || status=999
 verdict a_linked_garim_app_is_refused 64
+
+# ---- cases: bundle-host.sh carries a model's NOTICE -----------------------
+
+# What the real models/ holds as NOTICE, per model: its SHA-256, or a word.
+# Compared again after the cases, which must never write into it.
+real_notices() {
+    local model f
+    for model in "${notice_models[@]}"; do
+        f=$repository/models/$model/NOTICE
+        if [[ -f $f ]]; then
+            shasum -a 256 "$f"
+        elif [[ -e $f || -L $f ]]; then
+            echo "$f present, not a file"
+        else
+            echo "$f absent"
+        fi
+    done
+}
+real_notices_before=$(real_notices)
+
+# A tree of its own that bundle-host.sh takes for the repository: every
+# top-level entry linked to the real repository's except models/ and
+# assets/; assets/ is a copy (package_asset_licences.sh walks it with find,
+# which does not follow a starting link). models/ is a real directory, and
+# each model's a real directory whose entries link to the repository's
+# files, a NOTICE never linked, so a NOTICE written here can never land in
+# the real models/.
+mkdir "$tmp/notice-repo"
+notice_repo=$(cd "$tmp/notice-repo" && pwd)
+for entry in "$repository"/* "$repository"/.[!.]*; do
+    case $(basename "$entry") in models | assets) continue ;; esac
+    [[ -e $entry ]] || continue
+    ln -s "$entry" "$notice_repo/$(basename "$entry")"
+done
+cp -R "$repository/assets" "$notice_repo/assets"
+mkdir "$notice_repo/models"
+ln -s "$repository/models/MANIFEST.toml" "$notice_repo/models/MANIFEST.toml"
+notice_tree_ok=1
+for model in "${notice_models[@]}"; do
+    if [[ -L $notice_repo/models || -L $notice_repo/models/$model || -e $notice_repo/models/$model ]]; then
+        notice_tree_ok=0
+        continue
+    fi
+    mkdir "$notice_repo/models/$model"
+    for f in "$repository/models/$model"/*; do
+        [[ $(basename "$f") != NOTICE ]] || continue
+        ln -s "$f" "$notice_repo/models/$model/$(basename "$f")"
+    done
+done
+notice_model=face_landmarks_detector
+notice_target=$notice_repo/models/$notice_model/NOTICE
+# notice_writable: neither models/ nor the model's directory is a link.
+notice_writable() { [[ $notice_tree_ok -eq 1 && ! -L $notice_repo/models && ! -L $notice_repo/models/$notice_model ]]; }
+
+# assemble_notice_tree <.../HostBundle>: the tree's own bundle-host.sh,
+# called by the tree's spelling so that its root is the tree.
+assemble_notice_tree() {
+    status=0
+    out=$("$notice_repo/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
+        --extension "$extension_src" --plist "$host_plist" --out "$1" 2>&1) || status=$?
+}
+# check_notice_tree <Garim.app>: the check with the tree's manifest and i18n.
+check_notice_tree() {
+    status=0
+    out=$("$check" "$1" --manifest "$notice_repo/models/MANIFEST.toml" --i18n "$notice_repo/i18n" 2>&1) ||
+        status=$?
+}
+
+notice_app=$tmp/notice-out/HostBundle/Garim.app
+notice_licenses=$notice_app/Contents/Resources/licenses/models
+status=999
+out="the tree could not be written safely"
+if notice_writable && [[ ! -L $notice_target && ! -e $notice_target ]]; then
+    echo 'fixture notice' >"$notice_target"
+    assemble_notice_tree "$tmp/notice-out/HostBundle"
+    if [[ $status -eq 0 ]]; then
+        # cmp is what proves the assembly's root was the tree.
+        cmp -s "$notice_target" "$notice_licenses/$notice_model/NOTICE" || status=999
+        for model in "${notice_models[@]}"; do
+            [[ $model == "$notice_model" || ! -e $notice_licenses/$model/NOTICE ]] || status=999
+        done
+    fi
+    if [[ $status -eq 0 ]]; then check_notice_tree "$notice_app"; fi
+fi
+notice_copied=0
+[[ $status -ne 0 ]] || notice_copied=1
+verdict bundle_host_copies_a_model_notice_when_the_tree_has_one 0 '!check-bundle: licences:'
+
+# Meaningful only on the bundle the case above found good.
+if [[ $notice_copied -eq 1 && -f $notice_licenses/$notice_model/NOTICE ]]; then
+    rm "$notice_licenses/$notice_model/NOTICE"
+    check_notice_tree "$notice_app"
+else
+    status=999
+    out="the assembly case above did not pass"
+fi
+verdict "bundle_host_copies_a_model_notice_when_the_tree_has_one (removed from the bundle)" 1 \
+    "check-bundle: licences: Contents/Resources/licenses/models/$notice_model/NOTICE is missing"
+
+status=999
+out="the tree could not be written safely"
+if notice_writable && [[ ! -L $notice_target && -f $notice_target ]]; then
+    : >"$notice_target"
+    assemble_notice_tree "$tmp/notice-out-empty/HostBundle"
+    if [[ $status -eq 0 ]]; then check_notice_tree "$tmp/notice-out-empty/HostBundle/Garim.app"; fi
+fi
+verdict an_empty_notice_in_the_tree_fails_the_assembled_bundle 1 \
+    "check-bundle: licences: Contents/Resources/licenses/models/$notice_model/NOTICE is empty"
+
+status=0
+out=$(real_notices)
+[[ $out == "$real_notices_before" ]] || status=999
+verdict the_real_models_notices_are_untouched 0
 
 # ---- cases: usage-string.sh, the reader of the usage description ---------
 
