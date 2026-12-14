@@ -3932,12 +3932,13 @@ mod tests {
         p.on(3, 200);
         p.take();
         p.finish(Outcome::Failed(FailureKind::Restart));
-        p.on(4, 300);
+        // Both frames inside the wait (`WAIT` from the failed input's 200 ms).
+        p.on(4, 220);
         assert_eq!(p.stage.on, SegmenterKind::Landscape, "premise");
         p.off();
         p.flags.clear_asked();
         let asks = p.asks();
-        p.on(5, 400);
+        p.on(5, 250);
         assert_eq!(p.asks(), asks + 1, "asked at the switch-on");
     }
 
