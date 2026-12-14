@@ -1427,8 +1427,8 @@ struct App {
     focused_at_end: Option<Id>,
     /// The keeper's list of cameras as last read.
     cameras: Cameras,
-    /// 카메라 선택 opened Settings: the camera group takes the keyboard
-    /// focus once a pass has drawn it. Cleared on leaving Settings and on
+    /// 카메라 선택 opened Settings: the camera select's field takes the
+    /// keyboard focus once a pass has drawn it. Cleared on leaving Settings and on
     /// hiding.
     focus_camera_group: bool,
     /// The example's start on the open language list or on the language
@@ -2137,8 +2137,9 @@ impl App {
         }
     }
 
-    /// 카메라 선택: Settings, with the camera group to take the keyboard
-    /// focus (which also brings it into view) once a pass has drawn it.
+    /// 카메라 선택: Settings, with the camera select's field to take the
+    /// keyboard focus (which also brings it into view) once a pass has
+    /// drawn it.
     fn open_camera_group(&mut self, ctx: &egui::Context) {
         self.set_screen(ctx, Screen::Settings);
         self.focus_camera_group = true;
@@ -2667,8 +2668,14 @@ impl App {
             }
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it. An open
-            // language list takes the Escape that closes it.
-            let list_open = select::is_open(ui.ctx(), settings_view::language_select());
+            // list, the language's or the camera's, takes the Escape that
+            // closes it.
+            let list_open = [
+                settings_view::language_select(),
+                settings_view::camera_group(),
+            ]
+            .into_iter()
+            .any(|id| select::is_open(ui.ctx(), id));
             if first_escape(ui)
                 && !self.dialog_open()
                 && !list_open
@@ -3039,12 +3046,14 @@ impl App {
         };
     }
 
-    /// After a sub-screen's paint: the camera group takes the focus asked
-    /// for by 카메라 선택 once it is drawn (`camera_shown`).
+    /// After a sub-screen's paint: the camera select's field takes the
+    /// focus asked for by 카메라 선택 once it is drawn (`camera_shown`); it
+    /// brings itself into view in the next pass, as a control the keyboard
+    /// focuses does, and its list stays closed.
     fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool) {
         if camera_shown && std::mem::take(&mut self.focus_camera_group) {
-            let group = settings_view::camera_group();
-            ctx.memory_mut(|memory| memory.request_focus(group));
+            let field = settings_view::camera_group();
+            ctx.memory_mut(|memory| memory.request_focus(field));
         }
     }
 

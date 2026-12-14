@@ -8839,6 +8839,40 @@ fn settings_listed(ctx: &egui::Context, app: &mut App) -> Tree {
 
 const TWO: [(&str, &str); 2] = [("a", "Desk"), ("b", "Room")];
 
+/// The camera select's node in `tree`: the combo box labelled by the
+/// heading 카메라.
+fn camera_combo<'t>(tree: &'t Tree, app: &App) -> Option<&'t egui::accesskit::Node> {
+    let title = app.strings.label("settings-camera");
+    let heading = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::Label && node.value() == Some(title.as_str()))
+        .map(|at| tree.ids[at])?;
+    tree.nodes
+        .iter()
+        .find(|node| node.role() == Role::ComboBox && node.labelled_by().contains(&heading))
+}
+
+/// The camera select's list opened by a click on its field; the centre of
+/// the option `name` in it.
+fn camera_option_at(ctx: &egui::Context, app: &mut App, name: &str) -> Pos2 {
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let field = bounds(camera_combo(&tree, app).expect("no camera select"));
+    click(ctx, field.center(), |ui| app.both(ui));
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::ListBoxOption && node.label() == Some(name))
+        .unwrap_or_else(|| panic!("no option {name}"));
+    bounds(node).center()
+}
+
+/// Whether the camera select's list is open.
+fn camera_list_open(ctx: &egui::Context) -> bool {
+    select::is_open(ctx, settings_view::camera_group())
+}
+
 #[test]
 fn choosing_a_camera_tells_the_keeper_and_saves() {
     let scratch = Scratch::new("camera");
@@ -8848,7 +8882,7 @@ fn choosing_a_camera_tells_the_keeper_and_saves() {
     let (mut app, seen) = cams_app(twins, CameraChoice::Automatic, Some(scratch.file()));
     let ctx = themed();
     settings_listed(&ctx, &mut app);
-    let at = item_at(&ctx, &mut app, "Cam (2)");
+    let at = camera_option_at(&ctx, &mut app, "Cam (2)");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Cam"));
     logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
@@ -8878,7 +8912,7 @@ fn choosing_the_default_removes_the_key() {
     let default = app
         .strings
         .with_camera_name("settings-camera-default-named", "Desk");
-    let at = item_at(&ctx, &mut app, &default);
+    let at = camera_option_at(&ctx, &mut app, &default);
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, CameraChoice::Automatic);
     logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
@@ -9304,7 +9338,7 @@ fn note_shown(run: &mut Reading) -> bool {
 fn the_note_shows_only_while_a_running_loop_stands_on_another_choice() {
     let mut run = reading_on_settings(CameraChoice::Automatic);
     assert!(!note_shown(&mut run), "nothing was changed");
-    let at = item_at(&run.ctx, &mut run.app, "Room");
+    let at = camera_option_at(&run.ctx, &mut run.app, "Room");
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert!(
         run.app
@@ -9327,17 +9361,17 @@ fn the_note_shows_after_a_chosen_camera_is_changed_back_to_the_default_while_a_r
         .app
         .strings
         .with_camera_name("settings-camera-default-named", "Desk");
-    let at = item_at(&run.ctx, &mut run.app, &default);
+    let at = camera_option_at(&run.ctx, &mut run.app, &default);
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert_eq!(run.app.saved.camera, CameraChoice::Automatic);
     assert!(note_shown(&mut run));
 }
 
 /// The chosen camera's row on the main screen: its 카메라 선택 opens
-/// Settings with the camera group focused, by click and by Enter; not
-/// under a dialog.
+/// Settings with the camera select's field focused, in view and its list
+/// closed, by click and by Enter; not under a dialog.
 #[test]
-fn choose_camera_opens_settings_with_the_camera_group_focused() {
+fn choose_camera_opens_settings_with_the_camera_select_focused() {
     let label = |app: &App| app.strings.label("state-action-choose-camera");
     let group = |app: &App| app.strings.label("settings-camera");
     let stored = chosen_camera("z", "Gone");
@@ -9359,8 +9393,19 @@ fn choose_camera_opens_settings_with_the_camera_group_focused() {
     assert!(listed.is_some());
     pass_of(&ctx, &mut app);
     let tree = pass_of(&ctx, &mut app);
-    let focus = tree.focus.as_ref().and_then(|node| node.label());
-    assert_eq!(focus, Some(group(&app).as_str()));
+    let focus = tree.focus.as_ref().expect("nothing has the focus");
+    assert_eq!(focus.role(), Role::ComboBox);
+    // The name is read through the node that labels the field.
+    let by = focus.labelled_by().first().and_then(|id| tree.node(*id));
+    let name = by.and_then(|node| node.label().or(node.value()));
+    assert_eq!(name, Some(group(&app).as_str()));
+    let field = bounds(focus);
+    let shown = Rect::from_min_max(
+        pos2(0.0, tokens::size::TOPBAR),
+        pos2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+    );
+    assert!(shown.contains_rect(field), "not in view: {field:?}");
+    assert!(!camera_list_open(&ctx), "the list opened");
     // Enter on the focused button.
     let (mut app, _) = cams_app(TWO.to_vec(), stored.clone(), None);
     let ctx = themed();
@@ -9423,11 +9468,118 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
 }
 
 #[test]
+fn a_camera_picked_under_either_dialog_is_not_applied() {
+    let refusal = |app: &mut App| {
+        app.refusal = Some(Refusal {
+            text: String::new(),
+            focus_pending: false,
+        });
+    };
+    let confirm = |app: &mut App| {
+        app.confirm = Some(Confirm {
+            focus_pending: false,
+            shown_at: None,
+        });
+    };
+    let dialogs: [fn(&mut App); 2] = [refusal, confirm];
+    for (at_dialog, open) in dialogs.into_iter().enumerate() {
+        let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+        let ctx = themed();
+        settings_listed(&ctx, &mut app);
+        let at = camera_option_at(&ctx, &mut app, "Room");
+        click_as_a_dialog_opens(&ctx, &mut app, at, open);
+        pass_of(&ctx, &mut app);
+        assert_eq!(
+            app.saved.camera,
+            CameraChoice::Automatic,
+            "dialog {at_dialog}"
+        );
+        assert!(
+            !camera_list_open(&ctx),
+            "dialog {at_dialog}: the list is open"
+        );
+    }
+}
+
+/// Escape closes the open camera list and stays on Settings; the next
+/// Escape goes back.
+#[test]
+fn escape_with_the_camera_list_open_stays_on_settings() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    camera_option_at(&ctx, &mut app, "Room");
+    assert!(camera_list_open(&ctx));
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(!camera_list_open(&ctx));
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+}
+
+/// A new listing that lands under the open camera list closes it, and the
+/// click that follows where a row stood chooses nothing.
+#[test]
+fn a_new_listing_under_an_open_camera_list_closes_it_and_chooses_nothing() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let at = camera_option_at(&ctx, &mut app, "Room");
+    // The same cameras the other way round: the rows' places change.
+    let reversed = crate::keeper::camera_list(crate::keeper::Listing {
+        entries: TWO
+            .iter()
+            .rev()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: None,
+    });
+    app.cameras.list = Some(Arc::new(reversed));
+    pass_of(&ctx, &mut app);
+    assert!(!camera_list_open(&ctx), "the list stayed open");
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+}
+
+/// Opening the language's list closes the camera's, which chose nothing.
+#[test]
+fn opening_the_language_list_closes_the_camera_list() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    camera_option_at(&ctx, &mut app, "Room");
+    assert!(camera_list_open(&ctx));
+    let language = settings_view::language_select();
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: language.accesskit_id(),
+        data: None,
+    };
+    frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+        app.both(ui)
+    });
+    for _ in 0..4 {
+        if select::is_open(&ctx, language) {
+            break;
+        }
+        pass_of(&ctx, &mut app);
+    }
+    assert!(select::is_open(&ctx, language), "the language list is shut");
+    assert!(!camera_list_open(&ctx), "the camera list is still open");
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+}
+
+#[test]
 fn a_camera_picked_under_the_confirm_dialog_is_not_applied() {
     let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
     let ctx = themed();
     settings_listed(&ctx, &mut app);
-    let at = item_at(&ctx, &mut app, "Room");
+    let at = camera_option_at(&ctx, &mut app, "Room");
     click_as_a_dialog_opens(&ctx, &mut app, at, |app| {
         app.confirm = Some(Confirm {
             focus_pending: false,
@@ -9546,7 +9698,7 @@ fn a_click_maps_over_the_items_drawn_in_that_pass_when_a_new_list_lands() {
         default: None,
     });
     app.cameras.list = Some(Arc::new(reversed));
-    let at = item_at(&ctx, &mut app, "Room");
+    let at = camera_option_at(&ctx, &mut app, "Room");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Room"));
 }

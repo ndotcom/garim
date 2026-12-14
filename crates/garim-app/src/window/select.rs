@@ -61,7 +61,10 @@
 //!   a second of the input's time, counted from that pass; a close by the
 //!   user leaves no such guard. The guard is an area that already exists
 //!   while the list is open, on the order between the page and the list;
-//!   it paints nothing and is no Tab stop. A guard whose time has passed is
+//!   it paints nothing and is no Tab stop. It also takes the wheel over its
+//!   rectangle, and covers the field's edge nearest the list by the radius
+//!   less the gap between them. It lasts until the first pass after its
+//!   time (a repaint is asked for then); a guard whose time has passed is
 //!   dropped when the control is next drawn.
 
 use std::borrow::Cow;
@@ -128,20 +131,8 @@ pub(crate) fn select(
     enabled: bool,
     key: u64,
 ) -> Option<usize> {
-    let width = ui.available_width();
-    // Laid out before the field is placed: a label that wraps makes it taller.
-    let text = entries
-        .get(chosen)
-        .map(|entry| wrapped(ui, entry.label, width - 2.0 * space::X4 - MARK - space::X2));
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height_for(text.as_ref())), Sense::hover());
-    let had_focus = ui.ctx().memory(|memory| memory.had_focus_last_frame(id));
-    // A disabled control is no Tab stop.
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, id, sense);
+    let field = field(ui, id, entries.get(chosen), enabled);
+    let response = &field.response;
     let now = ui.input(|input| input.time);
     let mut state = load(ui.ctx(), id, now);
     let before = state.highlight;
@@ -149,7 +140,7 @@ pub(crate) fn select(
     let mut committed = if closed_by_change(ui, id, (key, now), &mut state) {
         None
     } else {
-        take_input(ui, &response, (count, chosen, enabled), &mut state)
+        take_input(ui, response, (count, chosen, enabled), &mut state)
     };
     let open = Popup::is_id_open(ui.ctx(), list_id(id));
     let opening = open && !state.was_open;
@@ -162,17 +153,68 @@ pub(crate) fn select(
         // Scrolled to the highlight only when it opens or a key moves it, so
         // the wheel can scroll away from it.
         let reveal = opening || state.highlight != before;
-        pass = list(ui, &response, entries, chosen, &mut state, reveal);
+        pass = list(ui, response, entries, chosen, &mut state, reveal);
         committed = committed.or(pass.picked);
     }
     let radius = ui.style().interaction.interact_radius;
     state.list_rect = pass.rect.map(|list| list.expand(radius));
     guard(ui, id, &state, now);
+    finish(
+        ui,
+        field,
+        (labelled_by, entries, chosen, enabled),
+        &pass,
+        state,
+    );
+    committed
+}
+
+/// The field placed for one pass: its response, the chosen label laid out,
+/// and whether the control had the focus at the end of the pass before.
+struct Field {
+    response: Response,
+    text: Option<Arc<Galley>>,
+    had_focus: bool,
+}
+
+/// Lays out `shown`'s label, places the field (taller when the label wraps)
+/// and makes it the widget `id`: clickable when `enabled`, otherwise
+/// sensing hover only, so that a disabled control is no Tab stop.
+fn field(ui: &mut Ui, id: Id, shown: Option<&Entry<'_>>, enabled: bool) -> Field {
+    let width = ui.available_width();
+    let text_width = width - 2.0 * space::X4 - MARK - space::X2;
+    let text = shown.map(|entry| wrapped(ui, entry.label, text_width));
+    let size = vec2(width, height_for(text.as_ref()));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let had_focus = ui.ctx().memory(|memory| memory.had_focus_last_frame(id));
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    Field {
+        response: ui.interact(rect, id, sense),
+        text,
+        had_focus,
+    }
+}
+
+/// The end of a pass: the field painted with its keyboard ring, brought
+/// into view when the focus came to it by the keyboard, the control's node
+/// described, and `state` stored.
+fn finish(
+    ui: &Ui,
+    field: Field,
+    (labelled_by, entries, chosen, enabled): (Id, &[Entry<'_>], usize, bool),
+    pass: &ListPass,
+    mut state: State,
+) {
+    let (id, rect, had_focus) = (field.response.id, field.response.rect, field.had_focus);
     // A press or release in the field or in the list clears the keyboard
     // ring, as the web's `:focus-visible` does.
     let pointer_inside = pointer_acted_in(ui, rect) || pass.pointer;
     let ring = keyboard_mark(ui, id, had_focus, pointer_inside, false);
-    paint_field(ui, &response, text, ring);
+    paint_field(ui, &field.response, field.text, ring);
     let focused = ui.ctx().memory(|memory| memory.has_focus(id));
     if focused && !had_focus && !pointer_inside {
         bring_into_view(ui, rect);
@@ -181,7 +223,6 @@ pub(crate) fn select(
     let shown = (enabled, state.was_open && pass.described);
     describe(ui, (id, labelled_by, rect), entries, chosen, &state, shown);
     ui.data_mut(|data| data.insert_temp(state_id(id), state));
-    committed
 }
 
 /// Stores `key` and, when the list was open at the end of the pass before
@@ -205,9 +246,10 @@ fn closed_by_change(ui: &Ui, id: Id, (key, now): (u64, f64), state: &mut State) 
 /// How long, in seconds of the input's time, a press where a list closed by
 /// a change stood reaches nothing. The list vanished by the system's doing,
 /// so a press aimed at a row would land on what stood under it. Chromium's
-/// views drop input for the system's double-click interval after a view is
-/// shown or moved (`ui/views/input_event_activation_protector.cc`, typically
-/// half a second); egui exposes no such interval, so it is fixed here.
+/// protector ignores input for the system's double-click interval after a
+/// view is shown or moved (`ui/views/input_event_activation_protector.cc`);
+/// egui exposes no such interval, so half a second is fixed here, the size
+/// Firefox's notification delay also uses.
 const GUARD: f64 = 0.5;
 
 /// The area over the list's rectangle, grown by the interaction radius:
@@ -616,14 +658,7 @@ fn list_box(
     {
         bring_into_view(ui, *rect);
     }
-    for (index, (rect, text)) in placed.into_iter().enumerate() {
-        let look = RowLook {
-            highlighted: index == state.highlight,
-            ring: index == state.highlight && state.by_key,
-            chosen: index == chosen,
-        };
-        paint_row(ui.painter(), rect, text, look);
-    }
+    paint_rows(ui.painter(), placed, chosen, state);
     // A `Ui`'s node has no bounds of its own: give the list the part of it
     // that the scroll area shows.
     let shown = ui.clip_rect().intersect(ui.min_rect());
@@ -631,6 +666,19 @@ fn list_box(
     ui.ctx()
         .accesskit_node_builder(list, |node| node.set_bounds(bounds(shown)));
     clicked
+}
+
+/// Each placed row painted with its label: the highlight filled, ringed
+/// when it last moved by a key, and the chosen entry ticked.
+fn paint_rows(painter: &Painter, placed: Vec<(Rect, Arc<Galley>)>, chosen: usize, state: &State) {
+    for (index, (rect, text)) in placed.into_iter().enumerate() {
+        let look = RowLook {
+            highlighted: index == state.highlight,
+            ring: index == state.highlight && state.by_key,
+            chosen: index == chosen,
+        };
+        paint_row(painter, rect, text, look);
+    }
 }
 
 /// One row of the list, `height` high and as wide as the list: its rect
@@ -1818,14 +1866,19 @@ mod tests {
 
     #[test]
     fn the_guard_asks_for_a_repaint_at_its_end() {
-        let (mut window, _) = with_a_button_under_the_list(under_the_middle);
+        // No button under the list: a widget drawn for the first time asks
+        // egui for a repaint at once, which would hide the guard's request.
+        let mut window = window();
+        window.settled();
+        window.pass_at(T, Vec::new());
         window.devices += 1;
         window.pass_at(T + 0.02, Vec::new());
-        assert!(
-            window.repaint <= Duration::from_millis(501),
-            "{:?}",
-            window.repaint
-        );
+        // Only the guard's own request lies in this range: no other one
+        // would satisfy the test.
+        let asked = window.repaint;
+        let causes = window.ctx.repaint_causes();
+        assert!(asked <= Duration::from_millis(501), "{asked:?} {causes:?}");
+        assert!(asked >= Duration::from_millis(400), "{asked:?} {causes:?}");
         window.pass_at(T + 0.3, Vec::new());
         assert!(
             window.repaint <= Duration::from_millis(221),
@@ -1863,6 +1916,32 @@ mod tests {
                 "close {at}: the click was not taken"
             );
         }
+    }
+
+    #[test]
+    fn a_click_on_the_fields_edge_by_the_open_list_closes_it() {
+        let mut window = window();
+        let tree = window.opened();
+        let field = combo_bounds(&tree);
+        assert!(
+            list_bounds(&tree).top() > field.bottom(),
+            "the list is not below"
+        );
+        window.click(pos2(field.center().x, field.bottom() - 0.5));
+        window.pass(Vec::new());
+        assert!(!window.open());
+        assert!(window.returned.is_empty());
+    }
+
+    #[test]
+    fn a_press_on_the_field_away_from_the_guard_opens_the_list_while_it_runs() {
+        let (mut window, _) = with_a_button_under_the_list(under_the_middle);
+        change(&mut window);
+        let centre = window.field().center();
+        click_at(&mut window, centre, T + 0.1);
+        window.pass_at(T + 0.2, Vec::new());
+        assert!(window.open(), "the field did not open the list");
+        assert!(window.returned.is_empty());
     }
 
     #[test]

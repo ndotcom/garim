@@ -197,30 +197,40 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
     })
 }
 
+/// The group is a `Label` node 카메라 with no language, then a combo box
+/// labelled by it whose value is the chosen item's whole label; it stands
+/// above every other group, and its field is inset as the language's.
 #[test]
-fn the_camera_group_is_drawn_first_with_its_items_and_the_stored_one_chosen() {
+fn the_camera_group_is_a_label_before_a_combo_box_showing_the_chosen_item() {
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::for_system(locale, System::Macos);
         let list = listed(&[("a", "Desk"), ("b", "Room")]);
         let items = camera_items(&strings, Some(&list), &chosen("b", "Room"));
         let tree = with_camera(locale, &items, false);
-        // The topmost group on screen, not the first node in the tree.
-        let camera = strings.label("settings-camera");
-        let topmost = tree
-            .nodes
-            .iter()
-            .filter(|node| node.role() == Role::RadioGroup)
-            .min_by(|a, b| bounds(a).top().total_cmp(&bounds(b).top()))
-            .and_then(|node| node.label());
-        assert_eq!(topmost, Some(camera.as_str()), "{locale:?}");
-        let default = strings.with_camera_name("settings-camera-default-named", "Desk");
-        assert_eq!(
-            items_of(&tree, &camera),
-            [
-                (default, false),
-                ("Desk".to_owned(), false),
-                ("Room".to_owned(), true)
-            ],
+        let (heading_id, heading) = heading_node(&tree, &strings.label(CAMERA_ID));
+        assert_eq!(heading.language(), None, "{locale:?}");
+        let (combo_id, combo) = camera_combo(&tree, &strings);
+        assert_eq!(combo.labelled_by(), [heading_id], "{locale:?}");
+        assert_eq!(combo.label(), None, "{locale:?}");
+        assert_eq!(combo.value(), Some("Room"), "{locale:?}");
+        let order = reading_order(&tree);
+        let at = |id| order.iter().position(|each| *each == id);
+        assert!(at(heading_id) < at(combo_id), "{locale:?}");
+        // The topmost control on screen, not the first node in the tree.
+        let field = bounds(combo);
+        let others = tree.nodes.iter().filter(|node| {
+            matches!(node.role(), Role::RadioGroup | Role::ComboBox) && bounds(node) != field
+        });
+        for other in others {
+            assert!(
+                field.bottom() <= bounds(other).top(),
+                "{locale:?}: {other:?}"
+            );
+        }
+        let language = bounds(language_combo(&tree).1);
+        assert!((field.left() - language.left()).abs() < 0.01, "{locale:?}");
+        assert!(
+            (field.right() - language.right()).abs() < 0.01,
             "{locale:?}"
         );
         assert!(
@@ -229,6 +239,254 @@ fn the_camera_group_is_drawn_first_with_its_items_and_the_stored_one_chosen() {
                 .contains(&strings.label("settings-camera-note-in-use"))
         );
     }
+}
+
+/// The open list's options are the items in order, the stored one selected.
+#[test]
+fn the_camera_options_are_the_items_in_order() {
+    let mut screen = Screen::with_cameras(Locale::En, &chosen("b", "Room"));
+    let tree = screen.open_camera();
+    let default = screen
+        .strings
+        .with_camera_name("settings-camera-default-named", "Desk");
+    let expected = [
+        (default, false),
+        ("Desk".to_owned(), false),
+        ("Room".to_owned(), true),
+    ];
+    assert_eq!(language_options(&tree), expected);
+    for option in tree
+        .nodes
+        .iter()
+        .filter(|n| n.role() == Role::ListBoxOption)
+    {
+        assert_eq!(option.language(), None, "{option:?}");
+    }
+}
+
+/// A commit of another item reports its index, once; a commit of the
+/// chosen item reports nothing.
+#[test]
+fn choosing_another_camera_reports_its_index_and_the_chosen_one_nothing() {
+    let mut screen = Screen::with_cameras(Locale::En, &chosen("b", "Room"));
+    screen.open_camera();
+    screen.pass(key(Key::ArrowUp));
+    screen.pass(key(Key::Enter));
+    screen.pass(Vec::new());
+    assert_eq!(screen.cameras, [1]);
+    // The stored choice is still Room: the caller has not applied it.
+    screen.cameras.clear();
+    screen.open_camera();
+    screen.pass(key(Key::Enter));
+    screen.pass(Vec::new());
+    assert!(screen.cameras.is_empty(), "{:?}", screen.cameras);
+    assert_eq!(screen.out.chosen, None);
+}
+
+/// Under a dialog the select is disabled and nothing opens it.
+#[test]
+fn the_camera_select_is_disabled_under_a_dialog() {
+    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
+    screen.enabled = false;
+    let tree = screen.pass(Vec::new());
+    let (_, combo) = camera_combo(&tree, &screen.strings);
+    assert!(combo.is_disabled());
+    screen.click(bounds(combo).center());
+    screen.pass(Vec::new());
+    assert!(!crate::window::select::is_open(&screen.ctx, camera_group()));
+    assert!(screen.cameras.is_empty());
+}
+
+/// Names of 64 characters, the most a label keeps: Latin, then Hangul.
+fn long_names() -> [String; 2] {
+    [
+        "Integrated Front Camera with Wide Angle Lens and Auto Focus 4K60".to_owned(),
+        "영상회의카메라용".repeat(8),
+    ]
+}
+
+/// Each item's whole label is painted, closed (the chosen one in the
+/// field) and open (every one in the list), and the field's value keeps
+/// it whole: the endings " (2)", "· 연결되지 않음" and the default's
+/// "(<name>)" included.
+#[test]
+fn a_64_character_camera_name_is_shown_whole_closed_and_open() {
+    for name in long_names() {
+        let name = name.as_str();
+        assert_eq!(name.chars().count(), crate::keeper::LABEL_CHARS, "{name}");
+        let mut screen = Screen::new(Locale::Ko, UserSettings::default());
+        let list = listed(&[("a", name), ("b", name)]);
+        let items = camera_items(&screen.strings, Some(&list), &chosen("z", name));
+        let labels = items.labels.clone();
+        let default = screen
+            .strings
+            .with_camera_name("settings-camera-default-named", name);
+        let expected = [
+            default,
+            name.to_owned(),
+            format!("{name} (2)"),
+            format!("{name} · 연결되지 않음"),
+        ];
+        assert_eq!(labels, expected);
+        screen.camera = Some(items);
+        let tree = screen.pass(Vec::new());
+        let (_, combo) = camera_combo(&tree, &screen.strings);
+        assert_eq!(combo.value(), Some(labels[3].as_str()));
+        assert_whole(&tree, &labels[3], bounds(combo));
+        // Rows of four lines scroll: the highlight walks from the first to
+        // the last, bringing each into view.
+        screen.open_camera();
+        screen.pass(key(Key::Home));
+        for (index, label) in labels.iter().enumerate() {
+            if index > 0 {
+                screen.pass(key(Key::ArrowDown));
+            }
+            let tree = screen.pass(Vec::new());
+            let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
+            assert_whole(&tree, label, list);
+        }
+        assert!(screen.cameras.is_empty());
+    }
+}
+
+/// `label` is painted once inside `area`, on more than one line when it
+/// is long, and not cut.
+fn assert_whole(tree: &Tree, label: &str, area: Rect) {
+    let painted = crate::window::test_support::painted_texts(tree, label);
+    let inside: Vec<_> = painted
+        .iter()
+        .filter(|text| area.contains(text.pos))
+        .collect();
+    let [text] = inside[..] else {
+        panic!("{label}: painted {} times in {area:?}", inside.len());
+    };
+    assert!(!text.galley.elided, "{label}: cut");
+}
+
+/// The camera list open over the face-lost rows; the items change in the
+/// pass right before a press, and the press and its release land on a
+/// face-lost row where the list stood: no setting is reported.
+#[test]
+fn a_click_where_the_closed_camera_list_stood_changes_no_other_setting() {
+    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
+    let tree = screen.open_camera();
+    let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
+    let row = FACE_LOST
+        .iter()
+        .map(|choice| rect_of(&tree, &screen.label(choice.label_id)).center())
+        .find(|centre| list.contains(*centre))
+        .expect("no face-lost row under the list");
+    // Room and Desk swapped: another key.
+    let other = listed(&[("b", "Room"), ("a", "Desk")]);
+    let items = camera_items(&screen.strings, Some(&other), &CameraChoice::Automatic);
+    screen.camera = Some(items);
+    screen.pass(vec![egui::Event::PointerMoved(row)]);
+    let open = crate::window::select::is_open(&screen.ctx, camera_group());
+    assert!(!open, "the list stayed open");
+    let (outputs, _) = {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: row,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        screen.pass(vec![press(true)]);
+        let pressed = screen.out;
+        let tree = screen.pass(vec![press(false)]);
+        (vec![pressed, screen.out], tree)
+    };
+    for out in outputs {
+        assert_eq!(out.chosen, None);
+        assert!(!out.ask_as_is);
+    }
+    screen.pass(Vec::new());
+    assert_eq!(screen.user, UserSettings::default());
+    assert!(screen.cameras.is_empty(), "{:?}", screen.cameras);
+}
+
+/// Two cameras of one name that come back in the other order keep every
+/// label and close an open list: the key carries their ids.
+#[test]
+fn the_same_labels_for_other_cameras_close_the_list() {
+    let mut screen = Screen::new(Locale::En, UserSettings::default());
+    let twins = listed(&[("a", "Cam"), ("b", "Cam")]);
+    let items = camera_items(&screen.strings, Some(&twins), &CameraChoice::Automatic);
+    let before = items.labels.clone();
+    screen.camera = Some(items);
+    screen.open_camera();
+    let swapped = listed(&[("b", "Cam"), ("a", "Cam")]);
+    let items = camera_items(&screen.strings, Some(&swapped), &CameraChoice::Automatic);
+    assert_eq!(items.labels, before, "the labels changed");
+    screen.camera = Some(items);
+    let tree = screen.pass(Vec::new());
+    assert!(!crate::window::select::is_open(&screen.ctx, camera_group()));
+    assert!(tree.of_role(Role::ListBox).is_none());
+    assert!(screen.cameras.is_empty());
+}
+
+/// A stored camera that is not listed keeps its name as stored; a line
+/// break in it is drawn, and read, as a space.
+#[test]
+fn a_control_character_in_a_stored_absent_camera_name_is_shown_as_a_space() {
+    let mut screen = Screen::new(Locale::Ko, UserSettings::default());
+    let items = camera_items(&screen.strings, None, &chosen("z", "Old\ncam"));
+    screen.camera = Some(items);
+    let shown = "Old cam · 연결되지 않음";
+    let tree = screen.pass(Vec::new());
+    let (_, combo) = camera_combo(&tree, &screen.strings);
+    assert_eq!(combo.value(), Some(shown));
+    assert_whole(&tree, shown, bounds(combo));
+    let tree = screen.open_camera();
+    assert_eq!(language_names(&tree), ["기본 카메라", shown]);
+}
+
+/// The camera select is the list's first Tab stop, before 영상에서 얼굴을
+/// 못 찾을 때.
+#[test]
+fn the_camera_select_is_the_first_tab_stop() {
+    let mut screen = Screen::with_cameras(Locale::En, &CameraChoice::Automatic);
+    screen.pass(Vec::new());
+    let order = [screen.tab(), screen.tab()];
+    let expected = [CAMERA_ID, FACE_LOST_ID].map(|id| Some(screen.label(id)));
+    assert_eq!(order, expected);
+}
+
+/// The node `Label` showing `text`, and its id.
+fn heading_node<'t>(
+    tree: &'t Tree,
+    text: &str,
+) -> (egui::accesskit::NodeId, &'t egui::accesskit::Node) {
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::Label && node.value() == Some(text))
+        .unwrap_or_else(|| panic!("no heading {text}"));
+    (tree.ids[at], &tree.nodes[at])
+}
+
+/// The combo box labelled by the heading node showing `text`.
+fn combo_labelled<'t>(
+    tree: &'t Tree,
+    text: &str,
+) -> Option<(egui::accesskit::NodeId, &'t egui::accesskit::Node)> {
+    let heading = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::Label && node.value() == Some(text))
+        .map(|at| tree.ids[at])?;
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::ComboBox && node.labelled_by().contains(&heading))?;
+    Some((tree.ids[at], &tree.nodes[at]))
+}
+
+/// The camera select's node.
+fn camera_combo<'t>(
+    tree: &'t Tree,
+    strings: &Strings,
+) -> (egui::accesskit::NodeId, &'t egui::accesskit::Node) {
+    combo_labelled(tree, &strings.label(CAMERA_ID)).expect("no camera select")
 }
 
 #[test]
@@ -286,33 +544,38 @@ fn the_face_lost_group_ends_with_its_last_row_while_covering_is_on() {
     }
 }
 
-/// Without a section there is no camera group at all.
+/// Without a section, or with a section of no items, there is no camera
+/// group at all: no heading and no select.
 #[test]
 fn no_camera_section_draws_no_camera_group() {
     let strings = Strings::for_system(Locale::En, System::Macos);
+    let camera = strings.label(CAMERA_ID);
     let tree = settings_in(Locale::En, &UserSettings::default(), &english_start());
-    let camera = strings.label("settings-camera");
-    let found = tree
-        .nodes
-        .iter()
-        .any(|node| node.role() == Role::RadioGroup && node.label() == Some(camera.as_str()));
-    assert!(!found);
+    assert!(combo_labelled(&tree, &camera).is_none());
+    assert!(showing(&tree, &camera).is_none());
+    let empty = CameraItems {
+        labels: Vec::new(),
+        chosen: 0,
+        choices: Vec::new(),
+    };
+    let tree = with_camera(Locale::En, &empty, false);
+    assert!(combo_labelled(&tree, &camera).is_none());
+    assert!(showing(&tree, &camera).is_none());
 }
 
 /// An absent chosen camera is listed last, under its stored name, chosen.
 #[test]
 fn an_absent_camera_is_drawn_last_and_chosen() {
-    let strings = Strings::for_system(Locale::Ko, System::Macos);
-    let items = camera_items(&strings, None, &chosen("z", "Old cam"));
-    let tree = with_camera(Locale::Ko, &items, false);
-    let camera = strings.label("settings-camera");
+    let mut screen = Screen::new(Locale::Ko, UserSettings::default());
+    let items = camera_items(&screen.strings, None, &chosen("z", "Old cam"));
+    screen.camera = Some(items);
+    let tree = screen.open_camera();
+    let absent = "Old cam · 연결되지 않음";
     assert_eq!(
-        items_of(&tree, &camera),
-        [
-            ("기본 카메라".to_owned(), false),
-            ("Old cam · 연결되지 않음".to_owned(), true)
-        ]
+        language_options(&tree),
+        [("기본 카메라".to_owned(), false), (absent.to_owned(), true)]
     );
+    assert_eq!(camera_combo(&tree, &screen.strings).1.value(), Some(absent));
 }
 
 /// The items of the radio group named `group`, in order: each name and
@@ -374,14 +637,9 @@ fn language_heading(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::
     (tree.ids[at], &tree.nodes[at])
 }
 
-/// The language select's node.
+/// The language select's node: the combo box its heading labels.
 fn language_combo(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
-    let at = tree
-        .nodes
-        .iter()
-        .position(|node| node.role() == Role::ComboBox)
-        .expect("no ComboBox");
-    (tree.ids[at], &tree.nodes[at])
+    combo_labelled(tree, "Language").expect("no language select")
 }
 
 /// Every node id of `tree` in reading order: depth first from the root.
@@ -736,7 +994,13 @@ struct Screen {
     auto_update: bool,
     /// Covering as the App holds it.
     covering: Covering,
+    /// The camera group's items, when it is shown.
+    camera: Option<CameraItems>,
+    /// No dialog is open.
+    enabled: bool,
     out: SettingsOutput,
+    /// Every camera index reported, in order.
+    cameras: Vec<usize>,
 }
 
 impl Screen {
@@ -747,16 +1011,34 @@ impl Screen {
             user,
             auto_update: true,
             covering: Covering::On,
+            camera: None,
+            enabled: true,
             out: SettingsOutput::default(),
+            cameras: Vec::new(),
         }
     }
 
+    /// A screen in `locale` whose camera group shows Desk and Room, the
+    /// first the default, with `stored` chosen.
+    fn with_cameras(locale: Locale, stored: &CameraChoice) -> Screen {
+        let mut screen = Screen::new(locale, UserSettings::default());
+        let list = listed(&[("a", "Desk"), ("b", "Room")]);
+        screen.camera = Some(camera_items(&screen.strings, Some(&list), stored));
+        screen
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
-        let parts = (&self.user, None, self.auto_update, self.covering);
-        self.out = settings_view(ui, &self.strings, parts, &english_start(), None, true);
+        let section = self
+            .camera
+            .as_ref()
+            .map(|items| CameraSection { items, note: false });
+        let parts = (&self.user, section, self.auto_update, self.covering);
+        let language = english_start();
+        self.out = settings_view(ui, &self.strings, parts, &language, None, self.enabled);
         if let Some(next) = self.out.chosen {
             self.user = next;
         }
+        self.cameras.extend(self.out.camera);
     }
 
     fn pass(&mut self, events: Vec<egui::Event>) -> Tree {
@@ -815,6 +1097,18 @@ impl Screen {
         assert!(focused(&self.ctx), "Tab never reached the language select");
         self.pass(key(Key::ArrowDown));
         self.pass(Vec::new())
+    }
+
+    /// The camera select's field clicked, its list opened; the tree of the
+    /// pass after.
+    fn open_camera(&mut self) -> Tree {
+        let tree = self.pass(Vec::new());
+        let field = bounds(camera_combo(&tree, &self.strings).1);
+        self.click(field.center());
+        let tree = self.pass(Vec::new());
+        let open = crate::window::select::is_open(&self.ctx, camera_group());
+        assert!(open, "the camera list is not open");
+        tree
     }
 }
 
@@ -1164,16 +1458,21 @@ fn blocks(optional: Optional) -> Vec<Block> {
 
 /// The painted bands between the groups: the rects filled with `theme`'s
 /// `bg-layer-basement`, top to bottom. The language select's field is not
-/// one, though the light theme fills it with the same colour
-/// (`bg-neutral-weak`).
+/// one, nor the camera select's, though the light theme fills them with
+/// the same colour (`bg-neutral-weak`).
 fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
     let fill = tokens::palette(theme).bg_layer_basement.color32();
-    let field = tree.of_role(Role::ComboBox).map_or(Rect::NOTHING, bounds);
+    let fields: Vec<Rect> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::ComboBox)
+        .map(bounds)
+        .collect();
     let mut found = Vec::new();
     each_shape(tree, &mut |shape| {
         if let egui::Shape::Rect(rect) = shape
             && rect.fill == fill
-            && rect.rect != field
+            && !fields.contains(&rect.rect)
         {
             found.push(rect.rect);
         }
@@ -1203,11 +1502,16 @@ fn note_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
     bounds(node)
 }
 
-/// The rect of the group `id`'s rows; for 언어, its select's field and the
-/// row's padding under it.
+/// The rect of the group `id`'s rows; for 언어 and 카메라, its select's
+/// field and the row's padding under it.
 fn group_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
-    if id == LANGUAGE_ID {
-        let field = bounds(language_combo(tree).1);
+    let select = match id {
+        LANGUAGE_ID => Some(language_combo(tree).1),
+        CAMERA_ID => Some(camera_combo(tree, strings).1),
+        _ => None,
+    };
+    if let Some(node) = select {
+        let field = bounds(node);
         return field.with_max_y(field.bottom() + space::X3);
     }
     let label = strings.label(id);

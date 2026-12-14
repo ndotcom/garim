@@ -35,6 +35,7 @@
 //!   `.row`, `.detail`, `.suffix`, `.note`, `.radiomark`) through
 //!   [`tokens`]; text wraps to the window's width and never widens it.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use egui::TextWrapMode;
@@ -294,8 +295,8 @@ fn reveal_shown() -> Id {
     language_select().with("revealed")
 }
 
-/// The 카메라 group's id, so the caller can give it the keyboard focus
-/// when 카메라 선택 opens Settings.
+/// The camera select's id, so the caller can give its field the keyboard
+/// focus when 카메라 선택 opens Settings, and ask whether its list is open.
 pub(crate) fn camera_group() -> Id {
     Id::unique("garim-settings-camera")
 }
@@ -379,7 +380,7 @@ fn list(
     let mut out = SettingsOutput::default();
     let mut drawn_before = false;
     if let Some(section) = camera {
-        out.camera = camera_rows(ui, strings, camera_group(), section.items);
+        out.camera = camera_rows(ui, strings, section.items, enabled);
         if section.note {
             note(ui, &strings.label(CAMERA_NOTE_ID));
         }
@@ -577,24 +578,14 @@ fn language_rows(
         })
         .collect();
     let chosen = LANGUAGES.iter().position(|o| o.value == current);
-    let side = space::X4 as i8;
-    let margin = Margin {
-        left: side,
-        right: side,
-        top: 0,
-        bottom: space::X3 as i8,
-    };
-    // What the entries are: the choices, in order. The list is fixed, so the
-    // key never changes and an open list is never closed by it.
-    let mut key = std::hash::DefaultHasher::new();
-    for choice in LANGUAGES {
-        std::hash::Hash::hash(choice.label_id, &mut key);
-    }
-    let key = std::hash::Hasher::finish(&key);
-    let field = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-        let id = language_select();
-        select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled, key)
-    });
+    let field = egui::Frame::NONE
+        .inner_margin(select_margin())
+        .show(ui, |ui| {
+            let id = language_select();
+            // The key says what the entries are; the languages are a fixed
+            // list, so one constant serves and never closes an open list.
+            select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled, 0)
+        });
     let wanted = ui.data_mut(|data| data.remove_temp::<bool>(reveal_wanted()));
     if wanted.is_some() {
         let span = top.union(field.response.rect);
@@ -661,38 +652,95 @@ fn language_heading(ui: &mut Ui, strings: &Strings) -> (Id, Rect) {
 /// The globe's box: the bar's icon box, as the chevrons'.
 const GLOBE: f32 = 18.0;
 
-/// The 카메라 group: its header and one row per item of `items`, labelled
-/// at run time (a camera's name comes from the system), painted and driven
-/// as [`choice_rows`]' rows are, as the group `id`, showing `items.chosen`.
-/// No item asks first. Returns the index of the item picked in this pass
-/// when it differs from `items.chosen`; the caller maps it over the same
-/// `items` ([`crate::view_model::choice_at`]).
-fn camera_rows(ui: &mut Ui, strings: &Strings, id: Id, items: &CameraItems) -> Option<usize> {
+/// The 카메라 group: the heading ([`camera_heading`]), then the select
+/// [`camera_group`] over `items`' labels (a camera's name comes from the
+/// system and carries no language), showing `items.chosen`, inset as the
+/// language's select is, acting only while `enabled`. Nothing when there
+/// are no items. Returns the index committed in this pass when it differs
+/// from `items.chosen`; the caller maps it over the same `items`
+/// ([`crate::view_model::choice_at`]).
+fn camera_rows(
+    ui: &mut Ui,
+    strings: &Strings,
+    items: &CameraItems,
+    enabled: bool,
+) -> Option<usize> {
     if items.labels.is_empty() {
         return None;
     }
-    let label = strings.label(CAMERA_ID);
-    let width = ui.available_width();
-    let header_width = width - 2.0 * space::X4;
-    let header = text(ui, &label, &tokens::T4_BOLD, header_width, WRAP, false);
-    let rows: Vec<RowText> = items
+    let heading = camera_heading(ui, strings);
+    let entries: Vec<Entry<'_>> = items
         .labels
         .iter()
-        .map(|name| row_text_of(ui, name.clone(), None, width))
+        .map(|label| Entry {
+            label,
+            language: None,
+        })
         .collect();
-    let header_height = space::X4 + header.size().y + space::X2;
-    let total = header_height + rows.iter().map(RowText::height).sum::<f32>();
-    let (whole, _) = ui.allocate_exact_size(vec2(width, total), Sense::hover());
-    let header_at = whole.min + vec2(space::X4, space::X4);
-    ui.painter().galley(header_at, header, Color32::PLACEHOLDER);
-    let area = Rect::from_min_max(pos2(whole.left(), whole.top() + header_height), whole.max);
-    let stack = stacked(area, &rows);
-    let chosen = items.chosen.min(rows.len() - 1);
-    let palette = tokens::palette(ui.ctx().theme());
-    let paint = |painter: &Painter, index: usize, item: &Item<'_>, look: ItemLook| {
-        paint_row(painter, item.rect, &rows[index], look, palette);
-    };
-    group::group(ui, id, area, &label, &stack, chosen, paint)
+    let key = camera_key(items);
+    let field = egui::Frame::NONE
+        .inner_margin(select_margin())
+        .show(ui, |ui| {
+            let id = camera_group();
+            select(ui, id, heading, &entries, items.chosen, enabled, key)
+        });
+    field.inner.filter(|index| *index != items.chosen)
+}
+
+/// What the camera select's entries are, for [`select`]'s key: per item
+/// a tag, and for a chosen camera its id and its name, then every label,
+/// all in order. Two cameras of one name that come back in the other order
+/// give the same labels and another key. Kept only in the select's memory
+/// for one comparison; never logged.
+fn camera_key(items: &CameraItems) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for choice in &items.choices {
+        match choice {
+            CameraChoice::Automatic => 0_u8.hash(&mut hasher),
+            CameraChoice::Chosen { id, name } => {
+                1_u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+        }
+    }
+    items.labels.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The 카메라 group's heading (`.list-header`'s padding and style), drawn
+/// as a radio group's title is, as a `Label` node of its own with no
+/// language. Returns that node's id, which labels the select.
+fn camera_heading(ui: &mut Ui, strings: &Strings) -> Id {
+    let title = strings.label(CAMERA_ID);
+    let width = ui.available_width();
+    let galley = text(
+        ui,
+        &title,
+        &tokens::T4_BOLD,
+        width - 2.0 * space::X4,
+        WRAP,
+        false,
+    );
+    let height = space::X4 + galley.size().y + space::X2;
+    let (whole, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let rect = Rect::from_min_size(whole.min + vec2(space::X4, space::X4), galley.size());
+    ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
+    let id = camera_group().with("heading");
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &title));
+    id
+}
+
+/// A select's field inset as a row's text is, with a row's padding under it.
+fn select_margin() -> Margin {
+    let side = space::X4 as i8;
+    Margin {
+        left: side,
+        right: side,
+        top: 0,
+        bottom: space::X3 as i8,
+    }
 }
 
 /// The camera group's items for `list` and the `stored` choice, labelled
