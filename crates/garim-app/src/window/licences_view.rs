@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 오픈소스 라이선스, the screen Settings' licence row opens: the notice
 //! (Garim's licence, no warranty, where its text is), the copyright line,
-//! and what ships in Garim, one entry per work with its licence's name and,
-//! where its licence file gives one, its attribution.
+//! the link to the licence's full text (`licence_text`), and what ships in
+//! Garim, one entry per work: its name, its licence's name and, where its
+//! licence file gives one, its attribution.
 //!
 //! Invariants:
-//! - Nothing is read at run time and nothing opens: the table is in the
-//!   code, the address is plain text.
+//! - Nothing is read at run time and no address opens: the table is in the
+//!   code, the address is plain text. The one link opens a screen inside
+//!   the window, through the action path the pointer guard filters.
 //! - The table lists what ships on the system it is drawn for and nothing
 //!   else; the tests tie it to the bundle script, the model manifest, the
 //!   asset licence files and `THIRD_PARTY.md`.
 //! - The screen quotes an attribution only where a licence file or a
-//!   record in the tree gives the line, and then the line whole; it claims
-//!   nothing about where the listed parts' licence texts are.
+//!   record in the tree gives the line, and then the line whole, with one
+//!   exception: YuNet's line is shown without the author's e-mail address
+//!   at its end (the file, which ships whole, keeps it). It claims nothing
+//!   about where the listed parts' licence texts are.
 //! - Licence identifiers and the attributions are quotations, kept here as
 //!   they are. Where the window is not in English, an identifier's node
 //!   and an attribution's written in ASCII carry `en`; an attribution with
@@ -25,8 +29,8 @@ use egui::{Response, Ui};
 use crate::i18n::{Locale, Strings};
 use crate::platform::System;
 use crate::theme::fonts;
-use crate::theme::tokens::{self, TextToken, space};
-use crate::window::info_view::{self, ROW, padded};
+use crate::theme::tokens::{self, TextToken};
+use crate::window::info_view::{self, AboutAction, ROW, padded};
 
 /// Where the GNU General Public License can be read, as the licence's own
 /// sample notice gives it; shown as text, never opened.
@@ -44,8 +48,6 @@ pub(crate) struct Entry {
     pub(crate) key: &'static str,
     /// The message that names the work.
     pub(crate) name: &'static str,
-    /// The message that says what it is for.
-    pub(crate) purpose: &'static str,
     /// Its licence.
     pub(crate) licence: Licence,
     /// Its attribution lines, quoted from its records; empty when they give
@@ -93,14 +95,13 @@ impl Ships {
 /// An entry that ships everywhere.
 const fn work(
     key: &'static str,
-    (name, purpose): (&'static str, &'static str),
+    name: &'static str,
     licence: Licence,
     attribution: &'static [&'static str],
 ) -> Entry {
     Entry {
         key,
         name,
-        purpose,
         licence,
         attribution,
         ships: Ships::Everywhere,
@@ -121,33 +122,29 @@ const fn shipped(ships: Ships, entry: Entry) -> Entry {
 /// program's part, and the Rust libraries as one entry, since their list
 /// and texts are the generated licences page's.
 const ENTRIES: &[Entry] = &[
+    // The file's line ends with the author's e-mail address, which the
+    // screen leaves out; the file ships whole, with the address.
     work(
         "yunet",
-        ("licences-yunet", "licences-yunet-purpose"),
+        "licences-yunet",
         MIT,
-        &["Copyright (c) 2020 Shiqi Yu <shiqi.yu@gmail.com>"],
+        &["Copyright (c) 2020 Shiqi Yu"],
     ),
     work(
         "face_landmarks_detector",
-        ("licences-face-landmarks", "licences-face-landmarks-purpose"),
+        "licences-face-landmarks",
         APACHE,
         &[],
     ),
     work(
         "selfie_segmenter_landscape",
-        (
-            "licences-selfie-landscape",
-            "licences-selfie-landscape-purpose",
-        ),
+        "licences-selfie-landscape",
         APACHE,
         &[],
     ),
     work(
         "selfie_multiclass",
-        (
-            "licences-selfie-multiclass",
-            "licences-selfie-multiclass-purpose",
-        ),
+        "licences-selfie-multiclass",
         APACHE,
         &[],
     ),
@@ -155,14 +152,14 @@ const ENTRIES: &[Entry] = &[
         Ships::MacosAndWindows,
         work(
             "onnxruntime",
-            ("licences-onnx-runtime", "licences-onnx-runtime-purpose"),
+            "licences-onnx-runtime",
             Licence::Message("licences-onnx-runtime-licence"),
             &[],
         ),
     ),
     work(
         "pretendard",
-        ("licences-pretendard", "licences-pretendard-purpose"),
+        "licences-pretendard",
         Licence::Named("SIL Open Font License 1.1"),
         &[
             "Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard), with Reserved Font Name Pretendard.",
@@ -170,13 +167,13 @@ const ENTRIES: &[Entry] = &[
     ),
     work(
         "noto-emoji",
-        ("licences-noto-emoji", "licences-noto-emoji-purpose"),
+        "licences-noto-emoji",
         APACHE,
         &["Copyright 2013 Google, Inc. All Rights Reserved."],
     ),
     work(
         "lucide",
-        ("licences-lucide", "licences-lucide-purpose"),
+        "licences-lucide",
         Licence::Message("licences-lucide-licence"),
         &[
             "Copyright (c) 2026 Lucide Icons and Contributors",
@@ -185,25 +182,25 @@ const ENTRIES: &[Entry] = &[
     ),
     work(
         "mediapipe",
-        ("licences-mediapipe", "licences-mediapipe-purpose"),
+        "licences-mediapipe",
         APACHE,
         &["Copyright 2020 The MediaPipe Authors."],
     ),
     work(
         "seed",
-        ("licences-seed", "licences-seed-purpose"),
+        "licences-seed",
         APACHE,
         &["SEED Design, Copyright 2025 주식회사 당근마켓"],
     ),
     work(
         "fluent-pseudo",
-        ("licences-fluent-pseudo", "licences-fluent-pseudo-purpose"),
+        "licences-fluent-pseudo",
         Licence::Message("licences-fluent-pseudo-licence"),
         &["Copyright 2017 Mozilla"],
     ),
     work(
         "photographs",
-        ("licences-photographs", "licences-photographs-purpose"),
+        "licences-photographs",
         Licence::Message("licences-photographs-licence"),
         &[],
     ),
@@ -211,10 +208,7 @@ const ENTRIES: &[Entry] = &[
         Ships::Windows,
         work(
             "libdshowcapture",
-            (
-                "licences-libdshowcapture",
-                "licences-libdshowcapture-purpose",
-            ),
+            "licences-libdshowcapture",
             Licence::Named("LGPL-2.1-or-later"),
             &[],
         ),
@@ -223,7 +217,7 @@ const ENTRIES: &[Entry] = &[
         Ships::Windows,
         work(
             "splitmix",
-            ("licences-splitmix", "licences-splitmix-purpose"),
+            "licences-splitmix",
             Licence::Message("licences-splitmix-licence"),
             &[],
         ),
@@ -232,14 +226,14 @@ const ENTRIES: &[Entry] = &[
         Ships::Windows,
         work(
             "inno-setup",
-            ("licences-inno-setup", "licences-inno-setup-purpose"),
+            "licences-inno-setup",
             Licence::Named("Inno Setup License"),
             &[],
         ),
     ),
     work(
         "rust-libraries",
-        ("licences-rust-libraries", "licences-rust-libraries-purpose"),
+        "licences-rust-libraries",
         Licence::Message("licences-rust-libraries-licence"),
         &[],
     ),
@@ -254,13 +248,27 @@ const NOTICE_TERMS_ID: &str = "licences-notice-terms";
 /// The heading over the list of entries.
 const HEADING_ID: &str = "licences-heading";
 
+/// The link to the licence's full text.
+const FULL_TEXT_LINK_ID: &str = "licences-full-text-link";
+
+/// The widget id of the link to the licence's full text, so the app can
+/// give it the focus back.
+pub(crate) fn full_text_link() -> egui::Id {
+    egui::Id::unique("garim-licences-full-text")
+}
+
 /// Draws 오픈소스 라이선스 into `ui` for `system`: `warning`, when given,
 /// as a strip at the top that stays put; then the notice's two sentences
-/// as one paragraph, the copyright line, the heading, and one block per
-/// entry that ships on `system`. Text only, so the area is one Tab stop
-/// while it is taller than its view. Opens nothing, asks for nothing,
-/// never fails.
-pub(crate) fn licences(ui: &mut Ui, strings: &Strings, system: System, warning: Option<&str>) {
+/// as one paragraph, the copyright line, the link to the licence's full
+/// text, the heading, and one block per entry that ships on `system`. The
+/// area is a Tab stop after the link while it is taller than its view.
+/// Returns the link's activation, if any, in this pass; never fails.
+pub(crate) fn licences(
+    ui: &mut Ui,
+    strings: &Strings,
+    system: System,
+    warning: Option<&str>,
+) -> Option<AboutAction> {
     let title = strings.label(info_view::LICENCES_ID);
     // English quotations are tagged where the window speaks another
     // language, as the language select's names are.
@@ -280,39 +288,24 @@ pub(crate) fn licences(ui: &mut Ui, strings: &Strings, system: System, warning: 
             let copyright = strings.label(info_view::COPYRIGHT_ID);
             label(ui, &copyright, &tokens::T3_REGULAR, true);
         });
+        let link = strings.label(FULL_TEXT_LINK_ID);
+        let asked = info_view::chevron_row(ui, full_text_link(), &link, None)
+            .map(|by_pointer| AboutAction::OpenLicenceText { by_pointer });
         info_view::header(ui, &strings.label(HEADING_ID));
         for entry in entries(system) {
             entry_block(ui, strings, entry, english);
         }
-    });
+        asked
+    })
 }
 
-/// One entry, padded as a row: its name and what it is for, beside it when
-/// the whole of it fits there, else on its own line under the name (a
-/// phrase cut after its first words beside the name reads as broken);
-/// under them, muted, its licence and each attribution line, those quoted
-/// in English (an identifier, an ASCII line) tagged `en` when `english`.
+/// One entry, padded as a row: its name; under it, muted, its licence and
+/// each attribution line, those quoted in English (an identifier, an ASCII
+/// line) tagged `en` when `english`.
 fn entry_block(ui: &mut Ui, strings: &Strings, entry: &Entry, english: bool) {
     padded(ui, ROW, |ui| {
-        let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
-        let (name_token, purpose_token) = (&tokens::T5_REGULAR, &tokens::T4_REGULAR);
-        // One point to spare, so that rounding at an exact fit cannot wrap
-        // the purpose after all.
-        let room = ui.available_width() - SPARE;
-        let beside = one_line_width(ui, &name, name_token)
-            + space::X2
-            + one_line_width(ui, &purpose, purpose_token)
-            <= room;
-        if beside {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::X2;
-                label(ui, &name, name_token, false);
-                label(ui, &purpose, purpose_token, true);
-            });
-        } else {
-            label(ui, &name, name_token, false);
-            label(ui, &purpose, purpose_token, true);
-        }
+        let name = strings.label(entry.name);
+        label(ui, &name, &tokens::T5_REGULAR, false);
         let (licence, quoted) = match entry.licence {
             Licence::Named(name) => (name.to_owned(), english),
             Licence::Message(id) => (strings.label(id), false),
@@ -324,22 +317,6 @@ fn entry_block(ui: &mut Ui, strings: &Strings, entry: &Entry, english: bool) {
             quotation(ui, line, english && line.is_ascii());
         }
     });
-}
-
-/// The room left over when a purpose is placed beside its name.
-const SPARE: f32 = 1.0;
-
-/// The width `text` takes in `token`'s style on one line.
-fn one_line_width(ui: &Ui, text: &str, token: &TextToken) -> f32 {
-    egui::WidgetText::from(fonts::rich(text, token))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        )
-        .size()
-        .x
 }
 
 /// `text` muted in `t3-regular`, its node tagged `en` when `english`.

@@ -500,54 +500,51 @@ mod tests {
         }
     }
 
-    /// The licence screen's messages in `about.ftl`, each with whether it
-    /// is a name: a work's own name, the same in both languages and
-    /// unmarked; every other is a draft in both languages.
-    const LICENCES_STRINGS: [(&str, bool); 41] = [
-        ("licences-onnx-runtime-licence", false),
-        ("licences-lucide-licence", false),
-        ("licences-fluent-pseudo-licence", false),
-        ("licences-photographs-licence", false),
-        ("licences-splitmix-licence", false),
-        ("licences-heading", false),
-        ("licences-notice-terms", false),
-        (LICENCES_NOTICE_TEXTS_ID, false),
-        ("licences-yunet", true),
-        ("licences-yunet-purpose", false),
-        ("licences-face-landmarks", true),
-        ("licences-face-landmarks-purpose", false),
-        ("licences-selfie-landscape", true),
-        ("licences-selfie-landscape-purpose", false),
-        ("licences-selfie-multiclass", true),
-        ("licences-selfie-multiclass-purpose", false),
-        ("licences-onnx-runtime", true),
-        ("licences-onnx-runtime-purpose", false),
-        ("licences-pretendard", true),
-        ("licences-pretendard-purpose", false),
-        ("licences-noto-emoji", true),
-        ("licences-noto-emoji-purpose", false),
-        ("licences-lucide", true),
-        ("licences-lucide-purpose", false),
-        ("licences-mediapipe", true),
-        ("licences-mediapipe-purpose", false),
-        ("licences-seed", true),
-        ("licences-seed-purpose", false),
-        ("licences-fluent-pseudo", true),
-        ("licences-fluent-pseudo-purpose", false),
-        ("licences-photographs", false),
-        ("licences-photographs-purpose", false),
-        ("licences-libdshowcapture", true),
-        ("licences-libdshowcapture-purpose", false),
-        ("licences-splitmix", true),
-        ("licences-splitmix-purpose", false),
-        ("licences-inno-setup", true),
-        ("licences-inno-setup-purpose", false),
-        ("licences-rust-libraries", false),
-        ("licences-rust-libraries-purpose", false),
-        ("licences-rust-libraries-licence", false),
+    /// How a message of the licence screens is marked in the two files.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mark {
+        /// A name: the same text in both languages, unmarked in both.
+        Name,
+        /// A draft in both languages.
+        Draft,
+        /// A draft in English; the Korean is the maintainer's own words,
+        /// unmarked.
+        KoreanIsTheMaintainers,
+    }
+
+    /// The licence screens' messages in `about.ftl`, each with its mark.
+    const LICENCES_STRINGS: [(&str, Mark); 28] = [
+        ("licences-onnx-runtime-licence", Mark::Draft),
+        ("licences-lucide-licence", Mark::Draft),
+        ("licences-fluent-pseudo-licence", Mark::Draft),
+        ("licences-photographs-licence", Mark::Draft),
+        ("licences-splitmix-licence", Mark::Draft),
+        ("licences-heading", Mark::Draft),
+        ("licences-notice-terms", Mark::Draft),
+        (LICENCES_NOTICE_TEXTS_ID, Mark::Draft),
+        ("licences-yunet", Mark::Name),
+        ("licences-face-landmarks", Mark::Name),
+        ("licences-selfie-landscape", Mark::Name),
+        ("licences-selfie-multiclass", Mark::Name),
+        ("licences-onnx-runtime", Mark::Name),
+        ("licences-pretendard", Mark::Name),
+        ("licences-noto-emoji", Mark::Name),
+        ("licences-lucide", Mark::Name),
+        ("licences-mediapipe", Mark::Name),
+        ("licences-seed", Mark::Name),
+        ("licences-fluent-pseudo", Mark::Name),
+        ("licences-photographs", Mark::Draft),
+        ("licences-libdshowcapture", Mark::Name),
+        ("licences-splitmix", Mark::Name),
+        ("licences-inno-setup", Mark::Name),
+        ("licences-rust-libraries", Mark::Draft),
+        ("licences-rust-libraries-licence", Mark::Draft),
+        ("licences-full-text-link", Mark::KoreanIsTheMaintainers),
+        ("licence-text-title", Mark::Name),
+        ("licence-text-line", Mark::Draft),
     ];
 
-    /// The licence screen's message ids.
+    /// The licence screens' message ids.
     fn licences_ids() -> impl Iterator<Item = &'static str> {
         LICENCES_STRINGS.iter().map(|(id, _)| *id)
     }
@@ -1574,18 +1571,49 @@ mod tests {
         }
     }
 
-    /// A work's name is the same text in both languages and carries no
-    /// draft mark; every other message of the licence screen is a draft in
-    /// both.
+    /// A name is the same text in both languages and carries no draft
+    /// mark; a draft is marked in both; the link's Korean is the
+    /// maintainer's own words, unmarked, and its English a draft.
     #[test]
     fn the_licences_strings_are_marked_as_names_and_drafts() {
         let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
-        for (id, name) in LICENCES_STRINGS {
-            assert_eq!(marked_draft(EN_ABOUT, id), !name, "en {id}");
-            assert_eq!(marked_draft(KO_ABOUT, id), !name, "ko {id}");
-            if name {
+        for (id, mark) in LICENCES_STRINGS {
+            let (en, ko) = match mark {
+                Mark::Name => (false, false),
+                Mark::Draft => (true, true),
+                Mark::KoreanIsTheMaintainers => (true, false),
+            };
+            assert_eq!(marked_draft(EN_ABOUT, id), en, "en {id}");
+            assert_eq!(marked_draft(KO_ABOUT, id), ko, "ko {id}");
+            if mark == Mark::Name {
                 assert_eq!(english.label(id), korean.label(id), "{id}");
             }
+        }
+    }
+
+    /// The entries show no purpose: no message of a work's purpose is left
+    /// in either file.
+    #[test]
+    fn no_purpose_message_is_left() {
+        for (name, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+            let left: Vec<&str> = ids_in(source)
+                .into_iter()
+                .filter(|id| id.starts_with("licences-") && id.ends_with("-purpose"))
+                .collect();
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+    }
+
+    /// The link to the full text and the full text's title and line: the
+    /// link's Korean is the maintainer's words; the title is the licence's
+    /// own name in both languages.
+    #[test]
+    fn the_full_text_strings_are_the_designs() {
+        let korean = Strings::new(Locale::Ko);
+        assert_eq!(korean.label("licences-full-text-link"), "GPL 전문 보기");
+        for locale in [Locale::En, Locale::Ko] {
+            let title = Strings::new(locale).label("licence-text-title");
+            assert_eq!(title, "GNU General Public License", "{locale:?}");
         }
     }
 
@@ -1626,24 +1654,6 @@ mod tests {
         assert!(!english.contains("texts come with"), "{english}");
         let korean = Strings::new(Locale::Ko).label("about-licences-note");
         assert!(!korean.contains("전문"), "{korean}");
-    }
-
-    /// The photographs' line names the three pictures by the titles the
-    /// picker gives them, in each language.
-    #[test]
-    fn the_photographs_line_names_the_pickers_titles() {
-        for locale in [Locale::En, Locale::Ko] {
-            let strings = Strings::new(locale);
-            let line = strings.label("licences-photographs-purpose");
-            for id in [
-                "picker-picture-living-room",
-                "picker-picture-sea",
-                "picker-picture-lake",
-            ] {
-                let title = strings.label(id);
-                assert!(line.contains(&title), "{locale:?} {title}: {line}");
-            }
-        }
     }
 
     /// The three paragraphs that follow `heading` in `readme`, read by

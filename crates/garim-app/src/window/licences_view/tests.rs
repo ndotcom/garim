@@ -84,12 +84,31 @@ enum Quote {
     FirstTwoLines,
     /// A substring of the one `THIRD_PARTY.md` row keyed by this.
     InRow(&'static str),
+    /// A whole trimmed line of the file is the shown text, one space and
+    /// an e-mail address in angle brackets (`<…>` holding an `@` and no
+    /// space), and nothing else.
+    LineWithoutAddress,
+}
+
+/// Whether `line` is `shown`, one space and `<…>` holding an `@` and no
+/// space, and nothing else.
+fn is_without_address(line: &str, shown: &str) -> bool {
+    let Some(rest) = line.strip_prefix(shown) else {
+        return false;
+    };
+    let Some(address) = rest
+        .strip_prefix(" <")
+        .and_then(|rest| rest.strip_suffix('>'))
+    else {
+        return false;
+    };
+    address.contains('@') && !address.contains([' ', '<', '>'])
 }
 
 /// Every entry that shows an attribution, the file it is quoted from and
 /// how.
 const QUOTED: [(&str, &str, Quote); 7] = [
-    ("yunet", "models/yunet/LICENSE", Quote::Lines),
+    ("yunet", "models/yunet/LICENSE", Quote::LineWithoutAddress),
     (
         "pretendard",
         "assets/fonts/pretendard/OFL.txt",
@@ -344,8 +363,8 @@ fn the_windows_only_entries_and_onnx_runtime_follow_the_system() {
 }
 
 /// Every attribution is quoted from its record: whole trimmed lines of its
-/// licence file, Pretendard's two first lines joined, or a substring of
-/// its `THIRD_PARTY.md` row.
+/// licence file (but YuNet's, below), Pretendard's two first lines joined,
+/// or a substring of its `THIRD_PARTY.md` row.
 #[test]
 fn each_attribution_is_quoted_from_its_licence_file() {
     for entry in ENTRIES {
@@ -368,10 +387,36 @@ fn each_attribution_is_quoted_from_its_licence_file() {
                 Quote::InRow(row) => third_party_rows()
                     .iter()
                     .any(|(at, line)| at == row && line.contains(shown)),
+                Quote::LineWithoutAddress => {
+                    lines.iter().any(|line| is_without_address(line, shown))
+                }
             };
             assert!(found, "{key}: {shown:?} is not in {path}");
         }
     }
+}
+
+/// YuNet's line is its licence file's third line without the author's
+/// e-mail address, and it is the one entry quoted that way.
+#[test]
+fn yunets_line_is_the_files_without_its_address() {
+    assert_eq!(entry("yunet").attribution, ["Copyright (c) 2020 Shiqi Yu"]);
+    let file = read("models/yunet/LICENSE");
+    let third = file.lines().nth(2).expect("a third line").trim();
+    assert!(
+        is_without_address(third, "Copyright (c) 2020 Shiqi Yu"),
+        "{third}"
+    );
+    assert!(
+        !is_without_address(third, "Copyright (c) 2020 Shiqi"),
+        "{third}"
+    );
+    let shortened: Vec<&str> = QUOTED
+        .iter()
+        .filter(|(_, _, how)| matches!(how, Quote::LineWithoutAddress))
+        .map(|(key, _, _)| *key)
+        .collect();
+    assert_eq!(shortened, ["yunet"]);
 }
 
 /// A model's licence, as shown, is the manifest's `license` for it.
@@ -516,7 +561,7 @@ fn the_shown_address_is_the_licences_own() {
 fn drawn(system: System, locale: Locale) -> (Tree, Strings) {
     let strings = Strings::for_system(locale, system);
     let tree = frame_high(&themed(), (4000.0, true), Vec::new(), |ui| {
-        licences(ui, &strings, system, None);
+        let _ = licences(ui, &strings, system, None);
     });
     (tree, strings)
 }
@@ -538,29 +583,23 @@ fn licence_text(entry: &Entry, strings: &Strings) -> String {
 }
 
 /// Each entry that ships on the system shows its name, painted exactly
-/// once, top to bottom in the table's order; and what it is for, its
-/// licence and its attribution lines, each painted at least once (two
-/// segmenters share a purpose, and a licence's name repeats across
-/// entries); in both languages and on every system.
+/// once, top to bottom in the table's order; under it its licence and its
+/// attribution lines, each painted at least once (a licence's name repeats
+/// across entries); in both languages and on every system.
 #[test]
-fn each_entry_shows_its_name_purpose_licence_and_attribution() {
+fn each_entry_shows_its_name_licence_and_attribution() {
     for system in [System::Macos, System::Windows, System::Linux] {
         for locale in [Locale::En, Locale::Ko] {
             let (tree, strings) = drawn(system, locale);
             let case = format!("{system:?} {locale:?}");
             let mut above = f32::NEG_INFINITY;
             for entry in entries(system) {
-                let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
+                let name = strings.label(entry.name);
                 assert_ne!(name, entry.name, "{case}: {} has no name", entry.key);
-                assert_ne!(
-                    purpose, entry.purpose,
-                    "{case}: {} has no purpose",
-                    entry.key
-                );
                 let once = painted_texts(&tree, &name).len();
                 assert_eq!(once, 1, "{case}: {name} painted {once} times");
                 let licence = licence_text(entry, &strings);
-                let texts = [purpose, licence];
+                let texts = [licence];
                 let texts = texts
                     .iter()
                     .map(String::as_str)
@@ -607,8 +646,8 @@ fn the_notice_shows_its_two_strings_and_the_copyright_line() {
 /// Where the window is not in English, the licence identifiers and the
 /// attribution lines written in ASCII, which are English quotations, carry
 /// `en`; an attribution with other script in it (SEED's Korean company
-/// name), a licence line in words and a purpose carry none. In English
-/// nothing is tagged.
+/// name) and a licence line in words carry none. In English nothing is
+/// tagged.
 #[test]
 fn the_english_and_korean_text_nodes_carry_their_language() {
     for locale in [Locale::Ko, Locale::Pseudo, Locale::En] {
@@ -632,54 +671,35 @@ fn the_english_and_korean_text_nodes_carry_their_language() {
                     "{locale:?} {line}"
                 );
             }
-            let purpose = strings.label(entry.purpose);
-            assert_eq!(node_showing(&tree, &purpose).language(), None, "{locale:?}");
         }
     }
 }
 
-/// At the window's width, in Korean and in the pseudo locale, a purpose
-/// that shares its name's line is whole on it: one that does not fit
-/// beside the name stands on its own line under it, never split with its
-/// first part beside the name.
+/// Under the copyright line and above the list's heading stands one link,
+/// "GPL 전문 보기", with its chevron; no other link is on the screen.
 #[test]
-fn a_purpose_beside_its_name_is_never_split() {
-    for locale in [Locale::Ko, Locale::Pseudo] {
-        let (tree, strings) = drawn(System::Windows, locale);
-        let (mut besides, mut unders) = (0, 0);
-        for entry in entries(System::Windows) {
-            let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
-            let [named] = painted_texts(&tree, &name)[..] else {
-                panic!("{locale:?}: {name} not painted once");
-            };
-            let name_rect = named.galley.rect.translate(named.pos.to_vec2());
-            // Two entries share a purpose: the one nearest under or beside
-            // this name is its own.
-            let own = painted_texts(&tree, &purpose)
-                .into_iter()
-                .filter(|shape| shape.pos.y >= name_rect.top() - 0.5)
-                .min_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
-                .unwrap_or_else(|| panic!("{locale:?}: {purpose} not painted"));
-            let beside = own.pos.y < name_rect.bottom() - 0.5;
-            let rows = own.galley.rows.len();
-            assert!(
-                !beside || rows == 1,
-                "{locale:?}: {purpose} split over {rows} rows beside {name}"
-            );
-            if beside {
-                besides += 1;
-            } else {
-                unders += 1;
-            }
-        }
-        // In the pseudo locale both cases occur, so a layout that always
-        // or never puts the purpose beside its name cannot pass.
-        if locale == Locale::Pseudo {
-            assert!(besides > 0, "premise: some purpose fits beside its name");
-            assert!(
-                unders > 0,
-                "premise: some purpose overflows its name's line"
-            );
-        }
+fn the_licence_screen_has_a_link_to_the_full_text_under_the_notice() {
+    use crate::window::icons::{self, Icon};
+    for locale in [Locale::En, Locale::Ko] {
+        let (tree, strings) = drawn(System::Macos, locale);
+        let name = strings.label("licences-full-text-link");
+        let links: Vec<&Node> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == egui::accesskit::Role::Link)
+            .collect();
+        assert_eq!(links.len(), 1, "{locale:?}");
+        assert_eq!(links[0].label(), Some(name.as_str()), "{locale:?}");
+        let link = bounds(links[0]);
+        let copyright = bounds(node_showing(&tree, &strings.label(info_view::COPYRIGHT_ID)));
+        let heading = bounds(node_showing(&tree, &strings.label("licences-heading")));
+        assert!(copyright.bottom() <= link.top() + 0.5, "{locale:?}");
+        assert!(link.bottom() <= heading.top() + 0.5, "{locale:?}");
+        let colour = tokens::palette(egui::Theme::Light).fg_neutral.color32();
+        let centre = egui::pos2(link.right() - tokens::space::X4 - 9.0, link.center().y);
+        assert!(
+            icons::is_painted(&tree, Icon::ChevronRight, centre, 18.0, colour),
+            "{locale:?}: no chevron"
+        );
     }
 }

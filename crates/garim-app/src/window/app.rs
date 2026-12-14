@@ -140,6 +140,7 @@ use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{self, ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
 use crate::window::info_view::{self, AboutAction, ResultShown, UpdateLook, UpdateNote};
+use crate::window::licence_text;
 use crate::window::licences_view;
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
@@ -376,6 +377,9 @@ pub enum StartScreen {
     /// 오픈소스 라이선스, as Settings' list opens it: its Back returns to
     /// Settings.
     Licences,
+    /// The licence's full text, as 오픈소스 라이선스' link opens it: its
+    /// Back returns to 오픈소스 라이선스.
+    LicenceText,
     /// Help, as the title bar's Help button opens it.
     Help,
     /// Settings, as the title bar's Settings button opens it, scrolled to
@@ -1105,6 +1109,8 @@ enum Screen {
     Version,
     /// 오픈소스 라이선스, reached from Settings.
     Licences,
+    /// The licence's full text, reached from 오픈소스 라이선스' link.
+    LicenceText,
     /// Help, reached from the main screen's Help button and the tray.
     Help,
     /// The background picker: the preview and the pictures, reached from
@@ -1122,7 +1128,18 @@ impl Screen {
             Screen::Story | Screen::Maker | Screen::Version | Screen::Licences => {
                 Some(Screen::Settings)
             }
+            Screen::LicenceText => Some(Screen::Licences),
         }
+    }
+
+    /// Whether a move from this screen to `next` keeps how the information
+    /// screen under them was opened: only between 오픈소스 라이선스 and the
+    /// full text, in either direction.
+    fn keeps_info_opening(self, next: Screen) -> bool {
+        matches!(
+            (self, next),
+            (Screen::Licences, Screen::LicenceText) | (Screen::LicenceText, Screen::Licences)
+        )
     }
 
     /// The screen Settings' information `row` opens.
@@ -1143,7 +1160,11 @@ impl Screen {
             Screen::Maker => Some(InfoRow::Maker),
             Screen::Version => Some(InfoRow::Version),
             Screen::Licences => Some(InfoRow::Licences),
-            Screen::Main | Screen::Settings | Screen::Help | Screen::Picker => None,
+            Screen::Main
+            | Screen::Settings
+            | Screen::LicenceText
+            | Screen::Help
+            | Screen::Picker => None,
         }
     }
 
@@ -1162,7 +1183,8 @@ impl Screen {
 /// screen's link always takes it. From an information screen its row takes
 /// it only when the screen was opened without the pointer and Back came
 /// without it: in egui a click focuses nothing, so only then was the focus
-/// on the row, and only then would its ring be right.
+/// on the row, and only then would its ring be right. From the licence's
+/// full text, 오픈소스 라이선스' link takes it by the same rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ReturnWish {
     /// The return was not made with the pointer, so the focus shows its
@@ -1180,6 +1202,8 @@ enum ReturnTo {
     MainLink,
     /// Settings' row of an information screen.
     InfoRow(InfoRow),
+    /// 오픈소스 라이선스' link to the full text.
+    LicenceLink,
 }
 
 /// The drawn passes of Settings in which [`StartScreen::LanguageList`] or
@@ -1498,11 +1522,15 @@ struct App {
     /// dropped by that pass whether or not the control was drawn. Cleared
     /// on any screen change and on hiding.
     return_wish: Option<ReturnWish>,
-    /// The information screen shown was opened from its row without the
-    /// pointer (Enter, Space or an assistive client's click). Read and
-    /// cleared by [`App::go_back`]; cleared on any screen change and on
-    /// hiding, so the tray's Help or a hidden window leaves no return.
-    info_opened_by_keyboard: bool,
+    /// How each level of screens was opened, true when without the pointer
+    /// (Enter, Space or an assistive client's click): index 0, an
+    /// information screen from Settings' row; index 1, the licence's full
+    /// text from 오픈소스 라이선스' link. [`App::set_screen`] always clears
+    /// index 1 (the caller that opens the text sets it afterwards) and
+    /// keeps index 0 only for a move between 오픈소스 라이선스 and the full
+    /// text; [`App::go_back`] reads the level it leaves; hiding clears
+    /// both. So the tray's Help or a hidden window leaves no return.
+    opened_by_keyboard: [bool; 2],
     /// The input time (egui's `InputState::time`) until which a pointer
     /// press on an information screen's body does nothing, set when the
     /// screen is opened by the pointer ([`POINTER_GUARD`]). Cleared on any
@@ -1776,7 +1804,7 @@ impl App {
             refocus_face_lost: false,
             screen: Screen::Main,
             return_wish: None,
-            info_opened_by_keyboard: false,
+            opened_by_keyboard: [false; 2],
             guard_until: None,
             guarded_press: false,
             ring_withheld: None,
@@ -1929,7 +1957,13 @@ impl App {
         self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
-        self.info_opened_by_keyboard = false;
+        // The opener of the full text sets its level after this call; the
+        // information screen's level survives only the moves between it
+        // and the full text, so that Back to Settings still finds it.
+        self.opened_by_keyboard = [
+            self.opened_by_keyboard[0] && self.screen.keeps_info_opening(next),
+            false,
+        ];
         self.guard_until = None;
         self.guarded_press = false;
         self.screen = next;
@@ -1979,6 +2013,10 @@ impl App {
             StartScreen::Maker => self.open_from_settings(ctx, InfoRow::Maker),
             StartScreen::Version => self.open_from_settings(ctx, InfoRow::Version),
             StartScreen::Licences => self.open_from_settings(ctx, InfoRow::Licences),
+            StartScreen::LicenceText => {
+                self.open_from_settings(ctx, InfoRow::Licences);
+                self.set_screen(ctx, Screen::LicenceText);
+            }
         }
     }
 
@@ -2844,6 +2882,7 @@ impl App {
                     | Screen::Maker
                     | Screen::Version
                     | Screen::Licences
+                    | Screen::LicenceText
                     | Screen::Help,
                     _,
                 ) => {
@@ -2859,18 +2898,26 @@ impl App {
     /// screen. Back from the picker asks the focus for the link that opened
     /// it ([`ReturnWish`]), its ring withheld when `by_pointer`. Back from an
     /// information screen asks the focus, with its ring, for its row in
-    /// Settings, only when the screen was opened without the pointer and
-    /// `by_pointer` is false. The state is read before [`App::set_screen`],
-    /// which clears it, and the wish is set after it, which clears wishes.
+    /// Settings, and Back from the licence's full text for 오픈소스
+    /// 라이선스' link, each only when that level was opened without the
+    /// pointer and `by_pointer` is false. The level is read before
+    /// [`App::set_screen`], which clears it, and the wish is set after it,
+    /// which clears wishes.
     fn go_back(&mut self, ctx: &egui::Context, by_pointer: bool) {
         let left = self.screen;
-        let by_keyboard = std::mem::take(&mut self.info_opened_by_keyboard);
+        let level = usize::from(left == Screen::LicenceText);
+        let by_keyboard = std::mem::take(&mut self.opened_by_keyboard[level]);
         if let Some(back) = self.back_target() {
             self.set_screen(ctx, back);
             self.return_wish = if left == Screen::Picker {
                 Some(ReturnWish {
                     ring: !by_pointer,
                     to: ReturnTo::MainLink,
+                })
+            } else if left == Screen::LicenceText {
+                (by_keyboard && !by_pointer).then_some(ReturnWish {
+                    ring: true,
+                    to: ReturnTo::LicenceLink,
                 })
             } else {
                 left.info_row()
@@ -2923,6 +2970,17 @@ impl App {
         let free = self.screen == Screen::Settings && !self.dialog_open();
         let id = settings_view::info_row(row);
         self.grant_return(ctx, ReturnTo::InfoRow(row), id, free);
+    }
+
+    /// [`App::grant_return`] for 오픈소스 라이선스' link, before that
+    /// screen's paint; dropped under a dialog, as the rows' is.
+    fn grant_licence_return(&mut self, ctx: &egui::Context) {
+        if self.return_wish.map(|wish| wish.to) != Some(ReturnTo::LicenceLink) {
+            return;
+        }
+        let free = self.screen == Screen::Licences && !self.dialog_open();
+        let id = licences_view::full_text_link();
+        self.grant_return(ctx, ReturnTo::LicenceLink, id, free);
     }
 
     /// Shows a withheld ring again once its link has lost the focus or
@@ -3123,6 +3181,9 @@ impl App {
         }
         let guarded = self.pointer_guard(ui);
         self.grant_info_return(ui.ctx());
+        // Before the paint: a focus asked for after it is not gained in
+        // this pass.
+        self.grant_licence_return(ui.ctx());
         let facts = self.unseen(now);
         // The list is read, and the group's items built, once in this pass:
         // the view draws them and a click is mapped over the very same
@@ -3160,7 +3221,7 @@ impl App {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         if let Some(action) = asked.filter(|_| !blocked && !guarded) {
-            self.take_about(action);
+            self.take_about(ui.ctx(), action);
         }
         if bar.back_clicked && !blocked {
             self.go_back(ui.ctx(), bar.back_by_pointer);
@@ -3251,11 +3312,15 @@ impl App {
         }
     }
 
-    /// Takes what was asked on 만든이 or 버전: an address goes to the opener; a
-    /// press of 지금 확인 is counted and asks for one check. Taken before
+    /// Takes what was asked on 만든이, 버전 or 오픈소스 라이선스: an address
+    /// goes to the opener; a press of 지금 확인 is counted and asks for one
+    /// check; the link to the licence's full text opens it, recording how
+    /// (the second level of [`App::go_back`]'s return) and, when by the
+    /// pointer, arming the guard as a row of Settings does. Taken before
     /// the bar's Back in the same pass, so a press in the pass that goes
-    /// back is not lost.
-    fn take_about(&mut self, action: AboutAction) {
+    /// back is not lost; a link press and a Back in one pass open the text
+    /// and leave it at once, which is harmless.
+    fn take_about(&mut self, ctx: &egui::Context, action: AboutAction) {
         match action {
             AboutAction::Open(address) => (self.open)(address),
             // The place a press of 지금 확인 asks; it carries the setting
@@ -3263,6 +3328,15 @@ impl App {
             AboutAction::CheckForUpdates => {
                 self.update_presses = self.update_presses.wrapping_add(1);
                 (self.updates.ask_update)(Trigger::Press, self.auto_on());
+            }
+            AboutAction::OpenLicenceText { by_pointer } => {
+                self.set_screen(ctx, Screen::LicenceText);
+                // After `set_screen`, which clears both.
+                self.opened_by_keyboard[1] = !by_pointer;
+                if by_pointer {
+                    let time = ctx.input(|input| input.time);
+                    self.guard_until = Some(time + POINTER_GUARD);
+                }
             }
         }
     }
@@ -3381,7 +3455,7 @@ impl App {
         if let Some((row, by_pointer)) = list.opened {
             self.set_screen(ctx, Screen::of(row));
             // After `set_screen`, which clears both.
-            self.info_opened_by_keyboard = !by_pointer;
+            self.opened_by_keyboard[0] = !by_pointer;
             if by_pointer {
                 let time = ctx.input(|input| input.time);
                 self.guard_until = Some(time + POINTER_GUARD);
@@ -3449,7 +3523,7 @@ impl App {
         self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
-        self.info_opened_by_keyboard = false;
+        self.opened_by_keyboard = [false; 2];
         self.guard_until = None;
         self.guarded_press = false;
         self.open_after_request = None;
@@ -4014,8 +4088,8 @@ fn take_command_w(ui: &Ui) -> bool {
 /// `enabled` (no dialog open); 버전 shows the update check's row when
 /// `update` (its look, the presses handled, the checks ended and whether
 /// its node is live) is given. Returns what the user did in the bar, in
-/// the Settings list (nothing elsewhere), and what was asked on 만든이 or
-/// 버전 (nothing elsewhere).
+/// the Settings list (nothing elsewhere), and what was asked on 만든이,
+/// 버전 or 오픈소스 라이선스 (nothing elsewhere).
 /// Settings shows the camera group first when `camera` is given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
@@ -4039,6 +4113,7 @@ fn paint_sub(
         Screen::Maker => info_view::AUTHOR_ID,
         Screen::Version => info_view::VERSION_ID,
         Screen::Licences => info_view::LICENCES_ID,
+        Screen::LicenceText => licence_text::TITLE_ID,
         // Never passed; the product's name, as the main screen's bar shows.
         Screen::Main | Screen::Picker => chrome::APP_NAME_ID,
     };
@@ -4079,9 +4154,14 @@ fn paint_sub(
                     SettingsOutput::default(),
                     info_view::version(ui, strings, system, warning.as_deref(), update),
                 ),
+                // Its one control is the link to the full text.
+                Screen::Licences => (
+                    SettingsOutput::default(),
+                    licences_view::licences(ui, strings, system, warning.as_deref()),
+                ),
                 // Text only: it opens nothing and asks nothing.
-                Screen::Licences => {
-                    licences_view::licences(ui, strings, system, warning.as_deref());
+                Screen::LicenceText => {
+                    licence_text::licence_text(ui, strings, warning.as_deref());
                     (SettingsOutput::default(), None)
                 }
                 // Help returns nothing: it opens no address and asks nothing.

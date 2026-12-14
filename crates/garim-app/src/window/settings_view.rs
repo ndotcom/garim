@@ -60,7 +60,6 @@ use crate::window::info_view;
 use crate::window::select::{Entry, select, vanished};
 
 const WRAP: TextWrapMode = TextWrapMode::Wrap;
-const CUT: TextWrapMode = TextWrapMode::Truncate;
 
 /// The screen's title in the top bar.
 pub(crate) const TITLE_ID: &str = "settings-title";
@@ -1009,67 +1008,18 @@ fn note(ui: &mut Ui, text: &str) {
 /// The version shown at the end of the 버전 row: this build's own.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// One opening row named `name`, a link by the WAI-ARIA practices (it
-/// opens another screen, it changes no setting): focusable, a click, Enter
-/// or Space activates it once per press ([`group::pressed`]), the focus
-/// ring shows while it has the focus, and the keyboard's focus brings it
-/// into view. Its name on the left, the chevron at its end; 버전 shows the
-/// version, and 오픈소스 라이선스 the licence's identifier (`.suffix`),
+/// One information row named `name` ([`info_view::chevron_row`]); 버전
+/// shows the version, and 오픈소스 라이선스 the licence's identifier,
 /// before the chevron and carries it as the link's description.
 /// `Some(by_pointer)` when it was activated in this pass, `by_pointer`
 /// true when the primary pointer button did it.
 fn info_link_row(ui: &mut Ui, row: InfoRow, name: &str) -> Option<bool> {
-    let palette = tokens::palette(ui.ctx().theme());
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
-    let response = ui.interact(rect, info_row(row), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name));
-    let suffix = match row {
+    let value = match row {
         InfoRow::Version => Some(VERSION),
         InfoRow::Licences => Some(info_view::LICENCE),
         InfoRow::Story | InfoRow::Maker => None,
     };
-    if let Some(value) = suffix {
-        ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_description(value));
-    }
-    let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
-    if response.gained_focus() && !pointer {
-        group::bring_into_view(ui, rect);
-    }
-    let painter = ui.painter();
-    if response.has_focus() {
-        focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
-    }
-    let chevron_centre = pos2(rect.right() - space::X4 - CHEVRON / 2.0, rect.center().y);
-    let colour = palette.fg_neutral.color32();
-    icons::paint(painter, Icon::ChevronRight, chevron_centre, CHEVRON, colour);
-    let suffix_right = chevron_centre.x - CHEVRON / 2.0 - space::X1;
-    let name_end = paint_suffix(ui, rect, suffix_right, suffix);
-    paint_row_name(ui, rect, name, name_end);
-    group::pressed(ui, &response).then(|| response.clicked_by(egui::PointerButton::Primary))
-}
-
-/// Paints `suffix`, when given, in `.suffix`'s style, its right edge at
-/// `right` and centred on `rect`; where the row's name must end.
-fn paint_suffix(ui: &Ui, rect: Rect, right: f32, suffix: Option<&str>) -> f32 {
-    let Some(value) = suffix else {
-        return right - BODY_END;
-    };
-    let shown = text(ui, value, &tokens::T4_REGULAR, f32::INFINITY, CUT, true);
-    let left = right - shown.size().x;
-    let at = pos2(left, rect.center().y - shown.size().y / 2.0);
-    ui.painter().galley(at, shown, Color32::PLACEHOLDER);
-    left - BODY_END
-}
-
-/// Paints `name` at `rect`'s padding, centred on it, cut with an ellipsis
-/// before `end`.
-fn paint_row_name(ui: &Ui, rect: Rect, name: &str, end: f32) {
-    let left = rect.left() + space::X4;
-    let label = text(ui, name, &tokens::T5_REGULAR, end - left, CUT, false);
-    let at = pos2(left, rect.center().y - label.size().y / 2.0);
-    ui.painter().galley(at, label, Color32::PLACEHOLDER);
+    info_view::chevron_row(ui, info_row(row), name, value)
 }
 
 /// Under 오픈소스 라이선스, the list's last row, the licence note and the
@@ -1082,9 +1032,6 @@ fn licence_notes(ui: &mut Ui, strings: &Strings) {
         });
     }
 }
-
-/// The chevron's box: the bar's icon box.
-const CHEVRON: f32 = 18.0;
 
 /// `text` on the window's floating surface (`bg-layer-floating`,
 /// `t4-regular` in `fg-neutral`, 12 by 16 of padding, wrapped and never

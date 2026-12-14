@@ -3527,22 +3527,24 @@ const INFO_SCREENS: [Screen; 4] = [
 ];
 
 /// Every screen drawn by `draw_sub`.
-const SUB_SCREENS: [Screen; 6] = [
+const SUB_SCREENS: [Screen; 7] = [
     Screen::Settings,
     Screen::Story,
     Screen::Maker,
     Screen::Version,
     Screen::Licences,
+    Screen::LicenceText,
     Screen::Help,
 ];
 
 /// The message that names the information `screen`'s row in Settings and
-/// titles the screen.
+/// titles the screen; for the licence's full text, its title.
 fn info_title(screen: Screen) -> &'static str {
     match screen {
         Screen::Story => settings_view::STORY_ID,
         Screen::Maker => info_view::AUTHOR_ID,
         Screen::Licences => info_view::LICENCES_ID,
+        Screen::LicenceText => licence_text::TITLE_ID,
         _ => info_view::VERSION_ID,
     }
 }
@@ -7330,8 +7332,9 @@ fn copied(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) -> Vec<Strin
 }
 
 /// A drag across each text of the four screens (on the licence screen the
-/// notice, a work's name and an attribution), and across the licence note
-/// and the copyright line in Settings, then the copy key, copies nothing.
+/// notice, a work's name and an attribution), of the licence's full text
+/// (its line and a heading), and across the licence note and the copyright
+/// line in Settings, then the copy key, copies nothing.
 #[test]
 fn nothing_on_the_info_screens_can_be_selected_or_copied() {
     for system in SYSTEMS {
@@ -7361,7 +7364,14 @@ fn nothing_on_the_info_screens_can_be_selected_or_copied() {
                 vec![
                     strings.label("licences-notice-terms"),
                     strings.label("licences-yunet"),
-                    "Copyright (c) 2020 Shiqi Yu <shiqi.yu@gmail.com>".to_owned(),
+                    "Copyright (c) 2020 Shiqi Yu".to_owned(),
+                ],
+            ),
+            (
+                Screen::LicenceText,
+                vec![
+                    strings.label("licence-text-line"),
+                    "0. Definitions.".to_owned(),
                 ],
             ),
             (
@@ -15013,7 +15023,7 @@ fn a_pressed_check_that_finishes_while_one_is_due_takes_it() {
     let (mut app, script, mut clocks) = scheduled(System::Macos, true);
     script.set_verdict(SelfVerdict::Pending);
     logic_passes(&mut app, &mut clocks, 80, HALF_SECOND);
-    app.take_about(AboutAction::CheckForUpdates);
+    app.take_about(&egui::Context::default(), AboutAction::CheckForUpdates);
     script.finish(UpdateState::UpToDate);
     script.set_verdict(passed_verdict());
     logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
@@ -15026,7 +15036,7 @@ fn a_pressed_check_that_finishes_while_one_is_due_takes_it() {
 fn a_press_finishing_while_off_takes_the_due_check() {
     let (mut app, script, mut clocks) = scheduled(System::Macos, false);
     logic_passes(&mut app, &mut clocks, 120, HALF_SECOND);
-    app.take_about(AboutAction::CheckForUpdates);
+    app.take_about(&egui::Context::default(), AboutAction::CheckForUpdates);
     script.finish(UpdateState::UpToDate);
     logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
     app.saved.user.auto_update = AutoUpdate::On;
@@ -15040,7 +15050,7 @@ fn a_press_finishing_while_off_takes_the_due_check() {
 fn a_press_before_the_due_moment_does_not_move_the_schedule() {
     let (mut app, script, mut clocks) = scheduled(System::Macos, true);
     logic_passes(&mut app, &mut clocks, 20, HALF_SECOND);
-    app.take_about(AboutAction::CheckForUpdates);
+    app.take_about(&egui::Context::default(), AboutAction::CheckForUpdates);
     logic_passes(&mut app, &mut clocks, 37, HALF_SECOND);
     // The press's check finishes at 29 s.
     script.finish(UpdateState::UpToDate);
@@ -15256,10 +15266,11 @@ fn the_scripted_seams_refuse_the_schedule() {
 fn a_press_passes_the_live_setting() {
     for system in SYSTEMS {
         let (mut app, script, _) = scheduled(system, true);
-        app.take_about(AboutAction::CheckForUpdates);
+        let ctx = egui::Context::default();
+        app.take_about(&ctx, AboutAction::CheckForUpdates);
         script.finish(UpdateState::UpToDate);
         app.saved.user.auto_update = AutoUpdate::Off;
-        app.take_about(AboutAction::CheckForUpdates);
+        app.take_about(&ctx, AboutAction::CheckForUpdates);
         let macos = system == System::Macos;
         let expected = [(Trigger::Press, macos), (Trigger::Press, false)];
         assert_eq!(*script.asked.borrow(), expected, "{system:?}");
@@ -18857,6 +18868,15 @@ fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
             wheel_until_node_at_rest(ctx, app, Role::Link, &name);
             press(ctx, app, id);
         }
+        StartScreen::LicenceText => {
+            walk_to(ctx, app, StartScreen::Licences);
+            // A click inside the pointer guard's interval would be dropped,
+            // as a user's second click of a double click is.
+            for _ in 0..40 {
+                pass_of(ctx, app);
+            }
+            press(ctx, app, "licences-full-text-link");
+        }
         StartScreen::LanguageRow => {
             press(ctx, app, "window-settings");
             language_field_at_rest(ctx, app);
@@ -19077,6 +19097,7 @@ fn open_on_shows_the_named_screen() {
         (StartScreen::Maker, Screen::Maker, true, 1),
         (StartScreen::Version, Screen::Version, true, 1),
         (StartScreen::Licences, Screen::Licences, true, 1),
+        (StartScreen::LicenceText, Screen::LicenceText, true, 1),
     ] {
         let (walked_ctx, opened_ctx) = (themed(), themed());
         let mut walked = rig_for(start);
@@ -19092,7 +19113,11 @@ fn open_on_shows_the_named_screen() {
         let mut walked_now = arrival(&walked);
         if matches!(
             start,
-            StartScreen::Story | StartScreen::Maker | StartScreen::Version | StartScreen::Licences
+            StartScreen::Story
+                | StartScreen::Maker
+                | StartScreen::Version
+                | StartScreen::Licences
+                | StartScreen::LicenceText
         ) {
             walked_now.left_main = opened.left_main;
         }
@@ -19162,6 +19187,18 @@ fn back_from_an_info_screen_opened_at_start_returns_to_settings() {
         press(&ctx, &mut app, "window-back");
         assert_eq!(app.screen, Screen::Settings, "{start:?}");
     }
+}
+
+#[test]
+fn back_from_the_full_text_opened_at_start_returns_to_the_licence_screen() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LicenceText);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Licences);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings);
 }
 
 #[test]
@@ -20007,12 +20044,12 @@ fn the_trays_help_or_hiding_the_window_leaves_no_return() {
         record.borrow_mut().queued.push(TrayEvent::Help);
         pass_of(&ctx, &mut app);
         assert_eq!(app.screen, Screen::Help, "{screen:?}");
-        assert!(!app.info_opened_by_keyboard, "{screen:?}: help");
+        assert_eq!(app.opened_by_keyboard, [false; 2], "{screen:?}: help");
         app.set_screen(&ctx, Screen::Settings);
         pass_of(&ctx, &mut app);
         open_info(&ctx, &mut app, screen, Open::Keyboard);
         app.hide(&ctx);
-        assert!(!app.info_opened_by_keyboard, "{screen:?}: hidden");
+        assert_eq!(app.opened_by_keyboard, [false; 2], "{screen:?}: hidden");
         app.show_window(&ctx);
         pass_of(&ctx, &mut app);
         assert_eq!(app.screen, screen, "{screen:?}");
@@ -20734,12 +20771,12 @@ fn the_maker_screen_reaches_its_last_line_by_keyboard_alone_on_linux() {
     assert!(shown_in(&tree, info_view::EMAIL, height), "End");
 }
 
-/// 오픈소스 라이선스 is all text and taller than the window on every
-/// system: Tab reaches its region, named by the screen's title; End shows
-/// its last line, Home its notice, and Page Down from the top reaches the
-/// last line too.
+/// 오픈소스 라이선스 is taller than the window on every system and holds
+/// one link: Tab passes the link and reaches the region, named by the
+/// screen's title; End shows its last line, Home its notice, and Page Down
+/// from the top reaches the last line too.
 #[test]
-fn the_licence_screen_reaches_its_last_line_by_keyboard_alone() {
+fn the_licence_screen_still_reaches_its_last_line_by_keyboard_alone() {
     let height = tokens::WINDOW_HEIGHT;
     for system in SYSTEMS {
         let (ctx, mut app) = on_screen(Screen::Licences, system, Locale::En);
@@ -20776,6 +20813,384 @@ fn the_licence_screen_reaches_its_last_line_by_keyboard_alone() {
     }
 }
 
+// The link to the licence's full text, and the full text.
+
+/// The role and name of each node Tab gives the focus to on 오픈소스
+/// 라이선스 from nothing focused, over `tabs` Tabs, in a window of the
+/// first height; a Tab that focuses nothing is left out.
+fn licence_tab_order(app: &mut App, ctx: &egui::Context, tabs: usize) -> Vec<(Role, String)> {
+    let height = tokens::WINDOW_HEIGHT;
+    (0..tabs)
+        .filter_map(|_| {
+            let tree = pass_tall(ctx, app, height, key(Key::Tab));
+            let focus = tree.focus.filter(|node| node.role() != Role::Window)?;
+            Some((focus.role(), focus.label().unwrap_or_default().to_owned()))
+        })
+        .collect()
+}
+
+/// Tab on 오픈소스 라이선스 reaches the bar's buttons, then the link, then
+/// the region, then the bar again: the link and the region are its two
+/// stops below the bar.
+#[test]
+fn the_licence_screens_tab_order_is_the_bar_the_link_then_the_region() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_screen(Screen::Licences, system, Locale::En);
+        let order = licence_tab_order(&mut app, &ctx, 10);
+        let link = app.strings.label("licences-full-text-link");
+        let title = app.strings.label(info_view::LICENCES_ID);
+        let at = |wanted: &(Role, String)| order.iter().position(|stop| stop == wanted);
+        let link_at = at(&(Role::Link, link)).unwrap_or_else(|| panic!("{system:?}: {order:?}"));
+        let region_at = at(&(Role::ScrollView, title)).expect("no region stop");
+        assert_eq!(region_at, link_at + 1, "{system:?}: {order:?}");
+        let before: Vec<Role> = order[..link_at].iter().map(|(role, _)| *role).collect();
+        assert!(
+            before.iter().all(|role| *role == Role::Button),
+            "{system:?}: {order:?}"
+        );
+        let below = order[..region_at + 1]
+            .iter()
+            .filter(|(role, _)| *role != Role::Button)
+            .count();
+        assert_eq!(below, 2, "{system:?}: {order:?}");
+    }
+}
+
+/// Enter, Space, an assistive client's click and a pointer click on the
+/// link each open the full text, whose bar's title is the licence's name,
+/// announced.
+#[test]
+fn the_link_opens_the_full_text_with_its_title() {
+    let name_of = |app: &App| app.strings.label("licences-full-text-link");
+    for activate in [Key::Enter, Key::Space] {
+        let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+        let name = name_of(&app);
+        tab_until(&ctx, &mut app, &name);
+        frame(&ctx, key(activate), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::LicenceText, "{activate:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(licence_text::TITLE_ID);
+        assert_eq!(title, "GNU General Public License");
+        let heading = tree
+            .nodes
+            .iter()
+            .find(|node| node.role() == Role::Heading && node.label() == Some(title.as_str()))
+            .unwrap_or_else(|| panic!("{activate:?}: no title"));
+        assert_eq!(heading.live(), Some(Live::Polite), "{activate:?}");
+        assert!(bounds(heading).bottom() <= tokens::size::TOPBAR);
+    }
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    let tree = pass_of(&ctx, &mut app);
+    let (target, _) = node_of(&tree, Role::Link, &name_of(&app)).expect("no link");
+    accessibility_clicks(&ctx, &mut app, &[target]);
+    assert_eq!(app.screen, Screen::LicenceText, "an assistive click");
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    press(&ctx, &mut app, "licences-full-text-link");
+    assert_eq!(app.screen, Screen::LicenceText, "a click");
+}
+
+/// Back from the full text returns to 오픈소스 라이선스 where it was
+/// scrolled: its offset is kept, as Settings' is.
+#[test]
+fn back_from_the_full_text_returns_to_the_licence_screen_where_it_was() {
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    let heading = app.strings.label("licences-heading");
+    let top_of = |app: &mut App| {
+        let tree = pass_of(&ctx, app);
+        bounds(showing(&tree, &heading).expect("no heading")).top()
+    };
+    let first = top_of(&mut app);
+    frame(&ctx, wheel(-60.0), |ui| app.both(ui));
+    let mut before = top_of(&mut app);
+    for _ in 0..30 {
+        let now = top_of(&mut app);
+        if now == before {
+            break;
+        }
+        before = now;
+    }
+    assert!(before < first - 1.0, "premise: the wheel scrolled nothing");
+    let tree = pass_of(&ctx, &mut app);
+    let link = app.strings.label("licences-full-text-link");
+    let (target, _) = node_of(&tree, Role::Link, &link).expect("no link");
+    accessibility_clicks(&ctx, &mut app, &[target]);
+    assert_eq!(app.screen, Screen::LicenceText);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Licences);
+    assert!((top_of(&mut app) - before).abs() < 0.5, "the offset moved");
+}
+
+/// Escape on the full text, nothing focused, goes back to 오픈소스
+/// 라이선스; the next Escape to Settings.
+#[test]
+fn escape_goes_back_from_the_full_text() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        app.open_on(&ctx, StartScreen::LicenceText);
+        pass_of(&ctx, &mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Licences, "{system:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+    }
+}
+
+/// Opens the full text from 오픈소스 라이선스 `how`, then draws one pass of
+/// it.
+fn open_text(ctx: &egui::Context, app: &mut App, how: Open) {
+    let name = app.strings.label("licences-full-text-link");
+    match how {
+        Open::Keyboard => {
+            tab_until(ctx, app, &name);
+            frame(ctx, key(Key::Enter), |ui| app.both(ui));
+        }
+        Open::Assistive => {
+            let tree = pass_of(ctx, app);
+            let (target, _) = node_of(&tree, Role::Link, &name).expect("no link");
+            accessibility_clicks(ctx, app, &[target]);
+        }
+        Open::Pointer => {
+            // Past the guard's interval that the open of 오픈소스 라이선스
+            // by a click may have armed.
+            for _ in 0..40 {
+                pass_of(ctx, app);
+            }
+            press(ctx, app, "licences-full-text-link");
+        }
+    }
+    assert_eq!(app.screen, Screen::LicenceText, "{how:?}");
+    pass_of(ctx, app);
+}
+
+/// Whether the link to the full text has the focus, and a ring round it.
+fn text_link_focus_and_ring(tree: &Tree, app: &App) -> (bool, bool) {
+    let link = app.strings.label("licences-full-text-link");
+    let focused = focus_of(tree).as_ref() == Some(&link);
+    let ring =
+        node_of(tree, Role::Link, &link).is_some_and(|(_, node)| ring_round(tree, bounds(node)));
+    (focused, ring)
+}
+
+/// The focus-return table for the link: opened without the pointer and
+/// left without it, the link has the focus, with its ring, in view;
+/// opened by a click, or left by one, nothing is focused.
+#[test]
+fn back_from_the_full_text_focuses_the_link_only_after_a_keyboard_open_and_back() {
+    for open in [Open::Keyboard, Open::Assistive, Open::Pointer] {
+        for back in RETURNS {
+            let case = format!("{open:?} {back:?}");
+            let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+            open_text(&ctx, &mut app, open);
+            return_by(&ctx, &mut app, back);
+            assert_eq!(app.screen, Screen::Licences, "{case}");
+            pass_of(&ctx, &mut app);
+            let tree = pass_of(&ctx, &mut app);
+            let kept = open != Open::Pointer && back != Return::PointerBack;
+            let expected = if kept { (true, true) } else { (false, false) };
+            assert_eq!(text_link_focus_and_ring(&tree, &app), expected, "{case}");
+            if kept {
+                let link = app.strings.label("licences-full-text-link");
+                assert!(in_view(bounds_of(&tree, Role::Link, &link)), "{case}");
+            } else {
+                assert_eq!(focus_of(&tree), None, "{case}");
+            }
+        }
+    }
+}
+
+/// Settings to 오픈소스 라이선스 by keyboard, to the full text by keyboard,
+/// then the bar's Back by keyboard twice: the link has the focus, then
+/// Settings' row.
+#[test]
+fn keyboard_open_text_back_back_returns_focus_to_the_link_then_to_settings_row() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Keyboard);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Licences);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(text_link_focus_and_ring(&tree, &app), (true, true));
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let row = app.strings.label(info_view::LICENCES_ID);
+    assert_eq!(focus_of(&tree), Some(row.clone()));
+    assert!(ring_round(&tree, bounds_of(&tree, Role::Link, &row)));
+}
+
+/// 오픈소스 라이선스 by keyboard, the full text by a click, then the bar's
+/// Back by keyboard twice: nothing is focused on 오픈소스 라이선스, and
+/// Settings' row is: each level keeps its own way of opening.
+#[test]
+fn pointer_open_text_keyboard_back_back_focuses_nothing_then_the_row() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Pointer);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Licences);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(text_link_focus_and_ring(&tree, &app), (false, false));
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let row = app.strings.label(info_view::LICENCES_ID);
+    assert_eq!(focus_of(&tree), Some(row));
+}
+
+/// 오픈소스 라이선스 by keyboard, the full text by keyboard, the tray's
+/// Help, the tray's Settings, 오픈소스 라이선스 by a click, Back by
+/// keyboard: no row is focused, since the tray's moves cleared both
+/// levels.
+#[test]
+fn help_from_the_full_text_clears_both_levels() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    let record = tray_on(&mut app);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Keyboard);
+    record.borrow_mut().queued.push(TrayEvent::Help);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Help);
+    assert_eq!(app.opened_by_keyboard, [false; 2], "help");
+    record.borrow_mut().queued.push(TrayEvent::Settings);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Pointer);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None);
+}
+
+/// With the region focused and scrolled to its end, Shift+Tab gives the
+/// link the focus and brings it into view with its ring.
+#[test]
+fn shift_tab_from_the_region_brings_the_link_into_view_with_its_ring() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let link = app.strings.label("licences-full-text-link");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !in_view(bounds_of(&tree, Role::Link, &link)),
+        "premise: the link is in view at the end"
+    );
+    pass_tall(&ctx, &mut app, height, shifted(Key::Tab));
+    pass_tall(&ctx, &mut app, height, Vec::new());
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert_eq!(text_link_focus_and_ring(&tree, &app), (true, true));
+    assert!(in_view(bounds_of(&tree, Role::Link, &link)));
+}
+
+/// An arrow on the focused link moves the focus as on Settings' rows, by
+/// the toolkit's own rule; it never leaves the window with nothing
+/// focused.
+#[test]
+fn an_arrow_on_the_link_never_loses_the_focus() {
+    for arrow in [
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+    ] {
+        let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+        let link = app.strings.label("licences-full-text-link");
+        tab_until(&ctx, &mut app, &link);
+        frame(&ctx, key(arrow), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        let focus = tree.focus.filter(|node| node.role() != Role::Window);
+        assert!(focus.is_some(), "{arrow:?}: the focus is lost");
+        assert_eq!(app.screen, Screen::Licences, "{arrow:?}");
+    }
+}
+
+/// The second click of a double click on Settings' 오픈소스 라이선스 row,
+/// landing on the link of the screen it opened, does not open the full
+/// text: the pointer guard filters the link's action.
+#[test]
+fn a_double_click_on_the_licence_row_does_not_open_the_full_text() {
+    let link = |app: &App| app.strings.label("licences-full-text-link");
+    // The link's place on 오픈소스 라이선스 does not depend on the window's
+    // height; the row's at Settings' end moves with it. So a window is
+    // chosen in which the row, at Settings' end, lies over the link.
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, _) = guarded_rig(&mut clock);
+    app.set_screen(&clock.ctx, Screen::Licences);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let on_link = bounds_of(&tree, Role::Link, &link(&app)).center();
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let row = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
+    let height = tokens::WINDOW_HEIGHT - (row.y - on_link.y);
+    let mut clock = Clocked::new(height);
+    let (mut app, _) = guarded_rig(&mut clock);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
+    app.set_screen(&clock.ctx, Screen::Licences);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let rect = bounds_of(&tree, Role::Link, &link(&app));
+    assert!(
+        rect.contains(at),
+        "premise: {at:?} is not on the link {rect:?}"
+    );
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Licences);
+    assert_eq!(
+        app.screen,
+        Screen::Licences,
+        "the second click opened the text"
+    );
+}
+
+/// The full text is taller than the window: Tab reaches its region; End
+/// shows its last block, Home its first line.
+#[test]
+fn the_full_text_reaches_its_last_line_by_keyboard_alone() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::LicenceText, System::Windows, Locale::En);
+    let first = app.strings.label("licence-text-line");
+    // The file's last paragraph, read from a pass tall enough to paint it.
+    let last_block = painted_starting(
+        &pass_tall(&ctx, &mut app, 60_000.0, Vec::new()),
+        "The GNU General Public License does not permit",
+    );
+    assert!(last_block.ends_with("<https://www.gnu.org/licenses/why-not-lgpl.html>."));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !painted_in_view(&tree, &last_block),
+        "premise broken: the end is in view before any key"
+    );
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(painted_in_view(&tree, &last_block), "End");
+    pass_tall(&ctx, &mut app, height, key(Key::Home));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &first, height), "Home");
+    assert_eq!(app.screen, Screen::LicenceText);
+}
+
+/// The painted text that starts with `start`; panics when none.
+fn painted_starting(tree: &Tree, start: &str) -> String {
+    let mut found = None;
+    each_shape(tree, &mut |shape| {
+        if let egui::Shape::Text(text) = shape
+            && text.galley.job.text.starts_with(start)
+        {
+            found = Some(text.galley.job.text.clone());
+        }
+    });
+    found.unwrap_or_else(|| panic!("nothing painted starts with {start}"))
+}
 /// No region stop where the area holds a Tab stop (만든이 on macOS and
 /// Windows, 버전 with its button) or fits its view (버전 without a key,
 /// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).
