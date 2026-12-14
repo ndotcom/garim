@@ -130,7 +130,7 @@ fn whole_frame_cover_holds_no_camera_pixel() {
         for style in EVERY_STYLE {
             let policy = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(fill));
             let out = draw_with(settings(style), &camera, policy, &[]);
-            assert_all(&out, whole(&camera), COLOUR_PIXEL);
+            assert_all(&out, whole(&camera), WHOLE_FRAME_BLACK);
         }
     }
 }

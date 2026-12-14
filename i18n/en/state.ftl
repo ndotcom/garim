@@ -52,7 +52,7 @@ state-strip-normal-camera = Your face shows uncovered in { $app }
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-blurred = No face found, so the picture is blurred
 # draft (M6): not yet confirmed by the maintainer
-state-strip-face-lost-solid = No face found, so a solid frame is being sent
+state-strip-face-lost-solid = No face found, so a black frame is being sent
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-image = No face found, so the background image is being sent
 # draft (F3): not yet confirmed by the maintainer

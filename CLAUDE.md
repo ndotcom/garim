@@ -27,7 +27,7 @@ open (the preview), and sleeps afterwards.
    when the emoji cannot be drawn), and what the emoji does not reach,
    lags behind or leaves transparent stays visible. A brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
-   (default), a whole-frame cover (a solid frame or a picture), the last
+   (default), a whole-frame cover (a solid black frame), the last
    covered frame held still (for at most 60 seconds, then the solid
    cover), or show as is. With a background effect on (ADR-0028) the
    camera picture is composited over a blurred background or a picture

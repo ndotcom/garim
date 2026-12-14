@@ -58,6 +58,15 @@ fn moving(n: u32) -> garim_core::PixelRect {
 
 const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
 
+/// The whole-frame solid cover and the freeze's fall-back: pure black,
+/// whatever the mask colour (ADR-0004, amendment of 2026-12-14). Written
+/// out here, not taken from the renderer.
+const WHOLE_FRAME_BLACK: garim_render::Bgr = garim_render::Bgr {
+    blue: 0,
+    green: 0,
+    red: 0,
+};
+
 #[test]
 fn start_up_sends_one_neutral_frame_first() {
     let mut harness = Setup::default().start();
@@ -2752,7 +2761,7 @@ fn next_matching_says_what_was_sent_when_the_wanted_pair_was_displaced() {
     assert!(entries.iter().all(|e| frame_of(e) != "#2"), "{message}");
 }
 
-/// 마지막 화면에서 멈추기: the freeze, with the cover told to keep its last
+/// 마지막 장면에서 멈추기: the freeze, with the cover told to keep its last
 /// covered frame.
 fn freeze() -> Settings {
     Settings {
@@ -5366,7 +5375,7 @@ fn leaving_the_mask_style_during_a_stand_sends_a_live_frame_next() {
     assert!(!harness.cover.stand_requested(n));
 }
 
-/// 마지막 화면에서 멈추기 under the default style (Mask, its hold on). The
+/// 마지막 장면에서 멈추기 under the default style (Mask, its hold on). The
 /// hold keeps every live `Covered` and `Holding` frame (`garim-render`'s
 /// `FrameCover::keep`), and the freeze may send only a kept frame whose
 /// regions were all detected (`Kept::for_freeze`). The `Holding` frames
@@ -5382,7 +5391,6 @@ fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_n
     }
     .pipeline(false);
     assert!(settings.render.mask_hold && settings.render.keep_covered);
-    let colour = settings.render.colour;
     let mut harness = Setup {
         detect: script(face_then_nobody),
         settings,
@@ -5406,7 +5414,7 @@ fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_n
     for (n, millis) in [(7, time_of(4) + 2_000), (8, time_of(4) + 2_100)] {
         let sent = harness.send(n, millis);
         assert_eq!(sent.policy, solid, "frame {n}: {sent:?}");
-        assert!(filled(&sent, whole_frame(), colour), "frame {n}");
+        assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK), "frame {n}");
         assert_eq!(bare_pixels(&sent, n, whole_frame()), 0, "frame {n}");
     }
 }
@@ -5867,38 +5875,35 @@ fn a_stand_pair_drawn_live_may_be_held() {
     assert_eq!(again.bytes, live.bytes);
 }
 
+/// The window's default settings with the whole-frame cover's 이미지 fill
+/// and picture `id` named: a picture in use.
+fn image_fill(id: std::num::NonZeroU8) -> Settings {
+    let mut settings = garim_app::settings::UserSettings::default().pipeline_with(Some(id));
+    settings.face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    settings.render.picture = Some(id);
+    settings
+}
+
 /// A picture picked in the window while one is in use changes the render
 /// settings, so the loop builds a new cover, which has no kept frame: the
 /// frame after the pick is live, with the face that stood covered by the
 /// blur the renderer draws for it, never the kept picture. The picture is
-/// in use here through the face-lost cover's 이미지 fill, the setting under
-/// which these helpers can read the frame number (the background effect
-/// overwrites it); the settings are made as the window makes them.
+/// in use here through the whole-frame cover's 이미지 fill, the setting
+/// under which these helpers can read the frame number (the background
+/// effect overwrites it).
 #[test]
 fn a_pick_during_a_stand_blurs_that_face() {
     use garim_app::artwork::BackgroundPicture;
-    use garim_app::settings::{FaceLost, UserSettings};
-    let user = UserSettings {
-        face_lost: FaceLost::Cover,
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    };
     let first = BackgroundPicture::default().id();
     let mut harness = Setup {
-        settings: user.pipeline_with(Some(first)),
+        settings: image_fill(first),
         verdicts: script(masked_on_the_first_run),
         ..Setup::default()
     }
     .start();
     stood_after_the_first_run(&mut harness);
     let sea = BackgroundPicture::Sea;
-    let picked = UserSettings {
-        background_picture: sea,
-        ..user
-    };
-    harness
-        .pipeline()
-        .set_settings(picked.pipeline_with(Some(sea.id())));
+    harness.pipeline().set_settings(image_fill(sea.id()));
     let live_at = STOOD + 1;
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");
@@ -7225,8 +7230,8 @@ fn a_change_of_kind_ends_a_standing_picture_as_a_colour_change_does() {
 }
 
 /// The freeze with frame 4 frozen, then `change` to its settings: frame 5,
-/// still frozen by the plan, as sent, with the settings it was sent under.
-fn frozen_then(change: fn(&mut Settings)) -> (Sent, Settings) {
+/// still frozen by the plan, as sent.
+fn frozen_then(change: fn(&mut Settings)) -> Sent {
     let mut harness = Setup {
         detect: script(|n| match n {
             1 | 2 => one(face_a()),
@@ -7245,11 +7250,11 @@ fn frozen_then(change: fn(&mut Settings)) -> (Sent, Settings) {
     let mut changed = freeze();
     change(&mut changed);
     harness.pipeline().set_settings(changed);
-    (harness.send(5, 733), changed)
+    harness.send(5, 733)
 }
 
 /// The rebuild drops the frame the freeze keeps, as a colour change does:
-/// the solid cover is sent, in each case in the colour current then.
+/// the solid cover is sent, in each case black, whatever the colour.
 #[test]
 fn a_change_of_kind_ends_the_freeze_as_a_colour_change_does() {
     let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
@@ -7258,12 +7263,9 @@ fn a_change_of_kind_ends_the_freeze_as_a_colour_change_does() {
         |settings| settings.render.colour = OTHER_COLOUR,
     ];
     for change in changes {
-        let (sent, under) = frozen_then(change);
+        let sent = frozen_then(change);
         assert_eq!(sent.policy, solid, "{sent:?}");
-        assert!(
-            filled(&sent, whole_frame(), under.render.colour),
-            "{sent:?}"
-        );
+        assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK), "{sent:?}");
     }
 }
 

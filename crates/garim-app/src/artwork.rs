@@ -9,10 +9,10 @@
 //! which retrying cannot fix: it is `Fatal`, and every cover build then
 //! fails with it, so the loop sends the neutral frame (ADR-0004), never a
 //! plain fill that the user did not choose. The background picture is
-//! different: the whole-frame cover has an honest fallback, the solid
-//! fill, which sends no camera pixel either. So a background that does not
-//! decode leaves no picture, and `UserSettings::pipeline` then asks for
-//! the solid fill, so what is reported is what is drawn.
+//! different: the 이미지 background effect has an honest fallback, a
+//! backdrop in the mask colour, which sends no camera pixel either. So a
+//! background that does not decode leaves no picture, and the effect draws
+//! that colour. The face-lost cover (영상을 끄기) draws no picture.
 
 use std::fmt;
 use std::num::NonZeroU8;
@@ -45,7 +45,7 @@ const MASK: Png = Png {
 };
 
 /// A bundled background picture: the defaults of 배경 이미지, drawn by the
-/// 이미지 background and the face-lost cover's 이미지 fill. The first is the
+/// 이미지 background alone. The first is the
 /// one used until another is chosen. The photos are CC0
 /// (`assets/backgrounds/photos/SOURCES.md`); the drawn scenes are Garim's
 /// own (`assets/backgrounds/README.md`).
@@ -189,9 +189,8 @@ pub(crate) fn emoji_png(choice: EmojiChoice) -> &'static [u8] {
     EMOJI[index].bytes
 }
 
-/// What [`load`] decodes: the cover pictures, and the whole-frame cover's
-/// background at its own size, fitted to a frame size by
-/// [`cover_factory`].
+/// What [`load`] decodes: the cover pictures, and the background effect's
+/// picture at its own size, fitted to a frame size by [`cover_factory`].
 #[derive(Clone, Debug)]
 pub struct BundledArtwork {
     /// The mask and emoji, with no whole-frame picture (it is fitted per
@@ -200,7 +199,7 @@ pub struct BundledArtwork {
     /// The background pictures, shared by every clone of this artwork: a
     /// picture installed through one clone is the one the next factory made
     /// from any clone draws. Holds none when the background did not decode:
-    /// the whole-frame cover then draws, and asks for, the solid fill.
+    /// the background effect then draws its backdrop in the mask colour.
     pub backgrounds: Backgrounds,
 }
 
@@ -278,8 +277,8 @@ impl Backgrounds {
         })))
     }
 
-    /// A slot that holds no picture: every cover draws the solid colour and
-    /// no factory fits anything.
+    /// A slot that holds no picture: the background effect draws its
+    /// backdrop in the mask colour and no factory fits anything.
     pub fn none() -> Backgrounds {
         Backgrounds::default()
     }
@@ -562,9 +561,9 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// Which picture a build draws follows `RenderSettings::picture`: `None`
 /// or the own picture's id, the own picture; another id, that picture from
 /// the slot (current or previous) if it is fitted to `size`, and it becomes
-/// the own picture; otherwise no picture, so the cover draws the solid
-/// colour: a named picture that is not available is never answered with
-/// another one, and never with an error.
+/// the own picture; otherwise no picture, so the background effect draws
+/// its backdrop in the mask colour: a named picture that is not available
+/// is never answered with another one, and never with an error.
 ///
 /// A cover built while the hold's switch is on (`mask_hold` under the
 /// health-mask style, the condition under which the landmark stage runs)
@@ -1108,9 +1107,10 @@ mod tests {
     const B: [u8; 4] = [0x1A, 0x1B, 0x1C, 0xFF];
     const C: [u8; 4] = [0x2A, 0x2B, 0x2C, 0xFF];
     const D: [u8; 4] = [0x3A, 0x3B, 0x3C, 0xFF];
-    /// [`render`]'s colour, which the whole-frame cover draws with no
-    /// picture.
-    const SOLID: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
+    /// What the whole-frame cover draws with no picture: pure black,
+    /// whatever [`render`]'s colour (ADR-0004, amendment of 2026-12-14).
+    /// Written out here, not taken from the renderer.
+    const SOLID: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
 
     fn id(n: u8) -> NonZeroU8 {
         NonZeroU8::new(n).unwrap()
@@ -1184,7 +1184,7 @@ mod tests {
     }
 
     /// A named picture that is not available is answered with no picture
-    /// (the solid colour), never another picture and never an `Err`.
+    /// (the solid black), never another picture and never an `Err`.
     #[test]
     fn a_named_picture_the_slot_does_not_hold_draws_the_solid_colour() {
         let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
@@ -1297,7 +1297,7 @@ mod tests {
     }
 
     /// A start with no picture (the tests' source builds its artwork so)
-    /// draws the solid colour and fits nothing.
+    /// draws the solid black and fits nothing.
     #[test]
     fn a_factory_made_from_no_pictures_fits_nothing() {
         let backgrounds = Backgrounds::none();

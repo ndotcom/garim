@@ -11,9 +11,10 @@ use garim_core::CoverStyle;
 pub struct RenderSettings {
     /// How each face region is covered (가리는 방식).
     pub style: CoverStyle,
-    /// The cover colour, used by every fill, by the whole-frame cover and
-    /// as the dental mask's base colour ([`MASK_WHITE`] draws its own
-    /// off-white).
+    /// The cover colour, used by every region fill, by the background
+    /// effect's backdrop when it has no picture, and as the dental mask's
+    /// base colour ([`MASK_WHITE`] draws its own off-white). The
+    /// whole-frame cover does not use it: it is black.
     pub colour: Bgr,
     /// The block size of [`CoverStyle::Mosaic`].
     pub mosaic: MosaicSize,
@@ -84,7 +85,7 @@ pub enum BackgroundEffect {
     /// 흐림: the camera picture strongly blurred behind the person.
     Blur,
     /// 이미지: the whole-frame picture ([`crate::CoverArtwork::whole_frame`])
-    /// behind the person; the solid cover colour when there is none.
+    /// behind the person; the mask colour when there is none.
     Picture,
 }
 

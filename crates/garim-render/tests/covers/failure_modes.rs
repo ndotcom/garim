@@ -131,7 +131,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
             let camera_pixel = opaque(pixel(&camera, x as u32, y as u32));
             equal_to_camera += usize::from(got == camera_pixel);
             match setting {
-                FaceLostSetting::WholeFrameCover(_) => assert_eq!(got, COLOUR_PIXEL),
+                FaceLostSetting::WholeFrameCover(_) => assert_eq!(got, WHOLE_FRAME_BLACK),
                 FaceLostSetting::ShowAsIs => assert_eq!(got, camera_pixel),
                 FaceLostSetting::StrongBlur => {
                     assert_eq!(got, pixel(&expected, x as u32, y as u32));
@@ -491,7 +491,7 @@ fn freeze_follows_cover_policy_when_model_returns_nothing() {
     );
     let output = pipeline.run(&camera, (1, 600), Ok(&[]), FREEZE, &mut slot);
     assert_eq!((output.policy(), output.fallback()), (SOLID, None));
-    assert!(pixels(&output).iter().all(|px| *px == COLOUR_PIXEL));
+    assert!(pixels(&output).iter().all(|px| *px == WHOLE_FRAME_BLACK));
 
     let mut pipeline = Pipeline::freezing(&camera);
     let face = [detected_face()];
@@ -567,7 +567,7 @@ fn a_lost_face_is_frozen_for_the_bound_then_covered_solid() {
             "{millis}"
         );
         assert!(
-            pixels(&output).iter().all(|px| *px == COLOUR_PIXEL),
+            pixels(&output).iter().all(|px| *px == WHOLE_FRAME_BLACK),
             "{millis}"
         );
     }

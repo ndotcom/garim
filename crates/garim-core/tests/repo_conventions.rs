@@ -7936,9 +7936,9 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     imports.sort();
     let expected_imports = [
         "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting, WholeFrameFill};",
-        "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize, WholeFrameFill};",
+        "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize};",
         "garim-app/src/window/controls.rs: use garim_core::{CoverStyle, Covering};",
-        "garim-app/src/window/settings_view.rs: use garim_core::{CoverMargin, Covering, WholeFrameFill};",
+        "garim-app/src/window/settings_view.rs: use garim_core::{CoverMargin, Covering};",
         "garim-core/src/policy.rs: use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};",
     ];
     assert_eq!(imports, expected_imports, "{imports:?}");

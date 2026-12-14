@@ -1494,7 +1494,7 @@ mod tests {
         assert_eq!(close_action(TrayPresence::Unknown), CloseAction::Quit);
     }
 
-    /// 마지막 화면에서 멈추기 sends a frame its cover drew covered: wherever
+    /// 마지막 장면에서 멈추기 sends a frame its cover drew covered: wherever
     /// the freeze is on screen, composed or published, under every liveness
     /// and reader count, no bare-face predicate holds: no bare-face row, no
     /// bare-face warning, no camera glyph (the tray's bare-face state), no
