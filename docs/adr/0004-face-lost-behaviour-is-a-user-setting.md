@@ -51,7 +51,7 @@ Behaviour by situation:
 | --- | --- |
 | Face found | Mask (or the chosen cover) on every detected face |
 | Face briefly lost (turn, hand, partial exit) | Hold the mask at the predicted position and enlarge it for a grace period |
-| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (solid frame or a chosen image), or show as is |
+| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (a solid black frame; until 2026-12-14 a solid colour or a chosen image: the amendment of that day), or show as is |
 | Nobody in the picture | Pass the scene through (with the background effect) |
 | Start-up, device or resolution change, pipeline error | Neutral frame until the first processed frame; an error never falls through to the raw frame. A loop that is only late holds its last sent frame up to a bound, then sends the neutral frame (amendment of 2026-12-03) |
 
@@ -126,6 +126,8 @@ neutral frame (amendment of 2026-12-03).
 - 2026-11-29: the whole-frame cover may show an image the user chose
   instead of a solid colour (`docs/ui-spec.md` section 7). It replaces the
   whole frame like the solid one, so the decision above is unchanged.
+  (Withdrawn on 2026-12-14: the whole-frame cover is a solid black frame
+  and takes no picture; the amendment of that day.)
 - 2026-11-30, a face lost among several past the grace period: while another
   face is detected or held, only its remembered region stays covered, under
   every setting and with no time limit, until a face is detected there or the
@@ -553,4 +555,27 @@ status says 검은 화면; the rule files' sentence "a whole-frame cover (a
 solid frame, or a picture …)" is narrowed to the solid black frame with
 that change, when it becomes true. Last: the picture fill is deleted from
 the policy's types.
+
+**The window, with the second change (2026-12-14).** The option is 영상을
+끄기 with the maintainer's line; its rows 가릴 화면 (단색 / 이미지) are gone,
+and a stored choice of that fill is not read and is removed from the file
+by name at the next save the user's own change causes (never at a start:
+the precedents the UI lane read at source: VS Code, Firefox, OBS and KDE's
+kconf_update retire a key by name with code written for it; Zed rewrites a
+user's file only on the user's act). The status says 검은 화면. The rule
+files say "a solid black frame" from this change on. Still in the code
+until the third change: the policy's picture fill (`WholeFrameFill::Image`),
+which nothing in the application can ask for any more, with the status row
+and string that belong to it.
+
+**The descriptions under the options (2026-12-14).** Each of the four
+options has one, in the maintainer's own words. The one of "the last
+covered frame held still" is their sentence alone ("그냥 내가 준것만 써"):
+it does NOT state this record's "stated limit" (a face or part of one the
+held frame did not cover stays visible; at most a minute, then the black
+frame), and does not say that under the mask style the option usually ends
+in the black frame. They were told both and kept the sentence. The limit
+remains a fact of the design, stated here and in `privacy-invariants.md`;
+no rule required the option's text to carry it. Do not put it back into
+that line without their word.
 
