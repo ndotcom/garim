@@ -140,6 +140,7 @@ use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{self, ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
 use crate::window::info_view::{self, AboutAction, ResultShown, UpdateLook, UpdateNote};
+use crate::window::licences_view;
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::picker_view::{self, BackgroundThumbs};
@@ -372,6 +373,9 @@ pub enum StartScreen {
     Maker,
     /// 버전, as Settings' list opens it: its Back returns to Settings.
     Version,
+    /// 오픈소스 라이선스, as Settings' list opens it: its Back returns to
+    /// Settings.
+    Licences,
     /// Help, as the title bar's Help button opens it.
     Help,
     /// Settings, as the title bar's Settings button opens it, scrolled to
@@ -1091,6 +1095,8 @@ enum Screen {
     Maker,
     /// 버전, reached from Settings.
     Version,
+    /// 오픈소스 라이선스, reached from Settings.
+    Licences,
     /// Help, reached from the main screen's Help button and the tray.
     Help,
     /// The background picker: the preview and the pictures, reached from
@@ -1105,7 +1111,9 @@ impl Screen {
         match self {
             Screen::Main | Screen::Picker => None,
             Screen::Settings | Screen::Help => Some(Screen::Main),
-            Screen::Story | Screen::Maker | Screen::Version => Some(Screen::Settings),
+            Screen::Story | Screen::Maker | Screen::Version | Screen::Licences => {
+                Some(Screen::Settings)
+            }
         }
     }
 
@@ -1115,6 +1123,7 @@ impl Screen {
             InfoRow::Story => Screen::Story,
             InfoRow::Maker => Screen::Maker,
             InfoRow::Version => Screen::Version,
+            InfoRow::Licences => Screen::Licences,
         }
     }
 
@@ -1125,6 +1134,7 @@ impl Screen {
             Screen::Story => Some(InfoRow::Story),
             Screen::Maker => Some(InfoRow::Maker),
             Screen::Version => Some(InfoRow::Version),
+            Screen::Licences => Some(InfoRow::Licences),
             Screen::Main | Screen::Settings | Screen::Help | Screen::Picker => None,
         }
     }
@@ -1950,6 +1960,7 @@ impl App {
             StartScreen::Story => self.open_from_settings(ctx, InfoRow::Story),
             StartScreen::Maker => self.open_from_settings(ctx, InfoRow::Maker),
             StartScreen::Version => self.open_from_settings(ctx, InfoRow::Version),
+            StartScreen::Licences => self.open_from_settings(ctx, InfoRow::Licences),
         }
     }
 
@@ -2805,6 +2816,7 @@ impl App {
                     | Screen::Story
                     | Screen::Maker
                     | Screen::Version
+                    | Screen::Licences
                     | Screen::Help,
                     _,
                 ) => {
@@ -3987,6 +3999,7 @@ fn paint_sub(
         Screen::Story => settings_view::STORY_ID,
         Screen::Maker => info_view::AUTHOR_ID,
         Screen::Version => info_view::VERSION_ID,
+        Screen::Licences => info_view::LICENCES_ID,
         // Never passed; the product's name, as the main screen's bar shows.
         Screen::Main | Screen::Picker => chrome::APP_NAME_ID,
     };
@@ -4027,6 +4040,11 @@ fn paint_sub(
                     SettingsOutput::default(),
                     info_view::version(ui, strings, system, warning.as_deref(), update),
                 ),
+                // Text only: it opens nothing and asks nothing.
+                Screen::Licences => {
+                    licences_view::licences(ui, strings, system, warning.as_deref());
+                    (SettingsOutput::default(), None)
+                }
                 // Help returns nothing: it opens no address and asks nothing.
                 Screen::Help => {
                     help_view(ui, strings, warning.as_deref());

@@ -42,11 +42,12 @@
 //! is stored for the run and shown as chosen, but the demo's synthetic
 //! preview does not draw it.
 //!
-//! `--screen main | settings | picker | story | maker | version | help`
-//! opens the window on that screen, entered as the user's own way there
-//! enters it: the picker as from the main screen's link (its Back returns
-//! there), `story`, `maker` and `version` (가림을 만든 이유, 만든이, 버전)
-//! as from Settings (their Back returns to Settings), and `language` as Settings
+//! `--screen main | settings | picker | story | maker | version | licences
+//! | help` opens the window on that screen, entered as the user's own way
+//! there enters it: the picker as from the main screen's link (its Back
+//! returns there), `story`, `maker`, `version` and `licences` (가림을 만든
+//! 이유, 만든이, 버전, 오픈소스 라이선스) as from Settings (their Back
+//! returns to Settings), and `language` as Settings
 //! scrolled to the language group with its select's list open, for pictures of
 //! the list (`--language` and `--theme` choose which), and `language-row` as
 //! Settings scrolled so that the language group's heading and field show,
@@ -139,7 +140,7 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
-    [--screen main | settings | settings-end | picker | story | maker | version | help | language | language-row] [--theme light | dark] \
+    [--screen main | settings | settings-end | picker | story | maker | version | licences | help | language | language-row] [--theme light | dark] \
     [--face square | generated] [--mask-shape first | second]";
 
 /// What the detector reports.
@@ -454,6 +455,7 @@ fn start_named(name: &str) -> Option<StartScreen> {
         "story" => StartScreen::Story,
         "maker" => StartScreen::Maker,
         "version" => StartScreen::Version,
+        "licences" => StartScreen::Licences,
         "help" => StartScreen::Help,
         "language" => StartScreen::LanguageList,
         "language-row" => StartScreen::LanguageRow,
@@ -924,6 +926,7 @@ mod tests {
             ("story", StartScreen::Story),
             ("maker", StartScreen::Maker),
             ("version", StartScreen::Version),
+            ("licences", StartScreen::Licences),
             ("help", StartScreen::Help),
             ("language", StartScreen::LanguageList),
             ("language-row", StartScreen::LanguageRow),
@@ -957,7 +960,7 @@ mod tests {
         let setup = parsed(&["--setup", "install", "--screen", "main"]).unwrap();
         assert_eq!(setup.setup, Some(Screen::Install));
         assert_eq!(setup.start, StartScreen::Main);
-        for start in ["settings", "story", "maker", "version", "help"] {
+        for start in ["settings", "story", "maker", "version", "licences", "help"] {
             let arguments = ["--setup", "install", "--screen", start];
             assert_eq!(parsed(&arguments), None, "{start}");
         }

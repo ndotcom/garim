@@ -55,6 +55,84 @@ about-update-releases = 릴리스 페이지 열기
 # draft (licences row): not yet confirmed by the maintainer
 about-licences = 오픈소스 라이선스
 # draft (licences row): not yet confirmed by the maintainer
-about-licences-note = 가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요.
+about-licences-note = 가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따라요.
 # The copyright line: the maintainer's own text. The year is part of the text; a later year is added, 2026 stays.
 about-copyright = Copyright © 2026 Netwalk Studio
+
+# The licence screen the row opens. A work's name is its own and the same
+# in every language; the licence names and the attribution lines are
+# quotations kept in the code. The address enters as an argument; no
+# particle follows it directly.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-terms = 가림은 자유 소프트웨어예요. GNU General Public License 버전 3 또는 그 이후 버전에 따라 누구나 나누고 고쳐 쓸 수 있고, 보증은 없어요.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-texts = 아래 구성 요소는 각자의 라이선스를 따라요. 가림의 라이선스 전문은 가림과 함께 들어 있어요. GNU General Public License는 { $address } 에서도 볼 수 있어요.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-heading = 가림에 들어 있는 것
+# A name.
+licences-yunet = YuNet
+# draft (licences screen): not yet confirmed by the maintainer
+licences-yunet-purpose = 영상에서 얼굴을 찾아요
+# A name.
+licences-face-landmarks = MediaPipe Face Landmarker
+# draft (licences screen): not yet confirmed by the maintainer
+licences-face-landmarks-purpose = 마스크를 얼굴에 맞춰요
+# A name.
+licences-selfie-landscape = MediaPipe Selfie Segmenter (landscape)
+# draft (licences screen): not yet confirmed by the maintainer
+licences-selfie-landscape-purpose = 사람과 배경을 나눠요
+# A name.
+licences-selfie-multiclass = MediaPipe Selfie Multiclass
+# draft (licences screen): not yet confirmed by the maintainer
+licences-selfie-multiclass-purpose = 사람과 배경을 나눠요
+# A name.
+licences-onnx-runtime = ONNX Runtime
+# draft (licences screen): not yet confirmed by the maintainer
+licences-onnx-runtime-purpose = 모델을 실행해요
+# A name.
+licences-pretendard = Pretendard
+# draft (licences screen): not yet confirmed by the maintainer
+licences-pretendard-purpose = 창의 글꼴이에요
+# A name.
+licences-noto-emoji = Noto Emoji
+# draft (licences screen): not yet confirmed by the maintainer
+licences-noto-emoji-purpose = 얼굴을 가리는 이모지예요
+# A name.
+licences-lucide = Lucide
+# draft (licences screen): not yet confirmed by the maintainer
+licences-lucide-purpose = 창의 아이콘이에요
+# A name.
+licences-mediapipe = MediaPipe
+# draft (licences screen): not yet confirmed by the maintainer
+licences-mediapipe-purpose = 얼굴의 형태 정보와 이를 옮겨 쓴 코드예요
+# A name.
+licences-seed = SEED Design
+# draft (licences screen): not yet confirmed by the maintainer
+licences-seed-purpose = 창의 색, 글자, 간격이에요
+# A name.
+licences-fluent-pseudo = fluent-pseudo
+# draft (licences screen): not yet confirmed by the maintainer
+licences-fluent-pseudo-purpose = 시험용 언어의 악센트예요
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs = 배경 사진
+# The three titles are the picker's own (controls.ftl); keep them equal.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs-purpose = 배경 이미지의 거실 사진, 바다, 호수예요
+# A name.
+licences-libdshowcapture = libdshowcapture
+# draft (licences screen): not yet confirmed by the maintainer
+licences-libdshowcapture-purpose = Windows 카메라 필터의 일부예요
+# A name.
+licences-splitmix = splitmix
+# draft (licences screen): not yet confirmed by the maintainer
+licences-splitmix-purpose = Windows 카메라 필터의 일부예요
+# A name.
+licences-inno-setup = Inno Setup
+# draft (licences screen): not yet confirmed by the maintainer
+licences-inno-setup-purpose = 설치한 뒤 남는 제거 프로그램이에요
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries = 가림을 만드는 데 쓴 Rust 라이브러리
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries-purpose = 이름과 라이선스 전문은 가림 릴리스에 함께 들어 있는 라이선스 페이지에 있어요
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries-licence = 각자의 라이선스

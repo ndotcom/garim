@@ -2354,6 +2354,7 @@ fn opening_settings_and_an_info_screen_announces_their_title() {
         (Screen::Story, &titles[0], Some(Live::Polite)),
         (Screen::Maker, &titles[1], Some(Live::Polite)),
         (Screen::Version, &titles[2], Some(Live::Polite)),
+        (Screen::Licences, &titles[3], Some(Live::Polite)),
         (Screen::Main, &name, None),
     ] {
         app.set_screen(&ctx, screen);
@@ -2451,12 +2452,16 @@ fn the_info_screens_headings_are_headings() {
             .collect();
         let title = strings.label(info_title(screen));
         let story = strings.label("about-story");
+        let shipped = strings.label("licences-heading");
         // The tree's order is not the drawing order.
         let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
         labels.sort_unstable();
         let mut expected = vec![Some(title.as_str())];
         if screen == Screen::Story {
             expected.push(Some(story.as_str()));
+        }
+        if screen == Screen::Licences {
+            expected.push(Some(shipped.as_str()));
         }
         expected.sort_unstable();
         assert_eq!(labels, expected, "{screen:?}");
@@ -3513,15 +3518,21 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
 
 // Settings and its information screens.
 
-/// The three screens Settings' information rows open, in the list's order.
-const INFO_SCREENS: [Screen; 3] = [Screen::Story, Screen::Maker, Screen::Version];
+/// The four screens Settings' information rows open, in the list's order.
+const INFO_SCREENS: [Screen; 4] = [
+    Screen::Story,
+    Screen::Maker,
+    Screen::Version,
+    Screen::Licences,
+];
 
 /// Every screen drawn by `draw_sub`.
-const SUB_SCREENS: [Screen; 5] = [
+const SUB_SCREENS: [Screen; 6] = [
     Screen::Settings,
     Screen::Story,
     Screen::Maker,
     Screen::Version,
+    Screen::Licences,
     Screen::Help,
 ];
 
@@ -3531,6 +3542,7 @@ fn info_title(screen: Screen) -> &'static str {
     match screen {
         Screen::Story => settings_view::STORY_ID,
         Screen::Maker => info_view::AUTHOR_ID,
+        Screen::Licences => info_view::LICENCES_ID,
         _ => info_view::VERSION_ID,
     }
 }
@@ -4863,9 +4875,9 @@ const AS_IS_ID: &str = "settings-face-lost-as-is";
 const FREEZE_ID: &str = "settings-face-lost-freeze";
 const FACE_LOST_GROUP: &str = "When no face is found";
 
-/// Tab until the node named `name` has the focus; panics after eight.
+/// Tab until the node named `name` has the focus; panics after twelve.
 fn tab_to(ctx: &egui::Context, app: &mut App, name: &str) {
-    for _ in 0..8 {
+    for _ in 0..12 {
         let tree = frame(ctx, key(Key::Tab), |ui| app.both(ui));
         if tree.focus.as_ref().and_then(|node| node.label()) == Some(name) {
             return;
@@ -4999,7 +5011,11 @@ fn each_info_row_opens_its_screen_with_its_title() {
         let id = info_title(screen);
         let name = app.strings.label(id);
         let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
-        let described = (screen == Screen::Version).then_some(env!("CARGO_PKG_VERSION"));
+        let described = match screen {
+            Screen::Version => Some(env!("CARGO_PKG_VERSION")),
+            Screen::Licences => Some(LICENCE),
+            _ => None,
+        };
         assert_eq!(link.description(), described, "{screen:?}");
         for activate in [Key::Enter, Key::Space] {
             tab_to(&ctx, &mut app, &name);
@@ -5234,23 +5250,16 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
     let detail = label("settings-freeze-detail");
     assert_eq!(freeze.description(), Some(detail.as_str()));
-    // The three information links after it, in order, then the licence
-    // row, a label with its value.
+    // The four information links after it, in order, the licence row last
+    // and described by the licence's identifier.
     for screen in INFO_SCREENS {
         let name = label(info_title(screen));
         let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
         assert!(bounds(link).top() >= above, "{name} out of order");
         above = bounds(link).bottom();
     }
-    let licence = tree
-        .named(&label(info_view::LICENCES_ID))
-        .expect("no licence row");
-    assert_eq!(licence.role(), Role::Label);
-    assert_eq!(licence.value(), Some(info_view::LICENCE));
-    assert!(
-        bounds(licence).top() >= above,
-        "the licence row is not last"
-    );
+    let (_, licence) = node_of(&tree, Role::Link, &label(info_view::LICENCES_ID)).expect("no row");
+    assert_eq!(licence.description(), Some(info_view::LICENCE));
 }
 
 #[test]
@@ -5630,15 +5639,15 @@ fn tab_to_each_info_row_scrolls_it_into_view() {
 }
 
 /// Tab from the top bar through the whole list, four face-lost options and
-/// 언어 included, to 버전: every stop in the list is wholly in view in the
-/// pass after the Tab that reached it.
+/// 언어 included, to 오픈소스 라이선스: every stop in the list is wholly in
+/// view in the pass after the Tab that reached it.
 #[test]
 fn every_tab_stop_in_the_settings_list_is_in_view() {
     let (ctx, mut app) = settings_at_the_top();
     let label = |id: &str| app.strings.label(id);
     let groups = ["settings-face-lost", "settings-margin", "settings-language"].map(label);
     let rows = INFO_SCREENS.map(|screen| label(info_title(screen)));
-    let about = rows[2].clone();
+    let about = rows[3].clone();
     let tree = pass_of(&ctx, &mut app);
     let (_, face_lost) = node_of(&tree, Role::RadioGroup, &groups[0]).expect("no group");
     assert_eq!(face_lost.children().len(), 4, "four face-lost options");
@@ -7162,8 +7171,8 @@ const FROZEN_TEXTS: [(&str, &str, &str); 9] = [
     ),
     (
         "about-licences-note",
-        "가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요.",
-        "Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences; the licence texts come with Garim.",
+        "가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따라요.",
+        "Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences.",
     ),
     (
         "about-copyright",
@@ -7320,9 +7329,9 @@ fn copied(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) -> Vec<Strin
         .collect()
 }
 
-/// A drag across each text of the three screens, and across the licence
-/// note and the copyright line in Settings, then the copy key, copies
-/// nothing.
+/// A drag across each text of the four screens (on the licence screen the
+/// notice, a work's name and an attribution), and across the licence note
+/// and the copyright line in Settings, then the copy key, copies nothing.
 #[test]
 fn nothing_on_the_info_screens_can_be_selected_or_copied() {
     for system in SYSTEMS {
@@ -7348,6 +7357,14 @@ fn nothing_on_the_info_screens_can_be_selected_or_copied() {
             ),
             (Screen::Version, vec![env!("CARGO_PKG_VERSION").to_owned()]),
             (
+                Screen::Licences,
+                vec![
+                    strings.label("licences-notice-terms"),
+                    strings.label("licences-yunet"),
+                    "Copyright (c) 2020 Shiqi Yu <shiqi.yu@gmail.com>".to_owned(),
+                ],
+            ),
+            (
                 Screen::Settings,
                 vec![
                     strings.label(info_view::LICENCES_NOTE_ID),
@@ -7372,12 +7389,11 @@ fn nothing_on_the_info_screens_can_be_selected_or_copied() {
 /// The licences row's value as the workspace's manifest gives it.
 const LICENCE: &str = "GPL-3.0-or-later";
 
-/// The licences row's name, its value, the sentence under it and the
-/// copyright line under that, in `app`'s language.
-fn licences_texts(app: &App) -> [String; 4] {
+/// The licences row's name, the sentence under it and the copyright line
+/// under that, in `app`'s language.
+fn licences_texts(app: &App) -> [String; 3] {
     [
         app.strings.label("about-licences"),
-        LICENCE.to_owned(),
         app.strings.label("about-licences-note"),
         app.strings.label("about-copyright"),
     ]
@@ -7396,19 +7412,26 @@ fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
     panic!("{text} never came inside the window");
 }
 
+/// Settings has the licence row, a link described by the licence's
+/// identifier, with its note and copyright line as labels under it, and
+/// no diagnostics row; a click on the note or the copyright line asks for
+/// nothing and moves nothing.
 #[test]
-fn settings_has_a_licence_row_and_no_diagnostics_row() {
+fn settings_has_a_licence_link_and_no_diagnostics_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let asked = opener_on(&mut app);
             let tree = pass_of(&ctx, &mut app);
-            for text in licences_texts(&app) {
+            let roles = [Role::Link, Role::Label, Role::Label];
+            for (text, role) in licences_texts(&app).into_iter().zip(roles) {
                 assert_ne!(text, "", "{system:?} {locale:?}");
                 let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
                 assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
-                assert_eq!(nodes[0].role(), Role::Label, "{system:?} {locale:?} {text}");
+                assert_eq!(nodes[0].role(), role, "{system:?} {locale:?} {text}");
             }
+            let row = showing(&tree, LICENCE).expect("no identifier");
+            assert_eq!(row.role(), Role::Link, "{system:?} {locale:?}");
             for screen in SUB_SCREENS {
                 let (ctx, mut other) = on_screen(screen, system, locale);
                 for text in pass_of(&ctx, &mut other).texts() {
@@ -7418,9 +7441,7 @@ fn settings_has_a_licence_row_and_no_diagnostics_row() {
                     }
                 }
             }
-            // A click on the value, the name or the sentence asks for
-            // nothing and moves nothing.
-            for text in licences_texts(&app) {
+            for text in licences_texts(&app).into_iter().skip(1) {
                 wheel_until_shown_inside(&ctx, &mut app, &text);
                 let tree = pass_of(&ctx, &mut app);
                 let at = bounds(showing(&tree, &text).expect("no node")).center();
@@ -7459,7 +7480,7 @@ fn the_licences_row_is_the_same_on_every_system() {
             "{locale:?} {shown:?}"
         );
         // The texts themselves: the same message for every system.
-        let texts: Vec<[String; 4]> = SYSTEMS
+        let texts: Vec<[String; 3]> = SYSTEMS
             .iter()
             .map(|&system| {
                 let mut app = app(system);
@@ -8059,6 +8080,7 @@ fn each_info_screen_fits_and_scrolls_to_its_last_line() {
         let last = match screen {
             Screen::Story => app.strings.label("about-story-3"),
             Screen::Maker => info_view::EMAIL.to_owned(),
+            Screen::Licences => app.strings.label("licences-rust-libraries-licence"),
             _ => env!("CARGO_PKG_VERSION").to_owned(),
         };
         let inside = |tree: &Tree| {
@@ -18480,10 +18502,11 @@ fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
         StartScreen::Settings => press(ctx, app, "window-settings"),
         StartScreen::Help => press(ctx, app, "window-help"),
         StartScreen::Picker => press(ctx, app, LINK_ID),
-        StartScreen::Story | StartScreen::Maker | StartScreen::Version => {
+        StartScreen::Story | StartScreen::Maker | StartScreen::Version | StartScreen::Licences => {
             let id = match start {
                 StartScreen::Story => settings_view::STORY_ID,
                 StartScreen::Maker => info_view::AUTHOR_ID,
+                StartScreen::Licences => info_view::LICENCES_ID,
                 _ => info_view::VERSION_ID,
             };
             press(ctx, app, "window-settings");
@@ -18647,6 +18670,7 @@ fn open_on_shows_the_named_screen() {
         (StartScreen::Story, Screen::Story, true, 1),
         (StartScreen::Maker, Screen::Maker, true, 1),
         (StartScreen::Version, Screen::Version, true, 1),
+        (StartScreen::Licences, Screen::Licences, true, 1),
     ] {
         let (walked_ctx, opened_ctx) = (themed(), themed());
         let mut walked = rig_for(start);
@@ -18662,7 +18686,7 @@ fn open_on_shows_the_named_screen() {
         let mut walked_now = arrival(&walked);
         if matches!(
             start,
-            StartScreen::Story | StartScreen::Maker | StartScreen::Version
+            StartScreen::Story | StartScreen::Maker | StartScreen::Version | StartScreen::Licences
         ) {
             walked_now.left_main = opened.left_main;
         }
@@ -18719,7 +18743,12 @@ fn back_from_a_picker_opened_at_start_returns_to_main() {
 
 #[test]
 fn back_from_an_info_screen_opened_at_start_returns_to_settings() {
-    for start in [StartScreen::Story, StartScreen::Maker, StartScreen::Version] {
+    for start in [
+        StartScreen::Story,
+        StartScreen::Maker,
+        StartScreen::Version,
+        StartScreen::Licences,
+    ] {
         let ctx = themed();
         let mut app = app(System::Macos);
         app.open_on(&ctx, start);
@@ -20043,6 +20072,23 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     assert_eq!(script.asks(), 0);
 }
 
+/// The same for 오픈소스 라이선스's row: the screen it opens holds only
+/// text, so the second click lands on no control; it stays open, asks for
+/// nothing and focuses nothing.
+#[test]
+fn a_double_click_on_the_licence_row_opens_its_screen_and_asks_nothing() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
+    double_click_at(&mut clock, &mut app, at, Screen::Licences);
+    assert_eq!(app.screen, Screen::Licences);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+    assert_eq!(script.asks(), 0);
+    let tree = clock.pass(&mut app, Vec::new());
+    assert_eq!(focus_of(&tree), None);
+}
+
 /// A press on 지금 확인 inside the interval, released after it, presses
 /// nothing.
 #[test]
@@ -20280,6 +20326,48 @@ fn the_maker_screen_reaches_its_last_line_by_keyboard_alone_on_linux() {
     pass_tall(&ctx, &mut app, height, key(Key::End));
     let tree = pass_tall(&ctx, &mut app, height, Vec::new());
     assert!(shown_in(&tree, info_view::EMAIL, height), "End");
+}
+
+/// 오픈소스 라이선스 is all text and taller than the window on every
+/// system: Tab reaches its region, named by the screen's title; End shows
+/// its last line, Home its notice, and Page Down from the top reaches the
+/// last line too.
+#[test]
+fn the_licence_screen_reaches_its_last_line_by_keyboard_alone() {
+    let height = tokens::WINDOW_HEIGHT;
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_screen(Screen::Licences, system, Locale::En);
+        let (first, last) = (
+            app.strings.label("licences-notice-terms"),
+            app.strings.label("licences-rust-libraries-licence"),
+        );
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        assert!(
+            !shown_in(&tree, &last, height),
+            "{system:?}: premise: it fits"
+        );
+        let title = app.strings.label(info_view::LICENCES_ID);
+        let found = regions(&tree);
+        assert_eq!(found.len(), 1, "{system:?}: {found:?}");
+        assert_eq!(found[0].label(), Some(title.as_str()), "{system:?}");
+        tab_to_region(&ctx, &mut app, height);
+        pass_tall(&ctx, &mut app, height, key(Key::End));
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        assert!(shown_in(&tree, &last, height), "{system:?}: End");
+        pass_tall(&ctx, &mut app, height, key(Key::Home));
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        assert!(shown_in(&tree, &first, height), "{system:?}: Home");
+        let reached = (0..40).any(|_| {
+            pass_tall(&ctx, &mut app, height, key(Key::PageDown));
+            shown_in(
+                &pass_tall(&ctx, &mut app, height, Vec::new()),
+                &last,
+                height,
+            )
+        });
+        assert!(reached, "{system:?}: Page Down never reached the last line");
+        assert_eq!(app.screen, Screen::Licences, "{system:?}");
+    }
 }
 
 /// No region stop where the area holds a Tab stop (만든이 on macOS and

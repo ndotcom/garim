@@ -1278,12 +1278,16 @@ fn in_theme(theme: egui::Theme) -> egui::Context {
     ctx
 }
 
-/// The three opening rows' names, in the list's order.
-const OPENING_ROWS: [&str; 3] = [STORY_ID, info_view::AUTHOR_ID, info_view::VERSION_ID];
+/// The four opening rows' names, in the list's order.
+const OPENING_ROWS: [&str; 4] = [
+    STORY_ID,
+    info_view::AUTHOR_ID,
+    info_view::VERSION_ID,
+    info_view::LICENCES_ID,
+];
 
 /// Each opening row's chevron is Lucide's, in an 18-pt box 16 in from the
-/// row's end, in `fg-neutral`, opaque in both themes; the licence row has
-/// none.
+/// row's end, in `fg-neutral`, opaque in both themes.
 #[test]
 fn the_info_rows_chevrons_are_lucides_in_fg_neutral_in_both_themes() {
     use crate::window::icons::{self, Icon};
@@ -1299,21 +1303,12 @@ fn the_info_rows_chevrons_are_lucides_in_fg_neutral_in_both_themes() {
         for id in OPENING_ROWS {
             assert!(chevron(id), "{theme:?} {id}");
         }
-        assert!(!chevron(info_view::LICENCES_ID), "{theme:?}");
     }
 }
 
-/// The four information rows' rects, top to bottom: the three that open a
-/// screen, then the licence row.
+/// The four information rows' rects, top to bottom.
 fn info_rects(tree: &Tree, strings: &Strings) -> [Rect; 4] {
-    let ids = [OPENING_ROWS[0], OPENING_ROWS[1], OPENING_ROWS[2]];
-    let [a, b, c] = ids.map(|id| rect_of(tree, &strings.label(id)));
-    [
-        a,
-        b,
-        c,
-        rect_of(tree, &strings.label(info_view::LICENCES_ID)),
-    ]
+    OPENING_ROWS.map(|id| rect_of(tree, &strings.label(id)))
 }
 
 /// The list ends with 가림을 만든 이유, 만든이, 버전 and 오픈소스 라이선스,
@@ -1339,61 +1334,47 @@ fn the_list_ends_with_four_info_rows_in_order() {
     }
 }
 
-/// The three opening rows are links, one Tab stop each, in order; the
-/// licence row is a label with its value, no Tab stop, no focus action and
-/// no pointer cursor over it.
+/// The four information rows are links, one Tab stop each, in order.
 #[test]
-fn three_info_rows_are_links_with_chevrons_and_the_fourth_is_text() {
+fn the_four_info_rows_are_links_one_tab_stop_each() {
     let (tree, strings) = whole_settings(&themed(), Locale::En, EVERYTHING, Vec::new());
     for id in OPENING_ROWS {
         let node = tree.named(&strings.label(id)).expect("a row");
         assert_eq!(node.role(), Role::Link, "{id}");
     }
-    let licence = tree
-        .named(&strings.label(info_view::LICENCES_ID))
-        .expect("the licence row");
-    assert_eq!(licence.role(), Role::Label);
-    assert_eq!(licence.value(), Some(info_view::LICENCE));
-    let focusable = licence.supports_action(egui::accesskit::Action::Focus);
-    assert!(!focusable, "the licence row takes the focus");
     let (_, order) = tab_order(UserSettings::default(), 9);
     let names: Vec<Option<String>> = OPENING_ROWS
         .iter()
         .map(|id| Some(strings.label(id)))
         .collect();
-    assert_eq!(order[4..7], names[..], "{order:?}");
-    let licence_name = Some(strings.label(info_view::LICENCES_ID));
-    assert!(!order.contains(&licence_name), "{order:?}");
-    // Over the licence row the pointer keeps the default cursor.
-    let ctx = themed();
-    let at = bounds(licence).center();
-    let mut cursor = egui::CursorIcon::Default;
-    let mut draw = |ui: &mut Ui| {
-        whole_settings_into(ui, Locale::En);
-        cursor = ui.ctx().output(|output| output.cursor_icon);
-    };
-    frame_high(
-        &ctx,
-        (2000.0, true),
-        vec![egui::Event::PointerMoved(at)],
-        &mut draw,
-    );
-    frame_high(&ctx, (2000.0, true), Vec::new(), &mut draw);
-    assert_eq!(cursor, egui::CursorIcon::Default);
+    assert_eq!(order[4..8], names[..], "{order:?}");
 }
 
-/// [`whole_settings`]' list with [`EVERYTHING`] shown, drawn into `ui`.
-fn whole_settings_into(ui: &mut Ui, locale: Locale) {
-    let strings = Strings::for_system(locale, System::Macos);
-    let list = listed(&[("a", "Desk"), ("b", "Room")]);
-    let items = camera_items(&strings, Some(&list), &CameraChoice::Automatic);
-    let user = covering();
-    let section = Some(CameraSection {
-        items: &items,
-        note: true,
-    });
-    let parts = (&user, section, true, Covering::On);
-    settings_view(ui, &strings, parts, &english_start(), None, true);
+/// 오픈소스 라이선스 is a link like its neighbours: the licence's
+/// identifier painted at its end left of the chevron, and carried as the
+/// link's description, as 버전 carries its version.
+#[test]
+fn the_licence_row_is_a_link_with_its_identifier_and_a_chevron() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (tree, strings) = whole_settings(&themed(), locale, EVERYTHING, Vec::new());
+        let name = strings.label(info_view::LICENCES_ID);
+        let node = tree.named(&name).expect("the licence row");
+        assert_eq!(node.role(), Role::Link, "{locale:?}");
+        assert_eq!(node.description(), Some(info_view::LICENCE), "{locale:?}");
+        let row = rect_of(&tree, &name);
+        let [shown] = crate::window::test_support::painted_texts(&tree, info_view::LICENCE)[..]
+        else {
+            panic!("{locale:?}: the identifier is not painted once");
+        };
+        let at = shown.galley.rect.translate(shown.pos.to_vec2());
+        let chevron_left = row.right() - space::X4 - 18.0;
+        assert!(
+            at.right() <= chevron_left,
+            "{locale:?}: {at:?} over the chevron"
+        );
+        assert!(row.contains_rect(at), "{locale:?}: {at:?} outside {row:?}");
+        assert!(at.center().x > row.center().x, "{locale:?}: not at the end");
+    }
 }
 
 /// 버전 shows this build's version at its end, left of its chevron, and
@@ -1415,22 +1396,14 @@ fn the_version_row_shows_the_version_before_its_chevron() {
     assert!(row.contains_rect(at), "{at:?} outside {row:?}");
 }
 
-/// The licence row shows the licence's identifier at its end; the licence
-/// note and the copyright line follow it as muted labels, a row's padding
-/// apart, the copyright last of all.
+/// The licence note and the copyright line follow the licence row as muted
+/// labels, a row's padding apart, the copyright last of all.
 #[test]
-fn the_licence_row_shows_the_identifier_and_the_note_and_copyright_follow_it() {
+fn the_note_and_copyright_follow_the_licence_row_and_the_copyright_is_last() {
     for locale in [Locale::En, Locale::Ko] {
         let ctx = themed();
         let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
         let row = info_rects(&tree, &strings)[3];
-        let [shown] = crate::window::test_support::painted_texts(&tree, info_view::LICENCE)[..]
-        else {
-            panic!("{locale:?}: the identifier is not painted once");
-        };
-        let at = shown.galley.rect.translate(shown.pos.to_vec2());
-        assert!(row.contains_rect(at), "{locale:?}: {at:?} outside {row:?}");
-        assert!(at.center().x > row.center().x, "{locale:?}: not at the end");
         let note = note_label(&tree, &strings, info_view::LICENCES_NOTE_ID);
         let copyright = note_label(&tree, &strings, info_view::COPYRIGHT_ID);
         let rows = info_view::ROW.sum().y;
@@ -1492,11 +1465,15 @@ fn one_band_stands_before_the_info_rows_and_none_between_them() {
 }
 
 /// A click on each opening row reports it as opened by the pointer; Enter
-/// on it, and an accessibility click, report it as opened without; the
-/// licence row reports nothing.
+/// on it, and an accessibility click, report it as opened without.
 #[test]
 fn a_press_on_each_info_row_reports_it() {
-    let rows = [InfoRow::Story, InfoRow::Maker, InfoRow::Version];
+    let rows = [
+        InfoRow::Story,
+        InfoRow::Maker,
+        InfoRow::Version,
+        InfoRow::Licences,
+    ];
     for (index, row) in rows.into_iter().enumerate() {
         let mut screen = Screen::new(Locale::En, UserSettings::default());
         let tree = screen.pass(Vec::new());
@@ -1517,17 +1494,12 @@ fn a_press_on_each_info_row_reports_it() {
         screen.pass(vec![egui::Event::AccessKitActionRequest(request)]);
         assert_eq!(screen.out.opened, Some((row, false)), "{row:?} by request");
     }
-    let mut screen = Screen::new(Locale::En, UserSettings::default());
-    let tree = screen.pass(Vec::new());
-    let at = rect_of(&tree, &screen.label(info_view::LICENCES_ID)).center();
-    let (outs, _) = screen.click(at);
-    assert!(outs.iter().all(|out| out.opened.is_none()), "{outs:?}");
 }
 
 /// A secondary and a middle click on each information row report nothing.
 #[test]
 fn a_secondary_or_middle_click_on_an_info_row_reports_nothing() {
-    for id in OPENING_ROWS.into_iter().chain([info_view::LICENCES_ID]) {
+    for id in OPENING_ROWS {
         for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
             let mut screen = Screen::new(Locale::En, UserSettings::default());
             let tree = screen.pass(Vec::new());

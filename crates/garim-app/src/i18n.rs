@@ -29,6 +29,11 @@ use crate::view_model::{AppName, Message};
 /// one message that takes `$version` and `$date`.
 pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
 
+/// The licence screen's sentence about where the licence texts are
+/// ([`Strings::licences_notice_texts`]), the one message that takes
+/// `$address`.
+pub(crate) const LICENCES_NOTICE_TEXTS_ID: &str = "licences-notice-texts";
+
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
 const EN_START: &str = include_str!("../../../i18n/en/start.ftl");
@@ -248,6 +253,14 @@ impl Strings {
         self.format_with(UPDATE_NEWER_ID, &[("version", &version), ("date", date)])
     }
 
+    /// The licence screen's sentence that Garim's own licence text comes
+    /// with it, with `address`, where the licence can also be read, as
+    /// `$address`; it enters only as that argument and is shown as given.
+    /// Falls back as [`Strings::text`] does.
+    pub(crate) fn licences_notice_texts(&self, address: &str) -> String {
+        self.format_with(LICENCES_NOTICE_TEXTS_ID, &[("address", address)])
+    }
+
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
         let (tag, pseudo) = match locale {
             Locale::En => ("en", false),
@@ -463,6 +476,14 @@ mod tests {
         id == UPDATE_NEWER_ID
     }
 
+    /// The address the tests format into the licence notice's second
+    /// sentence.
+    const ADDRESS: &str = "https://example.org/licences/";
+
+    fn takes_address(id: &str) -> bool {
+        id == LICENCES_NOTICE_TEXTS_ID
+    }
+
     /// The arguments `id` takes, with the tests' values for them.
     fn argument(id: &str) -> &'static [(&'static str, &'static str)] {
         if takes_app(id) {
@@ -471,9 +492,58 @@ mod tests {
             &[("name", CAMERA_NAME)]
         } else if takes_version(id) {
             &[("version", VERSION), ("date", DATE)]
+        } else if takes_address(id) {
+            &[("address", ADDRESS)]
         } else {
             &[]
         }
+    }
+
+    /// The licence screen's messages in `about.ftl`, each with whether it
+    /// is a name: a work's own name, the same in both languages and
+    /// unmarked; every other is a draft in both languages.
+    const LICENCES_STRINGS: [(&str, bool); 36] = [
+        ("licences-heading", false),
+        ("licences-notice-terms", false),
+        (LICENCES_NOTICE_TEXTS_ID, false),
+        ("licences-yunet", true),
+        ("licences-yunet-purpose", false),
+        ("licences-face-landmarks", true),
+        ("licences-face-landmarks-purpose", false),
+        ("licences-selfie-landscape", true),
+        ("licences-selfie-landscape-purpose", false),
+        ("licences-selfie-multiclass", true),
+        ("licences-selfie-multiclass-purpose", false),
+        ("licences-onnx-runtime", true),
+        ("licences-onnx-runtime-purpose", false),
+        ("licences-pretendard", true),
+        ("licences-pretendard-purpose", false),
+        ("licences-noto-emoji", true),
+        ("licences-noto-emoji-purpose", false),
+        ("licences-lucide", true),
+        ("licences-lucide-purpose", false),
+        ("licences-mediapipe", true),
+        ("licences-mediapipe-purpose", false),
+        ("licences-seed", true),
+        ("licences-seed-purpose", false),
+        ("licences-fluent-pseudo", true),
+        ("licences-fluent-pseudo-purpose", false),
+        ("licences-photographs", false),
+        ("licences-photographs-purpose", false),
+        ("licences-libdshowcapture", true),
+        ("licences-libdshowcapture-purpose", false),
+        ("licences-splitmix", true),
+        ("licences-splitmix-purpose", false),
+        ("licences-inno-setup", true),
+        ("licences-inno-setup-purpose", false),
+        ("licences-rust-libraries", false),
+        ("licences-rust-libraries-purpose", false),
+        ("licences-rust-libraries-licence", false),
+    ];
+
+    /// The licence screen's message ids.
+    fn licences_ids() -> impl Iterator<Item = &'static str> {
+        LICENCES_STRINGS.iter().map(|(id, _)| *id)
     }
 
     /// A file's message identifiers: lines `id = ...` (Fluent also allows
@@ -516,6 +586,7 @@ mod tests {
             args.set("name", CAMERA_NAME);
             args.set("version", VERSION);
             args.set("date", DATE);
+            args.set("address", ADDRESS);
         }
         if let Some(system) = system {
             args.set("system", system);
@@ -597,6 +668,12 @@ mod tests {
             assert!(SETTINGS_NAME_IDS.iter().all(|id| ids.contains(id)));
         }
         assert_every_id_exists(ABOUT_IDS);
+        for source in [EN_ABOUT, KO_ABOUT] {
+            let ids = ids_in(source);
+            for id in licences_ids() {
+                assert!(ids.contains(id), "{id}");
+            }
+        }
     }
 
     #[test]
@@ -629,6 +706,10 @@ mod tests {
             // The settings files also hold the two messages with `$name`.
             if list == SETTINGS_IDS {
                 named.extend(SETTINGS_NAME_IDS);
+            }
+            // The about files also hold the licence screen's messages.
+            if list == ABOUT_IDS {
+                named.extend(licences_ids());
             }
             assert!(ids_in(source).is_subset(&named), "{name}");
             // The line scan above would miss terms and attributes.
@@ -666,8 +747,11 @@ mod tests {
                 assert_eq!(with.contains(CAMERA_NAME), takes_name(id), "{name} {id}");
                 let dated = with.contains(VERSION) && with.contains(DATE);
                 assert_eq!(dated, takes_version(id), "{name} {id}");
+                let addressed = with.contains(ADDRESS);
+                assert_eq!(addressed, takes_address(id), "{name} {id}");
                 let (_, errors) = format_raw(source, id, None, Some("linux"));
                 let takes = takes_app(id) || takes_name(id) || takes_version(id);
+                let takes = takes || takes_address(id);
                 assert_eq!(errors > 0, takes, "{name} {id}");
             }
         }
@@ -887,8 +971,9 @@ mod tests {
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
             let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
             let ids = ids.chain(SETTINGS_IDS).chain(SETTINGS_NAME_IDS);
-            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS);
-            for id in ids.chain(HELP_IDS) {
+            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS).copied();
+            for id in ids.chain(HELP_IDS.iter().copied()).chain(licences_ids()) {
+                let id = &id;
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -1480,6 +1565,78 @@ mod tests {
             assert_eq!(name, "윤성훈(Sunghoon Yoon)", "{locale:?}");
             assert_eq!(strings.label("about-nickname"), "N.com", "{locale:?}");
             assert_eq!(strings.label("about-github"), "GitHub", "{locale:?}");
+        }
+    }
+
+    /// A work's name is the same text in both languages and carries no
+    /// draft mark; every other message of the licence screen is a draft in
+    /// both.
+    #[test]
+    fn the_licences_strings_are_marked_as_names_and_drafts() {
+        let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
+        for (id, name) in LICENCES_STRINGS {
+            assert_eq!(marked_draft(EN_ABOUT, id), !name, "en {id}");
+            assert_eq!(marked_draft(KO_ABOUT, id), !name, "ko {id}");
+            if name {
+                assert_eq!(english.label(id), korean.label(id), "{id}");
+            }
+        }
+    }
+
+    /// The address enters the notice's second sentence only as its
+    /// argument, shown as given in both languages and the pseudo locale.
+    #[test]
+    fn the_notice_takes_the_address_as_its_argument() {
+        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            let text = Strings::new(locale).licences_notice_texts(ADDRESS);
+            assert!(text.contains(ADDRESS), "{locale:?}: {text}");
+        }
+        let english = Strings::new(Locale::En);
+        let bare = english.label(LICENCES_NOTICE_TEXTS_ID);
+        assert_eq!(bare, LICENCES_NOTICE_TEXTS_ID, "a placeholder shown");
+    }
+
+    /// The notice's English keeps each element the licence's own notice
+    /// has: free software, the freedom to share and change, no warranty,
+    /// where Garim's licence text is, and the address.
+    #[test]
+    fn the_notice_says_its_key_phrases_in_english() {
+        let english = Strings::new(Locale::En);
+        let terms = english.label("licences-notice-terms");
+        for phrase in ["free software", "share and change", "no warranty"] {
+            assert!(terms.contains(phrase), "{phrase}: {terms}");
+        }
+        assert!(terms.contains("GNU General Public License"), "{terms}");
+        let texts = english.licences_notice_texts(ADDRESS);
+        assert!(texts.contains("comes with Garim"), "{texts}");
+        assert!(texts.contains(ADDRESS), "{texts}");
+    }
+
+    /// The note under Settings' licence row makes no claim about where
+    /// the included parts' licence texts are.
+    #[test]
+    fn the_settings_note_claims_nothing_about_the_parts_texts() {
+        let english = Strings::new(Locale::En).label("about-licences-note");
+        assert!(!english.contains("texts come with"), "{english}");
+        let korean = Strings::new(Locale::Ko).label("about-licences-note");
+        assert!(!korean.contains("전문"), "{korean}");
+    }
+
+    /// The photographs' line names the three pictures by the titles the
+    /// picker gives them, in each language.
+    #[test]
+    fn the_photographs_line_names_the_pickers_titles() {
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let line = strings.label("licences-photographs-purpose");
+            for id in [
+                "picker-picture-living-room",
+                "picker-picture-sea",
+                "picker-picture-lake",
+            ] {
+                let title = strings.label(id);
+                assert!(line.contains(&title), "{locale:?} {title}: {line}");
+            }
         }
     }
 

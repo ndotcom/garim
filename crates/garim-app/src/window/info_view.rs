@@ -35,7 +35,8 @@
 //!   the block from the button to its last line as the view holds, the
 //!   button kept in view.
 //! - A screen whose scroll area holds no Tab stop and whose text is taller
-//!   than its view (가림을 만든 이유; 만든이 on Linux) makes the area one
+//!   than its view (가림을 만든 이유; 만든이 on Linux; 오픈소스 라이선스,
+//!   drawn by `licences_view` through [`screen`]) makes the area one
 //!   Tab stop after the bar's buttons: a scroll-view node named by the
 //!   screen's title, its ring drawn while it has the focus. While it has
 //!   the focus the arrows, Page Up and Down, Space and Shift+Space, Home
@@ -213,7 +214,7 @@ pub(crate) const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 /// returned. With `region` (the screen's title, given only where the body
 /// holds no Tab stop), the area becomes a Tab stop of its own while its
 /// content is taller than its view ([`region_stop`]).
-fn screen<R>(
+pub(crate) fn screen<R>(
     ui: &mut Ui,
     (salt, region): (&str, Option<&str>),
     warning: Option<&str>,

@@ -369,7 +369,7 @@ pub(crate) struct SettingsOutput {
     pub(crate) opened: Option<(InfoRow, bool)>,
 }
 
-/// One of Settings' three rows that open a screen of their own.
+/// One of Settings' four rows that open a screen of their own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum InfoRow {
     /// 가림을 만든 이유.
@@ -378,13 +378,16 @@ pub(crate) enum InfoRow {
     Maker,
     /// 버전.
     Version,
+    /// 오픈소스 라이선스.
+    Licences,
 }
 
 /// The rows in the list's order, each with the message that names it.
-const INFO_ROWS: [(InfoRow, &str); 3] = [
+const INFO_ROWS: [(InfoRow, &str); 4] = [
     (InfoRow::Story, STORY_ID),
     (InfoRow::Maker, info_view::AUTHOR_ID),
     (InfoRow::Version, info_view::VERSION_ID),
+    (InfoRow::Licences, info_view::LICENCES_ID),
 ];
 
 /// The widget id of `row`, so the caller can find or focus it.
@@ -393,6 +396,7 @@ pub(crate) fn info_row(row: InfoRow) -> Id {
         InfoRow::Story => "story",
         InfoRow::Maker => "maker",
         InfoRow::Version => "version",
+        InfoRow::Licences => "licences",
     };
     Id::unique(("garim-settings-info", name))
 }
@@ -510,7 +514,7 @@ fn list(
             out.opened = Some((row, by_pointer));
         }
     }
-    licence_rows(ui, strings);
+    licence_notes(ui, strings);
     reveal_end_if_asked(ui);
     out
 }
@@ -950,19 +954,24 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// or Space activates it once per press ([`group::pressed`]), the focus
 /// ring shows while it has the focus, and the keyboard's focus brings it
 /// into view. Its name on the left, the chevron at its end; 버전 shows the
-/// version (`.suffix`) before the chevron and carries it as the link's
-/// description. `Some(by_pointer)` when it was activated in this pass,
-/// `by_pointer` true when the primary pointer button did it.
+/// version, and 오픈소스 라이선스 the licence's identifier (`.suffix`),
+/// before the chevron and carries it as the link's description.
+/// `Some(by_pointer)` when it was activated in this pass, `by_pointer`
+/// true when the primary pointer button did it.
 fn info_link_row(ui: &mut Ui, row: InfoRow, name: &str) -> Option<bool> {
     let palette = tokens::palette(ui.ctx().theme());
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
     let response = ui.interact(rect, info_row(row), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name));
-    let suffix = (row == InfoRow::Version).then_some(VERSION);
-    if let Some(version) = suffix {
+    let suffix = match row {
+        InfoRow::Version => Some(VERSION),
+        InfoRow::Licences => Some(info_view::LICENCE),
+        InfoRow::Story | InfoRow::Maker => None,
+    };
+    if let Some(value) = suffix {
         ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_description(version));
+            .accesskit_node_builder(response.id, |node| node.set_description(value));
     }
     let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
     if response.gained_focus() && !pointer {
@@ -1003,27 +1012,10 @@ fn paint_row_name(ui: &Ui, rect: Rect, name: &str, end: f32) {
     ui.painter().galley(at, label, Color32::PLACEHOLDER);
 }
 
-/// 오픈소스 라이선스, the list's last row: text only, opening nothing, so
-/// no chevron, no link role, no Tab stop and no pointer cursor; a label
-/// node named by the row's name with the licence's identifier as its
-/// value, which is painted at its end. Under it the licence note and the
+/// Under 오픈소스 라이선스, the list's last row, the licence note and the
 /// copyright line, as plain muted text drawn as the information screens
-/// draw theirs (not selectable).
-fn licence_rows(ui: &mut Ui, strings: &Strings) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
-    let name = strings.label(info_view::LICENCES_ID);
-    let id = Id::unique("garim-settings-licence");
-    let response = ui.interact(rect, id, Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
-    // egui gives a label's text as its value; the row's name is its label
-    // and the identifier its value, as a screen reader reads a row.
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_label(name.as_str());
-        node.set_value(info_view::LICENCE);
-    });
-    let end = paint_suffix(ui, rect, rect.right() - space::X4, Some(info_view::LICENCE));
-    paint_row_name(ui, rect, &name, end);
+/// draw theirs (not selectable); the copyright line is the list's last.
+fn licence_notes(ui: &mut Ui, strings: &Strings) {
     for id in [info_view::LICENCES_NOTE_ID, info_view::COPYRIGHT_ID] {
         info_view::padded(ui, info_view::ROW, |ui| {
             info_view::text(ui, &strings.label(id), &tokens::T3_REGULAR, true);

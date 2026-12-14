@@ -69,6 +69,85 @@ about-update-releases = Open the releases page
 # draft (licences row): not yet confirmed by the maintainer
 about-licences = Open-source licences
 # draft (licences row): not yet confirmed by the maintainer
-about-licences-note = Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences; the licence texts come with Garim.
+about-licences-note = Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences.
 # The copyright line: the maintainer's own text. The year is part of the text; a later year is added, 2026 stays.
 about-copyright = Copyright © 2026 Netwalk Studio
+
+# The licence screen the row opens: the notice, on the licence's own sample
+# notice, then what ships in Garim, one entry per work. A work's name is
+# its own and the same in every language; the licence names and the
+# attribution lines are quotations kept in the code, not here. The address
+# enters as an argument and is shown as given.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-terms = Garim is free software: you may share and change it under the GNU General Public License, version 3 or any later version. It comes with no warranty.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-texts = The parts listed below keep their own licences. Garim's own licence text comes with Garim; the GNU General Public License can also be read at { $address }.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-heading = What ships in Garim
+# A name.
+licences-yunet = YuNet
+# draft (licences screen): not yet confirmed by the maintainer
+licences-yunet-purpose = Finds faces in the picture
+# A name.
+licences-face-landmarks = MediaPipe Face Landmarker
+# draft (licences screen): not yet confirmed by the maintainer
+licences-face-landmarks-purpose = Fits the mask to the face
+# A name.
+licences-selfie-landscape = MediaPipe Selfie Segmenter (landscape)
+# draft (licences screen): not yet confirmed by the maintainer
+licences-selfie-landscape-purpose = Tells the person from the background
+# A name.
+licences-selfie-multiclass = MediaPipe Selfie Multiclass
+# draft (licences screen): not yet confirmed by the maintainer
+licences-selfie-multiclass-purpose = Tells the person from the background
+# A name.
+licences-onnx-runtime = ONNX Runtime
+# draft (licences screen): not yet confirmed by the maintainer
+licences-onnx-runtime-purpose = Runs the models
+# A name.
+licences-pretendard = Pretendard
+# draft (licences screen): not yet confirmed by the maintainer
+licences-pretendard-purpose = The window's typeface
+# A name.
+licences-noto-emoji = Noto Emoji
+# draft (licences screen): not yet confirmed by the maintainer
+licences-noto-emoji-purpose = The emoji that cover a face
+# A name.
+licences-lucide = Lucide
+# draft (licences screen): not yet confirmed by the maintainer
+licences-lucide-purpose = The window's icons
+# A name.
+licences-mediapipe = MediaPipe
+# draft (licences screen): not yet confirmed by the maintainer
+licences-mediapipe-purpose = The face's geometry and code adapted from it
+# A name.
+licences-seed = SEED Design
+# draft (licences screen): not yet confirmed by the maintainer
+licences-seed-purpose = The window's colours, type and spacing
+# A name.
+licences-fluent-pseudo = fluent-pseudo
+# draft (licences screen): not yet confirmed by the maintainer
+licences-fluent-pseudo-purpose = The accents of the test language
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs = Background photographs
+# The three titles are the picker's own (controls.ftl); keep them equal.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs-purpose = Living room photo, Sea and Lake among the background pictures
+# A name.
+licences-libdshowcapture = libdshowcapture
+# draft (licences screen): not yet confirmed by the maintainer
+licences-libdshowcapture-purpose = Part of the Windows camera filter
+# A name.
+licences-splitmix = splitmix
+# draft (licences screen): not yet confirmed by the maintainer
+licences-splitmix-purpose = Part of the Windows camera filter
+# A name.
+licences-inno-setup = Inno Setup
+# draft (licences screen): not yet confirmed by the maintainer
+licences-inno-setup-purpose = The uninstaller it leaves installed
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries = The Rust libraries Garim is built with
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries-purpose = Their names and licence texts are in the licences page packaged with Garim's releases
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries-licence = Their own licences
