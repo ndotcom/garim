@@ -42,6 +42,15 @@ use garim_render::{
 };
 use support::*;
 
+/// The whole-frame solid cover and the freeze's fall-back: pure black,
+/// whatever the mask colour (ADR-0004, amendment of 2026-12-14). Written
+/// out here, not taken from the renderer.
+const WHOLE_FRAME_BLACK: Bgr = Bgr {
+    blue: 0,
+    green: 0,
+    red: 0,
+};
+
 const CHOICES: [(EmojiChoice, &str); 6] = [
     (EmojiChoice::Grinning, "emoji_u1f600"),
     (EmojiChoice::Joy, "emoji_u1f602"),
@@ -426,7 +435,7 @@ fn image_cover_without_a_picture_sends_and_reports_the_solid_fill() {
     let sent = harness.send(2, 600);
     let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
     assert_eq!(sent.policy, PolicyOutput::FaceNotFound(solid));
-    assert!(filled(&sent, whole_frame(), COLOUR));
+    assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK));
     let status = harness.wait_status(|status| status.sent == 3);
     assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(solid)));
 }
@@ -561,7 +570,7 @@ fn a_freeze_without_a_kept_frame_is_published_as_solid_through_the_output_thread
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     let sent = harness.send(2, 600);
     assert_eq!((sent.policy, sent.fallback), (SOLID, None));
-    assert!(filled(&sent, whole_frame(), COLOUR));
+    assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK));
     let status = harness.wait_status(|status| status.sent == 3);
     assert_eq!(status.published, Some(SOLID));
 }
@@ -588,20 +597,32 @@ fn a_frozen_frame_is_published_as_the_freeze() {
     }
     let sent = harness.send(7, 34 + bound);
     assert_eq!((sent.policy, sent.fallback), (SOLID, None));
-    assert!(filled(&sent, whole_frame(), COLOUR));
+    assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK));
     let status = harness.wait_status(|status| status.sent == 8);
     assert_eq!(status.published, Some(SOLID));
 }
 
-/// A render setting changed while frozen (another colour, the freeze still
-/// chosen) rebuilds the cover, which keeps nothing: the next frame is the
-/// solid cover in the new colour, published as the solid cover. The next
-/// covered frame with every face detected is kept, and the freeze holds it.
-/// The new colour reaching the cover is the solid frame's assertion; the
-/// covered frame under 모자이크 shows no colour.
+/// A render setting changed while frozen (the mosaic size, the freeze still
+/// chosen) rebuilds the cover, which keeps nothing: the next frame (5) is
+/// the solid black cover, published as the solid cover. That the new size
+/// reached the rebuilt cover is proven by frame 6, the next covered frame:
+/// it is byte for byte frame 6 of a second run of the same loop, fed the
+/// same six frames at the same times with the new size set before frame 1,
+/// so the tracker's history is the same in both; a rebuilt cover that kept
+/// the old size draws another mosaic there. The next covered frame with
+/// every face detected is kept, and the freeze holds it.
 #[test]
 fn a_render_setting_changed_while_frozen_sends_solid() {
-    let mut harness = freeze_loop_finding(|n| matches!(n, 1 | 2 | 6));
+    let found = |n: u32| matches!(n, 1 | 2 | 6);
+    let resized = Settings {
+        render: RenderSettings {
+            mosaic: garim_render::MosaicSize::Coarse,
+            ..freeze_settings().render
+        },
+        ..freeze_settings()
+    };
+    assert_ne!(resized.render.mosaic, freeze_settings().render.mosaic);
+    let mut harness = freeze_loop_finding(found);
     assert_eq!(harness.send(1, 0).policy, PolicyOutput::Covered);
     let covered = harness.send(2, 33);
     assert_eq!(harness.send(3, 66).policy, PolicyOutput::Holding);
@@ -609,23 +630,27 @@ fn a_render_setting_changed_while_frozen_sends_solid() {
     assert_eq!(frozen.policy, FREEZE);
     assert!(frozen.bytes == covered.bytes, "not frame 2");
 
-    let recoloured = Settings {
-        render: RenderSettings {
-            colour: OTHER_COLOUR,
-            ..freeze_settings().render
-        },
-        ..freeze_settings()
-    };
-    harness.pipeline().set_settings(recoloured);
+    harness.pipeline().set_settings(resized);
     let sent = harness.send(5, 733);
     assert_eq!((sent.policy, sent.fallback), (SOLID, None));
-    assert!(filled(&sent, whole_frame(), OTHER_COLOUR));
+    assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK));
     let status = harness.wait_status(|status| status.sent == 6);
     assert_eq!(status.published, Some(SOLID));
 
     let covered = harness.send(6, 766);
     assert_eq!(covered.policy, PolicyOutput::Covered);
     assert_eq!(bare_pixels(&covered, 6, face_a()), 0);
+    let mut resized_from_the_start = freeze_loop_finding(found);
+    resized_from_the_start.pipeline().set_settings(resized);
+    for (n, millis) in [(1, 0), (2, 33), (3, 66), (4, 700), (5, 733)] {
+        resized_from_the_start.send(n, millis);
+    }
+    let expected = resized_from_the_start.send(6, 766);
+    assert_eq!(expected.policy, PolicyOutput::Covered);
+    assert!(
+        covered.bytes == expected.bytes,
+        "frame 6 is not drawn with the new mosaic size"
+    );
     assert_eq!(harness.send(7, 800).policy, PolicyOutput::Holding);
     let sent = harness.send(8, 1400);
     assert_eq!((sent.policy, sent.fallback), (FREEZE, None));
@@ -793,7 +818,7 @@ fn equal_settings_build_no_new_cover() {
 }
 
 /// A loop started with settings naming a picture the slot holds no more
-/// (two picks made while it started) draws the solid colour, never the
+/// (two picks made while it started) draws the solid black, never the
 /// neutral frame and never another picture; the newest settings, which the
 /// keeper hands over at the end of that start's turn, bring their picture
 /// on the next frame.
@@ -805,13 +830,13 @@ fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_s
     backgrounds.install(id(3), plain(PIC_C), fitted(PIC_C));
     let user = image_fill_user();
     let started = user.pipeline_with(Some(id(1)));
-    let colour = started.render.colour;
     let mut harness = picture_loop(&backgrounds, started);
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
         assert!(!is_neutral(&sent), "frame {n}");
-        assert!(filled(&sent, whole_frame(), colour), "frame {n}: {sent:?}");
+        let black = filled(&sent, whole_frame(), WHOLE_FRAME_BLACK);
+        assert!(black, "frame {n}: {sent:?}");
     }
     harness
         .pipeline()
@@ -823,9 +848,9 @@ fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_s
 /// A loop that starts at a size the old picture was never fitted for,
 /// after the window installed a new picture but before it handed over the
 /// settings naming it: the old picture is not fitted to the loop's size, so
-/// the cover draws the solid colour (never the neutral frame, never the new
+/// the cover draws the solid black (never the neutral frame, never the new
 /// picture unasked); the settings naming the new picture bring it on the
-/// next frame. This is the stated limit of about one frame of solid colour
+/// next frame. This is the stated limit of about one frame of solid black
 /// for a starting loop.
 #[test]
 fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_solid_colour_then_the_new_picture()
@@ -841,13 +866,13 @@ fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_so
     );
     let user = image_fill_user();
     let started = user.pipeline_with(Some(id(1)));
-    let colour = started.render.colour;
     let mut harness = picture_loop(&backgrounds, started);
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
         assert!(!is_neutral(&sent), "frame {n}");
-        assert!(filled(&sent, whole_frame(), colour), "frame {n}: {sent:?}");
+        let black = filled(&sent, whole_frame(), WHOLE_FRAME_BLACK);
+        assert!(black, "frame {n}: {sent:?}");
     }
     harness
         .pipeline()
@@ -949,12 +974,11 @@ fn pick_second(backgrounds: &Backgrounds, harness: &Harness, user: UserSettings)
 #[test]
 fn a_pick_under_the_freeze_sends_the_solid_cover_until_a_face_returns() {
     let user = freeze_user(BackgroundEffect::Picture);
-    let colour = user.pipeline_with(None).render.colour;
     let (backgrounds, mut run, _) = frozen_with_a_picture(user);
     pick_second(&backgrounds, &run.harness, user);
     let sent = run.step(6, 733);
     assert_eq!((sent.policy, sent.fallback), (SOLID, None));
-    assert!(filled(&sent, whole_frame(), colour), "{sent:?}");
+    assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK), "{sent:?}");
     run.harness
         .wait_status(|status| status.published == Some(SOLID));
 

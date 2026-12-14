@@ -492,7 +492,7 @@ fn freeze_setting_uses_only_an_all_detected_kept_frame_else_solid() {
     );
     let (out, solid) = freeze(&mut cover, 10);
     assert!(solid, "a Holding frame was frozen");
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
+    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 
     let kept = shot(
         &mut cover,
@@ -565,7 +565,7 @@ fn style_change_out_of_the_hold_forgets_the_kept_frame_for_the_freeze() {
     });
     let (out, solid) = freeze_at(&mut cover, &other_camera(camera.size()), 10);
     assert!(solid, "the frame kept under the hold was frozen");
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
+    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 }
 
 /// The switch turned off and on again in place: the cover was built with

@@ -23,6 +23,12 @@ pub const COLOUR: Bgr = Bgr {
 };
 pub const COLOUR_PIXEL: [u8; 4] = [0x21, 0x43, 0x65, 0xFF];
 
+/// The whole-frame solid cover and the freeze's fall-back: pure black,
+/// opaque, whatever the mask colour (ADR-0004, amendment of 2026-12-14).
+/// Written out here, not taken from the renderer, so a wrong value there
+/// is not copied into the expectation.
+pub const WHOLE_FRAME_BLACK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+
 /// Bytes of stride padding past every row of the test buffers.
 const PADDING: usize = 12;
 /// What the test buffers hold in their padding before a cover writes it.

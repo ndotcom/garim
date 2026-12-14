@@ -58,6 +58,15 @@ fn moving(n: u32) -> garim_core::PixelRect {
 
 const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
 
+/// The whole-frame solid cover and the freeze's fall-back: pure black,
+/// whatever the mask colour (ADR-0004, amendment of 2026-12-14). Written
+/// out here, not taken from the renderer.
+const WHOLE_FRAME_BLACK: garim_render::Bgr = garim_render::Bgr {
+    blue: 0,
+    green: 0,
+    red: 0,
+};
+
 #[test]
 fn start_up_sends_one_neutral_frame_first() {
     let mut harness = Setup::default().start();
@@ -5382,7 +5391,6 @@ fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_n
     }
     .pipeline(false);
     assert!(settings.render.mask_hold && settings.render.keep_covered);
-    let colour = settings.render.colour;
     let mut harness = Setup {
         detect: script(face_then_nobody),
         settings,
@@ -5406,7 +5414,7 @@ fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_n
     for (n, millis) in [(7, time_of(4) + 2_000), (8, time_of(4) + 2_100)] {
         let sent = harness.send(n, millis);
         assert_eq!(sent.policy, solid, "frame {n}: {sent:?}");
-        assert!(filled(&sent, whole_frame(), colour), "frame {n}");
+        assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK), "frame {n}");
         assert_eq!(bare_pixels(&sent, n, whole_frame()), 0, "frame {n}");
     }
 }
@@ -7249,7 +7257,7 @@ fn frozen_then(change: fn(&mut Settings)) -> (Sent, Settings) {
 }
 
 /// The rebuild drops the frame the freeze keeps, as a colour change does:
-/// the solid cover is sent, in each case in the colour current then.
+/// the solid cover is sent, in each case black, whatever the colour.
 #[test]
 fn a_change_of_kind_ends_the_freeze_as_a_colour_change_does() {
     let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
@@ -7258,12 +7266,9 @@ fn a_change_of_kind_ends_the_freeze_as_a_colour_change_does() {
         |settings| settings.render.colour = OTHER_COLOUR,
     ];
     for change in changes {
-        let (sent, under) = frozen_then(change);
+        let (sent, _) = frozen_then(change);
         assert_eq!(sent.policy, solid, "{sent:?}");
-        assert!(
-            filled(&sent, whole_frame(), under.render.colour),
-            "{sent:?}"
-        );
+        assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK), "{sent:?}");
     }
 }
 

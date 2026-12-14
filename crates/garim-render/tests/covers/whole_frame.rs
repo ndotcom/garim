@@ -68,7 +68,7 @@ fn the_solid_fill_ignores_a_picture() {
         artwork,
     );
     let out = draw(&mut cover, &camera, SOLID, &[]);
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
+    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn no_picture_draws_the_solid_fill() {
         IMAGE,
         &[],
     );
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
+    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn a_fitted_picture_of_another_size_is_not_drawn() {
         artwork,
     );
     let out = draw(&mut cover, &camera, IMAGE, &[]);
-    assert_all(&out, whole(&out), COLOUR_PIXEL);
+    assert_all(&out, whole(&out), WHOLE_FRAME_BLACK);
 }
 
 /// Four quadrants A B / C D, with a border of E that a centred crop cuts
