@@ -541,7 +541,8 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(first_says.recv_timeout(BOUND), Ok(Told::Returned));
         until_the_product_says("the first result waits", || first.slot.flags.waits());
-        assert!(!preparing.in_flight());
+        // The turn's mark is cleared after its put: it may lag the wait mark.
+        until_the_product_says("the first turn ended", || !preparing.in_flight());
         assert!(second.slot.flags.may_ask());
         second.slot.flags.ask();
         assert_eq!(second_says.recv_timeout(BOUND), Ok(Told::Began));
@@ -613,6 +614,19 @@ mod tests {
     fn a_loop_without_a_worker_is_never_asked() {
         let slot = slot();
         slot.flags.set_wanted(true);
+        assert!(!slot.flags.may_ask());
+    }
+
+    /// The matte thread's end closes its slot (`MatteDone`); a loop whose
+    /// slot is closed is asked for nothing, worker or not. (The pipeline's
+    /// harness cannot end a matte thread: its panics are caught.)
+    #[test]
+    fn a_dead_matte_thread_asks_for_no_preparation() {
+        let slot = slot();
+        slot.flags.set_worker(std::thread::current());
+        slot.flags.set_wanted(true);
+        assert!(slot.flags.may_ask(), "premise");
+        slot.close();
         assert!(!slot.flags.may_ask());
     }
 

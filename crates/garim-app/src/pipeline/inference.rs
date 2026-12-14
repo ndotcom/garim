@@ -631,13 +631,15 @@ impl SegmentStage {
     /// back; `Restart` and `Panic` count in the multiclass count (at the
     /// limit: fall back) and return the stage to landscape at once, the
     /// landscape model's inputs going on; a `Restart` holds back only the
-    /// next ask for a capture timeout; `Retry` keeps the segmenter.
+    /// next ask for a capture timeout; a `Retry` counts too (at the limit:
+    /// fall back) and otherwise keeps the stage on the multiclass model.
     fn apply_multiclass_failure(&mut self, failure: Failure, count: bool) -> After {
         if self.choice.kind() != SegmenterKind::Multiclass || self.on != SegmenterKind::Multiclass {
             return After::Nothing;
         }
         let at = failure.stamp.time();
         match failure.kind {
+            FailureKind::Retry if count && self.failures[1].failed(at) => After::FallBack,
             FailureKind::Retry => After::Nothing,
             FailureKind::Fatal | FailureKind::Build => After::FallBack,
             FailureKind::Restart | FailureKind::Panic => {
@@ -4149,6 +4151,128 @@ mod tests {
         assert_eq!(p.on(3, 200), Background::Starting);
         assert_eq!(p.choice.kind(), SegmenterKind::Multiclass);
         assert_eq!(p.take_kind(), (SegmenterKind::Multiclass, false));
+    }
+
+    /// From frame `n` at `millis`, 100 ms apart: the frames until one whose
+    /// post is run by a segmenter already held (a post that builds, and a
+    /// frame that posts nothing, each count one). The played matte thread
+    /// builds and runs at once; the run's own frame is not counted.
+    fn frames_without_a_run(p: &mut Protocol, n: u64, millis: u64) -> u32 {
+        let mut cost = 0;
+        for (n, millis) in (n..n + 20).zip((millis..).step_by(100)) {
+            p.on(n, millis);
+            let posted = loop {
+                match p.next() {
+                    Some(Next::Input { .. }) => break true,
+                    Some(Next::DropAll) => p.holds = false,
+                    Some(_) => {}
+                    None => break false,
+                }
+            };
+            if !posted {
+                cost += 1;
+                continue;
+            }
+            let step = p.link.mailbox.section(|desk| desk.in_flight()).unwrap();
+            if step.build {
+                p.finish(Outcome::Built);
+                p.holds = true;
+                cost += 1;
+            } else {
+                p.finish(Outcome::Ran);
+                return cost;
+            }
+        }
+        panic!("no run in twenty frames");
+    }
+
+    /// A failing multiclass model (its first run after the switch fails
+    /// `Fatal`) costs what a failing landscape model (a run that panics)
+    /// costs, plus the one frame on which the landscape model is built
+    /// again: the multiclass segmenter took the landscape one's place.
+    /// The harness gives 1 for the landscape failure and 2 for this.
+    #[test]
+    fn a_failing_multiclass_model_costs_a_landscape_failure_plus_one_frame() {
+        let mut landscape = Protocol::starting_at(SegmenterKind::Landscape);
+        landscape.on(1, 0);
+        landscape.take();
+        landscape.finish(Outcome::Built);
+        landscape.holds = true;
+        landscape.on(2, 100);
+        landscape.take();
+        landscape.finish(Outcome::Failed(FailureKind::Panic));
+        landscape.holds = false;
+        let today = frames_without_a_run(&mut landscape, 3, 200);
+        let mut multiclass = Protocol::multiclass_built();
+        multiclass.take();
+        multiclass.finish(Outcome::Failed(FailureKind::Fatal));
+        let cost = frames_without_a_run(&mut multiclass, 3, 200);
+        assert_eq!(cost, today + 1, "landscape: {today}");
+        assert_eq!((today, cost), (1, 2), "the figures in this test's doc");
+    }
+
+    /// "Not ready" (the slot emptied between the switch and the take)
+    /// costs at most three frames without a run: the harness gives one
+    /// (the frame that moves the stage back posts nothing; the next one is
+    /// run by the landscape segmenter, still held, since nothing was taken).
+    #[test]
+    fn a_not_ready_costs_at_most_three_frames() {
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        p.finish(Outcome::Built);
+        p.holds = true;
+        p.ready();
+        p.on(2, 100);
+        assert_eq!(p.take_kind(), (SegmenterKind::Multiclass, false));
+        p.slot.empty();
+        p.finish(Outcome::NotReady);
+        let cost = frames_without_a_run(&mut p, 3, 200);
+        assert!(cost <= 3, "{cost}");
+        assert_eq!(cost, 1, "the figure in this test's doc");
+    }
+
+    /// A stage closed by a failed landscape build asks for no preparation
+    /// from the frame after the one that read the failure, however many
+    /// follow: each ask is cleared after its frame, as a worker that
+    /// prepares nothing clears it, so the closed stage is what holds the
+    /// asks back. (The reading frame itself may ask: the rule runs before
+    /// the report is read, as at frame 1.)
+    #[test]
+    fn a_closed_stage_asks_for_no_preparation() {
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Build));
+        p.on(2, 100);
+        assert_eq!(p.stage.closed, Closed::ByRule, "premise");
+        p.flags.clear_asked();
+        let asks = p.asks();
+        for (n, millis) in (3..13).zip((200..).step_by(100)) {
+            p.on(n, millis);
+            p.flags.clear_asked();
+        }
+        assert_eq!(p.asks(), asks);
+    }
+
+    /// Counted `Retry` failures of the multiclass model are counted in its
+    /// count: below the limit the stage stays on that model (the matte
+    /// thread keeps its segmenter); at the limit the choice falls back.
+    #[test]
+    fn multiclass_retry_failures_are_counted_and_fall_back_at_the_limit() {
+        let mut p = Protocol::multiclass_built();
+        for (round, n, millis) in [(1, 3, 200), (2, 4, 300), (3, 5, 400)] {
+            p.take();
+            p.finish(Outcome::Failed(FailureKind::Retry));
+            p.on(n, millis);
+            if round < 3 {
+                assert_eq!(p.counts(), [0, round], "{round}");
+                assert_eq!(p.choice.kind(), SegmenterKind::Multiclass, "{round}");
+                assert_eq!(p.stage.on, SegmenterKind::Multiclass, "{round}");
+            }
+        }
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+        assert_eq!(p.stage.on, SegmenterKind::Landscape);
     }
 
     /// After the fall-back the landscape model's failures close the stage

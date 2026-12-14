@@ -859,9 +859,10 @@ fn background_follows_cover_policy_when_multiclass_model_returns_nothing() {
 }
 
 /// The mandatory "model errors or times out" case for the multiclass kind,
-/// after a real switch: never a neutral frame, never a bare face. A
-/// multiclass run that fails `Fatal` falls back, the landscape model's own
-/// three `Retry` failures then close the stage, and every frame after is
+/// after a real switch: never a neutral frame, never a bare face. The
+/// multiclass model's runs fail `Retry` and, counted, fall back at the
+/// third; the landscape model's own three `Retry` failures then close the
+/// stage, and every frame after is
 /// drawn as having no matte. A multiclass run that does not answer reads
 /// not answering after the hold bound; the frames meanwhile are drawn.
 #[test]
@@ -875,7 +876,7 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() 
                     SegmentStep::Probabilities(1.0)
                 }
             }),
-            multiclass_segment: Some(script(|_| SegmentStep::Fail(SEGMENT_FATAL))),
+            multiclass_segment: Some(script(|_| SegmentStep::Fail(SEGMENT_RETRY))),
             ..setup(background).preparation(script(|_| PrepareStep::Ready))
         }
         .start();
@@ -1375,7 +1376,11 @@ fn the_first_matte_comes_as_without_a_multiclass_model_and_one_preparation_is_as
             step_after_run(&mut with, n),
             step_after_run(&mut without, n),
         );
-        assert_eq!(a.bytes, b.bytes, "{n}");
+        // Frame 2 is composed with or without frame 2's own matte, as its
+        // run races the composition in either harness.
+        if n != 2 {
+            assert_eq!(a.bytes, b.bytes, "{n}");
+        }
     }
     with.preparation.wait_held(1);
     assert_eq!(with.preparation.builds(), 1, "one preparation asked");
@@ -1468,4 +1473,339 @@ fn every_multiclass_build_comes_from_the_worker() {
         .off_worker
         .load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(off, 0, "a multiclass build off the worker's thread");
+}
+
+/// Switches the effect off (`false`) or on to the blur (`true`).
+fn effect(harness: &Harness, on: bool) {
+    let background = if on {
+        BackgroundEffect::Blur
+    } else {
+        BackgroundEffect::None
+    };
+    harness.pipeline().set_settings(setup(background).settings);
+}
+
+/// [`setup`] with the blur and a preparation scripted by `steps`.
+fn preparing(steps: fn(u32) -> PrepareStep) -> Setup {
+    setup(BackgroundEffect::Blur).preparation(script(steps))
+}
+
+/// The run's choice at the multiclass model and the source's mark, as two
+/// loops of one source share them.
+fn one_source() -> (
+    std::sync::Arc<garim_app::pipeline::SegmenterChoice>,
+    std::sync::Arc<garim_app::pipeline::Preparing>,
+) {
+    (
+        std::sync::Arc::new(garim_app::pipeline::SegmenterChoice::new(
+            SegmenterKind::Multiclass,
+        )),
+        std::sync::Arc::new(garim_app::pipeline::Preparing::new()),
+    )
+}
+
+/// A loop of the source `(choice, mark)` with its preparation scripted.
+fn of_the_source(
+    (choice, mark): &(
+        std::sync::Arc<garim_app::pipeline::SegmenterChoice>,
+        std::sync::Arc<garim_app::pipeline::Preparing>,
+    ),
+    steps: fn(u32) -> PrepareStep,
+) -> Harness {
+    let mut harness = Setup {
+        shared_choice: Some(std::sync::Arc::clone(choice)),
+        preparing: Some(std::sync::Arc::clone(mark)),
+        ..preparing(steps)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    harness
+}
+
+/// A preparation that returns mid-stream: from the first frame to three
+/// after the switch none is neutral and none shows a pixel of face A.
+#[test]
+fn a_face_stays_covered_through_the_switch() {
+    for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
+        let mut harness = Setup {
+            segment: script(|_| SegmentStep::Pattern),
+            ..setup(background).preparation(script(|_| PrepareStep::Hold))
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        let mut at = None;
+        for n in 1..40 {
+            let sent = step(&mut harness, n);
+            assert!(!is_neutral(&sent), "{background:?} {n}");
+            assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{background:?} {n}");
+            if n == 1 {
+                harness.preparation.wait_held(1);
+            } else if n == 5 {
+                harness.preparation.release();
+            }
+            if at.is_none() && switched(&harness.status_now()) {
+                at = Some(n);
+            }
+            if at.is_some_and(|at| n >= at + 3) {
+                break;
+            }
+        }
+        assert!(at.is_some(), "{background:?}: never switched");
+    }
+}
+
+/// The effect switched off and on while a preparation is held, the
+/// preparation returning before the on or after it: either way the stream
+/// ends on the multiclass model, with at most two preparations.
+#[test]
+fn a_quick_off_and_on_during_a_preparation_ends_on_multiclass() {
+    for release_before_on in [false, true] {
+        let mut harness = preparing(|k| {
+            if k == 0 {
+                PrepareStep::Hold
+            } else {
+                PrepareStep::Ready
+            }
+        })
+        .start();
+        assert!(is_neutral(&harness.next()));
+        step(&mut harness, 1);
+        harness.preparation.wait_held(1);
+        step(&mut harness, 2);
+        effect(&harness, false);
+        step(&mut harness, 3);
+        if release_before_on {
+            harness.preparation.release();
+        }
+        effect(&harness, true);
+        if !release_before_on {
+            harness.preparation.release();
+        }
+        until_status(&mut harness, 4, switched);
+        assert!(harness.preparation.builds() <= 2, "{release_before_on}");
+        assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass);
+    }
+}
+
+/// A preparation that returns while the effect is off is dropped; the
+/// next switch-on asks again and the stream switches on the second.
+#[test]
+fn off_then_the_preparation_ends_then_on_prepares_again() {
+    let mut harness = preparing(|k| {
+        if k == 0 {
+            PrepareStep::Hold
+        } else {
+            PrepareStep::Ready
+        }
+    })
+    .start();
+    assert!(is_neutral(&harness.next()));
+    step(&mut harness, 1);
+    harness.preparation.wait_held(1);
+    step(&mut harness, 2);
+    effect(&harness, false);
+    step(&mut harness, 3);
+    // The off edge's drop of the landscape segmenter; then the prepared
+    // one returned and, refused, dropped.
+    harness.segmenter.wait_alive(0);
+    harness.preparation.release();
+    harness.preparation.wait_calls(1);
+    harness.segmenter.wait_alive(0);
+    effect(&harness, true);
+    until_status(&mut harness, 4, switched);
+    assert_eq!(harness.preparation.builds(), 2);
+}
+
+/// After a switch, an off and on: the landscape model serves again, a
+/// second preparation is asked, and the stream switches again.
+#[test]
+fn off_and_on_after_a_switch_switches_again() {
+    let mut harness = preparing(|_| PrepareStep::Ready).start();
+    assert!(is_neutral(&harness.next()));
+    let n = until_status(&mut harness, 1, switched);
+    effect(&harness, false);
+    step(&mut harness, n);
+    harness.segmenter.wait_alive(0);
+    effect(&harness, true);
+    let before = harness.status_now().timing.matte_frames[1];
+    until_status(&mut harness, n + 1, |status| {
+        status.timing.matte_frames[1] > before
+    });
+    assert_eq!(harness.preparation.builds(), 2);
+}
+
+/// Two loops of one source share its choice and its mark: a second loop
+/// started after the first switched and stopped switches as well, with a
+/// preparation of its own. (That the first loop's slot is closed when its
+/// matte thread ends is `matte.rs`'s
+/// `the_thread_ending_closes_the_slot_also_by_a_panic`.)
+#[test]
+fn a_new_loop_of_the_same_source_switches_again_and_the_old_slot_is_closed() {
+    let source = one_source();
+    let mut first = of_the_source(&source, |_| PrepareStep::Ready);
+    until_status(&mut first, 1, switched);
+    first.finish();
+    let mut second = of_the_source(&source, |_| PrepareStep::Ready);
+    until_status(&mut second, 1, switched);
+    assert_eq!(first.preparation.builds(), 1);
+    assert_eq!(second.preparation.builds(), 1);
+}
+
+/// A loop stopped while its preparation is held keeps the source's mark
+/// until it returns: a new loop of the source prepares nothing meanwhile,
+/// the landscape model serving and nothing read as not answering; once
+/// the old preparation returns (refused by its closed slot), the new loop
+/// prepares and switches.
+#[test]
+fn an_old_loop_released_late_does_not_disturb_the_new_one() {
+    let source = one_source();
+    let mut first = of_the_source(&source, |_| PrepareStep::Hold);
+    step(&mut first, 1);
+    first.preparation.wait_held(1);
+    first.finish();
+    let mut second = of_the_source(&source, |_| PrepareStep::Ready);
+    for n in 1..=10 {
+        assert!(!is_neutral(&step(&mut second, n)), "{n}");
+        let status = second.status_now();
+        assert_ne!(status.background, BackgroundState::NotAnswering, "{n}");
+        assert!(!switched(&status), "{n}");
+    }
+    assert_eq!(second.preparation.builds(), 0, "the mark is the old loop's");
+    first.preparation.release();
+    first.preparation.wait_calls(1);
+    until_status(&mut second, 11, switched);
+    assert_eq!(second.preparation.builds(), 1);
+}
+
+/// A loop stopped right after its first frame was delivered (the ask
+/// racing the stop), or once that frame was sent (the ask made): the next
+/// loop of the source switches.
+#[test]
+fn a_stop_racing_an_ask_leaves_the_next_loop_able_to_switch() {
+    for after_the_send in [false, true] {
+        let source = one_source();
+        let mut first = of_the_source(&source, |_| PrepareStep::Ready);
+        first.deliver(1, 100);
+        if after_the_send {
+            first.next_composed();
+        }
+        first.finish();
+        let mut second = of_the_source(&source, |_| PrepareStep::Ready);
+        until_status(&mut second, 1, switched);
+        assert_eq!(
+            source.0.kind(),
+            SegmenterKind::Multiclass,
+            "{after_the_send}"
+        );
+    }
+}
+
+/// A preparation that never returns: the landscape model serves, nothing
+/// reads not answering, and a later loop of the source prepares nothing
+/// while the mark is held.
+#[test]
+fn a_preparation_that_never_returns_keeps_landscape_and_later_loops_do_not_ask() {
+    let source = one_source();
+    let mut first = of_the_source(&source, |_| PrepareStep::Hold);
+    for n in 1..=30 {
+        assert!(!is_neutral(&step(&mut first, n)), "{n}");
+        let state = first.status_now().background;
+        assert_ne!(state, BackgroundState::NotAnswering, "{n}");
+        if n == 1 {
+            first.preparation.wait_held(1);
+        }
+    }
+    let status = first.status_now();
+    assert_eq!(status.background, BackgroundState::Running);
+    assert!(!switched(&status));
+    first.finish();
+    let mut later = of_the_source(&source, |_| PrepareStep::Ready);
+    for n in 1..=10 {
+        step(&mut later, n);
+    }
+    assert_eq!(later.preparation.builds(), 0);
+    first.preparation.release();
+}
+
+/// A stop while the preparation is held returns without waiting for it
+/// (a wait would never end: the hold is released only after the stop).
+#[test]
+fn a_stop_during_a_held_preparation_does_not_wait_for_it() {
+    let mut harness = preparing(|_| PrepareStep::Hold).start();
+    assert!(is_neutral(&harness.next()));
+    step(&mut harness, 1);
+    harness.preparation.wait_held(1);
+    harness.finish();
+    harness.preparation.release();
+}
+
+/// The third mandatory case for the multiclass kind: a face model error
+/// sends the neutral frame at once, once while a preparation is held (and
+/// the preparation goes on: not asked again, and the stream switches
+/// after it), and once after the switch.
+#[test]
+fn a_face_model_error_with_the_multiclass_model_sends_the_neutral_frame() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 4 || n == 40 {
+                Step::Fail(DETECT_RETRY)
+            } else {
+                one(face_a())
+            }
+        }),
+        ..preparing(|_| PrepareStep::Hold)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..=3 {
+        assert!(!is_neutral(&step(&mut harness, n)), "{n}");
+        if n == 1 {
+            harness.preparation.wait_held(1);
+        }
+    }
+    assert!(is_neutral(&step(&mut harness, 4)), "during the preparation");
+    harness.preparation.release();
+    let n = until_status(&mut harness, 5, switched);
+    assert!(n < 40, "switched too late for the second error");
+    for n in n..40 {
+        assert!(!is_neutral(&step(&mut harness, n)), "{n}");
+    }
+    assert!(is_neutral(&step(&mut harness, 40)), "after the switch");
+    assert_eq!(harness.preparation.builds(), 1);
+}
+
+/// The mandatory "model returns nothing" case while the multiclass model
+/// is being prepared: the landscape model's all-zero matte is a matte; the
+/// picture everywhere outside the cover, the cover over face A, no bare
+/// pixel, no switch.
+#[test]
+fn the_model_returns_nothing_during_a_preparation_follows_the_cover_policy() {
+    let mut harness = Setup {
+        segment: script(|_| SegmentStep::Probabilities(0.0)),
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        ..setup(BackgroundEffect::Picture).preparation(script(|_| PrepareStep::Hold))
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    let first = step_after_run(&mut harness, 1);
+    assert!(picture_alone(&first, PICTURE_PIXEL), "the build frame");
+    harness.preparation.wait_held(1);
+    for n in 2..=8 {
+        if n >= 3 {
+            harness.segmenter.wait_frame(n - 1);
+        }
+        let sent = step_after_run(&mut harness, n);
+        assert!(!is_neutral(&sent), "{n}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{n}");
+        let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
+        // Frame 2 is composed before frame 2's own run stored its matte.
+        if n >= 3 {
+            assert!(face_covered(&sent), "{n}");
+            assert!(filled(&sent, rect(0, 0, 24), PICTURE), "{n}");
+            assert!(status.matte_available, "{n}");
+        }
+        assert!(!switched(&status), "{n}");
+    }
+    assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass);
+    harness.preparation.release();
 }

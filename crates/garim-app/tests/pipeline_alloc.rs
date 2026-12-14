@@ -603,3 +603,89 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
     }
     assert_no_allocation_between_readings(&harness);
 }
+
+/// The switch itself allocates nothing on the matte thread: the slot's
+/// first take (its mutex was locked once when it was made), the drop of
+/// the landscape segmenter and the smoothing's reset. The preparation is
+/// held until the landscape model has run past the warm-up, and the window
+/// runs from frame `WARM` through the switch to two frames after the first
+/// one composed with a multiclass matte. (Here and not in the library's
+/// tests: those have no counting allocator, and the library denies
+/// `unsafe`.)
+#[test]
+fn the_slot_allocates_nothing_at_its_first_take() {
+    let mut harness = with_background(BackgroundEffect::Blur)
+        .preparation(script(|_| PrepareStep::Hold))
+        .start();
+    harness.next();
+    let run = |harness: &mut Harness, n: u32| {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        harness.wait_status(|status| status.sent == u64::from(n) + 1)
+    };
+    let mut n = 1;
+    loop {
+        let status = run(&mut harness, n);
+        if n == 1 {
+            harness.preparation.wait_held(1);
+        } else if n == WARM + 1 {
+            harness.preparation.release();
+        }
+        if status.timing.matte_frames[1] > 0 {
+            break;
+        }
+        n += 1;
+        assert!(n < 40, "never switched");
+    }
+    for n in n + 1..=n + 2 {
+        run(&mut harness, n);
+    }
+    let matte = harness.segmenter.reading(n + 2) - harness.segmenter.reading(WARM);
+    assert_eq!(
+        matte, 0,
+        "allocations on the matte thread through the switch"
+    );
+}
+
+/// After a switch to the multiclass model (a scripted preparation, ready at
+/// once), nothing is allocated per frame on the inference, output or matte
+/// thread. The window starts at the frame after the first one composed
+/// with a multiclass matte, so the switch frame (its take, the smoothing's
+/// reset) is outside it; each frame waits for its own run.
+#[test]
+fn a_switch_allocates_nothing_in_the_steady_state_after_it() {
+    let mut harness = with_background(BackgroundEffect::Blur)
+        .preparation(script(|_| PrepareStep::Ready))
+        .start();
+    harness.next();
+    let run = |harness: &mut Harness, n: u32| {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        harness.wait_status(|status| status.sent == u64::from(n) + 1)
+    };
+    let mut n = 1;
+    while run(&mut harness, n).timing.matte_frames[1] == 0 {
+        n += 1;
+        assert!(n < 30, "never switched");
+    }
+    let (from, last) = (n + 1, n + 12);
+    for n in from..=last {
+        run(&mut harness, n);
+    }
+    let between = |probe: &Probe| probe.reading(last) - probe.reading(from);
+    assert_eq!(
+        (
+            between(&harness.detector),
+            between(&harness.cover),
+            between(&harness.segmenter)
+        ),
+        (0, 0, 0),
+        "allocations (inference, output, matte) from frame {from}"
+    );
+}

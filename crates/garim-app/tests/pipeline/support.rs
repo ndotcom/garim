@@ -829,6 +829,12 @@ impl Probe {
         self.lock().calls
     }
 
+    /// Waits until `calls` calls were counted (on the preparation's
+    /// probe: preparations that returned a segmenter).
+    pub fn wait_calls(&self, calls: u64) {
+        self.wait(|state| state.calls >= calls);
+    }
+
     pub fn builds(&self) -> u64 {
         self.lock().builds
     }
@@ -2557,6 +2563,8 @@ pub fn preparation_factory(
         }
         // Counted alive where its drop counts it down: the runs' probe.
         runs.change(|state| state.alive += 1);
+        // A preparation that returned a segmenter (`Probe::wait_calls`).
+        probe.change(|state| state.calls += 1);
         Ok(ScriptedSegmenter {
             script: Arc::clone(&script),
             probe: Arc::clone(&runs),
@@ -2969,7 +2977,10 @@ impl Harness {
 }
 
 impl Drop for Harness {
+    /// Finishes, then releases a held preparation: `finish` leaves it held,
+    /// so a test can stop a loop while its worker is still preparing.
     fn drop(&mut self) {
         self.finish();
+        self.preparation.release_all();
     }
 }
