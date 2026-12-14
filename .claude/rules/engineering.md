@@ -147,7 +147,16 @@ crate mirrors from another has been missed by narrow tests (#608).
   merge (main merged in):** the whole workspace's tests, with the
   output saved and read for failures, leaks and slow tests. This is the
   one local whole run; it is not repeated by the worker before it or by
-  a reviewer after it. A reviewer agent reads; it does not build.
+  a reviewer after it. A reviewer agent reads; it does not build
+  (`workflow.md`). With it goes what a lane needs once per pull request
+  for code the Mac does not otherwise compile (the Windows-target lint).
+  When main moves again before the merge, the run is repeated only if
+  the new commits touch a crate the change touches or depends on.
+  Where a lane's code builds only on its system, that lane's whole run
+  is in its guest's standing tree; a change that touches nothing cargo
+  builds has its lane's own checks instead (script tests, shellcheck,
+  the filter's build and tests); and what cannot be run locally at all
+  is first run by CI, which the pull request says.
 - **CI is the gate**, on every system; a pull request merges on a real
   `ci-ok` at its exact head.
 - **One build tree per lane, kept.** A worker builds in its lane's
@@ -164,7 +173,9 @@ crate mirrors from another has been missed by narrow tests (#608).
   edits, or several small fixes of one lane with no bearing on the
   cover policy, are put into one branch and verified once. A change
   that could let a face through uncovered, a new dependency, a driver
-  or IPC change is never batched with others: when a batch fails, its
+  or IPC change (every change under a platform driver's sources, and an
+  installer change that alters what is installed or registered) is
+  never batched with others: when a batch fails, its
   cause must be found by splitting it.
 - Incremental compilation locally: off today; a lane may measure it on
   in its standing tree and report the times and the disk it costs
