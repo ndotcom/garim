@@ -431,3 +431,201 @@ fn a_4097_wide_jpeg_header_is_too_wide_not_a_broken_file() {
     let sof = wide.windows(2).position(|it| it == [0xFF, 0xC0]).unwrap();
     assert_eq!(read_bytes(&wide[..sof + 19]), Err(Refused::NotAPicture));
 }
+
+/// A unique directory, removed with everything in it when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "garim-own-cover-test-{}-{unique}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn copy(&self) -> std::path::PathBuf {
+        self.0.join("own-cover.png")
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        set_mode(&self.0, 0o755);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+/// A square of `side` whose pixels vary, some of them transparent.
+fn varied(side: u32) -> Square {
+    let rgba = (0..side * side * 4).map(|i| (i * 7 % 251) as u8).collect();
+    Square { side, rgba }
+}
+
+#[test]
+fn the_copy_round_trips_byte_for_byte() {
+    let scratch = Scratch::new("round-trip");
+    for side in [1, 2, 37, 512] {
+        let square = varied(side);
+        save(&scratch.0, &square).unwrap();
+        assert_eq!(load(&scratch.0), Some(square), "{side}");
+    }
+}
+
+#[test]
+fn save_makes_a_missing_directory() {
+    let scratch = Scratch::new("missing-dir");
+    let dir = scratch.0.join("garim");
+    save(&dir, &varied(3)).unwrap();
+    assert_eq!(load(&dir), Some(varied(3)));
+}
+
+#[test]
+fn a_missing_copy_is_none_without_a_warning() {
+    let scratch = Scratch::new("missing");
+    let (loaded, warnings) = warnings_during(|| load(&scratch.0));
+    assert_eq!(loaded, None);
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// `load` of a copy holding `bytes`: `None` with exactly one warning, which
+/// names no path.
+fn refused_copy(bytes: &[u8]) {
+    let scratch = Scratch::new("refused");
+    std::fs::write(scratch.copy(), bytes).unwrap();
+    let (loaded, warnings) = warnings_during(|| load(&scratch.0));
+    assert_eq!(loaded, None);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(!warnings[0].contains("own-cover"), "{warnings:?}");
+}
+
+#[test]
+fn a_tampered_copy_4096_by_1_is_refused() {
+    refused_copy(&png_of(
+        4096,
+        1,
+        ColorType::Rgba,
+        BitDepth::Eight,
+        &[9; 4096 * 4],
+    ));
+    refused_copy(&png_of(2, 1, ColorType::Rgba, BitDepth::Eight, &[9; 8]));
+}
+
+#[test]
+fn a_copy_that_is_not_rgba8_is_refused() {
+    refused_copy(&png_of(2, 2, ColorType::Rgb, BitDepth::Eight, &[9; 12]));
+    refused_copy(&png_of(2, 2, ColorType::Rgba, BitDepth::Sixteen, &[9; 32]));
+    refused_copy(&png_of(
+        2,
+        2,
+        ColorType::GrayscaleAlpha,
+        BitDepth::Eight,
+        &[9; 8],
+    ));
+    refused_copy(&interlaced_png(|_, _| [1, 2, 3, 255]));
+    refused_copy(b"not a png");
+    refused_copy(&fixture("baseline.jpg"));
+}
+
+#[test]
+fn a_copy_larger_than_512_is_refused() {
+    refused_copy(&rgba_png(513, &[9; 513 * 513 * 4]));
+}
+
+#[test]
+fn save_leaves_no_sibling_file() {
+    let scratch = Scratch::new("no-sibling");
+    save(&scratch.0, &varied(4)).unwrap();
+    assert_eq!(scratch.names(), ["own-cover.png"]);
+    save(&scratch.0, &varied(5)).unwrap();
+    assert_eq!(scratch.names(), ["own-cover.png"]);
+}
+
+/// A save that cannot complete leaves what was there and no sibling: when
+/// the rename fails (the copy's name is a directory that is not empty),
+/// and in a directory that cannot be written (the sibling cannot be made).
+#[test]
+fn a_failed_rename_leaves_the_old_copy() {
+    let scratch = Scratch::new("failed-rename");
+    std::fs::create_dir(scratch.copy()).unwrap();
+    std::fs::write(scratch.copy().join("kept"), "x").unwrap();
+    assert!(save(&scratch.0, &varied(2)).is_err());
+    assert_eq!(scratch.names(), ["own-cover.png"]);
+    assert!(scratch.copy().join("kept").exists());
+    #[cfg(unix)]
+    {
+        let scratch = Scratch::new("unwritable");
+        save(&scratch.0, &varied(2)).unwrap();
+        let before = std::fs::read(scratch.copy()).unwrap();
+        set_mode(&scratch.0, 0o555);
+        let result = save(&scratch.0, &varied(3));
+        set_mode(&scratch.0, 0o755);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(scratch.copy()).unwrap(), before);
+        assert_eq!(scratch.names(), ["own-cover.png"]);
+    }
+}
+
+#[test]
+fn a_left_over_sibling_is_removed_at_the_next_save_and_at_load() {
+    let own = format!("own-cover.png.{}.tmp", std::process::id());
+    let left = [
+        "own-cover.png.1.tmp",
+        "own-cover.png.987654.tmp",
+        own.as_str(),
+    ];
+    let unrelated = [
+        "own-cover.png.x1.tmp",
+        "other.png.1.tmp",
+        "own-cover.png..tmp",
+    ];
+    let scratch = Scratch::new("left-over");
+    for name in left.iter().chain(&unrelated) {
+        std::fs::write(scratch.0.join(name), "a copy of a picture").unwrap();
+    }
+    save(&scratch.0, &varied(2)).unwrap();
+    let mut expected: Vec<&str> = unrelated.to_vec();
+    expected.push("own-cover.png");
+    expected.sort_unstable();
+    assert_eq!(scratch.names(), expected);
+    for name in &left[..2] {
+        std::fs::write(scratch.0.join(name), "a copy of a picture").unwrap();
+    }
+    assert_eq!(load(&scratch.0), Some(varied(2)));
+    assert_eq!(scratch.names(), expected);
+    // With no copy at all, too.
+    std::fs::remove_file(scratch.copy()).unwrap();
+    std::fs::write(scratch.0.join(left[0]), "x").unwrap();
+    assert_eq!(load(&scratch.0), None);
+    assert!(!scratch.0.join(left[0]).exists());
+}
+
+#[test]
+fn remove_of_a_missing_file_is_ok() {
+    let scratch = Scratch::new("remove");
+    assert!(remove(&scratch.0).is_ok());
+    save(&scratch.0, &varied(2)).unwrap();
+    assert!(remove(&scratch.0).is_ok());
+    assert_eq!(scratch.names(), Vec::<String>::new());
+    assert_eq!(load(&scratch.0), None);
+}

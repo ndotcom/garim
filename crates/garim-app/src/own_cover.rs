@@ -14,7 +14,9 @@
 //! This file names nothing of its crate outside its tests: the fuzz target
 //! `fuzz/fuzz_targets/own_cover.rs` compiles it by path.
 
-use std::io::{Cursor, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
+use std::path::Path;
 
 use garim_render::Artwork;
 use png::{BitDepth, ColorType, Transformations};
@@ -34,6 +36,9 @@ pub const MAX_SIDE: u32 = 4096;
 /// told from a broken file (the decoder answers its limit with the same
 /// error as a broken header).
 const JPEG_LARGEST: usize = 65535;
+
+/// The stored copy's file name in the configuration directory.
+const STORED: &str = "own-cover.png";
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: &[u8] = b"\xFF\xD8\xFF";
@@ -188,6 +193,130 @@ fn jpeg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Refused> {
         .flat_map(|&[r, g, b]| [r, g, b, 0xFF])
         .collect();
     Ok((width, height, rgba))
+}
+
+/// Writes `square` as the stored copy `own-cover.png` in `dir` (made if
+/// missing): encoded as an 8-bit RGBA PNG, written to the sibling
+/// `own-cover.png.<pid>.tmp`, synced, and renamed over the copy, so a
+/// reader never sees half a file. On failure the sibling is removed and
+/// the old copy, if any, is left as it was. Siblings that killed processes
+/// left (each a copy of the user's picture) are removed first.
+pub fn save(dir: &Path, square: &Square) -> io::Result<()> {
+    let png = encoded(square)?;
+    fs::create_dir_all(dir)?;
+    remove_left_overs(dir);
+    let temp = dir.join(format!("{STORED}.{}.tmp", std::process::id()));
+    // Only this process writes this name; a file there is from a crashed
+    // run with the same process id.
+    let _ = fs::remove_file(&temp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let written = file
+        .write_all(&png)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temp, dir.join(STORED)));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
+/// `square` as PNG bytes.
+fn encoded(square: &Square) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, square.side, square.side);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(io::Error::other)?;
+    writer
+        .write_image_data(&square.rgba)
+        .map_err(io::Error::other)?;
+    writer.finish().map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+/// The stored copy in `dir`, accepted only as `save` writes it: an 8-bit
+/// RGBA PNG, square, 1 to 512 a side, not interlaced, read through the
+/// same bound as a picture file and decoded with no transformation; the
+/// pixels as they are. A missing copy is `None` with no log line (the
+/// ordinary state of a user who never chose a picture); any other failure
+/// is `None` after one warning naming its kind only. Also removes the
+/// siblings other processes left.
+pub fn load(dir: &Path) -> Option<Square> {
+    remove_left_overs(dir);
+    let file = match fs::File::open(dir.join(STORED)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return refused_copy(Refused::Unreadable),
+    };
+    match bounded(file).and_then(|bytes| stored_square(&bytes)) {
+        Ok(square) => Some(square),
+        Err(kind) => refused_copy(kind),
+    }
+}
+
+fn refused_copy(kind: Refused) -> Option<Square> {
+    tracing::warn!(?kind, "the stored own cover was not taken");
+    None
+}
+
+fn stored_square(bytes: &[u8]) -> Result<Square, Refused> {
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits::default());
+    let info = decoder
+        .read_header_info()
+        .map_err(|_| Refused::NotAPicture)?;
+    let side = info.width;
+    let as_saved = info.color_type == ColorType::Rgba
+        && info.bit_depth == BitDepth::Eight
+        && info.height == side
+        && !info.interlaced;
+    if !as_saved {
+        return Err(Refused::NotAPicture);
+    }
+    if !(1..=garim_render::OWN_SIDE).contains(&side) {
+        return Err(Refused::TooWide);
+    }
+    decoder.set_transformations(Transformations::IDENTITY);
+    let (_, _, rgba) = first_frame(decoder)?;
+    let expected = usize::try_from(side).map_or(0, |side| side * side * 4);
+    if rgba.len() != expected {
+        return Err(Refused::NotAPicture);
+    }
+    Ok(Square { side, rgba })
+}
+
+/// Removes the stored copy in `dir`; a missing copy is `Ok`.
+pub fn remove(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(STORED)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Removes `own-cover.png.<digits>.tmp` in `dir` other than this
+/// process's own, best effort: each is a copy of the user's picture that
+/// a killed process left.
+fn remove_left_overs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{STORED}.");
+    let own = std::process::id().to_string();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|it| it.strip_prefix(&prefix))
+            .and_then(|it| it.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if pid != own && !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
