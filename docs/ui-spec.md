@@ -1061,6 +1061,20 @@ outside the window.
 | open list | Escape | closes without choosing; the window does not go back a screen |
 | open list | Tab | closes without choosing and moves the focus on |
 
+On the closed field Home, End, Left and Right do nothing, and no arrow
+moves the focus to a neighbouring control; in the open list Left and Right
+do nothing. Enter and Space act on their first press only: a held key does
+not open and close the list again. After Escape has closed the list the
+focus stays on the field; the next Escape drops the focus and the one
+after goes back a screen, as for any focused control.
+
+With the pointer: a click on the field opens or closes the list and gives
+the field the keyboard focus (its ring shows only for keyboard use); a
+click on an entry chooses it and closes; a click outside closes without
+choosing; the wheel over the list scrolls the list, not the page. A list
+longer than six rows scrolls, with the highlight kept in view. A disabled
+select (a dialog is open) is no Tab stop and is described as disabled.
+
 Sources disagree on arrows on the closed field and on Tab (the WAI-ARIA
 select-only combobox example, WinUI, Win32); Garim opens on arrows and
 cancels on Tab, because a choice here has a visible effect and is made by
@@ -1079,8 +1093,10 @@ field cut by the edge of Settings' list brings it into view and opens it.
   decision. Each language is listed in its own name, as W3C advises.
 - For a screen reader the field is a combo box labelled by the title, with
   its value and expanded state, over a list box of options. The title
-  carries the language `en` in every window language but English, and each
-  entry its own. Limit: the accessibility adapter passes a node's language
+  carries the language `en` in every window language but English; an entry
+  carries its own language only where that differs from the window's (the
+  system entry never); the combo box carries the chosen entry's language
+  when that entry has one. Limit: the accessibility adapter passes a node's language
   to Windows' UI Automation but not to VoiceOver on macOS, so WCAG 3.1.2
   is not claimed for macOS.
 
