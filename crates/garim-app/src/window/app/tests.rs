@@ -7912,11 +7912,14 @@ fn no_screen_emits_an_open_url() {
     }
 }
 
-/// A window short enough that 만든이's address rows start below its view.
+/// A window short enough that 만든이's address rows start below its view:
+/// shorter than the product allows, so the tests drawn at this height are
+/// mechanism tests of the scroll, not of a size a user can have.
 const MAKER_SHORT: f32 = 220.0;
 
-/// In a window too short for 만든이, the e-mail row starts below the view;
-/// Tab reaches each address row and it is wholly in view after it.
+/// A mechanism test in a window shorter than the product allows
+/// ([`MAKER_SHORT`]): the e-mail row starts below the view; Tab reaches
+/// each address row and it is wholly in view after it.
 #[test]
 fn tab_reaches_the_address_rows_and_brings_them_into_view() {
     let inside = |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= MAKER_SHORT;
@@ -19905,8 +19908,10 @@ fn open_version_by_click(clock: &mut Clocked, app: &mut App) -> f64 {
     clock.time
 }
 
-/// A double click on 버전's row, with Settings scrolled so that the row
-/// lies over where 지금 확인 stands on the screen it opens: the first click
+/// A mechanism test, in a window shorter than the product allows (so that
+/// the row can lie where 지금 확인 stands): a double click on 버전's row,
+/// with Settings scrolled so that the row lies over where 지금 확인 stands
+/// on the screen it opens: the first click
 /// opens 버전; the second, 350 ms after the first and two passes after the
 /// screen's first draw, falls on 지금 확인 and presses nothing.
 #[test]
@@ -19930,6 +19935,111 @@ fn a_double_click_on_an_info_row_opens_its_screen_and_presses_nothing_on_it() {
     clock.pass(&mut app, Vec::new());
     assert_eq!(script.asks(), 0, "the second click pressed 지금 확인");
     assert_eq!(app.screen, Screen::Version);
+}
+
+/// Scrolls Settings, in `clock`'s window, until its last line is in view
+/// and the list is at rest; the centre of the row named by the message
+/// `id` then.
+fn settings_at_its_end(clock: &mut Clocked, app: &mut App, id: &str) -> Pos2 {
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
+    let name = app.strings.label(id);
+    for _ in 0..40 {
+        let tree = clock.pass(app, Vec::new());
+        if in_view(bounds(showing(&tree, &last).expect("no last line"))) {
+            break;
+        }
+        clock.pass(app, wheel(-120.0));
+    }
+    let mut at = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+        if now == at {
+            break;
+        }
+        at = now;
+    }
+    assert!(in_view(at), "{name} out of view: {at:?}");
+    at.center()
+}
+
+/// A double click, at the window's real size, on the information row at
+/// `at` (Settings scrolled to its end): the first click opens `screen`, the
+/// second comes 350 ms after the first, two passes after the screen's
+/// first draw.
+fn double_click_at(clock: &mut Clocked, app: &mut App, at: Pos2, screen: Screen) {
+    clock.pass(app, vec![Event::PointerMoved(at)]);
+    clock.pass(app, vec![primary(at, true)]);
+    let start = clock.time;
+    clock.at(app, start + STEP, vec![primary(at, false)]);
+    assert_eq!(app.screen, screen, "the first click");
+    clock.at(app, start + 0.15, Vec::new());
+    clock.at(app, start + 0.25, Vec::new());
+    clock.at(app, start + 0.35, vec![primary(at, true)]);
+    clock.at(app, start + 0.4, vec![primary(at, false)]);
+    clock.pass(app, Vec::new());
+}
+
+/// At the window's normal size with Settings scrolled to its end, the
+/// second click of a double click on 만든이's row lands on an address row
+/// of the screen it opens, and asks for nothing.
+#[test]
+fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, _) = guarded_rig(&mut clock);
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::AUTHOR_ID);
+    app.set_screen(&clock.ctx, Screen::Maker);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let under = ADDRESS_ROWS.iter().find(|(id, _, _)| {
+        let name = app.strings.label(id);
+        node_of(&tree, Role::Link, &name).is_some_and(|(_, node)| bounds(node).contains(at))
+    });
+    assert!(under.is_some(), "premise: no address row lies at {at:?}");
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::AUTHOR_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Maker);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+}
+
+/// The same for 버전's row with a newer version shown, at the window's
+/// normal size with Settings scrolled to its end: there the row lies below
+/// the whole update block of the screen it opens (the releases link ends
+/// above it), so the second click lands on no control, and nothing is
+/// asked, neither an address nor a check. What lies there is asserted
+/// first; the guard's own work on 지금 확인 is pinned by the mechanism test
+/// in a shorter window.
+#[test]
+fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    script.set(newer());
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    app.set_screen(&clock.ctx, Screen::Version);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let releases = app.strings.label("about-update-releases");
+    let (_, link) = node_of(&tree, Role::Link, &releases).expect("no releases link");
+    let controls: Vec<(Role, Option<&str>)> = tree
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.role(), Role::Link | Role::Button))
+        .filter(|node| bounds(node).contains(at))
+        .map(|node| (node.role(), node.label()))
+        .collect();
+    assert!(controls.is_empty(), "premise: {at:?} on {controls:?}");
+    assert!(
+        bounds(link).bottom() <= at.y,
+        "premise: the link reaches {at:?}"
+    );
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Version);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+    assert_eq!(script.asks(), 0);
 }
 
 /// A press on 지금 확인 inside the interval, released after it, presses
@@ -19965,11 +20075,13 @@ fn a_click_after_the_interval_is_taken() {
     assert_eq!(script.triggers(), [Trigger::Press]);
 }
 
-/// A press made on 지금 확인 inside the interval and held while Escape goes
-/// back and Enter opens 버전 again from its row (no guard then): its
-/// release presses nothing.
+/// The toolkit's rule, pinned: a press made on 지금 확인 and held while
+/// Escape goes back and Enter opens 버전 again from its row (no guard
+/// then) is no click when it is released there: egui drops its click
+/// candidate once the pressed widget is gone from a pass. No check is
+/// asked.
 #[test]
-fn a_press_held_across_back_and_a_keyboard_reopen_presses_nothing() {
+fn a_press_held_across_a_screen_change_is_no_click() {
     let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
     let (mut app, script) = guarded_rig(&mut clock);
     let button = check_centre(&mut clock, &mut app);
@@ -19989,14 +20101,52 @@ fn a_press_held_across_back_and_a_keyboard_reopen_presses_nothing() {
     clock.pass(&mut app, key(Key::Enter));
     assert_eq!(app.screen, Screen::Version, "the keyboard's reopen");
     assert_eq!(app.guard_until, None, "a keyboard open sets no guard");
-    // The mark of the press outlives the screen changes and the guard's end.
-    assert!(app.guarded_press, "the press's mark was dropped");
     clock.pass(&mut app, Vec::new());
     clock.pass(&mut app, Vec::new());
     clock.pass(&mut app, vec![primary(button, false)]);
-    assert!(!app.guarded_press, "the release kept the mark");
     clock.pass(&mut app, Vec::new());
     assert_eq!(script.asks(), 0);
+}
+
+/// A press guarded on 버전, held through Escape to Settings and to the
+/// main screen and released there, leaves nothing behind: 버전 opened
+/// again from its row by the keyboard takes a later click on 지금 확인,
+/// which asks once.
+#[test]
+fn a_guarded_press_released_on_the_main_screen_drops_no_later_click() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings, "the first Escape");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Main, "the second Escape");
+    clock.pass(&mut app, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    app.set_screen(&clock.ctx, Screen::Settings);
+    clock.pass(&mut app, Vec::new());
+    let row = app.strings.label(info_view::VERSION_ID);
+    let mut reached = false;
+    for _ in 0..24 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(row.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {row}");
+    clock.pass(&mut app, key(Key::Enter));
+    assert_eq!(app.screen, Screen::Version, "the keyboard's open");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, vec![Event::PointerMoved(button)]);
+    clock.pass(&mut app, vec![primary(button, true)]);
+    clock.pass(&mut app, vec![primary(button, false)]);
+    assert_eq!(script.triggers(), [Trigger::Press]);
 }
 
 /// The bar's Back is not guarded: a click on it inside the interval goes
@@ -20113,8 +20263,9 @@ fn the_story_screen_reaches_its_last_line_by_keyboard_alone() {
     assert_eq!(app.screen, Screen::Story);
 }
 
-/// On Linux 만든이 is all text: in a window too short for it, its region
-/// is a Tab stop, and End shows its last line.
+/// A mechanism test in a window shorter than the product allows
+/// ([`MAKER_SHORT`]): on Linux 만든이 is all text; in a window too short for
+/// it, its region is a Tab stop, and End shows its last line.
 #[test]
 fn the_maker_screen_reaches_its_last_line_by_keyboard_alone_on_linux() {
     let height = MAKER_SHORT;
@@ -20133,6 +20284,8 @@ fn the_maker_screen_reaches_its_last_line_by_keyboard_alone_on_linux() {
 /// No region stop where the area holds a Tab stop (만든이 on macOS and
 /// Windows, 버전 with its button) or fits its view (버전 without a key,
 /// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).
+/// The cases with tab stops are drawn in [`MAKER_SHORT`], shorter than the
+/// product allows, where their text would otherwise make a region.
 #[test]
 fn a_screen_with_tab_stops_inside_or_that_fits_has_no_region_stop() {
     let short = MAKER_SHORT;
@@ -20200,18 +20353,165 @@ fn no_arrow_moves_the_focus_off_the_story_region() {
     }
 }
 
+/// The story in the pseudo locale with its region focused by Tab; the
+/// first paragraph's text, to watch the scroll by.
+fn story_region_focused() -> (egui::Context, App, String) {
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    tab_to_region(&ctx, &mut app, tokens::WINDOW_HEIGHT);
+    let first = app.strings.label("about-readme-1");
+    (ctx, app, first)
+}
+
+/// The first paragraph's top after one pass with `events` and one after.
+fn top_after(ctx: &egui::Context, app: &mut App, first: &str, events: Vec<Event>) -> f32 {
+    let height = tokens::WINDOW_HEIGHT;
+    pass_tall(ctx, app, height, events);
+    let tree = pass_tall(ctx, app, height, Vec::new());
+    bounds(showing(&tree, first).expect("no paragraph")).top()
+}
+
+/// Shift and a key pressed together, then released.
+fn shifted(key: Key) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        })
+        .collect()
+}
+
+/// With the region focused, Space scrolls a page down, Shift+Space a page
+/// back up, and Page Up after Page Down back to the top.
+#[test]
+fn space_shift_space_and_page_up_scroll_the_story_region() {
+    let (ctx, mut app, first) = story_region_focused();
+    let top = top_after(&ctx, &mut app, &first, Vec::new());
+    let down = top_after(&ctx, &mut app, &first, key(Key::Space));
+    assert!(down < top - 1.0, "Space: {top} to {down}");
+    let up = top_after(&ctx, &mut app, &first, shifted(Key::Space));
+    assert!((up - top).abs() < 0.5, "Shift+Space: {top} to {up}");
+    let paged = top_after(&ctx, &mut app, &first, key(Key::PageDown));
+    assert!(paged < top - 1.0, "Page Down: {top} to {paged}");
+    let back = top_after(&ctx, &mut app, &first, key(Key::PageUp));
+    assert!((back - top).abs() < 0.5, "Page Up: {top} to {back}");
+}
+
+/// Space on the focused region activates nothing: the screen stays, the
+/// focus stays on the region, and no address is asked for.
+#[test]
+fn space_on_the_focused_region_activates_nothing() {
+    let (ctx, mut app, first) = story_region_focused();
+    let asked = opener_on(&mut app);
+    top_after(&ctx, &mut app, &first, key(Key::Space));
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert_eq!(app.screen, Screen::Story);
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::ScrollView));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+}
+
+/// The mouse wheel scrolls the story while its region has the focus, and
+/// the focus stays.
+#[test]
+fn the_wheel_scrolls_while_the_region_has_the_focus() {
+    let (ctx, mut app, first) = story_region_focused();
+    let top = top_after(&ctx, &mut app, &first, Vec::new());
+    let over = pos2(
+        tokens::size::WINDOW_WIDTH / 2.0,
+        tokens::WINDOW_HEIGHT / 2.0,
+    );
+    pass_tall(
+        &ctx,
+        &mut app,
+        tokens::WINDOW_HEIGHT,
+        wheel_at(over, -120.0),
+    );
+    let mut moved = top;
+    for _ in 0..10 {
+        moved = top_after(&ctx, &mut app, &first, Vec::new());
+    }
+    assert!(moved < top - 1.0, "the wheel: {top} to {moved}");
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::ScrollView));
+}
+
+/// A click on the story's text takes no focus when the region has none,
+/// and does not drop the region's focus when it has it.
+#[test]
+fn a_click_on_the_storys_text_neither_takes_nor_drops_the_regions_focus() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    let first = app.strings.label("about-readme-1");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let at = bounds(showing(&tree, &first).expect("no paragraph")).center();
+    let click_at = |ctx: &egui::Context, app: &mut App| {
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![primary(at, true)],
+            vec![primary(at, false)],
+        ] {
+            pass_tall(ctx, app, height, events);
+        }
+        pass_tall(ctx, app, height, Vec::new())
+    };
+    let tree = click_at(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "the click took the focus");
+    tab_to_region(&ctx, &mut app, height);
+    let tree = click_at(&ctx, &mut app);
+    let role = tree.focus.as_ref().map(Node::role);
+    assert_eq!(role, Some(Role::ScrollView), "the click dropped the focus");
+}
+
+/// Back by Enter on the bar's Back from a screen opened by keyboard, and
+/// the refused Quit's dialog opening before Settings' first pass: the
+/// return is dropped, so nothing is focused once the dialog is gone.
+#[test]
+fn the_info_rows_return_is_dropped_under_a_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    for _ in 0..3 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    open_info(&run.ctx, &mut run.app, Screen::Version, Open::Keyboard);
+    let back = run.app.strings.label("window-back");
+    tab_until(&run.ctx, &mut run.app, &back);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Settings);
+    assert!(run.app.return_wish.is_some(), "premise: no return asked");
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(
+        run.app.return_wish.is_none(),
+        "the return outlived the dialog"
+    );
+    let row = settings_view::info_row(InfoRow::Version);
+    let focused = run.ctx.memory(|memory| memory.focused());
+    assert_ne!(
+        focused,
+        Some(row),
+        "the row took the focus under the dialog"
+    );
+    run.app.refusal = None;
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert_eq!(focus_of(&tree), None);
+}
+
 // 버전 read to its end by keyboard.
 
 /// A window short enough that 버전's update block does not fit under the
-/// bar.
+/// bar: shorter than the product allows (mechanism tests only).
 const VERSION_SHORT: f32 = 260.0;
 
-/// In the pseudo locale, at the window's one width and a height shorter
-/// than the block, with a newer release shown: Tab to 지금 확인 keeps it in
+/// A mechanism test, in a window shorter than the product allows: in the
+/// pseudo locale with a newer release shown, Tab to 지금 확인 keeps it in
 /// view (the block below it as far as the view holds), and Tab to the
-/// releases row, the last line, brings that into view.
+/// releases row brings that into view.
 #[test]
-fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
+fn in_a_window_too_short_for_the_block_the_button_stays_in_view_and_tab_reaches_the_releases_row() {
     let height = VERSION_SHORT;
     let (ctx, mut app, script) = version_updating(System::Macos, Locale::Pseudo, UpdateState::Idle);
     script.finish(newer());
@@ -20239,37 +20539,113 @@ fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
     assert!(shown_in(&tree, &releases, height), "the releases row");
 }
 
-/// The button focused by Tab and pressed by Enter in a short window: the
-/// result arrives below the view and is brought into view, once; the wheel
-/// can then move the view away and is not pulled back.
-#[test]
-fn the_result_arriving_under_the_view_is_brought_into_view_while_the_button_is_focused() {
-    let height = VERSION_SHORT;
-    let (ctx, mut app, script) = version_updating(System::Macos, Locale::Pseudo, UpdateState::Idle);
-    let name = check_name(&app);
+/// The notes 버전 can show, each with what lies under the button.
+const NOTES: [UpdateNote; 3] = [
+    UpdateNote::Pressed,
+    UpdateNote::Automatic,
+    UpdateNote::NotByItself,
+];
+
+/// 버전 at the window's minimum inner size (`chrome::viewport`'s minimum:
+/// the window's one width by its first height), drawn by `paint_sub` on
+/// `system` in the pseudo locale with the bare-face warning strip shown and
+/// a newer release shown under `note`, after Tab has given 지금 확인 the
+/// focus; the tree of the pass after, the strip's bottom, and the texts of
+/// the block's lines (the button's name first).
+fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<String>) {
+    let strings = Strings::for_system(Locale::Pseudo, system);
+    let (_, facts) = bare_facts().into_iter().next().expect("a row");
+    let warning = strings.text(
+        window_view(&facts)
+            .bare_output_warning()
+            .expect("a warning"),
+    );
+    let shown = ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note,
+    };
+    let start = english_start();
+    let user = UserSettings::default();
+    let mut paint = |ui: &mut Ui| {
+        paint_sub(
+            ui,
+            system,
+            (&strings, &start),
+            Screen::Version,
+            &facts,
+            (&user, None, true, Covering::On),
+            Some(&shown),
+        );
+    };
+    let ctx = themed();
+    let name = strings.label("about-update-check");
+    frame(&ctx, Vec::new(), &mut paint);
+    let mut reached = false;
     for _ in 0..8 {
-        let tree = pass_tall(&ctx, &mut app, height, key(Key::Tab));
+        let tree = frame(&ctx, key(Key::Tab), &mut paint);
         if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
             break;
         }
     }
-    pass_tall(&ctx, &mut app, height, key(Key::Enter));
-    assert_eq!(script.asks(), 1);
-    script.finish(newer());
-    script.wake();
-    pass_tall(&ctx, &mut app, height, Vec::new());
-    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
-    let line = result_text(&app, &newer()).expect("a line");
-    assert!(shown_in(&tree, &line, height), "the result is not in view");
-    assert_eq!(focus_of(&tree), Some(name.clone()), "the focus moved");
-    // The same result in later passes does not scroll again.
-    let at = bounds(showing(&tree, &line).expect("no line"));
-    let over = pos2(tokens::size::WINDOW_WIDTH / 2.0, height - 20.0);
-    pass_tall(&ctx, &mut app, height, wheel_at(over, 60.0));
-    for _ in 0..5 {
-        pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(reached, "{system:?} {note:?}: Tab never reached {name}");
+    frame(&ctx, Vec::new(), &mut paint);
+    let tree = frame(&ctx, Vec::new(), &mut paint);
+    let strip = bounds(showing(&tree, &warning).expect("no warning")).bottom();
+    let sentence = match note {
+        UpdateNote::Automatic => "about-update-sentence-automatic",
+        UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
+    };
+    let mut lines = vec![
+        name,
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label(sentence),
+        strings.update_newer(&newer_version(), "2026-12-31"),
+        info_view::RELEASES_SHOWN.to_owned(),
+    ];
+    if note == UpdateNote::NotByItself {
+        lines.push(strings.label("about-update-not-automatic"));
     }
-    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
-    let moved = bounds(showing(&tree, &line).expect("no line"));
-    assert!(moved.top() > at.top(), "the wheel was fought: {moved:?}");
+    (tree, strip, lines)
+}
+
+/// At the window's minimum size, in the pseudo locale, with the warning
+/// strip and a newer release shown, under every note: after Tab to 지금
+/// 확인 every line of the update block (the row, the sentence, the line
+/// "does not check by itself" where it is drawn, the result line, the
+/// releases row) lies wholly in view, under the strip.
+#[test]
+fn at_the_minimum_window_size_the_whole_update_block_is_in_view_with_the_button() {
+    for system in SYSTEMS {
+        for note in NOTES {
+            let (tree, strip, lines) = version_at_the_minimum(system, note);
+            for text in &lines {
+                let rect = bounds(showing(&tree, text).unwrap_or_else(|| panic!("no {text}")));
+                let case = format!("{system:?} {note:?} {text}: {rect:?}, strip {strip}");
+                assert!(rect.top() >= strip - 0.5, "{case}");
+                assert!(rect.bottom() <= tokens::WINDOW_HEIGHT + 0.5, "{case}");
+            }
+        }
+    }
+}
+
+/// 버전 is read to its last line by keyboard at every size the window can
+/// have: at the minimum, Tab to 지금 확인 shows the whole block down to the
+/// releases row, the screen's last line.
+#[test]
+fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
+    for system in SYSTEMS {
+        let (tree, _, _) = version_at_the_minimum(system, UpdateNote::NotByItself);
+        let last = bounds(showing(&tree, info_view::RELEASES_SHOWN).expect("no releases"));
+        assert!(
+            last.bottom() <= tokens::WINDOW_HEIGHT + 0.5,
+            "{system:?}: {last:?}"
+        );
+    }
 }

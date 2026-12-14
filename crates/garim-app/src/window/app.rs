@@ -1490,9 +1490,11 @@ struct App {
     /// screen change and on hiding.
     guard_until: Option<f64>,
     /// A primary press that began before [`App::guard_until`] is down: its
-    /// release acts on nothing. Kept across screen changes and hiding, so a
-    /// press held across Back and a keyboard reopen still presses nothing;
-    /// cleared by the primary release.
+    /// release acts on nothing. Cleared by the primary release, and with the
+    /// guard's end on any screen change and on hiding: egui itself never
+    /// turns a press held across a screen change into a click (it drops its
+    /// click candidate once the pressed widget is gone from a pass), and a
+    /// mark kept longer would only drop a later, wanted click.
     guarded_press: bool,
     /// The link that holds a focus this App gave it after a return made
     /// with the pointer: its ring is not drawn until that link loses the
@@ -1910,6 +1912,7 @@ impl App {
         self.ring_withheld = None;
         self.info_opened_by_keyboard = false;
         self.guard_until = None;
+        self.guarded_press = false;
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -3397,6 +3400,7 @@ impl App {
         self.ring_withheld = None;
         self.info_opened_by_keyboard = false;
         self.guard_until = None;
+        self.guarded_press = false;
         self.open_after_request = None;
         self.update_at_entry = None;
         self.set_window_visible(ctx, false);

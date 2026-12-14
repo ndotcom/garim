@@ -29,10 +29,9 @@
 //!   view never asks for a check itself, and reports no press while a
 //!   check runs. Its sentence says who asks ([`UpdateNote`]), as plain
 //!   text: no icon, badge or warning colour. When the keyboard gives the
-//!   button the focus, the block from the button to its last line is
-//!   brought into view, and again each time a new result line appears
-//!   while the button has the focus (once per result, so the wheel is not
-//!   fought).
+//!   button the focus, as much of the block from the button to its last
+//!   line as the view holds is brought into view, the button kept in view;
+//!   at the window's minimum size the whole block fits.
 //! - A screen whose scroll area holds no Tab stop and whose text is taller
 //!   than its view (가림을 만든 이유; 만든이 on Linux) makes the area one
 //!   Tab stop after the bar's buttons: a scroll-view node named by the
@@ -304,36 +303,16 @@ fn region_keys(ui: &Ui, id: Id) -> Option<RegionKeys> {
     let (mut taken, mut arrow) = (false, false);
     ui.input_mut(|input| {
         input.events.retain(|event| {
-            let Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-            else {
+            let Some((step, is_arrow)) = key_step(event) else {
                 return true;
             };
-            let shifted = modifiers.shift_only();
-            if !modifiers.is_none() && !(shifted && *key == Key::Space) {
-                return true;
-            }
-            match key {
-                Key::ArrowUp => keys.lines += 1.0,
-                Key::ArrowDown => keys.lines -= 1.0,
-                Key::ArrowLeft | Key::ArrowRight => {}
-                Key::PageUp => keys.pages += 1.0,
-                Key::PageDown => keys.pages -= 1.0,
-                Key::Space if shifted => keys.pages += 1.0,
-                Key::Space => keys.pages -= 1.0,
-                Key::Home => keys.end = 1.0,
-                Key::End => keys.end = -1.0,
-                _ => return true,
+            keys.lines += step.lines;
+            keys.pages += step.pages;
+            if step.end != 0.0 {
+                keys.end = step.end;
             }
             taken = true;
-            arrow |= matches!(
-                key,
-                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
-            );
+            arrow |= is_arrow;
             false
         });
     });
@@ -342,6 +321,43 @@ fn region_keys(ui: &Ui, id: Id) -> Option<RegionKeys> {
             .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
     }
     taken.then_some(keys)
+}
+
+/// The scroll one key press asks of the region, and whether it is an
+/// arrow; `None` for any other event, or a key with modifiers (Shift is
+/// allowed with Space only).
+fn key_step(event: &Event) -> Option<(RegionKeys, bool)> {
+    let Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let shifted = modifiers.shift_only();
+    if !modifiers.is_none() && !(shifted && *key == Key::Space) {
+        return None;
+    }
+    let mut step = RegionKeys::default();
+    match key {
+        Key::ArrowUp => step.lines = 1.0,
+        Key::ArrowDown => step.lines = -1.0,
+        Key::ArrowLeft | Key::ArrowRight => {}
+        Key::PageUp => step.pages = 1.0,
+        Key::PageDown => step.pages = -1.0,
+        Key::Space if shifted => step.pages = 1.0,
+        Key::Space => step.pages = -1.0,
+        Key::Home => step.end = 1.0,
+        Key::End => step.end = -1.0,
+        _ => return None,
+    }
+    let arrow = matches!(
+        key,
+        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+    );
+    Some((step, arrow))
 }
 
 /// The region's Tab stop over `area`, made after the scroll area so that
@@ -479,8 +495,7 @@ pub(crate) fn version(
 /// a newer version the releases page's row (a link on macOS and Windows,
 /// plain text on Linux).
 /// The block, from the button to its last line, is brought into view when
-/// the keyboard gives the button the focus, and when a new result line
-/// appears while the button has the focus ([`block_into_view`]). What was
+/// the keyboard gives the button the focus ([`block_into_view`]). What was
 /// asked: the press of the button (never while checking), or the releases
 /// page.
 fn update_rows(
@@ -521,37 +536,34 @@ fn update_rows(
     {
         asked = Some(AboutAction::CheckForUpdates);
     }
-    let result_top = ui.cursor().min.y;
-    let new_result = result_line(ui, strings, shown);
-    if matches!(look, UpdateLook::Newer { .. }) {
-        let name = strings.label(UPDATE_RELEASES_ID);
-        if system == System::Linux {
-            row(ui, &name, |ui| plain(ui, RELEASES_SHOWN));
-        } else if link_row(
-            ui,
-            Id::unique("garim-about-releases"),
-            &name,
-            RELEASES_SHOWN,
-        ) {
-            asked = Some(AboutAction::Open(Address::Releases));
-        }
+    result_line(ui, strings, shown);
+    if releases_row(ui, strings, system, look) {
+        asked = Some(AboutAction::Open(Address::Releases));
     }
-    if let Some((response, from_keyboard)) = button {
-        if from_keyboard {
-            block_into_view(ui, response.rect.top());
-        } else if response.has_focus() && new_result {
-            // The news is what the keyboard's user waits for: from the
-            // result line down, as much as the view holds.
-            block_into_view(ui, result_top);
-        }
+    if let Some((response, true)) = button {
+        block_into_view(ui, response.rect.top());
     }
     asked
 }
 
+/// With a newer version, the releases page's row: a link on macOS and
+/// Windows, plain text on Linux. Whether the link was activated.
+fn releases_row(ui: &mut Ui, strings: &Strings, system: System, look: &UpdateLook) -> bool {
+    if !matches!(look, UpdateLook::Newer { .. }) {
+        return false;
+    }
+    let name = strings.label(UPDATE_RELEASES_ID);
+    if system == System::Linux {
+        row(ui, &name, |ui| plain(ui, RELEASES_SHOWN));
+        return false;
+    }
+    let id = Id::unique("garim-about-releases");
+    link_row(ui, id, &name, RELEASES_SHOWN)
+}
+
 /// Brings the update block into view from `top` to the end of what was
 /// laid out so far, as much of it as the view holds from `top` down, so
-/// the line at `top` (the focused button, or a new result) is never
-/// scrolled away.
+/// the focused button at `top` is never scrolled away.
 fn block_into_view(ui: &Ui, top: f32) {
     let end = ui.cursor().min.y.max(top + 1.0);
     let height = (end - top).min(ui.clip_rect().height());
@@ -616,11 +628,10 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
 /// of a node's live setting too. A node without a live property takes its
 /// nearest live ancestor's, so the line is not live only while no node
 /// above it is: no ancestor of the result line may be given a live
-/// property. Nothing for `Idle`. Whether the line drawn is new: its node
-/// was not the one drawn in the last pass that drew a result line.
-fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) -> bool {
+/// property. Nothing for `Idle`.
+fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
     let (key, line) = match &shown.look {
-        UpdateLook::Idle => return false,
+        UpdateLook::Idle => return,
         UpdateLook::Checking => ("checking", strings.label(UPDATE_CHECKING_ID)),
         UpdateLook::UpToDate => ("latest", strings.label(UPDATE_LATEST_ID)),
         UpdateLook::Newer { version, released } => {
@@ -646,16 +657,6 @@ fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) -> bool {
                 .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
         }
     });
-    // The node's name, kept from pass to pass in egui's temporary memory
-    // (dropped with the context, never written): a line differs from the
-    // last one drawn exactly when its node is another.
-    let drawn = (key, shown.presses, shown.finished);
-    let last = Id::unique("garim-update-result-drawn");
-    ui.ctx().data_mut(|data| {
-        let before = data.get_temp::<(&'static str, u64, u64)>(last);
-        data.insert_temp(last, drawn);
-        before != Some(drawn)
-    })
 }
 
 /// `.row`'s padding: 12 above and below, 16 at the sides.
