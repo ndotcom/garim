@@ -86,8 +86,11 @@ use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
-pub(crate) use segment::segmenter_file_ok;
-pub use segment::{SegmenterChoice, SegmenterSource, segmenter_factory, segmenter_factory_or_none};
+pub use segment::{
+    AnySegmenter, MulticlassSource, SegmenterChoice, SegmenterSource, background_factory,
+    segmenter_factory, segmenter_factory_or_none,
+};
+pub(crate) use segment::{multiclass_shape_check, segmenter_file_ok};
 pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 
@@ -152,9 +155,9 @@ pub trait Segment {
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError>;
 
     /// Which model this is, and so the size of its input and its matte.
-    fn kind(&self) -> SegmenterKind {
-        SegmenterKind::Landscape
-    }
+    /// Required, with no default: a wrapper or a fake that forgot it would
+    /// otherwise be read as the landscape model whatever it holds.
+    fn kind(&self) -> SegmenterKind;
 }
 
 pub use garim_vision::Readiness;

@@ -1063,6 +1063,10 @@ impl<S: Segment> Segment for TimedSegmenter<S> {
         }
         result
     }
+
+    fn kind(&self) -> garim_vision::SegmenterKind {
+        self.inner.kind()
+    }
 }
 
 /// The product's segmenter factory over `source` (every build fails without
