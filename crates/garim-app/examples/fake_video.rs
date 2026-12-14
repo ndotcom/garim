@@ -45,7 +45,9 @@
 //! `--screen main | settings | picker | about | help` opens the window on
 //! that screen, entered as the user's own way there enters it: the picker
 //! as from the main screen's link (its Back returns there), About as from
-//! Settings (its Back returns to Settings). `--screen picker` needs
+//! Settings (its Back returns to Settings), and `language` as Settings
+//! scrolled to the language group with its select's list open, for pictures of
+//! the list (`--language` and `--theme` choose which). `--screen picker` needs
 //! `--background image --model present`, where the main screen draws the
 //! link; a `--screen` other than `main` is refused beside `--setup`, whose
 //! screen stands in place of the main screen and the picker. `--theme
@@ -132,7 +134,7 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
-    [--screen main | settings | picker | about | help] [--theme light | dark] \
+    [--screen main | settings | picker | about | help | language] [--theme light | dark] \
     [--face square | generated] [--mask-shape first | second]";
 
 /// What the detector reports.
@@ -446,6 +448,7 @@ fn start_named(name: &str) -> Option<StartScreen> {
         "picker" => StartScreen::Picker,
         "about" => StartScreen::About,
         "help" => StartScreen::Help,
+        "language" => StartScreen::LanguageList,
         _ => return None,
     })
 }
@@ -910,6 +913,7 @@ mod tests {
             ("settings", StartScreen::Settings),
             ("about", StartScreen::About),
             ("help", StartScreen::Help),
+            ("language", StartScreen::LanguageList),
         ];
         for (name, start) in names {
             let options = parsed(&["emoji", "--screen", name]).unwrap();

@@ -156,7 +156,7 @@ fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tr
     let strings = Strings::for_system(locale, System::Macos);
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
         let parts = (user, None, true, Covering::On);
-        settings_view(ui, &strings, parts, start, None);
+        settings_view(ui, &strings, parts, start, None, true);
     })
 }
 
@@ -193,7 +193,7 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
         let section = CameraSection { items, note };
         let user = UserSettings::default();
         let parts = (&user, Some(section), true, Covering::On);
-        settings_view(ui, &strings, parts, &english_start(), None);
+        settings_view(ui, &strings, parts, &english_start(), None, true);
     })
 }
 
@@ -340,13 +340,182 @@ fn names_of(tree: &Tree, group: &str) -> Vec<String> {
         .collect()
 }
 
+// 언어: the globe, the title "Language" and the select.
+
+/// The open language list's options, in order: each name and whether it
+/// is the selected one.
+fn language_options(tree: &Tree) -> Vec<(String, bool)> {
+    let list = tree.of_role(Role::ListBox).expect("no open list");
+    list.children()
+        .iter()
+        .filter_map(|id| tree.node(*id))
+        .filter(|node| node.role() == Role::ListBoxOption)
+        .map(|node| {
+            let name = node.label().unwrap_or_default().to_owned();
+            (name, node.is_selected() == Some(true))
+        })
+        .collect()
+}
+
+fn language_names(tree: &Tree) -> Vec<String> {
+    language_options(tree)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The language group's heading: the `Label` node showing "Language".
+fn language_heading(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::Label && node.value() == Some("Language"))
+        .expect("no Language heading");
+    (tree.ids[at], &tree.nodes[at])
+}
+
+/// The language select's node.
+fn language_combo(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::ComboBox)
+        .expect("no ComboBox");
+    (tree.ids[at], &tree.nodes[at])
+}
+
+/// Every node id of `tree` in reading order: depth first from the root.
+fn reading_order(tree: &Tree) -> Vec<egui::accesskit::NodeId> {
+    let children: BTreeSet<_> = tree
+        .nodes
+        .iter()
+        .flat_map(|node| node.children().iter().copied())
+        .collect();
+    let mut stack: Vec<_> = tree
+        .ids
+        .iter()
+        .copied()
+        .filter(|id| !children.contains(id))
+        .collect();
+    let mut order = Vec::new();
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        if let Some(node) = tree.node(id) {
+            stack.extend(node.children().iter().rev().copied());
+        }
+    }
+    order
+}
+
+/// The ids under `id` in `tree`, itself not included.
+fn descendants(tree: &Tree, id: egui::accesskit::NodeId) -> Vec<egui::accesskit::NodeId> {
+    let mut found = Vec::new();
+    let mut stack = vec![id];
+    while let Some(at) = stack.pop() {
+        if let Some(node) = tree.node(at) {
+            found.extend(node.children());
+            stack.extend(node.children());
+        }
+    }
+    found
+}
+
+/// The heading is the globe and a `Label` node "Language" in every window
+/// language, carrying `en` in the Korean window and no language in the
+/// English one; the select is labelled by it, has no name of its own, and
+/// comes after it in reading order, both inside the list's node.
+#[test]
+fn the_language_group_is_the_globe_a_language_label_and_a_combo_box() {
+    for (locale, tag) in [(Locale::Ko, Some("en")), (Locale::En, None)] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let tree = settings_in(locale, &UserSettings::default(), &english_start());
+        let (heading_id, heading) = language_heading(&tree);
+        assert_eq!(heading.language(), tag, "{locale:?}");
+        let (combo_id, combo) = language_combo(&tree);
+        assert_eq!(combo.labelled_by(), [heading_id], "{locale:?}");
+        assert_eq!(combo.label(), None, "{locale:?}");
+        let order = reading_order(&tree);
+        let at = |id| order.iter().position(|each| *each == id);
+        assert!(at(heading_id) < at(combo_id), "{locale:?}: {order:?}");
+        let list = tree
+            .nodes
+            .iter()
+            .zip(&tree.ids)
+            .find(|(node, _)| node.children().contains(&heading_id))
+            .map(|(_, id)| *id)
+            .expect("the heading has a parent");
+        assert!(descendants(&tree, list).contains(&combo_id), "{locale:?}");
+        let title = header_rect(&tree, &strings, LANGUAGE_ID);
+        let colour = tokens::palette(egui::Theme::Light).fg_neutral.color32();
+        let centre = pos2(title.left() - space::X2 - 9.0, title.center().y);
+        assert!(
+            icons::is_painted(&tree, Icon::Globe, centre, 18.0, colour),
+            "{locale:?}: no globe left of {title:?}"
+        );
+    }
+}
+
+/// The select shows the stored choice's name as its value, with that
+/// entry's language when it is not the window's.
+#[test]
+fn the_combo_box_shows_the_stored_choice_with_its_language() {
+    let cases = [
+        (Locale::Ko, LanguageChoice::En, "English", Some("en")),
+        (
+            Locale::Ko,
+            LanguageChoice::System,
+            "시스템 언어 따르기",
+            None,
+        ),
+        (Locale::Ko, LanguageChoice::Ko, "한국어", None),
+        (Locale::En, LanguageChoice::Ko, "한국어", Some("ko")),
+        (Locale::En, LanguageChoice::En, "English", None),
+        (
+            Locale::En,
+            LanguageChoice::System,
+            "Follow the system language",
+            None,
+        ),
+    ];
+    for (locale, stored, value, tag) in cases {
+        let user = UserSettings {
+            language: stored,
+            ..UserSettings::default()
+        };
+        let tree = settings_in(locale, &user, &english_start());
+        let (_, combo) = language_combo(&tree);
+        assert_eq!(combo.value(), Some(value), "{locale:?} {stored:?}");
+        assert_eq!(combo.language(), tag, "{locale:?} {stored:?}");
+    }
+}
+
+/// Down twice and Enter in the open list choose 한국어: the pass of Enter
+/// returns the settings with it, and the note that the language changes at
+/// the next start shows in that same pass.
+#[test]
+fn choosing_an_entry_reports_the_setting_and_the_note_follows_in_the_same_pass() {
+    let mut screen = Screen::new(Locale::En, UserSettings::default());
+    let note = screen.label(LANGUAGE_NOTE_ID);
+    screen.open_language();
+    screen.pass(key(Key::ArrowDown));
+    let tree = screen.pass(key(Key::ArrowDown));
+    assert_eq!(screen.out.chosen, None);
+    assert!(!tree.texts().contains(&note), "a note before the choice");
+    let tree = screen.pass(key(Key::Enter));
+    let expected = UserSettings {
+        language: LanguageChoice::Ko,
+        ..UserSettings::default()
+    };
+    assert_eq!(screen.out.chosen, Some(expected));
+    assert!(tree.texts().contains(&note), "no note in the choosing pass");
+}
+
 #[test]
 fn the_language_group_lists_system_then_each_language_by_its_own_name() {
     for locale in [Locale::En, Locale::Ko] {
-        let strings = Strings::for_system(locale, System::Macos);
-        let tree = settings_in(locale, &UserSettings::default(), &english_start());
-        let names = names_of(&tree, &strings.label("settings-language"));
-        let follow = strings.label("settings-language-system");
+        let mut screen = Screen::new(locale, UserSettings::default());
+        let names = language_names(&screen.open_language());
+        let follow = screen.label("settings-language-system");
         assert_eq!(names, [follow.as_str(), "English", "한국어"], "{locale:?}");
     }
     // The follow row is in the window's language; the two names are not.
@@ -376,12 +545,11 @@ fn language_row_lists_no_pseudo_locale() {
         ]
     );
     for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-        let strings = Strings::for_system(locale, System::Macos);
-        let tree = settings_in(locale, &UserSettings::default(), &english_start());
-        let names = names_of(&tree, &strings.label("settings-language"));
+        let mut screen = Screen::new(locale, UserSettings::default());
+        let names = language_names(&screen.open_language());
         let expected: Vec<String> = LANGUAGES
             .iter()
-            .map(|choice| strings.label(choice.label_id))
+            .map(|choice| screen.label(choice.label_id))
             .collect();
         assert_eq!(names, expected, "{locale:?}");
         for name in &names {
@@ -391,9 +559,9 @@ fn language_row_lists_no_pseudo_locale() {
     }
 }
 
+/// The open list selects the stored choice, and only it.
 #[test]
 fn the_language_group_shows_the_stored_choice() {
-    let strings = Strings::for_system(Locale::En, System::Macos);
     let all = [
         LanguageChoice::System,
         LanguageChoice::En,
@@ -404,8 +572,8 @@ fn the_language_group_shows_the_stored_choice() {
             language: stored,
             ..UserSettings::default()
         };
-        let tree = settings_in(Locale::En, &user, &english_start());
-        let chosen: Vec<bool> = items_of(&tree, &strings.label("settings-language"))
+        let mut screen = Screen::new(Locale::En, user);
+        let chosen: Vec<bool> = language_options(&screen.open_language())
             .into_iter()
             .map(|(_, on)| on)
             .collect();
@@ -546,7 +714,7 @@ fn the_auto_update_group_sits_after_the_language_group() {
         let tree = screen.pass(Vec::new());
         let note = screen.label("settings-language-note");
         let note = bounds(showing(&tree, &note).expect("the language note"));
-        let language = rect_of(&tree, &screen.label("settings-language"));
+        let language = bounds(language_combo(&tree).1);
         let group = rect_of(&tree, &screen.label("settings-auto-update"));
         let about = rect_of(&tree, &screen.label("settings-about"));
         assert!(language.bottom() <= group.top(), "{locale:?}");
@@ -585,7 +753,7 @@ impl Screen {
 
     fn draw(&mut self, ui: &mut Ui) {
         let parts = (&self.user, None, self.auto_update, self.covering);
-        self.out = settings_view(ui, &self.strings, parts, &english_start(), None);
+        self.out = settings_view(ui, &self.strings, parts, &english_start(), None, true);
         if let Some(next) = self.out.chosen {
             self.user = next;
         }
@@ -625,13 +793,40 @@ impl Screen {
         self.strings.label(id)
     }
 
-    /// The label of the node with the keyboard focus after a Tab and a
+    /// The name of the node with the keyboard focus after a Tab and a
     /// pass with nothing.
     fn tab(&mut self) -> Option<String> {
         self.pass(key(Key::Tab));
-        let tree = self.pass(Vec::new());
-        tree.focus.and_then(|node| node.label().map(str::to_owned))
+        focus_name(&self.pass(Vec::new()))
     }
+
+    /// The language select focused by Tab and its list opened by Down; the
+    /// tree of the pass after the opening one.
+    fn open_language(&mut self) -> Tree {
+        self.pass(Vec::new());
+        let focused =
+            |ctx: &egui::Context| ctx.memory(|memory| memory.has_focus(language_select()));
+        for _ in 0..8 {
+            if focused(&self.ctx) {
+                break;
+            }
+            self.pass(key(Key::Tab));
+        }
+        assert!(focused(&self.ctx), "Tab never reached the language select");
+        self.pass(key(Key::ArrowDown));
+        self.pass(Vec::new())
+    }
+}
+
+/// The name of the focused node in `tree`: its own, or the text of the node
+/// that labels it.
+fn focus_name(tree: &Tree) -> Option<String> {
+    let focus = tree.focus.as_ref()?;
+    if let Some(label) = focus.label() {
+        return Some(label.to_owned());
+    }
+    let by = tree.node(*focus.labelled_by().first()?)?;
+    by.label().or(by.value()).map(str::to_owned)
 }
 
 /// 영상을 끄기 chosen.
@@ -774,6 +969,15 @@ fn the_face_lost_group_stays_one_tab_stop() {
     assert_eq!(order, expected);
 }
 
+/// The language select is one Tab stop between 가리는 범위 and 자동
+/// 업데이트.
+#[test]
+fn the_language_select_is_one_tab_stop_after_the_margin_group() {
+    let (screen, order) = tab_order(UserSettings::default(), 4);
+    let ids = [FACE_LOST_ID, MARGIN_ID, LANGUAGE_ID, AUTO_UPDATE_ID];
+    assert_eq!(order, ids.map(|id| Some(screen.label(id))));
+}
+
 /// The face-lost group's bounds and its items' rects, by name.
 fn face_lost_rects(tree: &Tree, strings: &Strings) -> Vec<(String, Rect)> {
     let label = strings.label(FACE_LOST_ID);
@@ -913,7 +1117,7 @@ fn whole_settings(
             note,
         });
         let parts = (&user, section, optional.auto_update, optional.covering);
-        settings_view(ui, &strings, parts, &english_start(), None);
+        settings_view(ui, &strings, parts, &english_start(), None, true);
     });
     (tree, strings)
 }
@@ -959,13 +1163,17 @@ fn blocks(optional: Optional) -> Vec<Block> {
 }
 
 /// The painted bands between the groups: the rects filled with `theme`'s
-/// `bg-layer-basement`, top to bottom.
+/// `bg-layer-basement`, top to bottom. The language select's field is not
+/// one, though the light theme fills it with the same colour
+/// (`bg-neutral-weak`).
 fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
     let fill = tokens::palette(theme).bg_layer_basement.color32();
+    let field = tree.of_role(Role::ComboBox).map_or(Rect::NOTHING, bounds);
     let mut found = Vec::new();
     each_shape(tree, &mut |shape| {
         if let egui::Shape::Rect(rect) = shape
             && rect.fill == fill
+            && rect.rect != field
         {
             found.push(rect.rect);
         }
@@ -995,8 +1203,13 @@ fn note_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
     bounds(node)
 }
 
-/// The rect of the group `id`'s rows.
+/// The rect of the group `id`'s rows; for 언어, its select's field and the
+/// row's padding under it.
 fn group_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
+    if id == LANGUAGE_ID {
+        let field = bounds(language_combo(tree).1);
+        return field.with_max_y(field.bottom() + space::X3);
+    }
     let label = strings.label(id);
     let node = tree
         .nodes
@@ -1194,7 +1407,7 @@ fn a_divider_is_no_node_and_takes_no_focus() {
             .map(|_| {
                 whole_settings(&ctx, locale, EVERYTHING, key(Key::Tab));
                 let (tree, _) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
-                tree.focus.and_then(|node| node.label().map(str::to_owned))
+                focus_name(&tree)
             })
             .collect();
         assert_eq!(order, expected, "{locale:?}");

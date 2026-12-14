@@ -26,6 +26,11 @@
 //! - Each radio setting is one [`group::group_asking`] (one Tab stop, arrows
 //!   choose, ui-spec 8) over whole rows, driven by its slice of options:
 //!   nothing assumes how many there are or where one sits.
+//! - The language group is a select ([`select`]) under a globe and the title "Language",
+//!   the English word in every locale; each language is named in itself.
+//!   The title is a `Label` node that labels the select, tagged `en` where
+//!   the window is not English, and each entry carries its language where
+//!   it is not the window's. The select acts only while no dialog is open.
 //! - Sizes and colours are `design/components.css`'s (`.list-header`,
 //!   `.row`, `.detail`, `.suffix`, `.note`, `.radiomark`) through
 //!   [`tokens`]; text wraps to the window's width and never widens it.
@@ -48,6 +53,7 @@ use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{self, CameraItems};
 use crate::window::group::{self, Item, ItemLook, focus_ring};
 use crate::window::icons::{self, Icon};
+use crate::window::select::{Entry, select};
 
 const WRAP: TextWrapMode = TextWrapMode::Wrap;
 const CUT: TextWrapMode = TextWrapMode::Truncate;
@@ -256,6 +262,12 @@ pub(crate) fn face_lost_group() -> Id {
     Id::unique("garim-settings-face-lost")
 }
 
+/// The language group's select's id: the window asks whether its list is open
+/// ([`crate::window::select::is_open`]) before its own rule for Escape.
+pub(crate) fn language_select() -> Id {
+    Id::unique("garim-settings-language")
+}
+
 /// The 카메라 group's id, so the caller can give it the keyboard focus
 /// when 카메라 선택 opens Settings.
 pub(crate) fn camera_group() -> Id {
@@ -291,15 +303,17 @@ pub(crate) struct SettingsOutput {
 type Shown<'a> = (&'a UserSettings, Option<CameraSection<'a>>, bool, Covering);
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
-/// the top, then the list showing `user`, with the 언어 note decided
-/// against `language` and the 카메라 group first when `camera` is given.
-/// Never fails.
+/// the top, then the list showing `user`, with the language group's note
+/// decided against `language` and the 카메라 group first when `camera` is
+/// given. With `enabled` false (a dialog is open) its select neither opens
+/// nor commits, and its open list closes. Never fails.
 pub(crate) fn settings_view(
     ui: &mut Ui,
     strings: &Strings,
     shown: Shown<'_>,
     language: &StartLanguage,
     warning: Option<&str>,
+    enabled: bool,
 ) -> SettingsOutput {
     if let Some(text) = warning {
         warning_strip(ui, text);
@@ -311,7 +325,7 @@ pub(crate) fn settings_view(
         // a focused control's scroll one pass later, so the ring would be
         // drawn off-screen for a frame.
         .animated(false)
-        .show(ui, |ui| list(ui, strings, shown, language))
+        .show(ui, |ui| list(ui, strings, shown, language, enabled))
         .inner
 }
 
@@ -332,6 +346,7 @@ fn list(
     strings: &Strings,
     (user, camera, auto_update, covering): Shown<'_>,
     language: &StartLanguage,
+    enabled: bool,
 ) -> SettingsOutput {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -368,11 +383,10 @@ fn list(
         next.margin = choice.value;
     }
     between_groups(ui);
-    let group = Id::unique("garim-settings-language");
-    if let Some(choice) = choice_rows(ui, strings, group, LANGUAGE_ID, LANGUAGES, user.language) {
-        next.language = choice.value;
+    if let Some(choice) = language_rows(ui, strings, user.language, enabled) {
+        next.language = choice;
     }
-    // From this pass's choice, so the note never lags the radio mark.
+    // From this pass's choice, so the note never lags the select.
     if language.changes_at_next_start(next.language) {
         note(ui, &strings.label(LANGUAGE_NOTE_ID));
     }
@@ -510,6 +524,100 @@ fn face_lost_rows(
         None => {}
     }
 }
+
+/// The language group: the heading ([`language_heading`]), then the select over
+/// [`LANGUAGES`] showing `current`, inset as a row's text is and with a
+/// row's padding under it, acting only while `enabled`. Returns the choice
+/// committed in this pass when it differs from `current`.
+fn language_rows(
+    ui: &mut Ui,
+    strings: &Strings,
+    current: LanguageChoice,
+    enabled: bool,
+) -> Option<LanguageChoice> {
+    let heading = language_heading(ui, strings);
+    let window = strings.locale();
+    let labels: Vec<String> = LANGUAGES
+        .iter()
+        .map(|choice| strings.label(choice.label_id))
+        .collect();
+    let entries: Vec<Entry<'_>> = LANGUAGES
+        .iter()
+        .zip(&labels)
+        .map(|(choice, label)| Entry {
+            label,
+            language: written_in(choice.value, window),
+        })
+        .collect();
+    let chosen = LANGUAGES.iter().position(|o| o.value == current);
+    let side = space::X4 as i8;
+    let margin = Margin {
+        left: side,
+        right: side,
+        top: 0,
+        bottom: space::X3 as i8,
+    };
+    let picked = egui::Frame::NONE
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            let id = language_select();
+            select(ui, id, heading, &entries, chosen.unwrap_or(0), enabled)
+        })
+        .inner;
+    picked
+        .and_then(|index| LANGUAGES.get(index))
+        .map(|choice| choice.value)
+        .filter(|value| *value != current)
+}
+
+/// The language an entry of the language select is written in, when it is not
+/// the window's: each language is named in itself, and 시스템 언어 따르기
+/// is in the window's language.
+fn written_in(choice: LanguageChoice, window: Locale) -> Option<&'static str> {
+    match choice {
+        LanguageChoice::System => None,
+        LanguageChoice::En => (window != Locale::En).then_some("en"),
+        LanguageChoice::Ko => (window != Locale::Ko).then_some("ko"),
+    }
+}
+
+/// The language group's heading (`.list-header`'s padding and style): the
+/// globe in an 18-point box in `fg-neutral`, then the title. The title is
+/// the English word in every locale, so its text is a `Label` node of its
+/// own, tagged `en` in every locale but English (the pseudo locale's
+/// included). Returns that node's id, which labels the select.
+fn language_heading(ui: &mut Ui, strings: &Strings) -> Id {
+    let palette = tokens::palette(ui.ctx().theme());
+    let title = strings.label(LANGUAGE_ID);
+    let width = ui.available_width();
+    let indent = space::X4 + GLOBE + space::X2;
+    let galley = text(
+        ui,
+        &title,
+        &tokens::T4_BOLD,
+        width - indent - space::X4,
+        WRAP,
+        false,
+    );
+    let height = space::X4 + galley.size().y + space::X2;
+    let (whole, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let rect = Rect::from_min_size(whole.min + vec2(indent, space::X4), galley.size());
+    let globe = pos2(whole.left() + space::X4 + GLOBE / 2.0, rect.center().y);
+    let colour = palette.fg_neutral.color32();
+    icons::paint(ui.painter(), Icon::Globe, globe, GLOBE, colour);
+    ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
+    let id = language_select().with("heading");
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &title));
+    if strings.locale() != Locale::En {
+        ui.ctx()
+            .accesskit_node_builder(id, |node| node.set_language("en"));
+    }
+    id
+}
+
+/// The globe's box: the bar's icon box, as the chevrons'.
+const GLOBE: f32 = 18.0;
 
 /// The 카메라 group: its header and one row per item of `items`, labelled
 /// at run time (a camera's name comes from the system), painted and driven

@@ -1856,30 +1856,32 @@ mod tests {
         }
     }
 
-    /// 언어 and 시스템 언어 따르기 are ui-spec 7's Korean and carry no draft
-    /// mark; the note's Korean is not ui-spec's and is a draft. Every
+    /// 시스템 언어 따르기 is ui-spec 7's Korean and carries no draft mark;
+    /// the note's Korean is not ui-spec's and is a draft. The group's title
+    /// is the English word "Language" in every locale, accepted text with
+    /// no mark in either file, as the languages' own names are. Every other
     /// English line of them is a draft. The languages' names are names,
     /// not wording: no mark in either file.
     #[test]
     fn the_language_strings_are_marked_as_their_source_has_them() {
         let korean = Strings::new(Locale::Ko);
-        for (id, text) in [
-            ("settings-language", "언어"),
-            ("settings-language-system", "시스템 언어 따르기"),
-        ] {
-            assert_eq!(korean.label(id), text, "{id}");
-            assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
+        assert_eq!(
+            korean.label("settings-language-system"),
+            "시스템 언어 따르기"
+        );
+        assert!(!marked_draft(KO_SETTINGS, "settings-language-system"));
+        for locale in [Locale::Ko, Locale::En] {
+            let title = Strings::new(locale).label("settings-language");
+            assert_eq!(title, "Language", "{locale:?}");
         }
+        assert!(!marked_draft(KO_SETTINGS, "settings-language"), "ko");
+        assert!(!marked_draft(EN_SETTINGS, "settings-language"), "en");
         assert_eq!(
             korean.label("settings-language-note"),
             "다음에 가림을 열 때 바뀌어요."
         );
         assert!(marked_draft(KO_SETTINGS, "settings-language-note"));
-        for id in [
-            "settings-language",
-            "settings-language-system",
-            "settings-language-note",
-        ] {
+        for id in ["settings-language-system", "settings-language-note"] {
             assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
         }
         for (id, _) in LANGUAGE_NAMES {

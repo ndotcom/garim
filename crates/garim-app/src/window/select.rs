@@ -19,7 +19,9 @@
 //!   moves on.
 //! - A click on the field toggles the list and gives the control the
 //!   keyboard focus, because an open list must take the keys. A click on an
-//!   entry commits it and closes.
+//!   entry commits it and closes. A click on a field the clip cuts brings
+//!   the field into view and opens the list once it is wholly shown (within
+//!   a few passes, or not at all).
 //! - Disabled, the control is no Tab stop, its node says so, and it gives
 //!   up the focus it held; a focused control that does not act (disabled,
 //!   its field clipped, no entries) still keeps the arrows from moving the
@@ -154,10 +156,8 @@ fn take_input(
     state: &mut State,
 ) -> Option<usize> {
     let (ctx, id) = (ui.ctx(), response.id);
-    let acting = enabled
-        && count > 0
-        && ui.clip_rect().contains_rect(response.rect)
-        && ui.input(|input| input.focused);
+    let may_act = enabled && count > 0 && ui.input(|input| input.focused);
+    let acting = may_act && ui.clip_rect().contains_rect(response.rect);
     let focused = ctx.memory(|memory| memory.has_focus(id));
     let open = acting && Popup::is_id_open(ctx, list_id(id));
     let keys = keys(ui, focused || open, open);
@@ -166,9 +166,32 @@ fn take_input(
     }
     if !acting {
         Popup::close_id(ctx, list_id(id));
+        state.pending = if may_act {
+            reveal(ui, response, state.pending)
+        } else {
+            0
+        };
         return None;
     }
     act(ui, response, &keys, state, (chosen, count))
+}
+
+/// On a field the clip cuts: a pointer click or an accessibility Click
+/// brings the field into view (as a control that takes the keyboard focus
+/// is) and gives the control the focus; the list then opens once the field
+/// is wholly shown ([`State::pending`]). Returns the passes still pending.
+fn reveal(ui: &Ui, response: &Response, pending: u8) -> u8 {
+    let clicked = response.clicked_by(PointerButton::Primary)
+        || ui.input(|input| {
+            input.has_accesskit_action_request(response.id, accesskit::Action::Click)
+        });
+    if !clicked {
+        return pending.saturating_sub(1);
+    }
+    bring_into_view(ui, response.rect);
+    let id = response.id;
+    ui.ctx().memory_mut(|memory| memory.request_focus(id));
+    PENDING_PASSES
 }
 
 /// What the open list did in one pass.
@@ -200,7 +223,16 @@ struct State {
     /// The list was opened, or the highlight last moved, by a key: the
     /// highlighted row then carries the focus ring.
     by_key: bool,
+    /// A click came on the field while the clip cut it: the field was
+    /// brought into view, and the list opens in the first pass that shows
+    /// it whole, within this many more passes.
+    pending: u8,
 }
+
+/// The passes after a click on a cut field in which the list may still
+/// open: the scroll lands in the next pass, and one more covers a scroll
+/// area drawn after the control.
+const PENDING_PASSES: u8 = 3;
 
 fn state_id(id: Id) -> Id {
     id.with("garim-select-state")
@@ -249,6 +281,8 @@ fn act(
     let focused = ctx.memory(|memory| memory.has_focus(id));
     let toggled = response.clicked_by(PointerButton::Primary)
         || ui.input(|input| input.has_accesskit_action_request(id, accesskit::Action::Click));
+    // A click on the field while the clip cut it, now wholly shown.
+    let revealed = std::mem::take(&mut state.pending) > 0;
     let focus = || ctx.memory_mut(|memory| memory.request_focus(id));
     if open {
         if keys.escape || keys.tab {
@@ -264,11 +298,11 @@ fn act(
             state.highlight = to;
             state.by_key = true;
         }
-    } else if toggled || (focused && (keys.activate || keys.forward + keys.back > 0)) {
+    } else if toggled || revealed || (focused && (keys.activate || keys.forward + keys.back > 0)) {
         Popup::open_id(ctx, list);
         focus();
         state.highlight = chosen;
-        state.by_key = !toggled;
+        state.by_key = !(toggled || revealed);
     }
     None
 }
@@ -1300,6 +1334,35 @@ mod tests {
         window.clip = None;
         window.pass(Vec::new());
         assert!(!window.open());
+        assert!(window.returned.is_empty());
+    }
+
+    /// A click on the visible part of a field the page's clip cuts brings
+    /// the field wholly into view and opens the list within three passes,
+    /// committing nothing.
+    #[test]
+    fn a_click_on_a_partly_hidden_field_brings_it_into_view_and_opens_the_list() {
+        let mut window = window();
+        window.page = true;
+        let field = combo_bounds(&window.pass(Vec::new()));
+        // Half the field below the window's bottom.
+        window.top += window.height - size::ROW_MIN / 2.0 - field.top();
+        let field = combo_bounds(&window.pass(Vec::new()));
+        assert!(field.bottom() > window.height, "{field:?}");
+        assert!(field.top() < window.height - 10.0, "{field:?}");
+        // Right of the button at the window's bottom, inside the field.
+        window.click(pos2(field.left() + 200.0, field.top() + 8.0));
+        let mut shown = false;
+        for _ in 0..3 {
+            let tree = window.pass(Vec::new());
+            let now = combo_bounds(&tree);
+            shown = window.open() && now.bottom() <= window.height;
+            if shown {
+                break;
+            }
+        }
+        assert!(shown, "the field is not in view with its list open");
+        assert!(window.has_focus());
         assert!(window.returned.is_empty());
     }
 

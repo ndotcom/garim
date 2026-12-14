@@ -3756,7 +3756,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None, Covering::On),
+            (&UserSettings::default(), None, true, Covering::On),
             None,
         );
     })
@@ -5083,11 +5083,7 @@ fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
     let tree = pass_of(&ctx, &mut app);
     let note = app.strings.label("settings-language-note");
     assert!(tree.texts().contains(&note), "no language note");
-    let group = app.strings.label("settings-language");
-    assert!(
-        node_of(&tree, Role::RadioGroup, &group).is_some(),
-        "no 언어"
-    );
+    assert!(tree.of_role(Role::ComboBox).is_some(), "no language select");
     let width = tokens::size::WINDOW_WIDTH;
     for node in &tree.nodes {
         let rect = bounds(node);
@@ -5136,14 +5132,6 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
                 "settings-margin-very-generous",
             ],
         ),
-        (
-            "settings-language",
-            vec![
-                "settings-language-system",
-                "language-name-en",
-                "language-name-ko",
-            ],
-        ),
     ];
     let mut above = f32::NEG_INFINITY;
     for (group_id, item_ids) in groups {
@@ -5162,6 +5150,18 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
             .collect();
         assert_eq!(names, expected, "{group_id}");
     }
+    // 언어 after them: a select labelled by its heading, showing the stored
+    // choice.
+    let combo = tree.of_role(Role::ComboBox).expect("no language select");
+    assert!(
+        bounds(combo).top() >= above,
+        "the language select out of order"
+    );
+    above = bounds(combo).bottom();
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    assert_eq!(heading.and_then(Node::value), Some("Language"));
+    let follow = label("settings-language-system");
+    assert_eq!(combo.value(), Some(follow.as_str()));
     let (_, as_is) = node_of(&tree, Role::RadioButton, &label(AS_IS_ID)).expect("no item");
     let detail = label("settings-as-is-detail");
     assert_eq!(as_is.description(), Some(detail.as_str()));
@@ -5185,8 +5185,111 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
 
 // 언어.
 
-/// Scrolls the radio item named by the message `id` into view and clicks it.
+/// The bounds of the language select's field in `tree`.
+fn language_field(tree: &Tree) -> Rect {
+    bounds(tree.of_role(Role::ComboBox).expect("no language select"))
+}
+
+/// Whether the language select's list is open.
+fn language_open(ctx: &egui::Context) -> bool {
+    select::is_open(ctx, settings_view::language_select())
+}
+
+/// Turns the wheel over the list until the language select's field lies
+/// wholly between the top bar and the window's bottom, then lets the list
+/// come to rest; the field's bounds at rest.
+fn language_field_at_rest(ctx: &egui::Context, app: &mut App) -> Rect {
+    for _ in 0..20 {
+        let rect = language_field(&pass_of(ctx, app));
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            break;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    let mut last = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = language_field(&pass_of(ctx, app));
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    assert!(
+        in_view(last),
+        "the language select cannot be reached: {last:?}"
+    );
+    last
+}
+
+/// Passes of `app` until the language field stops moving; its bounds.
+fn language_field_still(ctx: &egui::Context, app: &mut App) -> Rect {
+    let mut last = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = language_field(&pass_of(ctx, app));
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    last
+}
+
+/// Settings from its top, scrolled by small wheel turns until the
+/// language field is cut by the window's bottom: a click on its visible
+/// part opens the list within three passes, and the field is then wholly in
+/// view.
+#[test]
+fn a_click_on_the_language_field_cut_by_the_bottom_opens_the_list() {
+    let (ctx, mut app) = settings_at_the_top();
+    let mut field = language_field_still(&ctx, &mut app);
+    // The list's clip ends 16 above the window's bottom (the block's
+    // padding): the click aims at least 6 inside it.
+    let clip_bottom = tokens::WINDOW_HEIGHT - space::X4;
+    for _ in 0..60 {
+        if field.top() < clip_bottom - 12.0 {
+            break;
+        }
+        frame(&ctx, wheel(-10.0), |ui| app.both(ui));
+        field = language_field_still(&ctx, &mut app);
+    }
+    assert!(field.top() < clip_bottom - 12.0, "{field:?}");
+    assert!(field.bottom() > clip_bottom, "not cut: {field:?}");
+    click(&ctx, pos2(field.center().x, field.top() + 6.0), |ui| {
+        app.both(ui)
+    });
+    let mut seen = Vec::new();
+    let opened = (0..3).any(|_| {
+        let now = language_field(&pass_of(&ctx, &mut app));
+        seen.push((language_open(&ctx), now));
+        language_open(&ctx) && in_view(now)
+    });
+    assert!(
+        opened,
+        "the click did not open the list: {field:?} {seen:?}"
+    );
+    assert_eq!(app.saved.user.language, LanguageChoice::System);
+}
+
+/// Opens the language select's list with a click on its field, scrolled
+/// into view first; the tree of the pass after the opening one.
+fn open_language_by_click(ctx: &egui::Context, app: &mut App) -> Tree {
+    let field = language_field_at_rest(ctx, app);
+    click(ctx, field.center(), |ui| app.both(ui));
+    pass_of(ctx, app)
+}
+
+/// Opens the language select and clicks its entry named by the message
+/// `id`.
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
+    let name = app.strings.label(id);
+    let tree = open_language_by_click(ctx, app);
+    let (_, row) = node_of(&tree, Role::ListBoxOption, &name).unwrap_or_else(|| panic!("no {id}"));
+    click(ctx, bounds(row).center(), |ui| app.both(ui));
+    assert!(!language_open(ctx), "the list stayed open after {id}");
+}
+
+/// Scrolls the radio item named by the message `id` into view and clicks it.
+fn choose_row(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
     wheel_until_node_inside(ctx, app, Role::RadioButton, &name);
     // egui spreads a wheel's scroll over the passes after it: let the list
@@ -5226,8 +5329,12 @@ fn choosing_a_language_changes_no_string_in_this_run_and_shows_the_note() {
     assert_eq!(app.saved.user.pipeline(false), settings());
     let mut after = sorted_texts(&ctx, &mut app);
     assert!(after.contains(&note), "no note");
-    // A label node names its text and holds it as its value too.
-    after.retain(|text| *text != note);
+    // A label node names its text and holds it as its value too. The
+    // select's value is the choice: 한국어 in place of the follow entry.
+    after.retain(|text| *text != note && text != "한국어");
+    let follow = app.strings.label("settings-language-system");
+    let mut before = before;
+    before.retain(|text| *text != follow);
     // The title, the bar's names, the groups and their items: all as before.
     assert_eq!(after, before);
     assert_eq!(app.strings.label("settings-title"), "Settings");
@@ -5259,31 +5366,137 @@ fn the_note_is_absent_when_the_choice_resolves_to_the_running_locale() {
     }
 }
 
+/// Under the refused Quit's dialog and under the confirmation, an open
+/// language list closes without a choice, a click on the field opens
+/// nothing, and the select does not keep the keyboard focus, so no key
+/// reaches it.
 #[test]
-fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
+fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
-    let name = run.app.strings.label("language-name-ko");
-    wheel_until_node_inside(&run.ctx, &mut run.app, Role::RadioButton, &name);
-    click_as_quit_is_refused(&mut run, "language-name-ko");
-    assert_eq!(run.app.saved.user, UserSettings::default());
+    let field = language_field_at_rest(&run.ctx, &mut run.app);
+    click(&run.ctx, field.center(), |ui| run.app.both(ui));
+    assert!(language_open(&run.ctx), "the list did not open");
+    run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let at = centre_of(&run.ctx, &mut run.app, "language-name-ko");
-    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(!language_open(&run.ctx), "open under the refusal");
+    click(&run.ctx, field.center(), |ui| run.app.both(ui));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(!language_open(&run.ctx), "opened under the refusal");
     assert_eq!(run.app.saved.user, UserSettings::default());
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
-    // with the language row in view.
+    // with the language select in view and focused, its list open.
     let (ctx, mut app, _) = on_settings(UserSettings::default());
-    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx), "the list did not open");
     app.confirm = Some(Confirm {
         focus_pending: true,
         shown_at: None,
     });
     shown_twice(&ctx, |ui| app.both(ui));
-    let at = centre_of(&ctx, &mut app, "language-name-ko");
-    assert!(at.y < tokens::WINDOW_HEIGHT, "the row is out of view");
-    click(&ctx, at, |ui| app.both(ui));
+    assert!(!language_open(&ctx), "open under the confirmation");
+    let select = settings_view::language_select();
+    assert!(
+        !ctx.memory(|memory| memory.has_focus(select)),
+        "still focused"
+    );
+    let field = language_field(&pass_of(&ctx, &mut app));
+    assert!(in_view(field), "the field is out of view");
+    click(&ctx, field.center(), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "opened under the confirmation");
     assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// The language select focused by Tab, on Settings scrolled to the top.
+fn tab_to_language(ctx: &egui::Context, app: &mut App) {
+    let id = settings_view::language_select();
+    for _ in 0..8 {
+        frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if ctx.memory(|memory| memory.has_focus(id)) {
+            return;
+        }
+    }
+    panic!("Tab never reached the language select");
+}
+
+/// After an open list's Escape: the list is closed and the screen is still
+/// Settings; the next Escape drops the focus and stays; the one after goes
+/// back to the main screen.
+fn assert_escape_closes_then_drops_then_goes_back(ctx: &egui::Context, app: &mut App) {
+    let id = settings_view::language_select();
+    escape(ctx, app);
+    assert!(!language_open(ctx), "Escape left the list open");
+    assert_eq!(app.screen, Screen::Settings, "Escape went back");
+    pass_of(ctx, app);
+    assert!(ctx.memory(|memory| memory.has_focus(id)), "the focus left");
+    escape(ctx, app);
+    assert_eq!(app.screen, Screen::Settings, "the second Escape went back");
+    pass_of(ctx, app);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    escape(ctx, app);
+    assert_eq!(app.screen, Screen::Main, "the third Escape stayed");
+}
+
+#[test]
+fn escape_closes_a_list_opened_by_keys_before_it_goes_back() {
+    let (ctx, mut app) = settings_at_the_top();
+    tab_to_language(&ctx, &mut app);
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(language_open(&ctx), "Down did not open the list");
+    assert_escape_closes_then_drops_then_goes_back(&ctx, &mut app);
+}
+
+#[test]
+fn escape_closes_a_list_opened_by_a_click_before_it_goes_back() {
+    let (ctx, mut app) = settings_at_the_top();
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx), "the click did not open the list");
+    assert_escape_closes_then_drops_then_goes_back(&ctx, &mut app);
+}
+
+/// The window's Escape rule asks the select itself, not only the focus:
+/// with the list open and no focus recorded at the end of the last pass,
+/// Escape still does not go back. That state is set up by hand: a user
+/// cannot reach it today, as every opening focuses the control. The guard
+/// is kept so that the rule does not depend on that.
+#[test]
+fn escape_does_not_go_back_while_the_language_list_is_open() {
+    let (ctx, mut app) = settings_at_the_top();
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx));
+    app.focused_at_end = None;
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// Leaving Settings, hiding the window and the tray's Open each close an
+/// open language list, and it is closed when Settings shows again.
+#[test]
+fn a_screen_change_hiding_and_the_trays_open_close_the_language_list() {
+    let (ctx, mut app) = settings_at_the_top();
+    open_language_by_click(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::About);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open after leaving Settings");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open again on Settings");
+    open_language_by_click(&ctx, &mut app);
+    app.hide(&ctx);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open after hiding");
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    open_language_by_click(&run.ctx, &mut run.app);
+    assert!(language_open(&run.ctx), "the list did not open");
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Main);
+    assert!(!language_open(&run.ctx), "open after the tray's Open");
 }
 
 // Keyboard focus below the fold.
@@ -5311,15 +5524,10 @@ fn settings_at_the_top() -> (egui::Context, App) {
 #[test]
 fn tab_to_the_language_group_scrolls_it_into_view() {
     let (ctx, mut app) = settings_at_the_top();
-    let group = app.strings.label("settings-language");
     let tree = pass_of(&ctx, &mut app);
-    assert!(
-        !in_view(bounds_of(&tree, Role::RadioGroup, &group)),
-        "already in view"
-    );
-    tab_to(&ctx, &mut app, &group);
-    let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::RadioGroup, &group);
+    assert!(!in_view(language_field(&tree)), "already in view");
+    tab_to_language(&ctx, &mut app);
+    let rect = language_field(&pass_of(&ctx, &mut app));
     assert!(in_view(rect), "{rect:?}");
 }
 
@@ -5358,8 +5566,14 @@ fn every_tab_stop_in_the_settings_list_is_in_view() {
         frame(&ctx, key(Key::Tab), |ui| app.both(ui));
         let tree = pass_of(&ctx, &mut app);
         let focus = tree.focus.as_ref().expect("nothing has the focus");
-        let name = focus.label().unwrap_or_default().to_owned();
-        let in_list = focus.role() == Role::RadioGroup || name == about;
+        // The language select has no name of its own: its heading's text.
+        let heading = focus.labelled_by().first().and_then(|id| tree.node(*id));
+        let name = focus
+            .label()
+            .or(heading.and_then(Node::value))
+            .unwrap_or_default()
+            .to_owned();
+        let in_list = matches!(focus.role(), Role::RadioGroup | Role::ComboBox) || name == about;
         if in_list {
             let rect = bounds(focus);
             assert!(in_view(rect), "{name}: {rect:?}");
@@ -5395,7 +5609,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None, Covering::On),
+            (&user, None, true, Covering::On),
             None,
         );
     };
@@ -5452,77 +5666,53 @@ fn the_group_refocused_after_the_confirmation_is_in_view() {
     assert!(in_view(rect), "{rect:?}");
 }
 
-/// The 언어 group has the focus with its later rows below the window's
-/// bottom: an arrow brings the row it chooses into view.
+/// The 가리는 범위 group has the focus with its last row below the window's
+/// bottom: the arrows bring the row they choose into view.
 #[test]
 fn an_arrow_in_a_group_keeps_the_chosen_item_in_view() {
     let (ctx, mut app) = settings_at_the_top();
-    let group = app.strings.label("settings-language");
+    let group = app.strings.label("settings-margin");
     tab_to(&ctx, &mut app, &group);
-    let english = app.strings.label("language-name-en");
-    // The wheel moves the list back up until 'English' is below the fold;
-    // the group keeps the focus, as the pointer presses nothing.
+    let last = app.strings.label("settings-margin-very-generous");
+    // The wheel moves the list back up until the last row is below the
+    // fold; the group keeps the focus, as the pointer presses nothing.
     for _ in 0..20 {
         let tree = pass_of(&ctx, &mut app);
-        if bounds_of(&tree, Role::RadioButton, &english).bottom() > tokens::WINDOW_HEIGHT {
+        if bounds_of(&tree, Role::RadioButton, &last).bottom() > tokens::WINDOW_HEIGHT {
             break;
         }
         frame(&ctx, wheel(40.0), |ui| app.both(ui));
     }
     let tree = pass_of(&ctx, &mut app);
-    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &english)));
+    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &last)));
     frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
-    assert_eq!(app.saved.user.language, LanguageChoice::En);
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    assert_eq!(app.saved.user.margin, CoverMargin::VeryGenerous);
     let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::RadioButton, &english);
+    let rect = bounds_of(&tree, Role::RadioButton, &last);
     assert!(in_view(rect), "{rect:?}");
 }
 
+/// A click on a row that shows of a group partly below the fold does not
+/// bring the whole group into view.
 #[test]
 fn a_click_in_the_list_does_not_scroll_it() {
     let (ctx, mut app) = settings_at_the_top();
-    // Stored English, so the click on 시스템 언어 따르기 below chooses.
-    app.saved.user.language = LanguageChoice::En;
-    let group = app.strings.label("settings-language");
-    let follow = app.strings.label("settings-language-system");
-    // The wheel brings the group's first row on screen and leaves the rest
-    // of the group below the fold.
-    for _ in 0..40 {
-        let tree = pass_of(&ctx, &mut app);
-        let row = bounds_of(&tree, Role::RadioButton, &follow);
-        if row.center().y < tokens::WINDOW_HEIGHT - 8.0 {
-            break;
-        }
-        frame(&ctx, wheel(-20.0), |ui| app.both(ui));
-    }
-    // egui smooths a wheel turn over several passes, its tail in steps of
-    // less than a point: wait until it stops, five passes alike.
-    let mut before = Rect::NOTHING;
-    let mut alike = 0;
-    for _ in 0..120 {
-        let tree = pass_of(&ctx, &mut app);
-        let now = bounds_of(&tree, Role::RadioGroup, &group);
-        alike = if now == before { alike + 1 } else { 0 };
-        before = now;
-        if alike == 5 {
-            break;
-        }
-    }
-    assert_eq!(alike, 5, "the list never stopped moving");
+    let group = app.strings.label("settings-margin");
+    // At the top, the 가리는 범위 group's last row is below the fold.
+    let tree = pass_of(&ctx, &mut app);
+    let before = bounds_of(&tree, Role::RadioGroup, &group);
     assert!(before.bottom() > tokens::WINDOW_HEIGHT, "{before:?}");
-    for id in ["settings-margin-snug", "settings-language-system"] {
-        // The 언어 group is partly below the fold: a click on a row of it
-        // that shows must not bring the whole group into view.
-        let name = app.strings.label(id);
-        let tree = pass_of(&ctx, &mut app);
-        let rect = bounds_of(&tree, Role::RadioButton, &name);
-        let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
-        assert!(at.y < tokens::WINDOW_HEIGHT - 1.0, "{id} is not on screen");
-        click(&ctx, at, |ui| app.both(ui));
-        let tree = pass_of(&ctx, &mut app);
-        assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before, "{id}");
-    }
-    assert_eq!(app.saved.user.language, LanguageChoice::System);
+    let name = app.strings.label("settings-margin-snug");
+    let rect = bounds_of(&tree, Role::RadioButton, &name);
+    let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
+    assert!(
+        at.y < tokens::WINDOW_HEIGHT - 1.0,
+        "the row is not on screen"
+    );
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before);
     assert_eq!(app.saved.user.margin, CoverMargin::Snug);
 }
 
@@ -7432,7 +7622,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             strings,
             Screen::About,
             &facts,
-            (&user, None, Covering::On),
+            (&user, None, true, Covering::On),
             None,
         );
     };
@@ -12096,7 +12286,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None, Covering::On),
+            (&UserSettings::default(), None, true, Covering::On),
             None,
         );
     });
@@ -14202,7 +14392,7 @@ fn turning_off_in_settings_stops_the_scheduled_ask() {
     app.strings = Strings::for_system(Locale::Ko, System::Macos);
     app.set_screen(&ctx, Screen::Settings);
     pass_of(&ctx, &mut app);
-    choose_language(&ctx, &mut app, "settings-auto-update-off");
+    choose_row(&ctx, &mut app, "settings-auto-update-off");
     logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
     assert_eq!(script.scheduled_asks(), 0);
     assert_eq!(app.saved.user.auto_update, AutoUpdate::Off);
@@ -17840,7 +18030,78 @@ fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
             wheel_until_inside(ctx, app, &name);
             press(ctx, app, "settings-about");
         }
+        StartScreen::LanguageList => {
+            press(ctx, app, "window-settings");
+            open_language_by_click(ctx, app);
+        }
     }
+}
+
+/// The example's start on the language list: Settings, scrolled so that
+/// the language select's field is in view, its list open by the third
+/// drawn pass, nothing chosen; Escape closes it before it goes back.
+#[test]
+fn opening_on_the_language_list_shows_settings_with_the_list_open() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    assert_eq!(app.screen, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(language_field(&tree)), "in view before any pass");
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(language_open(&ctx), "the list is not open");
+    assert!(in_view(language_field(&tree)), "the field is out of view");
+    assert_eq!(app.saved.user, UserSettings::default());
+    escape(&ctx, &mut app);
+    assert!(!language_open(&ctx));
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// One drawn pass of `app` with no input, its window focused or not.
+fn pass_focused(ctx: &egui::Context, app: &mut App, focused: bool) -> Tree {
+    let size = (tokens::WINDOW_HEIGHT, focused);
+    frame_high(ctx, size, Vec::new(), |ui| app.both(ui))
+}
+
+/// The select acts only in a focused window: a start on the language list
+/// in a window that gets the focus three passes late still opens the list
+/// within a few passes after the focus arrives, and the wish then ends.
+#[test]
+fn the_language_list_start_waits_for_the_windows_focus() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    for _ in 0..3 {
+        pass_focused(&ctx, &mut app, false);
+    }
+    assert!(!language_open(&ctx), "open in an unfocused window");
+    let opened = (0..5).any(|_| {
+        pass_of(&ctx, &mut app);
+        language_open(&ctx)
+    });
+    assert!(opened, "the list did not open after the focus arrived");
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.list_wish, None, "the wish outlived the opening");
+    assert!(language_open(&ctx), "the list closed again");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// In a window that never gets the focus the start's wish ends at its
+/// bound, with the list closed and nothing chosen.
+#[test]
+fn the_language_list_start_ends_at_its_bound_in_a_window_never_focused() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    for _ in 0..=LIST_WISH_PASSES {
+        pass_focused(&ctx, &mut app, false);
+    }
+    assert_eq!(app.list_wish, None, "the wish outlived its bound");
+    assert!(!language_open(&ctx));
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "the dropped wish opened the list");
+    assert_eq!(app.saved.user, UserSettings::default());
 }
 
 #[test]
