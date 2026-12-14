@@ -24,7 +24,7 @@ use garim_core::test_support::{
 use garim_core::{
     CaptureTime, CoverPlan, CoverPolicy, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting,
     FacePose, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput,
-    RegionDraw, Slot, TrackId, WholeFrameFill,
+    RegionDraw, Slot, TrackId,
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
@@ -180,8 +180,7 @@ fn cover_allocates_nothing_after_construction() {
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         PolicyOutput::FaceNotFound(StrongBlur),
-        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+        PolicyOutput::FaceNotFound(WholeFrameCover),
         PolicyOutput::FaceNotFound(ShowAsIs),
         PolicyOutput::FaceNotFound(FaceLostSetting::Freeze),
         PolicyOutput::NoPerson,
@@ -274,14 +273,13 @@ fn background_effect_allocates_nothing_per_frame() {
 }
 
 /// Every whole-frame and per-face policy.
-fn every_policy() -> [PolicyOutput; 8] {
+fn every_policy() -> [PolicyOutput; 7] {
     use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
     [
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         PolicyOutput::FaceNotFound(StrongBlur),
-        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+        PolicyOutput::FaceNotFound(WholeFrameCover),
         PolicyOutput::FaceNotFound(ShowAsIs),
         PolicyOutput::FaceNotFound(Freeze),
         PolicyOutput::NoPerson,

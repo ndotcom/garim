@@ -579,3 +579,12 @@ remains a fact of the design, stated here and in `privacy-invariants.md`;
 no rule required the option's text to carry it. Do not put it back into
 that line without their word.
 
+**The third change (2026-12-14).** The policy's picture fill is deleted:
+`FaceLostSetting::WholeFrameCover` carries nothing any more, the renderer's
+whole-frame cover has one arm, and the status row and string for a picture
+cover are gone. The whole-frame cover is the solid black frame by
+construction. The bundled picture is still drawn by one path, the
+background effect 이미지 (ADR-0028); tests that looked at the picture
+through the cover now look through that effect with no matte, and the
+golden image of the fitted picture matched without being regenerated.
+

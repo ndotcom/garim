@@ -14,16 +14,15 @@
 
 use garim_core::{
     CoverMargin, Covering, FaceLostSetting, FrameSize, PersonSignal, PixelRect, Recovery, Stage,
-    StageError, WholeFrameFill,
+    StageError,
 };
 
 use super::{FRAME_MS, Face, Script, Sequence};
 
-/// The four face-lost settings.
-pub const SETTINGS: [FaceLostSetting; 4] = [
+/// The three face-lost settings that run through these sequences.
+pub const SETTINGS: [FaceLostSetting; 3] = [
     FaceLostSetting::StrongBlur,
-    FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-    FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+    FaceLostSetting::WholeFrameCover,
     FaceLostSetting::ShowAsIs,
 ];
 

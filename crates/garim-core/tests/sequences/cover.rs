@@ -73,7 +73,7 @@ impl Cover for RegionsOnlyCover {
             input.policy(),
             PolicyOutput::FaceNotFound(
                 FaceLostSetting::StrongBlur
-                    | FaceLostSetting::WholeFrameCover(_)
+                    | FaceLostSetting::WholeFrameCover
                     | FaceLostSetting::Freeze
             ) | PolicyOutput::Neutral
         );

@@ -8,7 +8,7 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameBuffer, Matte, OutputLoan,
-    PolicyConfig, PolicyOutput, RegionDraw, StageError, WholeFrameFill, compose_with_matte,
+    PolicyConfig, PolicyOutput, RegionDraw, StageError, compose_with_matte,
 };
 use garim_render::hooks::{flat_matte, soft_edge_matte};
 use garim_render::{BackgroundEffect, FrameCover, RenderSettings};
@@ -96,11 +96,20 @@ fn strong_blur_of(camera: &FrameBuffer) -> FrameBuffer {
     draw_with(settings(CoverStyle::Mosaic), camera, BLUR, &[])
 }
 
-/// The fitted picture, as the whole-frame picture cover draws it.
+/// The fitted picture, as a separate cover of another style than the
+/// tests' draws it alone (마스크 with the hold off; the tests draw
+/// 모자이크, or 마스크 with the hold on): 이미지 under `NoPerson` with no
+/// matte. This is a cross-check between two paths of the renderer (the
+/// picture-alone copy against the backdrop of the matte composite), not an
+/// independent expectation: the picture's fitted bytes are not public. The
+/// independent proof of the picture-alone bytes is the golden
+/// `whole_frame_image`.
 fn the_picture() -> FrameBuffer {
-    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-    let mut cover = bg_cover(settings(CoverStyle::Mosaic));
-    draw_m(&mut cover, &camera(), image, &[], None)
+    let mut cover = bg_cover(with_effect(
+        settings(CoverStyle::Mask),
+        BackgroundEffect::Picture,
+    ));
+    draw_m(&mut cover, &camera(), PolicyOutput::NoPerson, &[], None)
 }
 
 /// The backdrop of `effect` alone: the strong blur or the picture.
@@ -667,7 +676,7 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
             let expected = match (policy, effect) {
                 (
                     PolicyOutput::FaceNotFound(
-                        FaceLostSetting::WholeFrameCover(_) | FaceLostSetting::Freeze,
+                        FaceLostSetting::WholeFrameCover | FaceLostSetting::Freeze,
                     ),
                     _,
                 ) => draw_m(&mut bg_cover(plain), &camera, policy, regions, None),

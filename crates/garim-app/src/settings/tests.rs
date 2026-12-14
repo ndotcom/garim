@@ -356,7 +356,7 @@ fn variant_counts() -> [(usize, usize); 13] {
     // it, so a new face-lost variant in the core must be mapped there too.
     let face_lost_setting = |it: FaceLostSetting| match it {
         FaceLostSetting::StrongBlur
-        | FaceLostSetting::WholeFrameCover(_)
+        | FaceLostSetting::WholeFrameCover
         | FaceLostSetting::ShowAsIs
         | FaceLostSetting::Freeze => 4,
     };
@@ -498,7 +498,7 @@ fn pipeline_sends_solid_for_the_cover_when_no_picture_exists() {
     };
     assert_eq!(
         settings.pipeline(false).face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
+        FaceLostSetting::WholeFrameCover
     );
 }
 
@@ -513,10 +513,7 @@ fn pipeline_maps_each_face_lost_choice_whether_or_not_a_picture_exists() {
             .pipeline(picture)
             .face_lost
         };
-        assert_eq!(
-            with(FaceLost::Cover),
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
-        );
+        assert_eq!(with(FaceLost::Cover), FaceLostSetting::WholeFrameCover);
         assert_eq!(with(FaceLost::Blur), FaceLostSetting::StrongBlur);
         assert_eq!(with(FaceLost::Freeze), FaceLostSetting::Freeze);
         assert_eq!(with(FaceLost::AsIs), FaceLostSetting::ShowAsIs);
@@ -777,11 +774,7 @@ fn the_cover_option_always_asks_for_the_solid_fill() {
                 };
                 let case = format!("{style:?} {background:?} {ready:?}");
                 let asked = settings.pipeline_with(ready);
-                assert_eq!(
-                    asked.face_lost,
-                    FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-                    "{case}"
-                );
+                assert_eq!(asked.face_lost, FaceLostSetting::WholeFrameCover, "{case}");
                 let named = background == BackgroundEffect::Picture && ready.is_some();
                 let expected = if named { ready } else { None };
                 assert_eq!(asked.render.picture, expected, "{case}");
@@ -794,10 +787,7 @@ fn the_cover_option_always_asks_for_the_solid_fill() {
 fn pipeline_settings_follow_the_user_settings() {
     let settings = all_changed();
     let pipeline = settings.pipeline(true);
-    assert_eq!(
-        pipeline.face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
-    );
+    assert_eq!(pipeline.face_lost, FaceLostSetting::WholeFrameCover);
     assert_eq!(pipeline.margin, CoverMargin::VeryGenerous);
     assert_eq!(
         pipeline.render,
@@ -817,10 +807,7 @@ fn pipeline_settings_follow_the_user_settings() {
     );
     for (face_lost, expected) in [
         (FaceLost::Blur, FaceLostSetting::StrongBlur),
-        (
-            FaceLost::Cover,
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-        ),
+        (FaceLost::Cover, FaceLostSetting::WholeFrameCover),
         (FaceLost::AsIs, FaceLostSetting::ShowAsIs),
         (FaceLost::Freeze, FaceLostSetting::Freeze),
     ] {
@@ -897,7 +884,7 @@ fn pipeline_true_names_the_chosen_picture() {
     for picture in [true, false] {
         assert_eq!(
             settings.pipeline(picture).face_lost,
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+            FaceLostSetting::WholeFrameCover,
             "{picture}"
         );
     }

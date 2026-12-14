@@ -28,7 +28,6 @@ use garim_capture::fake::{FakeCapture, open_fake};
 use garim_core::{
     CaptureErrorKind, Cover, CoverInput, Covering, FaceLostSetting, Fallback, Frame, FrameMut,
     FrameSize, PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError,
-    WholeFrameFill,
 };
 use garim_render::{FrameCover, MaskKind, MosaicSize, RenderSettings};
 use garim_vcam::fake::{FakeDriver, Sent};
@@ -1499,7 +1498,7 @@ fn wake_from_sleep_at_the_same_size_sends_the_neutral_frame() {
 #[test]
 fn model_returns_nothing_follows_the_cover_policy() {
     use FaceLostSetting::*;
-    for face_lost in [StrongBlur, WholeFrameCover(WholeFrameFill::Solid), ShowAsIs] {
+    for face_lost in [StrongBlur, WholeFrameCover, ShowAsIs] {
         let mut harness = Setup {
             detect: script(|_| NOTHING),
             settings: settings(face_lost),
@@ -1793,7 +1792,7 @@ fn sequence() -> Vec<(u64, [Option<garim_core::PixelRect>; 2])> {
 fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_setting() {
     use FaceLostSetting::*;
     let grace = PolicyConfig::default().grace_period().as_millis() as u64;
-    for face_lost in [StrongBlur, WholeFrameCover(WholeFrameFill::Solid), ShowAsIs] {
+    for face_lost in [StrongBlur, WholeFrameCover, ShowAsIs] {
         let frames = sequence();
         let script_frames = frames.clone();
         let mut harness = Setup {
@@ -3672,7 +3671,7 @@ fn a_freeze_plan_drawn_solid_may_be_held() {
     harness.next();
     harness.send(1, 0);
     let solid = harness.send(2, 600);
-    let drawn = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    let drawn = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     assert_eq!(solid.policy, drawn);
     harness.deliver(3, 633);
     harness.detector.wait_held(1);
@@ -5410,7 +5409,7 @@ fn the_freeze_under_the_default_style_sends_the_solid_cover_after_a_brief_loss_n
         assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
     }
     // Past it: no frame the freeze may send, so the solid cover.
-    let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     for (n, millis) in [(7, time_of(4) + 2_000), (8, time_of(4) + 2_100)] {
         let sent = harness.send(n, millis);
         assert_eq!(sent.policy, solid, "frame {n}: {sent:?}");
@@ -5875,11 +5874,20 @@ fn a_stand_pair_drawn_live_may_be_held() {
     assert_eq!(again.bytes, live.bytes);
 }
 
-/// The window's default settings with the whole-frame cover's 이미지 fill
-/// and picture `id` named: a picture in use.
-fn image_fill(id: std::num::NonZeroU8) -> Settings {
+/// The window's default settings under the whole-frame cover with picture
+/// `id` named and the background effect off. The product names a picture
+/// only under the background effect 이미지 (`UserSettings::pipeline_with`);
+/// this sets `render.picture` directly so that a pick changes the render
+/// settings while the frame keeps the camera picture, whose frame-number
+/// tag these helpers read (the background effect would overwrite it).
+fn picture_named(id: std::num::NonZeroU8) -> Settings {
     let mut settings = garim_app::settings::UserSettings::default().pipeline_with(Some(id));
-    settings.face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    settings.face_lost = FaceLostSetting::WholeFrameCover;
+    assert_eq!(
+        settings.render.background,
+        garim_render::BackgroundEffect::None,
+        "premise"
+    );
     settings.render.picture = Some(id);
     settings
 }
@@ -5887,23 +5895,20 @@ fn image_fill(id: std::num::NonZeroU8) -> Settings {
 /// A picture picked in the window while one is in use changes the render
 /// settings, so the loop builds a new cover, which has no kept frame: the
 /// frame after the pick is live, with the face that stood covered by the
-/// blur the renderer draws for it, never the kept picture. The picture is
-/// in use here through the whole-frame cover's 이미지 fill, the setting
-/// under which these helpers can read the frame number (the background
-/// effect overwrites it).
+/// blur the renderer draws for it, never the kept picture.
 #[test]
 fn a_pick_during_a_stand_blurs_that_face() {
     use garim_app::artwork::BackgroundPicture;
     let first = BackgroundPicture::default().id();
     let mut harness = Setup {
-        settings: image_fill(first),
+        settings: picture_named(first),
         verdicts: script(masked_on_the_first_run),
         ..Setup::default()
     }
     .start();
     stood_after_the_first_run(&mut harness);
     let sea = BackgroundPicture::Sea;
-    harness.pipeline().set_settings(image_fill(sea.id()));
+    harness.pipeline().set_settings(picture_named(sea.id()));
     let live_at = STOOD + 1;
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");
@@ -7257,7 +7262,7 @@ fn frozen_then(change: fn(&mut Settings)) -> Sent {
 /// the solid cover is sent, in each case black, whatever the colour.
 #[test]
 fn a_change_of_kind_ends_the_freeze_as_a_colour_change_does() {
-    let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     let changes: [fn(&mut Settings); 2] = [
         |settings| settings.render.mask_kind = MaskKind::ThreePanel,
         |settings| settings.render.colour = OTHER_COLOUR,

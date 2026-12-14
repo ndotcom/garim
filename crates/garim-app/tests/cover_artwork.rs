@@ -3,8 +3,9 @@
 //! draws the file its name says, the emoji sources are the recorded
 //! files, and in the loop the pictures are drawn over the fill, or, when
 //! they cannot be loaded, every frame is neutral. The whole-frame cover
-//! draws the background picture while no face is found, and the solid fill
-//! when there is none, and reports which.
+//! draws black while no face is found, whatever background picture is
+//! stored, and reports it; the background effect 이미지 draws the stored
+//! picture, and a picked one replaces it.
 
 #![expect(
     clippy::unwrap_used,
@@ -34,7 +35,7 @@ use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
     CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, LandmarkPoint, PixelFormat,
-    PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
+    PolicyOutput, Recovery, Stage, StageError,
 };
 use garim_render::{
     Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
@@ -381,21 +382,16 @@ fn with_background(background: Option<CoverPicture>) -> BundledArtwork {
     }
 }
 
-/// A loop on `artwork` whose model finds nothing and errs on the frames
-/// `fails` names, with the whole-frame cover's 이미지 fill asked for.
-fn image_cover_loop(artwork: BundledArtwork, fails: fn(u32) -> bool) -> Harness {
-    image_cover_loop_with(artwork, fails, Step::Fail(DETECT_RETRY), PACED)
-}
-
-/// [`image_cover_loop`] whose model does `failure` on the frames `fails`
-/// names, under `limits`.
-fn image_cover_loop_with(
+/// A loop on `artwork` under `face_lost` whose model finds nothing and does
+/// `failure` on the frames `fails` names, under `limits`; its start-up
+/// frame read.
+fn cover_loop_with(
     artwork: BundledArtwork,
+    face_lost: FaceLostSetting,
     fails: fn(u32) -> bool,
     failure: Step,
     limits: Limits,
 ) -> Harness {
-    let face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
     let mut harness = Setup {
         detect: script(move |n| if fails(n) { failure } else { NOTHING }),
         settings: settings(face_lost),
@@ -406,21 +402,6 @@ fn image_cover_loop_with(
     harness.next();
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     harness
-}
-
-#[test]
-fn image_cover_follows_cover_policy_when_model_returns_nothing() {
-    let mut harness = image_cover_loop(with_background(Some(quadrants())), |_| false);
-    let sent = harness.send(2, 600);
-    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
-    let expected: Vec<u8> = (0..HEIGHT)
-        .flat_map(|y| (0..WIDTH).flat_map(move |x| quadrant_pixel(x, y)))
-        .collect();
-    assert!(sent.bytes == expected, "the frame is not the picture");
-    assert_eq!(bare_pixels(&sent, 2, whole_frame()), 0);
-    let status = harness.wait_status(|status| status.sent == 3);
-    assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(image)));
 }
 
 /// 영상을 끄기 as the window asks for it, with a background picture that
@@ -446,16 +427,25 @@ fn the_cover_option_sends_and_reports_the_solid_fill() {
     harness.next();
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
     let sent = harness.send(2, 600);
-    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let solid = FaceLostSetting::WholeFrameCover;
     assert_eq!(sent.policy, PolicyOutput::FaceNotFound(solid));
     assert!(filled(&sent, whole_frame(), WHOLE_FRAME_BLACK));
     let status = harness.wait_status(|status| status.sent == 3);
     assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(solid)));
 }
 
+/// Under 영상을 끄기 with a background picture that decodes, a model error
+/// or time-out sends the neutral frame, not the black frame.
 #[test]
-fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
-    let mut harness = image_cover_loop(with_background(Some(quadrants())), |n| n == 2);
+fn whole_frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+    let solid = FaceLostSetting::WholeFrameCover;
+    let mut harness = cover_loop_with(
+        with_background(Some(quadrants())),
+        solid,
+        |n| n == 2,
+        Step::Fail(DETECT_RETRY),
+        PACED,
+    );
     let sent = harness.send(2, 600);
     assert!(is_neutral(&sent), "{sent:?}");
     let status = harness.wait_status(|status| status.sent == 3);
@@ -463,8 +453,9 @@ fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     drop(harness);
     // The time-out: the model hangs on frame 2; the watchdog's neutral
     // frames are sent in its place.
-    let mut harness = image_cover_loop_with(
+    let mut harness = cover_loop_with(
         with_background(Some(quadrants())),
+        solid,
         |n| n == 2,
         Step::Hold([None, None]),
         WATCHDOG,
@@ -489,16 +480,6 @@ const STUDIO_FLOOR: [u8; 4] = [0xcb, 0xd6, 0xdd, 0xff];
 /// frame's last row, outside [`FACE_A_REGION`].
 const ON_THE_FLOOR: LandmarkPoint = LandmarkPoint { x: 64, y: 70 };
 
-/// The pixel at [`ON_THE_FLOOR`] of the face-lost cover with the 이미지 fill
-/// drawn from `artwork`.
-fn face_lost_picture_pixel(artwork: BundledArtwork) -> [u8; 4] {
-    let mut harness = image_cover_loop(artwork, |_| false);
-    let sent = harness.send(2, 600);
-    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
-    pixel_at(&sent, ON_THE_FLOOR)
-}
-
 /// The pixel at [`ON_THE_FLOOR`] of a frame under 배경 이미지 drawn from
 /// `artwork` while the segmenter yields no matte (every build fails), so
 /// the picture stands alone outside face A's cover.
@@ -521,13 +502,11 @@ fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8
 }
 
 /// The picture the source decodes (the stored `background-picture`) is the
-/// one both the face-lost cover's 이미지 fill and the 이미지 background draw.
+/// one the 이미지 background draws.
 #[test]
-fn the_stored_background_picture_is_the_one_a_cover_draws() {
+fn the_stored_background_picture_is_the_one_the_background_draws() {
     let studio = || load_with(BackgroundPicture::Studio);
-    assert_eq!(face_lost_picture_pixel(studio().unwrap()), STUDIO_FLOOR);
     assert_eq!(no_matte_background_pixel(studio()), STUDIO_FLOOR);
-    assert_ne!(face_lost_picture_pixel(load().unwrap()), STUDIO_FLOOR);
     assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
 }
 
@@ -571,8 +550,7 @@ fn freeze_loop_finding(found: impl Fn(u32) -> bool + Send + Sync + 'static) -> H
 }
 
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 /// No face ever found, so nothing was kept: the cover draws the solid fill
 /// and says so through the output thread's wrapper, and the frame is sent
@@ -705,27 +683,59 @@ fn artwork_on(backgrounds: &Backgrounds) -> BundledArtwork {
     }
 }
 
-/// The pipeline's settings with the whole-frame cover's 이미지 fill and
-/// picture `id` named: a picture in use, drawn as the whole frame, where
-/// these tests can read it.
+/// The pipeline's settings, as the window sends them, with the background
+/// effect 이미지 and picture `id` named: a picture in use. Under
+/// [`picture_loop`], which yields no matte, every frame after the start-up
+/// wait is that picture alone (ADR-0028, item 4), where these tests can
+/// read it.
 fn image_fill(id: NonZeroU8) -> Settings {
-    let mut settings = UserSettings::default().pipeline_with(Some(id));
-    settings.face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    settings.render.picture = Some(id);
+    let user = UserSettings {
+        background: BackgroundEffect::Picture,
+        ..UserSettings::default()
+    };
+    let settings = user.pipeline_with(Some(id));
+    assert_eq!(settings.render.picture, Some(id), "premise");
     settings
 }
 
+/// What the loops of [`image_fill`] publish once the start-up wait is over
+/// and no face is found: the default face-lost setting.
+const LOST: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+
+/// The default settings' mask colour as a BGRA pixel: what 이미지 draws
+/// when the cover holds no picture (ADR-0028, item 5).
+fn mask_colour() -> [u8; 4] {
+    let colour = UserSettings::default().colour.bgr();
+    [colour.blue, colour.green, colour.red, 0xFF]
+}
+
 /// A loop on the real factory over `backgrounds`, started with `settings`,
-/// whose model finds nothing; its start-up frame read.
+/// whose model finds nothing and whose segmenter never builds, so no frame
+/// has a matte; its start-up frame read.
 fn picture_loop(backgrounds: &Backgrounds, settings: Settings) -> Harness {
     let mut harness = Setup {
         detect: script(|_| NOTHING),
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
         settings,
         ..Setup::default()
     }
     .start_with_cover(cover_factory(Ok(artwork_on(backgrounds)), size()));
     harness.next();
     harness
+}
+
+/// Delivers frame `n` and returns the next sent frame, asserting that it
+/// was composed for its send, not sent again: after a settings change a
+/// frame sent again would still show the old picture. Under `PACED` the
+/// output thread sends a frame again only after `Limits::refresh()` (27 s
+/// of real time) without a pair (`pipeline/output.rs`, its run loop), and
+/// these tests deliver every frame at once, so none is sent again and the
+/// closing counts of sends hold.
+fn send_composed(harness: &mut Harness, n: u32, millis: u64) -> garim_vcam::fake::Sent {
+    harness.deliver(n, millis);
+    let (sent, resent) = harness.next_resent();
+    assert!(!resent, "frame {n} was sent again: {sent:?}");
+    sent
 }
 
 /// The picture in use stays while the new one is installed; the settings
@@ -737,10 +747,9 @@ fn a_pick_while_streaming_swaps_the_picture_without_a_neutral_frame() {
     let first = BackgroundPicture::default().id();
     let mut harness = picture_loop(&backgrounds, image_fill(first));
     assert!(is_neutral(&harness.send(1, 0)), "start-up");
-    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
     let sent = harness.send(2, 600);
     assert!(
-        sent.policy == image && picture_alone(&sent, PIC_A),
+        sent.policy == LOST && picture_alone(&sent, PIC_A),
         "{sent:?}"
     );
 
@@ -756,8 +765,8 @@ fn a_pick_while_streaming_swaps_the_picture_without_a_neutral_frame() {
     }
     harness.pipeline().set_settings(image_fill(studio.id()));
     for (n, millis) in [(5, 700), (6, 733)] {
-        let sent = harness.send(n, millis);
-        assert!(!is_neutral(&sent) && sent.policy == image, "frame {n}");
+        let sent = send_composed(&mut harness, n, millis);
+        assert!(!is_neutral(&sent) && sent.policy == LOST, "frame {n}");
         assert_eq!(pixel_at(&sent, ON_THE_FLOOR), STUDIO_FLOOR, "frame {n}");
     }
     harness.wait_status(|status| status.sent == 7);
@@ -782,7 +791,7 @@ fn a_loop_started_between_the_slot_and_the_settings_draws_the_old_picture() {
         assert!(picture_alone(&sent, PIC_A), "frame {n}: {sent:?}");
     }
     harness.pipeline().set_settings(image_fill(id(2)));
-    let sent = harness.send(4, 666);
+    let sent = send_composed(&mut harness, 4, 666);
     assert!(picture_alone(&sent, PIC_B), "{sent:?}");
 }
 
@@ -822,7 +831,8 @@ fn equal_settings_build_no_new_cover() {
 }
 
 /// A loop started with settings naming a picture the slot holds no more
-/// (two picks made while it started) draws the solid black, never the
+/// (two picks made while it started) draws 이미지's backdrop in the mask
+/// colour (a missing picture under 이미지, ADR-0028, item 5), never the
 /// neutral frame and never another picture; the newest settings, which the
 /// keeper hands over at the end of that start's turn, bring their picture
 /// on the next frame.
@@ -837,20 +847,20 @@ fn a_loop_started_with_a_picture_the_slot_no_longer_holds_recovers_on_the_next_s
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
         assert!(!is_neutral(&sent), "frame {n}");
-        let black = filled(&sent, whole_frame(), WHOLE_FRAME_BLACK);
-        assert!(black, "frame {n}: {sent:?}");
+        assert!(picture_alone(&sent, mask_colour()), "frame {n}: {sent:?}");
     }
     harness.pipeline().set_settings(image_fill(id(3)));
-    let sent = harness.send(4, 666);
+    let sent = send_composed(&mut harness, 4, 666);
     assert!(picture_alone(&sent, PIC_C), "{sent:?}");
 }
 
 /// A loop that starts at a size the old picture was never fitted for,
 /// after the window installed a new picture but before it handed over the
 /// settings naming it: the old picture is not fitted to the loop's size, so
-/// the cover draws the solid black (never the neutral frame, never the new
-/// picture unasked); the settings naming the new picture bring it on the
-/// next frame. This is the stated limit of about one frame of solid black
+/// 이미지's backdrop is the mask colour (a missing picture under 이미지,
+/// ADR-0028, item 5; never the neutral frame, never the new picture
+/// unasked); the settings naming the new picture bring it on the next
+/// frame. This is the stated limit of about one frame of the solid colour
 /// for a starting loop.
 #[test]
 fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_solid_colour_then_the_new_picture()
@@ -869,11 +879,10 @@ fn a_loop_started_at_another_size_between_the_slot_and_the_settings_draws_the_so
     for (n, millis) in [(2, 600), (3, 633)] {
         let sent = harness.send(n, millis);
         assert!(!is_neutral(&sent), "frame {n}");
-        let black = filled(&sent, whole_frame(), WHOLE_FRAME_BLACK);
-        assert!(black, "frame {n}: {sent:?}");
+        assert!(picture_alone(&sent, mask_colour()), "frame {n}: {sent:?}");
     }
     harness.pipeline().set_settings(image_fill(id(2)));
-    let sent = harness.send(4, 666);
+    let sent = send_composed(&mut harness, 4, 666);
     assert!(picture_alone(&sent, PIC_B), "{sent:?}");
     harness.wait_status(|status| status.sent == 5);
 }

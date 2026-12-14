@@ -596,12 +596,9 @@ macro_rules! under_each_setting_and_margin {
                 whole_frame_cover_solid_snug: 1, 0;
                 whole_frame_cover_solid_generous: 1, 1;
                 whole_frame_cover_solid_very_generous: 1, 2;
-                whole_frame_cover_image_snug: 2, 0;
-                whole_frame_cover_image_generous: 2, 1;
-                whole_frame_cover_image_very_generous: 2, 2;
-                show_as_is_snug: 3, 0;
-                show_as_is_generous: 3, 1;
-                show_as_is_very_generous: 3, 2;
+                show_as_is_snug: 2, 0;
+                show_as_is_generous: 2, 1;
+                show_as_is_very_generous: 2, 2;
             }
         }
     )+};

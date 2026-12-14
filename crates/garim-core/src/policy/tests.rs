@@ -7,7 +7,6 @@ use super::*;
 use crate::error::{CaptureErrorKind, Recovery, Stage};
 use crate::frame::{Frame, FrameBuffer, FrameSize, PixelFormat};
 use crate::output::{OutputLoan, compose};
-use crate::signal::WholeFrameFill;
 use crate::test_support::{FakeCover, fixed_generation};
 use crate::track::{FaceLandmarks, LandmarkPoint};
 use proptest::prelude::*;
@@ -17,10 +16,9 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 const GRACE: u64 = 500;
 
-const SETTINGS: [FaceLostSetting; 5] = [
+const SETTINGS: [FaceLostSetting; 4] = [
     FaceLostSetting::StrongBlur,
-    FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-    FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+    FaceLostSetting::WholeFrameCover,
     FaceLostSetting::ShowAsIs,
     FaceLostSetting::Freeze,
 ];

@@ -56,7 +56,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
     }
 }
 
-/// `settings(style)` with the frame kept for 마지막 화면에서 멈추기.
+/// `settings(style)` with the frame kept for 마지막 장면에서 멈추기.
 pub fn keeping(style: CoverStyle) -> RenderSettings {
     RenderSettings {
         keep_covered: true,
@@ -325,15 +325,13 @@ pub fn mean(buffer: &FrameBuffer, area: PixelRect) -> [u8; 4] {
 
 /// The whole-frame and per-face policies, every face-lost setting and
 /// covering switched off included.
-pub fn every_policy() -> [PolicyOutput; 9] {
+pub fn every_policy() -> [PolicyOutput; 8] {
     use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
-    use garim_core::WholeFrameFill::{Image, Solid};
     [
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         PolicyOutput::FaceNotFound(StrongBlur),
-        PolicyOutput::FaceNotFound(WholeFrameCover(Solid)),
-        PolicyOutput::FaceNotFound(WholeFrameCover(Image)),
+        PolicyOutput::FaceNotFound(WholeFrameCover),
         PolicyOutput::FaceNotFound(ShowAsIs),
         PolicyOutput::FaceNotFound(Freeze),
         PolicyOutput::NoPerson,

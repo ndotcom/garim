@@ -31,16 +31,6 @@ pub enum Covering {
     Off,
 }
 
-/// What a whole-frame cover shows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum WholeFrameFill {
-    /// A solid frame; the default.
-    #[default]
-    Solid,
-    /// An image the user chose; no pixel of the camera picture.
-    Image,
-}
-
 /// The user setting for a person present whose face stays lost after the
 /// grace period (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -48,8 +38,8 @@ pub enum FaceLostSetting {
     /// Strong blur of the whole frame; the default.
     #[default]
     StrongBlur,
-    /// A whole-frame cover.
-    WholeFrameCover(WholeFrameFill),
+    /// A solid black frame; no pixel of the camera picture.
+    WholeFrameCover,
     /// The frame as it is, bare face included; the status line says so while
     /// it happens.
     ShowAsIs,
@@ -58,7 +48,7 @@ pub enum FaceLostSetting {
     /// old by capture time; otherwise the solid whole-frame cover. No pixel
     /// of the current camera frame is sent. The cover keeps the frame and
     /// judges its age; a frame it could not use is sealed as
-    /// `WholeFrameCover(Solid)` (`CoverInput::drew_solid_instead`). A frozen
+    /// `WholeFrameCover` (`CoverInput::drew_solid_instead`). A frozen
     /// frame can show a face, or part of one, that its own frame did not
     /// cover (ADR-0004).
     Freeze,
@@ -200,10 +190,5 @@ mod tests {
     #[test]
     fn face_lost_setting_defaults_to_strong_blur() {
         assert_eq!(FaceLostSetting::default(), FaceLostSetting::StrongBlur);
-    }
-
-    #[test]
-    fn whole_frame_fill_defaults_to_solid() {
-        assert_eq!(WholeFrameFill::default(), WholeFrameFill::Solid);
     }
 }

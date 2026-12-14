@@ -1023,9 +1023,8 @@ mod tests {
         ("pipeline/status.rs", "background=?after.background", 1),
         // `Option<CaptureErrorKind>`: fieldless.
         ("pipeline/status.rs", "standing=?after.capture_standing", 1),
-        // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` and
-        // `WholeFrameFill` are fieldless but for each other (a chosen
-        // picture is a variant with no payload).
+        // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` is
+        // fieldless.
         ("pipeline/status.rs", "published=?after.published", 1),
         // `Option<Fallback>`: fieldless, or a `StageError`.
         ("pipeline/status.rs", "fallback=?after.fallback", 1),
