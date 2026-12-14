@@ -97,6 +97,80 @@ Korean UI at no design cost, under licences we can ship.
 - Bad, because egui has no native controls, so three looks would have to
   be imitated and tested, and Korean text would differ per platform.
 
+## Amendment, 2026-12-14: the window's icons come from Lucide
+
+**What is decided, and by whom.** The window's icons (the settings gear,
+the help mark, the mark of a link that opens elsewhere, the back arrow, the
+close cross, the chevrons, the globe) are Lucide's, in place of Garim's own
+drawings of them. The maintainer, 2026-12-14, shown one picture of the gear,
+the link mark and the help mark in Lucide and in SEED's icon set
+(`daangn/seed-icon`, Apache-2.0, filled outlines): "Lucide 로 가자". SEED's
+set has no mark for "opens elsewhere" (its nearest is a share mark), so with
+it one glyph would have stayed Garim's own beside a second hand; Lucide has
+every glyph the window needs. Garim's own marks stay where they carry
+Garim's own meaning: the tick, its badge, the radio mark, the mask-shape
+outlines and the tray glyphs.
+
+**What is bundled.** Lucide's SVG files, unmodified, at its tag 1.91.0, in
+`assets/icons/`, with Lucide's own `LICENSE` file whole (the ISC licence of
+Lucide's contributors, and the MIT notice of the Feather project, Cole
+Bemis, for the icons Lucide derived from it: the file lists them by name)
+and a `SOURCES.md` giving, per file, its address at that tag and its
+SHA-256, as `assets/covers/SOURCES.md` does for the emoji (ADR-0015 is the
+precedent for a bundled third-party asset). Six files with the slice that
+first draws them (`settings`, `circle-question-mark`, `external-link`,
+`arrow-left`, `x`, `chevron-right`) and two with the slice that needs them
+(`chevron-down`, `globe`); a test fails when a bundled file is not drawn.
+Both licences allow bundling under GPL-3.0-or-later. `THIRD_PARTY.md` gains
+the row, the layout in `CLAUDE.md` the folder, and the list of asset
+licences that packaging requires the entry, in the change that adds the
+files; the `license-auditor` reads that change.
+
+**How they are drawn, and why not the other ways.** The files are embedded
+at compile time. A small parser of Garim's own reads the closed subset
+these files use (the path commands M, L, H, V, C, A in both cases, and
+`circle`) when an icon is first drawn; each sub-path (one `d` can hold
+several, and a file several paths) is painted as one stroke of a twelfth
+of the icon's box (Lucide's 2 on its grid of 24), with a
+filled circle of half that width at every open end and every join, which
+gives Lucide's round caps and joins (the toolkit's strokes have neither).
+The parser is total: a file outside the subset is an error, the icon is
+not drawn, and a test over every bundled file fails; it never panics and
+never guesses. It reads only files compiled into Garim. No crate is added.
+
+Considered, and compared by pictures at 1x, 1.25x, 1.5x and 2x in both
+themes (the UI lane, 2026-12-14):
+
+- Lucide's official icon font, painted as text: what most applications on
+  this toolkit and its neighbours do (`egui_phosphor`,
+  `egui_material_icons`, iced's built-in icons). No parser at all. Lost: at
+  1x and 1.25x its glyphs come out thinner, greyer and slightly smaller
+  than strokes, faint in a 12 pt box, beside Garim's own marks, which are
+  strokes of the same painter; it would bundle a font of about 1 MB (or a
+  recorded subset) for eight glyphs; and Lucide's own documentation advises
+  against its font beyond prototyping.
+- An SVG renderer as a dependency (what Zed and Rerun do): lost on the
+  dependency.
+- Pictures rendered ahead and tinted: lost: soft at fractional scales.
+- The geometry carried into the source by hand as data: lost: a hand
+  translation has to be proven faithful, and the copied paths would carry
+  Lucide's notice inside a source file; reading the unmodified files has
+  neither cost.
+
+Precedent for the chosen way, read at source by the UI lane's research
+(they disagree with the font's and the renderer's users above; the
+pictures decided for Garim): penumbra, an application on the same toolkit,
+keeps path strings and parses a subset when it paints
+(`alexanderalber/penumbra`, `crates/ui/src/icons.rs`, commit cbcf4d1: path
+data on a grid of 24 painted as strokes, with a dot at each open end for
+the round caps); gamut, another, draws a filled circle of half the stroke's
+width at each open end (`dcervelli/gamut`, `src/ui/icon.rs`, commit
+57fd3f9); Android's VectorDrawable keeps path strings and parses them at
+run time (`libs/hwui/PathParser.cpp`).
+
+**Sizes** are a look decision of the UI lane's, made from built pictures
+and recorded in `docs/ui-spec.md` with the slice.
+
 ## More Information
 
 - `docs/design/README.md`, `docs/ui-spec.md` (v5).

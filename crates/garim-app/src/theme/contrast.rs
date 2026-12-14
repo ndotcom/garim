@@ -195,7 +195,7 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         BLOCK,
         Text,
-        "chrome::title; settings_view::text; about_view::text; controls::chosen_name; the \
+        "chrome::title; settings_view::text; about_view::text; the \
          icons of chrome's Painted::button, settings_view::about_row and about_view::link_row, \
          and controls::shape_outline (marks, held to the text's 4.5)",
     ),
@@ -611,7 +611,11 @@ const OWN_TEST: &[(&str, &str)] = &[
 /// (`controls::shape_group`, `stroke-neutral-weak` on the block): each
 /// button is identified by its outline in `fg-neutral`, which meets the
 /// text's 4.5 on the block, and WCAG's Understanding of 1.4.11 asks no 3:1
-/// of a boundary where the control is identified by its icon.
+/// of a boundary where the control is identified by its icon. So is the
+/// 1-point line of `controls::mask_row` (`stroke-neutral-weak` on the
+/// block): 1.4.11 asks 3:1 of user interface components and of graphics
+/// needed to understand the content, and a line between groups is
+/// neither: the shape buttons and the swatches identify themselves.
 const DECORATION: &[(&str, &str)] = &[
     (
         "palette-gray-300",
@@ -619,8 +623,8 @@ const DECORATION: &[(&str, &str)] = &[
     ),
     (
         "bg-layer-basement",
-        "chrome::frame and egui's panel fill, behind the bar and the block: \
-         nothing is drawn on it",
+        "chrome::frame and egui's panel fill, behind the bar and the block, and \
+         settings_view::divider, the band between Settings' groups: nothing is drawn on it",
     ),
     (
         "fg-disabled",

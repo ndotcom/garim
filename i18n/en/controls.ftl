@@ -17,7 +17,7 @@ controls-style-off = Off
 # draft (covering off): not yet confirmed by the maintainer
 controls-off-note = Faces are not covered
 # draft (mask shape): not yet confirmed by the maintainer
-controls-mask-shape = Mask shape
+controls-mask-shape = Mask type
 # draft (mask shape): not yet confirmed by the maintainer
 controls-mask-shape-first = First
 # draft (mask shape): not yet confirmed by the maintainer

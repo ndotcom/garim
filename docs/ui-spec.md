@@ -198,9 +198,15 @@ resizable in height only. From top to bottom:
 - **Three controls** directly under the preview, on the same surface with no
   divider between them:
   - 가리는 방식: 마스크 / 모자이크 / 이모지 / 비활성
-  - 마스크 색: two shape buttons, a 1 px divider, then six round
-    swatches, all of a swatch's 32 px and at the swatches' 16 px gaps;
-    the selected colour's name at the right end of the label row
+  - 마스크 종류 and 마스크 색상: two shape buttons, a 1 px divider,
+    then six round swatches, all of a swatch's 32 px and at the
+    swatches' 16 px gaps. Two titles stand over the row in place of
+    the one 마스크 색: 마스크 종류 at the row's left, over the shape
+    buttons, and 마스크 색상 starting at the first swatch's x
+    (maintainer, 2026-12-14: "타이틀을 '마스크 종류', '마스크 색상'
+    으로 해당부분의 x좌표로 각각 놓으면"). The selected colour's name
+    is not shown (maintainer, 2026-12-14: the name's text is removed;
+    each swatch keeps its name for a screen reader)
   - 배경: 그대로 / 흐림 / 이미지
   The 배경 row came with the background effect (#676; maintainer,
   2026-12-02, on the layout leaving room for it).
@@ -212,9 +218,9 @@ so changing the mode never moves the other controls or resizes the window.
 
 | 가리는 방식 | Middle control |
 | --- | --- |
-| 마스크 | 마스크 색: two shape buttons, a divider, six swatches; colour name on the right |
+| 마스크 | 마스크 종류: two shape buttons; a divider; 마스크 색상: six swatches; no colour name shown |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
-| 이모지 | 이모지: six choices, name on the right |
+| 이모지 | 이모지: six choices; no name shown (maintainer, 2026-12-14: "설명텍스트 여기도 제거") |
 | 비활성 | no control: one sentence, "얼굴을 가리지 않아요" |
 
 비활성 switches face covering off (ADR-0004's amendment of 2026-12-13;
@@ -259,13 +265,14 @@ button is round, a swatch's size, with the swatch's 1 px
 is not a mark of choice and not the focus ring, which is round here as
 a swatch's. The drawing inside identifies the button and stays clear of
 the tick badge; the edge is decoration. For a screen
-reader the two buttons are a group of their own, "마스크 모양" / "Mask
-shape", with the items "첫 번째" / "두 번째" ("First" / "Second"); the
-swatches' group keeps "마스크 색". The cost of no names, stated: a
+reader the two buttons are a group of their own, named as its visible
+title, "마스크 종류" ("Mask type", a draft; it was "마스크 모양" until
+2026-12-14: one string for what is seen and what is read aloud), with
+the items "첫 번째" / "두 번째" ("First" / "Second"); the swatches'
+group is "마스크 색상" ("Mask colour", a draft). The cost of no names, stated: a
 screen-reader user learns that there are two shapes and which is chosen,
 not what either looks like; a sighted user gets the tick and the preview,
-no text. The label 마스크 색 stands above a row that begins with the shape
-buttons. The choice is stored (`mask-shape` = `first` | `second`: the
+no text. The title names the group, never a shape. The choice is stored (`mask-shape` = `first` | `second`: the
 file's words are ordinals too; a file without the key, or with another
 value, reads as the first, the shape every Garim drew before the choice
 existed; an unknown value gives one warning that names the key and not
@@ -999,6 +1006,17 @@ operating-system notification needs a permission and can be switched off.
 
 ## 7. Settings (one screen)
 
+A band separates the groups (maintainer, 2026-12-14: "구분선 1px 이거
+하라는게 아니라 ui 컴포넌트중에 굵은 구분선 있잖아 그거 하자구"): 8 px
+high, the list's full width, filled with `bg-layer-basement`, between
+one group and the next and before the 가림 정보 row; none above the
+first group, none after the last, none inside a group. SEED has no
+8 px divider component; this is the way its documentation gives
+(`daangn/seed-design`, branch `dev` at 07b0ddaa, the Divider page:
+"8px Divider는 존재하지 않습니다. Basement Layer 위에 Default Layer를
+올리고 그 사이에 간격을 두는 방식으로 구현해주세요."). In the dark
+theme the band is black on the layer's #16171b.
+
 | Setting | Values |
 | --- | --- |
 | 카메라 (the first group; shown when the list of cameras has more than one camera, or a chosen camera is stored, once a list was made; hidden otherwise and before any list made since the camera system could start exists) | 기본 카메라 (default; "기본 카메라 (<name>)" when the list tells which camera a default start would open) / each listed camera by its name (cut to 64 characters; " (2)", " (3)" after a repeated name; a camera whose id or name is longer than 512 bytes is not offered, since it could not be read back from the file) / when the stored camera is not in the list, its stored name with "· 연결되지 않음", selected. The choice is stored at once. The camera in use changes when the next loop starts: with no application reading Garim Camera, when the main screen is shown again; with one reading, about five seconds after it has stopped, if the main screen is shown then (the preview shows the preparing state for the length of a start), or else when the main screen is next shown. While a video app keeps the loop the camera in use does not change; then a note under the group: "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요". |
@@ -1317,9 +1335,10 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   that came from the keyboard; a click chooses an item without showing
   the ring, and does not take focus away from a control that had it.
   Each item has a name and a selected state; the control has the label
-  as its name (a group with no visible label, the mask's shape buttons,
-  has a name of its own); the name shown at the right of the label row is not a
-  separate element (maintainer, 2026-12-02).
+  as its name (the mask row's two groups each have their visible title
+  as their name); no chosen item's name is shown at the right of a
+  label row since 2026-12-14 (the mask's colour row and the emoji row
+  showed one until then), and each item keeps its own name.
 - Text follows display scaling and a high-contrast theme exists (not in
   0.1.0: 0.1.0 has neither). What 0.1.0 has: every control shows a
   visible focus ring, and the design tokens' contrast is checked by a

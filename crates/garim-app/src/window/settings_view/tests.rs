@@ -1256,3 +1256,356 @@ fn without_the_cover_the_block_is_exactly_as_before() {
         );
     }
 }
+
+// The lines between the groups.
+
+/// The parts of Settings that are not always shown: the camera section
+/// (whether it has rows, whether its note stands), the 언어 note and the
+/// 자동 업데이트 group.
+#[derive(Clone, Copy, Debug)]
+struct Optional {
+    camera: Option<(bool, bool)>,
+    language_note: bool,
+    auto_update: bool,
+}
+
+/// Every group shown, each with its note, and the 가릴 화면 block.
+const EVERYTHING: Optional = Optional {
+    camera: Some((true, true)),
+    language_note: true,
+    auto_update: true,
+};
+
+/// One pass of the whole Settings body in `locale` showing `optional`,
+/// with 화면 전체를 가리기 and its picture stored, tall enough that nothing
+/// scrolls; its tree and its strings.
+fn whole_settings(
+    ctx: &egui::Context,
+    locale: Locale,
+    optional: Optional,
+    events: Vec<egui::Event>,
+) -> (Tree, Strings) {
+    let strings = Strings::for_system(locale, System::Macos);
+    let list = listed(&[("a", "Desk"), ("b", "Room")]);
+    let items = match optional.camera {
+        Some((true, _)) => camera_items(&strings, Some(&list), &CameraChoice::Automatic),
+        _ => CameraItems {
+            labels: Vec::new(),
+            chosen: 0,
+            choices: Vec::new(),
+        },
+    };
+    // The run is English with no system language: a stored Korean changes
+    // the next start, so the note stands; a stored English does not.
+    let language = if optional.language_note {
+        LanguageChoice::Ko
+    } else {
+        LanguageChoice::En
+    };
+    let user = UserSettings {
+        language,
+        ..covering(WholeFrameFill::Image)
+    };
+    let tree = frame_high(ctx, (2000.0, true), events, |ui| {
+        let section = optional.camera.map(|(_, note)| CameraSection {
+            items: &items,
+            note,
+        });
+        let fill = FillSection {
+            link: true,
+            ..no_fill()
+        };
+        let parts = (&user, section, fill, optional.auto_update, Covering::On);
+        settings_view(ui, &strings, parts, &english_start(), None);
+    });
+    (tree, strings)
+}
+
+/// One group as the lines see it: its header's message, when a header is
+/// painted (a camera section with no rows has none; it names the group
+/// too), and the message of the last note under it, when one stands.
+struct Block {
+    header: Option<&'static str>,
+    last_note: Option<&'static str>,
+}
+
+/// The groups `optional` shows, in order.
+fn blocks(optional: Optional) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    if let Some((rows, note)) = optional.camera
+        && (rows || note)
+    {
+        blocks.push(Block {
+            header: rows.then_some(CAMERA_ID),
+            last_note: note.then_some(CAMERA_NOTE_ID),
+        });
+    }
+    blocks.push(Block {
+        header: Some(FACE_LOST_ID),
+        last_note: Some(MASK_NOTE_ID),
+    });
+    blocks.push(Block {
+        header: Some(MARGIN_ID),
+        last_note: None,
+    });
+    blocks.push(Block {
+        header: Some(LANGUAGE_ID),
+        last_note: optional.language_note.then_some(LANGUAGE_NOTE_ID),
+    });
+    if optional.auto_update {
+        blocks.push(Block {
+            header: Some(AUTO_UPDATE_ID),
+            last_note: None,
+        });
+    }
+    blocks
+}
+
+/// The painted bands between the groups: the rects filled with `theme`'s
+/// `bg-layer-basement`, top to bottom.
+fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
+    let fill = tokens::palette(theme).bg_layer_basement.color32();
+    let mut found = Vec::new();
+    each_shape(tree, &mut |shape| {
+        if let egui::Shape::Rect(rect) = shape
+            && rect.fill == fill
+        {
+            found.push(rect.rect);
+        }
+    });
+    found.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    found
+}
+
+/// The painted rect of the header `id`, painted once.
+fn header_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
+    let label = strings.label(id);
+    let painted = crate::window::test_support::painted_texts(tree, &label);
+    let [text] = painted[..] else {
+        panic!("{label} painted {} times", painted.len());
+    };
+    text.galley.rect.translate(text.pos.to_vec2())
+}
+
+/// The bounds of the label node showing the note `id`.
+fn note_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
+    let text = strings.label(id);
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::Label && node.value() == Some(text.as_str()))
+        .unwrap_or_else(|| panic!("no note {text}"));
+    bounds(node)
+}
+
+/// The rect of the group `id`'s rows.
+fn group_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
+    let label = strings.label(id);
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioGroup && node.label() == Some(label.as_str()))
+        .unwrap_or_else(|| panic!("no group {label}"));
+    bounds(node)
+}
+
+/// Where the group `block` ends: 16 under its last note's text, or the
+/// bottom of its last row.
+fn block_end(tree: &Tree, strings: &Strings, block: &Block) -> f32 {
+    match (block.last_note, block.header) {
+        (Some(note), _) => note_rect(tree, strings, note).bottom() + space::X4,
+        (None, Some(header)) => group_rect(tree, strings, header).bottom(),
+        (None, None) => panic!("a block with nothing drawn"),
+    }
+}
+
+/// Where the group `block` starts: its header's text, or its note.
+fn block_start(tree: &Tree, strings: &Strings, block: &Block) -> f32 {
+    match (block.header, block.last_note) {
+        (Some(header), _) => header_rect(tree, strings, header).top(),
+        (None, Some(note)) => note_rect(tree, strings, note).top(),
+        (None, None) => panic!("a block with nothing drawn"),
+    }
+}
+
+/// One band after each group, the last before 가림 정보: each 8 high, the
+/// list's full width from edge to edge (가림 정보's row spans it), starting
+/// where its group ends; the next header's text 16 under its bottom edge
+/// (the header's own padding), or 가림 정보's row right under it.
+fn assert_dividers(tree: &Tree, strings: &Strings, optional: Optional, theme: egui::Theme) {
+    let context = format!("{optional:?} {theme:?}");
+    let lines = dividers(tree, theme);
+    let blocks = blocks(optional);
+    assert_eq!(lines.len(), blocks.len(), "{context}: {lines:?}");
+    let about = rect_of(tree, &strings.label(ABOUT_ID));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    for (index, (line, block)) in lines.iter().zip(&blocks).enumerate() {
+        let context = format!("{context}, band {index}: {line:?}");
+        assert!(near(line.height(), space::X2), "{context}");
+        assert!(near(line.left(), about.left()), "{context}");
+        assert!(near(line.right(), about.right()), "{context}");
+        let end = block_end(tree, strings, block);
+        assert!(near(line.top(), end), "{context}: the group ends at {end}");
+        let below = match blocks.get(index + 1) {
+            Some(next) => {
+                let header = next.header.expect("a header after the first group");
+                header_rect(tree, strings, header).top() - space::X4
+            }
+            None => about.top(),
+        };
+        assert!(near(line.bottom(), below), "{context}: next at {below}");
+    }
+}
+
+/// A context in `theme`.
+fn in_theme(theme: egui::Theme) -> egui::Context {
+    let ctx = themed();
+    ctx.set_theme(theme);
+    ctx
+}
+
+#[test]
+fn a_divider_stands_between_groups_and_never_first_or_last() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for locale in [Locale::En, Locale::Ko] {
+            let (tree, strings) = whole_settings(&in_theme(theme), locale, EVERYTHING, Vec::new());
+            assert_dividers(&tree, &strings, EVERYTHING, theme);
+            // Nothing above the first line but the first group, and the
+            // last stands above 가림 정보, the list's last row.
+            let lines = dividers(&tree, theme);
+            let first = header_rect(&tree, &strings, CAMERA_ID);
+            let about = rect_of(&tree, &strings.label(ABOUT_ID));
+            assert!(lines.iter().all(|line| line.top() > first.bottom()));
+            assert!(lines.iter().all(|line| line.bottom() <= about.top()));
+        }
+    }
+}
+
+#[test]
+fn the_divider_count_follows_the_shown_groups() {
+    let cameras = [
+        None,
+        Some((true, false)),
+        Some((true, true)),
+        // A section with no rows counts only when its note stands.
+        Some((false, true)),
+        Some((false, false)),
+    ];
+    for locale in [Locale::En, Locale::Ko] {
+        for camera in cameras {
+            for auto_update in [true, false] {
+                for language_note in [true, false] {
+                    let optional = Optional {
+                        camera,
+                        language_note,
+                        auto_update,
+                    };
+                    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                        let ctx = in_theme(theme);
+                        let (tree, strings) = whole_settings(&ctx, locale, optional, Vec::new());
+                        assert_dividers(&tree, &strings, optional, theme);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drawn narrower than the window, each band still spans the list from edge
+/// to edge.
+#[test]
+fn the_band_spans_the_lists_full_width() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for locale in [Locale::En, Locale::Ko] {
+            let mut screen = Screen::new(locale, UserSettings::default());
+            screen.ctx.set_theme(theme);
+            let width = size::WINDOW_WIDTH - 100.0;
+            let tree = screen.pass_within(width);
+            let about = rect_of(&tree, &screen.label(ABOUT_ID));
+            let bands = dividers(&tree, theme);
+            assert!(!bands.is_empty(), "{locale:?} {theme:?}");
+            for band in bands {
+                let context = format!("{locale:?} {theme:?}: {band:?} vs {about:?}");
+                assert!((band.left() - about.left()).abs() < 0.01, "{context}");
+                assert!((band.right() - about.right()).abs() < 0.01, "{context}");
+                assert!((band.width() - width).abs() < 0.01, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_divider_is_no_node_and_takes_no_focus() {
+    let cases = [egui::Theme::Light, egui::Theme::Dark]
+        .into_iter()
+        .flat_map(|theme| [(theme, Locale::En), (theme, Locale::Ko)]);
+    for (theme, locale) in cases {
+        let ctx = in_theme(theme);
+        let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
+        // No named, valued or focusable node stands on a band.
+        let lines = dividers(&tree, theme);
+        assert_eq!(lines.len(), blocks(EVERYTHING).len(), "{locale:?}");
+        for node in &tree.nodes {
+            let named = node.label().is_some() || node.value().is_some();
+            let focusable = node.supports_action(egui::accesskit::Action::Focus);
+            if named || focusable {
+                let at = bounds(node);
+                for line in &lines {
+                    let on = at.intersect(*line).is_positive();
+                    assert!(!on, "{locale:?}: {node:?} on {line:?}");
+                }
+            }
+        }
+        // The keyboard visits the groups and links as without the lines.
+        let expected: Vec<Option<String>> = [
+            CAMERA_ID,
+            FACE_LOST_ID,
+            FILL_ID,
+            CHANGE_PICTURE_ID,
+            MARGIN_ID,
+            LANGUAGE_ID,
+            AUTO_UPDATE_ID,
+            ABOUT_ID,
+        ]
+        .into_iter()
+        .map(|id| Some(strings.label(id)))
+        .collect();
+        let order: Vec<Option<String>> = expected
+            .iter()
+            .map(|_| {
+                whole_settings(&ctx, locale, EVERYTHING, key(Key::Tab));
+                let (tree, _) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
+                tree.focus.and_then(|node| node.label().map(str::to_owned))
+            })
+            .collect();
+        assert_eq!(order, expected, "{locale:?}");
+    }
+}
+
+#[test]
+fn no_divider_stands_inside_a_group() {
+    let cases = [egui::Theme::Light, egui::Theme::Dark]
+        .into_iter()
+        .flat_map(|theme| [(theme, Locale::En), (theme, Locale::Ko)]);
+    for (theme, locale) in cases {
+        let ctx = in_theme(theme);
+        let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
+        let lines = dividers(&tree, theme);
+        assert_eq!(lines.len(), blocks(EVERYTHING).len(), "{locale:?}");
+        // Header to rows, row to row, rows to notes, and the indented
+        // block, which lies inside the face-lost group's rows.
+        for block in blocks(EVERYTHING) {
+            let (start, end) = (
+                block_start(&tree, &strings, &block),
+                block_end(&tree, &strings, &block),
+            );
+            for line in &lines {
+                let inside = line.top() >= start - 0.01 && line.top() < end - 0.01;
+                assert!(!inside, "{locale:?}: {line:?} inside {start}..{end}");
+            }
+        }
+        let fill = group_rect(&tree, &strings, FILL_ID);
+        let clear = lines.iter().all(|line| !line.intersect(fill).is_positive());
+        assert!(clear, "{locale:?}");
+    }
+}
