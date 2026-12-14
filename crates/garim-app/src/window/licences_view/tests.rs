@@ -405,8 +405,30 @@ fn every_named_licence_is_an_identifier_not_prose() {
         let words = name.split(|c: char| !c.is_ascii_alphabetic());
         for word in words {
             // Not `or`: SPDX's `-or-later` is part of an identifier.
-            let prose = ["with", "for", "the", "public"].contains(&word);
+            let word = word.to_ascii_lowercase();
+            let prose = ["with", "for", "the", "public"].contains(&word.as_str());
             assert!(!prose, "{}: {name:?} holds {word:?}", entry.key);
+        }
+    }
+}
+
+/// A licence line in words keeps the identifiers of the licences it
+/// names, as they are, in both languages.
+#[test]
+fn the_translated_licence_lines_name_their_identifiers() {
+    let named: [(&str, &[&str]); 4] = [
+        ("onnxruntime", &["MIT"]),
+        ("lucide", &["ISC", "MIT"]),
+        ("fluent-pseudo", &["Apache-2.0", "MIT"]),
+        ("photographs", &["CC0 1.0"]),
+    ];
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        for (key, identifiers) in named {
+            let line = licence_text(entry(key), &strings);
+            for identifier in identifiers {
+                assert!(line.contains(identifier), "{locale:?} {key}: {line}");
+            }
         }
     }
 }
@@ -582,10 +604,11 @@ fn the_notice_shows_its_two_strings_and_the_copyright_line() {
     }
 }
 
-/// Where the window is not in English, the licence names and the
-/// attribution lines, which are English quotations, carry `en`; a
-/// purpose, in the window's language, carries none. In English nothing is
-/// tagged.
+/// Where the window is not in English, the licence identifiers and the
+/// attribution lines written in ASCII, which are English quotations, carry
+/// `en`; an attribution with other script in it (SEED's Korean company
+/// name), a licence line in words and a purpose carry none. In English
+/// nothing is tagged.
 #[test]
 fn the_english_and_korean_text_nodes_carry_their_language() {
     for locale in [Locale::Ko, Locale::Pseudo, Locale::En] {
@@ -600,10 +623,12 @@ fn the_english_and_korean_text_nodes_carry_their_language() {
                 let line = licence_text(entry, &strings);
                 assert_eq!(node_showing(&tree, &line).language(), None, "{locale:?}");
             }
+            // A line with a Korean name in it (SEED's) is not English.
             for line in quoted {
+                let expected = tag.filter(|_| line.is_ascii());
                 assert_eq!(
                     node_showing(&tree, line).language(),
-                    tag,
+                    expected,
                     "{locale:?} {line}"
                 );
             }
@@ -621,6 +646,7 @@ fn the_english_and_korean_text_nodes_carry_their_language() {
 fn a_purpose_beside_its_name_is_never_split() {
     for locale in [Locale::Ko, Locale::Pseudo] {
         let (tree, strings) = drawn(System::Windows, locale);
+        let (mut besides, mut unders) = (0, 0);
         for entry in entries(System::Windows) {
             let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
             let [named] = painted_texts(&tree, &name)[..] else {
@@ -639,6 +665,20 @@ fn a_purpose_beside_its_name_is_never_split() {
             assert!(
                 !beside || rows == 1,
                 "{locale:?}: {purpose} split over {rows} rows beside {name}"
+            );
+            if beside {
+                besides += 1;
+            } else {
+                unders += 1;
+            }
+        }
+        // In the pseudo locale both cases occur, so a layout that always
+        // or never puts the purpose beside its name cannot pass.
+        if locale == Locale::Pseudo {
+            assert!(besides > 0, "premise: some purpose fits beside its name");
+            assert!(
+                unders > 0,
+                "premise: some purpose overflows its name's line"
             );
         }
     }

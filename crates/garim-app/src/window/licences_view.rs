@@ -14,9 +14,11 @@
 //!   record in the tree gives the line, and then the line whole; it claims
 //!   nothing about where the listed parts' licence texts are.
 //! - Licence identifiers and the attributions are quotations, kept here as
-//!   they are; their nodes carry `en` where the window is not in English.
-//!   A licence line in words goes through the translations and carries no
-//!   tag.
+//!   they are. Where the window is not in English, an identifier's node
+//!   and an attribution's written in ASCII carry `en`; an attribution with
+//!   another script in it (SEED's, with a Korean company name) carries no
+//!   tag, as it is not English as a whole. A licence line in words goes
+//!   through the translations and carries no tag.
 
 use egui::{Response, Ui};
 
@@ -289,12 +291,14 @@ pub(crate) fn licences(ui: &mut Ui, strings: &Strings, system: System, warning: 
 /// the whole of it fits there, else on its own line under the name (a
 /// phrase cut after its first words beside the name reads as broken);
 /// under them, muted, its licence and each attribution line, those quoted
-/// in English tagged `en` when `english`.
+/// in English (an identifier, an ASCII line) tagged `en` when `english`.
 fn entry_block(ui: &mut Ui, strings: &Strings, entry: &Entry, english: bool) {
     padded(ui, ROW, |ui| {
         let (name, purpose) = (strings.label(entry.name), strings.label(entry.purpose));
         let (name_token, purpose_token) = (&tokens::T5_REGULAR, &tokens::T4_REGULAR);
-        let room = ui.available_width();
+        // One point to spare, so that rounding at an exact fit cannot wrap
+        // the purpose after all.
+        let room = ui.available_width() - SPARE;
         let beside = one_line_width(ui, &name, name_token)
             + space::X2
             + one_line_width(ui, &purpose, purpose_token)
@@ -314,11 +318,16 @@ fn entry_block(ui: &mut Ui, strings: &Strings, entry: &Entry, english: bool) {
             Licence::Message(id) => (strings.label(id), false),
         };
         quotation(ui, &licence, quoted);
+        // A line with a name in another script (SEED's Korean company
+        // name) is not English as a whole, so it carries no tag.
         for line in entry.attribution {
-            quotation(ui, line, english);
+            quotation(ui, line, english && line.is_ascii());
         }
     });
 }
+
+/// The room left over when a purpose is placed beside its name.
+const SPARE: f32 = 1.0;
 
 /// The width `text` takes in `token`'s style on one line.
 fn one_line_width(ui: &Ui, text: &str, token: &TextToken) -> f32 {
