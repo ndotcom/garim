@@ -513,3 +513,44 @@ Three of them stop the analysis while the effect is off (OBS itself leaves that 
 **Remembering.** Read at source by the UI lane on 2026-12-13: remembered across starts: OBS (a filter's `enabled`, saved and restored), webcamoid (each effect's `enabled`), Zoom (its support article KB0060352: "Zoom will remember your preference"), Teams (its support text: the background persists "until you change it again"); not remembered: Linux-Fake-Background-Webcam (nothing changed while running is saved), and OBS's virtual camera at launch is a per-run flag. A warning that the picture is unfiltered was found in none. All are programs whose effect is an extra; none exists for the cover. Garim does not remember it for now, which is the maintainer's to change after using it; the warning in the window and the tray is Garim's own rule either way.
 
 **In the code from this amendment on, and what is not.** The policy, the drawing and the output's two looks exist; nothing in the product sets the switch off until the window's control is built (a test reads the sources for it). Until the window has a row of its own, a `NotCovering` frame reads in the window and the tray as a bare face shown does (whose present words speak of a face not found: they are not reached, since nothing sets the switch), and nothing keeps the switch across a restart of the loop; both come with the control.
+
+## Amendment, 2026-12-14: the whole-frame cover is black
+
+**What was asked.** Looking at Settings, the maintainer renamed the option
+"cover the whole frame" to 영상을 끄기 with the line "얼굴을 찾을 수 없으면
+화면 통째로 검은색으로 바꿔요" (2026-12-14). Told that the cover was then
+the chosen mask colour (white by default; under 모자이크 and 이모지 the
+colour row is not even shown, so a user could not see which colour would be
+sent) or one of the bundled pictures, and offered "change the behaviour:
+always black, the sub-choice removed" or "wording only", they answered:
+"검은색으로". Asked which black, the mask's swatch 블랙 being a dark grey
+(26282b): "순수검정".
+
+**What is decided.** The whole-frame solid cover is pure black, opaque
+(00 00 00), whatever the mask's colour. The frame that "the last covered
+frame held still" sends when it has no frame it may hold, or after its 60
+seconds, is that same cover (this record's "the solid whole-frame cover",
+reported as such), so it is black too, and the status stays true. The
+neutral frame is another thing and stays mid-grey; the drivers' own
+"not running" frames are grey as well, so a black frame is not confused
+with them, and a later "not running" picture should not be black either.
+The mask colour still colours the mask, the corner fallback of 모자이크 and
+the background effect's backdrop when its picture cannot be drawn
+(ADR-0028).
+
+**Against an earlier reason.** The UI specification records why the option
+had a picture choice: "a plain solid frame reads as a fault". The
+maintainer chose against that reason: the option's new name says what the
+frame is. A black frame is an ordinary thing for a camera to send: this
+record already notes that a muted track gives black frames.
+
+**In three changes.** This one: the renderer draws the two fills black
+(the option's old name and its 단색 / 이미지 rows are still in the window
+for a moment; no string promised the mask colour). Next: the window's
+option gets its new name and line, the 이미지 choice and its rows go, a
+stored choice of it is ignored and dropped at the next save, and the
+status says 검은 화면; the rule files' sentence "a whole-frame cover (a
+solid frame, or a picture …)" is narrowed to the solid black frame with
+that change, when it becomes true. Last: the picture fill is deleted from
+the policy's types.
+

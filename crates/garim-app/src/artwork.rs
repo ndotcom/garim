@@ -1108,9 +1108,10 @@ mod tests {
     const B: [u8; 4] = [0x1A, 0x1B, 0x1C, 0xFF];
     const C: [u8; 4] = [0x2A, 0x2B, 0x2C, 0xFF];
     const D: [u8; 4] = [0x3A, 0x3B, 0x3C, 0xFF];
-    /// [`render`]'s colour, which the whole-frame cover draws with no
-    /// picture.
-    const SOLID: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
+    /// What the whole-frame cover draws with no picture: pure black,
+    /// whatever [`render`]'s colour (ADR-0004, amendment of 2026-12-14).
+    /// Written out here, not taken from the renderer.
+    const SOLID: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
 
     fn id(n: u8) -> NonZeroU8 {
         NonZeroU8::new(n).unwrap()
@@ -1184,7 +1185,7 @@ mod tests {
     }
 
     /// A named picture that is not available is answered with no picture
-    /// (the solid colour), never another picture and never an `Err`.
+    /// (the solid black), never another picture and never an `Err`.
     #[test]
     fn a_named_picture_the_slot_does_not_hold_draws_the_solid_colour() {
         let backgrounds = Backgrounds::of(id(1), Some(plain(A)));
@@ -1297,7 +1298,7 @@ mod tests {
     }
 
     /// A start with no picture (the tests' source builds its artwork so)
-    /// draws the solid colour and fits nothing.
+    /// draws the solid black and fits nothing.
     #[test]
     fn a_factory_made_from_no_pictures_fits_nothing() {
         let backgrounds = Backgrounds::none();

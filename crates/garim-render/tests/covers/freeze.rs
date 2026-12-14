@@ -97,10 +97,10 @@ fn assert_frozen(got: (FrameBuffer, bool), kept: &FrameBuffer) {
     assert_eq!(bytes(&got.0), bytes(kept));
 }
 
-/// Every pixel is the cover colour and the flag is set.
+/// Every pixel is the whole-frame cover's black and the flag is set.
 fn assert_solid(got: (FrameBuffer, bool)) {
     assert!(got.1, "the solid cover was not reported");
-    assert_all(&got.0, whole(&got.0), COLOUR_PIXEL);
+    assert_all(&got.0, whole(&got.0), WHOLE_FRAME_BLACK);
 }
 
 /// A camera picture other than `pattern`, so a frame drawn from it differs.
@@ -126,7 +126,7 @@ fn a_frozen_picture_is_the_last_covered_one_byte_for_byte() {
 }
 
 /// With a kept frame the flag is clear and the output is that frame;
-/// without one the flag is set and every pixel is the cover colour.
+/// without one the flag is set and every pixel is the whole-frame black.
 #[test]
 fn with_no_kept_frame_the_solid_fill_is_drawn_and_reported() {
     let camera = pattern(size(40, 30));
