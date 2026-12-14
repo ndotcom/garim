@@ -243,6 +243,18 @@ struct SegmentStage {
     anchor: Option<CaptureTime>,
     /// The value `hand_over` writes.
     reported: BackgroundState,
+    /// This frame fell back to the landscape model: it posts nothing (its
+    /// box was filled for the model left). Cleared at each frame's start.
+    fell_back: bool,
+}
+
+/// What the caller of a rule does after it: nothing more, or fall back to
+/// the landscape model ([`SegmentStage::fall_back`]), which only
+/// `in_section` can do, since it holds the mailbox's section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    Nothing,
+    FallBack,
 }
 
 /// Whether the background stage posts inputs.
@@ -297,6 +309,7 @@ impl SegmentStage {
             last_seen: None,
             anchor: None,
             reported: BackgroundState::Off,
+            fell_back: false,
         }
     }
 
@@ -333,6 +346,7 @@ impl SegmentStage {
     fn frame_on(&mut self, link: &MatteLink, view: &Frame<'_>, timeout: Duration) {
         let stamp = view.stamp();
         let now = stamp.time();
+        self.fell_back = false;
         if !self.was_on {
             (self.was_on, self.switched_on, self.ran) = (true, Some(now), false);
             self.anchor = Some(now);
@@ -357,7 +371,7 @@ impl SegmentStage {
         }
         let (closed_now, posted) = link
             .mailbox
-            .section(|desk| self.in_section(desk, stamp, filled.then_some(kind), timeout));
+            .section(|desk| self.in_section(desk, link, stamp, filled.then_some(kind), timeout));
         let wait_began = !was_waiting && self.waiting(now, timeout);
         if (filled && !posted) || closed_now || wait_began {
             self.own.fill(0.0);
@@ -366,12 +380,14 @@ impl SegmentStage {
     }
 
     /// The frame's one critical section: reads the report, checks the step
-    /// in flight, applies a close, and posts the box when `filled` names
-    /// the kind it was filled for. Returns whether the stage closed in it
-    /// and whether the input was posted. Nothing here can panic.
+    /// in flight, applies a close or the fall-back, and posts the box when
+    /// `filled` names the kind it was filled for (never in the frame that
+    /// fell back). Returns whether the stage closed in it and whether the
+    /// input was posted. Nothing here can panic.
     fn in_section(
         &mut self,
         desk: &mut Desk<'_>,
+        link: &MatteLink,
         stamp: FrameStamp,
         filled: Option<SegmenterKind>,
         timeout: Duration,
@@ -380,21 +396,8 @@ impl SegmentStage {
         let before = self.closed;
         if desk.poisoned() || desk.ended() {
             self.closed = Closed::ByRule;
-        } else {
-            let report = desk.take_report();
-            self.read(report, desk.in_flight().is_none());
-            if self.closed == Closed::Open
-                && let Some(step) = desk.in_flight()
-            {
-                self.check_unanswered(step, desk.switches(), now);
-            } else if self.closed == (Closed::Older { preparing: true })
-                && let Some(step) = desk.in_flight()
-                && self.past_bound(step, now)
-            {
-                // A preparation stuck across an off and on is not attempted
-                // again in this run; nothing else changes until it returns.
-                self.choice.fall_back();
-            }
+        } else if self.read_and_check(desk, now) == After::FallBack {
+            self.fall_back(desk, link);
         }
         let closed_now = self.closed != Closed::Open && self.closed != before;
         if closed_now {
@@ -406,36 +409,88 @@ impl SegmentStage {
         }
         let posted = filled.is_some_and(|kind| {
             self.closed == Closed::Open
+                && !self.fell_back
                 && !self.waiting(now, timeout)
                 && desk.post(&mut self.own, stamp, kind)
         });
         (closed_now, posted)
     }
 
+    /// Reads the report and checks the step in flight; says whether the
+    /// stage must fall back.
+    fn read_and_check(&mut self, desk: &mut Desk<'_>, now: CaptureTime) -> After {
+        let report = desk.take_report();
+        let after = self.read(report, desk.in_flight().is_none());
+        if after == After::FallBack {
+            return after;
+        }
+        match desk.in_flight() {
+            Some(step) if self.closed == Closed::Open => {
+                self.check_unanswered(step, desk.switches(), now)
+            }
+            // A preparation stuck across an off and on is not attempted
+            // again in this run; nothing else changes until it returns.
+            Some(step)
+                if self.closed == (Closed::Older { preparing: true })
+                    && self.past_bound(step, now) =>
+            {
+                self.choice.fall_back();
+                After::Nothing
+            }
+            _ => After::Nothing,
+        }
+    }
+
+    /// The stage goes to the landscape model for the rest of this run, in
+    /// the caller's one mailbox section and in this order: the choice
+    /// falls back (first, so a matte thread woken by this section can only
+    /// read the landscape model); the waiting input is discarded (zeroed),
+    /// the report cleared, the matte thread told to drop its segmenter and
+    /// state, and the switch count moved, so a step in flight is not
+    /// reported; the store is cleared, so its matte cannot be put. Then the
+    /// own box is zeroed, the failure count restarts, the stage is open and
+    /// this frame posts nothing.
+    fn fall_back(&mut self, desk: &mut Desk<'_>, link: &MatteLink) {
+        self.choice.fall_back();
+        desk.switch_off();
+        // The mailbox's lock, then the store's, as `generation_seen` holds
+        // them.
+        link.store.clear();
+        self.own.fill(0.0);
+        self.failures = Failures::default();
+        (self.closed, self.wait_from) = (Closed::Open, None);
+        (self.ran, self.fell_back) = (false, true);
+        tracing::warn!(
+            kind = "landscape",
+            "the background effect fell back to another model"
+        );
+    }
+
     /// Applies a report by the state it finds; `settled` is whether no step
     /// is in flight now.
-    fn read(&mut self, report: Report, settled: bool) {
+    fn read(&mut self, report: Report, settled: bool) -> After {
         match self.closed {
             // A late return on a stage closed by the rule counts nothing.
-            Closed::ByRule => {}
+            Closed::ByRule => After::Nothing,
             // The hung step returned: counted once already, so its success
             // is no good run, its build is not applied, and its own failure
             // is applied without counting.
             Closed::Hung { step } if settled => {
                 (self.closed, self.ran) = (Closed::Open, false);
-                if let Some(failure) = report.failure.filter(|f| f.stamp == step) {
-                    self.apply_failure(failure, false);
-                }
+                report
+                    .failure
+                    .filter(|f| f.stamp == step)
+                    .map_or(After::Nothing, |failure| self.apply_failure(failure, false))
             }
             Closed::Older { .. } if settled => {
                 (self.closed, self.ran) = (Closed::Open, false);
-                self.apply(report);
+                self.apply(report)
             }
             _ => self.apply(report),
         }
     }
 
-    fn apply(&mut self, report: Report) {
+    fn apply(&mut self, report: Report) -> After {
         if let Some(built) = report.built {
             self.failures.built(built.time());
         }
@@ -445,46 +500,83 @@ impl SegmentStage {
         if report.successes > 0 {
             self.ran = true;
         }
-        if let Some(failure) = report.failure {
-            self.apply_failure(failure, true);
-        }
+        report
+            .failure
+            .map_or(After::Nothing, |failure| self.apply_failure(failure, true))
     }
 
     /// Every failure but `Retry` loses the segmenter. `Fatal` and a build's
     /// failure close the stage; a counted failure that reaches
-    /// `GIVE_UP_AFTER` too; a `Restart` starts the wait.
-    fn apply_failure(&mut self, failure: Failure, count: bool) {
+    /// `GIVE_UP_AFTER` too; a `Restart` starts the wait. Decided by the
+    /// failure's own kind of segmenter: where the multiclass model's
+    /// failure would close the stage, the stage falls back instead; a late
+    /// failure of the multiclass model after the run has left it closes
+    /// nothing and counts nothing.
+    fn apply_failure(&mut self, failure: Failure, count: bool) -> After {
+        let multiclass = failure.segmenter == SegmenterKind::Multiclass;
+        if multiclass && self.choice.kind() != SegmenterKind::Multiclass {
+            return After::Nothing;
+        }
         if failure.kind != FailureKind::Retry {
             self.ran = false;
         }
         let at = failure.stamp.time();
-        match failure.kind {
-            FailureKind::Fatal | FailureKind::Build => self.closed = Closed::ByRule,
-            _ if count && self.failures.failed(at) => self.closed = Closed::ByRule,
-            FailureKind::Restart => self.wait_from = Some(at),
-            FailureKind::Retry | FailureKind::Panic => {}
+        let close = match failure.kind {
+            FailureKind::Fatal | FailureKind::Build => true,
+            _ if count && self.failures.failed(at) => true,
+            FailureKind::Restart => {
+                self.wait_from = Some(at);
+                false
+            }
+            FailureKind::Retry | FailureKind::Panic => false,
+        };
+        self.close_or_fall_back(close && !multiclass, close && multiclass)
+    }
+
+    /// Closes the stage by the rule when `close`; says to fall back when
+    /// `fall_back`.
+    fn close_or_fall_back(&mut self, close: bool, fall_back: bool) -> After {
+        if close {
+            self.closed = Closed::ByRule;
+        }
+        if fall_back {
+            After::FallBack
+        } else {
+            After::Nothing
         }
     }
 
     /// The step in flight under the current switch count is unanswered once
     /// its bound ([`bound_of`]) has passed since the later of its capture
     /// time and the anchor; a step from before the last edge is `Older` and
-    /// not counted.
-    fn check_unanswered(&mut self, step: InFlight, switches: u64, now: CaptureTime) {
+    /// not counted. An unanswered preparation is not counted either: the
+    /// choice falls back at once (the stored value only: the matte thread is
+    /// inside the call) and the stage is hung until it returns. An
+    /// unanswered multiclass run that reaches the count falls back instead
+    /// of closing the stage.
+    fn check_unanswered(&mut self, step: InFlight, switches: u64, now: CaptureTime) -> After {
         if step.switches != switches {
             self.closed = Closed::Older {
                 preparing: preparing(step),
             };
-            return;
+            return After::Nothing;
         }
-        let taken = step.stamp.time();
-        if self.past_bound(step, now) {
-            self.closed = if self.failures.failed(taken) {
-                Closed::ByRule
-            } else {
-                Closed::Hung { step: step.stamp }
-            };
+        if !self.past_bound(step, now) {
+            return After::Nothing;
         }
+        let hung = Closed::Hung { step: step.stamp };
+        if preparing(step) {
+            self.choice.fall_back();
+            self.closed = hung;
+            return After::Nothing;
+        }
+        if !self.failures.failed(step.stamp.time()) {
+            self.closed = hung;
+            return After::Nothing;
+        }
+        let multiclass = step.kind == SegmenterKind::Multiclass
+            && self.choice.kind() == SegmenterKind::Multiclass;
+        self.close_or_fall_back(!multiclass, multiclass)
     }
 
     /// Whether `step`'s bound has passed at `now`, counted from the later of
@@ -3362,6 +3454,49 @@ mod tests {
             matches!(self.stage.closed, Closed::Hung { .. })
         }
 
+        /// The kind and build flag of the input the matte thread takes next
+        /// (controls first).
+        fn take_kind(&mut self) -> (SegmenterKind, bool) {
+            self.take();
+            let step = self.link.mailbox.section(|desk| desk.in_flight()).unwrap();
+            (step.kind, step.build)
+        }
+
+        /// A multiclass segmenter built at frame 1 (0 ms), then frame 2
+        /// (100 ms) posted; the played matte thread holds it from then on.
+        fn multiclass_built() -> Protocol {
+            let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+            p.on(1, 0);
+            assert_eq!(p.take_kind(), (SegmenterKind::Multiclass, true));
+            p.finish(Outcome::Built);
+            p.holds = true;
+            p.on(2, 100);
+            p
+        }
+
+        /// A multiclass segmenter built, then its run of frame 2 fails
+        /// `Fatal`, read at frame 3 (200 ms): the frame that falls back.
+        fn fallen_back_by_a_fatal_run() -> Protocol {
+            let mut p = Protocol::multiclass_built();
+            p.take();
+            p.finish(Outcome::Failed(FailureKind::Fatal));
+            p.holds = false;
+            p.on(3, 200);
+            assert_eq!(p.choice.kind(), SegmenterKind::Landscape, "premise");
+            p
+        }
+
+        /// Frames 100 ms apart from `from` up to and including `to`,
+        /// numbered from `n`; returns the next number and the last status.
+        fn frames(&mut self, n: u64, from: u64, to: u64) -> (u64, Background) {
+            let (mut n, mut state) = (n, Background::Off);
+            for millis in (from..to).step_by(100).chain([to]) {
+                state = self.on(n, millis);
+                n += 1;
+            }
+            (n, state)
+        }
+
         /// Takes the waiting input, then frames until it is declared
         /// unanswered `HOLD_BOUND` later; then it returns as `outcome`, and
         /// the next frame reopens.
@@ -3484,6 +3619,317 @@ mod tests {
         p.on(n, bound);
         assert_eq!(p.stage.closed, Closed::Older { preparing: true });
         assert_eq!(p.choice.kind(), SegmenterKind::Landscape, "at the bound");
+    }
+
+    /// A `Fatal` run of the multiclass model falls back: the choice is the
+    /// landscape model, the count restarts, the stage is open (starting,
+    /// never cannot run), the matte thread is told to drop everything.
+    #[test]
+    fn a_fatal_multiclass_failure_falls_back_and_restarts_the_count() {
+        let mut p = Protocol::multiclass_built();
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Retry));
+        p.on(3, 200);
+        assert_eq!(p.count(), 1, "premise: one counted failure");
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Fatal));
+        assert_eq!(p.on(4, 300), Background::Starting);
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+        assert_eq!((p.stage.closed, p.count()), (Closed::Open, 0));
+        assert_eq!(p.stage.failures, Failures::default());
+        assert_eq!(p.next(), Some(Next::DropAll));
+    }
+
+    /// The third counted failure of the multiclass model falls back, once:
+    /// three counted failures of the landscape model after it close the
+    /// stage as today.
+    #[test]
+    fn three_counted_multiclass_failures_fall_back_once() {
+        let mut p = Protocol::multiclass_built();
+        for n in 3..=5 {
+            assert_eq!(p.choice.kind(), SegmenterKind::Multiclass, "{n}");
+            p.take();
+            p.finish(Outcome::Failed(FailureKind::Retry));
+            p.on(n, n * 100);
+        }
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+        assert_eq!((p.stage.closed, p.count()), (Closed::Open, 0));
+        p.holds = false;
+        p.on(6, 600);
+        assert_eq!(p.take_kind(), (SegmenterKind::Landscape, true));
+        p.finish(Outcome::Built);
+        p.holds = true;
+        p.on(7, 700);
+        for n in 8..=10 {
+            p.take();
+            p.finish(Outcome::Failed(FailureKind::Retry));
+            p.on(n, n * 100);
+        }
+        assert_eq!(p.stage.closed, Closed::ByRule);
+        assert_eq!(p.stage.reported, Background::CannotRun);
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+    }
+
+    /// A `Retry` of the multiclass model keeps it: the next post is of
+    /// that kind, run by the segmenter it has.
+    #[test]
+    fn a_retry_does_not_fall_back() {
+        let mut p = Protocol::multiclass_built();
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Retry));
+        assert_eq!(p.on(3, 200), Background::Starting);
+        assert_eq!(p.choice.kind(), SegmenterKind::Multiclass);
+        assert_eq!(p.take_kind(), (SegmenterKind::Multiclass, false));
+    }
+
+    /// After the fall-back the landscape model's failures close the stage
+    /// as today: a failed build closes it for the run of the effect.
+    #[test]
+    fn a_landscape_failure_after_the_fall_back_closes_as_today() {
+        let mut p = Protocol::fallen_back_by_a_fatal_run();
+        p.on(4, 300);
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Build));
+        assert_eq!(p.on(5, 400), Background::CannotRun);
+        assert_eq!(p.stage.closed, Closed::ByRule);
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+    }
+
+    /// The fall-back clears the store and moves its count in its section:
+    /// a matte run on an input taken before it is refused.
+    #[test]
+    fn a_put_after_the_fall_back_is_refused() {
+        let mut p = Protocol::multiclass_built();
+        let count = p.link.store.count();
+        let stamp = p.stamp(1, 2, 100);
+        assert!(
+            matches!(p.next(), Some(Next::Input { .. })),
+            "premise: taken"
+        );
+        let Protocol { stage, link, .. } = &mut p;
+        link.mailbox.section(|desk| stage.fall_back(desk, link));
+        let mut matte = Matte::new(256, 256).unwrap();
+        matte.alpha_mut().fill(200);
+        matte.commit(stamp);
+        assert!(!p.link.store.put(&matte, count));
+        assert_eq!(p.link.store.copy_for(stamp, &mut empty_pair()), None);
+    }
+
+    /// The frame that reads the failure falls back in its one section:
+    /// the choice was multiclass before it and is landscape after it, and
+    /// the drop was asked for in it.
+    #[test]
+    fn the_choice_falls_back_inside_the_section_that_drops_the_segmenter() {
+        let mut p = Protocol::multiclass_built();
+        p.take();
+        p.finish(Outcome::Failed(FailureKind::Fatal));
+        assert_eq!(p.choice.kind(), SegmenterKind::Multiclass);
+        let before = p.link.mailbox.sections();
+        p.on(3, 200);
+        assert_eq!(p.link.mailbox.sections(), before + 1, "one section");
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+        assert_eq!(p.next(), Some(Next::DropAll), "asked in that section");
+    }
+
+    /// The frame that falls back posts nothing and keeps no picture; the
+    /// next frame posts an input filled for the landscape model.
+    #[test]
+    fn the_fall_back_frame_posts_nothing_and_the_next_post_is_landscape() {
+        let mut p = Protocol::fallen_back_by_a_fatal_run();
+        assert!(zero(&p.stage.own));
+        assert!(p.link.mailbox.waiting_is_empty_and_zero());
+        assert_eq!(p.next(), Some(Next::DropAll));
+        assert_eq!(p.next(), None, "nothing posted");
+        p.on(4, 300);
+        assert_eq!(p.take_kind(), (SegmenterKind::Landscape, true));
+        let v = f32::from(0x80_u8) / 255.0;
+        assert!((p.matte_own[0] - v).abs() < 1e-6, "filled for landscape");
+        let length = SegmenterKind::Landscape.input_len();
+        assert!(zero(&p.matte_own[length..]));
+    }
+
+    /// The landscape build after a fall-back is posted with its own kind,
+    /// so it has the one-second bound, not the preparation's.
+    #[test]
+    fn a_landscape_build_after_a_fall_back_is_under_the_one_second_bound() {
+        let mut p = Protocol::fallen_back_by_a_fatal_run();
+        p.on(4, 300);
+        assert_eq!(p.take_kind(), (SegmenterKind::Landscape, true));
+        let (_, state) = p.frames(5, 400, 1299);
+        assert_eq!(state, Background::Starting);
+        assert_eq!(p.on(20, 1300), Background::NotAnswering);
+    }
+
+    /// Three unanswered multiclass runs fall back instead of closing. The
+    /// third is still in flight: the stage reads older and not answering
+    /// until it returns, then opens, then posts a landscape input that is
+    /// built.
+    #[test]
+    fn three_unanswered_multiclass_runs_fall_back_not_close() {
+        let mut p = Protocol::multiclass_built();
+        let mut next = 1100;
+        for _ in 0..2 {
+            let reopened = p.hang(next, Outcome::Ran);
+            assert_eq!(p.on(reopened, reopened), Background::Starting);
+            p.on(reopened + 100, reopened + 100);
+            next = reopened + 1100;
+        }
+        p.take();
+        assert_eq!(
+            p.on(next, next),
+            Background::Starting,
+            "the fall-back frame"
+        );
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
+        assert_ne!(p.stage.closed, Closed::ByRule);
+        assert_eq!(p.on(next + 100, next + 100), Background::NotAnswering);
+        assert_eq!(p.stage.closed, Closed::Older { preparing: false });
+        p.finish(Outcome::Ran);
+        p.on(next + 200, next + 200);
+        assert_eq!(p.stage.closed, Closed::Open);
+        p.on(next + 300, next + 300);
+        p.holds = false;
+        assert_eq!(p.take_kind(), (SegmenterKind::Landscape, true));
+    }
+
+    /// A preparation that does not answer within its bound: at the bound
+    /// the choice falls back (the atomic only) and the stage is hung, not
+    /// counted; when it returns built, the stage reopens and posts the
+    /// landscape model's input. It is not attempted again: not after a
+    /// `Restart`, a panic or a switch-off and on.
+    #[test]
+    fn an_overrun_preparation_falls_back_at_the_bound_and_is_not_attempted_again() {
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        let bound = preparation_millis();
+        let (n, state) = p.frames(2, 100, bound - 1);
+        assert_eq!(
+            (state, p.choice.kind()),
+            (Background::Starting, SegmenterKind::Multiclass)
+        );
+        assert_eq!(p.on(n, bound), Background::NotAnswering);
+        assert!(p.hung());
+        assert_eq!((p.choice.kind(), p.count()), (SegmenterKind::Landscape, 0));
+        p.finish(Outcome::Built);
+        p.on(n + 1, bound + 100);
+        assert_eq!(p.stage.closed, Closed::Open, "reopened");
+        p.on(n + 2, bound + 200);
+        // The matte thread holds the late multiclass session: the input is
+        // landscape, so it is dropped and a landscape one built (matte.rs).
+        p.holds = true;
+        assert_eq!(p.take_kind(), (SegmenterKind::Landscape, false));
+        p.finish(Outcome::Built);
+        let mut millis = bound + 300;
+        for failure in [
+            Outcome::Failed(FailureKind::Restart),
+            Outcome::Failed(FailureKind::Panic),
+        ] {
+            p.on(n + millis, millis);
+            p.take();
+            p.finish(failure);
+            millis += 300;
+            p.on(n + millis, millis);
+            assert_eq!(p.choice.kind(), SegmenterKind::Landscape, "{failure:?}");
+            assert_eq!(p.take_kind().0, SegmenterKind::Landscape, "{failure:?}");
+            p.finish(Outcome::Built);
+            millis += 300;
+        }
+        p.off();
+        p.on(n + millis, millis);
+        assert_eq!(
+            p.take_kind().0,
+            SegmenterKind::Landscape,
+            "after an off and on"
+        );
+    }
+
+    /// An overrun preparation that returns an error (a build's error or
+    /// panic is `Build`) reopens the stage, closes nothing and counts
+    /// nothing; the landscape model is built next.
+    #[test]
+    fn an_overrun_preparation_that_returns_an_error_reopens_with_the_landscape_model() {
+        overrun_then(Outcome::Failed(FailureKind::Build));
+    }
+
+    /// As the error: the matte thread reports a panic in a build as `Build`
+    /// (`a_panic_in_the_build_after_a_mismatch_drop_is_a_build_failure`).
+    #[test]
+    fn an_overrun_preparation_that_panics_reopens_with_the_landscape_model() {
+        overrun_then(Outcome::Failed(FailureKind::Build));
+    }
+
+    /// A preparation held past its bound, then `outcome`: the stage
+    /// reopens, its count unchanged, and the next post is a landscape
+    /// build.
+    fn overrun_then(outcome: Outcome) {
+        let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+        p.on(1, 0);
+        p.take();
+        let bound = preparation_millis();
+        let (n, _) = p.frames(2, 100, bound);
+        assert!(p.hung(), "premise");
+        let failures = p.stage.failures;
+        p.finish(outcome);
+        assert_eq!(p.on(n, bound + 100), Background::Starting);
+        assert_eq!(p.stage.closed, Closed::Open);
+        assert_eq!(p.stage.failures, failures, "counted nothing");
+        p.on(n + 1, bound + 200);
+        assert_eq!(p.take_kind(), (SegmenterKind::Landscape, true));
+    }
+
+    /// A late multiclass failure after the fall-back reopens a hung stage
+    /// and counts nothing; it never closes the stage.
+    #[test]
+    fn a_late_multiclass_failure_after_the_fall_back_reopens_and_counts_nothing() {
+        for kind in [FailureKind::Build, FailureKind::Fatal, FailureKind::Panic] {
+            let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
+            p.on(1, 0);
+            p.take();
+            let bound = preparation_millis();
+            let (n, _) = p.frames(2, 100, bound);
+            let failures = p.stage.failures;
+            p.finish(Outcome::Failed(kind));
+            assert_ne!(p.on(n, bound + 100), Background::CannotRun, "{kind:?}");
+            assert_eq!(p.stage.failures, failures, "{kind:?}");
+            assert_eq!(p.stage.closed, Closed::Open, "{kind:?}");
+        }
+    }
+
+    /// Two `Restart`s of the multiclass model, then a preparation past its
+    /// bound: hung, not closed by the rule; the overrun is not counted.
+    #[test]
+    fn two_multiclass_restarts_then_an_overrun_is_hung_not_closed() {
+        let mut p = Protocol::multiclass_built();
+        let (mut n, mut millis) = (3, 100);
+        for round in 0..2 {
+            // The run fails `Restart`; one capture timeout later a new
+            // preparation is posted and taken.
+            p.holds = true;
+            p.take();
+            p.finish(Outcome::Failed(FailureKind::Restart));
+            for _ in 0..2 {
+                millis += 100;
+                p.on(n, millis);
+                n += 1;
+            }
+            p.holds = false;
+            assert_eq!(p.take_kind(), (SegmenterKind::Multiclass, true), "{round}");
+            if round == 0 {
+                p.finish(Outcome::Built);
+                millis += 100;
+                p.on(n, millis);
+                n += 1;
+            }
+        }
+        assert_eq!(p.count(), 2, "premise");
+        let bound = millis + preparation_millis();
+        let (n, state) = p.frames(n, millis + 100, bound - 1);
+        assert_eq!(state, Background::Starting);
+        assert_eq!(p.on(n, bound), Background::NotAnswering);
+        assert!(p.hung(), "hung, not closed");
+        assert_eq!(p.count(), 2, "the overrun is not counted");
+        assert_eq!(p.choice.kind(), SegmenterKind::Landscape);
     }
 
     /// A built segmenter, a success and a `Fatal` written between the last
