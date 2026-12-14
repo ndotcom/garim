@@ -408,9 +408,9 @@ fn link_rect(row: Rect) -> Rect {
 }
 
 /// The link `id`'s node over `rect`, named `text`, with the pointing hand
-/// on hover; whether it was activated in this pass ([`pressed`]). Shared
-/// by the main view's 이미지 바꾸기 and Settings' way to the picker; paint
-/// it with [`paint_link`].
+/// on hover; whether it was activated in this pass ([`pressed`]). Used by
+/// the main view's 이미지 바꾸기, the only way to the picker; paint it with
+/// [`paint_link`].
 pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, text: &str) -> (Response, bool) {
     let response = ui
         .interact(rect, id, Sense::click())

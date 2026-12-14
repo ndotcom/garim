@@ -630,7 +630,7 @@ pub enum NoMatteOutput {
     Blurred,
     /// 이미지 with a whole-frame picture installed: that picture alone.
     Picture,
-    /// 이미지 without one: the solid cover colour alone.
+    /// 이미지 without one: the mask colour alone.
     Solid,
 }
 
@@ -797,13 +797,13 @@ pub enum Row {
     FaceCovered,
     /// Face not found; the whole frame is blurred.
     FaceNotFoundBlurred,
-    /// Face not found; a solid frame is sent.
+    /// Face not found; a black frame is sent.
     FaceNotFoundSolid,
     /// Face not found; the background image is sent.
     FaceNotFoundImage,
     /// Face not found; the last frame the cover drew covered is sent again
-    /// as a still (마지막 화면에서 멈추기). Past its bound the frame is
-    /// published as the solid cover, which is [`Row::FaceNotFoundSolid`].
+    /// as a still (마지막 장면에서 멈추기). Past its bound the frame is
+    /// published as the black cover, which is [`Row::FaceNotFoundSolid`].
     FaceNotFoundFrozen,
     /// Nobody is in the picture.
     NoPerson,

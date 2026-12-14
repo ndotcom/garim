@@ -38,7 +38,7 @@
 //! `--model present` the scripted segmenter calls every pixel the person,
 //! so no background shows. The bundled background pictures are offered:
 //! the main screen's link 이미지 바꾸기 shows with `--background image
-//! --model present`, and Settings has its picture line. A picture picked
+//! --model present`. A picture picked
 //! is stored for the run and shown as chosen, but the demo's synthetic
 //! preview does not draw it.
 //!

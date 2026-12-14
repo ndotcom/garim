@@ -477,20 +477,6 @@ fn the_fill_survives_a_face_lost_setting_other_than_cover() {
     }
 }
 
-#[test]
-fn pipeline_sends_the_image_fill_for_a_stored_image_when_the_picture_exists() {
-    let settings = UserSettings {
-        face_lost: FaceLost::Cover,
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    };
-    assert_eq!(
-        settings.pipeline(true).face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
-    );
-    assert_eq!(settings.face_lost_fill, WholeFrameFill::Image);
-}
-
 /// With no picture the cover would draw the solid fill anyway; asking for
 /// it keeps what is reported, and so the window's strip, true.
 #[test]
@@ -784,13 +770,44 @@ fn the_white_swatch_is_the_masks_white() {
     assert_eq!(Swatch::White.bgr(), garim_render::MASK_WHITE);
 }
 
+/// 영상을 끄기 asks for the solid fill whatever else is stored, and names a
+/// picture only for the background effect: under 이미지 with one ready.
+#[test]
+fn the_cover_option_always_asks_for_the_solid_fill() {
+    for style in ALL_STYLES {
+        for background in ALL_BACKGROUNDS {
+            for face_lost_fill in ALL_FILLS {
+                for ready in [None, Some(BackgroundPicture::Sea.id())] {
+                    let settings = UserSettings {
+                        style,
+                        background,
+                        face_lost: FaceLost::Cover,
+                        face_lost_fill,
+                        ..UserSettings::default()
+                    };
+                    let case = format!("{style:?} {background:?} {face_lost_fill:?} {ready:?}");
+                    let asked = settings.pipeline_with(ready);
+                    assert_eq!(
+                        asked.face_lost,
+                        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+                        "{case}"
+                    );
+                    let named = background == BackgroundEffect::Picture && ready.is_some();
+                    let expected = if named { ready } else { None };
+                    assert_eq!(asked.render.picture, expected, "{case}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn pipeline_settings_follow_the_user_settings() {
     let settings = all_changed();
     let pipeline = settings.pipeline(true);
     assert_eq!(
         pipeline.face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
     );
     assert_eq!(pipeline.margin, CoverMargin::VeryGenerous);
     assert_eq!(
@@ -803,8 +820,9 @@ fn pipeline_settings_follow_the_user_settings() {
             keep_covered: false,
             mask_hold: false,
             background: BackgroundEffect::Blur,
-            // The face-lost cover draws the picture, so it is named.
-            picture: Some(BackgroundPicture::Studio.id()),
+            // No picture is drawn under the blurred background, so none
+            // is named.
+            picture: None,
             mask_kind: MaskKind::ThreePanel,
         }
     );
@@ -816,7 +834,7 @@ fn pipeline_settings_follow_the_user_settings() {
         ),
         (
             FaceLost::Cover,
-            WholeFrameFill::Solid,
+            WholeFrameFill::Image,
             FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
         ),
         (
@@ -840,8 +858,8 @@ fn pipeline_settings_follow_the_user_settings() {
 }
 
 /// The render settings name a picture only while one is drawn: the
-/// background effect is 이미지, or the face-lost setting is the cover with
-/// the 이미지 fill (and a picture is ready). Otherwise `None`, so choosing
+/// background effect is 이미지 (and a picture is ready), whatever the
+/// face-lost setting and its stored fill. Otherwise `None`, so choosing
 /// another picture then leaves the settings equal.
 #[test]
 fn pipeline_names_the_picture_only_while_one_is_in_use() {
@@ -867,8 +885,7 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
                 background_picture: BackgroundPicture::Cafe,
                 ..UserSettings::default()
             };
-            let in_use = background == BackgroundEffect::Picture
-                || (face_lost, face_lost_fill) == (FaceLost::Cover, WholeFrameFill::Image);
+            let in_use = background == BackgroundEffect::Picture;
             let expected = if in_use { ready } else { None };
             let case = format!("{background:?} {face_lost:?} {face_lost_fill:?}");
             assert_eq!(
@@ -890,7 +907,8 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
 }
 
 /// `pipeline(true)` names the stored picture (the start's ready picture is
-/// the stored one); `pipeline(false)` names none, as `pipeline_with(None)`.
+/// the stored one); `pipeline(false)` names none, as `pipeline_with(None)`;
+/// the stored 이미지 fill changes neither.
 #[test]
 fn pipeline_true_names_the_chosen_picture() {
     let settings = UserSettings {
@@ -906,20 +924,21 @@ fn pipeline_true_names_the_chosen_picture() {
     );
     assert_eq!(settings.pipeline(false), settings.pipeline_with(None));
     assert_eq!(
-        settings.pipeline(false).face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
+        settings.pipeline(true).render.picture,
+        Some(BackgroundPicture::Lake.id())
     );
-    assert_eq!(
-        settings
-            .pipeline_with(Some(BackgroundPicture::Sea.id()))
-            .face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
-    );
+    assert_eq!(settings.pipeline(false).render.picture, None);
+    for picture in [true, false] {
+        assert_eq!(
+            settings.pipeline(picture).face_lost,
+            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+            "{picture}"
+        );
+    }
 }
 
-/// The background is sent as stored, unlike the whole-frame fill, whether
-/// or not a picture exists: the cover draws the solid colour for a missing
-/// picture itself.
+/// The background is sent as stored, whether or not a picture exists: the
+/// cover draws the mask colour for a missing picture itself.
 #[test]
 fn the_background_is_sent_as_stored_with_and_without_a_picture() {
     for background in [

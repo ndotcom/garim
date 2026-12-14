@@ -152,8 +152,8 @@ pub struct UserSettings {
     /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
     /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
-    /// 배경 이미지: which bundled picture the 이미지 background and the
-    /// face-lost cover's 이미지 fill draw. Chosen on the window's picker,
+    /// 배경 이미지: which bundled picture the 이미지 background draws, and
+    /// nothing else. Chosen on the window's picker,
     /// which the 배경 row's link 이미지 바꾸기 opens under 이미지.
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
@@ -192,16 +192,13 @@ impl Default for UserSettings {
 impl UserSettings {
     /// What the pipeline takes. `whole_frame_picture` says whether the
     /// covers can draw the background picture
-    /// (`Source::has_whole_frame_picture`): a stored
-    /// [`WholeFrameFill::Image`] is sent only then, and the solid fill
-    /// otherwise, since that is what the cover draws without a picture;
-    /// asking for what is drawn keeps what the loop reports, and so the
-    /// window's strip, true. The stored fill is never changed. The
-    /// background is sent as stored, a picture or not: the effect has no
-    /// solid choice, "none" would send the room, and the cover draws the
-    /// solid colour for a picture it does not have (ADR-0028, item 5). The
-    /// picture itself is decoded by the source at start. With a picture,
-    /// the stored [`UserSettings::background_picture`] is the one named:
+    /// (`Source::has_whole_frame_picture`). 영상을 끄기 always asks for
+    /// the solid fill, which draws no picture. The background is sent as
+    /// stored, a picture or not: the effect has no solid choice, "none"
+    /// would send the room, and the cover draws the mask colour for a
+    /// picture it does not have (ADR-0028, item 5). The picture itself is
+    /// decoded by the source at start. With a picture, the stored
+    /// [`UserSettings::background_picture`] is the one named:
     /// [`UserSettings::pipeline_with`] its id.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
         self.pipeline_with(whole_frame_picture.then(|| self.background_picture.id()))
@@ -209,20 +206,14 @@ impl UserSettings {
 
     /// [`UserSettings::pipeline`] with `ready`, the id of the picture the
     /// covers can draw (`None`: none). `RenderSettings::picture` names it
-    /// while a picture is in use (the background effect is 이미지, or the
-    /// face-lost setting is the cover with the 이미지 fill), and is `None`
-    /// otherwise, so a change of picture while none is drawn leaves the
+    /// while a picture is in use (the background effect is 이미지), and is
+    /// `None` otherwise, so a change of picture while none is drawn leaves the
     /// settings equal and the loop builds nothing. Never fails.
     pub fn pipeline_with(&self, ready: Option<NonZeroU8>) -> pipeline::Settings {
-        let image_fill =
-            self.face_lost == FaceLost::Cover && self.face_lost_fill == WholeFrameFill::Image;
-        let in_use = self.background == BackgroundEffect::Picture || image_fill;
+        let in_use = self.background == BackgroundEffect::Picture;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
-            FaceLost::Cover => FaceLostSetting::WholeFrameCover(match self.face_lost_fill {
-                WholeFrameFill::Image if ready.is_some() => WholeFrameFill::Image,
-                _ => WholeFrameFill::Solid,
-            }),
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
             FaceLost::Freeze => FaceLostSetting::Freeze,
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };
@@ -256,7 +247,7 @@ impl UserSettings {
 pub enum FaceLost {
     /// 영상 전체를 흐리게 하기, the default.
     Blur,
-    /// 화면 전체를 가리기.
+    /// 영상을 끄기.
     Cover,
     /// 마지막 장면에서 멈추기: the last covered frame, for at most
     /// `garim_core::FREEZE_BOUND`, then the solid cover.
