@@ -941,7 +941,9 @@ this is what the product does until the later slices:
 Stated limits: with the model unusable the 배경 row offers no link (the
 picture can then be changed from Settings' 가릴 화면 row, 7.0a); with the
 pictures not loaded the link is not offered; a loop that is starting while a pick is being installed can
-draw the solid colour, with the status saying "image", for at most about
+draw the solid fill (the black frame for the whole-frame cover; the mask
+colour behind the person for the background effect), with the status
+saying "image", for at most about
 one frame after it starts (a running loop never does); a pick that fails
 in any way (the decode, the fit, a worker that cannot start or panics)
 puts the choice back to the picture in use with one warning and is not
