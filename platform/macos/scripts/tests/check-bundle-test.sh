@@ -45,6 +45,7 @@ licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_dete
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt
+    assets/icons/LICENSE
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt)
 # The line about.hbs writes on the licence page, which check-bundle.sh looks
 # for (the_page_mark_is_in_about_hbs pins the two together).
@@ -1272,6 +1273,62 @@ for i in 0 1; do
 done
 verdict the_page_mark_is_in_about_hbs 0
 
+# listed_licences_of <checker source>: the entries of its LICENCES list, one
+# per line: the lines between the line `LICENCES=(` and the next line `)`,
+# read by lines without their carriage return and their indentation. The list
+# must stay one literal block: a later `LICENCES+=` for assets would not be
+# seen by this reader (the loop that adds the models' files is not part of it).
+listed_licences_of() {
+    local line inside=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if ((inside)); then
+            [[ $line != ')' ]] || return 0
+            printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
+        fi
+        [[ $line != 'LICENCES=(' ]] || inside=1
+    done <"$1"
+}
+# unlisted_of <listing>: the paths of the listing that the LICENCES list of
+# the check (LF or its CRLF copy) does not name, one per line.
+unlisted_of() {
+    local f source listed
+    while IFS= read -r f; do
+        for source in "${sources[@]}"; do
+            # Read whole first: with pipefail, grep -q closing the pipe early
+            # would fail the writer.
+            listed=$(listed_licences_of "$source")
+            if ! grep -qxF -- "$f" <<<"$listed"; then
+                printf '%s\n' "$f"
+                break
+            fi
+        done
+    done <<<"$1"
+}
+# Every licence file the copier delivers under assets/ is one the check
+# requires. The copier runs from the repository into $tmp; a second root made
+# from its own output plus a made-up assets/icons/NOTICE must then be refused
+# by the same check, so a check that names nothing cannot pass.
+status=0
+mkdir -p "$tmp/packaged"
+out=$(cd "$the_repository" && bash scripts/package_asset_licences.sh "$tmp/packaged" 2>&1) || status=999
+listing=$(cd "$tmp/packaged" && find assets -type f) || status=999
+[[ -n $listing ]] || { status=999; out+=$'\n'"the copier delivered nothing under assets/"; }
+while IFS= read -r f; do
+    [[ -z $f ]] || out+=$'\n'"$f is packaged but not in LICENCES"
+    [[ -z $f ]] || status=999
+done <<<"$(unlisted_of "$listing")"
+cp -R "$tmp/packaged" "$tmp/fake-root"
+mkdir -p "$tmp/fake-root/assets/icons"
+: >"$tmp/fake-root/assets/icons/NOTICE"
+extra=$(cd "$tmp/fake-root" && bash "$the_repository/scripts/package_asset_licences.sh" "$tmp/packaged-extra" 2>&1) ||
+    { status=999; out+=$'\n'"$extra"; }
+listing=$(cd "$tmp/packaged-extra" && find assets -type f) || status=999
+missing=$(unlisted_of "$listing")
+[[ $missing == assets/icons/NOTICE ]] ||
+    { status=999; out+=$'\n'"the negative did not fire: unlisted '$missing', wanted assets/icons/NOTICE"; }
+verdict every_packaged_asset_licence_is_checked 0
+
 # workspace_repository_of <Cargo.toml>: the value of a `repository = "..."`
 # line in its [workspace.package] table, read by lines without their
 # carriage return; empty when the table has none.
@@ -1348,6 +1405,14 @@ rm "$(licenses_of)/assets/covers/health-mask/LICENSE-2.0.txt"
 run_check
 verdict a_missing_health_mask_apache_text_fails 1 \
     'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE-2.0.txt is missing'
+
+fresh a_missing_icons_licence_fails
+rm "$(licenses_of)/assets/icons/LICENSE"
+run_check
+licence_lines=$(grep -c '^check-bundle: licences:' <<<"$out" || true)
+[[ $licence_lines -eq 1 ]] || { status=999; out+=$'\n'"$licence_lines lines begin check-bundle: licences:, wanted 1"; }
+verdict a_missing_icons_licence_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/assets/icons/LICENSE is missing'
 
 for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     fresh "a_missing_model_card_fails_$model"
