@@ -5875,11 +5875,20 @@ fn a_stand_pair_drawn_live_may_be_held() {
     assert_eq!(again.bytes, live.bytes);
 }
 
-/// The window's default settings with the whole-frame cover's 이미지 fill
-/// and picture `id` named: a picture in use.
-fn image_fill(id: std::num::NonZeroU8) -> Settings {
+/// The window's default settings under the whole-frame cover with picture
+/// `id` named and the background effect off. The product names a picture
+/// only under the background effect 이미지 (`UserSettings::pipeline_with`);
+/// this sets `render.picture` directly so that a pick changes the render
+/// settings while the frame keeps the camera picture, whose frame-number
+/// tag these helpers read (the background effect would overwrite it).
+fn picture_named(id: std::num::NonZeroU8) -> Settings {
     let mut settings = garim_app::settings::UserSettings::default().pipeline_with(Some(id));
-    settings.face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    settings.face_lost = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    assert_eq!(
+        settings.render.background,
+        garim_render::BackgroundEffect::None,
+        "premise"
+    );
     settings.render.picture = Some(id);
     settings
 }
@@ -5887,23 +5896,20 @@ fn image_fill(id: std::num::NonZeroU8) -> Settings {
 /// A picture picked in the window while one is in use changes the render
 /// settings, so the loop builds a new cover, which has no kept frame: the
 /// frame after the pick is live, with the face that stood covered by the
-/// blur the renderer draws for it, never the kept picture. The picture is
-/// in use here through the whole-frame cover's 이미지 fill, the setting
-/// under which these helpers can read the frame number (the background
-/// effect overwrites it).
+/// blur the renderer draws for it, never the kept picture.
 #[test]
 fn a_pick_during_a_stand_blurs_that_face() {
     use garim_app::artwork::BackgroundPicture;
     let first = BackgroundPicture::default().id();
     let mut harness = Setup {
-        settings: image_fill(first),
+        settings: picture_named(first),
         verdicts: script(masked_on_the_first_run),
         ..Setup::default()
     }
     .start();
     stood_after_the_first_run(&mut harness);
     let sea = BackgroundPicture::Sea;
-    harness.pipeline().set_settings(image_fill(sea.id()));
+    harness.pipeline().set_settings(picture_named(sea.id()));
     let live_at = STOOD + 1;
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");

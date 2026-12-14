@@ -149,9 +149,10 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
     }
 }
 
-/// A pipeline whose cover holds a whole-frame picture fitted to the
-/// camera's size: 8x6 blocks of two colours the pattern does not make
-/// uniform.
+/// A pipeline under the background effect 이미지 whose cover holds the
+/// picture fitted to the camera's size: 8x6 blocks of two colours the
+/// pattern does not make uniform. `compose` passes no matte, so a frame it
+/// draws live is the picture alone (ADR-0028, item 4).
 fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
     let picture = cover_picture(64, 36, |x, y| {
         if (x / 8 + y / 6) % 2 == 0 {
@@ -162,7 +163,11 @@ fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
     });
     let mut pipeline = Pipeline::new(camera);
     let artwork = artwork_with_picture(&picture, camera.size());
-    pipeline.cover = cover_with(camera.size(), settings(CoverStyle::Mosaic), artwork);
+    let effect = garim_render::RenderSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        ..settings(CoverStyle::Mosaic)
+    };
+    pipeline.cover = cover_with(camera.size(), effect, artwork);
     pipeline
 }
 
@@ -190,12 +195,14 @@ fn image_cover_follows_cover_policy_when_model_returns_nothing() {
     }
 }
 
-/// With 배경 이미지 and a picture, an error after a covered frame is the
-/// neutral frame, not the picture and not the camera.
+/// Under the background effect 이미지 with a picture, a face-model error
+/// after a covered frame is the neutral frame, not the picture and not the
+/// camera (ADR-0028, item 5: the face models' faults keep the neutral
+/// frame).
 #[test]
-fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+fn background_picture_sends_neutral_frame_when_model_errors_or_times_out() {
     let camera = pattern(size(64, 36));
-    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    let setting = FaceLostSetting::StrongBlur;
     let timed_out = StageError {
         stage: Stage::Detect,
         recovery: Recovery::Restart,
@@ -209,6 +216,31 @@ fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     assert!(output.is_neutral());
     for (x, y) in output_positions(&output) {
         assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+    }
+}
+
+/// Under the whole-frame cover, a face-model error after a covered frame
+/// is the neutral frame, not the black frame and not the camera.
+#[test]
+fn whole_frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+    let camera = pattern(size(64, 36));
+    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let face = [detected_face()];
+    for recovery in [Recovery::Retry, Recovery::Restart] {
+        let error = StageError {
+            stage: Stage::Detect,
+            recovery,
+        };
+        let mut pipeline = Pipeline::new(&camera);
+        let mut slot = uniform(camera.size(), [0; 4]);
+        let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+        assert_eq!(covered.policy(), PolicyOutput::Covered);
+        let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
+        assert!(output.is_neutral(), "{recovery:?}");
+        assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));
+        for (x, y) in output_positions(&output) {
+            assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+        }
     }
 }
 

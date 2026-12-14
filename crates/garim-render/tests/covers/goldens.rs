@@ -200,9 +200,11 @@ fn golden_whole_frame_cover() {
 
 /// A synthetic 240x100 picture (gradients, a diagonal and a grid) fitted to
 /// 160x90: scaled by 0.9, its sides cropped, so the area average with cut
-/// edge pixels is drawn.
+/// edge pixels is drawn. Drawn alone by the background effect 이미지 under
+/// `NoPerson` with no matte and no region (ADR-0028, item 4); the file
+/// keeps its name `whole_frame_image`.
 #[test]
-fn golden_whole_frame_image() {
+fn golden_background_picture_alone() {
     let picture = cover_picture(240, 100, |x, y| {
         let line = x % 20 == 0 || y % 20 == 0 || x == 2 * y;
         if line {
@@ -213,14 +215,12 @@ fn golden_whole_frame_image() {
     });
     let camera = pattern(size(160, 90));
     let artwork = artwork_with_picture(&picture, camera.size());
-    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), artwork);
-    let fill = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    let out = draw(
-        &mut cover,
-        &camera,
-        PolicyOutput::FaceNotFound(fill),
-        &FACES,
-    );
+    let effect = garim_render::RenderSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        ..settings(CoverStyle::Mask)
+    };
+    let mut cover = cover_with(camera.size(), effect, artwork);
+    let out = draw(&mut cover, &camera, PolicyOutput::NoPerson, &[]);
     assert_golden("whole_frame_image", &out);
 }
 
