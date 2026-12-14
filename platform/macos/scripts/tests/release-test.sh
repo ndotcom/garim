@@ -76,7 +76,7 @@ contents=$fixture_app/Contents
 ext=$contents/Library/SystemExtensions/$extension_name.systemextension
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$ext/Contents/MacOS" \
     "$contents/Resources/models/yunet" "$contents/Resources/models/face_landmarks_detector" \
-    "$contents/Resources/models/selfie_segmenter_landscape"
+    "$contents/Resources/models/selfie_segmenter_landscape" "$contents/Resources/models/selfie_multiclass"
 # write_plist <file> <identifier> <executable>
 write_plist() {
     plutil -create xml1 "$1"
@@ -107,9 +107,11 @@ echo '"NSCameraUsageDescription" = "Fixture camera text, Korean.";' >"$contents/
 printf 'not a model\n' >"$contents/Resources/models/yunet/fixture.onnx"
 printf 'not a landmark model\n' >"$contents/Resources/models/face_landmarks_detector/landmarks.onnx"
 printf 'not a segmentation model\n' >"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx"
+printf 'not a multiclass segmentation model\n' >"$contents/Resources/models/selfie_multiclass/multiclass.onnx"
 for f in LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE \
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md \
     models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md \
+    models/selfie_multiclass/LICENSE models/selfie_multiclass/MODEL_CARD.md \
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE assets/covers/emoji/LICENSE-2.0.txt \
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt \
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt; do
@@ -129,7 +131,12 @@ sha256  = \"$(shasum -a 256 <"$contents/Resources/models/face_landmarks_detector
 [[model]]
 name    = \"selfie_segmenter_landscape\"
 file    = \"segmenter.onnx\"
-sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx" | cut -c1-64)\""
+sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx" | cut -c1-64)\"
+
+[[model]]
+name    = \"selfie_multiclass\"
+file    = \"multiclass.onnx\"
+sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_multiclass/multiclass.onnx" | cut -c1-64)\""
 
 # ---- stand-ins -----------------------------------------------------------------
 
