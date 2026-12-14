@@ -53,9 +53,10 @@ Beside the tool bundle above, the CMake target `GarimHostBundle` assembles
 the host's bundle in ADR-0019's layout: the cargo-built host as
 `Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
 the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
-model in `Contents/Resources/models/face_landmarks_detector`, the
-person-segmentation model in
-`Contents/Resources/models/selfie_segmenter_landscape`, the licence files
+model in `Contents/Resources/models/face_landmarks_detector`, the two
+person-segmentation models in
+`Contents/Resources/models/selfie_segmenter_landscape` and
+`Contents/Resources/models/selfie_multiclass`, the licence files
 and each model's `MODEL_CARD.md` in
 `Contents/Resources/licenses`, and this camera extension in
 `Contents/Library/SystemExtensions`. The bundle's icon is

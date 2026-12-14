@@ -23,7 +23,7 @@
 #                 starting with libonnxruntime in any case (the extension
 #                 included)
 #   model-once    for each model of MODELS (yunet, face_landmarks_detector,
-#                 selfie_segmenter_landscape):
+#                 selfie_segmenter_landscape, selfie_multiclass):
 #                 its models/MANIFEST.toml entry names a file and a SHA-256
 #                 (a missing or unusable entry fails), the file is at
 #                 Contents/Resources/models/<model>/<file> with that SHA-256,
@@ -99,7 +99,7 @@ set -euo pipefail
 # Contents/Resources/models/<name>/. A fixed list rather than every entry of
 # the manifest: an entry can exist before the slice that first loads its
 # model packages it (ADR-0019's amendment of 2026-12-05).
-MODELS=(yunet face_landmarks_detector selfie_segmenter_landscape)
+MODELS=(yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass)
 LICENCES=(
     LICENSE
     THIRD_PARTY.md
