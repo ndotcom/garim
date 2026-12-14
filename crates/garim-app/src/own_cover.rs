@@ -237,8 +237,9 @@ fn encoded(square: &Square) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The stored copy in `dir`, accepted only as `save` writes it: an 8-bit
-/// RGBA PNG, square, 1 to 512 a side, not interlaced, read through the
+/// The stored copy in `dir`, accepted only as `save` writes it: a regular
+/// file (asked before it is opened; a link, a directory or a FIFO is
+/// refused unopened) holding an 8-bit RGBA PNG, square, 1 to 512 a side, not interlaced, read through the
 /// same bound as a picture file and decoded with no transformation; the
 /// pixels as they are. A missing copy is `None` with no log line (the
 /// ordinary state of a user who never chose a picture); any other failure
@@ -246,7 +247,17 @@ fn encoded(square: &Square) -> io::Result<Vec<u8>> {
 /// siblings other processes left.
 pub fn load(dir: &Path) -> Option<Square> {
     remove_left_overs(dir);
-    let file = match fs::File::open(dir.join(STORED)) {
+    let path = dir.join(STORED);
+    // Asked before opening, of the name itself (a link is not followed):
+    // a FIFO's open would wait for a writer for ever, and a link or a
+    // directory is not a copy `save` wrote.
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return refused_copy(Refused::Unreadable),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return refused_copy(Refused::Unreadable),
+    }
+    let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return refused_copy(Refused::Unreadable),

@@ -447,49 +447,69 @@ impl Default for OwnSlot {
     }
 }
 
-/// One installed picture.
+/// One installed picture and its pick.
+#[derive(Debug)]
 struct Held {
     pick: OwnPick,
+    picture: OwnPicture,
+}
+
+/// A picture made ready for [`OwnCovers::install`]: the renderer's
+/// picture, the straight RGBA for the window's tile, and the centred
+/// opaque disc. Made before anything is saved or installed, so that the
+/// install itself cannot fail after the copy on disk was replaced.
+pub struct OwnPicture {
     side: u32,
     artwork: Arc<Artwork>,
     rgba: Arc<[u8]>,
     disc: f32,
 }
 
-/// Prints the pick and the side, never pixels.
-impl fmt::Debug for Held {
+impl OwnPicture {
+    /// `square` made ready: `None` when [`Artwork::new`] refuses it (a
+    /// side outside 1 to 1024, or a length that is not `side * side * 4`)
+    /// or when no pixel of it has alpha above 0; the caller reports that
+    /// as `own_cover::Refused::Empty`. Allocates the renderer's copy and
+    /// visits every pixel; not for the frame path.
+    pub fn new(square: Square) -> Option<OwnPicture> {
+        let Square { side, rgba } = square;
+        let artwork = Artwork::new(side, rgba.clone())?;
+        if !artwork.draws_anything() {
+            return None;
+        }
+        let disc = artwork.centred_opaque_disc();
+        Some(OwnPicture {
+            side,
+            artwork: Arc::new(artwork),
+            rgba: rgba.into(),
+            disc,
+        })
+    }
+}
+
+/// Prints the side, never pixels.
+impl fmt::Debug for OwnPicture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Held")
-            .field("pick", &self.pick)
+        f.debug_struct("OwnPicture")
             .field("side", &self.side)
             .finish_non_exhaustive()
     }
 }
 
 impl OwnCovers {
-    /// Makes `square` the picture held, under a new pick (never one given
-    /// before in this process). The pixel work happens before the lock is
-    /// taken. `None`, holding what was held, when [`Artwork::new`] refuses
-    /// the square (which a square from `own_cover::read` or
-    /// `own_cover::load` never is). Install first, then send the settings
-    /// naming the pick, so the loop that rebuilds finds the picture.
-    pub fn install(&self, square: Square) -> Option<OwnPick> {
-        let Square { side, rgba } = square;
-        let artwork = Arc::new(Artwork::new(side, rgba.clone())?);
-        let disc = artwork.centred_opaque_disc();
+    /// Makes `picture` the picture held, under a new pick (never one given
+    /// before in this process: a `u32` counted once per pick does not run
+    /// out). Cannot fail: what can fail is [`OwnPicture::new`], made
+    /// before. Install first, then send the settings naming the pick, so
+    /// the loop that rebuilds finds the picture.
+    pub fn install(&self, picture: OwnPicture) -> OwnPick {
         let mut slot = self.slot();
-        let pick = OwnPick(NonZeroU32::new(slot.last.checked_add(1)?)?);
+        let pick = OwnPick(NonZeroU32::MIN.saturating_add(slot.last));
         slot.last = pick.0.get();
-        let replaced = slot.held.replace(Held {
-            pick,
-            side,
-            artwork,
-            rgba: rgba.into(),
-            disc,
-        });
+        let replaced = slot.held.replace(Held { pick, picture });
         drop(slot);
         drop(replaced);
-        Some(pick)
+        pick
     }
 
     /// Drops the picture held; a cover built afterwards for the own
@@ -503,7 +523,7 @@ impl OwnCovers {
     pub fn current(&self) -> Option<(OwnPick, Arc<Artwork>)> {
         let slot = self.slot();
         let held = slot.held.as_ref()?;
-        Some((held.pick, Arc::clone(&held.artwork)))
+        Some((held.pick, Arc::clone(&held.picture.artwork)))
     }
 
     /// The pick, side and straight RGBA held, for the window's tile: no
@@ -511,7 +531,7 @@ impl OwnCovers {
     pub fn tile(&self) -> Option<(OwnPick, u32, Arc<[u8]>)> {
         let slot = self.slot();
         let held = slot.held.as_ref()?;
-        Some((held.pick, held.side, Arc::clone(&held.rgba)))
+        Some((held.pick, held.picture.side, Arc::clone(&held.picture.rgba)))
     }
 
     /// Whether the picture held has a centred opaque disc under
@@ -520,7 +540,7 @@ impl OwnCovers {
         self.slot()
             .held
             .as_ref()
-            .is_some_and(|held| held.disc < OWN_LINE)
+            .is_some_and(|held| held.picture.disc < OWN_LINE)
     }
 
     fn slot(&self) -> MutexGuard<'_, OwnSlot> {
@@ -560,8 +580,8 @@ pub fn load_with(
     own_dir: Option<&Path>,
 ) -> Result<BundledArtwork, StageError> {
     let own = OwnCovers::default();
-    if let Some(square) = own_dir.and_then(own_cover::load) {
-        own.install(square);
+    if let Some(picture) = own_dir.and_then(own_cover::load).and_then(OwnPicture::new) {
+        own.install(picture);
     }
     Ok(BundledArtwork {
         covers: load_from(&MASK, &EMOJI)?,
@@ -1576,10 +1596,15 @@ mod tests {
         assert!(OWN_LINE <= least, "{discs:?}");
     }
 
+    /// `square` made ready for an install.
+    fn prepared(square: Square) -> OwnPicture {
+        OwnPicture::new(square).unwrap()
+    }
+
     #[test]
     fn the_bundled_cat_itself_does_not_cover_little() {
         let own = OwnCovers::default();
-        own.install(bundled_square(&EMOJI[3])).unwrap();
+        own.install(prepared(bundled_square(&EMOJI[3])));
         assert!(!own.covers_little());
     }
 
@@ -1587,13 +1612,12 @@ mod tests {
     fn covers_little_is_true_under_the_line_and_false_at_it() {
         let own = OwnCovers::default();
         assert!(!own.covers_little(), "nothing held");
-        own.install(centre_only(9)).unwrap();
+        own.install(prepared(centre_only(9)));
         assert!(own.covers_little());
-        own.install(Square {
+        own.install(prepared(Square {
             side: 4,
             rgba: vec![255; 64],
-        })
-        .unwrap();
+        }));
         assert!(!own.covers_little());
     }
 
@@ -1601,9 +1625,9 @@ mod tests {
     fn each_install_is_a_new_pick_from_two_up_and_clear_empties_the_slot() {
         let own = OwnCovers::default();
         assert!(own.current().is_none() && own.tile().is_none());
-        let first = own.install(centre_only(3)).unwrap();
+        let first = own.install(prepared(centre_only(3)));
         assert_eq!(first.0.get(), 2);
-        let second = own.install(centre_only(5)).unwrap();
+        let second = own.install(prepared(centre_only(5)));
         assert_eq!(second.0.get(), 3);
         let shared = own.clone();
         let (pick, artwork) = shared.current().unwrap();
@@ -1616,18 +1640,44 @@ mod tests {
         assert!(own.current().is_none() && own.tile().is_none());
         assert!(!own.covers_little());
         // A pick after a clear is still new.
-        assert_eq!(own.install(centre_only(3)).unwrap().0.get(), 4);
+        assert_eq!(own.install(prepared(centre_only(3))).0.get(), 4);
+    }
+
+    /// The fallible step comes before anything is saved or installed; the
+    /// install itself has no failure to report (its type says so).
+    #[test]
+    fn install_cannot_refuse_a_prepared_picture() {
+        let own = OwnCovers::default();
+        let pick: OwnPick = own.install(prepared(centre_only(3)));
+        assert_eq!(own.current().map(|(held, _)| held), Some(pick));
     }
 
     #[test]
-    fn a_square_the_renderer_refuses_installs_nothing() {
-        let own = OwnCovers::default();
-        own.install(centre_only(3)).unwrap();
+    fn a_square_the_renderer_refuses_is_not_a_picture() {
         let wrong = Square {
             side: 3,
             rgba: vec![255; 8],
         };
-        assert_eq!(own.install(wrong), None);
+        assert!(OwnPicture::new(wrong).is_none());
+        let too_large = Square {
+            side: 1025,
+            rgba: vec![255; 1025 * 1025 * 4],
+        };
+        assert!(OwnPicture::new(too_large).is_none());
+    }
+
+    /// A wholly transparent square is refused before anything is
+    /// installed: the slot keeps what it held.
+    #[test]
+    fn a_wholly_transparent_square_is_not_a_picture() {
+        let own = OwnCovers::default();
+        let held = own.install(prepared(centre_only(3)));
+        let clear = Square {
+            side: 3,
+            rgba: vec![0; 36],
+        };
+        assert!(OwnPicture::new(clear).is_none());
+        assert_eq!(own.current().map(|(pick, _)| pick), Some(held));
         assert_eq!(own.tile().map(|(_, side, _)| side), Some(3));
     }
 }

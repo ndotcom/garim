@@ -15,7 +15,7 @@
 #[expect(dead_code, reason = "this binary uses only part of the harness")]
 mod support;
 
-use garim_app::artwork::{BundledArtwork, OwnCovers, cover_factory, load};
+use garim_app::artwork::{BundledArtwork, OwnCovers, OwnPicture, cover_factory, load};
 use garim_app::own_cover::Square;
 use garim_app::pipeline::Settings;
 use garim_app::settings::UserSettings;
@@ -102,14 +102,14 @@ fn blurred(sent: &garim_vcam::fake::Sent, n: u32) -> bool {
 #[test]
 fn a_second_pick_reaches_the_running_cover() {
     let own = OwnCovers::default();
-    let first = own.install(flat(A)).unwrap();
+    let first = own.install(OwnPicture::new(flat(A)).unwrap());
     let user = own_user();
     let mut harness = own_loop(&own, sent_settings(&user, Some(first)));
     let sent = harness.send(1, 0);
     assert_eq!(sent.policy, PolicyOutput::Covered);
     assert_eq!(pixel_at(&sent, FACE_CENTRE), bgra(A));
 
-    let second = own.install(flat(B)).unwrap();
+    let second = own.install(OwnPicture::new(flat(B)).unwrap());
     assert_ne!(first, second);
     harness
         .pipeline()
@@ -127,7 +127,7 @@ fn a_first_pick_at_run_time_replaces_the_blur() {
     let sent = harness.send(1, 0);
     assert!(blurred(&sent, 1), "{sent:?}");
 
-    let pick = own.install(flat(A)).unwrap();
+    let pick = own.install(OwnPicture::new(flat(A)).unwrap());
     harness
         .pipeline()
         .set_settings(sent_settings(&user, Some(pick)));
@@ -155,7 +155,7 @@ fn with_no_picture_held_the_own_choice_blurs_a_found_face() {
 #[test]
 fn clear_returns_the_face_to_the_blur_until_the_choice_changes() {
     let own = OwnCovers::default();
-    let pick = own.install(flat(A)).unwrap();
+    let pick = own.install(OwnPicture::new(flat(A)).unwrap());
     let user = own_user();
     let mut harness = own_loop(&own, sent_settings(&user, Some(pick)));
     assert_eq!(pixel_at(&harness.send(1, 0), FACE_CENTRE), bgra(A));

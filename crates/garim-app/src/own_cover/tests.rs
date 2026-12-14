@@ -629,3 +629,36 @@ fn remove_of_a_missing_file_is_ok() {
     assert_eq!(scratch.names(), Vec::<String>::new());
     assert_eq!(load(&scratch.0), None);
 }
+
+/// `load` in `scratch`, which must give `None` with exactly one warning.
+fn refused_in(scratch: &Scratch) {
+    let (loaded, warnings) = warnings_during(|| load(&scratch.0));
+    assert_eq!(loaded, None);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+/// What is not a regular file is refused before it is opened: a FIFO's
+/// open would wait for a writer for ever (a hang here is this test
+/// failing), and a link could name any file.
+#[test]
+fn a_copy_that_is_not_a_regular_file_is_refused_without_opening_it() {
+    let scratch = Scratch::new("directory");
+    std::fs::create_dir(scratch.copy()).unwrap();
+    refused_in(&scratch);
+    #[cfg(unix)]
+    {
+        let scratch = Scratch::new("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(scratch.copy())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        refused_in(&scratch);
+        let scratch = Scratch::new("link");
+        save(&scratch.0, &varied(2)).unwrap();
+        let target = scratch.0.join("elsewhere.png");
+        std::fs::rename(scratch.copy(), &target).unwrap();
+        std::os::unix::fs::symlink(&target, scratch.copy()).unwrap();
+        refused_in(&scratch);
+    }
+}
