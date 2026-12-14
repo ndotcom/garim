@@ -19908,12 +19908,12 @@ fn open_version_by_click(clock: &mut Clocked, app: &mut App) -> f64 {
     clock.time
 }
 
-/// A mechanism test, in a window shorter than the product allows (so that
-/// the row can lie where 지금 확인 stands): a double click on 버전's row,
-/// with Settings scrolled so that the row lies over where 지금 확인 stands
-/// on the screen it opens: the first click
-/// opens 버전; the second, 350 ms after the first and two passes after the
-/// screen's first draw, falls on 지금 확인 and presses nothing.
+/// A mechanism test of the guard on 지금 확인, in a window shorter than the
+/// product allows, chosen because in it Settings can be scrolled so that
+/// 버전's row lies over where 지금 확인 stands, for certain: a double click
+/// on the row there; the first click opens 버전; the second, 350 ms after
+/// the first and two passes after the screen's first draw, falls on 지금
+/// 확인 and presses nothing.
 #[test]
 fn a_double_click_on_an_info_row_opens_its_screen_and_presses_nothing_on_it() {
     let mut clock = Clocked::new(220.0);
@@ -20004,12 +20004,13 @@ fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
 }
 
 /// The same for 버전's row with a newer version shown, at the window's
-/// normal size with Settings scrolled to its end: there the row lies below
-/// the whole update block of the screen it opens (the releases link ends
-/// above it), so the second click lands on no control, and nothing is
-/// asked, neither an address nor a check. What lies there is asserted
-/// first; the guard's own work on 지금 확인 is pinned by the mechanism test
-/// in a shorter window.
+/// normal size with Settings scrolled to its end, in the one case this rig
+/// draws (Windows, English, no warning strip, the note its default
+/// settings give): there the row lies below the whole update block of the screen
+/// it opens (the releases link ends above it), so the second click lands
+/// on no control, and nothing is asked, neither an address nor a check.
+/// What lies there is asserted first; the guard's own work on 지금 확인 is
+/// pinned by the mechanism test in a shorter window.
 #[test]
 fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
@@ -20533,10 +20534,42 @@ fn in_a_window_too_short_for_the_block_the_button_stays_in_view_and_tab_reaches_
     assert!(reached, "Tab never reached {name}");
     let tree = pass_tall(&ctx, &mut app, height, Vec::new());
     assert!(shown_in(&tree, &name, height), "the button left the view");
+    // The line under the button too, so a scroll to the button alone fails.
+    let (_, button) = node_of(&tree, Role::Button, &name).expect("no button");
+    let sentence = button.description().expect("no sentence");
+    assert!(
+        painted_in_view(&tree, sentence),
+        "the sentence is out of view"
+    );
     pass_tall(&ctx, &mut app, height, key(Key::Tab));
     let tree = pass_tall(&ctx, &mut app, height, Vec::new());
     assert_eq!(focus_of(&tree), Some(releases.clone()));
     assert!(shown_in(&tree, &releases, height), "the releases row");
+}
+
+/// The last painted text reading `text`: where it lies, and the clip it was
+/// painted under (for a line in a scroll area, the area's visible rect).
+fn painted_at(tree: &Tree, text: &str) -> Option<(Rect, Rect)> {
+    fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|shape| find(shape, text)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                Some(shape.galley.rect.translate(shape.pos.to_vec2()))
+            }
+            _ => None,
+        }
+    }
+    tree.shapes
+        .iter()
+        .rev()
+        .find_map(|clipped| find(&clipped.shape, text).map(|rect| (rect, clipped.clip_rect)))
+}
+
+/// Whether `text` is painted wholly inside the clip it was painted under.
+fn painted_in_view(tree: &Tree, text: &str) -> bool {
+    painted_at(tree, text).is_some_and(|(rect, clip)| {
+        rect.top() >= clip.top() - 0.5 && rect.bottom() <= clip.bottom() + 0.5
+    })
 }
 
 /// The notes 버전 can show, each with what lies under the button.
@@ -20550,8 +20583,9 @@ const NOTES: [UpdateNote; 3] = [
 /// the window's one width by its first height), drawn by `paint_sub` on
 /// `system` in the pseudo locale with the bare-face warning strip shown and
 /// a newer release shown under `note`, after Tab has given 지금 확인 the
-/// focus; the tree of the pass after, the strip's bottom, and the texts of
-/// the block's lines (the button's name first).
+/// focus; the tree of the pass after, the strip's bottom, and the texts
+/// painted on the block's lines (the row's label and the button's name
+/// first).
 fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<String>) {
     let strings = Strings::for_system(Locale::Pseudo, system);
     let (_, facts) = bare_facts().into_iter().next().expect("a row");
@@ -20603,10 +20637,12 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
     };
     let mut lines = vec![
+        strings.label(info_view::VERSION_ID),
         name,
         env!("CARGO_PKG_VERSION").to_owned(),
         strings.label(sentence),
         strings.update_newer(&newer_version(), "2026-12-31"),
+        strings.label("about-update-releases"),
         info_view::RELEASES_SHOWN.to_owned(),
     ];
     if note == UpdateNote::NotByItself {
@@ -20619,33 +20655,35 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
 /// strip and a newer release shown, under every note: after Tab to 지금
 /// 확인 every line of the update block (the row, the sentence, the line
 /// "does not check by itself" where it is drawn, the result line, the
-/// releases row) lies wholly in view, under the strip.
+/// releases row's name and address) is painted wholly inside the scroll
+/// area's visible rect, under the strip.
 #[test]
 fn at_the_minimum_window_size_the_whole_update_block_is_in_view_with_the_button() {
     for system in SYSTEMS {
         for note in NOTES {
             let (tree, strip, lines) = version_at_the_minimum(system, note);
             for text in &lines {
-                let rect = bounds(showing(&tree, text).unwrap_or_else(|| panic!("no {text}")));
-                let case = format!("{system:?} {note:?} {text}: {rect:?}, strip {strip}");
-                assert!(rect.top() >= strip - 0.5, "{case}");
-                assert!(rect.bottom() <= tokens::WINDOW_HEIGHT + 0.5, "{case}");
+                let (rect, clip) = painted_at(&tree, text)
+                    .unwrap_or_else(|| panic!("{system:?} {note:?}: {text} not painted"));
+                let case =
+                    format!("{system:?} {note:?} {text}: {rect:?} in {clip:?}, strip {strip}");
+                assert!(clip.top() >= strip - 0.5, "{case}");
+                assert!(rect.top() >= clip.top() - 0.5, "{case}");
+                assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
             }
         }
     }
 }
 
-/// 버전 is read to its last line by keyboard at every size the window can
-/// have: at the minimum, Tab to 지금 확인 shows the whole block down to the
-/// releases row, the screen's last line.
+/// 버전 is read to its last line by keyboard at its minimum size, the
+/// hardest case (a taller window, at the one width, holds more of the
+/// screen): Tab to 지금 확인 shows the whole block down to the releases
+/// row, the screen's last line.
 #[test]
 fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
     for system in SYSTEMS {
         let (tree, _, _) = version_at_the_minimum(system, UpdateNote::NotByItself);
-        let last = bounds(showing(&tree, info_view::RELEASES_SHOWN).expect("no releases"));
-        assert!(
-            last.bottom() <= tokens::WINDOW_HEIGHT + 0.5,
-            "{system:?}: {last:?}"
-        );
+        let shown = painted_in_view(&tree, info_view::RELEASES_SHOWN);
+        assert!(shown, "{system:?}: the releases row is out of view");
     }
 }

@@ -28,10 +28,12 @@
 //!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
 //!   view never asks for a check itself, and reports no press while a
 //!   check runs. Its sentence says who asks ([`UpdateNote`]), as plain
-//!   text: no icon, badge or warning colour. When the keyboard gives the
-//!   button the focus, as much of the block from the button to its last
-//!   line as the view holds is brought into view, the button kept in view;
-//!   at the window's minimum size the whole block fits.
+//!   text: no icon, badge or warning colour. At every size the window can
+//!   have the whole block is in view without scrolling. Only in a window
+//!   smaller than its minimum (a window manager that ignores the minimum
+//!   size) does a keyboard focus on the button bring into view as much of
+//!   the block from the button to its last line as the view holds, the
+//!   button kept in view.
 //! - A screen whose scroll area holds no Tab stop and whose text is taller
 //!   than its view (가림을 만든 이유; 만든이 on Linux) makes the area one
 //!   Tab stop after the bar's buttons: a scroll-view node named by the
@@ -563,7 +565,10 @@ fn releases_row(ui: &mut Ui, strings: &Strings, system: System, look: &UpdateLoo
 
 /// Brings the update block into view from `top` to the end of what was
 /// laid out so far, as much of it as the view holds from `top` down, so
-/// the focused button at `top` is never scrolled away.
+/// the focused button at `top` is never scrolled away. At every size the
+/// window can have the block is already in view and this scrolls nothing;
+/// it matters only in a window smaller than the minimum (a window manager
+/// that ignores the minimum size).
 fn block_into_view(ui: &Ui, top: f32) {
     let end = ui.cursor().min.y.max(top + 1.0);
     let height = (end - top).min(ui.clip_rect().height());
