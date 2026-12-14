@@ -66,8 +66,8 @@ mod tray_menu;
 )]
 mod update_bundle;
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
 mod update_dir;
 #[cfg_attr(
@@ -607,6 +607,89 @@ pub fn start_self_check(holder: crate::updater::SelfCheck) {
     macos::start_self_check(holder);
     #[cfg(not(target_os = "macos"))]
     let _ = holder;
+}
+
+/// Removes an update's left-overs from Garim's update directory (ADR-0029,
+/// R7, and its "Amendment, 2026-12-14 (fourth): which start sweeps the
+/// update directory"), if this process runs from `/Applications/Garim.app`: on a
+/// thread of its own, by exact names, logging the outcome by kind and
+/// count and never a name or a path. Call it only after the one-instance
+/// lock was taken. Returns at once: the gate is decided on the calling
+/// thread (the executable's canonical path and the cache directory's name;
+/// nothing is listed there), the sweep runs on the thread. A thread that
+/// cannot be started, or a sweep that panics, is one warning line; the
+/// start goes on. Where no Garim installs itself: nothing. Tests must not
+/// call it on macOS: it would look at the real cache directory.
+pub fn clear_update_leftovers() {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(dir) = dir_to_sweep(
+            std::env::current_exe().and_then(std::fs::canonicalize),
+            update_dir::update_dir(),
+        ) else {
+            return;
+        };
+        let started = std::thread::Builder::new()
+            .name("garim-update-sweep".to_owned())
+            .spawn(move || {
+                // The payload is not read or logged here. The standard panic
+                // hook still prints a panic's message to standard error, as
+                // for every thread of the app; `sweep` is written never to
+                // panic.
+                if std::panic::catch_unwind(|| sweep_and_log(&dir)).is_err() {
+                    tracing::warn!("the update directory's sweep panicked");
+                }
+            });
+        if started.is_err() {
+            tracing::warn!("the update directory's sweep could not be started");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {}
+}
+
+/// Whether the running program is the installed bundle's: `exe`, the
+/// canonical path of the executable, lies in `/Applications/Garim.app`
+/// ([`in_applications`]). A path that could not be learned is `false`.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
+)]
+fn runs_installed(exe: io::Result<std::path::PathBuf>) -> bool {
+    exe.is_ok_and(|exe| in_applications(&exe))
+}
+
+/// The directory to sweep, or `None`: `dir` only when the program runs
+/// installed ([`runs_installed`] of `exe`) and the system names a cache
+/// directory. The whole gate of [`clear_update_leftovers`], pure.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
+)]
+fn dir_to_sweep(
+    exe: io::Result<std::path::PathBuf>,
+    dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if runs_installed(exe) { dir } else { None }
+}
+
+/// One sweep of `dir` with its log line, the sweep thread's whole job:
+/// counts on success, one warning on a refusal, nothing when there is no
+/// directory (the ordinary case). No name or path is logged.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
+)]
+fn sweep_and_log(dir: &Path) {
+    match update_dir::sweep(dir, crate::updater::is_update_file_name) {
+        update_dir::Swept::Done {
+            removed,
+            stuck,
+            foreign,
+        } => tracing::info!(removed, stuck, foreign, "update directory swept"),
+        update_dir::Swept::Refused => tracing::warn!("update directory not swept"),
+        update_dir::Swept::Absent => {}
+    }
 }
 
 /// Tells the user, where the system has a way and somebody can see it,
@@ -1226,8 +1309,8 @@ pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Res
 
 /// The bundle the update replaces (ADR-0029).
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
 const INSTALLED_BUNDLE: &str = "/Applications/Garim.app";
 
@@ -1241,8 +1324,8 @@ const INSTALLED_BUNDLE: &str = "/Applications/Garim.app";
 /// `/System/Volumes/Data/Applications/…` back to `/Applications`, so a
 /// Garim started through it is not in Applications.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
 pub(crate) fn in_applications(exe: &Path) -> bool {
     let executables = Path::new(INSTALLED_BUNDLE).join("Contents").join("MacOS");
@@ -1924,6 +2007,248 @@ mod private_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The installed bundle's executable is in; every other place, spelling
+    /// or a path that could not be learned is out. The paths are compared,
+    /// never looked up.
+    #[test]
+    fn only_a_program_in_the_installed_bundle_runs_installed() {
+        let at = |path: &str| runs_installed(Ok(std::path::PathBuf::from(path)));
+        assert!(at("/Applications/Garim.app/Contents/MacOS/Garim"));
+        for other in [
+            "/Users/someone/Downloads/Garim.app/Contents/MacOS/Garim",
+            "/Users/someone/Applications/Garim.app/Contents/MacOS/Garim",
+            "/System/Volumes/Data/Applications/Garim.app/Contents/MacOS/Garim",
+            "/Applications/garim.app/Contents/MacOS/Garim",
+            "/Applications/GARIM.APP/Contents/MacOS/Garim",
+        ] {
+            assert!(!at(other), "{other}");
+        }
+        let unknown = io::Error::new(io::ErrorKind::NotFound, "no executable");
+        assert!(!runs_installed(Err(unknown)));
+    }
+
+    /// The gate gives the directory only when both halves hold.
+    #[test]
+    fn nothing_is_swept_unless_installed_and_a_cache_directory_is_known() {
+        let installed = || {
+            Ok(std::path::PathBuf::from(
+                "/Applications/Garim.app/Contents/MacOS/Garim",
+            ))
+        };
+        let elsewhere = || {
+            Ok(std::path::PathBuf::from(
+                "/tmp/Garim.app/Contents/MacOS/Garim",
+            ))
+        };
+        let dir = || Some(std::path::PathBuf::from("/nowhere/update"));
+        assert_eq!(dir_to_sweep(installed(), dir()), dir());
+        assert_eq!(dir_to_sweep(elsewhere(), dir()), None);
+        assert_eq!(dir_to_sweep(installed(), None), None);
+        assert_eq!(dir_to_sweep(elsewhere(), None), None);
+        let failed = Err(io::Error::new(io::ErrorKind::NotFound, "no executable"));
+        assert_eq!(dir_to_sweep(failed, dir()), None);
+    }
+
+    /// A stand-in for the update directory, `<scratch>/caches/<id>/update`,
+    /// with the modes the sweep asks for, and a sibling directory beside it
+    /// holding one file.
+    fn sweep_stand_in(
+        scratch: &crate::instance::tests::Scratch,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let caches = scratch.dir().join("caches");
+        let id = caches.join("me.netwalk.garim");
+        let dir = id.join("update");
+        let sibling = id.join("coreml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("model.bin"), b"kept").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let set = |path: &Path, mode: u32| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set(&caches, 0o755);
+            set(&id, 0o700);
+            set(&dir, 0o700);
+        }
+        (dir, sibling)
+    }
+
+    /// Distinct counts, so that swapped fields fail; no entry's name and no
+    /// part of the scratch path in the one line.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_logs_its_counts_and_no_name() {
+        let scratch = crate::instance::tests::Scratch::new("sweep-log");
+        let (dir, sibling) = sweep_stand_in(&scratch);
+        std::fs::create_dir(dir.join("old")).unwrap();
+        std::fs::write(dir.join("old").join("inner.bin"), b"a").unwrap();
+        std::fs::write(dir.join("new"), b"b").unwrap();
+        std::fs::create_dir(dir.join("x.zip")).unwrap();
+        for foreign in ["notes.txt", "Photos", "y.ZIP"] {
+            std::fs::write(dir.join(foreign), b"c").unwrap();
+        }
+        let text = crate::test_log::captured(|| sweep_and_log(&dir));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let line = lines[0];
+        assert!(line.contains(" INFO "), "{line}");
+        for field in ["removed=2", "stuck=1", "foreign=3"] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+        for name in [
+            "old",
+            "inner.bin",
+            "new",
+            "x.zip",
+            "notes.txt",
+            "Photos",
+            "y.ZIP",
+        ] {
+            assert!(!line.contains(name), "{name}: {line}");
+        }
+        let root = scratch.dir();
+        let root = root.to_string_lossy();
+        assert!(!line.contains(root.as_ref()), "{line}");
+        assert!(!line.contains("garim-instance-test"), "{line}");
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Photos", "notes.txt", "x.zip", "y.ZIP"]);
+        assert_eq!(std::fs::read(sibling.join("model.bin")).unwrap(), b"kept");
+    }
+
+    /// A link in the update directory's place: one warning, no path, and
+    /// what the link points to is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_directory_logs_one_warning() {
+        let scratch = crate::instance::tests::Scratch::new("sweep-refused");
+        let (dir, sibling) = sweep_stand_in(&scratch);
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(sibling.join("old")).unwrap();
+        std::os::unix::fs::symlink(&sibling, &dir).unwrap();
+        let text = crate::test_log::captured(|| sweep_and_log(&dir));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains(" WARN "), "{text}");
+        assert!(lines[0].contains("update directory not swept"), "{text}");
+        assert!(!lines[0].contains("garim-instance-test"), "{text}");
+        assert!(sibling.join("old").is_dir());
+    }
+
+    /// The macOS branch of the sweep's entry in `text`: from the entry's
+    /// `#[cfg(target_os = "macos")]` line to its other branch's attribute,
+    /// comment lines skipped and all whitespace removed, read by lines after
+    /// CRLF is turned into LF.
+    fn sweep_entry_macos_branch(text: &str) -> String {
+        let text = text.replace("\r\n", "\n");
+        let entry = concat!("pub fn clear_update_", "leftovers(");
+        let lines: Vec<&str> = text
+            .lines()
+            .skip_while(|line| !line.starts_with(entry))
+            .skip_while(|line| line.trim() != "#[cfg(target_os = \"macos\")]")
+            .take_while(|line| line.trim() != "#[cfg(not(target_os = \"macos\"))]")
+            .filter(|line| !line.trim().starts_with("//"))
+            .collect();
+        lines
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    /// What the branch must hold, or the first thing it lacks: the gate
+    /// decides the directory and the call to the directory's name stands
+    /// inside it; one named thread's closure runs the sweep, wrapped whole
+    /// in `catch_unwind`; a thread that cannot be started is logged.
+    fn sweep_entry_problem(branch: &str) -> Option<&'static str> {
+        let gate = concat!("letSome(dir)=dir_to_", "sweep(");
+        let named = concat!("update_", "dir(");
+        let run = concat!("sweep_and_", "log(&dir)");
+        let wrapped = concat!("catch_", "unwind(||sweep_and_", "log(&dir))");
+        let spawned = concat!(".spawn(", "move||");
+        let builder = concat!("thread::Builder", "::new()");
+        let name = concat!(".name(\"garim-update-", "sweep\"");
+        let not_started = concat!(
+            "tracing::warn!(\"theupdatedirectory's",
+            "sweepcouldnotbestarted\")"
+        );
+        let count = |needle: &str| branch.matches(needle).count();
+        let at = |needle: &str| branch.find(needle);
+        let checks = [
+            (count(gate) == 1, "the gate, once"),
+            (count(named) == 1, "the directory's name, once"),
+            (
+                at(gate) < at(named) && at(named) < at("else"),
+                "the name inside the gate",
+            ),
+            (count(run) == 1, "the sweep with its log, once"),
+            (count(wrapped) == 1, "under catch_unwind, whole"),
+            (
+                at(spawned).is_some() && at(spawned) < at(wrapped),
+                "inside the thread's closure",
+            ),
+            (count(concat!("sweep", "(")) == 1, "no other sweep"),
+            (count(builder) == 1, "one thread builder"),
+            (count(name) == 1, "the thread's name"),
+            (
+                count(concat!("thread::", "spawn(")) == 0,
+                "no unnamed thread",
+            ),
+            (
+                at(builder) < at(name) && at(name) < at(".spawn("),
+                "built, named, then spawned",
+            ),
+            (count(not_started) == 1, "a failed start is logged"),
+        ];
+        checks
+            .into_iter()
+            .find(|(held, _)| !held)
+            .map(|(_, what)| what)
+    }
+
+    /// No test may call the entry on macOS (it would look at the real cache
+    /// directory), so its macOS branch is read from the source, in both line
+    /// endings. A branch that sweeps the update directory without the gate
+    /// is refused.
+    #[test]
+    fn the_entry_sweeps_only_what_the_gate_gives_on_a_named_thread() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
+        let lf = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for text in [&lf, &crlf] {
+            let branch = sweep_entry_macos_branch(text);
+            assert_eq!(sweep_entry_problem(&branch), None, "{branch}");
+        }
+        let planted = lf.replace(
+            concat!("sweep_and_", "log(&dir)"),
+            concat!(
+                "sweep_and_",
+                "log(&update_",
+                "dir::update_",
+                "dir().unwrap_or_default())"
+            ),
+        );
+        assert_ne!(planted, lf);
+        let branch = sweep_entry_macos_branch(&planted);
+        assert!(sweep_entry_problem(&branch).is_some(), "{branch}");
+    }
+
+    /// No update directory is the ordinary case: nothing is logged.
+    #[test]
+    fn an_absent_directory_logs_nothing() {
+        let scratch = crate::instance::tests::Scratch::new("sweep-absent");
+        let (dir, _sibling) = sweep_stand_in(&scratch);
+        std::fs::remove_dir(&dir).unwrap();
+        let text = crate::test_log::captured(|| sweep_and_log(&dir));
+        assert_eq!(text, "");
+        assert!(std::fs::symlink_metadata(&dir).is_err());
+    }
 
     /// Where nothing installs, the entry refuses before it looks at
     /// anything; the update directory given is a scratch path that is
