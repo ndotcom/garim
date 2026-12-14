@@ -60,7 +60,7 @@ pub(crate) const WINDOW_IDS: &[&str] = &[
 ];
 
 /// The app's name in the top bar and the window's title.
-const APP_NAME_ID: &str = "window-app-name";
+pub(crate) const APP_NAME_ID: &str = "window-app-name";
 /// The name of the close button (Windows and Linux).
 const CLOSE_ID: &str = "window-close";
 /// The name of the main bar's Settings button.
@@ -349,7 +349,7 @@ fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
 /// ellipsis to end `inset.1` before its right edge. Its node is a plain
 /// label for the app's name (the window's name, not a section) and, for a
 /// sub-screen's title, a heading that is a polite live region: going from
-/// the main screen to Settings or About changes this one node's name, so
+/// the main screen to Settings or one of its screens changes this one node's name, so
 /// a screen reader announces the screen that opened. The node keeps one id
 /// in both bars for that reason.
 fn title(ui: &Ui, (bar, inset): (Rect, (f32, f32)), (text, sub): (&str, bool), palette: &Palette) {

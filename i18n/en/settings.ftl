@@ -50,7 +50,6 @@ settings-margin-generous = Roomy
 settings-margin-snug = Snug
 # draft (A4-6): not yet confirmed by the maintainer
 settings-margin-very-generous = Very roomy
-# draft (A4-6): not yet confirmed by the maintainer
 settings-language = Language
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-system = Follow the system language
@@ -67,5 +66,7 @@ settings-auto-update = Automatic updates
 settings-auto-update-on = On
 # draft (ADR-0029): not yet confirmed by the maintainer
 settings-auto-update-off = Off
-# draft (A4-6): not yet confirmed by the maintainer
-settings-about = About Garim
+# The first of the list's last four rows, and the title of the screen it
+# opens; the other three are named in about.ftl.
+# draft (U4a): not yet confirmed by the maintainer
+settings-story = The story behind Garim

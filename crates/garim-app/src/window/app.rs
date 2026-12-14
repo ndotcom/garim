@@ -49,7 +49,7 @@
 //!   read and the camera group's items built once, at the top, and the
 //!   items drawn are the ones a click is mapped over. No camera's id, name
 //!   or label is logged.
-//! - Settings and About replace the main view in the same window
+//! - Settings and its sub-screens replace the main view in the same window
 //!   ([`Screen`]); only [`App::set_screen`] changes the screen. While one
 //!   of them is shown, the window asks the keeper for no loop, as a
 //!   hidden window does: its first drawn pass ends the demand
@@ -57,13 +57,14 @@
 //!   reader still keeps its loop; the tray, the refused Quit's dialog and
 //!   a bare-face warning follow the keeper's facts as on the main screen.
 //! - Escape goes back one screen only when nothing else takes it: no
-//!   dialog is open and no widget had the focus at the end of the last
-//!   drawn pass (egui drops the focus on Escape before any app code runs,
-//!   so the focus has to be read one pass earlier). Nothing navigates
+//!   dialog is open, the language select's list is not open, and no
+//!   widget had the focus at the end of the last drawn pass (egui drops
+//!   the focus on Escape before any app code runs, so the focus has to be
+//!   read one pass earlier). Nothing navigates
 //!   and nothing is chosen under a dialog (the refused Quit's or the
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
-//!   from three places (About's rows in [`App::draw_sub`], the permission
+//!   from three places (the rows of 만든이 and 버전 in [`App::draw_sub`], the permission
 //!   panel's 카메라 설정 열기 in [`App::draw`], the Garim Camera step's 시스템 설정 열기
 //!   in [`App::draw_setup`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
@@ -135,17 +136,16 @@ use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, Restart,
     RestartFacts, SetupStep, window_view,
 };
-use crate::window::about_view::{
-    self, AboutAction, ResultShown, UpdateLook, UpdateNote, about_view,
-};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{self, ControlsOutput, EmojiPictures, controls};
 use crate::window::help_view::{self, help_view};
+use crate::window::info_view::{self, AboutAction, ResultShown, UpdateLook, UpdateNote};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::picker_view::{self, BackgroundThumbs};
+use crate::window::select;
 use crate::window::settings_view::{
-    self, CameraSection, SettingsOutput, StartLanguage, settings_view,
+    self, CameraSection, InfoRow, SettingsOutput, StartLanguage, settings_view,
 };
 use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
@@ -198,6 +198,20 @@ const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
 /// double-click time Microsoft documents. The keyboard and accessibility
 /// clients wait too: a disabled egui widget takes no focus and no action.
 const CONFIRM_ARMS_AFTER: Duration = Duration::from_millis(500);
+
+/// How long, in seconds of egui's input time, a pointer press on an
+/// information screen's body does nothing after the screen was opened by
+/// the pointer: the second click of a double click on a row in Settings
+/// lands on whatever lies there on the new screen (버전's 지금 확인, an
+/// address row). Chromium's views ignore pointer input for the system's
+/// double-click interval after they are shown
+/// (`ui/views/input_event_activation_protector.cc`); egui exposes no
+/// system interval and its own 0.3 s is shorter than the systems'
+/// defaults, so the fixed 500 ms of [`CONFIRM_ARMS_AFTER`] is used, as for
+/// the camera select. The press is what is judged, so a press inside the
+/// interval presses nothing however late it is released; keys, assistive
+/// clients and the bar's Back are not held back.
+const POINTER_GUARD: f64 = 0.5;
 
 /// How long a choice must stand before the settings file is written, so a
 /// held arrow key writes once, not once per repeat: Firefox's delay for
@@ -328,7 +342,7 @@ pub struct Parts {
     /// gate's handle ([`DriverSetupSeam::of`]), taken before the source
     /// moves into the keeper, or [`DriverSetupSeam::not_applicable`].
     pub driver: DriverSetupSeam,
-    /// The update check as About reads and asks it (ADR-0026): the
+    /// The update check as 버전 reads and asks it (ADR-0026): the
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
@@ -351,10 +365,35 @@ pub enum StartScreen {
     /// The background picker, as the main screen's link opens it: its
     /// Back returns to the main screen.
     Picker,
-    /// About, as Settings' list opens it: its Back returns to Settings.
-    About,
+    /// 가림을 만든 이유, as Settings' list opens it: its Back returns to
+    /// Settings.
+    Story,
+    /// 만든이, as Settings' list opens it: its Back returns to Settings.
+    Maker,
+    /// 버전, as Settings' list opens it: its Back returns to Settings.
+    Version,
     /// Help, as the title bar's Help button opens it.
     Help,
+    /// Settings, as the title bar's Settings button opens it, scrolled to
+    /// the language group with its select's list open: for the example's
+    /// pictures of the list.
+    LanguageList,
+    /// Settings, as the title bar's Settings button opens it, with the
+    /// language group brought into view, its list closed and nothing
+    /// focused: for the example's pictures of the group's heading and field.
+    LanguageRow,
+    /// Settings, as the title bar's Settings button opens it, scrolled to
+    /// its end, nothing focused: for the example's pictures of the
+    /// information rows, the licence note and the copyright line.
+    SettingsEnd,
+    /// Settings, as the title bar's Settings button opens it, with the
+    /// camera select's list open once a listing shows the group: for the
+    /// example's pictures of the camera list.
+    CameraList,
+    /// Settings, as the title bar's Settings button opens it: the camera
+    /// group stands first, so once a listing shows it its heading and field
+    /// are in view, the list closed and nothing focused.
+    CameraRow,
 }
 
 /// Camera access as the window reads and asks it. A seam, so the window's
@@ -537,16 +576,16 @@ impl RestartSeam {
     }
 }
 
-/// The update check as About reads and asks it (ADR-0026). A seam, as
+/// The update check as 버전 reads and asks it (ADR-0026). A seam, as
 /// [`CameraAccess`] is, so the window's tests script the check. Every call
 /// returns at once. The window asks for a check from two places only:
-/// where a press of About's 지금 확인 is handled, and the schedule's logic
+/// where a press of 버전's 지금 확인 is handled, and the schedule's logic
 /// pass (`App::pass_schedule`, ADR-0029); nothing else (a drawn pass, the
 /// focus, the wake, the start) asks.
 pub struct UpdateSeam {
     /// The check's state now and how many checks have ended in this run
     /// (only a final answer counts; `Checking` does not), read together in
-    /// one call: a short lock and a clone, once per drawn pass of About.
+    /// one call: a short lock and a clone, once per drawn pass of 버전.
     pub(crate) snapshot: Box<dyn Fn() -> (UpdateState, u64)>,
     /// Asks for one check with the trigger given and the user's setting
     /// 자동 업데이트 as it stands, and says what became of the ask.
@@ -562,7 +601,7 @@ pub struct UpdateSeam {
 impl UpdateSeam {
     /// No update check: for examples and tests, and what a key that does
     /// not decode gives. Always [`UpdateState::Unavailable`] with no check
-    /// ended, so About draws no row; an ask answers
+    /// ended, so 버전 draws no update row; an ask answers
     /// [`Asked::Unavailable`], the verdict is pending, and a wake does
     /// nothing. Never fails.
     pub fn unavailable() -> UpdateSeam {
@@ -675,7 +714,7 @@ impl LookKind {
     }
 }
 
-/// What names the result About shows: its kind, the presses of 지금 확인
+/// What names the result 버전 shows: its kind, the presses of 지금 확인
 /// handled and the checks that have ended. Within one visit both counts
 /// only rise, so once the key has moved off the key the visit began with
 /// it never returns to it.
@@ -778,7 +817,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
-            // The check's state is read on every drawn pass of About and
+            // The check's state is read on every drawn pass of 버전 and
             // every logic pass: its wake only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
             app.opened_again = opened_again;
@@ -1054,8 +1093,12 @@ enum Screen {
     Main,
     /// Settings, reached from the main screen's Settings button.
     Settings,
-    /// About, reached from Settings.
-    About,
+    /// 가림을 만든 이유, reached from Settings.
+    Story,
+    /// 만든이, reached from Settings.
+    Maker,
+    /// 버전, reached from Settings.
+    Version,
     /// Help, reached from the main screen's Help button and the tray.
     Help,
     /// The background picker: the preview and the pictures, reached from
@@ -1070,7 +1113,27 @@ impl Screen {
         match self {
             Screen::Main | Screen::Picker => None,
             Screen::Settings | Screen::Help => Some(Screen::Main),
-            Screen::About => Some(Screen::Settings),
+            Screen::Story | Screen::Maker | Screen::Version => Some(Screen::Settings),
+        }
+    }
+
+    /// The screen Settings' information `row` opens.
+    fn of(row: InfoRow) -> Screen {
+        match row {
+            InfoRow::Story => Screen::Story,
+            InfoRow::Maker => Screen::Maker,
+            InfoRow::Version => Screen::Version,
+        }
+    }
+
+    /// The row of Settings that opens this screen, for an information
+    /// screen.
+    fn info_row(self) -> Option<InfoRow> {
+        match self {
+            Screen::Story => Some(InfoRow::Story),
+            Screen::Maker => Some(InfoRow::Maker),
+            Screen::Version => Some(InfoRow::Version),
+            Screen::Main | Screen::Settings | Screen::Help | Screen::Picker => None,
         }
     }
 
@@ -1081,16 +1144,57 @@ impl Screen {
     }
 }
 
-/// A return from the picker asks the focus for the main screen's link that
-/// opened it, as focus returns to the control that opened a view
-/// (WAI-ARIA's dialog pattern; `AdwNavigationView` gives the focus back on
-/// every return, whatever the input).
+/// A return asks the focus for the control that opened the screen left, as
+/// focus returns to the control that opened a view (WAI-ARIA's dialog
+/// pattern). `AdwNavigationView` gives the focus back to the page shown
+/// again only when the focus was inside the page being left
+/// (`adw-navigation-view.c`, `switch_page`). From the picker the main
+/// screen's link always takes it. From an information screen its row takes
+/// it only when the screen was opened without the pointer and Back came
+/// without it: in egui a click focuses nothing, so only then was the focus
+/// on the row, and only then would its ring be right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ReturnWish {
     /// The return was not made with the pointer, so the focus shows its
     /// ring: the ring follows the last input (Chromium's `:focus-visible`,
     /// Windows' programmatic focus), and is kept for keyboard focus only.
     ring: bool,
+    /// The control that takes the focus.
+    to: ReturnTo,
+}
+
+/// Where a [`ReturnWish`] gives the focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReturnTo {
+    /// The main screen's link to the picker.
+    MainLink,
+    /// Settings' row of an information screen.
+    InfoRow(InfoRow),
+}
+
+/// The drawn passes of Settings in which [`StartScreen::LanguageList`] or
+/// [`StartScreen::CameraList`] may still try to open the list (a window the system has not focused yet
+/// lets no control act), or [`StartScreen::LanguageRow`] may still try to
+/// bring the language group into view; after them the wish is dropped.
+const LIST_WISH_PASSES: u32 = 120;
+
+/// The step of [`StartScreen::LanguageList`], [`StartScreen::CameraList`]
+/// or [`StartScreen::LanguageRow`] the next drawn pass of Settings carries
+/// out ([`App::carry_list_wish`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListWish {
+    /// The select `select` takes the focus and brings itself into view.
+    Focus { select: Id },
+    /// The select's list opens; `passes` drawn passes of the wish, its
+    /// focus step included, have passed so far.
+    Open { select: Id, passes: u32 },
+    /// [`StartScreen::LanguageRow`]: the language group scrolls into view,
+    /// nothing focused and the list closed; `passes` drawn passes of the
+    /// wish have passed so far.
+    Reveal { passes: u32 },
+    /// [`StartScreen::SettingsEnd`]: the list scrolls to its end, nothing
+    /// focused; `passes` drawn passes of the wish have passed so far.
+    End { passes: u32 },
 }
 
 /// The user's settings and their way to the settings file.
@@ -1378,11 +1482,29 @@ struct App {
     /// What the window shows; changed only by [`App::set_screen`]. Hiding
     /// keeps it.
     screen: Screen,
-    /// Back from the picker: the link that opened it takes the keyboard
+    /// Back from the picker, or from an information screen opened and left
+    /// without the pointer: the control that opened it takes the keyboard
     /// focus in the first pass that would draw its screen, and the wish is
-    /// dropped by that pass whether or not the link was drawn. Cleared on
-    /// any screen change and on hiding.
+    /// dropped by that pass whether or not the control was drawn. Cleared
+    /// on any screen change and on hiding.
     return_wish: Option<ReturnWish>,
+    /// The information screen shown was opened from its row without the
+    /// pointer (Enter, Space or an assistive client's click). Read and
+    /// cleared by [`App::go_back`]; cleared on any screen change and on
+    /// hiding, so the tray's Help or a hidden window leaves no return.
+    info_opened_by_keyboard: bool,
+    /// The input time (egui's `InputState::time`) until which a pointer
+    /// press on an information screen's body does nothing, set when the
+    /// screen is opened by the pointer ([`POINTER_GUARD`]). Cleared on any
+    /// screen change and on hiding.
+    guard_until: Option<f64>,
+    /// A primary press that began before [`App::guard_until`] is down: its
+    /// release acts on nothing. Cleared by the primary release, and with the
+    /// guard's end on any screen change and on hiding: egui itself never
+    /// turns a press held across a screen change into a click (it drops its
+    /// click candidate once the pressed widget is gone from a pass), and a
+    /// mark kept longer would only drop a later, wanted click.
+    guarded_press: bool,
     /// The link that holds a focus this App gave it after a return made
     /// with the pointer: its ring is not drawn until that link loses the
     /// focus or a key is pressed ([`App::restore_ring`]). Cleared on any
@@ -1396,10 +1518,15 @@ struct App {
     focused_at_end: Option<Id>,
     /// The keeper's list of cameras as last read.
     cameras: Cameras,
-    /// 카메라 선택 opened Settings: the camera group takes the keyboard
-    /// focus once a pass has drawn it. Cleared on leaving Settings and on
+    /// 카메라 선택 opened Settings: the camera select's field takes the
+    /// keyboard focus once a pass has drawn it. Cleared on leaving Settings and on
     /// hiding.
     focus_camera_group: bool,
+    /// The example's start on the open language list or on the language
+    /// group ([`StartScreen::LanguageList`], [`StartScreen::LanguageRow`]),
+    /// still to be carried out over the next drawn passes of Settings.
+    /// Cleared on leaving Settings and on hiding.
+    list_wish: Option<ListWish>,
     /// The last facts said a start failed: a list is asked on the edge
     /// into a failed start, while none was made.
     start_failed_seen: bool,
@@ -1472,11 +1599,11 @@ struct App {
     layout: SettingsLayout,
     /// [`Parts::updates`]; unavailable until [`run`] gives the parts'.
     updates: UpdateSeam,
-    /// The key of the result the visit to About began with (read in the
-    /// visit's first drawn pass of About); `None` while About is not being
+    /// The key of the result the visit to 버전 began with (read in the
+    /// visit's first drawn pass of 버전); `None` while 버전 is not being
     /// visited. A result with this key is not announced; any other is.
-    /// Cleared when About is left and when the window is hidden; a dialog
-    /// over About does not clear it, as About stays drawn under it.
+    /// Cleared when 버전 is left and when the window is hidden; a dialog
+    /// over 버전 does not clear it, as 버전 stays drawn under it.
     update_at_entry: Option<ResultKey>,
     /// How many presses of 지금 확인 the window has handled. The result
     /// line's node carries it, so the same result after another press is a
@@ -1639,11 +1766,15 @@ impl App {
             refocus_face_lost: false,
             screen: Screen::Main,
             return_wish: None,
+            info_opened_by_keyboard: false,
+            guard_until: None,
+            guarded_press: false,
             ring_withheld: None,
             left_main: false,
             focused_at_end: None,
             cameras: Cameras::default(),
             focus_camera_group: false,
+            list_wish: None,
             start_failed_seen: false,
             lock_watch: None,
             opened_again: mpsc::channel().1,
@@ -1766,13 +1897,13 @@ impl App {
     /// screen marks the window's demand to be ended on the next drawn pass.
     /// Leaving Settings closes its confirmation as "keep the cover"; leaving
     /// the main screen forgets a remembered "open System Settings"; leaving
-    /// About ends its visit for the update check's result.
+    /// 버전 ends its visit for the update check's result.
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
         if self.screen.main_like() && !next.main_like() {
             self.left_main = true;
             self.open_after_request = None;
         }
-        if self.screen == Screen::About && next != Screen::About {
+        if self.screen == Screen::Version && next != Screen::Version {
             self.update_at_entry = None;
         }
         if next != Screen::Settings {
@@ -1785,8 +1916,12 @@ impl App {
         }
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
+        self.info_opened_by_keyboard = false;
+        self.guard_until = None;
+        self.guarded_press = false;
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -1800,18 +1935,47 @@ impl App {
     /// nothing for the main screen (a change to it would give up the focus
     /// and clear the focus wishes), the title bar's button for Settings and
     /// Help, the main screen's link for the picker, and Settings' list
-    /// after Settings for About, so each Back goes where the user's would.
+    /// after Settings for an information screen, so each Back goes where
+    /// the user's would.
     fn open_on(&mut self, ctx: &egui::Context, start: StartScreen) {
         match start {
             StartScreen::Main => {}
             StartScreen::Settings => self.set_screen(ctx, Screen::Settings),
             StartScreen::Picker => self.set_screen(ctx, Screen::Picker),
             StartScreen::Help => self.set_screen(ctx, Screen::Help),
-            StartScreen::About => {
+            StartScreen::LanguageList => {
                 self.set_screen(ctx, Screen::Settings);
-                self.set_screen(ctx, Screen::About);
+                // After `set_screen`, which clears the focus wishes.
+                let select = settings_view::language_select();
+                self.list_wish = Some(ListWish::Focus { select });
             }
+            StartScreen::LanguageRow => {
+                self.set_screen(ctx, Screen::Settings);
+                self.list_wish = Some(ListWish::Reveal { passes: 0 });
+            }
+            StartScreen::CameraList => {
+                self.set_screen(ctx, Screen::Settings);
+                let select = settings_view::camera_group();
+                self.list_wish = Some(ListWish::Focus { select });
+            }
+            // The camera group stands first in the list: Settings opened
+            // shows it as soon as a listing does.
+            StartScreen::CameraRow => self.set_screen(ctx, Screen::Settings),
+            StartScreen::SettingsEnd => {
+                self.set_screen(ctx, Screen::Settings);
+                self.list_wish = Some(ListWish::End { passes: 0 });
+            }
+            StartScreen::Story => self.open_from_settings(ctx, InfoRow::Story),
+            StartScreen::Maker => self.open_from_settings(ctx, InfoRow::Maker),
+            StartScreen::Version => self.open_from_settings(ctx, InfoRow::Version),
         }
+    }
+
+    /// Settings, then the screen its information `row` opens, as the list
+    /// opens it.
+    fn open_from_settings(&mut self, ctx: &egui::Context, row: InfoRow) {
+        self.set_screen(ctx, Screen::Settings);
+        self.set_screen(ctx, Screen::of(row));
     }
 
     /// One full pass at `now`: the preview's pass, the window painted from
@@ -2090,8 +2254,9 @@ impl App {
         }
     }
 
-    /// 카메라 선택: Settings, with the camera group to take the keyboard
-    /// focus (which also brings it into view) once a pass has drawn it.
+    /// 카메라 선택: Settings, with the camera select's field to take the
+    /// keyboard focus (which also brings it into view) once a pass has
+    /// drawn it.
     fn open_camera_group(&mut self, ctx: &egui::Context) {
         self.set_screen(ctx, Screen::Settings);
         self.focus_camera_group = true;
@@ -2619,8 +2784,22 @@ impl App {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
             // Read before anything is painted, against the focus of the
-            // last pass: this pass's Escape has already dropped it.
-            if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
+            // last pass: this pass's Escape has already dropped it. An open
+            // list, the language's or the camera's, takes the Escape that
+            // closes it. The check on the lists is defensive: while a list
+            // is open some widget holds the focus, so `focused_at_end`
+            // alone keeps this Escape from going back.
+            let list_open = [
+                settings_view::language_select(),
+                settings_view::camera_group(),
+            ]
+            .into_iter()
+            .any(|id| select::is_open(ui.ctx(), id));
+            if first_escape(ui)
+                && !self.dialog_open()
+                && !list_open
+                && self.focused_at_end.is_none()
+            {
                 self.go_back(ui.ctx(), false);
             }
             // Only where it acts is the shortcut taken from the widgets. As
@@ -2648,7 +2827,14 @@ impl App {
                     self.driver_shown = false;
                     self.draw_main(ui, now, reported);
                 }
-                (Screen::Settings | Screen::About | Screen::Help, _) => {
+                (
+                    Screen::Settings
+                    | Screen::Story
+                    | Screen::Maker
+                    | Screen::Version
+                    | Screen::Help,
+                    _,
+                ) => {
                     self.draw_sub(ui, now.0);
                 }
             }
@@ -2659,26 +2845,43 @@ impl App {
 
     /// Goes back one screen ([`App::back_target`]); nothing on the main
     /// screen. Back from the picker asks the focus for the link that opened
-    /// it ([`ReturnWish`]), its ring withheld when `by_pointer`.
+    /// it ([`ReturnWish`]), its ring withheld when `by_pointer`. Back from an
+    /// information screen asks the focus, with its ring, for its row in
+    /// Settings, only when the screen was opened without the pointer and
+    /// `by_pointer` is false. The state is read before [`App::set_screen`],
+    /// which clears it, and the wish is set after it, which clears wishes.
     fn go_back(&mut self, ctx: &egui::Context, by_pointer: bool) {
-        let from_picker = self.screen == Screen::Picker;
+        let left = self.screen;
+        let by_keyboard = std::mem::take(&mut self.info_opened_by_keyboard);
         if let Some(back) = self.back_target() {
             self.set_screen(ctx, back);
-            // After `set_screen`, which clears the focus wishes.
-            self.return_wish = from_picker.then_some(ReturnWish { ring: !by_pointer });
+            self.return_wish = if left == Screen::Picker {
+                Some(ReturnWish {
+                    ring: !by_pointer,
+                    to: ReturnTo::MainLink,
+                })
+            } else {
+                left.info_row()
+                    .filter(|_| by_keyboard && !by_pointer)
+                    .map(|row| ReturnWish {
+                        ring: true,
+                        to: ReturnTo::InfoRow(row),
+                    })
+            };
         }
     }
 
-    /// Takes the wish; when `drawn`, gives `id` the focus and records
-    /// whether its ring is withheld. The wish is dropped either way, so it
-    /// cannot outlive the first pass that would draw the link. Called
-    /// before the paint: asked after it, egui would count the link focused
-    /// from the pass before and it would never gain the focus.
-    fn grant_return(&mut self, ctx: &egui::Context, id: Id, drawn: bool) {
+    /// Takes the wish; when it is for `to` and `drawn`, gives `id` the
+    /// focus and records whether its ring is withheld. The wish is dropped
+    /// either way, so it cannot outlive the first pass that would draw its
+    /// control. Called before the paint: asked after it, egui would count
+    /// the control focused from the pass before and it would never gain the
+    /// focus.
+    fn grant_return(&mut self, ctx: &egui::Context, to: ReturnTo, id: Id, drawn: bool) {
         let Some(wish) = self.return_wish.take() else {
             return;
         };
-        if drawn {
+        if drawn && wish.to == to {
             ctx.memory_mut(|memory| memory.request_focus(id));
             self.ring_withheld = (!wish.ring).then_some(id);
         }
@@ -2690,7 +2893,24 @@ impl App {
     fn grant_main_return(&mut self, ctx: &egui::Context, can_pick: bool, free: bool) {
         let background = self.saved.user.background;
         let drawn = controls::link_drawn(background, self.has_segmenter, can_pick) && free;
-        self.grant_return(ctx, controls::background_link(), drawn);
+        let link = controls::background_link();
+        self.grant_return(ctx, ReturnTo::MainLink, link, drawn);
+    }
+
+    /// [`App::grant_return`] for Settings' information row a return asks
+    /// for, before Settings' paint; dropped under a dialog, as the main
+    /// link's is.
+    fn grant_info_return(&mut self, ctx: &egui::Context) {
+        let Some(ReturnWish {
+            to: ReturnTo::InfoRow(row),
+            ..
+        }) = self.return_wish
+        else {
+            return;
+        };
+        let free = self.screen == Screen::Settings && !self.dialog_open();
+        let id = settings_view::info_row(row);
+        self.grant_return(ctx, ReturnTo::InfoRow(row), id, free);
     }
 
     /// Shows a withheld ring again once its link has lost the focus or
@@ -2864,7 +3084,7 @@ impl App {
         }
     }
 
-    /// A drawn pass of Settings, About or Help at `now`, which towards the keeper
+    /// A drawn pass of Settings, an information screen or Help at `now`, which towards the keeper
     /// is a hidden window's: the first such pass after the main screen
     /// ends the window's demand, and every pass paints from the facts with
     /// no picture. The tray is told those facts with the window asking for
@@ -2874,17 +3094,23 @@ impl App {
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
     ///
-    /// What the user did in the list, and what was asked on About, is taken
-    /// only when no dialog was open as the pass began (as in `draw`, the
-    /// app's own state decides: egui blocks the layer under a modal only
-    /// from the pass after the one that first shows it). About's action is
+    /// What the user did in the list, and what was asked on 만든이 or 버전,
+    /// is taken only when no dialog was open as the pass began (as in
+    /// `draw`, the app's own state decides: egui blocks the layer under a
+    /// modal only from the pass after the one that first shows it). That
+    /// screen's action is
     /// taken before the bar's Back ([`App::take_about`]); the list's after
     /// the dialogs ran, so a confirmation asked for here is first shown in
-    /// the next pass.
+    /// the next pass. That screen's action is also dropped in the pass that
+    /// releases a press the pointer guard marked ([`App::pointer_guard`]).
+    /// A return's focus for Settings' row is granted before the paint
+    /// ([`App::grant_info_return`]).
     fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));
         }
+        let guarded = self.pointer_guard(ui);
+        self.grant_info_return(ui.ctx());
         let facts = self.unseen(now);
         // The list is read, and the group's items built, once in this pass:
         // the view draws them and a click is mapped over the very same
@@ -2902,9 +3128,11 @@ impl App {
         let note = facts.loop_exists_or_starting && facts.camera_outdated;
         let camera = items.as_ref().map(|items| CameraSection { items, note });
         let update = self.update_look();
+        self.carry_list_wish(ui.ctx());
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
-        let (screen, shown) = (self.screen, (&user, camera, self.covering));
+        let enabled = !self.dialog_open();
+        let (screen, shown) = (self.screen, (&user, camera, enabled, self.covering));
         let (bar, list, asked) = paint_sub(
             ui,
             self.system,
@@ -2919,7 +3147,7 @@ impl App {
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
-        if let Some(action) = asked.filter(|_| !blocked) {
+        if let Some(action) = asked.filter(|_| !blocked && !guarded) {
             self.take_about(action);
         }
         if bar.back_clicked && !blocked {
@@ -2936,16 +3164,82 @@ impl App {
         }
     }
 
-    /// After a sub-screen's paint: the camera group takes the focus asked
-    /// for by 카메라 선택 once it is drawn (`camera_shown`).
+    /// Before Settings' paint, one step of [`StartScreen::LanguageList`] or
+    /// [`StartScreen::CameraList`] per drawn pass: first the wish's select
+    /// takes the focus (it brings itself into view, which the list lands in
+    /// the next pass; the camera's is drawn only once a listing shows its
+    /// group, and the clicks below wait for it within the bound); then, in
+    /// each pass while the window has the system's focus (the select acts
+    /// only then) and the list is not open, it is clicked as an
+    /// accessibility Click clicks it. The wish ends once the list is open,
+    /// after [`LIST_WISH_PASSES`] passes, or under a dialog, where the
+    /// select would refuse. [`StartScreen::LanguageRow`]'s wish asks, in
+    /// each pass, the language group to scroll itself into view, and ends
+    /// once a pass found it wholly in view, at the same bound, or under a
+    /// dialog.
+    fn carry_list_wish(&mut self, ctx: &egui::Context) {
+        self.list_wish = match self.list_wish.take() {
+            _ if self.dialog_open() => None,
+            Some(ListWish::Focus { select }) => {
+                ctx.memory_mut(|memory| memory.request_focus(select));
+                Some(ListWish::Open { select, passes: 1 })
+            }
+            Some(ListWish::Open { select, .. }) if select::is_open(ctx, select) => None,
+            Some(ListWish::Open { passes, .. }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Reveal { passes })
+                if passes > 0 && settings_view::language_group_shown(ctx) =>
+            {
+                None
+            }
+            Some(ListWish::Reveal { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::Reveal { passes }) => {
+                settings_view::reveal_language_group(ctx);
+                Some(ListWish::Reveal { passes: passes + 1 })
+            }
+            Some(ListWish::End { passes }) if passes > 0 && settings_view::end_shown(ctx) => None,
+            Some(ListWish::End { passes }) if passes >= LIST_WISH_PASSES => None,
+            Some(ListWish::End { passes }) => {
+                settings_view::reveal_end(ctx);
+                Some(ListWish::End { passes: passes + 1 })
+            }
+            Some(ListWish::Open { select, passes }) => {
+                if ctx.input(|input| input.focused) {
+                    let click = egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Click,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: select.accesskit_id(),
+                        data: None,
+                    };
+                    let event = egui::Event::AccessKitActionRequest(click);
+                    ctx.input_mut(|input| input.events.push(event));
+                }
+                Some(ListWish::Open {
+                    select,
+                    passes: passes + 1,
+                })
+            }
+            None => None,
+        };
+    }
+
+    /// After a sub-screen's paint: the camera select's field takes the
+    /// focus asked for by 카메라 선택 once it is drawn (`camera_shown`); it
+    /// brings itself into view in the next pass, as a control the keyboard
+    /// focuses does, and its list stays closed. On Settings, a listing that
+    /// shows no group ends the wish there, so a later listing that shows
+    /// one does not take the focus from wherever the user has gone.
     fn take_focus_wishes(&mut self, ctx: &egui::Context, camera_shown: bool) {
         if camera_shown && std::mem::take(&mut self.focus_camera_group) {
-            let group = settings_view::camera_group();
-            ctx.memory_mut(|memory| memory.request_focus(group));
+            let field = settings_view::camera_group();
+            ctx.memory_mut(|memory| memory.request_focus(field));
+        }
+        let listed = self.cameras.listed_since_open(self.cameras.seen);
+        if self.screen == Screen::Settings && listed && !camera_shown {
+            self.focus_camera_group = false;
         }
     }
 
-    /// Takes what was asked on About: an address goes to the opener; a
+    /// Takes what was asked on 만든이 or 버전: an address goes to the opener; a
     /// press of 지금 확인 is counted and asks for one check. Taken before
     /// the bar's Back in the same pass, so a press in the pass that goes
     /// back is not lost.
@@ -2961,15 +3255,41 @@ impl App {
         }
     }
 
-    /// The update row for this pass of About, from one read of the seam's
+    /// One pass of the pointer guard ([`POINTER_GUARD`]), in every drawn
+    /// pass of a sub-screen: a primary press made, by this pass's input
+    /// time, before the guard's end marks the press; the pass that carries
+    /// its release drops the body's action (it is the click), and the
+    /// release clears the mark after it was read. A press and its release
+    /// in one pass are marked and dropped in that pass. Whether this pass's
+    /// action is dropped.
+    fn pointer_guard(&mut self, ui: &Ui) -> bool {
+        let (time, down, up) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (
+                input.time,
+                pointer.primary_pressed(),
+                pointer.primary_released(),
+            )
+        });
+        if down && self.guard_until.is_some_and(|end| time < end) {
+            self.guarded_press = true;
+        }
+        let dropped = self.guarded_press && up;
+        if up {
+            self.guarded_press = false;
+        }
+        dropped
+    }
+
+    /// The update row for this pass of 버전, from one read of the seam's
     /// snapshot: the look of this run's last check, whatever visit it came
-    /// in, and whether its result node is live. `None` (no row) off About
+    /// in, and whether its result node is live. `None` (no row) off 버전
     /// and while the state is [`UpdateState::Unavailable`], which never
     /// changes once the handle is built.
     /// The first pass of a visit keeps the key of what it shows; a result
     /// with that key is not announced, any other is.
     fn update_look(&mut self) -> Option<ResultShown> {
-        if self.screen != Screen::About {
+        if self.screen != Screen::Version {
             return None;
         }
         let (state, finished) = (self.updates.snapshot)();
@@ -2996,7 +3316,7 @@ impl App {
         })
     }
 
-    /// What About says about who asks: only a press where the automatic
+    /// What 버전 says about who asks: only a press where the automatic
     /// check is not in effect; Garim itself while the check at start has
     /// passed or not yet finished; and that this copy does not check by
     /// itself when that check said no (a development build's says no).
@@ -3017,8 +3337,8 @@ impl App {
 
     /// Applies what the user did in the Settings list at `now`: a choice as
     /// the controls' choices are applied, 그대로 보여주기 as a question
-    /// (shown from the next pass, which is asked for now), the 가림 정보 row
-    /// as a move to About, a camera picked in the group as the choice of
+    /// (shown from the next pass, which is asked for now), an information
+    /// row as a move to its screen, a camera picked in the group as the choice of
     /// `items` (the items drawn in this pass) at its index. A choice asks
     /// for another pass.
     fn take_settings(
@@ -3046,8 +3366,14 @@ impl App {
             });
             ctx.request_repaint();
         }
-        if list.about_clicked {
-            self.set_screen(ctx, Screen::About);
+        if let Some((row, by_pointer)) = list.opened {
+            self.set_screen(ctx, Screen::of(row));
+            // After `set_screen`, which clears both.
+            self.info_opened_by_keyboard = !by_pointer;
+            if by_pointer {
+                let time = ctx.input(|input| input.time);
+                self.guard_until = Some(time + POINTER_GUARD);
+            }
         }
     }
 
@@ -3059,7 +3385,7 @@ impl App {
 
     /// Whether the window asks for a loop: exactly when it shows the main
     /// screen with no setup step and is shown, which is when its passes
-    /// renew the keeper's lease. Settings, About, Help, a setup step and a
+    /// renew the keeper's lease. Settings and its screens, Help, a setup step and a
     /// launch under way ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
         self.screen.main_like()
@@ -3108,8 +3434,12 @@ impl App {
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
+        self.list_wish = None;
         self.return_wish = None;
         self.ring_withheld = None;
+        self.info_opened_by_keyboard = false;
+        self.guard_until = None;
+        self.guarded_press = false;
         self.open_after_request = None;
         self.update_at_entry = None;
         self.set_window_visible(ctx, false);
@@ -3662,16 +3992,18 @@ fn take_command_w(ui: &Ui) -> bool {
     })
 }
 
-/// Paints Settings or About for one pass from `facts` alone: the frame,
-/// the sub-screen's top bar with `screen`'s title, the resize zones, and
-/// the body on the layer's background, with the bare-face warning when
-/// the facts' row is one of the three that say a bare face is sent or
-/// shown (the sentence the main view's strip has for that row); Settings
-/// shows `user`, with the 언어 note decided against `language`; About
-/// shows the update check's row when `update` (its look, the presses
-/// handled, the checks ended and whether its node is live) is given.
-/// Returns what the user did in the bar, in the Settings list (nothing on
-/// About), and what was asked on About (nothing on Settings).
+/// Paints Settings, an information screen or Help for one pass from
+/// `facts` alone: the frame, the sub-screen's top bar with `screen`'s
+/// title, the resize zones, and the body on the layer's background, with
+/// the bare-face warning when the facts' row is one of the three that say
+/// a bare face is sent or shown (the sentence the main view's strip has
+/// for that row); Settings shows `user`, with the language group's note
+/// decided against `language`, its language select acting only while
+/// `enabled` (no dialog open); 버전 shows the update check's row when
+/// `update` (its look, the presses handled, the checks ended and whether
+/// its node is live) is given. Returns what the user did in the bar, in
+/// the Settings list (nothing elsewhere), and what was asked on 만든이 or
+/// 버전 (nothing elsewhere).
 /// Settings shows the camera group first when `camera` is given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
@@ -3681,14 +4013,21 @@ fn paint_sub(
     (strings, language): (&Strings, &StartLanguage),
     screen: Screen,
     facts: &Facts,
-    (user, camera, covering): (&UserSettings, Option<CameraSection<'_>>, Covering),
+    // `covering` stands last: the repository's convention scan refuses it before a comma.
+    (user, camera, enabled, covering): (&UserSettings, Option<CameraSection<'_>>, bool, Covering),
     update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
+    // Each information screen's title is the name of the row that opens
+    // it: one message serves both.
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
         Screen::Help => help_view::TITLE_ID,
-        Screen::About | Screen::Main | Screen::Picker => about_view::TITLE_ID,
+        Screen::Story => settings_view::STORY_ID,
+        Screen::Maker => info_view::AUTHOR_ID,
+        Screen::Version => info_view::VERSION_ID,
+        // Never passed; the product's name, as the main screen's bar shows.
+        Screen::Main | Screen::Picker => chrome::APP_NAME_ID,
     };
     let title = strings.label(title_id);
     let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
@@ -3711,12 +4050,21 @@ fn paint_sub(
                     // The 자동 업데이트 group where the system offers it.
                     let auto_update = platform::auto_update(system);
                     let shown = (user, camera, auto_update, covering);
-                    let list = settings_view(ui, strings, shown, language, warning.as_deref());
+                    let warning = warning.as_deref();
+                    let list = settings_view(ui, strings, shown, language, warning, enabled);
                     (list, None)
                 }
-                Screen::About => (
+                Screen::Story => {
+                    info_view::story(ui, strings, warning.as_deref());
+                    (SettingsOutput::default(), None)
+                }
+                Screen::Maker => (
                     SettingsOutput::default(),
-                    about_view(ui, strings, system, warning.as_deref(), update),
+                    info_view::maker(ui, strings, system, warning.as_deref()),
+                ),
+                Screen::Version => (
+                    SettingsOutput::default(),
+                    info_view::version(ui, strings, system, warning.as_deref(), update),
                 ),
                 // Help returns nothing: it opens no address and asks nothing.
                 Screen::Help => {

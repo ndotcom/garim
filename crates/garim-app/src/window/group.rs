@@ -324,7 +324,8 @@ pub(crate) fn bring_into_view(ui: &Ui, rect: Rect) {
 /// primary pointer button, by an assistive client's click, or by a first
 /// press of Enter or Space while it has the focus. Shared by the window's
 /// controls whose action must not repeat while a key is held (the strip's
-/// 다시 시도, About's address rows). `Response::clicked` is not used: it
+/// 다시 시도, 만든이's address rows, Settings' information rows).
+/// `Response::clicked` is not used: it
 /// counts a held key's repeats too, and a control can stay on screen with
 /// the focus after it acted (a start that fails before the next pass, an
 /// address handed to the system), so each repeat would act once more.

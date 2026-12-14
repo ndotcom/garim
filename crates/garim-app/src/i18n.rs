@@ -25,7 +25,7 @@ use crate::platform::{SYSTEM, System};
 use crate::updater::Version;
 use crate::view_model::{AppName, Message};
 
-/// About's sentence for a newer release ([`Strings::update_newer`]), the
+/// 버전's sentence for a newer release ([`Strings::update_newer`]), the
 /// one message that takes `$version` and `$date`.
 pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
 
@@ -239,7 +239,7 @@ impl Strings {
         self.format_with(id, &[("name", name)])
     }
 
-    /// About's sentence for a newer release, with `version` as `$version`
+    /// 버전's sentence for a newer release, with `version` as `$version`
     /// and its release date `date`, as the signed file wrote it, as
     /// `$date`; both enter only as arguments and are shown as given. Falls
     /// back as [`Strings::text`] does.
@@ -409,10 +409,10 @@ mod tests {
     use super::*;
     use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
-    use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
+    use crate::window::info_view::ABOUT_IDS;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use proptest::prelude::*;
@@ -654,7 +654,7 @@ mod tests {
 
     /// The fixed argument list: `$app` for the messages that name an
     /// application, `$name` for the two that name a camera, `$version`
-    /// and `$date` for About's newer-version sentence, and nothing for any
+    /// and `$date` for 버전's newer-version sentence, and nothing for any
     /// other.
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
@@ -1404,7 +1404,7 @@ mod tests {
             ("settings-margin-generous", "넉넉하게"),
             ("settings-margin-snug", "딱 맞게"),
             ("settings-margin-very-generous", "아주 넉넉하게"),
-            ("settings-about", "가림 정보"),
+            ("settings-story", "가림을 만든 이유"),
             ("settings-auto-update", "자동 업데이트"),
             ("settings-auto-update-on", "켜기"),
             ("settings-auto-update-off", "끄기"),
@@ -1426,7 +1426,7 @@ mod tests {
         assert_eq!(joined.join(" "), spec);
     }
 
-    /// The Korean About messages that are not the maintainer's own text:
+    /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's (ADR-0026's and ADR-0029's draft wording) and the
     /// licences row's name and sentence.
     const KO_ABOUT_DRAFTS: [&str; 11] = [
@@ -1443,18 +1443,24 @@ mod tests {
         "about-licences-note",
     ];
 
-    /// A Korean About message carries a draft mark exactly when its id is
+    /// A Korean `about.ftl` message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
-    /// maintainer's own text. In English the note is ui-spec's own text,
-    /// and the author's name and the copyright line are the maintainer's;
-    /// all three are unmarked; every other English line is a draft.
+    /// maintainer's own text. In English the note is ui-spec's own text;
+    /// the README's story, the author's name, the nickname and the
+    /// copyright line are the maintainer's, and `GitHub` is a name: all
+    /// unmarked; every other English line is a draft.
     #[test]
     fn the_about_drafts_are_marked() {
         let own = [
             "about-story-1",
             "about-story-2",
             "about-story-3",
+            "about-readme-1",
+            "about-readme-2",
+            "about-readme-3",
             "about-author-name",
+            "about-nickname",
+            "about-github",
             "about-copyright",
         ];
         for id in ABOUT_IDS {
@@ -1464,18 +1470,55 @@ mod tests {
         }
     }
 
-    /// The author's name is the maintainer's own in both languages: 윤성훈
-    /// in Korean, Sunghoon Yoon in English.
+    /// The author's name and nickname are the maintainer's own, one form in
+    /// both languages, and `GitHub` is the same name in both.
     #[test]
     fn the_authors_name_is_the_maintainers_in_both_languages() {
-        assert_eq!(
-            Strings::new(Locale::En).label("about-author-name"),
-            "Sunghoon Yoon"
-        );
-        assert_eq!(
-            Strings::new(Locale::Ko).label("about-author-name"),
-            "윤성훈"
-        );
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let name = strings.label("about-author-name");
+            assert_eq!(name, "윤성훈(Sunghoon Yoon)", "{locale:?}");
+            assert_eq!(strings.label("about-nickname"), "N.com", "{locale:?}");
+            assert_eq!(strings.label("about-github"), "GitHub", "{locale:?}");
+        }
+    }
+
+    /// The three paragraphs that follow `heading` in `readme`, read by
+    /// lines: the lines after the heading up to the next line that starts
+    /// a heading or a bold paragraph, blank lines between them dropped.
+    fn readme_paragraphs<'r>(readme: &'r str, heading: &str) -> Vec<&'r str> {
+        readme
+            .lines()
+            .skip_while(|line| *line != heading)
+            .skip(1)
+            .take_while(|line| !line.starts_with('#') && !line.starts_with("**"))
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    }
+
+    /// The story screen's first three paragraphs are the README's, in each
+    /// language, character for character (the em dash and the curly
+    /// apostrophe of the English kept), whether the README is checked out
+    /// with LF or CRLF line ends.
+    #[test]
+    fn the_readme_story_is_the_readmes_text() {
+        let readme = include_str!("../../../README.md");
+        let crlf = readme.replace("\r\n", "\n").replace('\n', "\r\n");
+        let ids = ["about-readme-1", "about-readme-2", "about-readme-3"];
+        for source in [readme, crlf.as_str()] {
+            for (locale, heading) in [
+                (Locale::Ko, "## 가림을 만든 이야기"),
+                (Locale::En, "## The Story Behind Garim"),
+            ] {
+                let paragraphs = readme_paragraphs(source, heading);
+                let strings = Strings::new(locale);
+                let shown: Vec<String> = ids.iter().map(|id| strings.label(id)).collect();
+                assert_eq!(shown, paragraphs, "{locale:?}");
+            }
+        }
+        let english = Strings::new(Locale::En);
+        assert!(english.label(ids[0]).contains('\u{2014}'));
+        assert!(english.label(ids[1]).contains('\u{2019}'));
     }
 
     /// The draft mark every Help message carries, in both languages: the
@@ -1856,30 +1899,32 @@ mod tests {
         }
     }
 
-    /// 언어 and 시스템 언어 따르기 are ui-spec 7's Korean and carry no draft
-    /// mark; the note's Korean is not ui-spec's and is a draft. Every
+    /// 시스템 언어 따르기 is ui-spec 7's Korean and carries no draft mark;
+    /// the note's Korean is not ui-spec's and is a draft. The group's title
+    /// is the English word "Language" in every locale, accepted text with
+    /// no mark in either file, as the languages' own names are. Every other
     /// English line of them is a draft. The languages' names are names,
     /// not wording: no mark in either file.
     #[test]
     fn the_language_strings_are_marked_as_their_source_has_them() {
         let korean = Strings::new(Locale::Ko);
-        for (id, text) in [
-            ("settings-language", "언어"),
-            ("settings-language-system", "시스템 언어 따르기"),
-        ] {
-            assert_eq!(korean.label(id), text, "{id}");
-            assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
+        assert_eq!(
+            korean.label("settings-language-system"),
+            "시스템 언어 따르기"
+        );
+        assert!(!marked_draft(KO_SETTINGS, "settings-language-system"));
+        for locale in [Locale::Ko, Locale::En] {
+            let title = Strings::new(locale).label("settings-language");
+            assert_eq!(title, "Language", "{locale:?}");
         }
+        assert!(!marked_draft(KO_SETTINGS, "settings-language"), "ko");
+        assert!(!marked_draft(EN_SETTINGS, "settings-language"), "en");
         assert_eq!(
             korean.label("settings-language-note"),
             "다음에 가림을 열 때 바뀌어요."
         );
         assert!(marked_draft(KO_SETTINGS, "settings-language-note"));
-        for id in [
-            "settings-language",
-            "settings-language-system",
-            "settings-language-note",
-        ] {
+        for id in ["settings-language-system", "settings-language-note"] {
             assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
         }
         for (id, _) in LANGUAGE_NAMES {

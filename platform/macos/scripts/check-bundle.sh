@@ -57,6 +57,8 @@
 #   dependencies  see rule_dependencies
 #   not-the-tool  the host executable does not load libswiftCore
 #   licences      every file of LICENCES under Contents/Resources/licenses/, not empty;
+#                 models/<model>/NOTICE likewise for each model of MODELS
+#                 whose <the manifest's directory>/<model>/NOTICE is a file;
 #                 THIRD_PARTY_LICENSES.html (see rule_page) and SOURCE.txt (see
 #                 rule_source), each checked when present and required with
 #                 --release
@@ -74,6 +76,7 @@
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
 #            [--workspace-manifest <Cargo.toml>] [--i18n <the repository's i18n>]
 #            [--release] [--minimum report] [--developer-team required]
+# A model's NOTICE is required when the manifest's directory holds <model>/NOTICE.
 #
 # Every rule runs, also when a file cannot be read; each violation is one
 # line "check-bundle: <rule>: <detail>" on stdout, paths relative to the
@@ -96,7 +99,9 @@ set -euo pipefail
 # loses a file; the test every_packaged_asset_licence_is_checked fails when
 # the copier delivers a file under assets/ that this list does not name
 # (models are covered by MODELS). Each model of MODELS
-# travels with its LICENSE and MODEL_CARD.md (CLAUDE.md's models/ layout).
+# travels with its LICENSE and MODEL_CARD.md (CLAUDE.md's models/ layout),
+# and with its NOTICE when <the manifest's directory>/<model>/NOTICE is a
+# file (rule_licences).
 # The models the bundle carries, by their manifest names, each at
 # Contents/Resources/models/<name>/. A fixed list rather than every entry of
 # the manifest: an entry can exist before the slice that first loads its
@@ -690,14 +695,23 @@ rule_not_the_tool() {
     fi
 }
 
+# licence_file <path under Contents/Resources/licenses>: present as a file, and not empty.
+licence_file() {
+    if [[ ! -f $contents/Resources/licenses/$1 ]]; then
+        fail licences "Contents/Resources/licenses/$1 is missing"
+    elif [[ ! -s $contents/Resources/licenses/$1 ]]; then
+        fail licences "Contents/Resources/licenses/$1 is empty"
+    fi
+}
+
 rule_licences() {
-    local f
-    for f in "${LICENCES[@]}"; do
-        if [[ ! -f $contents/Resources/licenses/$f ]]; then
-            fail licences "Contents/Resources/licenses/$f is missing"
-        elif [[ ! -s $contents/Resources/licenses/$f ]]; then
-            fail licences "Contents/Resources/licenses/$f is empty"
-        fi
+    local f model tree
+    for f in "${LICENCES[@]}"; do licence_file "$f"; done
+    # A model whose directory beside the manifest holds a NOTICE ships it
+    # (Apache-2.0 section 4(d)); the manifest is models/MANIFEST.toml.
+    tree=$(dirname -- "$manifest")
+    for model in "${MODELS[@]}"; do
+        [[ ! -f $tree/$model/NOTICE ]] || licence_file "models/$model/NOTICE"
     done
     rule_page
     rule_source

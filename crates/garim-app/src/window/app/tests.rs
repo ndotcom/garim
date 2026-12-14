@@ -2337,49 +2337,54 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
 }
 
 /// The bar's title node keeps one id from the main screen to Settings to
-/// About and back; it is a polite heading named by the screen's title on a
-/// sub-screen, so opening one is announced, and a plain label, not live,
-/// on the main screen.
+/// each information screen and back; it is a polite heading named by the
+/// screen's title on a sub-screen, so opening one is announced, and a
+/// plain label, not live, on the main screen.
 #[test]
-fn opening_settings_and_about_announces_their_title() {
+fn opening_settings_and_an_info_screen_announces_their_title() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let name = app.strings.label("window-app-name");
     let settings = app.strings.label(settings_view::TITLE_ID);
-    let about = app.strings.label(about_view::TITLE_ID);
+    let titles = INFO_SCREENS.map(|screen| app.strings.label(info_title(screen)));
     let mut ids = Vec::new();
     for (screen, text, live) in [
         (Screen::Main, &name, None),
         (Screen::Settings, &settings, Some(Live::Polite)),
-        (Screen::About, &about, Some(Live::Polite)),
+        (Screen::Story, &titles[0], Some(Live::Polite)),
+        (Screen::Maker, &titles[1], Some(Live::Polite)),
+        (Screen::Version, &titles[2], Some(Live::Polite)),
         (Screen::Main, &name, None),
     ] {
         app.set_screen(&ctx, screen);
         let tree = frame(&ctx, Vec::new(), |ui| app.both(ui));
-        let at = tree
-            .nodes
-            .iter()
-            .position(|node| node.label().or(node.value()) == Some(text.as_str()))
-            .unwrap_or_else(|| panic!("{screen:?}: no title"));
-        let node = &tree.nodes[at];
-        assert_eq!(node.live(), live, "{screen:?}");
         let role = if live.is_some() {
             Role::Heading
         } else {
             Role::Label
         };
-        assert_eq!(node.role(), role, "{screen:?}");
+        // 버전's row bears the title's text too, as a label under the bar.
+        let at = tree
+            .nodes
+            .iter()
+            .position(|node| {
+                node.role() == role && node.label().or(node.value()) == Some(text.as_str())
+            })
+            .unwrap_or_else(|| panic!("{screen:?}: no title"));
+        let node = &tree.nodes[at];
+        assert_eq!(node.live(), live, "{screen:?}");
+        assert!(bounds(node).bottom() <= tokens::size::TOPBAR, "{screen:?}");
         ids.push(tree.ids[at]);
     }
     assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
 }
 
-/// The bare-face warning on Settings, About and Help is a polite live
+/// The bare-face warning on Settings, its screens and Help is a polite live
 /// region.
 #[test]
 fn the_bare_face_warning_is_a_polite_live_region() {
     let strings = Strings::for_system(Locale::En, System::Macos);
-    for screen in [Screen::Settings, Screen::About, Screen::Help] {
+    for screen in SUB_SCREENS {
         for (row, facts) in bare_facts() {
             let view = window_view(&facts);
             let warning = strings.text(view.bare_output_warning().expect("a warning"));
@@ -2396,17 +2401,17 @@ fn the_bare_face_warning_is_a_polite_live_region() {
     }
 }
 
-/// On Settings, About and Help the live nodes are exactly the bar's title
-/// and, while a bare face is sent, the warning: nothing else is live.
+/// On Settings, its screens and Help the live nodes are exactly the bar's
+/// title and, while a bare face is sent, the warning: nothing else is live.
 #[test]
-fn only_the_title_and_the_warning_are_live_on_settings_and_about() {
+fn only_the_title_and_the_warning_are_live_on_settings_and_its_screens() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let (_, bare) = bare_facts()[0].clone();
-    for screen in [Screen::Settings, Screen::About, Screen::Help] {
+    for screen in SUB_SCREENS {
         let title_id = match screen {
             Screen::Settings => settings_view::TITLE_ID,
             Screen::Help => help_view::TITLE_ID,
-            _ => about_view::TITLE_ID,
+            _ => info_title(screen),
         };
         let title = strings.label(title_id);
         for (facts, warned) in [(covered_facts(), false), (bare.clone(), true)] {
@@ -2432,30 +2437,31 @@ fn only_the_title_and_the_warning_are_live_on_settings_and_about() {
     }
 }
 
-/// About's two section headers are headings, their text the name.
+/// The headings of each information screen, their text the name: the
+/// bar's title, and on 가림을 만든 이유 the heading of the maker's note.
 #[test]
-fn abouts_section_headers_are_headings() {
+fn the_info_screens_headings_are_headings() {
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let tree = sub_tree(&strings, Screen::About, &covered_facts());
-    let headings: Vec<&Node> = tree
-        .nodes
-        .iter()
-        .filter(|node| node.role() == Role::Heading)
-        .collect();
-    let about = strings.label(about_view::TITLE_ID);
-    let story = strings.label("about-story");
-    let author = strings.label("about-author");
-    // The tree's order is not the drawing order.
-    let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
-    labels.sort_unstable();
-    let mut expected = [
-        Some(about.as_str()),
-        Some(story.as_str()),
-        Some(author.as_str()),
-    ];
-    expected.sort_unstable();
-    assert_eq!(labels, expected);
-    assert!(headings.iter().all(|node| node.value().is_none()));
+    for screen in INFO_SCREENS {
+        let tree = sub_tree(&strings, screen, &covered_facts());
+        let headings: Vec<&Node> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::Heading)
+            .collect();
+        let title = strings.label(info_title(screen));
+        let story = strings.label("about-story");
+        // The tree's order is not the drawing order.
+        let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
+        labels.sort_unstable();
+        let mut expected = vec![Some(title.as_str())];
+        if screen == Screen::Story {
+            expected.push(Some(story.as_str()));
+        }
+        expected.sort_unstable();
+        assert_eq!(labels, expected, "{screen:?}");
+        assert!(headings.iter().all(|node| node.value().is_none()));
+    }
 }
 
 #[test]
@@ -3505,7 +3511,29 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
     }
 }
 
-// Settings and About.
+// Settings and its information screens.
+
+/// The three screens Settings' information rows open, in the list's order.
+const INFO_SCREENS: [Screen; 3] = [Screen::Story, Screen::Maker, Screen::Version];
+
+/// Every screen drawn by `draw_sub`.
+const SUB_SCREENS: [Screen; 5] = [
+    Screen::Settings,
+    Screen::Story,
+    Screen::Maker,
+    Screen::Version,
+    Screen::Help,
+];
+
+/// The message that names the information `screen`'s row in Settings and
+/// titles the screen.
+fn info_title(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Story => settings_view::STORY_ID,
+        Screen::Maker => info_view::AUTHOR_ID,
+        _ => info_view::VERSION_ID,
+    }
+}
 
 /// One drawn pass of `app` with no input; its tree.
 fn pass_of(ctx: &egui::Context, app: &mut App) -> Tree {
@@ -3549,27 +3577,32 @@ fn the_settings_button_opens_settings_and_back_returns() {
 }
 
 #[test]
-fn back_on_about_returns_to_settings() {
-    let ctx = themed();
-    let mut app = app(System::Linux);
-    app.set_screen(&ctx, Screen::About);
-    let tree = pass_of(&ctx, &mut app);
-    assert!(tree.texts().contains(&app.strings.label("about-title")));
-    press(&ctx, &mut app, "window-back");
-    assert_eq!(app.screen, Screen::Settings);
+fn back_on_each_info_screen_returns_to_settings() {
+    for screen in INFO_SCREENS {
+        let ctx = themed();
+        let mut app = app(System::Linux);
+        app.set_screen(&ctx, screen);
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(info_title(screen));
+        assert!(tree.texts().contains(&title), "{screen:?}");
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+    }
 }
 
 #[test]
-fn escape_goes_back_from_settings_and_from_about() {
+fn escape_goes_back_from_each_info_screen() {
     for system in SYSTEMS {
-        let ctx = themed();
-        let mut app = app(system);
-        app.set_screen(&ctx, Screen::About);
-        pass_of(&ctx, &mut app);
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Settings, "{system:?}");
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        for screen in INFO_SCREENS {
+            let ctx = themed();
+            let mut app = app(system);
+            app.set_screen(&ctx, screen);
+            pass_of(&ctx, &mut app);
+            escape(&ctx, &mut app);
+            assert_eq!(app.screen, Screen::Settings, "{system:?} {screen:?}");
+            escape(&ctx, &mut app);
+            assert_eq!(app.screen, Screen::Main, "{system:?} {screen:?}");
+        }
     }
 }
 
@@ -3756,7 +3789,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None, Covering::On),
+            (&UserSettings::default(), None, true, Covering::On),
             None,
         );
     })
@@ -3780,10 +3813,16 @@ fn deliver_until(run: &Reading, from: u64, until: impl Fn(Option<PolicyOutput>) 
 }
 
 #[test]
-fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
+fn each_info_screen_shows_the_bare_face_warning_while_it_is_sent() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let close = strings.label(STRIP_CLOSE_ID);
-    for screen in [Screen::Settings, Screen::About] {
+    let screens = [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ];
+    for screen in screens {
         for (row, facts) in bare_facts() {
             assert_eq!(crate::view_model::window_row(&facts), row);
             let view = window_view(&facts);
@@ -3798,7 +3837,7 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
         face_lost: FaceLostSetting::ShowAsIs,
         ..settings()
     };
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in screens {
         let mut run = reading_with(as_is);
         run.app.set_screen(&run.ctx, screen);
         let warning = run.app.strings.label("state-strip-face-lost-as-is");
@@ -3815,16 +3854,21 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
 }
 
 /// Frames planned with covering off and published to a reader: Settings and
-/// About say so under their bar, as for "show as is", with no close; once
-/// covering is on again the sentence leaves at the first covered frame
+/// its screens say so under their bar, as for "show as is", with no close;
+/// once covering is on again the sentence leaves at the first covered frame
 /// published, not before.
 #[test]
-fn settings_and_about_show_the_not_covering_warning() {
+fn settings_and_its_screens_show_the_not_covering_warning() {
     let off = pipeline::Settings {
         covering: Covering::Off,
         ..settings()
     };
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ] {
         let mut run = reading_with(off);
         run.app.set_screen(&run.ctx, screen);
         let warning = run.app.strings.label("state-strip-not-covering-sent");
@@ -4094,7 +4138,7 @@ fn hold_escape(ctx: &egui::Context, app: &mut App, after_first: impl Fn(&App)) {
 fn held_escape_goes_back_one_screen() {
     let ctx = themed();
     let mut app = app(System::Macos);
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     hold_escape(&ctx, &mut app, |app| {
         assert_eq!(app.screen, Screen::Settings);
@@ -4407,7 +4451,12 @@ fn command_comma_opens_settings_on_macos_only() {
 fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
     // A fresh context each: egui counts a second press with no release
     // between as a repeat.
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ] {
         let ctx = themed();
         let mut app = app(System::Macos);
         app.set_screen(&ctx, screen);
@@ -4563,7 +4612,7 @@ fn command_w_closes_from_every_screen() {
     assert!(shows_step(&stepping, &tree), "the premise: a setup frame");
     let (sent, _) = keyed_pass(&ctx, &mut stepping, command_w());
     assert_eq!(closes(&sent), 1, "a setup frame: {sent:?}");
-    for screen in [Screen::Main, Screen::Settings, Screen::About, Screen::Help] {
+    for screen in [Screen::Main].into_iter().chain(SUB_SCREENS) {
         let ctx = themed();
         let mut app = app(System::Macos);
         app.set_screen(&ctx, screen);
@@ -4917,7 +4966,9 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     for (id, role) in [
         ("settings-margin-snug", Role::RadioButton),
         (AS_IS_ID, Role::RadioButton),
-        ("settings-about", Role::Link),
+        (settings_view::STORY_ID, Role::Link),
+        (info_view::AUTHOR_ID, Role::Link),
+        (info_view::VERSION_ID, Role::Link),
     ] {
         run.app.refusal = None;
         // The list is longer than the window: the click must land on the row.
@@ -4936,38 +4987,48 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     }
 }
 
+/// Each information row is a link; Enter, Space and a click each open its
+/// screen, whose bar's title is the row's own name, announced.
 #[test]
-fn the_about_row_is_a_link_and_enter_opens_it() {
-    let ctx = themed();
-    let mut app = app(System::Linux);
-    app.set_screen(&ctx, Screen::Settings);
-    let tree = pass_of(&ctx, &mut app);
-    let name = app.strings.label("settings-about");
-    let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
-    assert_eq!(link.description(), Some(env!("CARGO_PKG_VERSION")));
-    for activate in [Key::Enter, Key::Space] {
-        tab_to(&ctx, &mut app, &name);
-        frame(&ctx, key(activate), |ui| app.both(ui));
-        assert_eq!(app.screen, Screen::About, "{activate:?}");
-        press(&ctx, &mut app, "window-back");
-        assert_eq!(app.screen, Screen::Settings, "{activate:?}");
+fn each_info_row_opens_its_screen_with_its_title() {
+    for screen in INFO_SCREENS {
+        let ctx = themed();
+        let mut app = app(System::Linux);
+        app.set_screen(&ctx, Screen::Settings);
+        let tree = pass_of(&ctx, &mut app);
+        let id = info_title(screen);
+        let name = app.strings.label(id);
+        let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+        let described = (screen == Screen::Version).then_some(env!("CARGO_PKG_VERSION"));
+        assert_eq!(link.description(), described, "{screen:?}");
+        for activate in [Key::Enter, Key::Space] {
+            tab_to(&ctx, &mut app, &name);
+            frame(&ctx, key(activate), |ui| app.both(ui));
+            assert_eq!(app.screen, screen, "{activate:?}");
+            let tree = pass_of(&ctx, &mut app);
+            let title = tree
+                .nodes
+                .iter()
+                .find(|node| node.role() == Role::Heading && node.label() == Some(name.as_str()));
+            let title = title.unwrap_or_else(|| panic!("{screen:?}: no title"));
+            assert_eq!(title.live(), Some(Live::Polite), "{screen:?}");
+            assert!(bounds(title).bottom() <= tokens::size::TOPBAR, "{screen:?}");
+            press(&ctx, &mut app, "window-back");
+            assert_eq!(app.screen, Screen::Settings, "{activate:?}");
+        }
+        // With four face-lost options and 언어 the rows sit below the
+        // 588-point window, as in the pseudo locale: a mouse user scrolls to
+        // them first. The keyboard above did not need to.
+        wheel_until_node_at_rest(&ctx, &mut app, Role::Link, &name);
+        let at = centre_of(&ctx, &mut app, id);
+        click(&ctx, at, |ui| app.both(ui));
+        assert_eq!(app.screen, screen);
     }
-    // With four face-lost options and 언어 the link sits below the
-    // 588-point window, as in the pseudo locale: a mouse user scrolls to it
-    // first. The keyboard above did not need to.
-    wheel_until_inside(&ctx, &mut app, &name);
-    let at = centre_of(&ctx, &mut app, "settings-about");
-    click(&ctx, at, |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::About);
 }
 
-/// Turns the mouse wheel over the list until the link named `name` lies
-/// wholly between the top bar and the window's bottom; panics after 20.
-fn wheel_until_inside(ctx: &egui::Context, app: &mut App, name: &str) {
-    wheel_until_node_inside(ctx, app, Role::Link, name);
-}
-
-/// As [`wheel_until_inside`], for the node of `role` named `name`.
+/// Turns the mouse wheel over the list until the node of `role` named
+/// `name` lies wholly between the top bar and the window's bottom; panics
+/// after 20.
 fn wheel_until_node_inside(ctx: &egui::Context, app: &mut App, role: Role, name: &str) {
     for _ in 0..20 {
         let tree = pass_of(ctx, app);
@@ -5034,22 +5095,27 @@ fn escape_that_drops_group_focus_does_not_leave_settings() {
 }
 
 #[test]
-fn keyboard_only_main_to_settings_to_about_and_back() {
-    let ctx = themed();
-    let mut app = app(System::Windows);
-    pass_of(&ctx, &mut app);
-    let settings = app.strings.label("window-settings");
-    tab_to(&ctx, &mut app, &settings);
-    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::Settings);
-    let about = app.strings.label("settings-about");
-    tab_to(&ctx, &mut app, &about);
-    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::About);
-    escape(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Settings);
-    escape(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Main);
+fn keyboard_only_main_to_settings_to_each_info_screen_and_back() {
+    for screen in INFO_SCREENS {
+        let ctx = themed();
+        let mut app = app(System::Windows);
+        pass_of(&ctx, &mut app);
+        let settings = app.strings.label("window-settings");
+        tab_to(&ctx, &mut app, &settings);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Settings);
+        let row = app.strings.label(info_title(screen));
+        tab_to(&ctx, &mut app, &row);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(app.screen, screen);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        // The return gave the row the focus: one Escape drops it.
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{screen:?}");
+    }
 }
 
 /// The mouse wheel over the list, `points` up (negative: the content moves
@@ -5083,20 +5149,16 @@ fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
     let tree = pass_of(&ctx, &mut app);
     let note = app.strings.label("settings-language-note");
     assert!(tree.texts().contains(&note), "no language note");
-    let group = app.strings.label("settings-language");
-    assert!(
-        node_of(&tree, Role::RadioGroup, &group).is_some(),
-        "no 언어"
-    );
+    assert!(tree.of_role(Role::ComboBox).is_some(), "no language select");
     let width = tokens::size::WINDOW_WIDTH;
     for node in &tree.nodes {
         let rect = bounds(node);
         assert!(rect.right() <= width + 0.5, "{:?} {rect:?}", node.label());
     }
-    let about = app.strings.label("settings-about");
+    // The last line is the copyright under the licence row.
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
     let inside = |tree: &Tree| {
-        let (_, link) = node_of(tree, Role::Link, &about).expect("no link");
-        let rect = bounds(link);
+        let rect = bounds(showing(tree, &last).expect("no copyright"));
         rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
     };
     let mut tree = tree;
@@ -5107,10 +5169,10 @@ fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
         frame(&ctx, wheel(-120.0), |ui| app.both(ui));
         tree = pass_of(&ctx, &mut app);
     }
-    assert!(inside(&tree), "the last row cannot be reached");
-    let at = centre_of(&ctx, &mut app, "settings-about");
+    assert!(inside(&tree), "the last line cannot be reached");
+    let at = centre_of(&ctx, &mut app, info_view::VERSION_ID);
     click(&ctx, at, |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::About);
+    assert_eq!(app.screen, Screen::Version);
 }
 
 #[test]
@@ -5136,14 +5198,6 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
                 "settings-margin-very-generous",
             ],
         ),
-        (
-            "settings-language",
-            vec![
-                "settings-language-system",
-                "language-name-en",
-                "language-name-ko",
-            ],
-        ),
     ];
     let mut above = f32::NEG_INFINITY;
     for (group_id, item_ids) in groups {
@@ -5162,14 +5216,41 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
             .collect();
         assert_eq!(names, expected, "{group_id}");
     }
+    // 언어 after them: a select labelled by its heading, showing the stored
+    // choice.
+    let combo = tree.of_role(Role::ComboBox).expect("no language select");
+    assert!(
+        bounds(combo).top() >= above,
+        "the language select out of order"
+    );
+    above = bounds(combo).bottom();
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    assert_eq!(heading.and_then(Node::value), Some("Language"));
+    let follow = label("settings-language-system");
+    assert_eq!(combo.value(), Some(follow.as_str()));
     let (_, as_is) = node_of(&tree, Role::RadioButton, &label(AS_IS_ID)).expect("no item");
     let detail = label("settings-as-is-detail");
     assert_eq!(as_is.description(), Some(detail.as_str()));
     let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
     let detail = label("settings-freeze-detail");
     assert_eq!(freeze.description(), Some(detail.as_str()));
-    let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
-    assert!(bounds(link).top() >= above, "the link is not last");
+    // The three information links after it, in order, then the licence
+    // row, a label with its value.
+    for screen in INFO_SCREENS {
+        let name = label(info_title(screen));
+        let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+        assert!(bounds(link).top() >= above, "{name} out of order");
+        above = bounds(link).bottom();
+    }
+    let licence = tree
+        .named(&label(info_view::LICENCES_ID))
+        .expect("no licence row");
+    assert_eq!(licence.role(), Role::Label);
+    assert_eq!(licence.value(), Some(info_view::LICENCE));
+    assert!(
+        bounds(licence).top() >= above,
+        "the licence row is not last"
+    );
 }
 
 #[test]
@@ -5185,8 +5266,111 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
 
 // 언어.
 
-/// Scrolls the radio item named by the message `id` into view and clicks it.
+/// The bounds of the language select's field in `tree`.
+fn language_field(tree: &Tree) -> Rect {
+    bounds(tree.of_role(Role::ComboBox).expect("no language select"))
+}
+
+/// Whether the language select's list is open.
+fn language_open(ctx: &egui::Context) -> bool {
+    select::is_open(ctx, settings_view::language_select())
+}
+
+/// Turns the wheel over the list until the language select's field lies
+/// wholly between the top bar and the window's bottom, then lets the list
+/// come to rest; the field's bounds at rest.
+fn language_field_at_rest(ctx: &egui::Context, app: &mut App) -> Rect {
+    for _ in 0..20 {
+        let rect = language_field(&pass_of(ctx, app));
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            break;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    let mut last = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = language_field(&pass_of(ctx, app));
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    assert!(
+        in_view(last),
+        "the language select cannot be reached: {last:?}"
+    );
+    last
+}
+
+/// Passes of `app` until the language field stops moving; its bounds.
+fn language_field_still(ctx: &egui::Context, app: &mut App) -> Rect {
+    let mut last = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = language_field(&pass_of(ctx, app));
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    last
+}
+
+/// Settings from its top, scrolled by small wheel turns until the
+/// language field is cut by the window's bottom: a click on its visible
+/// part opens the list within three passes, and the field is then wholly in
+/// view.
+#[test]
+fn a_click_on_the_language_field_cut_by_the_bottom_opens_the_list() {
+    let (ctx, mut app) = settings_at_the_top();
+    let mut field = language_field_still(&ctx, &mut app);
+    // The list's clip ends 16 above the window's bottom (the block's
+    // padding): the click aims at least 6 inside it.
+    let clip_bottom = tokens::WINDOW_HEIGHT - space::X4;
+    for _ in 0..60 {
+        if field.top() < clip_bottom - 12.0 {
+            break;
+        }
+        frame(&ctx, wheel(-10.0), |ui| app.both(ui));
+        field = language_field_still(&ctx, &mut app);
+    }
+    assert!(field.top() < clip_bottom - 12.0, "{field:?}");
+    assert!(field.bottom() > clip_bottom, "not cut: {field:?}");
+    click(&ctx, pos2(field.center().x, field.top() + 6.0), |ui| {
+        app.both(ui)
+    });
+    let mut seen = Vec::new();
+    let opened = (0..3).any(|_| {
+        let now = language_field(&pass_of(&ctx, &mut app));
+        seen.push((language_open(&ctx), now));
+        language_open(&ctx) && in_view(now)
+    });
+    assert!(
+        opened,
+        "the click did not open the list: {field:?} {seen:?}"
+    );
+    assert_eq!(app.saved.user.language, LanguageChoice::System);
+}
+
+/// Opens the language select's list with a click on its field, scrolled
+/// into view first; the tree of the pass after the opening one.
+fn open_language_by_click(ctx: &egui::Context, app: &mut App) -> Tree {
+    let field = language_field_at_rest(ctx, app);
+    click(ctx, field.center(), |ui| app.both(ui));
+    pass_of(ctx, app)
+}
+
+/// Opens the language select and clicks its entry named by the message
+/// `id`.
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
+    let name = app.strings.label(id);
+    let tree = open_language_by_click(ctx, app);
+    let (_, row) = node_of(&tree, Role::ListBoxOption, &name).unwrap_or_else(|| panic!("no {id}"));
+    click(ctx, bounds(row).center(), |ui| app.both(ui));
+    assert!(!language_open(ctx), "the list stayed open after {id}");
+}
+
+/// Scrolls the radio item named by the message `id` into view and clicks it.
+fn choose_row(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
     wheel_until_node_inside(ctx, app, Role::RadioButton, &name);
     // egui spreads a wheel's scroll over the passes after it: let the list
@@ -5226,8 +5410,12 @@ fn choosing_a_language_changes_no_string_in_this_run_and_shows_the_note() {
     assert_eq!(app.saved.user.pipeline(false), settings());
     let mut after = sorted_texts(&ctx, &mut app);
     assert!(after.contains(&note), "no note");
-    // A label node names its text and holds it as its value too.
-    after.retain(|text| *text != note);
+    // A label node names its text and holds it as its value too. The
+    // select's value is the choice: 한국어 in place of the follow entry.
+    after.retain(|text| *text != note && text != "한국어");
+    let follow = app.strings.label("settings-language-system");
+    let mut before = before;
+    before.retain(|text| *text != follow);
     // The title, the bar's names, the groups and their items: all as before.
     assert_eq!(after, before);
     assert_eq!(app.strings.label("settings-title"), "Settings");
@@ -5259,31 +5447,137 @@ fn the_note_is_absent_when_the_choice_resolves_to_the_running_locale() {
     }
 }
 
+/// Under the refused Quit's dialog and under the confirmation, an open
+/// language list closes without a choice, a click on the field opens
+/// nothing, and the select does not keep the keyboard focus, so no key
+/// reaches it.
 #[test]
-fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
+fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
-    let name = run.app.strings.label("language-name-ko");
-    wheel_until_node_inside(&run.ctx, &mut run.app, Role::RadioButton, &name);
-    click_as_quit_is_refused(&mut run, "language-name-ko");
-    assert_eq!(run.app.saved.user, UserSettings::default());
+    let field = language_field_at_rest(&run.ctx, &mut run.app);
+    click(&run.ctx, field.center(), |ui| run.app.both(ui));
+    assert!(language_open(&run.ctx), "the list did not open");
+    run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let at = centre_of(&run.ctx, &mut run.app, "language-name-ko");
-    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(!language_open(&run.ctx), "open under the refusal");
+    click(&run.ctx, field.center(), |ui| run.app.both(ui));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(!language_open(&run.ctx), "opened under the refusal");
     assert_eq!(run.app.saved.user, UserSettings::default());
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
-    // with the language row in view.
+    // with the language select in view and focused, its list open.
     let (ctx, mut app, _) = on_settings(UserSettings::default());
-    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx), "the list did not open");
     app.confirm = Some(Confirm {
         focus_pending: true,
         shown_at: None,
     });
     shown_twice(&ctx, |ui| app.both(ui));
-    let at = centre_of(&ctx, &mut app, "language-name-ko");
-    assert!(at.y < tokens::WINDOW_HEIGHT, "the row is out of view");
-    click(&ctx, at, |ui| app.both(ui));
+    assert!(!language_open(&ctx), "open under the confirmation");
+    let select = settings_view::language_select();
+    assert!(
+        !ctx.memory(|memory| memory.has_focus(select)),
+        "still focused"
+    );
+    let field = language_field(&pass_of(&ctx, &mut app));
+    assert!(in_view(field), "the field is out of view");
+    click(&ctx, field.center(), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "opened under the confirmation");
     assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// The language select focused by Tab, on Settings scrolled to the top.
+fn tab_to_language(ctx: &egui::Context, app: &mut App) {
+    let id = settings_view::language_select();
+    for _ in 0..8 {
+        frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if ctx.memory(|memory| memory.has_focus(id)) {
+            return;
+        }
+    }
+    panic!("Tab never reached the language select");
+}
+
+/// After an open list's Escape: the list is closed and the screen is still
+/// Settings; the next Escape drops the focus and stays; the one after goes
+/// back to the main screen.
+fn assert_escape_closes_then_drops_then_goes_back(ctx: &egui::Context, app: &mut App) {
+    let id = settings_view::language_select();
+    escape(ctx, app);
+    assert!(!language_open(ctx), "Escape left the list open");
+    assert_eq!(app.screen, Screen::Settings, "Escape went back");
+    pass_of(ctx, app);
+    assert!(ctx.memory(|memory| memory.has_focus(id)), "the focus left");
+    escape(ctx, app);
+    assert_eq!(app.screen, Screen::Settings, "the second Escape went back");
+    pass_of(ctx, app);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    escape(ctx, app);
+    assert_eq!(app.screen, Screen::Main, "the third Escape stayed");
+}
+
+#[test]
+fn escape_closes_a_list_opened_by_keys_before_it_goes_back() {
+    let (ctx, mut app) = settings_at_the_top();
+    tab_to_language(&ctx, &mut app);
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(language_open(&ctx), "Down did not open the list");
+    assert_escape_closes_then_drops_then_goes_back(&ctx, &mut app);
+}
+
+#[test]
+fn escape_closes_a_list_opened_by_a_click_before_it_goes_back() {
+    let (ctx, mut app) = settings_at_the_top();
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx), "the click did not open the list");
+    assert_escape_closes_then_drops_then_goes_back(&ctx, &mut app);
+}
+
+/// The window's Escape rule asks the select itself, not only the focus:
+/// with the list open and no focus recorded at the end of the last pass,
+/// Escape still does not go back. That state is set up by hand: a user
+/// cannot reach it today, as every opening focuses the control. The guard
+/// is kept so that the rule does not depend on that.
+#[test]
+fn escape_does_not_go_back_while_the_language_list_is_open() {
+    let (ctx, mut app) = settings_at_the_top();
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx));
+    app.focused_at_end = None;
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// Leaving Settings, hiding the window and the tray's Open each close an
+/// open language list, and it is closed when Settings shows again.
+#[test]
+fn a_screen_change_hiding_and_the_trays_open_close_the_language_list() {
+    let (ctx, mut app) = settings_at_the_top();
+    open_language_by_click(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Story);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open after leaving Settings");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open again on Settings");
+    open_language_by_click(&ctx, &mut app);
+    app.hide(&ctx);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open after hiding");
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    open_language_by_click(&run.ctx, &mut run.app);
+    assert!(language_open(&run.ctx), "the list did not open");
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Main);
+    assert!(!language_open(&run.ctx), "open after the tray's Open");
 }
 
 // Keyboard focus below the fold.
@@ -5311,55 +5605,63 @@ fn settings_at_the_top() -> (egui::Context, App) {
 #[test]
 fn tab_to_the_language_group_scrolls_it_into_view() {
     let (ctx, mut app) = settings_at_the_top();
-    let group = app.strings.label("settings-language");
     let tree = pass_of(&ctx, &mut app);
-    assert!(
-        !in_view(bounds_of(&tree, Role::RadioGroup, &group)),
-        "already in view"
-    );
-    tab_to(&ctx, &mut app, &group);
-    let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::RadioGroup, &group);
+    assert!(!in_view(language_field(&tree)), "already in view");
+    tab_to_language(&ctx, &mut app);
+    let rect = language_field(&pass_of(&ctx, &mut app));
     assert!(in_view(rect), "{rect:?}");
 }
 
 #[test]
-fn tab_to_the_about_row_scrolls_it_into_view() {
-    let (ctx, mut app) = settings_at_the_top();
-    let about = app.strings.label("settings-about");
-    let tree = pass_of(&ctx, &mut app);
-    assert!(
-        !in_view(bounds_of(&tree, Role::Link, &about)),
-        "already in view"
-    );
-    tab_to(&ctx, &mut app, &about);
-    let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::Link, &about);
-    assert!(in_view(rect), "{rect:?}");
+fn tab_to_each_info_row_scrolls_it_into_view() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = settings_at_the_top();
+        let row = app.strings.label(info_title(screen));
+        let tree = pass_of(&ctx, &mut app);
+        assert!(
+            !in_view(bounds_of(&tree, Role::Link, &row)),
+            "{row} already in view"
+        );
+        tab_to(&ctx, &mut app, &row);
+        let tree = pass_of(&ctx, &mut app);
+        let rect = bounds_of(&tree, Role::Link, &row);
+        assert!(in_view(rect), "{row}: {rect:?}");
+    }
 }
 
 /// Tab from the top bar through the whole list, four face-lost options and
-/// 언어 included, to 가림 정보: every stop in the list is wholly in view in
-/// the pass after the Tab that reached it.
+/// 언어 included, to 버전: every stop in the list is wholly in view in the
+/// pass after the Tab that reached it.
 #[test]
 fn every_tab_stop_in_the_settings_list_is_in_view() {
     let (ctx, mut app) = settings_at_the_top();
     let label = |id: &str| app.strings.label(id);
     let groups = ["settings-face-lost", "settings-margin", "settings-language"].map(label);
-    let about = label("settings-about");
+    let rows = INFO_SCREENS.map(|screen| label(info_title(screen)));
+    let about = rows[2].clone();
     let tree = pass_of(&ctx, &mut app);
     let (_, face_lost) = node_of(&tree, Role::RadioGroup, &groups[0]).expect("no group");
     assert_eq!(face_lost.children().len(), 4, "four face-lost options");
     // Below the window before any Tab, so the loop proves Tab scrolls it in.
-    let (_, about_row) = node_of(&tree, Role::Link, &about).expect("no about row");
-    assert!(!in_view(bounds(about_row)), "the about row starts in view");
+    let (_, version_row) = node_of(&tree, Role::Link, &about).expect("no version row");
+    assert!(
+        !in_view(bounds(version_row)),
+        "the version row starts in view"
+    );
     let mut stops = Vec::new();
     for _ in 0..15 {
         frame(&ctx, key(Key::Tab), |ui| app.both(ui));
         let tree = pass_of(&ctx, &mut app);
         let focus = tree.focus.as_ref().expect("nothing has the focus");
-        let name = focus.label().unwrap_or_default().to_owned();
-        let in_list = focus.role() == Role::RadioGroup || name == about;
+        // The language select has no name of its own: its heading's text.
+        let heading = focus.labelled_by().first().and_then(|id| tree.node(*id));
+        let name = focus
+            .label()
+            .or(heading.and_then(Node::value))
+            .unwrap_or_default()
+            .to_owned();
+        let in_list =
+            matches!(focus.role(), Role::RadioGroup | Role::ComboBox) || rows.contains(&name);
         if in_list {
             let rect = bounds(focus);
             assert!(in_view(rect), "{name}: {rect:?}");
@@ -5369,14 +5671,14 @@ fn every_tab_stop_in_the_settings_list_is_in_view() {
             break;
         }
     }
-    let expected: Vec<String> = groups.iter().cloned().chain([about]).collect();
+    let expected: Vec<String> = groups.iter().chain(&rows).cloned().collect();
     assert_eq!(stops, expected);
 }
 
 /// With a bare-face warning above the list, the row Tab reaches is shown
 /// below the strip, not under it.
 #[test]
-fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
+fn tab_to_the_version_row_scrolls_it_below_the_warning_strip() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let (_, facts) = bare_facts().into_iter().next().expect("a row");
     let warning = strings.text(
@@ -5384,7 +5686,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             .bare_output_warning()
             .expect("a warning"),
     );
-    let about = strings.label("settings-about");
+    let about = strings.label(info_view::VERSION_ID);
     let ctx = themed();
     let start = english_start();
     let mut paint = |ui: &mut Ui| {
@@ -5395,13 +5697,13 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None, Covering::On),
+            (&user, None, true, Covering::On),
             None,
         );
     };
     frame(&ctx, Vec::new(), &mut paint);
     let mut reached = false;
-    for _ in 0..10 {
+    for _ in 0..14 {
         let tree = frame(&ctx, key(Key::Tab), &mut paint);
         if tree.focus.as_ref().and_then(|node| node.label()) == Some(about.as_str()) {
             reached = true;
@@ -5452,77 +5754,53 @@ fn the_group_refocused_after_the_confirmation_is_in_view() {
     assert!(in_view(rect), "{rect:?}");
 }
 
-/// The 언어 group has the focus with its later rows below the window's
-/// bottom: an arrow brings the row it chooses into view.
+/// The 가리는 범위 group has the focus with its last row below the window's
+/// bottom: the arrows bring the row they choose into view.
 #[test]
 fn an_arrow_in_a_group_keeps_the_chosen_item_in_view() {
     let (ctx, mut app) = settings_at_the_top();
-    let group = app.strings.label("settings-language");
+    let group = app.strings.label("settings-margin");
     tab_to(&ctx, &mut app, &group);
-    let english = app.strings.label("language-name-en");
-    // The wheel moves the list back up until 'English' is below the fold;
-    // the group keeps the focus, as the pointer presses nothing.
+    let last = app.strings.label("settings-margin-very-generous");
+    // The wheel moves the list back up until the last row is below the
+    // fold; the group keeps the focus, as the pointer presses nothing.
     for _ in 0..20 {
         let tree = pass_of(&ctx, &mut app);
-        if bounds_of(&tree, Role::RadioButton, &english).bottom() > tokens::WINDOW_HEIGHT {
+        if bounds_of(&tree, Role::RadioButton, &last).bottom() > tokens::WINDOW_HEIGHT {
             break;
         }
         frame(&ctx, wheel(40.0), |ui| app.both(ui));
     }
     let tree = pass_of(&ctx, &mut app);
-    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &english)));
+    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &last)));
     frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
-    assert_eq!(app.saved.user.language, LanguageChoice::En);
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    assert_eq!(app.saved.user.margin, CoverMargin::VeryGenerous);
     let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::RadioButton, &english);
+    let rect = bounds_of(&tree, Role::RadioButton, &last);
     assert!(in_view(rect), "{rect:?}");
 }
 
+/// A click on a row that shows of a group partly below the fold does not
+/// bring the whole group into view.
 #[test]
 fn a_click_in_the_list_does_not_scroll_it() {
     let (ctx, mut app) = settings_at_the_top();
-    // Stored English, so the click on 시스템 언어 따르기 below chooses.
-    app.saved.user.language = LanguageChoice::En;
-    let group = app.strings.label("settings-language");
-    let follow = app.strings.label("settings-language-system");
-    // The wheel brings the group's first row on screen and leaves the rest
-    // of the group below the fold.
-    for _ in 0..40 {
-        let tree = pass_of(&ctx, &mut app);
-        let row = bounds_of(&tree, Role::RadioButton, &follow);
-        if row.center().y < tokens::WINDOW_HEIGHT - 8.0 {
-            break;
-        }
-        frame(&ctx, wheel(-20.0), |ui| app.both(ui));
-    }
-    // egui smooths a wheel turn over several passes, its tail in steps of
-    // less than a point: wait until it stops, five passes alike.
-    let mut before = Rect::NOTHING;
-    let mut alike = 0;
-    for _ in 0..120 {
-        let tree = pass_of(&ctx, &mut app);
-        let now = bounds_of(&tree, Role::RadioGroup, &group);
-        alike = if now == before { alike + 1 } else { 0 };
-        before = now;
-        if alike == 5 {
-            break;
-        }
-    }
-    assert_eq!(alike, 5, "the list never stopped moving");
+    let group = app.strings.label("settings-margin");
+    // At the top, the 가리는 범위 group's last row is below the fold.
+    let tree = pass_of(&ctx, &mut app);
+    let before = bounds_of(&tree, Role::RadioGroup, &group);
     assert!(before.bottom() > tokens::WINDOW_HEIGHT, "{before:?}");
-    for id in ["settings-margin-snug", "settings-language-system"] {
-        // The 언어 group is partly below the fold: a click on a row of it
-        // that shows must not bring the whole group into view.
-        let name = app.strings.label(id);
-        let tree = pass_of(&ctx, &mut app);
-        let rect = bounds_of(&tree, Role::RadioButton, &name);
-        let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
-        assert!(at.y < tokens::WINDOW_HEIGHT - 1.0, "{id} is not on screen");
-        click(&ctx, at, |ui| app.both(ui));
-        let tree = pass_of(&ctx, &mut app);
-        assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before, "{id}");
-    }
-    assert_eq!(app.saved.user.language, LanguageChoice::System);
+    let name = app.strings.label("settings-margin-snug");
+    let rect = bounds_of(&tree, Role::RadioButton, &name);
+    let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
+    assert!(
+        at.y < tokens::WINDOW_HEIGHT - 1.0,
+        "the row is not on screen"
+    );
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before);
     assert_eq!(app.saved.user.margin, CoverMargin::Snug);
 }
 
@@ -6593,16 +6871,21 @@ fn hiding_right_after_the_confirmation_closed_does_not_refocus_on_a_later_visit(
     assert_eq!(ctx.memory(|memory| memory.focused()), None);
 }
 
-// About.
+// The information screens' bodies.
 
-/// An app on About on `system` in `locale`, after one drawn pass.
-fn on_about(system: System, locale: Locale) -> (egui::Context, App) {
+/// An app on `screen` on `system` in `locale`, after one drawn pass.
+fn on_screen(screen: Screen, system: System, locale: Locale) -> (egui::Context, App) {
     let ctx = themed();
     let mut app = app(system);
     app.strings = Strings::for_system(locale, system);
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, screen);
     pass_of(&ctx, &mut app);
     (ctx, app)
+}
+
+/// An app on 만든이 on `system` in `locale`, after one drawn pass.
+fn on_maker(system: System, locale: Locale) -> (egui::Context, App) {
+    on_screen(Screen::Maker, system, locale)
 }
 
 /// The first node whose name, value or description is `text`.
@@ -6645,9 +6928,9 @@ fn click_all(ctx: &egui::Context, app: &mut App, pos: Pos2) -> Vec<Tree> {
 }
 
 #[test]
-fn about_shows_the_builds_own_version() {
+fn the_version_screen_shows_the_builds_own_version() {
     for system in SYSTEMS {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_screen(Screen::Version, system, Locale::En);
         let tree = pass_of(&ctx, &mut app);
         let name = app.strings.label("about-version");
         assert!(tree.texts().contains(&name), "{system:?}");
@@ -6672,7 +6955,7 @@ const ABOUT_KOREAN: [(&str, &str); 11] = [
         "같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게 했어요. 편하게 써 주세요.",
     ),
     ("about-author", "만든이"),
-    ("about-author-name", "윤성훈"),
+    ("about-author-name", "윤성훈(Sunghoon Yoon)"),
     (
         "about-author-line",
         "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든 환영해요.",
@@ -6683,22 +6966,37 @@ const ABOUT_KOREAN: [(&str, &str); 11] = [
     ("about-copyright", "Copyright © 2026 Netwalk Studio"),
 ];
 
+/// Each of [`ABOUT_KOREAN`]'s messages, other than the screens' titles,
+/// is drawn on one of the information screens or in Settings, in English
+/// and Korean, and its Korean is ui-spec 7.1's.
 #[test]
-fn about_shows_the_story_the_author_and_the_two_addresses() {
+fn the_info_screens_show_the_story_the_author_and_the_addresses() {
     for (system, locale) in [
         (System::Macos, Locale::En),
         (System::Macos, Locale::Ko),
         (System::Windows, Locale::En),
     ] {
-        let (ctx, mut app) = on_about(system, locale);
-        let tree = pass_of(&ctx, &mut app);
-        let texts = tree.texts();
+        let texts: Vec<String> = [
+            Screen::Settings,
+            Screen::Story,
+            Screen::Maker,
+            Screen::Version,
+        ]
+        .into_iter()
+        .flat_map(|screen| {
+            let (ctx, mut app) = on_screen(screen, system, locale);
+            pass_of(&ctx, &mut app).texts()
+        })
+        .collect();
+        let strings = Strings::for_system(locale, system);
         for (id, _) in ABOUT_KOREAN {
-            let text = app.strings.label(id);
+            let text = strings.label(id);
             assert_ne!(text, id, "{locale:?}");
             assert!(texts.contains(&text), "{locale:?} {id}");
         }
-        for data in [about_view::HOMEPAGE, about_view::EMAIL] {
+        let (ctx, mut app) = on_maker(system, locale);
+        let tree = pass_of(&ctx, &mut app);
+        for data in [info_view::GITHUB, info_view::HOMEPAGE, info_view::EMAIL] {
             assert!(showing(&tree, data).is_some(), "{locale:?} {data}");
             // A link only describes itself by its address: it must also be
             // drawn.
@@ -6710,6 +7008,289 @@ fn about_shows_the_story_the_author_and_the_two_addresses() {
     for (id, text) in ABOUT_KOREAN {
         assert_eq!(korean.label(id), text, "{id}");
     }
+}
+
+/// The three paragraphs that follow `heading` in `readme`, read by lines:
+/// the lines after the heading up to the next line that starts a heading
+/// or a bold paragraph, blank lines between them dropped.
+fn readme_paragraphs<'r>(readme: &'r str, heading: &str) -> Vec<&'r str> {
+    readme
+        .lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with('#') && !line.starts_with("**"))
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// The top of the node that shows `text` in `tree`.
+fn top_of(tree: &Tree, text: &str) -> f32 {
+    bounds(showing(tree, text).unwrap_or_else(|| panic!("no {text}"))).top()
+}
+
+/// 가림을 만든 이유 shows the README's three paragraphs of its language,
+/// as the README has them (read by lines, with LF or CRLF line ends, the
+/// typographic characters intact), then the heading 가림을 만든 이야기 and
+/// today's three paragraphs under it, top to bottom.
+#[test]
+fn the_story_is_the_readmes_three_paragraphs_then_todays_three() {
+    let readme = include_str!("../../../../../README.md");
+    let crlf = readme.replace("\r\n", "\n").replace('\n', "\r\n");
+    for (locale, heading) in [
+        (Locale::Ko, "## 가림을 만든 이야기"),
+        (Locale::En, "## The Story Behind Garim"),
+    ] {
+        let paragraphs = readme_paragraphs(readme, heading);
+        assert_eq!(paragraphs, readme_paragraphs(&crlf, heading), "{locale:?}");
+        assert_eq!(paragraphs.len(), 3, "{locale:?}");
+        let (ctx, mut app) = on_screen(Screen::Story, System::Macos, locale);
+        let tree = pass_of(&ctx, &mut app);
+        let todays =
+            ["about-story-1", "about-story-2", "about-story-3"].map(|id| app.strings.label(id));
+        let heading = app.strings.label("about-story");
+        let mut order: Vec<&str> = paragraphs.clone();
+        order.push(&heading);
+        order.extend(todays.iter().map(String::as_str));
+        let tops: Vec<f32> = order.iter().map(|text| top_of(&tree, text)).collect();
+        assert!(
+            tops.windows(2).all(|pair| pair[0] < pair[1]),
+            "{locale:?} {tops:?}"
+        );
+        let (_, node) = node_of(&tree, Role::Heading, &heading).expect("no heading");
+        assert!(bounds(node).top() > tokens::size::TOPBAR, "{locale:?}");
+    }
+    let english = Strings::for_system(Locale::En, System::Macos);
+    assert!(english.label("about-readme-1").contains('\u{2014}'));
+    assert!(english.label("about-readme-2").contains('\u{2019}'));
+}
+
+/// 만든이 shows, top to bottom, the rows 이름 and 닉네임 (the name at the
+/// left, the value at the right, on one centre), the sentence about the
+/// maker's work, and the GitHub, homepage and e-mail rows; the name is the
+/// maintainer's one form in both languages.
+#[test]
+fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let case = format!("{system:?} {locale:?}");
+            let (ctx, mut app) = on_maker(system, locale);
+            let tree = pass_of(&ctx, &mut app);
+            let label = |id: &str| app.strings.label(id);
+            let rows = [
+                ("about-name-label", "about-author-name"),
+                ("about-nickname-label", "about-nickname"),
+            ];
+            for (name, value) in rows {
+                let (name, value) = (label(name), label(value));
+                let name = bounds(showing(&tree, &name).expect("no name"));
+                let value = bounds(showing(&tree, &value).expect("no value"));
+                assert!((name.center().y - value.center().y).abs() < 1.0, "{case}");
+                assert!(name.right() <= value.left(), "{case}");
+            }
+            assert_eq!(
+                label("about-author-name"),
+                "윤성훈(Sunghoon Yoon)",
+                "{case}"
+            );
+            assert_eq!(label("about-nickname"), "N.com", "{case}");
+            let order = [
+                label("about-name-label"),
+                label("about-nickname-label"),
+                label("about-author-line"),
+                info_view::GITHUB.to_owned(),
+                info_view::HOMEPAGE.to_owned(),
+                info_view::EMAIL.to_owned(),
+            ];
+            let tops: Vec<f32> = order.iter().map(|text| top_of(&tree, text)).collect();
+            assert!(
+                tops.windows(2).all(|pair| pair[0] < pair[1]),
+                "{case} {tops:?}"
+            );
+        }
+    }
+}
+
+/// Today's About's messages but its title, a frozen list: each must be
+/// drawn somewhere.
+const TODAYS_ABOUT: [&str; 22] = [
+    "about-story",
+    "about-story-1",
+    "about-story-2",
+    "about-story-3",
+    "about-author",
+    "about-author-name",
+    "about-author-line",
+    "about-homepage",
+    "about-email",
+    "about-version",
+    "about-update-check",
+    "about-update-sentence",
+    "about-update-sentence-automatic",
+    "about-update-not-automatic",
+    "about-update-checking",
+    "about-update-latest",
+    "about-update-newer",
+    "about-update-failed",
+    "about-update-releases",
+    "about-licences",
+    "about-licences-note",
+    "about-copyright",
+];
+
+/// The texts of today's About that must not change, a frozen list: the
+/// message, its Korean and its English.
+const FROZEN_TEXTS: [(&str, &str, &str); 9] = [
+    (
+        "about-story-1",
+        "소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데, 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.",
+        "I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble.",
+    ),
+    (
+        "about-story-2",
+        "그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.",
+        "It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim.",
+    ),
+    (
+        "about-story-3",
+        "같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게 했어요. 편하게 써 주세요.",
+        "Others must have the same trouble, so it is free for anyone. I hope it helps.",
+    ),
+    (
+        "about-author-line",
+        "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든 환영해요.",
+        "I build websites and applications and do consulting. Development enquiries are always welcome.",
+    ),
+    (
+        "about-licences-note",
+        "가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요.",
+        "Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences; the licence texts come with Garim.",
+    ),
+    (
+        "about-copyright",
+        "Copyright © 2026 Netwalk Studio",
+        "Copyright © 2026 Netwalk Studio",
+    ),
+    (
+        "about-update-sentence",
+        "누르면 GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요.",
+        "Pressing this asks GitHub once whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked.",
+    ),
+    (
+        "about-update-sentence-automatic",
+        "가림은 하루에 한 번쯤 GitHub에 새 버전이 있는지 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요. 설정에서 끌 수 있어요.",
+        "Garim asks GitHub about once a day whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked. You can turn this off in Settings.",
+    ),
+    (
+        "about-update-not-automatic",
+        "이 가림은 스스로 확인하지 않아요.",
+        "This copy of Garim does not check by itself.",
+    ),
+];
+
+/// Every tree Settings and the three screens draw on `system` in `locale`:
+/// 버전 over no update check, and over a scripted one in each state and
+/// under each note.
+fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
+    let mut trees: Vec<Tree> = [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ]
+    .into_iter()
+    .map(|screen| {
+        let (ctx, mut app) = on_screen(screen, system, locale);
+        pass_of(&ctx, &mut app)
+    })
+    .collect();
+    let states = [
+        UpdateState::Idle,
+        UpdateState::Checking,
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Connect),
+    ];
+    for state in states {
+        for (setting, verdict) in every_note() {
+            let (ctx, mut app, script) = version_updating(system, locale, state.clone());
+            app.saved.user.auto_update = setting;
+            script.set_verdict(verdict);
+            trees.push(pass_of(&ctx, &mut app));
+        }
+    }
+    trees
+}
+
+/// Nothing of the former About screen is dropped: each of its messages but
+/// the title is carried by a node of one of the three screens or of
+/// Settings, in some state, in English and Korean, on every system (the
+/// automatic sentence and the line under it only on macOS, the only system
+/// on which About drew them); the texts that must not change are as
+/// frozen; and the version (on 버전, without and with the update check),
+/// the licence's identifier (in Settings), the homepage and the e-mail
+/// address (on 만든이) and the releases address (on 버전 with a newer
+/// release) are painted where they stand.
+#[test]
+fn every_sentence_of_todays_about_is_drawn_on_one_of_the_new_screens_or_in_settings() {
+    let macos_only = [
+        "about-update-sentence-automatic",
+        "about-update-not-automatic",
+    ];
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let trees = every_info_tree(system, locale);
+            let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
+            let strings = Strings::for_system(locale, system);
+            for id in TODAYS_ABOUT {
+                if system != System::Macos && macos_only.contains(&id) {
+                    continue;
+                }
+                let text = if id == crate::i18n::UPDATE_NEWER_ID {
+                    strings.update_newer(&newer_version(), "2026-12-31")
+                } else {
+                    strings.label(id)
+                };
+                assert!(drawn(&text), "{system:?} {locale:?}: {id} not drawn");
+            }
+            assert_values_painted(system, locale);
+        }
+    }
+    let (korean, english) = (
+        Strings::for_system(Locale::Ko, System::Macos),
+        Strings::for_system(Locale::En, System::Macos),
+    );
+    for (id, ko, en) in FROZEN_TEXTS {
+        assert_eq!(korean.label(id), ko, "{id}");
+        assert_eq!(english.label(id), en, "{id}");
+    }
+}
+
+/// The version, the licence's identifier, the homepage, the e-mail address
+/// and the releases address are painted, each on the screen that shows it,
+/// on `system` in `locale`.
+fn assert_values_painted(system: System, locale: Locale) {
+    let case = format!("{system:?} {locale:?}");
+    let version = env!("CARGO_PKG_VERSION");
+    let (ctx, mut app) = on_screen(Screen::Version, system, locale);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(painted(&tree, version).len(), 1, "{case}: version, no key");
+    let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(painted(&tree, version).len(), 1, "{case}: version, a key");
+    let (ctx, mut app, _) = version_updating(system, locale, newer());
+    let tree = pass_of(&ctx, &mut app);
+    let releases = painted(&tree, info_view::RELEASES_SHOWN);
+    assert_eq!(releases.len(), 1, "{case}: releases");
+    let (ctx, mut app) = on_maker(system, locale);
+    let tree = pass_of(&ctx, &mut app);
+    for address in [info_view::HOMEPAGE, info_view::EMAIL] {
+        assert_eq!(painted(&tree, address).len(), 1, "{case}: {address}");
+    }
+    let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
+    wheel_until_shown_inside(&ctx, &mut app, info_view::LICENCE);
+    let tree = pass_of(&ctx, &mut app);
+    let licence = painted(&tree, info_view::LICENCE);
+    assert_eq!(licence.len(), 1, "{case}: licence");
 }
 
 /// What a drag from `from` to `to` and then the copy key put on the
@@ -6739,22 +7320,51 @@ fn copied(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) -> Vec<Strin
         .collect()
 }
 
+/// A drag across each text of the three screens, and across the licence
+/// note and the copyright line in Settings, then the copy key, copies
+/// nothing.
 #[test]
-fn nothing_on_about_can_be_selected_or_copied() {
+fn nothing_on_the_info_screens_can_be_selected_or_copied() {
     for system in SYSTEMS {
-        let (ctx, mut app) = on_about(system, Locale::En);
-        let tree = pass_of(&ctx, &mut app);
-        let texts = [
-            about_view::HOMEPAGE.to_owned(),
-            about_view::EMAIL.to_owned(),
-            env!("CARGO_PKG_VERSION").to_owned(),
-            app.strings.label("about-story-1"),
+        let strings = Strings::for_system(Locale::En, system);
+        let cases = [
+            (
+                Screen::Story,
+                vec![
+                    strings.label("about-readme-1"),
+                    strings.label("about-story-1"),
+                ],
+            ),
+            (
+                Screen::Maker,
+                vec![
+                    strings.label("about-author-name"),
+                    strings.label("about-nickname"),
+                    strings.label("about-author-line"),
+                    info_view::GITHUB.to_owned(),
+                    info_view::HOMEPAGE.to_owned(),
+                    info_view::EMAIL.to_owned(),
+                ],
+            ),
+            (Screen::Version, vec![env!("CARGO_PKG_VERSION").to_owned()]),
+            (
+                Screen::Settings,
+                vec![
+                    strings.label(info_view::LICENCES_NOTE_ID),
+                    strings.label(info_view::COPYRIGHT_ID),
+                ],
+            ),
         ];
-        for text in texts {
-            let rect = bounds(showing(&tree, &text).expect("no text"));
-            let (from, to) = (rect.left_center() + vec2(1.0, 0.0), rect.right_center());
-            let got = copied(&ctx, &mut app, from, to);
-            assert_eq!(got, Vec::<String>::new(), "{system:?} {text}");
+        for (screen, texts) in cases {
+            let (ctx, mut app) = on_screen(screen, system, Locale::En);
+            for text in texts {
+                wheel_until_shown_inside(&ctx, &mut app, &text);
+                let tree = pass_of(&ctx, &mut app);
+                let rect = bounds(showing(&tree, &text).expect("no text"));
+                let (from, to) = (rect.left_center() + vec2(1.0, 0.0), rect.right_center());
+                let got = copied(&ctx, &mut app, from, to);
+                assert_eq!(got, Vec::<String>::new(), "{system:?} {screen:?} {text}");
+            }
         }
     }
 }
@@ -6773,7 +7383,7 @@ fn licences_texts(app: &App) -> [String; 4] {
     ]
 }
 
-/// Scrolls About until the node showing `text` lies inside the window.
+/// Scrolls the screen until the node showing `text` lies inside the window.
 fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
     for _ in 0..40 {
         let tree = pass_of(ctx, app);
@@ -6787,10 +7397,10 @@ fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
 }
 
 #[test]
-fn about_has_a_licences_row_and_no_diagnostics_row() {
+fn settings_has_a_licence_row_and_no_diagnostics_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let asked = opener_on(&mut app);
             let tree = pass_of(&ctx, &mut app);
             for text in licences_texts(&app) {
@@ -6799,10 +7409,13 @@ fn about_has_a_licences_row_and_no_diagnostics_row() {
                 assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
                 assert_eq!(nodes[0].role(), Role::Label, "{system:?} {locale:?} {text}");
             }
-            for text in tree.texts() {
-                let lower = text.to_lowercase();
-                for absent in ["문제 진단", "diagnos"] {
-                    assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+            for screen in SUB_SCREENS {
+                let (ctx, mut other) = on_screen(screen, system, locale);
+                for text in pass_of(&ctx, &mut other).texts() {
+                    let lower = text.to_lowercase();
+                    for absent in ["문제 진단", "diagnos"] {
+                        assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+                    }
                 }
             }
             // A click on the value, the name or the sentence asks for
@@ -6814,7 +7427,7 @@ fn about_has_a_licences_row_and_no_diagnostics_row() {
                 let trees = click_all(&ctx, &mut app, at);
                 assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
                 assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
-                assert_eq!(app.screen, Screen::About, "{system:?} {text}");
+                assert_eq!(app.screen, Screen::Settings, "{system:?} {text}");
                 let focus = trees.last().and_then(|tree| tree.focus.clone());
                 let focus = focus.filter(|node| node.role() != Role::Window);
                 assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
@@ -6829,7 +7442,7 @@ fn the_licences_row_is_the_same_on_every_system() {
         let shown: Vec<Vec<(Role, f32, f32)>> = SYSTEMS
             .iter()
             .map(|&system| {
-                let (ctx, mut app) = on_about(system, locale);
+                let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
                 let tree = pass_of(&ctx, &mut app);
                 licences_texts(&app)
                     .iter()
@@ -6866,7 +7479,7 @@ fn the_licences_row_is_the_same_on_every_system() {
 fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let case = format!("{system:?} {locale:?}");
             let copyright = app.strings.label("about-copyright");
             assert_eq!(copyright, "Copyright © 2026 Netwalk Studio", "{case}");
@@ -6879,7 +7492,7 @@ fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
             let line = bounds(nodes[0]);
             let above = bounds(showing(&tree, &note).expect("no licences sentence")).bottom();
             let gap = line.top() - above;
-            let rows = about_view::ROW.sum().y;
+            let rows = info_view::ROW.sum().y;
             assert!((gap - rows).abs() < 0.5, "{case}: gap {gap}, not {rows}");
             let between = tree.nodes.iter().filter(|node| {
                 let rect = bounds(node);
@@ -6904,45 +7517,59 @@ fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
     }
 }
 
+/// The licence's identifier is painted on one line in the licence row,
+/// whole, in every language and the pseudo locale.
 #[test]
 fn the_licence_value_is_one_line_in_every_language_and_the_pseudo_locale() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
+            // A text paints only while it is inside the window.
+            wheel_until_shown_inside(&ctx, &mut app, LICENCE);
             let tree = pass_of(&ctx, &mut app);
-            let value = bounds(showing(&tree, LICENCE).expect("no value"));
-            let line = tokens::T4_REGULAR.line_height;
-            assert!(
-                (value.height() - line).abs() < 1.0,
-                "{system:?} {locale:?}: {value:?}"
-            );
+            let shape = painted_text(&tree, LICENCE);
+            let case = format!("{system:?} {locale:?}");
+            assert_eq!(shape.galley.rows.len(), 1, "{case}");
+            assert!(!shape.galley.elided, "{case}");
         }
     }
 }
 
+/// On 가림을 만든 이유 on every system, and on 만든이 on Linux, Tab reaches
+/// only the bar's buttons and, where the text is taller than its view,
+/// the screen's scrolling region: no control inside the text.
 #[test]
-fn tab_on_about_reaches_only_the_bars_buttons_on_linux() {
-    let (ctx, mut app) = on_about(System::Linux, Locale::En);
-    let mut reached = 0;
-    for _ in 0..12 {
-        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
-        // With nothing focused, AccessKit reports the window itself.
-        let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
-            continue;
-        };
-        reached += 1;
-        assert_eq!(node.role(), Role::Button, "{:?}", node.label());
-        let rect = bounds(&node);
-        assert!(rect.bottom() <= tokens::size::TOPBAR, "{rect:?}");
+fn tab_on_the_story_and_on_linuxs_maker_reaches_only_the_bar_and_the_region() {
+    let cases = SYSTEMS
+        .map(|system| (Screen::Story, system))
+        .into_iter()
+        .chain([(Screen::Maker, System::Linux)]);
+    for (screen, system) in cases {
+        let (ctx, mut app) = on_screen(screen, system, Locale::En);
+        let mut reached = 0;
+        for _ in 0..12 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            // With nothing focused, AccessKit reports the window itself.
+            let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+                continue;
+            };
+            reached += 1;
+            if node.role() == Role::ScrollView {
+                continue;
+            }
+            assert_eq!(node.role(), Role::Button, "{:?}", node.label());
+            let rect = bounds(&node);
+            assert!(rect.bottom() <= tokens::size::TOPBAR, "{rect:?}");
+        }
+        assert!(reached > 0, "{screen:?} {system:?}: Tab reached nothing");
+        assert_eq!(app.screen, screen);
     }
-    assert!(reached > 0, "Tab reached nothing");
-    assert_eq!(app.screen, Screen::About);
 }
 
 #[test]
-fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
+fn tab_on_the_maker_screen_reaches_only_the_bars_buttons_and_the_address_links() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let names = ADDRESS_ROWS.map(|(id, _, _)| app.strings.label(id));
         let mut links = Vec::new();
         for _ in 0..16 {
@@ -6962,25 +7589,26 @@ fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
         for name in &names {
             assert!(links.contains(name), "{system:?}: Tab never reached {name}");
         }
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Maker, "{system:?}");
     }
 }
 
-/// The systems on which About's addresses are links.
+/// The systems on which 만든이's addresses are links.
 const LINKING: [System; 2] = [System::Macos, System::Windows];
 
-/// About's two address rows: the message naming each, the address shown
+/// 만든이's three address rows: the message naming each, the address shown
 /// and what it asks to open.
-const ADDRESS_ROWS: [(&str, &str, Address); 2] = [
-    ("about-homepage", about_view::HOMEPAGE, Address::Homepage),
-    ("about-email", about_view::EMAIL, Address::Email),
+const ADDRESS_ROWS: [(&str, &str, Address); 3] = [
+    ("about-github", info_view::GITHUB, Address::Github),
+    ("about-homepage", info_view::HOMEPAGE, Address::Homepage),
+    ("about-email", info_view::EMAIL, Address::Email),
 ];
 
-/// An app on About on `system` with a recording opener, scrolled until
+/// An app on 만든이 on `system` with a recording opener, scrolled until
 /// the address row named by the message `id` lies inside the window; the
 /// recorder and the row's name.
 fn at_address_row(system: System, id: &str) -> (egui::Context, App, Asked, String) {
-    let (ctx, mut app) = on_about(system, Locale::En);
+    let (ctx, mut app) = on_maker(system, Locale::En);
     let asked = opener_on(&mut app);
     let name = app.strings.label(id);
     wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
@@ -6994,10 +7622,12 @@ fn link_of(ctx: &egui::Context, app: &mut App, name: &str) -> (NodeId, Rect) {
     (id, bounds(node))
 }
 
+/// The GitHub, homepage and e-mail rows are links on macOS and Windows and
+/// text on Linux; nothing else on 만든이 is a link.
 #[test]
-fn the_about_addresses_are_links_on_macos_and_windows_and_text_on_linux() {
+fn the_github_row_is_a_link_on_macos_and_windows_and_text_on_linux() {
     for system in SYSTEMS {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let tree = pass_of(&ctx, &mut app);
         for (id, shown, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
@@ -7018,10 +7648,11 @@ fn the_about_addresses_are_links_on_macos_and_windows_and_text_on_linux() {
                 assert_eq!(showing(&tree, shown).map(Node::role), Some(Role::Link));
             }
         }
-        let version = showing(&tree, env!("CARGO_PKG_VERSION")).expect("no version");
-        assert_eq!(version.role(), Role::Label, "{system:?}");
+        let name = app.strings.label("about-author-name");
+        let name = showing(&tree, &name).expect("no name");
+        assert_eq!(name.role(), Role::Label, "{system:?}");
         let links = tree.nodes.iter().filter(|node| node.role() == Role::Link);
-        let expected = if system == System::Linux { 0 } else { 2 };
+        let expected = if system == System::Linux { 0 } else { 3 };
         assert_eq!(links.count(), expected, "{system:?}");
     }
 }
@@ -7040,6 +7671,11 @@ fn a_click_asks_once(id: &str, address: Address) {
 }
 
 #[test]
+fn clicking_the_github_row_asks_for_github_once() {
+    a_click_asks_once("about-github", Address::Github);
+}
+
+#[test]
 fn clicking_the_homepage_row_asks_for_the_homepage_once() {
     a_click_asks_once("about-homepage", Address::Homepage);
 }
@@ -7053,7 +7689,7 @@ fn clicking_the_email_row_asks_for_the_email_once() {
 fn enter_and_space_on_a_focused_address_row_ask_once_each() {
     for system in LINKING {
         for (id, _, address) in ADDRESS_ROWS {
-            let (ctx, mut app) = on_about(system, Locale::En);
+            let (ctx, mut app) = on_maker(system, Locale::En);
             let asked = opener_on(&mut app);
             let name = app.strings.label(id);
             tab_to(&ctx, &mut app, &name);
@@ -7061,7 +7697,7 @@ fn enter_and_space_on_a_focused_address_row_ask_once_each() {
             assert_eq!(*asked.borrow(), [address], "{system:?} Enter");
             frame(&ctx, key(Key::Space), |ui| app.both(ui));
             assert_eq!(*asked.borrow(), [address; 2], "{system:?} Space");
-            assert_eq!(app.screen, Screen::About, "{system:?}");
+            assert_eq!(app.screen, Screen::Maker, "{system:?}");
         }
     }
 }
@@ -7069,56 +7705,65 @@ fn enter_and_space_on_a_focused_address_row_ask_once_each() {
 #[test]
 fn a_held_enter_on_an_address_row_asks_once() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
-        let asked = opener_on(&mut app);
-        let name = app.strings.label("about-homepage");
-        tab_to(&ctx, &mut app, &name);
-        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
-        for _ in 0..3 {
-            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app) = on_maker(system, Locale::En);
+            let asked = opener_on(&mut app);
+            let name = app.strings.label(id);
+            tab_to(&ctx, &mut app, &name);
+            frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+            for _ in 0..3 {
+                frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+            }
+            assert_eq!(*asked.borrow(), [address], "{system:?} {id}");
         }
-        assert_eq!(*asked.borrow(), [Address::Homepage], "{system:?}");
     }
 }
 
 #[test]
 fn an_accessibility_click_on_an_address_row_asks_once() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
-        let asked = opener_on(&mut app);
-        let name = app.strings.label("about-email");
-        // No scrolling: an assistive client acts on a node out of view too.
-        let (target, _) = link_of(&ctx, &mut app, &name);
-        let request = egui::accesskit::ActionRequest {
-            action: egui::accesskit::Action::Click,
-            target_tree: egui::accesskit::TreeId::ROOT,
-            target_node: target,
-            data: None,
-        };
-        frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
-            app.both(ui)
-        });
-        shown_twice(&ctx, |ui| app.both(ui));
-        assert_eq!(*asked.borrow(), [Address::Email], "{system:?}");
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app) = on_maker(system, Locale::En);
+            let asked = opener_on(&mut app);
+            let name = app.strings.label(id);
+            // No scrolling: an assistive client acts on a node out of view too.
+            let (target, _) = link_of(&ctx, &mut app, &name);
+            let request = egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            };
+            frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+                app.both(ui)
+            });
+            shown_twice(&ctx, |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address], "{system:?} {id}");
+        }
     }
 }
 
 #[test]
 fn a_double_click_on_an_address_row_asks_twice() {
     for system in LINKING {
-        let (ctx, mut app, asked, name) = at_address_row(system, "about-homepage");
-        let (_, rect) = link_of(&ctx, &mut app, &name);
-        // Two clicks well inside egui's double-click time.
-        click(&ctx, rect.center(), |ui| app.both(ui));
-        click(&ctx, rect.center(), |ui| app.both(ui));
-        assert_eq!(*asked.borrow(), [Address::Homepage; 2], "{system:?}");
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app, asked, name) = at_address_row(system, id);
+            let (_, rect) = link_of(&ctx, &mut app, &name);
+            // Two clicks well inside egui's double-click time.
+            click(&ctx, rect.center(), |ui| app.both(ui));
+            click(&ctx, rect.center(), |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address; 2], "{system:?} {id}");
+        }
     }
 }
 
 #[test]
 fn a_secondary_click_on_an_address_row_asks_nothing() {
-    for system in LINKING {
-        let (ctx, mut app, asked, name) = at_address_row(system, "about-email");
+    for (system, (id, _, _)) in LINKING
+        .into_iter()
+        .flat_map(|system| ADDRESS_ROWS.map(|row| (system, row)))
+    {
+        let (ctx, mut app, asked, name) = at_address_row(system, id);
         let (_, rect) = link_of(&ctx, &mut app, &name);
         let at = rect.center();
         let button = |pressed| Event::PointerButton {
@@ -7145,7 +7790,12 @@ fn passes_without_input_ask_nothing() {
         let mut app = app(system);
         let asked = opener_on(&mut app);
         shown_twice(&ctx, |ui| app.both(ui));
-        for screen in [Screen::Settings, Screen::About] {
+        for screen in [
+            Screen::Settings,
+            Screen::Story,
+            Screen::Maker,
+            Screen::Version,
+        ] {
             app.set_screen(&ctx, screen);
             shown_twice(&ctx, |ui| app.both(ui));
         }
@@ -7155,10 +7805,19 @@ fn passes_without_input_ask_nothing() {
 
 #[test]
 fn nothing_is_opened_under_a_dialog() {
+    for (id, _, _) in ADDRESS_ROWS {
+        nothing_is_opened_under_a_dialog_from(id);
+    }
+}
+
+/// A click on, and Enter on, the address row named by the message `id`,
+/// in the pass the refused Quit's dialog opens and while it is open, ask
+/// nothing.
+fn nothing_is_opened_under_a_dialog_from(id: &str) {
     let mut run = reading();
-    run.app.set_screen(&run.ctx, Screen::About);
+    run.app.set_screen(&run.ctx, Screen::Maker);
     let asked = opener_on(&mut run.app);
-    let name = run.app.strings.label("about-homepage");
+    let name = run.app.strings.label(id);
     wheel_until_node_inside(&run.ctx, &mut run.app, Role::Link, &name);
     let (_, rect) = link_of(&run.ctx, &mut run.app, &name);
     let at = rect.center();
@@ -7197,8 +7856,8 @@ fn nothing_is_opened_under_a_dialog() {
     assert_eq!(*asked.borrow(), Vec::<Address>::new(), "Enter");
 }
 
-/// Clicks, on Main, Settings and About on `system`, every node whose name,
-/// value or description is one of the two addresses, and on About each
+/// Clicks, on Main, Settings and 만든이 on `system`, every node whose name,
+/// value or description is one of the three addresses, and on 만든이 each
 /// address link by its role and name; how many clicks were made, the
 /// addresses egui was asked to open, and what the opener was asked for on
 /// each screen.
@@ -7206,8 +7865,8 @@ fn click_every_address(system: System) -> (usize, Vec<String>, Vec<(Screen, Addr
     let mut clicks = 0;
     let mut urls = Vec::new();
     let mut asked = Vec::new();
-    for screen in [Screen::Main, Screen::Settings, Screen::About] {
-        let (ctx, mut app) = on_about(system, Locale::En);
+    for screen in [Screen::Main, Screen::Settings, Screen::Maker] {
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let recorder = opener_on(&mut app);
         app.set_screen(&ctx, screen);
         let tree = pass_of(&ctx, &mut app);
@@ -7217,7 +7876,7 @@ fn click_every_address(system: System) -> (usize, Vec<String>, Vec<(Screen, Addr
             .filter(|node| ADDRESS_ROWS.iter().any(|(_, text, _)| shows(node, text)))
             .map(|node| bounds(node).center())
             .collect();
-        if screen == Screen::About && system != System::Linux {
+        if screen == Screen::Maker && system != System::Linux {
             centres.clear();
             for (id, _, _) in ADDRESS_ROWS {
                 let name = app.strings.label(id);
@@ -7244,46 +7903,61 @@ fn no_screen_emits_an_open_url() {
             Vec::new()
         } else {
             vec![
-                (Screen::About, Address::Homepage),
-                (Screen::About, Address::Email),
+                (Screen::Maker, Address::Github),
+                (Screen::Maker, Address::Homepage),
+                (Screen::Maker, Address::Email),
             ]
         };
         assert_eq!(asked, expected, "{system:?}");
     }
 }
 
+/// A window short enough that 만든이's address rows start below its view:
+/// shorter than the product allows, so the tests drawn at this height are
+/// mechanism tests of the scroll, not of a size a user can have.
+const MAKER_SHORT: f32 = 220.0;
+
+/// A mechanism test in a window shorter than the product allows
+/// ([`MAKER_SHORT`]): the e-mail row starts below the view; Tab reaches
+/// each address row and it is wholly in view after it.
 #[test]
 fn tab_reaches_the_address_rows_and_brings_them_into_view() {
-    let inside =
-        |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT;
+    let inside = |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= MAKER_SHORT;
+    let pass = |ctx: &egui::Context, app: &mut App, events: Vec<Event>| {
+        frame_high(ctx, (MAKER_SHORT, true), events, |ui| app.both(ui))
+    };
     for system in LINKING {
-        // In the pseudo locale the story pushes the rows below the window.
-        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
+        let email = app.strings.label("about-email");
+        let tree = pass(&ctx, &mut app, Vec::new());
+        let before = bounds_of(&tree, Role::Link, &email);
+        assert!(!inside(before), "{system:?}: in view already: {before:?}");
         for (id, _, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
-            if id == "about-homepage" {
-                let (_, rect) = link_of(&ctx, &mut app, &name);
-                assert!(
-                    !inside(rect),
-                    "{system:?}: in view already, this proves nothing"
-                );
+            let mut reached = false;
+            for _ in 0..8 {
+                let tree = pass(&ctx, &mut app, key(Key::Tab));
+                if focus_of(&tree).as_deref() == Some(name.as_str()) {
+                    reached = true;
+                    break;
+                }
             }
-            tab_to(&ctx, &mut app, &name);
-            let (_, rect) = link_of(&ctx, &mut app, &name);
+            assert!(reached, "{system:?}: Tab never reached {name}");
+            let rect = bounds_of(&pass(&ctx, &mut app, Vec::new()), Role::Link, &name);
             assert!(inside(rect), "{system:?} {name}: {rect:?}");
         }
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Maker, "{system:?}");
     }
 }
 
 #[test]
 fn escape_on_a_focused_address_row_drops_the_focus_first() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let name = app.strings.label("about-email");
         tab_to(&ctx, &mut app, &name);
         escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Maker, "{system:?}");
         assert_eq!(ctx.memory(|memory| memory.focused()), None, "{system:?}");
         escape(&ctx, &mut app);
         assert_eq!(app.screen, Screen::Settings, "{system:?}");
@@ -7293,7 +7967,7 @@ fn escape_on_a_focused_address_row_drops_the_focus_first() {
 #[test]
 fn the_address_rows_fit_in_the_pseudo_locale() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
         for (id, _, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
             wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
@@ -7333,7 +8007,7 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
         .into_iter()
         .flat_map(|system| [(system, egui::Theme::Light), (system, egui::Theme::Dark)]);
     for (system, theme) in cases {
-        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
         ctx.set_theme(theme);
         let colour = tokens::palette(theme).fg_neutral.color32();
         // Opaque, as the icon's round ends need.
@@ -7371,20 +8045,28 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
     }
 }
 
-/// About scrolls to its last line, the copyright line, in every
-/// language; in the pseudo-locale the text is taller than the window, so
-/// the scrolling is proved there.
+/// Each information screen fits the window's one width and scrolls to its
+/// last line (the story's last paragraph, the e-mail row, the version) in
+/// every language; in the pseudo locale the story is taller than the
+/// window, so the scrolling is proved there.
 #[test]
-fn about_scrolls_in_the_pseudo_locale() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-        let (ctx, mut app) = on_about(System::Windows, locale);
-        let last = app.strings.label("about-copyright");
+fn each_info_screen_fits_and_scrolls_to_its_last_line() {
+    for (screen, locale) in INFO_SCREENS
+        .into_iter()
+        .flat_map(|screen| [Locale::En, Locale::Ko, Locale::Pseudo].map(|locale| (screen, locale)))
+    {
+        let (ctx, mut app) = on_screen(screen, System::Windows, locale);
+        let last = match screen {
+            Screen::Story => app.strings.label("about-story-3"),
+            Screen::Maker => info_view::EMAIL.to_owned(),
+            _ => env!("CARGO_PKG_VERSION").to_owned(),
+        };
         let inside = |tree: &Tree| {
-            let rect = bounds(showing(tree, &last).expect("no copyright line"));
+            let rect = bounds(showing(tree, &last).expect("no last line"));
             rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
         };
         let mut tree = pass_of(&ctx, &mut app);
-        if locale == Locale::Pseudo {
+        if screen == Screen::Story && locale == Locale::Pseudo {
             assert!(!inside(&tree), "the text fits: this test proves nothing");
         }
         let width = tokens::size::WINDOW_WIDTH;
@@ -7399,18 +8081,17 @@ fn about_scrolls_in_the_pseudo_locale() {
             frame(&ctx, wheel(-120.0), |ui| app.both(ui));
             tree = pass_of(&ctx, &mut app);
         }
-        assert!(inside(&tree), "{locale:?}: the last line cannot be reached");
-        let bottom = |tree: &Tree| bounds(showing(tree, &last).expect("no line")).bottom();
-        let lowest = tree
-            .nodes
-            .iter()
-            .filter(|node| node.role() == Role::Label)
-            .map(|node| bounds(node).bottom())
-            .fold(f32::MIN, f32::max);
         assert!(
-            bottom(&tree) >= lowest - 0.5,
-            "{locale:?}: not the last line"
+            inside(&tree),
+            "{screen:?} {locale:?}: the last line cannot be reached"
         );
+        // Nothing starts below the last line (its row's name beside it may
+        // reach a little lower).
+        let bottom = bounds(showing(&tree, &last).expect("no line")).bottom();
+        let below = tree.nodes.iter().any(|node| {
+            matches!(node.role(), Role::Label | Role::Link) && bounds(node).top() >= bottom - 0.5
+        });
+        assert!(!below, "{screen:?} {locale:?}: not the last line");
     }
 }
 
@@ -7420,8 +8101,8 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let (_, facts) = bare_facts().into_iter().next().expect("a row");
     let view = window_view(&facts);
     let warning = strings.text(view.bare_output_warning().expect("a warning"));
-    let header = strings.label("about-story");
-    let version = env!("CARGO_PKG_VERSION");
+    let header = strings.label("about-readme-1");
+    let lower = strings.label("about-story-1");
     let ctx = themed();
     let mut paint = |ui: &mut Ui| {
         let user = UserSettings::default();
@@ -7430,9 +8111,9 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             ui,
             System::Macos,
             strings,
-            Screen::About,
+            Screen::Story,
             &facts,
-            (&user, None, Covering::On),
+            (&user, None, true, Covering::On),
             None,
         );
     };
@@ -7446,7 +8127,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let after = frame(&ctx, Vec::new(), &mut paint);
     let moved = bounds(showing(&after, &warning).expect("no warning"));
     assert_eq!(moved, strip, "the strip scrolled");
-    let probe = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
+    let probe = |tree: &Tree| bounds(showing(tree, &lower).expect("no paragraph")).top();
     assert!(probe(&after) < probe(&before), "nothing scrolled");
 }
 
@@ -8649,6 +9330,40 @@ fn settings_listed(ctx: &egui::Context, app: &mut App) -> Tree {
 
 const TWO: [(&str, &str); 2] = [("a", "Desk"), ("b", "Room")];
 
+/// The camera select's node in `tree`: the combo box labelled by the
+/// heading 카메라.
+fn camera_combo<'t>(tree: &'t Tree, app: &App) -> Option<&'t egui::accesskit::Node> {
+    let title = app.strings.label("settings-camera");
+    let heading = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::Label && node.value() == Some(title.as_str()))
+        .map(|at| tree.ids[at])?;
+    tree.nodes
+        .iter()
+        .find(|node| node.role() == Role::ComboBox && node.labelled_by().contains(&heading))
+}
+
+/// The camera select's list opened by a click on its field; the centre of
+/// the option `name` in it.
+fn camera_option_at(ctx: &egui::Context, app: &mut App, name: &str) -> Pos2 {
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let field = bounds(camera_combo(&tree, app).expect("no camera select"));
+    click(ctx, field.center(), |ui| app.both(ui));
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::ListBoxOption && node.label() == Some(name))
+        .unwrap_or_else(|| panic!("no option {name}"));
+    bounds(node).center()
+}
+
+/// Whether the camera select's list is open.
+fn camera_list_open(ctx: &egui::Context) -> bool {
+    select::is_open(ctx, settings_view::camera_group())
+}
+
 #[test]
 fn choosing_a_camera_tells_the_keeper_and_saves() {
     let scratch = Scratch::new("camera");
@@ -8658,7 +9373,7 @@ fn choosing_a_camera_tells_the_keeper_and_saves() {
     let (mut app, seen) = cams_app(twins, CameraChoice::Automatic, Some(scratch.file()));
     let ctx = themed();
     settings_listed(&ctx, &mut app);
-    let at = item_at(&ctx, &mut app, "Cam (2)");
+    let at = camera_option_at(&ctx, &mut app, "Cam (2)");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Cam"));
     logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
@@ -8688,7 +9403,7 @@ fn choosing_the_default_removes_the_key() {
     let default = app
         .strings
         .with_camera_name("settings-camera-default-named", "Desk");
-    let at = item_at(&ctx, &mut app, &default);
+    let at = camera_option_at(&ctx, &mut app, &default);
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, CameraChoice::Automatic);
     logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
@@ -9114,7 +9829,7 @@ fn note_shown(run: &mut Reading) -> bool {
 fn the_note_shows_only_while_a_running_loop_stands_on_another_choice() {
     let mut run = reading_on_settings(CameraChoice::Automatic);
     assert!(!note_shown(&mut run), "nothing was changed");
-    let at = item_at(&run.ctx, &mut run.app, "Room");
+    let at = camera_option_at(&run.ctx, &mut run.app, "Room");
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert!(
         run.app
@@ -9137,17 +9852,17 @@ fn the_note_shows_after_a_chosen_camera_is_changed_back_to_the_default_while_a_r
         .app
         .strings
         .with_camera_name("settings-camera-default-named", "Desk");
-    let at = item_at(&run.ctx, &mut run.app, &default);
+    let at = camera_option_at(&run.ctx, &mut run.app, &default);
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert_eq!(run.app.saved.camera, CameraChoice::Automatic);
     assert!(note_shown(&mut run));
 }
 
 /// The chosen camera's row on the main screen: its 카메라 선택 opens
-/// Settings with the camera group focused, by click and by Enter; not
-/// under a dialog.
+/// Settings with the camera select's field focused, in view and its list
+/// closed, by click and by Enter; not under a dialog.
 #[test]
-fn choose_camera_opens_settings_with_the_camera_group_focused() {
+fn choose_camera_opens_settings_with_the_camera_select_focused() {
     let label = |app: &App| app.strings.label("state-action-choose-camera");
     let group = |app: &App| app.strings.label("settings-camera");
     let stored = chosen_camera("z", "Gone");
@@ -9169,8 +9884,19 @@ fn choose_camera_opens_settings_with_the_camera_group_focused() {
     assert!(listed.is_some());
     pass_of(&ctx, &mut app);
     let tree = pass_of(&ctx, &mut app);
-    let focus = tree.focus.as_ref().and_then(|node| node.label());
-    assert_eq!(focus, Some(group(&app).as_str()));
+    let focus = tree.focus.as_ref().expect("nothing has the focus");
+    assert_eq!(focus.role(), Role::ComboBox);
+    // The name is read through the node that labels the field.
+    let by = focus.labelled_by().first().and_then(|id| tree.node(*id));
+    let name = by.and_then(|node| node.label().or(node.value()));
+    assert_eq!(name, Some(group(&app).as_str()));
+    let field = bounds(focus);
+    let shown = Rect::from_min_max(
+        pos2(0.0, tokens::size::TOPBAR),
+        pos2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+    );
+    assert!(shown.contains_rect(field), "not in view: {field:?}");
+    assert!(!camera_list_open(&ctx), "the list opened");
     // Enter on the focused button.
     let (mut app, _) = cams_app(TWO.to_vec(), stored.clone(), None);
     let ctx = themed();
@@ -9184,6 +9910,58 @@ fn choose_camera_opens_settings_with_the_camera_group_focused() {
     tab_to(&ctx, &mut app, &name);
     frame(&ctx, key(Key::Enter), |ui| app.both(ui));
     assert_eq!(app.screen, Screen::Settings);
+}
+
+/// 카메라 선택 asked for the camera select's focus, but the listing shows
+/// no group (one camera, the default stored): the wish ends at that pass,
+/// and a later listing that shows the group does not move the focus.
+#[test]
+fn the_camera_focus_wish_ends_when_a_listing_shows_no_group() {
+    let (mut app, _) = cams_app(vec![("a", "Desk")], CameraChoice::Automatic, None);
+    let ctx = themed();
+    // No start is asked for (no full pass of the main screen): a failed
+    // start would ask a listing of its own, which could land after the
+    // list planted below and replace it. Entering Settings asks the only
+    // one, and the keeper lists on no timer.
+    app.open_camera_group(&ctx);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed == 1, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(camera_combo(&tree, &app).is_none(), "the group is shown");
+    assert!(!app.focus_camera_group, "the wish is still pending");
+    // A later listing shows the group: planted, as the window reads it,
+    // since this source lists one camera only.
+    let two = crate::keeper::camera_list(crate::keeper::Listing {
+        entries: TWO
+            .iter()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: None,
+    });
+    app.cameras.list = Some(Arc::new(two));
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(
+        app.keeper.view().cameras_listed,
+        1,
+        "another listing landed"
+    );
+    assert!(
+        camera_combo(&tree, &app).is_some(),
+        "the group is not shown"
+    );
+    let focused = ctx.memory(|memory| memory.focused());
+    assert_ne!(
+        focused,
+        Some(settings_view::camera_group()),
+        "the focus moved"
+    );
 }
 
 /// A click at `at` whose release comes in the first pass after `open`
@@ -9233,11 +10011,254 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
 }
 
 #[test]
+fn a_camera_picked_under_either_dialog_is_not_applied() {
+    let refusal = |app: &mut App| {
+        app.refusal = Some(Refusal {
+            text: String::new(),
+            focus_pending: false,
+        });
+    };
+    let confirm = |app: &mut App| {
+        app.confirm = Some(Confirm {
+            focus_pending: false,
+            shown_at: None,
+        });
+    };
+    let dialogs: [fn(&mut App); 2] = [refusal, confirm];
+    for (at_dialog, open) in dialogs.into_iter().enumerate() {
+        let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+        let ctx = themed();
+        settings_listed(&ctx, &mut app);
+        let at = camera_option_at(&ctx, &mut app, "Room");
+        click_as_a_dialog_opens(&ctx, &mut app, at, open);
+        pass_of(&ctx, &mut app);
+        assert_eq!(
+            app.saved.camera,
+            CameraChoice::Automatic,
+            "dialog {at_dialog}"
+        );
+        assert!(
+            !camera_list_open(&ctx),
+            "dialog {at_dialog}: the list is open"
+        );
+    }
+}
+
+/// Escape closes the open camera list and stays on Settings; the select
+/// keeps the focus, so the next Escape drops it (egui's rule) and the one
+/// after goes back.
+#[test]
+fn escape_with_the_camera_list_open_stays_on_settings() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    camera_option_at(&ctx, &mut app, "Room");
+    assert!(camera_list_open(&ctx));
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(!camera_list_open(&ctx));
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(
+        app.screen,
+        Screen::Settings,
+        "the Escape that drops the focus went back"
+    );
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main, "the last Escape did not go back");
+}
+
+/// An app on Settings storing 영상을 끄기, its camera list open; the
+/// centre of the first choice row under the list that is not chosen and
+/// does not ask first, and the stored settings.
+fn camera_list_open_over_a_row(ctx: &egui::Context) -> (App, Pos2, UserSettings) {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    settings_listed(ctx, &mut app);
+    camera_option_at(ctx, &mut app, "Room");
+    let tree = pass_of(ctx, &mut app);
+    let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
+    let row = choice_row_in(&tree, &app, list).expect("no other choice row under the list");
+    (app, row, user)
+}
+
+/// The centre of the first choice row of `tree` inside `area` that is not
+/// chosen and does not ask first.
+fn choice_row_in(tree: &Tree, app: &App, area: Rect) -> Option<Pos2> {
+    let asks = app.strings.label("settings-face-lost-as-is");
+    tree.nodes
+        .iter()
+        .filter(|node| node.role() == Role::RadioButton)
+        .filter(|node| node.toggled() == Some(egui::accesskit::Toggled::False))
+        .filter(|node| node.label() != Some(asks.as_str()))
+        .map(|node| bounds(node).center())
+        .find(|centre| area.contains(*centre))
+}
+
+/// The same with the list opened by an accessibility Click on the field.
+#[test]
+fn escape_with_the_camera_list_opened_by_accessibility_stays_on_settings() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: settings_view::camera_group().accesskit_id(),
+        data: None,
+    };
+    frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+        app.both(ui)
+    });
+    pass_of(&ctx, &mut app);
+    assert!(camera_list_open(&ctx), "the list did not open");
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(!camera_list_open(&ctx));
+}
+
+/// A new listing that lands under the open camera list closes it, and the
+/// click that follows where it stood, on another setting's row, chooses
+/// nothing.
+#[test]
+fn a_new_listing_under_an_open_camera_list_closes_it_and_chooses_nothing() {
+    let ctx = themed();
+    let (mut app, at, user) = camera_list_open_over_a_row(&ctx);
+    // The same cameras the other way round: the rows' places change.
+    let reversed = crate::keeper::camera_list(crate::keeper::Listing {
+        entries: TWO
+            .iter()
+            .rev()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: None,
+    });
+    app.cameras.list = Some(Arc::new(reversed));
+    pass_of(&ctx, &mut app);
+    assert!(!camera_list_open(&ctx), "the list stayed open");
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    assert_eq!(app.saved.user, user, "another setting changed");
+    assert!(app.confirm.is_none(), "a dialog opened");
+}
+
+/// The control: the list closed by Escape, the same click at once is taken.
+#[test]
+fn a_click_where_the_camera_list_stood_after_escape_is_taken_in_the_app() {
+    let ctx = themed();
+    let (mut app, at, user) = camera_list_open_over_a_row(&ctx);
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    assert!(!camera_list_open(&ctx), "Escape left the list open");
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_ne!(app.saved.user, user, "the click was not taken");
+    assert!(app.confirm.is_none(), "a dialog opened");
+}
+
+/// Opening the language's list closes the camera's, which chose nothing.
+#[test]
+fn opening_the_language_list_closes_the_camera_list() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    // 영상을 끄기 stored: the default's row, under the camera list, is
+    // another choice.
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    camera_option_at(&ctx, &mut app, "Room");
+    assert!(camera_list_open(&ctx));
+    let tree = pass_of(&ctx, &mut app);
+    let camera_list = bounds(tree.of_role(Role::ListBox).expect("no camera list"));
+    let language = settings_view::language_select();
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: language.accesskit_id(),
+        data: None,
+    };
+    frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+        app.both(ui)
+    });
+    for _ in 0..4 {
+        if select::is_open(&ctx, language) {
+            break;
+        }
+        pass_of(&ctx, &mut app);
+    }
+    assert!(select::is_open(&ctx, language), "the language list is shut");
+    assert!(!camera_list_open(&ctx), "the camera list is still open");
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    // A close by the other list leaves no guard: with the language list
+    // closed by Escape, a click at once where the camera list stood, on
+    // another row, is taken.
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(
+        !select::is_open(&ctx, language),
+        "Escape left the list open"
+    );
+    // The language list's opening scrolled the page; the wheel, below the
+    // camera list's old place, scrolls it back. Its passes stay well within
+    // a guard's half second (thirty passes of the harness's clock).
+    let below = pos2(
+        tokens::size::WINDOW_WIDTH / 2.0,
+        tokens::WINDOW_HEIGHT - 60.0,
+    );
+    assert!(!camera_list.contains(below), "{camera_list:?}");
+    let wheel = vec![
+        Event::PointerMoved(below),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 4000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    frame(&ctx, wheel, |ui| app.both(ui));
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..12 {
+        if choice_row_in(&tree, &app, camera_list).is_some() {
+            break;
+        }
+        tree = pass_of(&ctx, &mut app);
+    }
+    let before = app.saved.user;
+    let at = choice_row_in(&tree, &app, camera_list).unwrap_or_else(|| {
+        let rows: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::RadioButton)
+            .map(|node| (node.label(), node.toggled(), bounds(node).center()))
+            .collect();
+        panic!("no other row in {camera_list:?}: {rows:?}")
+    });
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_ne!(app.saved.user, before, "the click was not taken");
+}
+
+#[test]
 fn a_camera_picked_under_the_confirm_dialog_is_not_applied() {
     let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
     let ctx = themed();
     settings_listed(&ctx, &mut app);
-    let at = item_at(&ctx, &mut app, "Room");
+    let at = camera_option_at(&ctx, &mut app, "Room");
     click_as_a_dialog_opens(&ctx, &mut app, at, |app| {
         app.confirm = Some(Confirm {
             focus_pending: false,
@@ -9356,7 +10377,7 @@ fn a_click_maps_over_the_items_drawn_in_that_pass_when_a_new_list_lands() {
         default: None,
     });
     app.cameras.list = Some(Arc::new(reversed));
-    let at = item_at(&ctx, &mut app, "Room");
+    let at = camera_option_at(&ctx, &mut app, "Room");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Room"));
 }
@@ -9402,6 +10423,7 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
         include_str!("../pass.rs"),
         include_str!("../main_view.rs"),
         include_str!("../settings_view.rs"),
+        include_str!("../select.rs"),
         include_str!("../../settings.rs"),
         include_str!("../../view_model.rs"),
     ];
@@ -12096,7 +13118,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None, Covering::On),
+            (&UserSettings::default(), None, true, Covering::On),
             None,
         );
     });
@@ -12246,7 +13268,7 @@ fn the_block_keeps_the_windows_bottom_corners() {
     }
 }
 
-// The update check's row on About (ADR-0026).
+// The update check's row on 버전 (ADR-0026).
 
 /// A scripted update check: the state the test sets with the count of
 /// checks ended, in one cell as the handle keeps them, every ask that
@@ -12362,9 +13384,9 @@ impl ScriptedUpdates {
     }
 }
 
-/// An app on About on `system` in `locale` over a scripted check in
+/// An app on 버전 on `system` in `locale` over a scripted check in
 /// `state`, its wake given as `run` gives it, after one drawn pass.
-fn about_updating(
+fn version_updating(
     system: System,
     locale: Locale,
     state: UpdateState,
@@ -12375,7 +13397,7 @@ fn about_updating(
     let script = ScriptedUpdates::new(state);
     app.updates = script.seam();
     (app.updates.set_wake)(Arc::from(waker(&ctx)));
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     (ctx, app, script)
 }
@@ -12490,13 +13512,13 @@ fn accessibility_click(ctx: &egui::Context, app: &mut App, target: NodeId) {
 }
 
 /// Over the default seam (no update check): no text of the row, the
-/// version a plain label, no button below the bar. That the rest of About
-/// is as it was is held by About's other tests, which run over this seam.
+/// version a plain label, no button below the bar: today's version part.
+/// Over a check, the update rows (the tests that follow).
 #[test]
-fn about_over_an_unavailable_seam_is_todays_about() {
+fn the_version_screen_is_todays_version_part() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             let tree = pass_of(&ctx, &mut app);
             for id in UPDATE_IDS {
                 let text = app.strings.label(id);
@@ -12531,10 +13553,10 @@ fn roles_and_texts(tree: &Tree) -> Vec<(Role, Option<String>, Option<String>)> {
 /// a seam that answers `Idle` does. It draws and never presses: in a test
 /// build a press on the product's handle panics before any client exists.
 #[test]
-fn about_over_the_products_keys_shows_the_idle_update_row() {
+fn version_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             app.updates = UpdateSeam::of(UpdateHandle::new(false));
             let product = pass_of(&ctx, &mut app);
             check_button(&product, &app);
@@ -12603,7 +13625,7 @@ fn the_update_strings_are_the_specifications() {
 #[test]
 fn the_idle_row_shows_the_sentence_and_an_enabled_button_and_no_result() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let tree = pass_of(&ctx, &mut app);
         let (_, button) = check_button(&tree, &app);
         assert!(!button.is_disabled(), "{system:?}");
@@ -12624,18 +13646,17 @@ fn label_bounds(tree: &Tree, text: &str) -> Rect {
     bounds(lines[0].1)
 }
 
-/// About's rows align by centre: in the version row that holds 지금 확인,
+/// 버전's rows align by centre: in the version row that holds 지금 확인,
 /// the name 버전 sits on the button's centre as the version does, and the
 /// row keeps its height (the update sentence a row's padding under the
 /// button). Without the update row the version row is a plain row: name
-/// and value share a centre, one plain row's height above the licences
-/// row's name.
+/// and value share a centre.
 #[test]
 fn the_version_rows_label_shares_its_values_centre() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let case = format!("{system:?} {locale:?}");
-            let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
             let name = app.strings.label("about-version");
             let label = label_bounds(&tree, &name);
@@ -12648,22 +13669,25 @@ fn the_version_rows_label_shares_its_values_centre() {
             assert!((label.center().y - centre).abs() < 1.0, "{case}: {label:?}");
             assert!((value.center().y - centre).abs() < 1.0, "{case}: {value:?}");
             let gap = sentence.top() - button.bottom();
-            let rows = about_view::ROW.sum().y;
+            let rows = info_view::ROW.sum().y;
             assert!((gap - rows).abs() < 0.5, "{case}: gap {gap}, not {rows}");
 
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             let tree = pass_of(&ctx, &mut app);
             let label = label_bounds(&tree, &name);
             let value = label_bounds(&tree, env!("CARGO_PKG_VERSION"));
-            let licences = label_bounds(&tree, &app.strings.label("about-licences"));
             let centre = label.center().y;
             assert!((value.center().y - centre).abs() < 1.0, "{case}: {value:?}");
-            let step = licences.center().y - centre;
-            let plain = tokens::size::ROW_MIN;
+            // The plain row is the first under the bar and the block's top
+            // padding, and a plain row's height: its centre half of that.
+            let top = tokens::size::TOPBAR + tokens::space::X4;
+            let expected = top + tokens::size::ROW_MIN / 2.0;
             assert!(
-                (step - plain).abs() < 0.5,
-                "{case}: step {step}, not {plain}"
+                (centre - expected).abs() < 1.0,
+                "{case}: centre {centre}, not {expected}"
             );
+            let below = label.bottom().max(value.bottom());
+            assert!(below <= top + tokens::size::ROW_MIN, "{case}: {below}");
         }
     }
 }
@@ -12672,7 +13696,7 @@ fn the_version_rows_label_shares_its_values_centre() {
 fn the_check_button_is_described_by_what_a_press_reveals() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
             let sentence = shown_sentence(&app);
             let (_, button) = check_button(&tree, &app);
@@ -12684,19 +13708,19 @@ fn the_check_button_is_described_by_what_a_press_reveals() {
 #[test]
 fn a_click_on_check_now_asks_once() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         assert_eq!(script.triggers(), [Trigger::Press], "{system:?}");
         shown_twice(&ctx, |ui| app.both(ui));
         assert_eq!(script.asks(), 1, "{system:?}");
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
 }
 
 #[test]
 fn enter_and_space_ask_once_each() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = check_name(&app);
         tab_to(&ctx, &mut app, &name);
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
@@ -12711,7 +13735,7 @@ fn enter_and_space_ask_once_each() {
 #[test]
 fn a_held_enter_across_a_fast_failure_asks_once() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = check_name(&app);
         tab_to(&ctx, &mut app, &name);
         frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
@@ -12731,7 +13755,7 @@ fn a_held_enter_across_a_fast_failure_asks_once() {
 #[test]
 fn an_accessibility_click_asks_once() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         // No scrolling: an assistive client acts on a node out of view too.
         let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
         accessibility_click(&ctx, &mut app, target);
@@ -12745,7 +13769,7 @@ fn an_accessibility_click_asks_once() {
 #[test]
 fn nothing_is_asked_without_input() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         for pass in 0..200 {
             if pass % 10 == 0 {
                 script.wake();
@@ -12760,7 +13784,7 @@ fn nothing_is_asked_without_input() {
         let at = bounds_of(&pass_of(&ctx, &mut app), Role::Button, &name).center();
         frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
         shown_twice(&ctx, |ui| app.both(ui));
-        for screen in [Screen::Settings, Screen::Main, Screen::About] {
+        for screen in [Screen::Settings, Screen::Main, Screen::Version] {
             app.set_screen(&ctx, screen);
             shown_twice(&ctx, |ui| app.both(ui));
         }
@@ -12773,7 +13797,7 @@ fn nothing_is_asked_under_a_dialog() {
     let mut run = reading();
     let script = ScriptedUpdates::new(UpdateState::Idle);
     run.app.updates = script.seam();
-    run.app.set_screen(&run.ctx, Screen::About);
+    run.app.set_screen(&run.ctx, Screen::Version);
     let name = check_name(&run.app);
     wheel_until_node_inside(&run.ctx, &mut run.app, Role::Button, &name);
     let at = bounds_of(&pass_of(&run.ctx, &mut run.app), Role::Button, &name).center();
@@ -12811,7 +13835,7 @@ fn nothing_is_asked_under_a_dialog() {
 #[test]
 fn the_button_is_disabled_while_checking_and_a_press_asks_nothing() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Checking);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Checking);
         let tree = pass_of(&ctx, &mut app);
         // Its name stays, so a screen reader still finds it.
         let (target, button) = check_button(&tree, &app);
@@ -12831,7 +13855,7 @@ fn the_button_is_disabled_while_checking_and_a_press_asks_nothing() {
 #[test]
 fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothing() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = check_name(&app);
         tab_to(&ctx, &mut app, &name);
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
@@ -12853,7 +13877,7 @@ fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothi
 fn each_result_shows_its_line() {
     for locale in [Locale::En, Locale::Ko] {
         for system in SYSTEMS {
-            let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
             click_check(&ctx, &mut app);
             let mut answers = vec![UpdateState::UpToDate, newer()];
             answers.extend(FAILURE_KINDS.map(UpdateState::Failed));
@@ -12879,15 +13903,15 @@ fn each_result_shows_its_line() {
     }
 }
 
-/// With the update row shown, idle and with a newer release, the licences
-/// row comes after the whole update block: once, as Labels, below the
-/// update sentence and the releases row, its copyright line under its
-/// sentence, and nothing below that line.
+/// With the update row shown, idle and with a newer release, 버전 ends
+/// with the update block: the licence row, its note and the copyright line
+/// are not drawn there (they stand in Settings), and nothing lies below
+/// the update sentence, or with a newer release below the releases row.
 #[test]
-fn the_licences_row_follows_the_update_block() {
+fn the_version_screen_ends_with_the_update_block() {
     for system in SYSTEMS {
         for is_newer in [false, true] {
-            let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+            let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
             if is_newer {
                 click_check(&ctx, &mut app);
                 script.set(newer());
@@ -12895,51 +13919,21 @@ fn the_licences_row_follows_the_update_block() {
             let case = format!("{system:?} newer: {is_newer}");
             let tree = pass_of(&ctx, &mut app);
             for text in licences_texts(&app) {
-                let lines = lines_showing(&tree, &text);
-                assert_eq!(lines.len(), 1, "{case} {text}");
                 let all = tree.nodes.iter().filter(|node| shows(node, &text)).count();
-                assert_eq!(all, 1, "{case} {text}: not only a Label");
+                assert_eq!(all, 0, "{case} {text}");
             }
-            let note = app.strings.label("about-licences-note");
-            let top = bounds(lines_showing(&tree, &note)[0].1).top();
-            let sentence = shown_sentence(&app);
-            let [(_, update)] = lines_showing(&tree, &sentence)[..] else {
-                panic!("{case}: the update sentence is not one Label");
+            let last = if is_newer {
+                bounds(showing(&tree, info_view::RELEASES_SHOWN).expect("no releases"))
+            } else {
+                label_bounds(&tree, &shown_sentence(&app))
             };
-            assert!(
-                top >= bounds(update).bottom(),
-                "{case}: above the update sentence"
-            );
-            if is_newer {
-                let releases = showing(&tree, about_view::RELEASES_SHOWN).expect("no releases");
-                assert!(
-                    top >= bounds(releases).bottom(),
-                    "{case}: above the releases row"
-                );
-            }
-            let copyright = app.strings.label("about-copyright");
-            let note_bottom = bounds(lines_showing(&tree, &note)[0].1).bottom();
-            let copyright_top = bounds(lines_showing(&tree, &copyright)[0].1).top();
-            assert!(
-                copyright_top >= note_bottom - 0.5,
-                "{case}: the copyright line above the licences sentence"
-            );
-            wheel_until_shown_inside(&ctx, &mut app, &copyright);
-            for _ in 0..10 {
-                frame(&ctx, wheel(-120.0), |ui| app.both(ui));
-            }
-            let tree = pass_of(&ctx, &mut app);
-            let bottom = bounds(lines_showing(&tree, &copyright)[0].1).bottom();
-            let lowest = tree
+            // No node of any kind starts below the block's last line.
+            let below: Vec<&Node> = tree
                 .nodes
                 .iter()
-                .filter(|node| node.role() == Role::Label)
-                .map(|node| bounds(node).bottom())
-                .fold(f32::MIN, f32::max);
-            assert!(
-                bottom >= lowest - 0.5,
-                "{case}: a Label below the copyright line"
-            );
+                .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
+                .collect();
+            assert!(below.is_empty(), "{case}: below the block: {below:?}");
         }
     }
 }
@@ -12947,7 +13941,7 @@ fn the_licences_row_follows_the_update_block() {
 #[test]
 fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_on_linux() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = app.strings.label("about-update-releases");
         click_check(&ctx, &mut app);
         script.set(UpdateState::UpToDate);
@@ -12962,12 +13956,12 @@ fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_
         if system == System::Linux {
             assert_eq!(links.count(), 0);
             assert!(node_of(&tree, Role::Link, &name).is_none());
-            let shown = showing(&tree, about_view::RELEASES_SHOWN).expect("no address");
+            let shown = showing(&tree, info_view::RELEASES_SHOWN).expect("no address");
             assert_eq!(shown.role(), Role::Label);
         } else {
-            assert_eq!(links.count(), 3, "{system:?}");
+            assert_eq!(links.count(), 1, "{system:?}");
             let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
-            assert_eq!(link.description(), Some(about_view::RELEASES_SHOWN));
+            assert_eq!(link.description(), Some(info_view::RELEASES_SHOWN));
         }
     }
 }
@@ -12975,7 +13969,7 @@ fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_
 #[test]
 fn the_releases_link_asks_for_the_releases_address_once() {
     for system in LINKING {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.set(newer());
         let asked = opener_on(&mut app);
@@ -12994,7 +13988,7 @@ fn the_releases_link_asks_for_the_releases_address_once() {
 #[test]
 fn a_press_while_a_result_is_shown_goes_to_checking() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.set(newer());
         let newer_text = result_text(&app, &newer()).expect("a line");
@@ -13025,11 +14019,11 @@ fn the_line(tree: &Tree, app: &App, state: &UpdateState) -> (NodeId, Option<Live
 #[test]
 fn a_check_in_flight_on_return_shows_checking_then_its_answer() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         app.go_back(&ctx, false);
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let tree = pass_of(&ctx, &mut app);
         let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
         assert_eq!(live, None, "{system:?}: checking");
@@ -13041,19 +14035,19 @@ fn a_check_in_flight_on_return_shows_checking_then_its_answer() {
     }
 }
 
-/// An answer that came while the user was elsewhere is shown when About is
+/// An answer that came while the user was elsewhere is shown when 버전 is
 /// opened again, and not announced: the visit began with it.
 #[test]
 fn an_answer_that_arrived_while_away_is_shown_on_return() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         app.go_back(&ctx, false);
         pass_of(&ctx, &mut app);
         script.finish(UpdateState::UpToDate);
         script.wake();
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let tree = pass_of(&ctx, &mut app);
         let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
         assert_eq!(live, None, "{system:?}");
@@ -13063,14 +14057,14 @@ fn an_answer_that_arrived_while_away_is_shown_on_return() {
     }
 }
 
-/// Under the refused Quit's dialog About stays drawn: the result stays, and
+/// Under the refused Quit's dialog 버전 stays drawn: the result stays, and
 /// no pass changes its node or its live setting.
 #[test]
 fn a_result_stays_under_a_dialog() {
     let mut run = reading();
     let script = ScriptedUpdates::new(UpdateState::Idle);
     run.app.updates = script.seam();
-    run.app.set_screen(&run.ctx, Screen::About);
+    run.app.set_screen(&run.ctx, Screen::Version);
     click_check(&run.ctx, &mut run.app);
     script.finish(UpdateState::UpToDate);
     let latest = UpdateState::UpToDate;
@@ -13105,7 +14099,7 @@ fn a_result_stays_under_a_dialog() {
 #[test]
 fn a_result_survives_hiding_the_window() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let seen = repaints(&ctx);
         click_check(&ctx, &mut app);
         app.hide(&ctx);
@@ -13122,16 +14116,16 @@ fn a_result_survives_hiding_the_window() {
     }
 }
 
-/// When About opens on a result, the result's node has no live property
+/// When 버전 opens on a result, the result's node has no live property
 /// in the visit's first pass nor in later ones, and keeps its id.
 #[test]
-fn a_result_present_when_about_opens_is_never_live() {
+fn a_result_present_when_version_opens_is_never_live() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         app.set_screen(&ctx, Screen::Settings);
         pass_of(&ctx, &mut app);
         script.finish(newer());
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let (first, live) = the_line(&pass_of(&ctx, &mut app), &app, &newer());
         assert_eq!(live, None, "{system:?}: the first pass");
         for pass in 0..3 {
@@ -13152,9 +14146,9 @@ fn a_node_that_is_not_live_has_no_live_property() {
         let script = ScriptedUpdates::new(UpdateState::Idle);
         script.finish(UpdateState::Failed(FailureKind::Timeout));
         app.updates = script.seam();
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let tree = pass_of(&ctx, &mut app);
-        let title = app.strings.label(about_view::TITLE_ID);
+        let title = app.strings.label(info_view::VERSION_ID);
         let live: Vec<Option<&str>> = tree
             .nodes
             .iter()
@@ -13176,13 +14170,13 @@ fn result_ids(tree: &Tree, app: &App) -> Vec<NodeId> {
         .collect()
 }
 
-/// About opened while a check runs: its "checking" node is the entry's,
+/// 버전 opened while a check runs: its "checking" node is the entry's,
 /// not announced, and the answer adds one polite node; no other result
 /// node appears in any pass.
 #[test]
 fn a_result_that_arrives_while_a_check_is_seen_running_adds_no_second_checking_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Checking);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Checking);
         let (checking, live) = the_line(&pass_of(&ctx, &mut app), &app, &UpdateState::Checking);
         assert_eq!(live, None, "{system:?}");
         let mut seen = Vec::new();
@@ -13204,12 +14198,12 @@ fn a_result_that_arrives_while_a_check_is_seen_running_adds_no_second_checking_n
     }
 }
 
-/// A result that comes while About is open, without a press of this visit,
+/// A result that comes while 버전 is open, without a press of this visit,
 /// is a polite node.
 #[test]
-fn a_result_that_arrives_while_about_is_open_is_a_polite_live_node() {
+fn a_result_that_arrives_while_version_is_open_is_a_polite_live_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         script.finish(UpdateState::UpToDate);
         script.wake();
         let tree = pass_of(&ctx, &mut app);
@@ -13223,7 +14217,7 @@ fn a_result_that_arrives_while_about_is_open_is_a_polite_live_node() {
 #[test]
 fn a_pressed_checks_nodes_are_polite() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         let tree = pass_of(&ctx, &mut app);
         let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
@@ -13240,7 +14234,7 @@ fn a_pressed_checks_nodes_are_polite() {
 #[test]
 fn the_same_result_after_another_check_is_another_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let failed = UpdateState::Failed(FailureKind::Connect);
         script.finish(failed.clone());
         let (first, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
@@ -13259,12 +14253,12 @@ fn the_same_result_after_another_check_is_another_node() {
 #[test]
 fn the_entrys_result_again_after_an_unasked_check_is_polite() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let failed = UpdateState::Failed(FailureKind::Connect);
         app.set_screen(&ctx, Screen::Settings);
         pass_of(&ctx, &mut app);
         script.finish(failed.clone());
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
         assert_eq!(live, None, "{system:?}: the entry's");
         script.set(UpdateState::Checking);
@@ -13276,12 +14270,12 @@ fn the_entrys_result_again_after_an_unasked_check_is_polite() {
     }
 }
 
-/// Leaving About and coming back, and hiding and showing the window, each
+/// Leaving 버전 and coming back, and hiding and showing the window, each
 /// start a new visit, which begins with the result not announced.
 #[test]
 fn a_new_visit_starts_not_live_again() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.finish(UpdateState::UpToDate);
         let latest = UpdateState::UpToDate;
@@ -13289,9 +14283,9 @@ fn a_new_visit_starts_not_live_again() {
         assert_eq!(live, Some(Live::Polite), "{system:?}: in the visit");
         app.set_screen(&ctx, Screen::Settings);
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
-        assert_eq!(live, None, "{system:?}: back on About");
+        assert_eq!(live, None, "{system:?}: back on 버전");
         app.hide(&ctx);
         pass_of(&ctx, &mut app);
         app.show_window(&ctx);
@@ -13304,7 +14298,7 @@ fn a_new_visit_starts_not_live_again() {
 #[test]
 fn the_idle_row_has_no_result_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         for _ in 0..3 {
             script.wake();
             let tree = pass_of(&ctx, &mut app);
@@ -13319,8 +14313,8 @@ fn the_idle_row_has_no_result_node() {
 #[test]
 fn each_look_of_the_result_line_is_its_own_live_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
-        let title = app.strings.label(about_view::TITLE_ID);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        let title = app.strings.label(info_view::VERSION_ID);
         let live = |tree: &Tree| -> Vec<String> {
             let mut live: Vec<String> = tree
                 .nodes
@@ -13390,8 +14384,8 @@ fn result_node(
 #[test]
 fn a_second_identical_result_is_a_new_live_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
-        let title = app.strings.label(about_view::TITLE_ID);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        let title = app.strings.label(info_view::VERSION_ID);
         click_check(&ctx, &mut app);
         let failed = UpdateState::Failed(FailureKind::Timeout);
         let first = result_node(&ctx, &mut app, &script, &failed, &title);
@@ -13416,7 +14410,7 @@ fn a_second_identical_result_is_a_new_live_node() {
 #[test]
 fn a_press_in_the_pass_that_goes_back_is_shown_on_return() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
         let back = centre_of(&ctx, &mut app, "window-back");
         frame(&ctx, vec![Event::PointerMoved(back)], |ui| app.both(ui));
@@ -13447,7 +14441,7 @@ fn a_press_in_the_pass_that_goes_back_is_shown_on_return() {
         assert_eq!(script.asks(), 1, "{system:?}");
         script.finish(UpdateState::UpToDate);
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let tree = pass_of(&ctx, &mut app);
         let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
         assert_eq!(live, None, "{system:?}");
@@ -13459,14 +14453,16 @@ fn a_press_in_the_pass_that_goes_back_is_shown_on_return() {
 #[test]
 fn enter_on_another_control_does_not_ask_for_a_check() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let asked = opener_on(&mut app);
+        // A newer release that no press of this run found: its link stands.
+        script.set(newer());
         let (other, expected) = if system == System::Linux {
             (app.strings.label("window-close"), Vec::new())
         } else {
             (
-                app.strings.label("about-homepage"),
-                vec![Address::Homepage; 2],
+                app.strings.label("about-update-releases"),
+                vec![Address::Releases; 2],
             )
         };
         tab_to(&ctx, &mut app, &other);
@@ -13482,12 +14478,12 @@ fn enter_on_another_control_does_not_ask_for_a_check() {
     }
 }
 
-/// Tab goes through the bar's buttons, the two address links, the check
-/// button and, with a newer version, the releases link, in that order.
+/// Tab goes through the bar's buttons, the check button and, with a newer
+/// version, the releases link, in that order.
 #[test]
-fn tab_reaches_the_bar_the_links_the_button_and_the_releases_link_in_order() {
+fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
     for system in LINKING {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.set(newer());
         ctx.memory_mut(|memory| {
@@ -13509,21 +14505,16 @@ fn tab_reaches_the_bar_the_links_the_button_and_the_releases_link_in_order() {
                 order.push(name);
             }
         }
-        let expected = [
-            "about-homepage",
-            "about-email",
-            "about-update-check",
-            "about-update-releases",
-        ]
-        .map(|id| app.strings.label(id));
+        let expected =
+            ["about-update-check", "about-update-releases"].map(|id| app.strings.label(id));
         assert_eq!(order, expected, "{system:?}");
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
 }
 
 #[test]
-fn tab_on_about_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
-    let (ctx, mut app, _) = about_updating(System::Linux, Locale::En, UpdateState::Idle);
+fn tab_on_version_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
+    let (ctx, mut app, _) = version_updating(System::Linux, Locale::En, UpdateState::Idle);
     let name = check_name(&app);
     let mut reached = false;
     for _ in 0..12 {
@@ -13540,12 +14531,15 @@ fn tab_on_about_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
     assert!(reached, "Tab never reached {name}");
 }
 
-/// In the pseudo locale the row starts below the window; Tab to the
-/// button brings it and its sentence into view together.
+/// Tab to the button leaves it and its sentence in view together, in the
+/// pseudo locale. On 버전 the row stands at the top of every window tall
+/// enough for the bar and the button, so the scroll itself is held by
+/// `info_view`'s `the_check_button_reached_by_tab_is_brought_into_view_with_its_sentence`,
+/// which draws the rows under a filler.
 #[test]
 fn focusing_the_check_button_brings_its_sentence_into_view() {
     for system in SYSTEMS {
-        let (ctx, mut app, _) = about_updating(system, Locale::Pseudo, UpdateState::Idle);
+        let (ctx, mut app, _) = version_updating(system, Locale::Pseudo, UpdateState::Idle);
         let name = check_name(&app);
         let sentence = shown_sentence(&app);
         let rects = |tree: &Tree| {
@@ -13554,11 +14548,6 @@ fn focusing_the_check_button_brings_its_sentence_into_view() {
             };
             (bounds_of(tree, Role::Button, &name), bounds(line))
         };
-        let (button, _) = rects(&pass_of(&ctx, &mut app));
-        assert!(
-            !in_view(button),
-            "{system:?}: in view already, this proves nothing"
-        );
         tab_to(&ctx, &mut app, &name);
         let (button, line) = rects(&pass_of(&ctx, &mut app));
         assert!(in_view(button), "{system:?} {button:?}");
@@ -13566,7 +14555,7 @@ fn focusing_the_check_button_brings_its_sentence_into_view() {
     }
 }
 
-/// The three notes About can be in, as the setting and the verdict give
+/// The three notes 버전 can be in, as the setting and the verdict give
 /// them on macOS: the setting off (today's sentence), on with a pending
 /// verdict (the automatic sentence), on with an off verdict (today's
 /// sentence and the line under it).
@@ -13589,7 +14578,7 @@ fn every_update_state_fits_in_every_language() {
             .into_iter()
             .flat_map(|locale| every_note().map(|note| (locale, note)))
         {
-            let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
             app.saved.user.auto_update = setting;
             script.set_verdict(verdict);
             click_check(&ctx, &mut app);
@@ -13629,7 +14618,7 @@ fn shown_sentence(app: &App) -> String {
     })
 }
 
-/// About's sentence and the line under it: the automatic sentence on macOS
+/// 버전's sentence and the line under it: the automatic sentence on macOS
 /// with the setting on and a verdict passed or pending; today's sentence
 /// otherwise, with the line "does not check by itself" under it on macOS
 /// with the setting on and a verdict off. The button is described by the
@@ -13647,7 +14636,8 @@ fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
             for setting in [AutoUpdate::On, AutoUpdate::Off] {
                 for verdict in &verdicts {
                     let case = format!("{system:?} {locale:?} {setting:?} {verdict:?}");
-                    let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+                    let (ctx, mut app, script) =
+                        version_updating(system, locale, UpdateState::Idle);
                     app.saved.user.auto_update = setting;
                     script.set_verdict(verdict.clone());
                     let tree = pass_of(&ctx, &mut app);
@@ -13686,7 +14676,7 @@ fn painted_text<'t>(tree: &'t Tree, text: &str) -> &'t TextShape {
 #[test]
 fn the_not_automatic_line_is_plain() {
     for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app, script) = about_updating(System::Macos, locale, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(System::Macos, locale, UpdateState::Idle);
         script.set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
         let line = app.strings.label("about-update-not-automatic");
         let sentence = app.strings.label("about-update-sentence");
@@ -13722,11 +14712,11 @@ fn the_not_automatic_line_is_plain() {
     }
 }
 
-/// A check the schedule started while About is open ends in a new polite
+/// A check the schedule started while 버전 is open ends in a new polite
 /// node, as a pressed one does: the window counts the checks ended.
 #[test]
-fn a_scheduled_result_while_about_is_open_is_a_new_polite_node() {
-    let (ctx, mut app, script) = about_updating(System::Macos, Locale::En, UpdateState::Idle);
+fn a_scheduled_result_while_version_is_open_is_a_new_polite_node() {
+    let (ctx, mut app, script) = version_updating(System::Macos, Locale::En, UpdateState::Idle);
     script.set_verdict(passed_verdict());
     app.take_updates(script.seam(), Arc::from(waker(&ctx)));
     let mut clocks = Clocks::new();
@@ -14202,7 +15192,7 @@ fn turning_off_in_settings_stops_the_scheduled_ask() {
     app.strings = Strings::for_system(Locale::Ko, System::Macos);
     app.set_screen(&ctx, Screen::Settings);
     pass_of(&ctx, &mut app);
-    choose_language(&ctx, &mut app, "settings-auto-update-off");
+    choose_row(&ctx, &mut app, "settings-auto-update-off");
     logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
     assert_eq!(script.scheduled_asks(), 0);
     assert_eq!(app.saved.user.auto_update, AutoUpdate::Off);
@@ -14469,15 +15459,15 @@ fn tray_help_while_hidden_shows_the_window_on_help() {
     assert_eq!(starts.load(Ordering::SeqCst), 1, "a loop for Help");
 }
 
-/// The tray's Help from About ends About's visit (what the visit began with
+/// The tray's Help from 버전 ends 버전's visit (what the visit began with
 /// is dropped), and Back from Help goes to the main screen.
 #[test]
-fn tray_help_from_about_then_back_goes_to_main() {
+fn tray_help_from_version_then_back_goes_to_main() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let record = tray_on(&mut app);
     app.updates = ScriptedUpdates::new(UpdateState::Idle).seam();
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     assert!(app.update_at_entry.is_some(), "no visit began");
     record.borrow_mut().queued.push(TrayEvent::Help);
@@ -17814,7 +18804,7 @@ fn settled_on_main(ctx: &egui::Context, app: &mut App) -> u64 {
 }
 
 /// A rig for opening on `start`: pictures for the picker, and an update
-/// check that answers, so About's entry value can be set.
+/// check that answers, so 버전's entry value can be set.
 fn rig_for(start: StartScreen) -> App {
     let mut app = app(System::Macos);
     if start == StartScreen::Picker {
@@ -17831,15 +18821,227 @@ fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
         StartScreen::Settings => press(ctx, app, "window-settings"),
         StartScreen::Help => press(ctx, app, "window-help"),
         StartScreen::Picker => press(ctx, app, LINK_ID),
-        StartScreen::About => {
+        StartScreen::Story | StartScreen::Maker | StartScreen::Version => {
+            let id = match start {
+                StartScreen::Story => settings_view::STORY_ID,
+                StartScreen::Maker => info_view::AUTHOR_ID,
+                _ => info_view::VERSION_ID,
+            };
             press(ctx, app, "window-settings");
             // The link sits below the window's first size: a mouse user
-            // scrolls to it first.
-            let name = app.strings.label("settings-about");
-            wheel_until_inside(ctx, app, &name);
-            press(ctx, app, "settings-about");
+            // scrolls to it first, and clicks once the list is at rest.
+            let name = app.strings.label(id);
+            wheel_until_node_at_rest(ctx, app, Role::Link, &name);
+            press(ctx, app, id);
+        }
+        StartScreen::LanguageRow => {
+            press(ctx, app, "window-settings");
+            language_field_at_rest(ctx, app);
+        }
+        StartScreen::SettingsEnd => {
+            press(ctx, app, "window-settings");
+            let last = app.strings.label(info_view::COPYRIGHT_ID);
+            wheel_until_shown_inside(ctx, app, &last);
+        }
+        StartScreen::LanguageList => {
+            press(ctx, app, "window-settings");
+            open_language_by_click(ctx, app);
+        }
+        StartScreen::CameraRow => press(ctx, app, "window-settings"),
+        StartScreen::CameraList => {
+            press(ctx, app, "window-settings");
+            // The group shows only once a listing holds it.
+            let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+            if let Some(field) = camera_combo(&tree, app).map(bounds) {
+                click(ctx, field.center(), |ui| app.both(ui));
+            }
         }
     }
+}
+
+/// The example's start on the language list: Settings, scrolled so that
+/// the language select's field is in view, its list open by the third
+/// drawn pass, nothing chosen; Escape closes it before it goes back.
+#[test]
+fn opening_on_the_language_list_shows_settings_with_the_list_open() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    assert_eq!(app.screen, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(language_field(&tree)), "in view before any pass");
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(language_open(&ctx), "the list is not open");
+    assert!(in_view(language_field(&tree)), "the field is out of view");
+    assert_eq!(app.saved.user, UserSettings::default());
+    escape(&ctx, &mut app);
+    assert!(!language_open(&ctx));
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// One drawn pass of `app` with no input, its window focused or not.
+fn pass_focused(ctx: &egui::Context, app: &mut App, focused: bool) -> Tree {
+    let size = (tokens::WINDOW_HEIGHT, focused);
+    frame_high(ctx, size, Vec::new(), |ui| app.both(ui))
+}
+
+/// The select acts only in a focused window: a start on the language list
+/// in a window that gets the focus three passes late still opens the list
+/// within a few passes after the focus arrives, and the wish then ends.
+#[test]
+fn the_language_list_start_waits_for_the_windows_focus() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    for _ in 0..3 {
+        pass_focused(&ctx, &mut app, false);
+    }
+    assert!(!language_open(&ctx), "open in an unfocused window");
+    let opened = (0..5).any(|_| {
+        pass_of(&ctx, &mut app);
+        language_open(&ctx)
+    });
+    assert!(opened, "the list did not open after the focus arrived");
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.list_wish, None, "the wish outlived the opening");
+    assert!(language_open(&ctx), "the list closed again");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// In a window that never gets the focus the start's wish ends at its
+/// bound, with the list closed and nothing chosen.
+#[test]
+fn the_language_list_start_ends_at_its_bound_in_a_window_never_focused() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    for _ in 0..=LIST_WISH_PASSES {
+        pass_focused(&ctx, &mut app, false);
+    }
+    assert_eq!(app.list_wish, None, "the wish outlived its bound");
+    assert!(!language_open(&ctx));
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "the dropped wish opened the list");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// The example's start on Settings' end: Settings, scrolled so that its
+/// last line and the information rows show, nothing focused.
+#[test]
+fn opening_on_settings_end_shows_its_last_line_with_nothing_focused() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::SettingsEnd);
+    assert_eq!(app.screen, Screen::Settings);
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
+    let rows = INFO_SCREENS.map(|screen| app.strings.label(info_title(screen)));
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !in_view(bounds(showing(&tree, &last).expect("no line"))),
+        "premise"
+    );
+    let mut tree = tree;
+    for _ in 0..6 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    let line = bounds(showing(&tree, &last).expect("no line"));
+    assert!(in_view(line), "the last line is out of view: {line:?}");
+    for row in &rows {
+        assert!(in_view(bounds_of(&tree, Role::Link, row)), "{row}");
+    }
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None, "the wish outlived the view");
+}
+
+/// The example's start on the language row: Settings, scrolled so that the
+/// language group's heading and field are both in view, with the list
+/// closed and nothing focused, so a picture shows neither a list nor a ring.
+#[test]
+fn opening_on_the_language_row_shows_the_heading_and_the_field_with_the_list_closed() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageRow);
+    assert_eq!(app.screen, Screen::Settings);
+    let mut tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(language_field(&tree)), "in view before any pass");
+    for _ in 0..4 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    assert_eq!(app.screen, Screen::Settings);
+    // The heading is the Label node that names the select; its text is
+    // the node's value.
+    let combo = tree.of_role(Role::ComboBox).expect("no language select");
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    let heading = heading.expect("no heading");
+    assert_eq!(
+        (heading.role(), heading.value()),
+        (Role::Label, Some("Language"))
+    );
+    let heading = bounds(heading);
+    assert!(in_view(heading), "the heading is out of view: {heading:?}");
+    assert!(in_view(language_field(&tree)), "the field is out of view");
+    assert!(!language_open(&ctx), "the list is open");
+    assert!(tree.of_role(Role::ListBox).is_none(), "a list is drawn");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None, "the wish outlived the view");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// Opened on the camera list: once a listing shows the group, the camera
+/// select's list opens within a few passes, its field in view; nothing
+/// is chosen and the wish ends.
+#[test]
+fn opening_on_the_camera_list_shows_settings_with_the_list_open() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.open_on(&ctx, StartScreen::CameraList);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let opened = (0..6).any(|_| {
+        pass_of(&ctx, &mut app);
+        camera_list_open(&ctx)
+    });
+    assert!(opened, "the camera list did not open");
+    let tree = pass_of(&ctx, &mut app);
+    let field = bounds(camera_combo(&tree, &app).expect("no camera select"));
+    assert!(in_view(field), "the field is out of view: {field:?}");
+    assert!(camera_list_open(&ctx), "the list closed again");
+    assert_eq!(app.list_wish, None, "the wish outlived the opening");
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// Opened on the camera row: once a listing shows the group, its heading
+/// and field are in view, the list closed and nothing focused.
+#[test]
+fn opening_on_the_camera_row_shows_the_heading_and_the_field_with_the_list_closed() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.open_on(&ctx, StartScreen::CameraRow);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..3 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    let heading = bounds(heading.expect("no heading"));
+    assert!(in_view(heading), "the heading is out of view: {heading:?}");
+    assert!(in_view(bounds(combo)), "the field is out of view");
+    assert!(!camera_list_open(&ctx), "the list is open");
+    assert!(tree.of_role(Role::ListBox).is_none(), "a list is drawn");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None);
 }
 
 #[test]
@@ -17848,7 +19050,9 @@ fn open_on_shows_the_named_screen() {
         (StartScreen::Settings, Screen::Settings, true, 1),
         (StartScreen::Help, Screen::Help, true, 0),
         (StartScreen::Picker, Screen::Picker, false, 0),
-        (StartScreen::About, Screen::About, true, 1),
+        (StartScreen::Story, Screen::Story, true, 1),
+        (StartScreen::Maker, Screen::Maker, true, 1),
+        (StartScreen::Version, Screen::Version, true, 1),
     ] {
         let (walked_ctx, opened_ctx) = (themed(), themed());
         let mut walked = rig_for(start);
@@ -17858,11 +19062,14 @@ fn open_on_shows_the_named_screen() {
         let opened_base = settled_on_main(&opened_ctx, &mut opened);
         opened.open_on(&opened_ctx, start);
         // Before the opened app's next drawn pass, which ends a demand. The
-        // user's way to About drew Settings, whose pass already ended it;
-        // the opened app's flag is checked against the table instead, and
-        // both are compared again after the pass.
+        // user's way to an information screen drew Settings, whose pass
+        // already ended it; the opened app's flag is checked against the
+        // table instead, and both are compared again after the pass.
         let mut walked_now = arrival(&walked);
-        if start == StartScreen::About {
+        if matches!(
+            start,
+            StartScreen::Story | StartScreen::Maker | StartScreen::Version
+        ) {
             walked_now.left_main = opened.left_main;
         }
         assert_eq!(arrival(&opened), walked_now, "{start:?}");
@@ -17877,12 +19084,12 @@ fn open_on_shows_the_named_screen() {
         assert_eq!(focus.0, focus.1, "{start:?}");
     }
     let ctx = themed();
-    let mut about = rig_for(StartScreen::About);
-    about.open_on(&ctx, StartScreen::About);
-    pass_of(&ctx, &mut about);
+    let mut version = rig_for(StartScreen::Version);
+    version.open_on(&ctx, StartScreen::Version);
+    pass_of(&ctx, &mut version);
     assert!(
-        about.update_at_entry.is_some(),
-        "About's visit did not begin"
+        version.update_at_entry.is_some(),
+        "버전's visit did not begin"
     );
 }
 
@@ -17893,7 +19100,10 @@ fn opening_on_main_changes_nothing() {
     let base = settled_on_main(&ctx, &mut app);
     let held = egui::Id::unique("held");
     ctx.memory_mut(|memory| memory.request_focus(held));
-    let wish = Some(ReturnWish { ring: true });
+    let wish = Some(ReturnWish {
+        ring: true,
+        to: ReturnTo::MainLink,
+    });
     app.return_wish = wish;
     app.open_on(&ctx, StartScreen::Main);
     assert_eq!(ctx.memory(|memory| memory.focused()), Some(held));
@@ -17914,13 +19124,15 @@ fn back_from_a_picker_opened_at_start_returns_to_main() {
 }
 
 #[test]
-fn back_from_about_opened_at_start_returns_to_settings() {
-    let ctx = themed();
-    let mut app = app(System::Macos);
-    app.open_on(&ctx, StartScreen::About);
-    pass_of(&ctx, &mut app);
-    press(&ctx, &mut app, "window-back");
-    assert_eq!(app.screen, Screen::Settings);
+fn back_from_an_info_screen_opened_at_start_returns_to_settings() {
+    for start in [StartScreen::Story, StartScreen::Maker, StartScreen::Version] {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        app.open_on(&ctx, start);
+        pass_of(&ctx, &mut app);
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Settings, "{start:?}");
+    }
 }
 
 #[test]
@@ -18229,7 +19441,10 @@ fn choosing_a_setting_asks_for_another_pass() {
 fn a_screen_change_and_a_hide_clear_the_link_focus_flags() {
     let ctx = themed();
     let mut app = with_pictures(System::Macos);
-    let wish = ReturnWish { ring: false };
+    let wish = ReturnWish {
+        ring: false,
+        to: ReturnTo::MainLink,
+    };
     let link = controls::background_link();
     app.return_wish = Some(wish);
     app.ring_withheld = Some(link);
@@ -18601,27 +19816,236 @@ fn a_picker_closed_by_a_setup_step_focuses_nothing() {
     }
 }
 
-/// Back from About (by the pointer, and by Tab and Enter) is not a return
-/// from the picker: no wish, and nothing focused on Settings.
+// The return from an information screen: the focus on its row, with the
+// ring, only after an open and a Back that were both made without the
+// pointer.
+
+/// How an information screen is opened from Settings' list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Open {
+    /// The row reached by Tab and activated by Enter.
+    Keyboard,
+    /// The row clicked by an assistive client.
+    Assistive,
+    /// The row clicked with the pointer, the list at rest.
+    Pointer,
+}
+
+/// Tab until the node named `name` has the focus; panics after 24.
+fn tab_until(ctx: &egui::Context, app: &mut App, name: &str) {
+    for _ in 0..24 {
+        let tree = frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if focus_of(&tree).as_deref() == Some(name) {
+            return;
+        }
+    }
+    panic!("Tab never reached {name}");
+}
+
+/// An app on `system` on Settings, after a few passes (the camera listing
+/// asked on entering has landed).
+fn on_settings_settled(system: System) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = app(system);
+    app.set_screen(&ctx, Screen::Settings);
+    for _ in 0..3 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    pass_of(&ctx, &mut app);
+    (ctx, app)
+}
+
+/// Opens `screen` from Settings' list `how`, then draws one pass of it.
+fn open_info(ctx: &egui::Context, app: &mut App, screen: Screen, how: Open) {
+    let id = info_title(screen);
+    let name = app.strings.label(id);
+    match how {
+        Open::Keyboard => {
+            tab_until(ctx, app, &name);
+            frame(ctx, key(Key::Enter), |ui| app.both(ui));
+        }
+        Open::Assistive => {
+            let tree = pass_of(ctx, app);
+            let (target, _) = node_of(&tree, Role::Link, &name).expect("no row");
+            accessibility_clicks(ctx, app, &[target]);
+        }
+        Open::Pointer => {
+            wheel_until_node_at_rest(ctx, app, Role::Link, &name);
+            press(ctx, app, id);
+        }
+    }
+    assert_eq!(app.screen, screen, "{how:?}");
+    pass_of(ctx, app);
+}
+
+/// Opened without the pointer (Enter, or an assistive client's click) and
+/// left without it (Escape, Enter on Back, an assistive client's click on
+/// Back): Settings' row of that screen has the focus, with its ring, and is
+/// in view.
 #[test]
-fn back_from_about_makes_no_wish() {
-    for system in SYSTEMS {
-        for how in [Return::PointerBack, Return::KeyboardBack] {
-            let case = format!("{system:?} {how:?}");
-            let ctx = themed();
-            let mut app = with_pictures(system);
-            app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
-            app.set_screen(&ctx, Screen::Settings);
-            pass_of(&ctx, &mut app);
-            app.set_screen(&ctx, Screen::About);
-            pass_of(&ctx, &mut app);
-            return_by(&ctx, &mut app, how);
+fn back_from_a_screen_opened_by_keyboard_focuses_its_row_with_the_ring() {
+    let backs = [Return::Escape, Return::KeyboardBack, Return::AssistiveBack];
+    for screen in INFO_SCREENS {
+        for open in [Open::Keyboard, Open::Assistive] {
+            for back in backs {
+                let case = format!("{screen:?} {open:?} {back:?}");
+                let (ctx, mut app) = on_settings_settled(System::Windows);
+                open_info(&ctx, &mut app, screen, open);
+                return_by(&ctx, &mut app, back);
+                assert_eq!(app.screen, Screen::Settings, "{case}");
+                // The pass that grants the focus asks the scroll; the list
+                // lands it in the next.
+                pass_of(&ctx, &mut app);
+                let tree = pass_of(&ctx, &mut app);
+                let row = app.strings.label(info_title(screen));
+                assert_eq!(focus_of(&tree), Some(row.clone()), "{case}");
+                let rect = bounds_of(&tree, Role::Link, &row);
+                assert!(ring_round(&tree, rect), "{case}: no ring");
+                assert!(in_view(rect), "{case}: {rect:?}");
+            }
+        }
+    }
+}
+
+/// Opened by keyboard but left by a click on Back: nothing is focused, and
+/// one Escape then reaches the main screen.
+#[test]
+fn back_by_pointer_after_a_keyboard_open_focuses_nothing() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), None, "{screen:?}");
+        assert!(app.return_wish.is_none(), "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{screen:?}");
+    }
+}
+
+/// Opened by a click: whatever way Back comes, nothing is focused on
+/// Settings, and one Escape then reaches the main screen.
+#[test]
+fn back_from_a_screen_opened_by_pointer_focuses_nothing() {
+    for screen in INFO_SCREENS {
+        for back in RETURNS {
+            let case = format!("{screen:?} {back:?}");
+            let (ctx, mut app) = on_settings_settled(System::Windows);
+            open_info(&ctx, &mut app, screen, Open::Pointer);
+            return_by(&ctx, &mut app, back);
             assert_eq!(app.screen, Screen::Settings, "{case}");
-            assert!(app.return_wish.is_none(), "{case}");
             let tree = pass_of(&ctx, &mut app);
             assert_eq!(focus_of(&tree), None, "{case}");
-            assert!(app.return_wish.is_none(), "{case}");
+            escape(&ctx, &mut app);
+            assert_eq!(app.screen, Screen::Main, "{case}");
         }
+    }
+}
+
+/// After a keyboard return the row has the focus: the next Escape drops
+/// it, the one after goes back to the main screen.
+#[test]
+fn after_a_keyboard_return_escape_drops_the_focus_then_goes_back() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        pass_of(&ctx, &mut app);
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_some(),
+            "{screen:?}"
+        );
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None, "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{screen:?}");
+    }
+}
+
+/// A screen opened by keyboard and then left by the tray's Help, or kept
+/// while the window is hidden and shown again, leaves no return: back on
+/// Settings nothing is focused.
+#[test]
+fn the_trays_help_or_hiding_the_window_leaves_no_return() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        let record = tray_on(&mut app);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        record.borrow_mut().queued.push(TrayEvent::Help);
+        pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Help, "{screen:?}");
+        assert!(!app.info_opened_by_keyboard, "{screen:?}: help");
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        app.hide(&ctx);
+        assert!(!app.info_opened_by_keyboard, "{screen:?}: hidden");
+        app.show_window(&ctx);
+        pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, screen, "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), None, "{screen:?}");
+    }
+}
+
+/// Settings' scroll is kept across a visit to an information screen: a row
+/// already in view stays where it was after a return, by pointer and by
+/// keyboard; the keyboard's return moves the list only to reveal a row
+/// that is not. (A camera listing that lands after the return could move
+/// the rows once more; the passes before the open let it land first.)
+#[test]
+fn back_keeps_settings_scroll_and_moves_it_only_to_reveal_the_row() {
+    for screen in INFO_SCREENS {
+        let row = |app: &App| app.strings.label(info_title(screen));
+        // By pointer: the list scrolled to rest with the row in view.
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Pointer);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        pass_of(&ctx, &mut app);
+        let name = row(&app);
+        let before = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        assert!(in_view(before), "{screen:?}: {before:?}");
+        open_info(&ctx, &mut app, screen, Open::Pointer);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        pass_of(&ctx, &mut app);
+        let after = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        assert_eq!(after, before, "{screen:?}: pointer");
+        // By keyboard: Tab brought the row into view; the return leaves it.
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        return_by(&ctx, &mut app, Return::Escape);
+        let kept = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        return_by(&ctx, &mut app, Return::Escape);
+        let again = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        assert_eq!(again, kept, "{screen:?}: keyboard");
+        assert!(in_view(again), "{screen:?}: {again:?}");
+    }
+}
+
+/// Enter held on Back: the first press goes back and the row takes the
+/// focus; the key's repeats do not open the screen again.
+#[test]
+fn a_held_enter_on_back_does_not_reopen_the_screen() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        let back = app.strings.label("window-back");
+        tab_until(&ctx, &mut app, &back);
+        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        for _ in 0..4 {
+            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+            assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        }
+        let tree = pass_of(&ctx, &mut app);
+        let row = app.strings.label(info_title(screen));
+        assert_eq!(focus_of(&tree), Some(row), "{screen:?}");
     }
 }
 
@@ -18718,5 +20142,954 @@ fn settings_makes_no_thumbnail() {
             .filter(|index| app.thumbs.texture(*index).is_some())
             .collect();
         assert_eq!(made, Vec::<usize>::new(), "{face_lost:?}");
+    }
+}
+
+// The pointer guard after an information screen is opened by the pointer:
+// every pass below carries an explicit input time.
+
+/// The input time one clocked pass adds: 0.6 s is 12 passes, so a guard
+/// that counted passes instead of time would not end in time.
+const STEP: f64 = 0.05;
+
+/// One drawn pass of `app`, `height` tall at the window's width, at input
+/// time `time` (seconds) with `events`; its tree, as `test_support::frame`
+/// makes it.
+fn timed_pass(
+    ctx: &egui::Context,
+    app: &mut App,
+    (time, height): (f64, f32),
+    events: Vec<Event>,
+) -> Tree {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(tokens::size::WINDOW_WIDTH, height),
+        )),
+        events,
+        time: Some(time),
+        focused: true,
+        ..RawInput::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| app.both(ui));
+    // No renderer takes the uploads here; egui asserts in debug builds that
+    // an unhandled texture update is cleared, not dropped.
+    output.textures_delta.clear();
+    let update = output.platform_output.accesskit_update.take();
+    let (pairs, focus): (Vec<(NodeId, Node)>, _) = update.map_or((Vec::new(), None), |update| {
+        (update.nodes, Some(update.focus))
+    });
+    let focus = pairs
+        .iter()
+        .find(|(id, _)| Some(*id) == focus)
+        .map(|(_, node)| node.clone());
+    let (ids, nodes) = pairs.into_iter().unzip();
+    Tree {
+        nodes,
+        ids,
+        uploads: Vec::new(),
+        focus,
+        shapes: output.shapes,
+        commands: output.platform_output.commands,
+    }
+}
+
+/// A window drawn at explicit input times, [`STEP`] apart unless a pass
+/// names its own.
+struct Clocked {
+    ctx: egui::Context,
+    time: f64,
+    height: f32,
+}
+
+impl Clocked {
+    fn new(height: f32) -> Clocked {
+        Clocked {
+            ctx: themed(),
+            time: 10.0,
+            height,
+        }
+    }
+
+    /// One pass [`STEP`] after the last.
+    fn pass(&mut self, app: &mut App, events: Vec<Event>) -> Tree {
+        self.time += STEP;
+        timed_pass(&self.ctx, app, (self.time, self.height), events)
+    }
+
+    /// One pass at `time`.
+    fn at(&mut self, app: &mut App, time: f64, events: Vec<Event>) -> Tree {
+        self.time = time;
+        timed_pass(&self.ctx, app, (self.time, self.height), events)
+    }
+}
+
+/// An app on Windows with a scripted update check, on Settings in
+/// `clock`'s window.
+fn guarded_rig(clock: &mut Clocked) -> (App, ScriptedUpdates) {
+    let mut app = app(System::Windows);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    app.updates = script.seam();
+    app.set_screen(&clock.ctx, Screen::Settings);
+    for _ in 0..3 {
+        clock.pass(&mut app, Vec::new());
+    }
+    (app, script)
+}
+
+/// The centre of 지금 확인 on 버전 in `clock`'s window.
+fn check_centre(clock: &mut Clocked, app: &mut App) -> Pos2 {
+    app.set_screen(&clock.ctx, Screen::Version);
+    clock.pass(app, Vec::new());
+    let tree = clock.pass(app, Vec::new());
+    let (_, button) = check_button(&tree, app);
+    bounds(button).center()
+}
+
+/// Scrolls Settings, in small steps, until 버전's row lies under `at`
+/// within the list's view; panics after 400 passes.
+fn version_row_under(clock: &mut Clocked, app: &mut App, at: Pos2) {
+    let name = app.strings.label(info_view::VERSION_ID);
+    let visible = |y: f32, height: f32| y > tokens::size::TOPBAR && y < height;
+    for _ in 0..400 {
+        let tree = clock.pass(app, Vec::new());
+        let row = bounds_of(&tree, Role::Link, &name);
+        if row.contains(at) && visible(at.y, clock.height) {
+            // Let the list come to rest, then check again.
+            let mut last = row;
+            for _ in 0..30 {
+                let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+                if now == last {
+                    break;
+                }
+                last = now;
+            }
+            if last.contains(at) {
+                return;
+            }
+        }
+        clock.pass(app, wheel_at(at, -6.0));
+    }
+    panic!("the version row never came under {at:?}");
+}
+
+/// The mouse wheel at `at`, `points` up.
+fn wheel_at(at: Pos2, points: f32) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(at),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, points),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+/// Opens 버전 by a click on its row, the list scrolled to rest with the
+/// row in view; the input time of the click's release.
+fn open_version_by_click(clock: &mut Clocked, app: &mut App) -> f64 {
+    let name = app.strings.label(info_view::VERSION_ID);
+    for _ in 0..40 {
+        let tree = clock.pass(app, Vec::new());
+        if in_view(bounds_of(&tree, Role::Link, &name)) {
+            break;
+        }
+        clock.pass(app, wheel(-120.0));
+    }
+    let mut at = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+        if now == at {
+            break;
+        }
+        at = now;
+    }
+    let centre = at.center();
+    clock.pass(app, vec![Event::PointerMoved(centre)]);
+    clock.pass(app, vec![primary(centre, true)]);
+    clock.pass(app, vec![primary(centre, false)]);
+    assert_eq!(app.screen, Screen::Version, "the row did not open 버전");
+    clock.time
+}
+
+/// A mechanism test of the guard on 지금 확인, in a window shorter than the
+/// product allows, chosen because in it Settings can be scrolled so that
+/// 버전's row lies over where 지금 확인 stands, for certain: a double click
+/// on the row there; the first click opens 버전; the second, 350 ms after
+/// the first and two passes after the screen's first draw, falls on 지금
+/// 확인 and presses nothing.
+#[test]
+fn a_double_click_on_an_info_row_opens_its_screen_and_presses_nothing_on_it() {
+    let mut clock = Clocked::new(220.0);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    version_row_under(&mut clock, &mut app, button);
+    clock.pass(&mut app, vec![Event::PointerMoved(button)]);
+    clock.pass(&mut app, vec![primary(button, true)]);
+    let start = clock.time;
+    clock.at(&mut app, start + STEP, vec![primary(button, false)]);
+    assert_eq!(app.screen, Screen::Version, "the first click");
+    clock.at(&mut app, start + 0.15, Vec::new());
+    let tree = clock.at(&mut app, start + 0.25, Vec::new());
+    let (_, node) = check_button(&tree, &app);
+    assert!(bounds(node).contains(button), "premise: not on 지금 확인");
+    clock.at(&mut app, start + 0.35, vec![primary(button, true)]);
+    clock.at(&mut app, start + 0.4, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(script.asks(), 0, "the second click pressed 지금 확인");
+    assert_eq!(app.screen, Screen::Version);
+}
+
+/// Scrolls Settings, in `clock`'s window, until its last line is in view
+/// and the list is at rest; the centre of the row named by the message
+/// `id` then.
+fn settings_at_its_end(clock: &mut Clocked, app: &mut App, id: &str) -> Pos2 {
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
+    let name = app.strings.label(id);
+    for _ in 0..40 {
+        let tree = clock.pass(app, Vec::new());
+        if in_view(bounds(showing(&tree, &last).expect("no last line"))) {
+            break;
+        }
+        clock.pass(app, wheel(-120.0));
+    }
+    let mut at = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+        if now == at {
+            break;
+        }
+        at = now;
+    }
+    assert!(in_view(at), "{name} out of view: {at:?}");
+    at.center()
+}
+
+/// A double click, at the window's real size, on the information row at
+/// `at` (Settings scrolled to its end): the first click opens `screen`, the
+/// second comes 350 ms after the first, two passes after the screen's
+/// first draw.
+fn double_click_at(clock: &mut Clocked, app: &mut App, at: Pos2, screen: Screen) {
+    clock.pass(app, vec![Event::PointerMoved(at)]);
+    clock.pass(app, vec![primary(at, true)]);
+    let start = clock.time;
+    clock.at(app, start + STEP, vec![primary(at, false)]);
+    assert_eq!(app.screen, screen, "the first click");
+    clock.at(app, start + 0.15, Vec::new());
+    clock.at(app, start + 0.25, Vec::new());
+    clock.at(app, start + 0.35, vec![primary(at, true)]);
+    clock.at(app, start + 0.4, vec![primary(at, false)]);
+    clock.pass(app, Vec::new());
+}
+
+/// At the window's normal size with Settings scrolled to its end, the
+/// second click of a double click on 만든이's row lands on an address row
+/// of the screen it opens, and asks for nothing.
+#[test]
+fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, _) = guarded_rig(&mut clock);
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::AUTHOR_ID);
+    app.set_screen(&clock.ctx, Screen::Maker);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let under = ADDRESS_ROWS.iter().find(|(id, _, _)| {
+        let name = app.strings.label(id);
+        node_of(&tree, Role::Link, &name).is_some_and(|(_, node)| bounds(node).contains(at))
+    });
+    assert!(under.is_some(), "premise: no address row lies at {at:?}");
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::AUTHOR_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Maker);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+}
+
+/// The same for 버전's row with a newer version shown, at the window's
+/// normal size with Settings scrolled to its end, in the one case this rig
+/// draws (Windows, English, no warning strip, the note its default
+/// settings give): there the row lies below the whole update block of the screen
+/// it opens (the releases link ends above it), so the second click lands
+/// on no control, and nothing is asked, neither an address nor a check.
+/// What lies there is asserted first; the guard's own work on 지금 확인 is
+/// pinned by the mechanism test in a shorter window.
+#[test]
+fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    script.set(newer());
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    app.set_screen(&clock.ctx, Screen::Version);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let releases = app.strings.label("about-update-releases");
+    let (_, link) = node_of(&tree, Role::Link, &releases).expect("no releases link");
+    let controls: Vec<(Role, Option<&str>)> = tree
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.role(), Role::Link | Role::Button))
+        .filter(|node| bounds(node).contains(at))
+        .map(|node| (node.role(), node.label()))
+        .collect();
+    assert!(controls.is_empty(), "premise: {at:?} on {controls:?}");
+    assert!(
+        bounds(link).bottom() <= at.y,
+        "premise: the link reaches {at:?}"
+    );
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Version);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+    assert_eq!(script.asks(), 0);
+}
+
+/// A press on 지금 확인 inside the interval, released after it, presses
+/// nothing.
+#[test]
+fn a_press_inside_the_interval_released_after_it_presses_nothing() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    for step in 1..8 {
+        clock.at(&mut app, opened + 0.2 + f64::from(step) * STEP, Vec::new());
+    }
+    clock.at(&mut app, opened + 0.6, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(script.asks(), 0);
+}
+
+/// A click on 지금 확인 that begins after the interval is taken.
+#[test]
+fn a_click_after_the_interval_is_taken() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.3, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.6, vec![primary(button, true)]);
+    clock.at(&mut app, opened + 0.65, vec![primary(button, false)]);
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+/// The toolkit's rule, pinned: a press made on 지금 확인 and held while
+/// Escape goes back and Enter opens 버전 again from its row (no guard
+/// then) is no click when it is released there: egui drops its click
+/// candidate once the pressed widget is gone from a pass. No check is
+/// asked.
+#[test]
+fn a_press_held_across_a_screen_change_is_no_click() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings, "Escape");
+    let row = app.strings.label(info_view::VERSION_ID);
+    for _ in 0..24 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(row.as_str()) {
+            break;
+        }
+    }
+    clock.pass(&mut app, key(Key::Enter));
+    assert_eq!(app.screen, Screen::Version, "the keyboard's reopen");
+    assert_eq!(app.guard_until, None, "a keyboard open sets no guard");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(script.asks(), 0);
+}
+
+/// A press guarded on 버전, held through Escape to Settings and to the
+/// main screen and released there, leaves nothing behind: 버전 opened
+/// again from its row by the keyboard takes a later click on 지금 확인,
+/// which asks once.
+#[test]
+fn a_guarded_press_released_on_the_main_screen_drops_no_later_click() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings, "the first Escape");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Main, "the second Escape");
+    clock.pass(&mut app, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    app.set_screen(&clock.ctx, Screen::Settings);
+    clock.pass(&mut app, Vec::new());
+    let row = app.strings.label(info_view::VERSION_ID);
+    let mut reached = false;
+    for _ in 0..24 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(row.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {row}");
+    clock.pass(&mut app, key(Key::Enter));
+    assert_eq!(app.screen, Screen::Version, "the keyboard's open");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, vec![Event::PointerMoved(button)]);
+    clock.pass(&mut app, vec![primary(button, true)]);
+    clock.pass(&mut app, vec![primary(button, false)]);
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+/// The bar's Back is not guarded: a click on it inside the interval goes
+/// back.
+#[test]
+fn back_clicked_within_the_interval_goes_back() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, _) = guarded_rig(&mut clock);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    let tree = clock.pass(&mut app, Vec::new());
+    let back = app.strings.label("window-back");
+    let at = bounds_of(&tree, Role::Button, &back).center();
+    clock.at(&mut app, opened + 0.15, vec![Event::PointerMoved(at)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(at, true)]);
+    clock.at(&mut app, opened + 0.25, vec![primary(at, false)]);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// Keys are not held back: Tab to 지금 확인 and Enter, inside the interval
+/// and in passes that carry no pointer release, ask once.
+#[test]
+fn a_key_on_a_screen_just_opened_by_pointer_is_taken() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    let name = check_name(&app);
+    let mut reached = false;
+    for _ in 0..6 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {name}");
+    clock.pass(&mut app, key(Key::Enter));
+    assert!(clock.time < opened + POINTER_GUARD, "the key came too late");
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+// A text-only screen taller than its view: its area is one Tab stop that
+// scrolls by keys.
+
+/// One drawn pass of `app` in a window `height` tall; its tree.
+fn pass_tall(ctx: &egui::Context, app: &mut App, height: f32, events: Vec<Event>) -> Tree {
+    frame_high(ctx, (height, true), events, |ui| app.both(ui))
+}
+
+/// The scroll-view nodes of `tree`.
+fn regions(tree: &Tree) -> Vec<&Node> {
+    tree.nodes
+        .iter()
+        .filter(|node| node.role() == Role::ScrollView)
+        .collect()
+}
+
+/// Tabs, in a window `height` tall, until the scroll-view node has the
+/// focus; panics after 8.
+fn tab_to_region(ctx: &egui::Context, app: &mut App, height: f32) {
+    for _ in 0..8 {
+        let tree = pass_tall(ctx, app, height, key(Key::Tab));
+        if tree.focus.as_ref().map(Node::role) == Some(Role::ScrollView) {
+            return;
+        }
+    }
+    panic!("Tab never reached the region");
+}
+
+/// Whether the node showing `text` lies wholly between the bar and the
+/// bottom of a window `height` tall.
+fn shown_in(tree: &Tree, text: &str, height: f32) -> bool {
+    let rect = bounds(showing(tree, text).unwrap_or_else(|| panic!("no {text}")));
+    rect.top() >= tokens::size::TOPBAR - 0.5 && rect.bottom() <= height + 0.5
+}
+
+/// 가림을 만든 이유 in the pseudo locale is taller than the window: Tab
+/// reaches its region; End shows its last paragraph, Home its first, and
+/// Page Down and Down from the top reach the last one too.
+#[test]
+fn the_story_screen_reaches_its_last_line_by_keyboard_alone() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    let (first, last) = (
+        app.strings.label("about-readme-1"),
+        app.strings.label("about-story-3"),
+    );
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(!shown_in(&tree, &last, height), "premise: the story fits");
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &last, height), "End");
+    pass_tall(&ctx, &mut app, height, key(Key::Home));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &first, height), "Home");
+    let mut reached = false;
+    for step in 0..60 {
+        let press = if step % 2 == 0 {
+            Key::PageDown
+        } else {
+            Key::ArrowDown
+        };
+        pass_tall(&ctx, &mut app, height, key(press));
+        if shown_in(
+            &pass_tall(&ctx, &mut app, height, Vec::new()),
+            &last,
+            height,
+        ) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Page Down and Down never reached the last line");
+    assert_eq!(app.screen, Screen::Story);
+}
+
+/// A mechanism test in a window shorter than the product allows
+/// ([`MAKER_SHORT`]): on Linux 만든이 is all text; in a window too short for
+/// it, its region is a Tab stop, and End shows its last line.
+#[test]
+fn the_maker_screen_reaches_its_last_line_by_keyboard_alone_on_linux() {
+    let height = MAKER_SHORT;
+    let (ctx, mut app) = on_screen(Screen::Maker, System::Linux, Locale::Pseudo);
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !shown_in(&tree, info_view::EMAIL, height),
+        "premise: it fits"
+    );
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, info_view::EMAIL, height), "End");
+}
+
+/// No region stop where the area holds a Tab stop (만든이 on macOS and
+/// Windows, 버전 with its button) or fits its view (버전 without a key,
+/// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).
+/// The cases with tab stops are drawn in [`MAKER_SHORT`], shorter than the
+/// product allows, where their text would otherwise make a region.
+#[test]
+fn a_screen_with_tab_stops_inside_or_that_fits_has_no_region_stop() {
+    let short = MAKER_SHORT;
+    for system in LINKING {
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
+        let tree = pass_tall(&ctx, &mut app, short, Vec::new());
+        assert!(regions(&tree).is_empty(), "{system:?}: 만든이");
+    }
+    let (ctx, mut app, _) = version_updating(System::Linux, Locale::Pseudo, UpdateState::Idle);
+    let tree = pass_tall(&ctx, &mut app, short, Vec::new());
+    assert!(regions(&tree).is_empty(), "버전 with its button");
+    let (ctx, mut app) = on_screen(Screen::Version, System::Linux, Locale::Pseudo);
+    let tree = pass_tall(&ctx, &mut app, short, Vec::new());
+    assert!(regions(&tree).is_empty(), "버전 without a key");
+    let (ctx, mut app) = on_maker(System::Linux, Locale::En);
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert!(regions(&tree).is_empty(), "만든이 that fits");
+    let (ctx, mut app) = on_screen(Screen::Story, System::Linux, Locale::En);
+    pass_tall(&ctx, &mut app, 4000.0, Vec::new());
+    let tree = pass_tall(&ctx, &mut app, 4000.0, Vec::new());
+    assert!(regions(&tree).is_empty(), "가림을 만든 이유 that fits");
+}
+
+/// The story's region is a scroll view named by the screen's title; with
+/// the region focused, Escape drops the focus first, and the next one goes
+/// back.
+#[test]
+fn the_story_region_is_named_by_the_title_and_escape_drops_its_focus_first() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Macos, Locale::Pseudo);
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let title = app.strings.label(settings_view::STORY_ID);
+    let found = regions(&tree);
+    let [region] = found[..] else {
+        panic!("not one region: {found:?}");
+    };
+    assert_eq!(region.label(), Some(title.as_str()));
+    tab_to_region(&ctx, &mut app, height);
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let focused = tree.focus.as_ref().expect("no focus");
+    assert!(ring_round(&tree, bounds(focused)), "no ring on the region");
+    pass_tall(&ctx, &mut app, height, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Story);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    pass_tall(&ctx, &mut app, height, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// With the story's region focused, no arrow moves the focus off it.
+#[test]
+fn no_arrow_moves_the_focus_off_the_story_region() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    tab_to_region(&ctx, &mut app, height);
+    for arrow in [
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+    ] {
+        pass_tall(&ctx, &mut app, height, key(arrow));
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        let role = tree.focus.as_ref().map(Node::role);
+        assert_eq!(role, Some(Role::ScrollView), "{arrow:?}");
+    }
+}
+
+/// The story in the pseudo locale with its region focused by Tab; the
+/// first paragraph's text, to watch the scroll by.
+fn story_region_focused() -> (egui::Context, App, String) {
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    tab_to_region(&ctx, &mut app, tokens::WINDOW_HEIGHT);
+    let first = app.strings.label("about-readme-1");
+    (ctx, app, first)
+}
+
+/// The first paragraph's top after one pass with `events` and one after.
+fn top_after(ctx: &egui::Context, app: &mut App, first: &str, events: Vec<Event>) -> f32 {
+    let height = tokens::WINDOW_HEIGHT;
+    pass_tall(ctx, app, height, events);
+    let tree = pass_tall(ctx, app, height, Vec::new());
+    bounds(showing(&tree, first).expect("no paragraph")).top()
+}
+
+/// Shift and a key pressed together, then released.
+fn shifted(key: Key) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        })
+        .collect()
+}
+
+/// With the region focused, Space scrolls a page down, Shift+Space a page
+/// back up, and Page Up after Page Down back to the top.
+#[test]
+fn space_shift_space_and_page_up_scroll_the_story_region() {
+    let (ctx, mut app, first) = story_region_focused();
+    let top = top_after(&ctx, &mut app, &first, Vec::new());
+    let down = top_after(&ctx, &mut app, &first, key(Key::Space));
+    assert!(down < top - 1.0, "Space: {top} to {down}");
+    let up = top_after(&ctx, &mut app, &first, shifted(Key::Space));
+    assert!((up - top).abs() < 0.5, "Shift+Space: {top} to {up}");
+    let paged = top_after(&ctx, &mut app, &first, key(Key::PageDown));
+    assert!(paged < top - 1.0, "Page Down: {top} to {paged}");
+    let back = top_after(&ctx, &mut app, &first, key(Key::PageUp));
+    assert!((back - top).abs() < 0.5, "Page Up: {top} to {back}");
+}
+
+/// Space on the focused region activates nothing: the screen stays, the
+/// focus stays on the region, and no address is asked for.
+#[test]
+fn space_on_the_focused_region_activates_nothing() {
+    let (ctx, mut app, first) = story_region_focused();
+    let asked = opener_on(&mut app);
+    top_after(&ctx, &mut app, &first, key(Key::Space));
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert_eq!(app.screen, Screen::Story);
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::ScrollView));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+}
+
+/// The mouse wheel scrolls the story while its region has the focus, and
+/// the focus stays.
+#[test]
+fn the_wheel_scrolls_while_the_region_has_the_focus() {
+    let (ctx, mut app, first) = story_region_focused();
+    let top = top_after(&ctx, &mut app, &first, Vec::new());
+    let over = pos2(
+        tokens::size::WINDOW_WIDTH / 2.0,
+        tokens::WINDOW_HEIGHT / 2.0,
+    );
+    pass_tall(
+        &ctx,
+        &mut app,
+        tokens::WINDOW_HEIGHT,
+        wheel_at(over, -120.0),
+    );
+    let mut moved = top;
+    for _ in 0..10 {
+        moved = top_after(&ctx, &mut app, &first, Vec::new());
+    }
+    assert!(moved < top - 1.0, "the wheel: {top} to {moved}");
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::ScrollView));
+}
+
+/// A click on the story's text takes no focus when the region has none,
+/// and does not drop the region's focus when it has it.
+#[test]
+fn a_click_on_the_storys_text_neither_takes_nor_drops_the_regions_focus() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    let first = app.strings.label("about-readme-1");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let at = bounds(showing(&tree, &first).expect("no paragraph")).center();
+    let click_at = |ctx: &egui::Context, app: &mut App| {
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![primary(at, true)],
+            vec![primary(at, false)],
+        ] {
+            pass_tall(ctx, app, height, events);
+        }
+        pass_tall(ctx, app, height, Vec::new())
+    };
+    let tree = click_at(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "the click took the focus");
+    tab_to_region(&ctx, &mut app, height);
+    let tree = click_at(&ctx, &mut app);
+    let role = tree.focus.as_ref().map(Node::role);
+    assert_eq!(role, Some(Role::ScrollView), "the click dropped the focus");
+}
+
+/// Back by Enter on the bar's Back from a screen opened by keyboard, and
+/// the refused Quit's dialog opening before Settings' first pass: the
+/// return is dropped, so nothing is focused once the dialog is gone.
+#[test]
+fn the_info_rows_return_is_dropped_under_a_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    for _ in 0..3 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    open_info(&run.ctx, &mut run.app, Screen::Version, Open::Keyboard);
+    let back = run.app.strings.label("window-back");
+    tab_until(&run.ctx, &mut run.app, &back);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Settings);
+    assert!(run.app.return_wish.is_some(), "premise: no return asked");
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(
+        run.app.return_wish.is_none(),
+        "the return outlived the dialog"
+    );
+    let row = settings_view::info_row(InfoRow::Version);
+    let focused = run.ctx.memory(|memory| memory.focused());
+    assert_ne!(
+        focused,
+        Some(row),
+        "the row took the focus under the dialog"
+    );
+    run.app.refusal = None;
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert_eq!(focus_of(&tree), None);
+}
+
+// 버전 read to its end by keyboard.
+
+/// A window short enough that 버전's update block does not fit under the
+/// bar: shorter than the product allows (mechanism tests only).
+const VERSION_SHORT: f32 = 260.0;
+
+/// A mechanism test, in a window shorter than the product allows: in the
+/// pseudo locale with a newer release shown, Tab to 지금 확인 keeps it in
+/// view (the block below it as far as the view holds), and Tab to the
+/// releases row brings that into view.
+#[test]
+fn in_a_window_too_short_for_the_block_the_button_stays_in_view_and_tab_reaches_the_releases_row() {
+    let height = VERSION_SHORT;
+    let (ctx, mut app, script) = version_updating(System::Macos, Locale::Pseudo, UpdateState::Idle);
+    script.finish(newer());
+    let releases = app.strings.label("about-update-releases");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !shown_in(&tree, &releases, height),
+        "premise: the block fits"
+    );
+    let name = check_name(&app);
+    let mut reached = false;
+    for _ in 0..8 {
+        let tree = pass_tall(&ctx, &mut app, height, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {name}");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &name, height), "the button left the view");
+    // The line under the button too, so a scroll to the button alone fails.
+    let (_, button) = node_of(&tree, Role::Button, &name).expect("no button");
+    let sentence = button.description().expect("no sentence");
+    assert!(
+        painted_in_view(&tree, sentence),
+        "the sentence is out of view"
+    );
+    pass_tall(&ctx, &mut app, height, key(Key::Tab));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert_eq!(focus_of(&tree), Some(releases.clone()));
+    assert!(shown_in(&tree, &releases, height), "the releases row");
+}
+
+/// The last painted text reading `text`: where it lies, and the clip it was
+/// painted under (for a line in a scroll area, the area's visible rect).
+fn painted_at(tree: &Tree, text: &str) -> Option<(Rect, Rect)> {
+    fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|shape| find(shape, text)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                Some(shape.galley.rect.translate(shape.pos.to_vec2()))
+            }
+            _ => None,
+        }
+    }
+    tree.shapes
+        .iter()
+        .rev()
+        .find_map(|clipped| find(&clipped.shape, text).map(|rect| (rect, clipped.clip_rect)))
+}
+
+/// Whether `text` is painted wholly inside the clip it was painted under.
+fn painted_in_view(tree: &Tree, text: &str) -> bool {
+    painted_at(tree, text).is_some_and(|(rect, clip)| {
+        rect.top() >= clip.top() - 0.5 && rect.bottom() <= clip.bottom() + 0.5
+    })
+}
+
+/// The notes 버전 can show, each with what lies under the button.
+const NOTES: [UpdateNote; 3] = [
+    UpdateNote::Pressed,
+    UpdateNote::Automatic,
+    UpdateNote::NotByItself,
+];
+
+/// 버전 at the window's minimum inner size (`chrome::viewport`'s minimum:
+/// the window's one width by its first height), drawn by `paint_sub` on
+/// `system` in the pseudo locale with the bare-face warning strip shown and
+/// a newer release shown under `note`, after Tab has given 지금 확인 the
+/// focus; the tree of the pass after, the strip's bottom, and the texts
+/// painted on the block's lines (the row's label and the button's name
+/// first).
+fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<String>) {
+    let strings = Strings::for_system(Locale::Pseudo, system);
+    let (_, facts) = bare_facts().into_iter().next().expect("a row");
+    let warning = strings.text(
+        window_view(&facts)
+            .bare_output_warning()
+            .expect("a warning"),
+    );
+    let shown = ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note,
+    };
+    let start = english_start();
+    let user = UserSettings::default();
+    let mut paint = |ui: &mut Ui| {
+        paint_sub(
+            ui,
+            system,
+            (&strings, &start),
+            Screen::Version,
+            &facts,
+            (&user, None, true, Covering::On),
+            Some(&shown),
+        );
+    };
+    let ctx = themed();
+    let name = strings.label("about-update-check");
+    frame(&ctx, Vec::new(), &mut paint);
+    let mut reached = false;
+    for _ in 0..8 {
+        let tree = frame(&ctx, key(Key::Tab), &mut paint);
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "{system:?} {note:?}: Tab never reached {name}");
+    frame(&ctx, Vec::new(), &mut paint);
+    let tree = frame(&ctx, Vec::new(), &mut paint);
+    let strip = bounds(showing(&tree, &warning).expect("no warning")).bottom();
+    let sentence = match note {
+        UpdateNote::Automatic => "about-update-sentence-automatic",
+        UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
+    };
+    let mut lines = vec![
+        strings.label(info_view::VERSION_ID),
+        name,
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label(sentence),
+        strings.update_newer(&newer_version(), "2026-12-31"),
+        strings.label("about-update-releases"),
+        info_view::RELEASES_SHOWN.to_owned(),
+    ];
+    if note == UpdateNote::NotByItself {
+        lines.push(strings.label("about-update-not-automatic"));
+    }
+    (tree, strip, lines)
+}
+
+/// At the window's minimum size, in the pseudo locale, with the warning
+/// strip and a newer release shown, under every note: after Tab to 지금
+/// 확인 every line of the update block (the row, the sentence, the line
+/// "does not check by itself" where it is drawn, the result line, the
+/// releases row's name and address) is painted wholly inside the scroll
+/// area's visible rect, under the strip.
+#[test]
+fn at_the_minimum_window_size_the_whole_update_block_is_in_view_with_the_button() {
+    for system in SYSTEMS {
+        for note in NOTES {
+            let (tree, strip, lines) = version_at_the_minimum(system, note);
+            for text in &lines {
+                let (rect, clip) = painted_at(&tree, text)
+                    .unwrap_or_else(|| panic!("{system:?} {note:?}: {text} not painted"));
+                let case =
+                    format!("{system:?} {note:?} {text}: {rect:?} in {clip:?}, strip {strip}");
+                assert!(clip.top() >= strip - 0.5, "{case}");
+                assert!(rect.top() >= clip.top() - 0.5, "{case}");
+                assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+            }
+        }
+    }
+}
+
+/// 버전 is read to its last line by keyboard at its minimum size, the
+/// hardest case (a taller window, at the one width, holds more of the
+/// screen): Tab to 지금 확인 shows the whole block down to the releases
+/// row, the screen's last line.
+#[test]
+fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
+    for system in SYSTEMS {
+        let (tree, _, _) = version_at_the_minimum(system, UpdateNote::NotByItself);
+        let shown = painted_in_view(&tree, info_view::RELEASES_SHOWN);
+        assert!(shown, "{system:?}: the releases row is out of view");
     }
 }

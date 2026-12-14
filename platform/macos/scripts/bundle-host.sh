@@ -5,7 +5,8 @@
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
 # bundled models (YuNet, the face landmarks and the two person segmentation
-# models) with their model cards, the licences, the app icon (assets/icon/,
+# models) with their model cards and each one's NOTICE where the model's
+# directory holds one, the licences, the app icon (assets/icon/,
 # see its SOURCES.md), the camera usage description
 # (i18n/<language>/macos.ftl) and the extension's usage description
 # (i18n/en/macos-extension.ftl), both read by usage-string.sh, come from this
@@ -130,6 +131,8 @@ for ((i = 0; i < ${#bundled_models[@]}; i++)); do
     mkdir -p "$contents/Resources/models/$bundled" "$licenses/models/$bundled"
     cp "${model_files[i]}" "$contents/Resources/models/$bundled/"
     cp "$repository/models/$bundled/LICENSE" "$repository/models/$bundled/MODEL_CARD.md" "$licenses/models/$bundled/"
+    # Apache-2.0 section 4(d): a model that brings a NOTICE ships with it.
+    [[ ! -f $repository/models/$bundled/NOTICE ]] || cp "$repository/models/$bundled/NOTICE" "$licenses/models/$bundled/"
 done
 cp "$icon" "$contents/Resources/Garim.icns"
 cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"

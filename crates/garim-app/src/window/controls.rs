@@ -84,7 +84,7 @@ const BADGE_TICK: f32 = 9.0;
 /// `.icon.s16`: the tick in a swatch's centre.
 const SWATCH_TICK: f32 = 16.0;
 /// The box of the link's chevron: the bar's icon box, as the box of
-/// Settings' row to About.
+/// Settings' rows to its information screens.
 const CHEVRON_BOX: f32 = 18.0;
 /// The width of the line between the shape buttons and the swatches.
 const DIVIDER: f32 = 1.0;
@@ -998,7 +998,7 @@ fn tick_colour(swatch: Swatch, palette: &Palette) -> Color32 {
 /// The shape is Garim's own: three points and a stroke of an eighth of the
 /// side (2 px at the swatch's 16). It is drawn here because the reference
 /// CSS uses an icon glyph (`.icon`) whose path is not in the repository.
-fn tick(painter: &Painter, centre: Pos2, side: f32, colour: Color32) {
+pub(crate) fn tick(painter: &Painter, centre: Pos2, side: f32, colour: Color32) {
     let at = |x: f32, y: f32| centre + vec2((x - 0.5) * side, (y - 0.5) * side);
     let points = vec![at(0.2, 0.52), at(0.42, 0.72), at(0.8, 0.3)];
     painter.line(points, Stroke::new(side / 8.0, colour));
