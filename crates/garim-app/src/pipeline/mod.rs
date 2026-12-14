@@ -74,12 +74,12 @@ use std::time::Duration;
 use garim_capture::FrameReceiver;
 use garim_core::{
     CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
-    FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint,
+    FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint,
     Observation, PolicyConfig, Recovery, Stage, StageError,
 };
 use garim_render::{MaskKind, MaskShape, MaskTestPoints, RenderSettings};
 use garim_vcam::VirtualCamera;
-use garim_vision::{Detection, LandmarkCrop, SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_WIDTH};
+use garim_vision::{Detection, LandmarkCrop, SEGMENT_MAX_INPUT_LEN, SegmenterKind};
 
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
@@ -87,7 +87,7 @@ pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
 pub(crate) use segment::segmenter_file_ok;
-pub use segment::{SegmenterSource, segmenter_factory, segmenter_factory_or_none};
+pub use segment::{SegmenterChoice, SegmenterSource, segmenter_factory, segmenter_factory_or_none};
 pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 
@@ -133,10 +133,13 @@ pub trait Landmarks {
 /// to [`Pipeline::start`] at an input it is handed while it holds none, and
 /// never on another thread.
 pub trait Segment {
-    /// One run on `input` (`garim_vision::SEGMENT_INPUT_LEN` values, as
-    /// `garim_vision::segmenter_input` writes them): writes the
-    /// `garim_vision::SEGMENT_LEN` probabilities that each model pixel is
-    /// the person into `probabilities`.
+    /// One run on `input`: writes the probabilities that each model pixel
+    /// is the person into `probabilities`. Both are boxes of the largest
+    /// kind's length (`garim_vision::SEGMENT_MAX_INPUT_LEN` and
+    /// `garim_vision::SEGMENT_MAX_LEN`); a segmenter reads and writes its
+    /// own kind's leading part ([`Segment::kind`]; `input` as
+    /// `garim_vision::segmenter_input_for` writes it for that kind) and
+    /// nothing past it.
     ///
     /// # Errors
     ///
@@ -147,6 +150,11 @@ pub trait Segment {
     /// closes the stage until the effect is switched off and on.
     /// `probabilities` is not read after an `Err`.
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError>;
+
+    /// Which model this is, and so the size of its input and its matte.
+    fn kind(&self) -> SegmenterKind {
+        SegmenterKind::Landscape
+    }
 }
 
 pub use garim_vision::Readiness;
@@ -509,9 +517,9 @@ impl Pipeline {
             [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
         // Every buffer of the background effect, made before any thread
         // starts (also while the effect is off), so none is made per frame.
-        let segment_box = vec![0.0f32; SEGMENT_INPUT_LEN].into_boxed_slice();
+        let segment_box = vec![0.0f32; SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
         let matte_buffers = matte::MatteBuffers::new().ok_or(START_FAILED)?;
-        let output_matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).ok_or(START_FAILED)?;
+        let output_mattes = matte::mattes().ok_or(START_FAILED)?;
         let shared =
             Arc::new(Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?);
         let mut pipeline = Pipeline {
@@ -536,7 +544,7 @@ impl Pipeline {
             let _done = OutputDone(&for_output.shared);
             let raised = platform::raise_loop_thread(LoopThread::Output);
             tracing::debug!(?raised, "output thread raised");
-            output::run(&for_output, make_camera, make_cover, tap, output_matte);
+            output::run(&for_output, make_camera, make_cover, tap, output_mattes);
         })?);
         pipeline.inference = Some(spawn("garim-inference", move || {
             let _done = InferenceDone(&context.shared);
@@ -1422,7 +1430,7 @@ mod tests {
                 garim_core::CaptureTime::from_duration(Duration::ZERO),
             )
             .stamp();
-        let mut input = vec![0.5; garim_vision::SEGMENT_INPUT_LEN].into_boxed_slice();
+        let mut input = vec![0.5; garim_vision::SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
         assert!(link.mailbox.section(|desk| desk.post(&mut input, stamp)));
         let mut matte =
             garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
@@ -1441,6 +1449,7 @@ mod tests {
             preview: None,
         };
         pipeline.stop();
-        assert!(!link.store.copy_for(stamp, &mut matte));
+        let mut out = super::matte::mattes().unwrap();
+        assert_eq!(link.store.copy_for(stamp, &mut out), None);
     }
 }

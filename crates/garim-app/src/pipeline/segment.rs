@@ -12,13 +12,52 @@
 //! error's text.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use garim_core::{Recovery, Stage, StageError};
-use garim_vision::{Segmenter, SegmenterLoadError};
+use garim_vision::{Segmenter, SegmenterKind, SegmenterLoadError};
 
 use super::Segment;
 use super::yunet::{loaded_runtime, timed, verified_model};
+
+/// Which model the background effect's stage uses, for one Garim run.
+/// Starts at `Multiclass` when the multiclass model file is installed,
+/// else `Landscape`. It only ever goes from `Multiclass` to `Landscape`.
+/// The inference thread alone writes it; the matte thread's factory reads
+/// it. `Ordering::Relaxed` is enough and is used: every store happens
+/// inside a mailbox section and the factory reads only after the matte
+/// thread's `next` has taken that lock; the value moves one way, so a stale
+/// read across loops costs at most one more attempt.
+#[derive(Debug)]
+pub struct SegmenterChoice(AtomicU8);
+
+const LANDSCAPE: u8 = 0;
+const MULTICLASS: u8 = 1;
+
+impl SegmenterChoice {
+    /// A choice that starts at `start`.
+    pub fn new(start: SegmenterKind) -> Self {
+        SegmenterChoice(AtomicU8::new(match start {
+            SegmenterKind::Landscape => LANDSCAPE,
+            SegmenterKind::Multiclass => MULTICLASS,
+        }))
+    }
+
+    /// The model the stage uses now.
+    pub fn kind(&self) -> SegmenterKind {
+        if self.0.load(Ordering::Relaxed) == MULTICLASS {
+            SegmenterKind::Multiclass
+        } else {
+            SegmenterKind::Landscape
+        }
+    }
+
+    /// The landscape model for the rest of the run.
+    pub(super) fn fall_back(&self) {
+        self.0.store(LANDSCAPE, Ordering::Relaxed);
+    }
+}
 
 /// Where [`segmenter_factory`] loads the runtime and the model from, and
 /// the digest the model must have.
@@ -113,10 +152,17 @@ pub fn segmenter_factory_or_none(
 }
 
 impl Segment for Segmenter {
+    /// Runs on the landscape kind's leading part of each box (the boxes
+    /// are of the largest kind's length; `Segmenter::run` wants exact
+    /// lengths). A box shorter than that is handed whole, and `run` refuses
+    /// it as `Retry`.
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
+        let kind = SegmenterKind::Landscape;
+        let input = input.get(..kind.input_len()).unwrap_or(input);
+        let length = probabilities.len().min(kind.len());
         // The inherent method, named by path so no reader takes it for
         // recursion into this trait method.
-        Segmenter::run(self, input, probabilities)
+        Segmenter::run(self, input, &mut probabilities[..length])
     }
 }
 
@@ -138,7 +184,36 @@ fn segmenter_failed(error: &SegmenterLoadError) -> (&'static str, StageError) {
 
 #[cfg(test)]
 mod tests {
+    use garim_vision::SegmenterKind;
+
     use super::*;
+
+    /// Whatever it starts at, a fall-back makes it landscape, and nothing
+    /// after that makes it multiclass again (it has no setter for that).
+    #[test]
+    fn the_choice_never_returns_to_multiclass() {
+        for start in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            let choice = SegmenterChoice::new(start);
+            assert_eq!(choice.kind(), start);
+            choice.fall_back();
+            assert_eq!(choice.kind(), SegmenterKind::Landscape, "{start:?}");
+            choice.fall_back();
+            assert_eq!(choice.kind(), SegmenterKind::Landscape, "{start:?}");
+        }
+    }
+
+    /// The trait's kind is landscape unless a segmenter says otherwise; the
+    /// product's landscape segmenter does not.
+    #[test]
+    fn a_segmenter_is_landscape_unless_it_says_otherwise() {
+        struct Plain;
+        impl Segment for Plain {
+            fn segment(&mut self, _: &[f32], _: &mut [f32]) -> Result<(), StageError> {
+                Ok(())
+            }
+        }
+        assert_eq!(Plain.kind(), SegmenterKind::Landscape);
+    }
 
     /// `Session` holds an `ort` error, which this crate cannot build (it
     /// does not depend on `ort`); its arm is a string constant in the same

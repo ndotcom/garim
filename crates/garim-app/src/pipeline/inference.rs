@@ -206,7 +206,8 @@ struct Stages<D, F, L, G, M> {
 /// [`HOLD_BOUND`] of capture time counts as one failure. No fault of the
 /// model is an error of the frame: the frame is drawn as having no matte.
 struct SegmentStage {
-    /// `SEGMENT_INPUT_LEN` values: the input being filled; all zero at a
+    /// `SEGMENT_MAX_INPUT_LEN` values: the input being filled, in its
+    /// kind's leading part; all zero at a
     /// close, at the start of a wait, at the switch-off edge, on a new
     /// capture generation, after a panic on this thread and when the frame
     /// gives no input. Between frames it may hold an older input that a
@@ -256,7 +257,7 @@ enum Closed {
 
 impl SegmentStage {
     /// An open stage with the effect off, around `own`
-    /// (`SEGMENT_INPUT_LEN` zeros).
+    /// (`SEGMENT_MAX_INPUT_LEN` zeros).
     fn new(own: Box<[f32]>) -> SegmentStage {
         SegmentStage {
             own,
@@ -322,7 +323,8 @@ impl SegmentStage {
         self.last_seen = Some(now);
         let was_waiting = self.waiting(now, timeout);
         let fill = self.closed == Closed::Open && !was_waiting;
-        let filled = fill && garim_vision::segmenter_input(view, &mut self.own);
+        let kind = garim_vision::SegmenterKind::Landscape;
+        let filled = fill && garim_vision::segmenter_input_for(kind, view, &mut self.own);
         if fill && !filled {
             self.own.fill(0.0);
         }
@@ -1429,7 +1431,7 @@ mod tests {
 
     /// The background stage's input box, as `Pipeline::start` makes it.
     fn segment_box() -> Box<[f32]> {
-        vec![0.0; garim_vision::SEGMENT_INPUT_LEN].into_boxed_slice()
+        vec![0.0; garim_vision::SEGMENT_MAX_INPUT_LEN].into_boxed_slice()
     }
     use crate::pipeline::handoff::Slot;
     use crate::pipeline::{
@@ -3639,9 +3641,9 @@ mod tests {
             let new = p.stamp(2, 1, 100);
             p.stage.generation_seen(&p.link, new, WAIT);
             assert!(p.link.mailbox.waiting_is_empty_and_zero(), "{close}");
-            let mut out = empty_matte();
+            let mut out = empty_pair();
             assert!(
-                !p.link.store.copy_for(p.stamp(1, 3, 66), &mut out),
+                p.link.store.copy_for(p.stamp(1, 3, 66), &mut out).is_none(),
                 "{close}"
             );
             let expected = if close {
@@ -3655,6 +3657,11 @@ mod tests {
 
     fn empty_matte() -> Matte {
         Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT).unwrap()
+    }
+
+    /// The output's copy: one empty matte of each size.
+    fn empty_pair() -> [Matte; 2] {
+        crate::pipeline::matte::mattes().unwrap()
     }
 
     fn matte_for(stamp: FrameStamp) -> Matte {
@@ -3688,8 +3695,8 @@ mod tests {
         assert_eq!(p.stage.reported, Background::Starting);
         assert!(p.link.mailbox.waiting_is_empty_and_zero());
         assert!(zero(&p.stage.own));
-        let mut out = empty_matte();
-        assert!(!p.link.store.copy_for(p.stamp(1, 2, 500), &mut out));
+        let mut out = empty_pair();
+        assert_eq!(p.link.store.copy_for(p.stamp(1, 2, 500), &mut out), None);
         assert_eq!(p.on_in(2, 2, 1500), Background::Starting, "900 ms after");
         assert_eq!(p.count(), 0);
         assert_eq!(p.next(), Some(Next::Forget));
@@ -3702,12 +3709,16 @@ mod tests {
         assert!(p.stage.was_on);
         let n = p.stamp(1, 1, 0);
         assert!(p.link.store.put(&matte_for(n), p.link.store.count()));
-        let mut out = empty_matte();
-        assert!(p.link.store.copy_for(n, &mut out), "premise: stored");
+        let mut out = empty_pair();
+        assert_eq!(
+            p.link.store.copy_for(n, &mut out),
+            Some(0),
+            "premise: stored"
+        );
         p.off();
-        assert!(!p.link.store.copy_for(n, &mut out));
-        assert_eq!(out.stamp(), None);
-        assert!(out.alpha().iter().all(|&a| a == 0));
+        assert_eq!(p.link.store.copy_for(n, &mut out), None);
+        assert_eq!(out[0].stamp(), None);
+        assert!(out[0].alpha().iter().all(|&a| a == 0));
     }
 
     /// A frame that is both a new capture generation and the switch-off
@@ -3728,8 +3739,8 @@ mod tests {
         p.off();
         assert_eq!(p.next(), Some(Next::DropAll));
         assert_eq!(p.next(), None, "no forget after the drop");
-        let mut out = empty_matte();
-        assert!(!p.link.store.copy_for(old, &mut out));
+        let mut out = empty_pair();
+        assert_eq!(p.link.store.copy_for(old, &mut out), None);
         assert!(zero(&p.stage.own) && zero(&p.matte_own));
         assert!(p.link.mailbox.waiting_is_empty_and_zero());
         assert_eq!(p.stage.reported, Background::Off);
