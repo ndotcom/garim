@@ -538,7 +538,8 @@ options and tensors `Send` (2.0.0-rc.15: `session/mod.rs`,
 tolerates it at run time the source does not say, so a test builds and
 prepares a real session on one thread, runs it on another and compares the
 output with a session built and run on one thread (equal, bit for bit, on
-the development Mac and on the macOS runner).
+the development Mac; the macOS job runs the same test with the switch that
+fails where the session does not build).
 
 **How often.** A session is built at each opening of the effect's stage
 and again after a counted failure of a multiclass run, so the file work of
