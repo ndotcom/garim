@@ -28,12 +28,16 @@ that weakens one needs an ADR and explicit user approval.
   recordings, not shown in general; ten other recordings with larger
   faces do not show it absent. It is not on purpose: a bare face is sent on purpose
   only under "show as is" and under 비활성 (below).
-  Under the 이모지 style (ADR-0015's amendment of 2026-12-11, approved
-  that day) a found face is covered by its emoji with nothing under it,
-  and a part of the face the emoji does not reach, lags behind or leaves
-  transparent stays visible; a face whose emoji cannot be drawn is
-  blurred over its region. A frame so
-  drawn is a covered frame, not the raw frame.
+  Under the 이모지 style (ADR-0015's amendments of 2026-12-11 and
+  2026-12-15, each approved that day) a found face is covered by its
+  emoji, or by the picture the user chose in its place, with nothing
+  under it, and a part of the face the emoji or picture does not reach,
+  lags behind or leaves transparent stays visible; a face whose emoji
+  or picture cannot be drawn, or whose picture is not held, is blurred
+  over its region. The user's own picture is not measured as the six
+  bundled ones were: one whose fully opaque centre is smaller than the
+  least of theirs makes the status line say so while it covers. A frame
+  so drawn is a covered frame, not the raw frame.
 - `NotCovering`: the user has chosen 비활성 (ADR-0004's amendment of
   2026-12-13, approved that day). No face is covered; the camera picture
   is sent with the background effect, if one is chosen. The status line
@@ -50,8 +54,9 @@ that weakens one needs an ADR and explicit user approval.
   Under the health-mask style the enlarged region of a briefly lost
   face is blurred, not filled; or the picture stands.
   Under the 이모지 style the enlarged region of a held or remembered
-  face carries the emoji, which follows its enlargement, with nothing
-  under it.
+  face carries the emoji or the user's picture, which follows its
+  enlargement, with nothing under it, or is blurred when no picture is
+  held.
 - `FaceNotFound`: no face is detected or held after the grace period and
   the person signal does not say nobody is there (`Unknown` today). The
   output follows the user's setting: strong blur of the whole frame
@@ -357,6 +362,13 @@ that weakens one needs an ADR and explicit user approval.
    attributes about them, such as `/dev/video*`, `/sys/class/video4linux`
    and `/sys/module/v4l2loopback` on Linux, which is what capture and the
    virtual camera are; maintainer, 2026-12-02.)
+   Also allowed (maintainer, 2026-12-15: "승인"; ADR-0030): reading the
+   one file the user picks in the system's open panel, when they pick
+   it (macOS and Windows), and writing and reading `own-cover.png` in
+   the configuration directory, written through a sibling file
+   `own-cover.png.<pid>.tmp` that exists only until it is renamed over
+   it (removed on failure, and a left-over one of a killed process
+   removed at the next write or start).
    One file outside the config dir is written by Garim itself, on Linux
    only: the autostart entry
    `<configuration home>/autostart/garim-camera-helper.desktop`, written
