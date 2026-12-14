@@ -126,6 +126,14 @@ $RequiredAssetLicences = @(
     'assets/covers/health-mask/LICENSE-2.0.txt', 'assets/icons/LICENSE'
 )
 
+# The LGPL-2.1 text for the three functions the filter adapts from
+# libdshowcapture (THIRD_PARTY.md), upstream's COPYING byte for byte: where
+# it lies in the repository, where it is installed, and its SHA-256. The
+# two source files name the repository path; a test holds all of it.
+$LgplText = 'platform/windows/LICENSES/LGPL-2.1-or-later.txt'
+$LgplTextInstalled = 'licenses\LGPL-2.1-or-later.txt'
+$LgplTextSha256 = 'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551'
+
 $Utf8NoBom = New-Object Text.UTF8Encoding($false)
 
 # A file's lines, the same whether it was checked out with LF or CRLF.

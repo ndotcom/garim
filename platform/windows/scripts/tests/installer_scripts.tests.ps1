@@ -87,7 +87,7 @@ function New-FakeTree([string]$Name) {
         'assets\fonts\pretendard\OFL.txt', 'assets\fonts\pretendard\Pretendard.otf',
         'assets\covers\emoji\LICENSE', 'assets\covers\emoji\LICENSE-2.0.txt', 'assets\covers\emoji\mask.png',
         'assets\covers\health-mask\LICENSE', 'assets\covers\health-mask\LICENSE-2.0.txt',
-        'assets\icons\LICENSE'
+        'assets\icons\LICENSE', 'platform\windows\LICENSES\LGPL-2.1-or-later.txt'
     )
     foreach ($file in $files) { Write-TestFile (Join-Path $repo $file) $file }
     Write-TestFile (Join-Path $repo 'models\MANIFEST.toml') $FakeManifest
@@ -154,6 +154,7 @@ $expectedStage = @(
     'models\yunet\LICENSE', 'models\yunet\MODEL_CARD.md', 'models\yunet\yunet.onnx',
     'models\face\LICENSE', 'models\face\NOTICE', 'models\face\MODEL_CARD.md', 'models\face\face.onnx',
     'licenses\LICENSE', 'licenses\THIRD_PARTY.md', 'licenses\THIRD_PARTY_LICENSES.html',
+    'licenses\LGPL-2.1-or-later.txt',
     'licenses\assets\fonts\pretendard\OFL.txt',
     'licenses\assets\covers\emoji\LICENSE', 'licenses\assets\covers\emoji\LICENSE-2.0.txt',
     'licenses\assets\covers\health-mask\LICENSE', 'licenses\assets\covers\health-mask\LICENSE-2.0.txt',
@@ -221,6 +222,10 @@ Test-Case 'stage_list_fails_on_a_missing_licence' {
     $tree = New-FakeTree 'missing runtime notice'
     Remove-Item -LiteralPath (Join-Path $tree.Ort 'ThirdPartyNotices.txt')
     Assert-Throws { Get-FakeStageList $tree 'x64' } 'ThirdPartyNotices\.txt'
+
+    $tree = New-FakeTree 'missing lgpl text'
+    Remove-Item -LiteralPath (Join-Path $tree.Repo 'platform\windows\LICENSES\LGPL-2.1-or-later.txt')
+    Assert-Throws { Get-FakeStageList $tree 'x64' } 'missing: .*LICENSES[\\/]LGPL-2\.1-or-later\.txt \(for'
 }
 
 Test-Case 'the_required_asset_licences_match_the_release_script' {
@@ -230,6 +235,14 @@ Test-Case 'the_required_asset_licences_match_the_release_script' {
     Assert-Equal (@($RequiredAssetLicences | Sort-Object) -join '|') ($named -join '|') 'required asset licences'
 }
 
+Test-Case 'the_lgpl_text_is_upstreams_file' {
+    $path = Join-Path $repository ($LgplText -replace '/', '\')
+    Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "no file at $path"
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+    Assert-Equal $LgplTextSha256 $hash 'SHA-256 of the LGPL text'
+    Assert-Equal ('licenses\' + [IO.Path]::GetFileName($LgplText)) $LgplTextInstalled 'installed name'
+}
+
 Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory' {
     $tree = New-FakeTree 'copy'
     $list = Get-FakeStageList $tree 'x64'
@@ -237,6 +250,9 @@ Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory
     Copy-Stage $stage $list (Get-SourceNotice 'https://example.invalid/garim' 'v0.1.0' $false)
     Assert-Equal "https://example.invalid/garim v0.1.0`r`n" `
         ([IO.File]::ReadAllText((Join-Path $stage 'licenses\SOURCE.txt'))) 'SOURCE.txt'
+    # The fake tree writes each file's relative path as its content.
+    Assert-Equal 'platform\windows\LICENSES\LGPL-2.1-or-later.txt' `
+        ([IO.File]::ReadAllText((Join-Path $stage 'licenses\LGPL-2.1-or-later.txt'))) 'staged LGPL text'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $stage 'licenses\RUNTIME.txt'))) 'no runtime record'
     $runtimeFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -like 'vcruntime*' -or $_.Name -like 'msvcp*' })
     Assert-Equal 0 $runtimeFiles.Count 'no Microsoft runtime file staged'
@@ -683,6 +699,99 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     }
     Assert-Equal 0 @(Get-StartStepMentions 'frame_source.cpp' @('bool FrameSource::take_start_wish(uint64_t run) {')).Count 'the wish in its own file'
     Assert-Equal 0 @(Get-StartStepMentions 'host_start.cpp' @('StepOutcome start_step(')).Count 'the step in its own file'
+}
+
+# What the lines before the first #include of a source file say about the
+# code it adapts: Paths, every platform/windows/LICENSES/<name> its comment
+# lines name (a name does not end in a full stop, so a sentence's own is not
+# taken); Dated, whether the line "// Adapted for Garim on 2026-11-30." is
+# there with only "// Changed on YYYY-MM-DD: ..." comment lines after it;
+# Installed, the lines that name the installed licenses\ place. A trailing
+# CR (or space) on a line is ignored.
+function Get-AdaptationNotice([string[]]$Lines) {
+    $paths = New-Object Collections.Generic.List[string]
+    $installed = New-Object Collections.Generic.List[string]
+    $dated = $false
+    foreach ($raw in $Lines) {
+        $line = $raw.TrimEnd()
+        if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
+        if ($line.Contains('licenses\') -or $line.Contains('licenses/')) { $installed.Add($line) }
+        if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { continue }
+        foreach ($match in [regex]::Matches($line, 'platform/windows/LICENSES/[A-Za-z0-9._-]*[A-Za-z0-9_-]')) {
+            $paths.Add($match.Value)
+        }
+        if ($line -ceq '// Adapted for Garim on 2026-11-30.') { $dated = $true }
+        elseif ($dated -and $line -cnotmatch '^// Changed on [0-9]{4}-[0-9]{2}-[0-9]{2}: ') { $dated = $false }
+    }
+    return [pscustomobject]@{ Paths = $paths.ToArray(); Dated = $dated; Installed = $installed.ToArray() }
+}
+
+function Assert-AdaptationNotice([string[]]$Lines, [string]$Expected, [string]$What) {
+    $notice = Get-AdaptationNotice $Lines
+    Assert-Equal $Expected (@($notice.Paths) -join '|') "${What}: licence paths in the header"
+    Assert-True $notice.Dated "${What}: no line '// Adapted for Garim on 2026-11-30.' ending the header"
+    Assert-Equal '' (@($notice.Installed) -join ' | ') "${What}: header lines naming the installed place"
+}
+
+Test-Case 'the_adapted_files_name_the_lgpl_text_and_the_date' {
+    $src = Join-Path $repository 'platform\windows\src'
+    foreach ($leaf in 'filter.cpp', 'media_types.cpp') {
+        $lines = Read-SourceLines (Join-Path $src $leaf)
+        Assert-AdaptationNotice $lines $LgplText $leaf
+        Assert-AdaptationNotice @($lines | ForEach-Object { $_ + "`r" }) $LgplText "$leaf with CR"
+    }
+    $planted = Get-AdaptationNotice @('// The text is platform/windows/LICENSES/Other-1.0.txt.', '//',
+        '// Adapted for Garim on 2026-11-30.', '', '#include "a.h"', '// platform/windows/LICENSES/After.txt')
+    Assert-Equal 'platform/windows/LICENSES/Other-1.0.txt' (@($planted.Paths) -join '|') 'planted: another path'
+    Assert-True $planted.Dated 'planted: dated'
+    Assert-True (-not (Get-AdaptationNotice @('// Adapted for Garim.', '#include "a.h"')).Dated) 'planted: no dated line'
+    Assert-True (Get-AdaptationNotice @('// Adapted for Garim on 2026-11-30.', '// Changed on 2027-01-02: why.')).Dated `
+        'planted: a changed line after it'
+    Assert-True (-not (Get-AdaptationNotice @('// Adapted for Garim on 2026-11-30.', '// Something else.')).Dated) `
+        'planted: another line after it'
+    Assert-Equal 2 @((Get-AdaptationNotice @('// as licenses\LGPL.txt', '// or licenses/LGPL.txt', '// LICENSES/')).Installed).Count `
+        'planted: the installed place'
+}
+
+# Each line of $Lines that begins with $Signature, as (Line, Marked): Marked
+# when the contiguous // lines directly above it hold the line that asks a
+# change to the function to add a dated line. A trailing CR is ignored.
+function Get-AdaptedFunctionMarks([string[]]$Lines, [string]$Signature) {
+    $wanted = '// A change to this function adds a dated line under "Adapted for Garim on".'
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if (-not $Lines[$i].StartsWith($Signature, [StringComparison]::Ordinal)) { continue }
+        $marked = $false
+        for ($j = $i - 1; $j -ge 0; $j--) {
+            $line = $Lines[$j].TrimEnd()
+            if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { break }
+            if ($line -ceq $wanted) { $marked = $true }
+        }
+        [pscustomobject]@{ Line = $i + 1; Marked = $marked }
+    }
+}
+
+Test-Case 'each_adapted_function_says_a_change_adds_its_date' {
+    $src = Join-Path $repository 'platform\windows\src'
+    $adapted = @{
+        'STDMETHODIMP Filter::Pin::Get(' = 'filter.cpp'
+        'STDMETHODIMP Filter::Pin::QuerySupported(' = 'filter.cpp'
+        'void fill_stream_caps(' = 'media_types.cpp'
+    }
+    foreach ($signature in $adapted.Keys) {
+        $leaf = $adapted[$signature]
+        $found = @(Get-AdaptedFunctionMarks (Read-SourceLines (Join-Path $src $leaf)) $signature)
+        Assert-Equal 1 $found.Count "definitions of $signature in $leaf"
+        Assert-True $found[0].Marked "${leaf}:$($found[0].Line): no dated-change line above $signature"
+    }
+    $line = '// A change to this function adds a dated line under "Adapted for Garim on".'
+    $planted = @($line, 'void other() {}', '// Adapted from x.', 'void fill_stream_caps(Format f) {',
+        '// Adapted from y.', $line, 'void fill_stream_caps(int) {')
+    foreach ($form in 'LF', 'CR') {
+        $lines = $planted
+        if ($form -eq 'CR') { $lines = @($planted | ForEach-Object { $_ + "`r" }) }
+        $marks = @(Get-AdaptedFunctionMarks $lines 'void fill_stream_caps(')
+        Assert-Equal 'False|True' (@($marks | ForEach-Object { $_.Marked }) -join '|') "planted ($form): marks"
+    }
 }
 
 Test-Case 'the_required_runtime_is_the_linker_of_onnxruntime' {
