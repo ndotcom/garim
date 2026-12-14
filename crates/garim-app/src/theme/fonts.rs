@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn rich_text_carries_the_tokens_line_height() {
         use crate::theme::tokens::T4_MEDIUM;
-        let text = egui::WidgetText::from(rich("마스크 색", &T4_MEDIUM));
+        let text = egui::WidgetText::from(rich("마스크 색상", &T4_MEDIUM));
         let job = text.into_layout_job(
             &egui::Style::default(),
             egui::FontSelection::Default,

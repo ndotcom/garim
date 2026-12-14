@@ -1361,15 +1361,14 @@ fn blocks(optional: Optional) -> Vec<Block> {
     blocks
 }
 
-/// The painted 1-point rects filled with `theme`'s `stroke-neutral-weak`,
-/// top to bottom.
+/// The painted bands between the groups: the rects filled with `theme`'s
+/// `bg-layer-basement`, top to bottom.
 fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
-    let fill = tokens::palette(theme).stroke_neutral_weak.color32();
+    let fill = tokens::palette(theme).bg_layer_basement.color32();
     let mut found = Vec::new();
     each_shape(tree, &mut |shape| {
         if let egui::Shape::Rect(rect) = shape
             && rect.fill == fill
-            && (rect.rect.height() - 1.0).abs() < 0.01
         {
             found.push(rect.rect);
         }
@@ -1429,9 +1428,10 @@ fn block_start(tree: &Tree, strings: &Strings, block: &Block) -> f32 {
     }
 }
 
-/// One line after each group, the last before 가림 정보: each 1 point
-/// high, inset 16 from the list's sides, starting where its group ends;
-/// the next header's text 24 under its bottom edge, or 가림 정보's row 8.
+/// One band after each group, the last before 가림 정보: each 8 high, the
+/// list's full width from edge to edge (가림 정보's row spans it), starting
+/// where its group ends; the next header's text 16 under its bottom edge
+/// (the header's own padding), or 가림 정보's row right under it.
 fn assert_dividers(tree: &Tree, strings: &Strings, optional: Optional, theme: egui::Theme) {
     let context = format!("{optional:?} {theme:?}");
     let lines = dividers(tree, theme);
@@ -1440,18 +1440,18 @@ fn assert_dividers(tree: &Tree, strings: &Strings, optional: Optional, theme: eg
     let about = rect_of(tree, &strings.label(ABOUT_ID));
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     for (index, (line, block)) in lines.iter().zip(&blocks).enumerate() {
-        let context = format!("{context}, line {index}: {line:?}");
-        assert!(near(line.height(), 1.0), "{context}");
-        assert!(near(line.left(), about.left() + space::X4), "{context}");
-        assert!(near(line.right(), about.right() - space::X4), "{context}");
+        let context = format!("{context}, band {index}: {line:?}");
+        assert!(near(line.height(), space::X2), "{context}");
+        assert!(near(line.left(), about.left()), "{context}");
+        assert!(near(line.right(), about.right()), "{context}");
         let end = block_end(tree, strings, block);
         assert!(near(line.top(), end), "{context}: the group ends at {end}");
         let below = match blocks.get(index + 1) {
             Some(next) => {
                 let header = next.header.expect("a header after the first group");
-                header_rect(tree, strings, header).top() - 24.0
+                header_rect(tree, strings, header).top() - space::X4
             }
-            None => about.top() - space::X2,
+            None => about.top(),
         };
         assert!(near(line.bottom(), below), "{context}: next at {below}");
     }
@@ -1500,10 +1500,35 @@ fn the_divider_count_follows_the_shown_groups() {
                         language_note,
                         auto_update,
                     };
-                    let ctx = themed();
-                    let (tree, strings) = whole_settings(&ctx, locale, optional, Vec::new());
-                    assert_dividers(&tree, &strings, optional, egui::Theme::Light);
+                    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                        let ctx = in_theme(theme);
+                        let (tree, strings) = whole_settings(&ctx, locale, optional, Vec::new());
+                        assert_dividers(&tree, &strings, optional, theme);
+                    }
                 }
+            }
+        }
+    }
+}
+
+/// Drawn narrower than the window, each band still spans the list from edge
+/// to edge.
+#[test]
+fn the_band_spans_the_lists_full_width() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for locale in [Locale::En, Locale::Ko] {
+            let mut screen = Screen::new(locale, UserSettings::default());
+            screen.ctx.set_theme(theme);
+            let width = size::WINDOW_WIDTH - 100.0;
+            let tree = screen.pass_within(width);
+            let about = rect_of(&tree, &screen.label(ABOUT_ID));
+            let bands = dividers(&tree, theme);
+            assert!(!bands.is_empty(), "{locale:?} {theme:?}");
+            for band in bands {
+                let context = format!("{locale:?} {theme:?}: {band:?} vs {about:?}");
+                assert!((band.left() - about.left()).abs() < 0.01, "{context}");
+                assert!((band.right() - about.right()).abs() < 0.01, "{context}");
+                assert!((band.width() - width).abs() < 0.01, "{context}");
             }
         }
     }
@@ -1511,11 +1536,14 @@ fn the_divider_count_follows_the_shown_groups() {
 
 #[test]
 fn a_divider_is_no_node_and_takes_no_focus() {
-    for locale in [Locale::En, Locale::Ko] {
-        let ctx = themed();
+    let cases = [egui::Theme::Light, egui::Theme::Dark]
+        .into_iter()
+        .flat_map(|theme| [(theme, Locale::En), (theme, Locale::Ko)]);
+    for (theme, locale) in cases {
+        let ctx = in_theme(theme);
         let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
-        // No named, valued or focusable node stands on a line.
-        let lines = dividers(&tree, egui::Theme::Light);
+        // No named, valued or focusable node stands on a band.
+        let lines = dividers(&tree, theme);
         assert_eq!(lines.len(), blocks(EVERYTHING).len(), "{locale:?}");
         for node in &tree.nodes {
             let named = node.label().is_some() || node.value().is_some();
@@ -1556,10 +1584,13 @@ fn a_divider_is_no_node_and_takes_no_focus() {
 
 #[test]
 fn no_divider_stands_inside_a_group() {
-    for locale in [Locale::En, Locale::Ko] {
-        let ctx = themed();
+    let cases = [egui::Theme::Light, egui::Theme::Dark]
+        .into_iter()
+        .flat_map(|theme| [(theme, Locale::En), (theme, Locale::Ko)]);
+    for (theme, locale) in cases {
+        let ctx = in_theme(theme);
         let (tree, strings) = whole_settings(&ctx, locale, EVERYTHING, Vec::new());
-        let lines = dividers(&tree, egui::Theme::Light);
+        let lines = dividers(&tree, theme);
         assert_eq!(lines.len(), blocks(EVERYTHING).len(), "{locale:?}");
         // Header to rows, row to row, rows to notes, and the indented
         // block, which lies inside the face-lost group's rows.

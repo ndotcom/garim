@@ -418,8 +418,8 @@ fn the_fourth_segment_is_reached_and_chosen_by_the_keyboard() {
     assert_eq!(toggled(&tree, groups(&tree)[0]), ["Off"]);
 }
 
-/// The swatch row, labelled 마스크 색, shows under 마스크 and under no other
-/// style.
+/// The swatch row, labelled 마스크 색상, shows under 마스크 and under no
+/// other style.
 #[test]
 fn the_colour_row_shows_under_the_mask_only() {
     let strings = Strings::new(Locale::Ko);
@@ -429,10 +429,10 @@ fn the_colour_row_shows_under_the_mask_only() {
     };
     let (tree, _) = shown(&strings, &pink(CoverStyle::Mask));
     assert_eq!(toggled(&tree, groups(&tree)[0]), ["마스크"]);
-    assert_eq!(toggled(&tree, group_named(&tree, "마스크 색")), ["핑크"]);
+    assert_eq!(toggled(&tree, group_named(&tree, "마스크 색상")), ["핑크"]);
     for style in [CoverStyle::Mosaic, CoverStyle::Emoji] {
         let (tree, _) = shown(&strings, &pink(style));
-        assert_ne!(groups(&tree)[1].label(), Some("마스크 색"), "{style:?}");
+        assert_ne!(groups(&tree)[1].label(), Some("마스크 색상"), "{style:?}");
         assert!(
             tree.nodes.iter().all(|node| node.label() != Some("핑크")),
             "{style:?}: a swatch is shown"
@@ -466,43 +466,51 @@ fn a_mode_change_shows_the_new_middle_control_in_the_same_pass() {
     assert_eq!(toggled(&tree, groups(&tree)[0]), ["Mosaic"]);
 }
 
+/// The emoji slot paints its label and nothing else, whichever emoji is
+/// chosen and in the pass of a click: no emoji's name is painted anywhere,
+/// each tile carries its own; and no segmented control paints its chosen
+/// segment's name a second time.
 #[test]
-fn the_chosen_name_follows_the_choice_in_the_same_pass() {
-    let start = UserSettings {
-        emoji: EmojiChoice::Grinning,
-        ..user(CoverStyle::Emoji)
-    };
-    let tree = clicked_tree(&english(), &start, "Dog");
-    assert_eq!(painted_texts(&tree, "Dog").len(), 1);
-    assert!(
-        painted_texts(&tree, "Grinning").is_empty(),
-        "the old name is painted"
-    );
-}
-
-#[test]
-fn every_chosen_name_fits_uncut_in_english_and_korean() {
+fn the_emoji_row_paints_no_name_at_its_right() {
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::new(locale);
-        let cases = EMOJI.into_iter().zip(EMOJI_IDS).map(|(emoji, id)| {
-            (
-                UserSettings {
-                    emoji,
-                    ..user(CoverStyle::Emoji)
-                },
-                id,
-            )
-        });
-        for (settings, id) in cases {
-            let name = strings.label(id);
-            let (tree, _) = shown(&strings, &settings);
-            let painted = painted_texts(&tree, &name);
-            let [text] = painted[..] else {
-                panic!("{locale:?} {name}: painted {} times", painted.len());
+        let expected = [strings.label("controls-emoji")];
+        let names = EMOJI_IDS.map(|id| strings.label(id));
+        let unpainted = |tree: &Tree, case: &str| {
+            for name in &names {
+                assert!(
+                    painted_texts(tree, name).is_empty(),
+                    "{locale:?} {case}: {name}"
+                );
+                assert_eq!(item(tree, name).role(), Role::RadioButton);
+            }
+        };
+        for emoji in EMOJI {
+            let settings = UserSettings {
+                emoji,
+                ..user(CoverStyle::Emoji)
             };
-            assert!(!text.galley.elided, "{locale:?} {name}: cut");
+            let (tree, whole) = shown(&strings, &settings);
+            let texts = texts_in(&tree, slot_of(&tree, whole));
+            assert_eq!(texts, expected, "{locale:?} {emoji:?}");
+            unpainted(&tree, &format!("{emoji:?}"));
         }
+        let start = UserSettings {
+            emoji: EmojiChoice::Grinning,
+            ..user(CoverStyle::Emoji)
+        };
+        let (_, whole) = shown(&strings, &start);
+        let tree = clicked_tree(&strings, &start, &names[4]);
+        assert_eq!(
+            toggled(&tree, group_named(&tree, &expected[0])),
+            [names[4].as_str()]
+        );
+        let texts = texts_in(&tree, slot_of(&tree, whole));
+        assert_eq!(texts, expected, "{locale:?}: the pass of the click");
+        unpainted(&tree, "the pass of the click");
     }
+    let (tree, _) = shown(&english(), &user(CoverStyle::Mosaic));
+    assert_eq!(painted_texts(&tree, "Medium").len(), 1);
 }
 
 #[test]
@@ -539,14 +547,14 @@ fn changing_the_mode_keeps_the_mosaic_size_and_the_emoji() {
     let back = click_item(&strings, &emoji, "Mask").expect("a choice");
     assert_eq!(back, start);
     let (tree, _) = shown(&strings, &back);
-    assert_eq!(toggled(&tree, group_named(&tree, "Mask shape")), ["Second"]);
+    assert_eq!(toggled(&tree, group_named(&tree, "Mask type")), ["Second"]);
     // A round trip through 비활성 stores nothing, and shows it again.
     let off = click_covering(&strings, &start, Covering::On, "Off");
     assert_eq!(off.chosen, None);
     let on = click_covering(&strings, &start, Covering::Off, "Mask");
     assert_eq!((on.chosen, on.covering), (None, Some(Covering::On)));
     let (tree, _) = shown(&strings, &on.chosen.unwrap_or(start));
-    assert_eq!(toggled(&tree, group_named(&tree, "Mask shape")), ["Second"]);
+    assert_eq!(toggled(&tree, group_named(&tree, "Mask type")), ["Second"]);
 }
 
 /// Every rect the controls report: their own, and each group's and item's
@@ -596,38 +604,6 @@ fn nothing_outside_the_slot_moves_between_modes() {
     let slot = bounds(group_named(&tree, "Mosaic size"));
     let below = whole.bottom() - slot.bottom();
     assert!(below >= GROUP_HEIGHT, "{below}");
-}
-
-#[test]
-fn the_chosen_name_is_at_the_right_of_the_label_row_and_is_not_a_node() {
-    let strings = english();
-    let settings = UserSettings {
-        emoji: EmojiChoice::Cat,
-        ..user(CoverStyle::Emoji)
-    };
-    let name = "Cat";
-    let (tree, whole) = shown(&strings, &settings);
-    let painted = painted_texts(&tree, name);
-    let [text] = painted[..] else {
-        panic!("{name} painted {} times", painted.len());
-    };
-    let at = painted_rect(text);
-    let right = whole.right() - space::X4;
-    assert!(
-        (at.right() - right).abs() < 0.5,
-        "{name}: {at:?} vs {right}"
-    );
-    let middle = bounds(group_named(&tree, "Emoji"));
-    assert!(at.bottom() <= middle.top(), "{name}: not in the label row");
-    let nodes = tree
-        .nodes
-        .iter()
-        .filter(|node| node.label() == Some(name) || node.value() == Some(name))
-        .count();
-    assert_eq!(nodes, 1, "{name}: only the item carries the name");
-    // No chosen name for the segmented controls.
-    let (tree, _) = shown(&strings, &user(CoverStyle::Mosaic));
-    assert_eq!(painted_texts(&tree, "Medium").len(), 1);
 }
 
 /// An opaque colour's red, green and blue.
@@ -1779,7 +1755,7 @@ fn the_divider_is_one_pixel_between_the_groups_and_is_no_node() {
         panic!("{} filled rects of the divider's colour", dividers.len());
     };
     assert_eq!(divider.size(), vec2(1.0, size::SWATCH));
-    let shapes = bounds(group_named(&tree, "Mask shape"));
+    let shapes = bounds(group_named(&tree, "Mask type"));
     let colours = bounds(group_named(&tree, "Mask colour"));
     assert_eq!(divider.left() - shapes.right(), space::X3);
     assert_eq!(colours.left() - divider.right(), space::X3);
@@ -1966,13 +1942,31 @@ fn texts_in(tree: &Tree, area: Rect) -> Vec<String> {
     found
 }
 
-/// The mask slot paints its label and nothing else: neither shape is named,
-/// and the chosen colour's name is carried by its swatch only.
+/// The mask row's two titles, the shapes' and the colours', as painted in
+/// `tree`; panics unless each is painted once.
+fn mask_titles<'t>(tree: &'t Tree, strings: &Strings) -> [&'t TextShape; 2] {
+    [MASK_SHAPE_ID, "controls-mask-colour"].map(|id| {
+        let title = strings.label(id);
+        let painted = painted_texts(tree, &title);
+        let [text] = painted[..] else {
+            panic!("{title}: painted {} times", painted.len());
+        };
+        text
+    })
+}
+
+/// The mask slot paints a title over each of its two parts and nothing
+/// else: the shapes' title at the row's left, over the shape buttons; the
+/// colours' at the first swatch's left. Neither shape is named, and the
+/// chosen colour's name is carried by its swatch only. Each title is
+/// painted text, not a node: its group carries it as its name.
 #[test]
-fn the_label_row_names_no_shape_and_no_colour() {
+fn the_mask_row_has_a_title_over_each_part() {
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::new(locale);
-        let expected = [strings.label("controls-mask-colour")];
+        let names = [MASK_SHAPE_ID, "controls-mask-colour"].map(|id| strings.label(id));
+        let mut expected = names.to_vec();
+        expected.sort();
         for kind in ALL_MASK_SHAPES {
             for colour in SWATCHES {
                 let settings = UserSettings {
@@ -1985,50 +1979,75 @@ fn the_label_row_names_no_shape_and_no_colour() {
                 assert_eq!(texts, expected, "{locale:?} {kind:?} {colour:?}");
             }
         }
-        // In the pass of a click on another colour too, and no colour's
-        // name is painted anywhere, not only inside the slot.
+        let (tree, whole) = shown(&strings, &user(CoverStyle::Mask));
+        let slot = slot_of(&tree, whole);
+        let rects = mask_row_rects(below_the_label_row(slot));
+        let [shapes, colours] = mask_titles(&tree, &strings).map(painted_rect);
+        assert_eq!(shapes.left(), slot.left(), "{locale:?}");
+        assert_eq!(colours.left(), rects.swatches[0].left(), "{locale:?}");
+        assert_eq!(
+            colours.left(),
+            bounds(item(&tree, &strings.label(SWATCH_IDS[0]))).left()
+        );
+        assert_eq!(shapes.top(), slot.top(), "{locale:?}");
+        assert_eq!(colours.top(), slot.top(), "{locale:?}");
+        // The shapes' title ends before the row's divider, uncut.
+        let room = rects.divider.left() - space::X1;
+        assert!(shapes.right() <= room, "{locale:?}: {shapes:?} vs {room}");
+        for text in mask_titles(&tree, &strings) {
+            assert!(!text.galley.elided, "{locale:?}: cut");
+        }
+        for name in &names {
+            let nodes: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.label() == Some(name) || node.value() == Some(name))
+                .collect();
+            let [group] = nodes[..] else {
+                panic!("{locale:?} {name}: {} nodes", nodes.len());
+            };
+            assert_eq!(group.role(), Role::RadioGroup, "{locale:?} {name}");
+        }
+        // In the pass of a click on another colour too, and no shape's and
+        // no colour's name is painted anywhere, not only inside the slot.
         let start = user(CoverStyle::Mask);
-        let (_, whole) = shown(&strings, &start);
         let blue = strings.label("controls-colour-blue");
         let tree = clicked_tree(&strings, &start, &blue);
         assert_eq!(
-            toggled(&tree, group_named(&tree, &expected[0])),
+            toggled(&tree, group_named(&tree, &names[1])),
             [blue.as_str()]
         );
         let texts = texts_in(&tree, slot_of(&tree, whole));
         assert_eq!(texts, expected, "{locale:?}: the pass of the click");
-        for id in SWATCH_IDS {
+        for id in SWATCH_IDS.iter().chain(&MASK_SHAPE_IDS) {
             let name = strings.label(id);
             assert!(painted_texts(&tree, &name).is_empty(), "{locale:?}: {name}");
         }
     }
 }
 
-/// With no name at its right, the mask row's label is laid out to the
-/// row's whole width, not to the half a chosen name would leave it.
+/// Each title of the mask row is laid out to its own part of the row: the
+/// shapes' to the room before the divider, the colours' from the first
+/// swatch to the slot's right edge. A title too long for its part is cut
+/// there rather than run into the divider or past the slot.
 #[test]
-fn the_mask_label_may_take_the_whole_row() {
+fn each_mask_title_is_laid_out_to_its_part_of_the_row() {
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::new(locale);
-        let label = strings.label("controls-mask-colour");
         let (tree, whole) = shown(&strings, &user(CoverStyle::Mask));
         let slot = slot_of(&tree, whole);
-        let mut widths = Vec::new();
-        each_shape(&tree, &mut |shape| {
-            if let Shape::Text(text) = shape
-                && text.galley.job.text == label
-            {
-                widths.push(text.galley.job.wrap.max_width);
-            }
-        });
-        let [width] = widths[..] else {
-            panic!("{locale:?}: the label painted {} times", widths.len());
-        };
-        assert!(
-            (width - slot.width()).abs() < 0.5,
-            "{locale:?}: {width} vs {}",
-            slot.width()
-        );
+        let rects = mask_row_rects(below_the_label_row(slot));
+        let widths = mask_titles(&tree, &strings).map(|text| text.galley.job.wrap.max_width);
+        let expected = [
+            rects.divider.left() - space::X1 - slot.left(),
+            slot.right() - rects.swatches[0].left(),
+        ];
+        for (width, expected) in widths.into_iter().zip(expected) {
+            assert!(
+                (width - expected).abs() < 0.5,
+                "{locale:?}: {width} vs {expected}"
+            );
+        }
     }
 }
 
@@ -2237,7 +2256,7 @@ fn a_focused_shape_group_rings_the_chosen_button_round() {
         let ctx = themed();
         let mut pictures = EmojiPictures::new();
         let mut pass = |events| draw_with(&ctx, (&strings, &start, true), &mut pictures, events);
-        tab_until(|events| pass(events).0, "Mask shape");
+        tab_until(|events| pass(events).0, "Mask type");
         let (tree, _, _) = pass(Vec::new());
         let mut rings = Vec::new();
         each_shape(&tree, &mut |shape| {
@@ -2263,7 +2282,7 @@ fn a_focused_shape_group_rings_the_chosen_button_round() {
 fn has_shape_buttons(tree: &Tree) -> bool {
     tree.nodes
         .iter()
-        .any(|node| matches!(node.label(), Some("Mask shape" | "First" | "Second")))
+        .any(|node| matches!(node.label(), Some("Mask type" | "First" | "Second")))
 }
 
 #[test]
@@ -2282,7 +2301,7 @@ fn the_shape_buttons_exist_only_under_the_mask_style() {
 #[test]
 fn the_mask_style_has_four_groups_in_tab_order() {
     let strings = english();
-    let order = ["Cover style", "Mask shape", "Mask colour", "Background"];
+    let order = ["Cover style", "Mask type", "Mask colour", "Background"];
     let (tree, _) = shown(&strings, &UserSettings::default());
     let labels: Vec<_> = groups(&tree).into_iter().filter_map(Node::label).collect();
     assert_eq!(labels, order);
@@ -2325,26 +2344,28 @@ fn arrows_stay_inside_the_shape_group_and_do_not_wrap() {
         let ctx = themed();
         let mut pictures = EmojiPictures::new();
         let mut pass = |events| draw_with(&ctx, (&strings, &start, true), &mut pictures, events);
-        tab_until(|events| pass(events).0, "Mask shape");
+        tab_until(|events| pass(events).0, "Mask type");
         let (tree, chosen, _) = pass(key(arrow));
         let expected = moved.map(|mask_shape| UserSettings {
             mask_shape,
             ..start
         });
         assert_eq!(chosen, expected, "{kind:?} {arrow:?}");
-        assert_eq!(focused(&tree), Some("Mask shape"), "{kind:?} {arrow:?}");
+        assert_eq!(focused(&tree), Some("Mask type"), "{kind:?} {arrow:?}");
     }
 }
 
 #[test]
 fn the_shape_group_is_a_named_radio_group_with_ordinal_items() {
     for (locale, name, items) in [
-        (Locale::En, "Mask shape", ["First", "Second"]),
-        (Locale::Ko, "마스크 모양", ["첫 번째", "두 번째"]),
+        (Locale::En, "Mask type", ["First", "Second"]),
+        (Locale::Ko, "마스크 종류", ["첫 번째", "두 번째"]),
     ] {
         let (tree, _) = shown(&Strings::new(locale), &user(CoverStyle::Mask));
         let group = group_named(&tree, name);
         assert_eq!(group.role(), Role::RadioGroup, "{locale:?}");
+        // The name read aloud is the title seen over the buttons.
+        assert_eq!(painted_texts(&tree, name).len(), 1, "{locale:?}");
         let found: Vec<_> = children(&tree, group)
             .into_iter()
             .map(|node| node.label().unwrap_or_default())
@@ -2356,7 +2377,7 @@ fn the_shape_group_is_a_named_radio_group_with_ordinal_items() {
 
 #[test]
 fn the_colour_group_keeps_its_label_as_its_name() {
-    for (locale, name) in [(Locale::En, "Mask colour"), (Locale::Ko, "마스크 색")] {
+    for (locale, name) in [(Locale::En, "Mask colour"), (Locale::Ko, "마스크 색상")] {
         let strings = Strings::new(locale);
         let (tree, _) = shown(&strings, &user(CoverStyle::Mask));
         let found: Vec<_> = children(&tree, group_named(&tree, name))
@@ -2365,6 +2386,7 @@ fn the_colour_group_keeps_its_label_as_its_name() {
             .collect();
         let expected = SWATCH_IDS.map(|id| strings.label(id));
         assert_eq!(found, expected, "{locale:?}");
+        assert_eq!(painted_texts(&tree, name).len(), 1, "{locale:?}");
     }
 }
 

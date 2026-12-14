@@ -416,7 +416,7 @@ fn list(
         // A section with no items draws no rows; only its note counts.
         drawn_before = !section.items.labels.is_empty() || section.note;
     }
-    // A line stands after a group, before whatever follows it: none is
+    // A band stands after a group, before whatever follows it: none is
     // first or last.
     let mut between_groups = |ui: &mut Ui| {
         if drawn_before {
@@ -460,29 +460,30 @@ fn list(
         }
     }
     out.chosen = (next != *user).then_some(next);
-    // 가림 정보 brings its own padding; the line's strip is the space
-    // before it.
+    // 가림 정보 brings its own padding; the band is the space before it.
     between_groups(ui);
     out.about_clicked = about_row(ui, strings);
     out
 }
 
-/// A 1-point line in `stroke-neutral-weak` after one of the list's groups,
-/// inset as the rows' text, at the top of a strip `1 + space-x2`
-/// high: the group above keeps its own bottom padding over the line, and
-/// the strip and the next header's top padding stand under it (Signal
-/// Desktop's settings draw a line under each group but the last, with
-/// space on both sides). Space and paint only: no node, nothing to hover
-/// or focus. Its y is not rounded; egui puts the rect's edges on the pixel
-/// grid, as it does the mask row's divider.
+/// The band after one of the list's groups: `space-x2` high, the list's
+/// full width with no inset, in `bg-layer-basement`. SEED's strongest
+/// separation is not a drawn line but an 8 px gap through which the
+/// basement layer shows between two default-layer surfaces
+/// (`design/components.css`'s `.block` and `.gap8`); painting the band
+/// inside the one block gives the same pixels without cutting the
+/// scrolled list into separately rounded blocks. The group above keeps
+/// its own bottom padding over the band and the next header its top
+/// padding under it. Space and paint only: no node, nothing to hover or
+/// focus.
 fn divider(ui: &mut Ui) {
     let top = ui.cursor().min;
-    let width = (ui.available_width() - 2.0 * space::X4).max(0.0);
-    ui.add_space(1.0 + space::X2);
-    let line = Rect::from_min_size(pos2(top.x + space::X4, top.y), vec2(width, 1.0));
+    let width = ui.available_width().max(0.0);
+    ui.add_space(space::X2);
+    let band = Rect::from_min_size(top, vec2(width, space::X2));
     let palette = tokens::palette(ui.ctx().theme());
     ui.painter()
-        .rect_filled(line, 0, palette.stroke_neutral_weak.color32());
+        .rect_filled(band, 0, palette.bg_layer_basement.color32());
 }
 
 /// One radio setting: its header (`.list-header`) and one row (`.row`)

@@ -2,10 +2,10 @@
 //! The three controls under the preview (`docs/ui-spec.md` section 4):
 //! 가리는 방식, a segmented control of four (마스크, 모자이크, 이모지,
 //! 비활성), below it the middle control the mode selects, in a slot of one
-//! fixed height (two mask-shape buttons, a divider and the six colour
-//! swatches (마스크 색), the three mosaic sizes, the six emoji, or under
-//! 비활성 one sentence and no control), and below the slot 배경, a
-//! segmented control of three (그대로, 흐림, 이미지).
+//! fixed height (two mask-shape buttons (마스크 종류), a divider and the
+//! six colour swatches (마스크 색상), the three mosaic sizes, the six
+//! emoji, or under 비활성 one sentence and no control), and below the slot
+//! 배경, a segmented control of three (그대로, 흐림, 이미지).
 //!
 //! Invariants:
 //! - These controls choose how a face is covered and what is drawn behind
@@ -25,11 +25,12 @@
 //! - Each control is a [`group`] (one Tab stop, arrows inside). The chosen
 //!   item is marked by a tick or the segment's fill, never by a ring; the
 //!   ring is keyboard focus only. Nothing clips the ring or the badge.
-//! - The chosen emoji's name at the right of the label row is painted text
-//!   without a node: the chosen item already carries it (the chosen
-//!   colour's name is not painted at all; its swatch carries it). So
-//!   is the reason at the right of the 배경 label row while 흐림 and 이미지
-//!   are refused: the disabled items' descriptions carry the reason. The
+//! - No chosen item's name is painted: the chosen emoji's and the chosen
+//!   colour's are carried by their own tile and swatch. The titles of the
+//!   label rows are painted text without a node: each group carries its
+//!   title as its name. So is the reason at the right of the 배경 label row
+//!   while 흐림 and 이미지 are refused: the disabled items' descriptions
+//!   carry the reason. The
 //!   one exception is the link 이미지 바꾸기 at the right of the 배경 label
 //!   row under 이미지, which opens the picker: a real link node, always
 //!   followed by the window's navigation chevron, which the plain texts at
@@ -188,8 +189,8 @@ const OFF_SEGMENT: usize = 3;
 /// The sentence the middle slot holds under 비활성.
 const OFF_NOTE_ID: &str = "controls-off-note";
 
-/// The shape group's name, for a screen reader only: the group has no
-/// visible label.
+/// The shape group's name, which is also the title painted over the shape
+/// buttons.
 const MASK_SHAPE_ID: &str = "controls-mask-shape";
 /// The names of [`ALL_MASK_SHAPES`], in its order: ordinals, since the two
 /// designs have no name.
@@ -485,8 +486,8 @@ fn background_control(
 }
 
 /// [`label_row`] for a row whose choices are refused: the label keeps to
-/// the row's left half, and `reason` stands at the row's right end in the
-/// style of [`chosen_name`], in the width the label leaves (one line, cut
+/// the row's left half, and `reason` stands at the row's right end in
+/// `t4-medium` `fg-neutral`, in the width the label leaves (one line, cut
 /// with an ellipsis); when that width cannot hold even the ellipsis,
 /// nothing of it is painted: a lone ellipsis would say nothing, and would
 /// run into the label. Painted without a node.
@@ -603,43 +604,37 @@ fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
 /// Paints the label of the label row at the top of `area` (`.group
 /// .label`, muted, at the left) without a node: the group carries it. With
 /// `with_name` the label keeps to the row's left half, leaving the right
-/// half to [`chosen_name`]. Returns the rest of `area` below the row and
-/// the group's gap.
+/// half to what stands there (the link 이미지 바꾸기). Returns the rest of
+/// `area` below the row and the group's gap.
 fn label_row(ui: &Ui, area: Rect, label: &str, with_name: bool) -> Rect {
-    let palette = tokens::palette(ui.ctx().theme());
-    let token = &tokens::T4_MEDIUM;
     let width = if with_name {
         name_width(area)
     } else {
         area.width()
     };
+    title(ui, area.min, label, width);
+    below_the_label_row(area)
+}
+
+/// One title of a label row at `pos`, in [`label_row`]'s look, one row cut
+/// with an ellipsis at `width`, without a node.
+fn title(ui: &Ui, pos: Pos2, text: &str, width: f32) {
+    let palette = tokens::palette(ui.ctx().theme());
     let colour = palette.fg_neutral_muted.color32();
-    let galley = one_row(ui.painter(), label, token, colour, width);
-    ui.painter().galley(area.min, galley, Color32::PLACEHOLDER);
-    let top = area.top() + token.line_height + space::X2;
+    let galley = one_row(ui.painter(), text, &tokens::T4_MEDIUM, colour, width);
+    ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
+}
+
+/// The rest of `area` below its label row and the group's gap.
+fn below_the_label_row(area: Rect) -> Rect {
+    let top = area.top() + tokens::T4_MEDIUM.line_height + space::X2;
     Rect::from_min_max(pos2(area.left(), top), area.max)
 }
 
-/// The width each half of a label row with a chosen name may take.
+/// The width each half of a label row shared with what stands at its
+/// right may take.
 fn name_width(area: Rect) -> f32 {
     ((area.width() - space::X2) / 2.0).max(0.0)
-}
-
-/// The chosen item's name at the right end of the label row at the top of
-/// `area`, without a node (the chosen item carries it). Painted after its
-/// group has decided, so it is this pass's choice.
-fn chosen_name(ui: &Ui, area: Rect, name: &str) {
-    let palette = tokens::palette(ui.ctx().theme());
-    let colour = palette.fg_neutral.color32();
-    let galley = one_row(
-        ui.painter(),
-        name,
-        &tokens::T4_MEDIUM,
-        colour,
-        name_width(area),
-    );
-    let pos = pos2(area.right() - galley.size().x, area.top());
-    ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
 }
 
 /// `text` in `token`'s style, one row cut with an ellipsis at `width`.
@@ -755,9 +750,12 @@ fn row_items<'a>(area: Rect, names: &'a [String]) -> Vec<Item<'a>> {
 }
 
 /// 마스크: two shape buttons, a divider, the six swatches, in one row under
-/// the label row of 마스크 색, which labels the colours (the shape group has
-/// no visible label: the two designs are not named, only chosen). Returns
-/// the index pressed in each group, the shape's first, if any.
+/// a label row of two titles, each over its part: 마스크 종류 at the row's
+/// left over the shapes, 마스크 색상 at the first swatch's left. Each title
+/// is its group's name, so that what a screen reader says is what is seen;
+/// it names the group, not a shape (the two designs are not named, only
+/// chosen). Returns the index pressed in each group, the shape's first, if
+/// any.
 fn mask_row(
     ui: &mut Ui,
     strings: &Strings,
@@ -766,7 +764,14 @@ fn mask_row(
 ) -> (Option<usize>, Option<usize>) {
     let palette = tokens::palette(ui.ctx().theme());
     let label = strings.label("controls-mask-colour");
-    let rects = mask_row_rects(label_row(ui, slot, &label, false));
+    let rects = mask_row_rects(below_the_label_row(slot));
+    // The shapes' title keeps `space-x1` clear of the divider; one too long
+    // is cut there rather than run into it.
+    let shapes_width = rects.divider.left() - space::X1 - slot.left();
+    title(ui, slot.min, &strings.label(MASK_SHAPE_ID), shapes_width);
+    let colours_left = rects.swatches[0].left();
+    let colours_width = slot.right() - colours_left;
+    title(ui, pos2(colours_left, slot.top()), &label, colours_width);
     // First, so that Tab reaches the shapes before the colours.
     let shape_changed = shape_group(ui, strings, rects.shapes, shape);
     let divider = palette.stroke_neutral_weak.color32();
@@ -793,7 +798,7 @@ fn mask_row(
 /// the swatch's 1 px edge whether chosen or not (decoration: the outline
 /// inside identifies the button), its outline, and the `.picked` badge when
 /// chosen.
-/// Its name is for a screen reader only, its items are ordinals. Returns
+/// Its name is the title painted over it, its items are ordinals. Returns
 /// the index chosen in this pass, if it changed.
 fn shape_group(ui: &mut Ui, strings: &Strings, rects: [Rect; 2], shape: MaskKind) -> Option<usize> {
     let palette = tokens::palette(ui.ctx().theme());
@@ -1012,12 +1017,12 @@ fn emoji(
     let label = strings.label("controls-emoji");
     let names = EMOJI_IDS.map(|id| strings.label(id));
     let chosen = index_of(&EMOJI, choice);
-    let area = label_row(ui, slot, &label, true);
+    let area = label_row(ui, slot, &label, false);
     let items = row_items(area, &names);
     let row = row_rect(&items);
     let textures = pictures.textures(ui.ctx());
     let id = Id::unique("garim-controls-emoji");
-    let changed = group(
+    group(
         ui,
         id,
         row,
@@ -1037,9 +1042,7 @@ fn emoji(
                 badge(painter, item.rect, palette);
             }
         },
-    );
-    chosen_name(ui, slot, &names[changed.unwrap_or(chosen)]);
-    changed
+    )
 }
 
 /// `.picked`: 14 px, overhanging the tile's top right corner by 3 px, with

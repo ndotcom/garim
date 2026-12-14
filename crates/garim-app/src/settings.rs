@@ -133,7 +133,7 @@ pub const MAX_CAMERA_BYTES: usize = 512;
 pub struct UserSettings {
     /// 가리는 방식; default 마스크.
     pub style: CoverStyle,
-    /// 마스크 색; the same colour fills the whole-frame solid cover and the
+    /// 마스크 색상; the same colour fills the whole-frame solid cover and the
     /// fallbacks.
     pub colour: Swatch,
     /// 모자이크 크기.
