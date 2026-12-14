@@ -376,6 +376,16 @@ impl Backgrounds {
     fn slot(&self) -> MutexGuard<'_, Slot> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The current entry as its `Debug` prints it (id and sizes, no
+    /// pixels), read under the slot's lock; `None` when no picture is held.
+    /// Tests read it here rather than through the derived `Debug` of
+    /// `Backgrounds`, which prints `<locked>` and no fields while another
+    /// thread holds the lock.
+    #[cfg(test)]
+    pub(crate) fn current_entry_text(&self) -> String {
+        format!("{:?}", self.slot().current)
+    }
 }
 
 /// [`load_with`] the first default, [`BackgroundPicture::LivingRoom`].
@@ -1295,6 +1305,25 @@ mod tests {
         assert!(backgrounds.has_picture());
     }
 
+    /// The window's tests read the current entry while the window's pick
+    /// worker may hold the slot's lock; the derived `Debug` of a held
+    /// `Mutex` prints `<locked>` and no fields, so those tests read through
+    /// [`Backgrounds::current_entry_text`]. The lock can be held only from
+    /// inside this module, which is why this test lives here.
+    #[test]
+    fn the_current_entry_is_read_through_the_lock() {
+        let backgrounds = Backgrounds::of(id(3), Some(plain(A)));
+        let guard = backgrounds.slot();
+        assert!(!format!("{backgrounds:?}").contains("current:"), "premise");
+        drop(guard);
+        let text = backgrounds.current_entry_text();
+        assert!(
+            text.starts_with("Some(Entry { id: 3, decoded: Some(CoverPicture { width: "),
+            "{text}"
+        );
+        assert_eq!(Backgrounds::none().current_entry_text(), "None");
+    }
+
     /// A start with no picture (the tests' source builds its artwork so)
     /// draws the mask colour and fits nothing.
     #[test]
@@ -1304,7 +1333,7 @@ mod tests {
         let mut make = cover_factory(artwork_with(&backgrounds), small());
         assert_eq!(drawn(&mut make, None, small()), MASK_COLOUR_PIXEL);
         assert_eq!(drawn(&mut make, Some(1), small()), MASK_COLOUR_PIXEL);
-        assert!(!format!("{backgrounds:?}").contains("fitted: Some"));
+        assert_eq!(backgrounds.current_entry_text(), "None");
     }
 
     /// The window's worker decodes a picked picture and fits it to the size

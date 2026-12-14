@@ -637,9 +637,20 @@ fn language_heading(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::
     (tree.ids[at], &tree.nodes[at])
 }
 
+<<<<<<< HEAD
 /// The language select's node: the combo box its heading labels.
 fn language_combo(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
     combo_labelled(tree, "Language").expect("no language select")
+=======
+/// The language select's node.
+fn language_combo(tree: &Tree) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::ComboBox)
+        .expect("no ComboBox");
+    (tree.ids[at], &tree.nodes[at])
+>>>>>>> origin/main
 }
 
 /// Every node id of `tree` in reading order: depth first from the root.
@@ -1028,6 +1039,7 @@ impl Screen {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
+<<<<<<< HEAD
         let section = self
             .camera
             .as_ref()
@@ -1035,6 +1047,10 @@ impl Screen {
         let parts = (&self.user, section, self.auto_update, self.covering);
         let language = english_start();
         self.out = settings_view(ui, &self.strings, parts, &language, None, self.enabled);
+=======
+        let parts = (&self.user, None, self.auto_update, self.covering);
+        self.out = settings_view(ui, &self.strings, parts, &english_start(), None, true);
+>>>>>>> origin/main
         if let Some(next) = self.out.chosen {
             self.user = next;
         }
@@ -1097,6 +1113,7 @@ impl Screen {
         assert!(focused(&self.ctx), "Tab never reached the language select");
         self.pass(key(Key::ArrowDown));
         self.pass(Vec::new())
+<<<<<<< HEAD
     }
 
     /// The camera select's field clicked, its list opened; the tree of the
@@ -1109,6 +1126,8 @@ impl Screen {
         let open = crate::window::select::is_open(&self.ctx, camera_group());
         assert!(open, "the camera list is not open");
         tree
+=======
+>>>>>>> origin/main
     }
 }
 
@@ -1458,6 +1477,7 @@ fn blocks(optional: Optional) -> Vec<Block> {
 
 /// The painted bands between the groups: the rects filled with `theme`'s
 /// `bg-layer-basement`, top to bottom. The language select's field is not
+<<<<<<< HEAD
 /// one, nor the camera select's, though the light theme fills them with
 /// the same colour (`bg-neutral-weak`).
 fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
@@ -1468,11 +1488,22 @@ fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
         .filter(|node| node.role() == Role::ComboBox)
         .map(bounds)
         .collect();
+=======
+/// one, though the light theme fills it with the same colour
+/// (`bg-neutral-weak`).
+fn dividers(tree: &Tree, theme: egui::Theme) -> Vec<Rect> {
+    let fill = tokens::palette(theme).bg_layer_basement.color32();
+    let field = tree.of_role(Role::ComboBox).map_or(Rect::NOTHING, bounds);
+>>>>>>> origin/main
     let mut found = Vec::new();
     each_shape(tree, &mut |shape| {
         if let egui::Shape::Rect(rect) = shape
             && rect.fill == fill
+<<<<<<< HEAD
             && !fields.contains(&rect.rect)
+=======
+            && rect.rect != field
+>>>>>>> origin/main
         {
             found.push(rect.rect);
         }
@@ -1502,6 +1533,7 @@ fn note_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
     bounds(node)
 }
 
+<<<<<<< HEAD
 /// The rect of the group `id`'s rows; for 언어 and 카메라, its select's
 /// field and the row's padding under it.
 fn group_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
@@ -1512,6 +1544,13 @@ fn group_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
     };
     if let Some(node) = select {
         let field = bounds(node);
+=======
+/// The rect of the group `id`'s rows; for 언어, its select's field and the
+/// row's padding under it.
+fn group_rect(tree: &Tree, strings: &Strings, id: &str) -> Rect {
+    if id == LANGUAGE_ID {
+        let field = bounds(language_combo(tree).1);
+>>>>>>> origin/main
         return field.with_max_y(field.bottom() + space::X3);
     }
     let label = strings.label(id);
