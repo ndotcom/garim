@@ -374,7 +374,6 @@ The window in each state (the controls stay usable in all of them):
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
-| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the background image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 | Covering off (비활성), the picture going out | yellow, "얼굴 안 가리는 중 · Zoom" | live picture with the strip: "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요" (said of covering, not of a face being seen: it holds for a frame with nobody in it and for one blurred whole for want of a matte); the tray shows the camera glyph with this sentence |
 | Covering off (비활성), nothing being sent | yellow, "얼굴 안 가리는 중" | the picture (or none) with the strip: "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요" |
