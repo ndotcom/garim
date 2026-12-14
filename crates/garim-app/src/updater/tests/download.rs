@@ -643,16 +643,95 @@ fn a_rename_that_fails_removes_the_part() {
 /// install calls them. `platform/mod.rs` is skipped whole, so a reader of
 /// the marker's update word written there would not be seen; the one
 /// function there that takes a marker, `event_loop_hook`, is pinned by a
-/// test of its own.
+/// test of its own. The sweep of the update directory is called at a start
+/// through `clear_update_leftovers`, defined there too; that one call is
+/// pinned by `the_leftovers_are_cleared_from_one_place`.
 #[test]
 fn nothing_in_the_product_calls_the_updates_install_parts() {
+    let files = product_files();
+    assert!(files.iter().any(|(name, _)| name == "updater/mod.rs"));
+    let found = callers(&files);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The crate's `src` and `examples` files, as (path, text).
+fn product_files() -> Vec<(String, String)> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&crate_dir.join("src"), "", &mut files);
     rust_files(&crate_dir.join("examples"), "examples/", &mut files);
-    assert!(files.iter().any(|(name, _)| name == "updater/mod.rs"));
-    let found = callers(&files);
-    assert!(found.is_empty(), "{}", found.join("\n"));
+    files
+}
+
+/// The sweep's entry, spelled in two pieces so this file's text does not
+/// hold it whole.
+const CLEAR_ENTRY: &str = concat!("clear_update_", "leftovers");
+
+/// The sweep of the update directory is started from one place: the
+/// window's start in `main.rs` names its entry once, and nothing else in
+/// the product names it but its definition in `platform/mod.rs`. A second
+/// call written in another file is caught, and one in a test file or a
+/// test module is not counted.
+#[test]
+fn the_leftovers_are_cleared_from_one_place() {
+    let expected = [
+        format!("main.rs: garim_app::platform::{CLEAR_ENTRY}();"),
+        format!("platform/mod.rs: pub fn {CLEAR_ENTRY}() {{"),
+    ];
+    let mut files = product_files();
+    assert_eq!(leftover_clearers(&files), expected);
+    let planted = format!("fn f() {{\n    crate::platform::{CLEAR_ENTRY}();\n}}\n");
+    let in_test_module = format!("fn x() {{}}\n#[cfg(test)]\nmod tests {{\n{planted}}}\n");
+    let after_a_declaration = format!("#[cfg(test)]\nmod helper;\n{planted}");
+    files.push(("start.rs".to_owned(), planted.replace('\n', "\r\n")));
+    files.push(("keeper.rs".to_owned(), in_test_module));
+    files.push(("updater/tests/wire.rs".to_owned(), planted));
+    files.push(("window/app.rs".to_owned(), after_a_declaration));
+    let found = leftover_clearers(&files);
+    let call = format!("crate::platform::{CLEAR_ENTRY}();");
+    assert_eq!(
+        found[2..],
+        [
+            format!("start.rs: {call}"),
+            format!("window/app.rs: {call}")
+        ],
+        "{found:?}"
+    );
+}
+
+/// The code lines of `files` (path, text) that name the sweep's entry, as
+/// `path: line`, trimmed. Skipped: paths with a `tests` component or named
+/// `tests.rs`, comment lines, and the rest of a file from a line
+/// `#[cfg(test)]` followed by the line `mod tests {` (or `pub(crate) mod
+/// tests {`, the form `instance.rs` and two files of `examples/` use). A
+/// test-only declaration such as `mod helper;` does not end the reading:
+/// product code may follow it.
+fn leftover_clearers(files: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, text) in files {
+        let in_tests = name
+            .split('/')
+            .any(|part| part == "tests" || part == "tests.rs");
+        if in_tests {
+            continue;
+        }
+        let text = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let test_module = *line == "#[cfg(test)]"
+                && lines.get(at + 1).is_some_and(|next| {
+                    *next == "mod tests {" || *next == "pub(crate) mod tests {"
+                });
+            if test_module {
+                break;
+            }
+            let trimmed = line.trim();
+            if !trimmed.starts_with("//") && trimmed.contains(CLEAR_ENTRY) {
+                found.push(format!("{name}: {trimmed}"));
+            }
+        }
+    }
+    found
 }
 
 #[test]

@@ -29,8 +29,8 @@ pub(crate) const MAX_PAYLOAD: u64 = 256 * 1024 * 1024;
 /// The longest signed file name read, in bytes: one file name on macOS
 /// holds 255 bytes, and the download writes the name with `.part` after it.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
 pub(crate) const MAX_FILE_NAME: usize = 250;
 
@@ -219,8 +219,8 @@ pub(crate) fn macos_payload(verified: &[u8]) -> Result<Payload, PayloadError> {
 /// `-`, ending in `.zip`: a name that cannot leave the update directory or
 /// meet one of its entries.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
 pub(crate) fn is_file_name(name: &str) -> bool {
     name.len() <= MAX_FILE_NAME
