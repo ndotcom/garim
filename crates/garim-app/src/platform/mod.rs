@@ -35,7 +35,7 @@
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -95,7 +95,13 @@ mod windows;
 
 pub use lock_watch::LockWatch;
 pub(crate) use update_bundle::{BundleRefusal, UpdateExpected};
-pub(crate) use update_swap::Swapped;
+#[expect(
+    unused_imports,
+    reason = "read by the update's install, which is not built"
+)]
+pub(crate) use update_dir::update_dir;
+pub(crate) use update_swap::{AtPath, InPlaceRefusal, PutBackFor, Swapped, Unmoved};
+pub(crate) use update_unpack::UnpackError;
 
 /// The system this build runs on, for what differs by system in the
 /// window: its frame and some wording.
@@ -1519,6 +1525,51 @@ pub(crate) fn swap_update_bundle(update_dir: &Path, expected: &UpdateExpected<'_
     }
 }
 
+/// The product's unpack of `zip` into `<update_dir>/new` (ADR-0029, R3):
+/// on macOS `update_unpack`'s unpack with the system's tools, under its
+/// contract (both paths absolute; something already at `new` is
+/// [`UnpackError::Place`] and is left; after `new` was made any error
+/// removes `new` and `zip`); on every other system [`UnpackError::Place`]
+/// before anything is made or run (nothing installs there). Blocks until
+/// the tools end, and nothing ends them early: call it off the window's
+/// thread. Logs nothing.
+#[cfg_attr(
+    any(not(test), target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built; on macOS no test calls it, since it runs the system's tools"
+    )
+)]
+pub(crate) fn unpack_update_at(zip: &Path, update_dir: &Path) -> Result<PathBuf, UnpackError> {
+    #[cfg(target_os = "macos")]
+    {
+        update_unpack::unpack_update(zip, update_dir, &mut update_unpack::SystemTools)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (zip, update_dir);
+        Err(UnpackError::Place)
+    }
+}
+
+/// Removes `<update_dir>/new` and everything in it (`remove_tree`), the
+/// tree an unpack made; whether it is gone. Nothing standing at `new` is
+/// a clean answer, `true`: there is nothing to discard. Logs nothing.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the update's install, which is not built"
+    )
+)]
+pub(crate) fn discard_unpacked(update_dir: &Path) -> bool {
+    let new = update_dir.join("new");
+    match std::fs::symlink_metadata(&new) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        _ => update_dir::remove_tree(&new),
+    }
+}
+
 /// The entry of the update bundle's check, on a scratch directory of each
 /// test's own under the temporary directory.
 #[cfg(test)]
@@ -2309,6 +2360,92 @@ mod tests {
                 assert!(arm.iter().any(|line| line.contains(name)), "{name}");
             }
         }
+    }
+
+    /// Where nothing installs, the unpack entry refuses before it makes or
+    /// runs anything: no `new` appears in the scratch update directory.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_unpack_entry_refuses_where_no_garim_installs() {
+        let scratch = crate::instance::tests::Scratch::new("unpack-entry-elsewhere");
+        let update_dir = scratch.dir().join("update");
+        std::fs::create_dir_all(&update_dir).unwrap();
+        let zip = update_dir.join("Garim-0.1.1-macos-arm64.zip");
+        std::fs::write(&zip, b"zip").unwrap();
+        assert_eq!(unpack_update_at(&zip, &update_dir), Err(UnpackError::Place));
+        assert!(std::fs::symlink_metadata(update_dir.join("new")).is_err());
+        assert!(zip.exists());
+    }
+
+    /// The code lines of the unpack entry's macOS arm, read as the swap
+    /// entry's are.
+    fn unpack_entry_macos_arm(text: &str) -> Vec<String> {
+        let text = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("pub(crate) fn unpack_update_at("))
+            .expect("the entry");
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| line.trim() == "#[cfg(not(target_os = \"macos\"))]")
+                .expect("the other arm");
+        lines[start..end]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// No test may call the unpack entry on macOS (it runs the system's
+    /// tools), so what it hands on is read from its source: the module's
+    /// unpack, called with the zip, then the update directory, then the
+    /// system's tools, read without white space. The file is read in both
+    /// line endings.
+    #[test]
+    fn the_unpack_entry_hands_on_the_system_tools() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
+        let lf = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let call = "update_unpack::unpack_update(zip,update_dir,&mutupdate_unpack::SystemTools)";
+        for text in [lf, crlf] {
+            let arm: String = unpack_entry_macos_arm(&text)
+                .concat()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert!(arm.contains(call), "{arm}");
+        }
+    }
+
+    /// An update directory with `new` holding a tree, and `old` beside it.
+    fn update_dir_with_new(scratch: &crate::instance::tests::Scratch) -> PathBuf {
+        let update_dir = scratch.dir().join("update");
+        let inner = update_dir.join("new").join("Garim.app").join("Contents");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("Info.plist"), b"plist").unwrap();
+        std::fs::create_dir_all(update_dir.join("old")).unwrap();
+        update_dir
+    }
+
+    #[test]
+    fn the_discard_removes_new_and_nothing_beside_it() {
+        let scratch = crate::instance::tests::Scratch::new("discard-new");
+        let update_dir = update_dir_with_new(&scratch);
+        assert!(discard_unpacked(&update_dir));
+        assert!(std::fs::symlink_metadata(update_dir.join("new")).is_err());
+        assert!(update_dir.join("old").is_dir());
+    }
+
+    #[test]
+    fn the_discard_of_nothing_is_a_clean_answer() {
+        let scratch = crate::instance::tests::Scratch::new("discard-nothing");
+        let update_dir = scratch.dir().join("update");
+        std::fs::create_dir_all(&update_dir).unwrap();
+        assert!(discard_unpacked(&update_dir));
+        assert!(discard_unpacked(&scratch.dir().join("never-made")));
     }
 
     #[test]

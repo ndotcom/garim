@@ -43,6 +43,14 @@ pub(crate) mod conditions;
 )]
 mod download;
 mod fetch;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nothing in the product constructs the install's machine"
+    )
+)]
+mod install;
 mod manifest;
 mod redirect;
 pub(crate) mod schedule;

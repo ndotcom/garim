@@ -224,6 +224,25 @@ fn finish(out: File, part: &Path, target: &Path) -> Result<PathBuf, DownloadErro
     Ok(target.to_path_buf())
 }
 
+/// Whether the file at `path` has the SHA-256 `sha256_hex`, 64 lower-case
+/// hexadecimal digits (an upper-case spelling never matches): the file is
+/// read in pieces of [`CHUNK`] bytes, so its size costs no memory. Fails
+/// when the file cannot be opened or read. Writes and logs nothing.
+pub(crate) fn file_matches(path: &Path, sha256_hex: &str) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut hasher = Sha256::new();
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(buffer.get(..read).unwrap_or_default()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(hex(&hasher.finalize()) == sha256_hex)
+}
+
 /// Lower-case hexadecimal, two digits a byte.
 fn hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len() * 2);
