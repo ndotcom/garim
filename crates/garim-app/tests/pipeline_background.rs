@@ -915,9 +915,11 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() 
 /// The hung-run half of
 /// `background_draws_no_matte_output_when_multiclass_model_errors_or_times_out`
 /// in the order that failed on a slow runner: the preparation returns only
-/// after frame 3, so the switch frame is composed with the landscape
-/// model's matte of the frame before it. The test proves it ran that order:
-/// the frame at which the multiclass model is first in use had a matte.
+/// after frame 3 was stepped, and each frame is stepped only once the
+/// segmenter has taken the one before it. The test proves it ran that
+/// order: the first frame the multiclass model was run on (the frame its
+/// held run is on, the switch frame) is frame 4 or later, and that frame's
+/// own send had a usable matte, the landscape model's of the frame before.
 #[test]
 fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out_also_when_the_preparation_is_late()
  {
@@ -932,31 +934,33 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out_al
         let sent = step(&mut harness, 1);
         drawn_and_covered(&harness, 1, &sent, background);
         harness.preparation.wait_held(1);
-        for n in 2..=3 {
-            // Frame 1 builds the landscape segmenter; its runs start at 2.
-            if n >= 3 {
-                harness.segmenter.wait_frame(n - 1);
-            }
-            let sent = step(&mut harness, n);
-            drawn_and_covered(&harness, n, &sent, background);
-        }
-        harness.preparation.release();
-        harness.preparation.wait_calls(1);
-        let mut n = 4;
-        loop {
+        // Whether each frame's own send had a usable matte, by number.
+        let mut with_matte = [false; 16];
+        // Frame 1 builds the landscape segmenter; its runs start at 2.
+        let mut n = 2;
+        let switch = loop {
             assert!(n < 10, "{background:?}: never switched");
-            harness.segmenter.wait_frame(n - 1);
+            if n == 4 {
+                harness.preparation.release();
+                harness.preparation.wait_calls(1);
+            }
             let sent = step(&mut harness, n);
             drawn_and_covered(&harness, n, &sent, background);
-            let status = status_of_last_sent(&harness);
+            with_matte[n as usize] = status_of_last_sent(&harness).matte_available;
+            // The segmenter took frame `n`: the landscape model ran it, or
+            // the multiclass model's run on it is held (recorded before
+            // the frame counts as taken).
+            harness.segmenter.wait_frame(n);
             n += 1;
-            if harness.choice.kind() == SegmenterKind::Multiclass {
-                // The late order: the switch frame was drawn with the
-                // landscape model's matte of the frame before it.
-                assert!(status.matte_available, "{background:?} {}", n - 1);
-                break;
+            if let Some(held) = harness.segmenter.held_frame() {
+                break held;
             }
-        }
+        };
+        assert!(
+            with_matte[switch as usize],
+            "{background:?}: the switch frame {switch} was drawn without a matte"
+        );
+        assert!(switch >= 4, "{background:?}: switched at frame {switch}");
         not_answering_then_waiting(&mut harness, n, background);
     }
 }
@@ -977,10 +981,10 @@ fn drawn_and_covered(harness: &Harness, n: u32, sent: &Sent, background: Backgro
 ///
 /// One more frame may be needed: the two fields follow capture time by two
 /// rules. The inference thread declares `NotAnswering` when the hung run's
-/// age is AT LEAST the hold bound (`src/pipeline/inference.rs:716-721`, at
-/// `origin/main` 2ced8707); the output thread sets `background_waiting`
-/// when the time since the last frame with a matte is MORE than it
-/// (`src/pipeline/output.rs:917-940`). When the switch frame was composed
+/// age is AT LEAST the hold bound (`past_bound` in
+/// `src/pipeline/inference.rs`); the output thread sets
+/// `background_waiting` when the time since the last frame with a matte is
+/// MORE than it (`note_matte` in `src/pipeline/output.rs`). When the switch frame was composed
 /// with the previous frame's matte (a preparation that returned late), the
 /// two clocks stand at the same frame and the flag follows one frame after
 /// `NotAnswering`.
