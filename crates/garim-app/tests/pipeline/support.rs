@@ -629,6 +629,9 @@ struct ProbeState {
     alive: u64,
     holds: u64,
     releases: u64,
+    /// The frame number of the first scripted segmenter run that was
+    /// held, recorded before that frame counts as seen.
+    held_frame: Option<u32>,
 }
 
 impl Probe {
@@ -850,6 +853,20 @@ impl Probe {
 
     pub fn wait_frame(&self, n: u32) {
         self.wait(|state| state.seen & (1 << n) != 0);
+    }
+
+    /// The frame number of the first scripted segmenter run that was held,
+    /// if one was. Recorded before that run's frame counts as seen, so after
+    /// [`Probe::wait_frame`] for frame `n` it says whether `n` was held.
+    pub fn held_frame(&self) -> Option<u32> {
+        self.lock().held_frame
+    }
+
+    /// Records `n` as the held frame unless one was recorded before.
+    fn note_held_frame(&self, n: u32) {
+        self.change(|state| {
+            state.held_frame.get_or_insert(n);
+        });
     }
 
     /// Waits until `holds` holds were entered.
@@ -2641,10 +2658,14 @@ pub fn input_frame_number_for(kind: SegmenterKind, input: &[f32]) -> u32 {
 impl Segment for ScriptedSegmenter {
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
         let n = input_frame_number_for(self.kind, input);
+        let step = (self.script)(n);
+        if matches!(step, SegmentStep::Hold) {
+            self.probe.note_held_frame(n);
+        }
         self.probe.enter(n);
         let own = probabilities.len().min(self.kind.len());
         let probabilities = &mut probabilities[..own];
-        match (self.script)(n) {
+        match step {
             SegmentStep::Probabilities(p) => probabilities.fill(p),
             SegmentStep::Fail(error) => return Err(error),
             SegmentStep::Panic => panic!("scripted segmenter panic on frame {n}"),
