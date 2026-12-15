@@ -823,6 +823,29 @@ impl Probe {
         assert!(!wait.timed_out(), "a held stage was never released");
     }
 
+    /// [`Probe::hold`] with no time limit: the scripted PREPARATION's hold.
+    /// A held preparation's subject is often "it never returns", and the
+    /// guard's panic would END the preparation, which the product answers
+    /// (its mark cleared, a later loop asks again) and so changes what the
+    /// test observes once the test runs longer than the guard. Nothing is
+    /// left parked: the test releases it, or the harness's drop does
+    /// (`release_all`, also on an unwinding test). What is given up: a
+    /// regression in which a stop WAITS for a held preparation now fails at
+    /// nextest's slow-test limit, not after the guard. The other stages'
+    /// holds keep the guard.
+    fn hold_until_released(&self) {
+        let mut state = self.lock();
+        let index = state.holds;
+        state.holds += 1;
+        self.changed.notify_all();
+        while state.releases <= index {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// Lets the oldest unreleased hold go on.
     pub fn release(&self) {
         self.change(|state| state.releases += 1);
@@ -2556,8 +2579,8 @@ pub enum PrepareStep {
     /// The preparation fails.
     Fail,
     Panic,
-    /// Wait until released (one of the preparation probe's holds), then a
-    /// segmenter.
+    /// Wait until released (one of the preparation probe's holds), with no
+    /// time limit ([`Probe::hold_until_released`]), then a segmenter.
     Hold,
     /// Wait until released as `Hold` does, then panic (counted on the
     /// preparation's probe first, [`Probe::wait_panics`]).
@@ -2589,9 +2612,9 @@ pub fn preparation_factory(
             PrepareStep::Ready => {}
             PrepareStep::Fail => return Err(SEGMENT_FATAL),
             PrepareStep::Panic => panic!("scripted preparation panic"),
-            PrepareStep::Hold => probe.hold(),
+            PrepareStep::Hold => probe.hold_until_released(),
             PrepareStep::HoldThenPanic => {
-                probe.hold();
+                probe.hold_until_released();
                 probe.change(|state| state.panics += 1);
                 panic!("scripted preparation panic after its hold");
             }
