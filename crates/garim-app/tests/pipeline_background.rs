@@ -933,7 +933,10 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out_al
         drawn_and_covered(&harness, 1, &sent, background);
         harness.preparation.wait_held(1);
         for n in 2..=3 {
-            harness.segmenter.wait_frame(n - 1);
+            // Frame 1 builds the landscape segmenter; its runs start at 2.
+            if n >= 3 {
+                harness.segmenter.wait_frame(n - 1);
+            }
             let sent = step(&mut harness, n);
             drawn_and_covered(&harness, n, &sent, background);
         }
