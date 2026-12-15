@@ -1355,9 +1355,10 @@ the macOS bundle's line. 문제 진단 is not in 0.1.0.
    wide and has no monospace face): every word in order, the header's
    three lines and the sample notices kept as lines, its headings as
    headings. The text is English in both languages, the only form of
-   the licence that has effect; above it one line in the user's
-   language says so ("GNU General Public License의 원문이에요. 원문은
-   영어예요."). The text cannot be selected or copied: the window's
+   the licence that has effect, and the screen begins with the
+   licence's own first line: no sentence of Garim's stands above it
+   (the maintainer, 2026-12-15: "첫번째줄의 설명은 없어도 될 것 같아.
+   바로 전문으로 시작"). The text cannot be selected or copied: the window's
    system clipboard is off; the precedents read all leave a licence
    text selectable, and switching the clipboard on is a change of its
    own. Back returns to the licence screen at the scroll position it
