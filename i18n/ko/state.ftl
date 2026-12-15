@@ -55,6 +55,20 @@ state-strip-background-unavailable-blur = 배경 효과를 쓸 수 없어서 화
 state-strip-background-unavailable-image = 배경 효과를 쓸 수 없어서 배경 이미지만 보내고 있어요
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-unavailable-solid = 배경 효과를 쓸 수 없어서 단색 화면만 보내고 있어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-large = 15MB보다 큰 그림은 쓸 수 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-wide = 한 변이 4096픽셀보다 긴 그림은 쓸 수 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-unreadable = 이 파일은 PNG나 JPEG 그림으로 읽을 수 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-empty = 이 그림에는 그릴 부분이 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-kept = 내 그림을 저장하지 못해서 쓰지 않았어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-removed = 내 그림 파일을 지우지 못했어요
+state-strip-own-missing = 내 그림을 찾을 수 없어요. 다시 골라 주세요
+state-strip-own-covers-little = 내 그림이 얼굴을 다 가리지 못해요
 state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요
 state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요
 # draft (covering off): not yet confirmed by the maintainer

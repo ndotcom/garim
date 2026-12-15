@@ -99,6 +99,10 @@ criterion = "0.8"
 # reads and writes the user's own picture in garim-app (ADR-0030); already
 # in the lock through eframe.
 png = "0.18"
+# The system's open panel for the user's own picture, asynchronous, on
+# macOS and Windows (ADR-0030, ADR-0010). No default features: no GTK or
+# portal backend, no async runtime.
+rfd = { version = "0.18", default-features = false }
 gungraun = "0.20"
 
 [workspace.lints.rust]

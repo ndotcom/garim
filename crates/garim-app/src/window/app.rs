@@ -3948,7 +3948,7 @@ fn paint(
             ui,
             strings,
             choices,
-            pictures,
+            (pictures, &controls::OwnRow::default()),
             has_segmenter,
             can_pick,
             link_ring,

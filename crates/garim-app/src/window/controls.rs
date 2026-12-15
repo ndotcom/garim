@@ -4,7 +4,8 @@
 //! 비활성), below it the middle control the mode selects, in a slot of one
 //! fixed height (two mask-shape buttons (마스크 종류), a divider and the
 //! six colour swatches (마스크 색상), the three mosaic sizes, the six
-//! emoji, or under 비활성 one sentence and no control), and below the slot
+//! emoji and the user's own picture as a seventh tile while there is one,
+//! or under 비활성 one sentence and no control), and below the slot
 //! 배경, a segmented control of three (그대로, 흐림, 이미지).
 //!
 //! Invariants:
@@ -37,7 +38,19 @@
 //!   that place never carry. Its node is registered before the 배경 group,
 //!   from the effect as the pass began, so the keyboard order is the order
 //!   seen; it is painted after the group, from this pass's choice, so a
-//!   change of effect shows or hides it in the same pass.
+//!   change of effect shows or hides it in the same pass. The other
+//!   exceptions are the own picture's links at the right of the 이모지
+//!   label row ([`OwnRow`]): 지우기 and the link that opens the system's
+//!   file panel. They carry no chevron (neither opens a screen of the
+//!   window), are registered before the emoji group in that order, and are
+//!   never drawn or described as disabled, since a focused control that
+//!   turns disabled loses the focus.
+//! - The own picture's tile is an ordinary item of the emoji group: an
+//!   arrow or a click chooses it and opens nothing, because a radio item
+//!   that opened a panel when arrowed to would change the context on focus
+//!   (WCAG 3.2.1). Adding a picture is the link's, outside the group, as
+//!   GNOME's Background panel has its "Add Picture…" button outside the
+//!   grid.
 //! - Sizes, gaps, radii and colours are `design/components.css`'s (`.seg`,
 //!   `.group .label`, `.swatches`, `.swatch`, `.picked`) through
 //!   [`tokens`]; the few lengths the CSS writes as literals with no token
@@ -52,7 +65,7 @@ use egui::{
     WidgetText, epaint::QuadraticBezierShape, pos2, vec2,
 };
 use garim_core::{CoverStyle, Covering};
-use garim_render::{BackgroundEffect, EmojiChoice, MaskKind, MosaicSize};
+use garim_render::{BackgroundEffect, EmojiChoice, MaskKind, MosaicSize, OwnPick};
 
 use crate::i18n::Strings;
 use crate::settings::{ALL_MASK_SHAPES, OFFERED_STYLES, Swatch, UserSettings};
@@ -126,6 +139,12 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     EMOJI_IDS[3],
     EMOJI_IDS[4],
     EMOJI_IDS[5],
+    OWN_ID,
+    OWN_ADD_ID,
+    OWN_CHANGE_ID,
+    OWN_CHANGE_NAME_ID,
+    OWN_REMOVE_ID,
+    OWN_REMOVE_NAME_ID,
     BACKGROUND_ID,
     BACKGROUND_IDS[0],
     BACKGROUND_IDS[1],
@@ -237,15 +256,33 @@ const EMOJI_IDS: [&str; 6] = [
     "controls-emoji-panda",
 ];
 
+/// The seventh emoji tile, the user's own picture, after [`EMOJI`]'s.
+const OWN_ID: &str = "controls-emoji-own";
+const OWN_INDEX: usize = EMOJI.len();
+/// The link that opens the file panel while it stands alone.
+const OWN_ADD_ID: &str = "controls-own-add";
+/// The same link beside 지우기: shorter, named in full on its node.
+const OWN_CHANGE_ID: &str = "controls-own-change";
+const OWN_CHANGE_NAME_ID: &str = "controls-own-change-name";
+/// 지우기, shown and named.
+const OWN_REMOVE_ID: &str = "controls-own-remove";
+const OWN_REMOVE_NAME_ID: &str = "controls-own-remove-name";
+/// The empty own tile's description: the strip's sentence for a picture
+/// that cannot be found, so that the tile says it where the user acts.
+const OWN_MISSING_ID: &str = "state-strip-own-missing";
+
 /// The emoji tiles' pictures: the cover's own bundled files
 /// ([`crate::artwork::emoji_png`]), decoded and uploaded once, the first
 /// time the tiles are shown, with mipmaps so the 512 px pictures drawn at
 /// 32 px do not alias. A picture that does not decode leaves its tile
-/// empty.
+/// empty. The own picture's tile has one texture per pick, uploaded when
+/// the pick held differs from the one uploaded and dropped when nothing is
+/// held.
 pub(crate) struct EmojiPictures {
     /// In [`EMOJI`]'s order.
     sources: [&'static [u8]; 6],
     textures: Option<[Option<TextureHandle>; 6]>,
+    own: Option<(OwnPick, TextureHandle)>,
 }
 
 impl EmojiPictures {
@@ -258,6 +295,7 @@ impl EmojiPictures {
         EmojiPictures {
             sources,
             textures: None,
+            own: None,
         }
     }
 
@@ -265,6 +303,48 @@ impl EmojiPictures {
         let sources = &self.sources;
         self.textures
             .get_or_insert_with(|| std::array::from_fn(|index| upload(ctx, sources[index], index)))
+    }
+
+    /// The own picture's texture for `tile` (the slot's pick, side and
+    /// straight RGBA), uploaded only when its pick differs from the one
+    /// uploaded; none, and the old one dropped, when nothing is held or the
+    /// pixels are not a square of that side.
+    fn own_texture(
+        &mut self,
+        ctx: &egui::Context,
+        tile: Option<&(OwnPick, u32, Arc<[u8]>)>,
+    ) -> Option<TextureHandle> {
+        let Some((pick, side, rgba)) = tile else {
+            self.own = None;
+            return None;
+        };
+        if self.own.as_ref().is_none_or(|(held, _)| held != pick) {
+            self.own = own_image(*side, rgba).map(|image| {
+                (
+                    *pick,
+                    ctx.load_texture("garim-emoji-own", image, mipmapped()),
+                )
+            });
+        }
+        self.own.as_ref().map(|(_, texture)| texture.clone())
+    }
+}
+
+/// The own picture's straight RGBA as an image, when it holds exactly
+/// `side` squared pixels: the slot promises it, and a wrong length would
+/// make egui panic on the window's thread.
+fn own_image(side: u32, rgba: &[u8]) -> Option<egui::ColorImage> {
+    let side = usize::try_from(side).ok().filter(|side| *side > 0)?;
+    let length = side.checked_mul(side)?.checked_mul(4)?;
+    (length == rgba.len()).then(|| egui::ColorImage::from_rgba_unmultiplied([side, side], rgba))
+}
+
+/// Linear filtering with mipmaps, so pictures of hundreds of pixels drawn
+/// at 32 px do not alias.
+fn mipmapped() -> TextureOptions {
+    TextureOptions {
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..TextureOptions::LINEAR
     }
 }
 
@@ -284,11 +364,32 @@ fn upload(ctx: &egui::Context, png: &[u8], index: usize) -> Option<TextureHandle
     };
     let side = [icon.width as usize, icon.height as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(side, &icon.rgba);
-    let options = TextureOptions {
-        mipmap_mode: Some(egui::TextureFilter::Linear),
-        ..TextureOptions::LINEAR
-    };
-    Some(ctx.load_texture(format!("garim-emoji-{index}"), image, options))
+    Some(ctx.load_texture(format!("garim-emoji-{index}"), image, mipmapped()))
+}
+
+/// What the 이모지 row knows of the user's own picture for one pass. No
+/// `Debug`: the tile holds pixels, which are never logged.
+#[derive(Clone, Default)]
+pub(crate) struct OwnRow {
+    /// The picture the slot holds: its pick, its side and its straight
+    /// RGBA (`OwnCovers::tile`); none while nothing is held.
+    pub(crate) tile: Option<(OwnPick, u32, Arc<[u8]>)>,
+    /// Whether the system has a file panel: only then is the link that
+    /// adds or changes the picture shown.
+    pub(crate) panel: bool,
+    /// Whether 지우기 (first) and the add/change link (second) draw the
+    /// focus ring while focused: false while one holds a focus the caller
+    /// gave it after an act made with the pointer.
+    pub(crate) rings: [bool; 2],
+}
+
+/// What one of the own picture's links asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnAsk {
+    /// The add/change link: open the system's file panel.
+    Pick,
+    /// 지우기: take the own picture away.
+    Remove,
 }
 
 /// What the controls did in one pass.
@@ -304,6 +405,8 @@ pub(crate) struct ControlsOutput {
     /// The link 이미지 바꾸기 was activated (a primary click, or a first
     /// Enter or Space while it has the focus).
     pub(crate) change_picture: bool,
+    /// One of the own picture's links was activated, as the link above.
+    pub(crate) own: Option<OwnAsk>,
 }
 
 /// Draws the controls for one pass under what `ui` has placed, at the
@@ -316,12 +419,13 @@ pub(crate) struct ControlsOutput {
 /// only then, under 이미지 with the model, is the link 이미지 바꾸기 shown
 /// ([`link_drawn`]). `link_ring` says whether the link draws its focus
 /// ring while focused: false while it holds a focus the caller gave it
-/// after a return made with the pointer.
+/// after a return made with the pointer. The 이모지 row draws `pictures`
+/// and what `emoji_row.1` says of the user's own picture ([`OwnRow`]).
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
     (user, covering): (&UserSettings, Covering),
-    pictures: &mut EmojiPictures,
+    emoji_row: (&mut EmojiPictures, &OwnRow),
     has_segmenter: bool,
     can_pick: bool,
     link_ring: bool,
@@ -352,7 +456,7 @@ pub(crate) fn controls(
     }
     // From the style and covering chosen in this very pass, so the slot
     // never shows the old mode's control for a frame.
-    middle_control(ui, strings, slot, (&mut next, now_covering), pictures);
+    let own_ask = middle_control(ui, strings, slot, (&mut next, now_covering), emoji_row);
     let background_row = Rect::from_min_size(
         pos2(inner.left(), slot.bottom() + space::X4),
         vec2(inner.width(), GROUP_HEIGHT),
@@ -371,7 +475,7 @@ pub(crate) fn controls(
         paint_link(
             ui,
             link_rect,
-            &text,
+            (&text, true),
             link.as_ref().map(|(response, _)| response),
             link_ring,
         );
@@ -380,6 +484,7 @@ pub(crate) fn controls(
         chosen: (next != *user).then_some(next),
         covering: (now_covering != covering).then_some(now_covering),
         change_picture: link.is_some_and(|(_, activated)| activated),
+        own: own_ask,
     }
 }
 
@@ -407,15 +512,16 @@ fn link_rect(row: Rect) -> Rect {
     )
 }
 
-/// The link `id`'s node over `rect`, named `text`, with the pointing hand
-/// on hover; whether it was activated in this pass ([`pressed`]). Used by
-/// the main view's 이미지 바꾸기, the only way to the picker; paint it with
-/// [`paint_link`].
-pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, text: &str) -> (Response, bool) {
+/// The link `id`'s node over `rect`, named `name` (its accessible name,
+/// which may say more than the text painted), with the pointing hand on
+/// hover, never disabled; whether it was activated in this pass
+/// ([`pressed`]). Used by the main view's 이미지 바꾸기, the only way to the
+/// picker, and by the own picture's links; paint it with [`paint_link`].
+pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, name: &str) -> (Response, bool) {
     let response = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, text));
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name));
     let activated = pressed(ui, &response);
     (response, activated)
 }
@@ -423,11 +529,19 @@ pub(crate) fn link_node(ui: &mut Ui, id: Id, rect: Rect, text: &str) -> (Respons
 /// The link painted in `rect`: a faint fill while hovered, the focus ring
 /// while it has the focus and `ring` is true, the text right-aligned in
 /// `t4-medium` `fg-neutral` (cut with an ellipsis if it does not fit) and
-/// the chevron in its box at the right end. `response` is its node's, when
+/// with `chevron`, the chevron in its box at the right end (a link to a
+/// screen of the window has it; one that acts in place or opens the
+/// system's panel has none). `response` is its node's, when
 /// it has one in this pass ([`link_node`]). `ring` is false while the link
 /// holds a focus given after a return made with the pointer: the ring is
 /// for keyboard focus only.
-pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Response>, ring: bool) {
+pub(crate) fn paint_link(
+    ui: &Ui,
+    rect: Rect,
+    (text, chevron): (&str, bool),
+    response: Option<&Response>,
+    ring: bool,
+) {
     let palette = tokens::palette(ui.ctx().theme());
     let painter = ui.painter();
     let corners = CornerRadius::same(radius::R2 as u8);
@@ -438,11 +552,14 @@ pub(crate) fn paint_link(ui: &Ui, rect: Rect, text: &str, response: Option<&Resp
         focus_ring(painter, rect, radius::R2, palette);
     }
     let colour = palette.fg_neutral.color32();
-    let centre = pos2(rect.right() - CHEVRON_BOX / 2.0, rect.center().y);
-    icons::paint(painter, Icon::ChevronRight, centre, CHEVRON_BOX, colour);
-    let room = (rect.width() - CHEVRON_BOX - space::X1).max(0.0);
+    let mut right = rect.right();
+    if chevron {
+        let centre = pos2(rect.right() - CHEVRON_BOX / 2.0, rect.center().y);
+        icons::paint(painter, Icon::ChevronRight, centre, CHEVRON_BOX, colour);
+        right -= CHEVRON_BOX + space::X1;
+    }
+    let room = (right - rect.left()).max(0.0);
     let galley = one_row(painter, text, &tokens::T4_MEDIUM, colour, room);
-    let right = rect.right() - CHEVRON_BOX - space::X1;
     painter.galley(
         pos2(right - galley.size().x, rect.top()),
         galley,
@@ -546,17 +663,23 @@ fn style_control(
 
 /// The middle control of `next`'s mode, in `slot`; writes its choice into
 /// `next`. While covering is off the slot holds only [`off_note`]: no
-/// swatch, size or emoji, since none of them is used then.
+/// swatch, size or emoji, since none of them is used then. Returns what an
+/// own picture's link asked for, which only the 이모지 row has.
 fn middle_control(
     ui: &mut Ui,
     strings: &Strings,
     slot: Rect,
     (next, covering): (&mut UserSettings, Covering),
-    pictures: &mut EmojiPictures,
-) {
+    emoji_row: (&mut EmojiPictures, &OwnRow),
+) -> Option<OwnAsk> {
     if covering != Covering::On {
         off_note(ui, slot, &strings.label(OFF_NOTE_ID));
-        return;
+        return None;
+    }
+    if next.style == CoverStyle::Emoji {
+        let (chosen, asked) = emoji(ui, strings, slot, next.emoji, emoji_row);
+        next.emoji = chosen.unwrap_or(next.emoji);
+        return asked;
     }
     match next.style {
         CoverStyle::Mask => {
@@ -578,12 +701,10 @@ fn middle_control(
                 next.mosaic = MOSAICS[index];
             }
         }
-        CoverStyle::Emoji => {
-            if let Some(index) = emoji(ui, strings, slot, next.emoji, pictures) {
-                next.emoji = EMOJI[index];
-            }
-        }
+        // Drawn above.
+        CoverStyle::Emoji => {}
     }
+    None
 }
 
 /// The sentence of the slot under 비활성, at the label row's place in
@@ -1004,45 +1125,186 @@ pub(crate) fn tick(painter: &Painter, centre: Pos2, side: f32, colour: Color32) 
     painter.line(points, Stroke::new(side / 8.0, colour));
 }
 
-/// 이모지: the six pictures drawn bare at 32 px, the chosen one with the
-/// `.picked` badge on its top right corner.
+/// 이모지: the six pictures drawn bare at 32 px, then the user's own
+/// picture as a seventh tile while the slot holds one or the own choice is
+/// stored (with none held, an empty tile carrying the sentence that the
+/// picture cannot be found), the chosen one with the `.picked` badge on its
+/// top right corner; and before the group, the own picture's links
+/// ([`own_links`]). Returns the choice made in this pass, if it changed,
+/// and what a link asked for.
 fn emoji(
     ui: &mut Ui,
     strings: &Strings,
     slot: Rect,
     choice: EmojiChoice,
-    pictures: &mut EmojiPictures,
-) -> Option<usize> {
+    (pictures, own): (&mut EmojiPictures, &OwnRow),
+) -> (Option<EmojiChoice>, Option<OwnAsk>) {
     let palette = tokens::palette(ui.ctx().theme());
     let label = strings.label("controls-emoji");
-    let names = EMOJI_IDS.map(|id| strings.label(id));
-    let chosen = index_of(&EMOJI, choice);
-    let area = label_row(ui, slot, &label, false);
+    let stored = matches!(choice, EmojiChoice::Own(_));
+    let with_own = stored || own.tile.is_some();
+    let mut names: Vec<String> = EMOJI_IDS.iter().map(|id| strings.label(id)).collect();
+    names.extend(with_own.then(|| strings.label(OWN_ID)));
+    // The own choice is the own tile's, never a bundled tile's by default.
+    let chosen = if stored {
+        OWN_INDEX
+    } else {
+        index_of(&EMOJI, choice)
+    };
+    let area = label_row(ui, slot, &label, with_own || own.panel);
+    // Before the group, so the links come first in the keyboard order.
+    let asked = own_links(ui, strings, slot, (own, with_own));
     let items = row_items(area, &names);
-    let row = row_rect(&items);
+    let own_texture = pictures.own_texture(ui.ctx(), own.tile.as_ref());
     let textures = pictures.textures(ui.ctx());
     let id = Id::unique("garim-controls-emoji");
-    group(
+    let picked = group(
         ui,
         id,
-        row,
+        row_rect(&items),
         &label,
         &items,
         chosen,
         |painter, index, item, look| {
-            if look.focus_ring {
-                focus_ring(painter, item.rect, 0.0, palette);
-            }
-            if let Some(texture) = &textures[index] {
-                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-                let shape = egui::epaint::RectShape::filled(item.rect, 0, Color32::WHITE);
-                painter.add(shape.with_texture(texture.id(), uv));
-            }
-            if look.chosen {
-                badge(painter, item.rect, palette);
-            }
+            let texture = textures
+                .get(index)
+                .map_or(own_texture.as_ref(), Option::as_ref);
+            let empty = index == OWN_INDEX && texture.is_none();
+            emoji_tile(painter, item.rect, (texture, empty), look, palette);
         },
-    )
+    );
+    // The own choice stored and nothing held: the picture cannot be found.
+    if with_own && own.tile.is_none() {
+        let missing = strings.label(OWN_MISSING_ID);
+        ui.ctx()
+            .accesskit_node_builder(item_id(id, OWN_INDEX), |node| {
+                node.set_description(missing.as_str());
+            });
+    }
+    (picked.map(emoji_choice), asked)
+}
+
+/// One emoji tile in `rect`: its picture, or with `empty` the neutral fill
+/// of the own tile that has no picture (a bundled picture that does not
+/// decode leaves its tile bare); the ring under the badge.
+fn emoji_tile(
+    painter: &Painter,
+    rect: Rect,
+    (texture, empty): (Option<&TextureHandle>, bool),
+    look: ItemLook,
+    palette: &Palette,
+) {
+    if look.focus_ring {
+        focus_ring(painter, rect, 0.0, palette);
+    }
+    if let Some(texture) = texture {
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let shape = egui::epaint::RectShape::filled(rect, 0, Color32::WHITE);
+        painter.add(shape.with_texture(texture.id(), uv));
+    } else if empty {
+        painter.rect_filled(rect, 0, palette.bg_neutral_weak_alpha.color32());
+    }
+    if look.chosen {
+        badge(painter, rect, palette);
+    }
+}
+
+/// The choice of the emoji tile at `index`: a bundled emoji, or past them
+/// the own picture, stored under its fixed name.
+fn emoji_choice(index: usize) -> EmojiChoice {
+    EMOJI
+        .get(index)
+        .copied()
+        .unwrap_or(EmojiChoice::Own(OwnPick::STORED))
+}
+
+/// The id of the link that adds or changes the own picture, so the caller
+/// can give it the keyboard focus after 지우기.
+pub(crate) fn own_add_link() -> Id {
+    Id::unique("garim-controls-own-add")
+}
+
+fn own_remove_link() -> Id {
+    Id::unique("garim-controls-own-remove")
+}
+
+/// The own picture's links at the right end of `slot`'s label row, each a
+/// node and painted at once, 지우기 first, from the state as the pass
+/// began: 지우기 while `removable` (a picture held or the own choice
+/// stored); with a file panel, one link of one id that reads "add my
+/// picture" alone and "change" beside 지우기, so the long text never shares
+/// the row. Returns what the link activated in this pass asked for.
+fn own_links(
+    ui: &mut Ui,
+    strings: &Strings,
+    slot: Rect,
+    (own, removable): (&OwnRow, bool),
+) -> Option<OwnAsk> {
+    let remove = removable.then_some((OWN_REMOVE_ID, OWN_REMOVE_NAME_ID));
+    let add = own.panel.then_some(if removable {
+        (OWN_CHANGE_ID, OWN_CHANGE_NAME_ID)
+    } else {
+        (OWN_ADD_ID, OWN_ADD_ID)
+    });
+    let links = [remove, add]
+        .map(|link| link.map(|(text, name)| (strings.label(text), strings.label(name))));
+    let texts = [0, 1].map(|at| links[at].as_ref().map(|(text, _)| text.as_str()));
+    let rects = own_link_rects(ui.painter(), slot, texts);
+    let each = [
+        (own_remove_link(), OwnAsk::Remove),
+        (own_add_link(), OwnAsk::Pick),
+    ];
+    let mut asked = None;
+    for (at, (id, ask)) in each.into_iter().enumerate() {
+        let (Some((text, name)), Some(rect)) = (&links[at], rects[at]) else {
+            continue;
+        };
+        let (response, activated) = link_node(ui, id, rect, name);
+        paint_link(ui, rect, (text, false), Some(&response), own.rings[at]);
+        if activated {
+            asked = asked.or(Some(ask));
+        }
+    }
+    asked
+}
+
+/// The rects of 지우기 and the add/change link, for the `texts` shown, at
+/// the right end of `slot`'s label row. The add link alone takes the row's
+/// right half, as 이미지 바꾸기 does. With 지우기 each is as wide as its
+/// text in `t4-medium`, the add/change link at the right end and 지우기 the
+/// row's gap before it; 지우기 takes at most half of the right half, and
+/// the other link what is left, so a text that does not fit is cut (its
+/// full name is on its node) and neither link is ever empty.
+fn own_link_rects(painter: &Painter, slot: Rect, texts: [Option<&str>; 2]) -> [Option<Rect>; 2] {
+    let half = link_rect(slot);
+    let [Some(remove), add] = texts else {
+        return [None, texts[1].map(|_| half)];
+    };
+    let width = |text: &str, room: f32| {
+        let galley = one_row(
+            painter,
+            text,
+            &tokens::T4_MEDIUM,
+            Color32::PLACEHOLDER,
+            f32::INFINITY,
+        );
+        galley.size().x.ceil().min(room.max(0.0))
+    };
+    let at_right = |right: f32, width: f32| {
+        Rect::from_min_max(pos2(right - width, half.top()), pos2(right, half.bottom()))
+    };
+    let remove_room = if add.is_some() {
+        (half.width() - space::X2) / 2.0
+    } else {
+        half.width()
+    };
+    let remove_width = width(remove, remove_room);
+    let add_rect = add.map(|text| {
+        let room = half.width() - remove_width - space::X2;
+        at_right(half.right(), width(text, room))
+    });
+    let end = add_rect.map_or(half.right(), |rect| rect.left() - space::X2);
+    [Some(at_right(end, remove_width)), add_rect]
 }
 
 /// `.picked`: 14 px, overhanging the tile's top right corner by 3 px, with

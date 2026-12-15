@@ -318,10 +318,8 @@ fn variant_counts() -> [(usize, usize); 13] {
         | EmojiChoice::Sunglasses
         | EmojiChoice::Cat
         | EmojiChoice::Dog
-        | EmojiChoice::Panda => 6,
-        // `ALL_EMOJI` lists the six bundled choices; `Own` is written by
-        // name and not read back.
-        EmojiChoice::Own(_) => 6,
+        | EmojiChoice::Panda
+        | EmojiChoice::Own(_) => 7,
     };
     let face_lost = |it: FaceLost| match it {
         FaceLost::Blur | FaceLost::Cover | FaceLost::Freeze | FaceLost::AsIs => 4,
@@ -455,9 +453,9 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 69984 takes minutes on macOS.
+    // syncs to disk, which for all 81648 takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 3 * 6 * 3 * 6 * 4 * 3 * 3 * 3 * 2);
+    assert_eq!(all.len(), 3 * 6 * 3 * 7 * 4 * 3 * 3 * 3 * 2);
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
@@ -572,6 +570,7 @@ fn file_names_match_the_module_doc() {
         ("emoji", "dog"),
         ("emoji", "grinning"),
         ("emoji", "joy"),
+        ("emoji", "own"),
         ("emoji", "panda"),
         ("emoji", "sunglasses"),
         ("face-lost", "as-is"),
@@ -1746,19 +1745,19 @@ fn the_settings_file_holds_the_name_own_and_no_path() {
     }
 }
 
-/// A stated exception to `every_type_lists_all_its_variants`: the name
-/// `own` is written and not read back. Nothing can choose it, and the
-/// window has no sentence for a picture that covers little, so a
-/// hand-edited file may not select an unmeasured picture with no status
-/// saying so (ADR-0030).
+/// The own choice is written as `own` and read back as the same fixed
+/// value, with no warning.
 #[test]
-fn the_name_own_reads_as_the_default_with_a_warning_until_the_window_has_it() {
-    let scratch = Scratch::new("own-unread");
-    fs::write(scratch.file(), "emoji = \"own\"\n").unwrap();
-    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
-    assert_eq!(settings.emoji, EmojiChoice::Grinning);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("emoji"), "{warnings:?}");
+fn the_name_own_round_trips_through_the_file() {
+    let scratch = Scratch::new("own-round-trip");
+    let settings = UserSettings {
+        emoji: OWN,
+        ..all_changed()
+    };
+    save(&scratch.file(), &settings).unwrap();
+    let (loaded, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(loaded, settings);
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 /// A pick is the slot's, not the user's: the settings name the own choice

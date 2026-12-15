@@ -134,6 +134,7 @@ pub fn facts(
         mask_note: None,
         background_note: None,
         guide: false,
+        own_note: None,
     }
 }
 

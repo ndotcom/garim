@@ -1373,6 +1373,126 @@ mod tests {
         mark == Some(MARK)
     }
 
+    /// The own picture's strip sentences in Korean and English, and whether
+    /// the Korean one is a draft: two are the maintainer's own sentences;
+    /// every other, and every English one, is a draft marked on the line
+    /// directly above it. Read by lines from text with either line ending,
+    /// so a CRLF checkout reads the same.
+    const OWN_STRIP_STRINGS: [(&str, &str, &str, bool); 8] = [
+        (
+            "state-strip-own-too-large",
+            "15MB보다 큰 그림은 쓸 수 없어요",
+            "Pictures larger than 15MB can't be used",
+            true,
+        ),
+        (
+            "state-strip-own-too-wide",
+            "한 변이 4096픽셀보다 긴 그림은 쓸 수 없어요",
+            "Pictures longer than 4096 pixels on a side can't be used",
+            true,
+        ),
+        (
+            "state-strip-own-unreadable",
+            "이 파일은 PNG나 JPEG 그림으로 읽을 수 없어요",
+            "This file can't be read as a PNG or JPEG picture",
+            true,
+        ),
+        (
+            "state-strip-own-empty",
+            "이 그림에는 그릴 부분이 없어요",
+            "There is nothing in this picture to draw",
+            true,
+        ),
+        (
+            "state-strip-own-not-kept",
+            "내 그림을 저장하지 못해서 쓰지 않았어요",
+            "Your picture couldn't be kept, so it isn't used",
+            true,
+        ),
+        (
+            "state-strip-own-not-removed",
+            "내 그림 파일을 지우지 못했어요",
+            "The picture's copy could not be removed",
+            true,
+        ),
+        (
+            "state-strip-own-missing",
+            "내 그림을 찾을 수 없어요. 다시 골라 주세요",
+            "Your picture can't be found. Choose it again",
+            false,
+        ),
+        (
+            "state-strip-own-covers-little",
+            "내 그림이 얼굴을 다 가리지 못해요",
+            "Your picture doesn't cover the whole face",
+            false,
+        ),
+    ];
+
+    #[test]
+    fn the_own_picture_strips_are_exact_and_their_drafts_marked() {
+        const MARK: &str = "# draft (own picture): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en, ko_draft) in OWN_STRIP_STRINGS {
+            assert!(STATE_IDS.contains(&id), "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for ending in ["\n", "\r\n"] {
+                for (tag, source, draft) in [("en", EN_STATE, true), ("ko", KO_STATE, ko_draft)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(above == Some(MARK), draft, "{tag} {id} {ending:?}");
+                    if !draft {
+                        assert!(!above.is_some_and(|line| line.starts_with("# draft")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The own picture's tile and links in Korean and English, every one a
+    /// draft marked on the line directly above it in both files. Read by
+    /// lines from text with either line ending, so a CRLF checkout reads the
+    /// same.
+    const OWN_CONTROLS_STRINGS: [(&str, &str, &str); 6] = [
+        ("controls-emoji-own", "내 그림", "My picture"),
+        ("controls-own-add", "내 그림 고르기", "Add my picture"),
+        ("controls-own-change", "바꾸기", "Change"),
+        (
+            "controls-own-change-name",
+            "내 그림 바꾸기",
+            "Change my picture",
+        ),
+        ("controls-own-remove", "지우기", "Remove"),
+        (
+            "controls-own-remove-name",
+            "내 그림 지우기",
+            "Remove my picture",
+        ),
+    ];
+
+    #[test]
+    fn the_own_picture_controls_are_exact_and_their_drafts_marked() {
+        const MARK: &str = "# draft (own picture): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in OWN_CONTROLS_STRINGS {
+            assert!(CONTROLS_IDS.contains(&id), "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for ending in ["\n", "\r\n"] {
+                for (tag, source) in [("en", EN_CONTROLS), ("ko", KO_CONTROLS)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(above, Some(MARK), "{tag} {id} {ending:?}");
+                }
+            }
+        }
+    }
+
     /// The no-camera strip tells the user to press the button, so in each
     /// language it holds the button's label: a renamed label fails here,
     /// and whoever renames it rewrites the sentence. A label shortened to
@@ -1439,6 +1559,7 @@ mod tests {
             let draft_in_korean = id.starts_with("controls-emoji-")
                 || id.starts_with("picker-")
                 || id.starts_with("controls-mask-shape-")
+                || id.starts_with("controls-own-")
                 || [
                     "controls-background-change",
                     "controls-style-off",
