@@ -203,9 +203,20 @@ to equal that text.
 ## Sign and notarise (maintainer's Mac)
 
 ```sh
-scripts/sign.sh build/Release/Garim.app <app profile> <extension profile>
-scripts/notarize.sh build/Release/Garim.app <notarytool keychain profile>
+scripts/sign.sh [--keychain <file>] build/Release/Garim.app <app profile> <extension profile>
+scripts/notarize.sh build/Release/Garim.app <notarytool keychain profile> [--keychain <file>]
 ```
+
+`--keychain <file>` names a keychain file other than the login keychain
+(the signing job's own). `sign.sh` and `notarize.sh` take it only by its
+absolute path and refuse a relative one; `sign.sh` finds the identity and
+signs from it, `notarize.sh` reads the notary profile from it. Without
+it the user's keychain search list is used. `notarize.sh` waits for the
+notary service at most 30 minutes, fails when the result is not
+`Accepted`, prints the submission's identifier as `<SUBMISSION>`, and
+requires Gatekeeper's assessment to say `source=Notarized Developer ID`.
+An identity that is in the keychain but not valid (its chain lacks the
+Developer ID intermediate certificate, or it has expired) is named so.
 
 `sign.sh` takes the one "Developer ID Application" identity in the keychain
 and reads the team identifier from it; the profiles are Developer ID
@@ -217,10 +228,10 @@ checks the result. Identity strings are printed as `<TEAM>` and `<NAME>`.
 Given three arguments, `sign.sh` signs the tool bundle above and refuses a
 bundle that holds the runtime library or the models.
 
-The host bundle is signed with `--host` as the first argument:
+The host bundle is signed with `--host` before the bundle:
 
 ```sh
-scripts/sign.sh --host build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
+scripts/sign.sh --host [--keychain <file>] build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
 ```
 
 Its first line names the host bundle and the app's entitlements file,
@@ -296,7 +307,11 @@ image is a new version. The signed image is made here:
    toolchain (`rustup show active-toolchain`), which a directory override
    would change from the one `rust-toolchain.toml` names.
 3. `scripts/release.sh --app-profile <file> --extension-profile <file>
-   --notary-profile <name> --out <dir>`. Read its line "Cargo
+   --notary-profile <name> [--keychain <file>] --out <dir>`
+   (`--keychain` as for `sign.sh` above; `release.sh` resolves the path it
+   is given, links included, refuses it inside the checkout and passes the
+   resolved path on to the identity's look, `sign.sh`, both `notarize.sh`
+   runs and the image's signing). Read its line "Cargo
    configuration outside the checkout that cargo reads": a file it names
    (in `CARGO_HOME` or a directory above the clone) changes the build, and
    is moved away before a release unless it is meant to.
