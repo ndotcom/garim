@@ -69,6 +69,73 @@ about-update-releases = Open the releases page
 # draft (licences row): not yet confirmed by the maintainer
 about-licences = Open-source licences
 # draft (licences row): not yet confirmed by the maintainer
-about-licences-note = Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences; the licence texts come with Garim.
+about-licences-note = Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences.
 # The copyright line: the maintainer's own text. The year is part of the text; a later year is added, 2026 stays.
 about-copyright = Copyright © 2026 Netwalk Studio
+
+# The licence screen the row opens: the notice, on the licence's own sample
+# notice, the link to the licence's full text, then what ships in Garim,
+# one entry per work. A work's name is its own and the same in every
+# language; the licence names and the attribution lines are quotations
+# kept in the code, not here. The address enters as an argument and is
+# shown as given.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-terms = Garim is free software: you may share and change it under the GNU General Public License, version 3 or any later version. It comes with no warranty.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-texts = The parts listed below keep their own licences. Garim's own licence text comes with Garim; the GNU General Public License can also be read at { $address }.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-full-text-link = Read the full GPL
+# draft (licences screen): not yet confirmed by the maintainer
+licences-heading = What ships in Garim
+# A name.
+licences-yunet = YuNet
+# A name.
+licences-face-landmarks = MediaPipe Face Landmarker
+# A name.
+licences-selfie-landscape = MediaPipe Selfie Segmenter (landscape)
+# A name.
+licences-selfie-multiclass = MediaPipe Selfie Multiclass
+# A name.
+licences-onnx-runtime = ONNX Runtime
+# A licence line in words; keep the identifier as it is.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-onnx-runtime-licence = MIT, with the notices of the parts it includes
+# A name.
+licences-pretendard = Pretendard
+# A name.
+licences-noto-emoji = Noto Emoji
+# A name.
+licences-lucide = Lucide
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-lucide-licence = ISC; MIT for the icons from Feather
+# A name.
+licences-mediapipe = MediaPipe
+# A name.
+licences-seed = SEED Design
+# A name.
+licences-fluent-pseudo = fluent-pseudo
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-fluent-pseudo-licence = Apache-2.0 or MIT
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs = Background photographs
+# A licence line in words; keep "CC0 1.0" and "Wikimedia Commons" as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs-licence = CC0 1.0, as published on Wikimedia Commons
+# A name.
+licences-libdshowcapture = libdshowcapture
+# A name.
+licences-splitmix = splitmix
+# draft (licences screen): not yet confirmed by the maintainer
+licences-splitmix-licence = Public domain
+# A name.
+licences-inno-setup = Inno Setup
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries = The Rust libraries Garim is built with
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries-licence = Their own licences
+
+# The full text's screen: its title is the licence's own name, the same in
+# every language.
+licence-text-title = GNU General Public License

@@ -29,6 +29,12 @@ use crate::view_model::{AppName, Message};
 /// one message that takes `$version` and `$date`.
 pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
 
+/// The licence screen's sentence that Garim's own licence text comes with
+/// Garim and that the GNU General Public License can also be read at an
+/// address ([`Strings::licences_notice_texts`]); it says nothing of where
+/// the listed parts' texts are. The one message that takes `$address`.
+pub(crate) const LICENCES_NOTICE_TEXTS_ID: &str = "licences-notice-texts";
+
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
 const EN_START: &str = include_str!("../../../i18n/en/start.ftl");
@@ -248,6 +254,14 @@ impl Strings {
         self.format_with(UPDATE_NEWER_ID, &[("version", &version), ("date", date)])
     }
 
+    /// The licence screen's sentence that Garim's own licence text comes
+    /// with it, with `address`, where the licence can also be read, as
+    /// `$address`; it enters only as that argument and is shown as given.
+    /// Falls back as [`Strings::text`] does.
+    pub(crate) fn licences_notice_texts(&self, address: &str) -> String {
+        self.format_with(LICENCES_NOTICE_TEXTS_ID, &[("address", address)])
+    }
+
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
         let (tag, pseudo) = match locale {
             Locale::En => ("en", false),
@@ -463,6 +477,14 @@ mod tests {
         id == UPDATE_NEWER_ID
     }
 
+    /// The address the tests format into the licence notice's second
+    /// sentence.
+    const ADDRESS: &str = "https://example.org/licences/";
+
+    fn takes_address(id: &str) -> bool {
+        id == LICENCES_NOTICE_TEXTS_ID
+    }
+
     /// The arguments `id` takes, with the tests' values for them.
     fn argument(id: &str) -> &'static [(&'static str, &'static str)] {
         if takes_app(id) {
@@ -471,9 +493,59 @@ mod tests {
             &[("name", CAMERA_NAME)]
         } else if takes_version(id) {
             &[("version", VERSION), ("date", DATE)]
+        } else if takes_address(id) {
+            &[("address", ADDRESS)]
         } else {
             &[]
         }
+    }
+
+    /// How a message of the licence screens is marked in the two files.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mark {
+        /// A name: the same text in both languages, unmarked in both.
+        Name,
+        /// A draft in both languages.
+        Draft,
+        /// A draft in English; the Korean is the maintainer's own words,
+        /// unmarked.
+        KoreanIsTheMaintainers,
+    }
+
+    /// The licence screens' messages in `about.ftl`, each with its mark.
+    const LICENCES_STRINGS: [(&str, Mark); 27] = [
+        ("licences-onnx-runtime-licence", Mark::Draft),
+        ("licences-lucide-licence", Mark::Draft),
+        ("licences-fluent-pseudo-licence", Mark::Draft),
+        ("licences-photographs-licence", Mark::Draft),
+        ("licences-splitmix-licence", Mark::Draft),
+        ("licences-heading", Mark::Draft),
+        ("licences-notice-terms", Mark::Draft),
+        (LICENCES_NOTICE_TEXTS_ID, Mark::Draft),
+        ("licences-yunet", Mark::Name),
+        ("licences-face-landmarks", Mark::Name),
+        ("licences-selfie-landscape", Mark::Name),
+        ("licences-selfie-multiclass", Mark::Name),
+        ("licences-onnx-runtime", Mark::Name),
+        ("licences-pretendard", Mark::Name),
+        ("licences-noto-emoji", Mark::Name),
+        ("licences-lucide", Mark::Name),
+        ("licences-mediapipe", Mark::Name),
+        ("licences-seed", Mark::Name),
+        ("licences-fluent-pseudo", Mark::Name),
+        ("licences-photographs", Mark::Draft),
+        ("licences-libdshowcapture", Mark::Name),
+        ("licences-splitmix", Mark::Name),
+        ("licences-inno-setup", Mark::Name),
+        ("licences-rust-libraries", Mark::Draft),
+        ("licences-rust-libraries-licence", Mark::Draft),
+        ("licences-full-text-link", Mark::KoreanIsTheMaintainers),
+        ("licence-text-title", Mark::Name),
+    ];
+
+    /// The licence screens' message ids.
+    fn licences_ids() -> impl Iterator<Item = &'static str> {
+        LICENCES_STRINGS.iter().map(|(id, _)| *id)
     }
 
     /// A file's message identifiers: lines `id = ...` (Fluent also allows
@@ -516,6 +588,7 @@ mod tests {
             args.set("name", CAMERA_NAME);
             args.set("version", VERSION);
             args.set("date", DATE);
+            args.set("address", ADDRESS);
         }
         if let Some(system) = system {
             args.set("system", system);
@@ -597,6 +670,12 @@ mod tests {
             assert!(SETTINGS_NAME_IDS.iter().all(|id| ids.contains(id)));
         }
         assert_every_id_exists(ABOUT_IDS);
+        for source in [EN_ABOUT, KO_ABOUT] {
+            let ids = ids_in(source);
+            for id in licences_ids() {
+                assert!(ids.contains(id), "{id}");
+            }
+        }
     }
 
     #[test]
@@ -629,6 +708,10 @@ mod tests {
             // The settings files also hold the two messages with `$name`.
             if list == SETTINGS_IDS {
                 named.extend(SETTINGS_NAME_IDS);
+            }
+            // The about files also hold the licence screen's messages.
+            if list == ABOUT_IDS {
+                named.extend(licences_ids());
             }
             assert!(ids_in(source).is_subset(&named), "{name}");
             // The line scan above would miss terms and attributes.
@@ -666,8 +749,11 @@ mod tests {
                 assert_eq!(with.contains(CAMERA_NAME), takes_name(id), "{name} {id}");
                 let dated = with.contains(VERSION) && with.contains(DATE);
                 assert_eq!(dated, takes_version(id), "{name} {id}");
+                let addressed = with.contains(ADDRESS);
+                assert_eq!(addressed, takes_address(id), "{name} {id}");
                 let (_, errors) = format_raw(source, id, None, Some("linux"));
                 let takes = takes_app(id) || takes_name(id) || takes_version(id);
+                let takes = takes || takes_address(id);
                 assert_eq!(errors > 0, takes, "{name} {id}");
             }
         }
@@ -887,8 +973,9 @@ mod tests {
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
             let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
             let ids = ids.chain(SETTINGS_IDS).chain(SETTINGS_NAME_IDS);
-            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS);
-            for id in ids.chain(HELP_IDS) {
+            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS).copied();
+            for id in ids.chain(HELP_IDS.iter().copied()).chain(licences_ids()) {
+                let id = &id;
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -1481,6 +1568,91 @@ mod tests {
             assert_eq!(strings.label("about-nickname"), "N.com", "{locale:?}");
             assert_eq!(strings.label("about-github"), "GitHub", "{locale:?}");
         }
+    }
+
+    /// A name is the same text in both languages and carries no draft
+    /// mark; a draft is marked in both; the link's Korean is the
+    /// maintainer's own words, unmarked, and its English a draft.
+    #[test]
+    fn the_licences_strings_are_marked_as_names_and_drafts() {
+        let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
+        for (id, mark) in LICENCES_STRINGS {
+            let (en, ko) = match mark {
+                Mark::Name => (false, false),
+                Mark::Draft => (true, true),
+                Mark::KoreanIsTheMaintainers => (true, false),
+            };
+            assert_eq!(marked_draft(EN_ABOUT, id), en, "en {id}");
+            assert_eq!(marked_draft(KO_ABOUT, id), ko, "ko {id}");
+            if mark == Mark::Name {
+                assert_eq!(english.label(id), korean.label(id), "{id}");
+            }
+        }
+    }
+
+    /// The entries show no purpose: no message of a work's purpose is left
+    /// in either file.
+    #[test]
+    fn no_purpose_message_is_left() {
+        for (name, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+            let left: Vec<&str> = ids_in(source)
+                .into_iter()
+                .filter(|id| id.starts_with("licences-") && id.ends_with("-purpose"))
+                .collect();
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+    }
+
+    /// The link to the full text and the full text's title and line: the
+    /// link's Korean is the maintainer's words; the title is the licence's
+    /// own name in both languages.
+    #[test]
+    fn the_full_text_strings_are_the_designs() {
+        let korean = Strings::new(Locale::Ko);
+        assert_eq!(korean.label("licences-full-text-link"), "GPL 전문 보기");
+        for locale in [Locale::En, Locale::Ko] {
+            let title = Strings::new(locale).label("licence-text-title");
+            assert_eq!(title, "GNU General Public License", "{locale:?}");
+        }
+    }
+
+    /// The address enters the notice's second sentence only as its
+    /// argument, shown as given in both languages and the pseudo locale.
+    #[test]
+    fn the_notice_takes_the_address_as_its_argument() {
+        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            let text = Strings::new(locale).licences_notice_texts(ADDRESS);
+            assert!(text.contains(ADDRESS), "{locale:?}: {text}");
+        }
+        let english = Strings::new(Locale::En);
+        let bare = english.label(LICENCES_NOTICE_TEXTS_ID);
+        assert_eq!(bare, LICENCES_NOTICE_TEXTS_ID, "a placeholder shown");
+    }
+
+    /// The notice's English keeps each element the licence's own notice
+    /// has: free software, the freedom to share and change, no warranty,
+    /// where Garim's licence text is, and the address.
+    #[test]
+    fn the_notice_says_its_key_phrases_in_english() {
+        let english = Strings::new(Locale::En);
+        let terms = english.label("licences-notice-terms");
+        for phrase in ["free software", "share and change", "no warranty"] {
+            assert!(terms.contains(phrase), "{phrase}: {terms}");
+        }
+        assert!(terms.contains("GNU General Public License"), "{terms}");
+        let texts = english.licences_notice_texts(ADDRESS);
+        assert!(texts.contains("comes with Garim"), "{texts}");
+        assert!(texts.contains(ADDRESS), "{texts}");
+    }
+
+    /// The note under Settings' licence row makes no claim about where
+    /// the included parts' licence texts are.
+    #[test]
+    fn the_settings_note_claims_nothing_about_the_parts_texts() {
+        let english = Strings::new(Locale::En).label("about-licences-note");
+        assert!(!english.contains("texts come with"), "{english}");
+        let korean = Strings::new(Locale::Ko).label("about-licences-note");
+        assert!(!korean.contains("전문"), "{korean}");
     }
 
     /// The three paragraphs that follow `heading` in `readme`, read by

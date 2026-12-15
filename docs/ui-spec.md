@@ -1047,7 +1047,7 @@ theme the band is black on the layer's #16171b.
 | 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
 | 만든이 | opens its screen (7.1); a chevron |
 | 버전 | opens its screen (7.1); the version at its right, then the chevron |
-| 오픈소스 라이선스 | text: opens nothing until the licence screen is built (no chevron, no link role, no pointer cursor, no Tab stop); at its right `GPL-3.0-or-later`; under it, as plain muted text, the licence sentence and the copyright line of 7.1 |
+| 오픈소스 라이선스 | a link that opens the licence screen of 7.1 (a chevron, the link role, the pointer cursor, a Tab stop, as the first two rows); at its right `GPL-3.0-or-later`; under it, as plain muted text, the licence sentence and the copyright line of 7.1 |
 
 **The select** (the language group; one design on every system). A field
 that shows the chosen entry with a down chevron at its right; a click, or
@@ -1304,15 +1304,15 @@ A row opens on the first press (a held Enter does not open repeatedly).
 3. **버전.** The 버전 row with the update check of ADR-0026 (below); with
    no update key compiled in, the plain row with the version.
 
-The fourth row's texts, in Settings under 오픈소스 라이선스 until the
-licence screen is built: its value GPL-3.0-or-later (the workspace's own
-licence field), and under it one sentence, the same on every system:
-"가림은 GNU General Public License 버전 3 또는 그 이후 버전으로
-배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의
-라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요." ("Garim is
-released under the GNU General Public License, version 3 or later, and
-comes with no warranty. The parts it includes keep their own licences;
-the licence texts come with Garim.") Both are drafts. Under it one more
+The fourth row's texts, in Settings under 오픈소스 라이선스: its value
+GPL-3.0-or-later (the workspace's own licence field), and under it one
+sentence, the same on every system: "가림은 GNU General Public License
+버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른
+구성 요소는 각자의 라이선스를 따라요." ("Garim is released under the GNU
+General Public License, version 3 or later, and comes with no warranty.
+The parts it includes keep their own licences.")
+
+Both are drafts. Under it one more
 muted line of plain text, the same on every system and in both
 languages, not a link: `Copyright © 2026 Netwalk Studio` (the
 maintainer's text; their words of 2026-12-09: "Netwalk Studio 로 하자.
@@ -1321,7 +1321,54 @@ first release of a later year adds that year and keeps 2026 (GNU
 Maintainers' guide 6.5: "Don't delete old year numbers"), together with
 the macOS bundle's line. 문제 진단 is not in 0.1.0.
 
-**Back, and where the focus goes.** Back from one of the three screens
+4. **오픈소스 라이선스** (the screen the fourth row opens). First the
+   notice, two sentences: that Garim is free software under the GNU
+   General Public License, version 3 or later, which anyone may share
+   and change, and that it comes with no warranty; then that the parts
+   below keep their own licences, that Garim's licence text comes with
+   Garim, and the address where the GNU General Public License can be
+   read (shown in full as text; nothing is opened). Then the copyright
+   line. Then a link row, GPL 전문 보기, which opens the fifth screen
+   below. Then, under the heading 가림에 들어 있는 것, one entry per
+   bundled part: its name, its licence (an identifier, or for a few a
+   short translated line that says more, such as "CC0 1.0, as published
+   on Wikimedia Commons") and, where its licence file gives one, its
+   copyright line; there is no sentence on what a part is for (the
+   maintainer, 2026-12-15: "그냥 라이선스만 넣어 용도까지는 과한
+   내용같아"). YuNet's copyright line is shown without the e-mail address
+   its licence file carries (the maintainer, the same day; the file
+   itself ships whole). The Rust libraries are one entry. The entries
+   are a fixed list in the program, in step with `THIRD_PARTY.md` and
+   the models' cards; no file is read at run time to draw the screen,
+   and the screen says nothing about where on the disk a part's licence
+   text lies. Entries for parts only one system ships are shown only on
+   that system. Because the screen now holds a link, it has two Tab
+   stops: the link, and the stop that scrolls the text by keys (an arrow
+   on a link moves the focus and scrolls nothing in this toolkit; no
+   outside precedent was found for exactly this arrangement).
+5. **GNU General Public License** (the screen GPL 전문 보기 opens; the
+   maintainer, 2026-12-15: "오픈소스 라이선스 페이지 안에 GPL 전문보기
+   넣어서 누르면 전문이 열리게까지"). The repository's `LICENSE`,
+   compiled into the program: nothing is read at run time. It is drawn
+   as flowing paragraphs in the window's typeface, as the FSF's own web
+   edition is, not in the file's fixed lines (the window is 420 points
+   wide and has no monospace face): every word in order, the header's
+   three lines and the sample notices kept as lines, its headings as
+   headings. The text is English in both languages, the only form of
+   the licence that has effect, and the screen begins with the
+   licence's own first line: no sentence of Garim's stands above it
+   (the maintainer, 2026-12-15: "첫번째줄의 설명은 없어도 될 것 같아.
+   바로 전문으로 시작"). The text cannot be selected or copied: the window's
+   system clipboard is off; the precedents read all leave a licence
+   text selectable, and switching the clipboard on is a change of its
+   own. Back returns to the licence screen at the scroll position it
+   had, and the focus to the link after a keyboard open and a keyboard
+   Back.
+
+**Back, and where the focus goes.** Four screens open from Settings'
+last group (가림을 만든 이유, 만든이, 버전, 오픈소스 라이선스) and one
+opens from a screen (the full text, from 오픈소스 라이선스). Back or
+Escape on one of the four
 returns to Settings at the scroll position it had. The focus returns to
 the row that opened the screen, with its ring, only when the screen was
 opened WITHOUT the pointer (Enter, Space or an accessibility action on
@@ -1333,6 +1380,12 @@ focused, as after any pointer use. This differs from the picker's return
 being left only when the focus was inside it; in this toolkit a click
 focuses nothing, so that condition is "opened by keyboard"; the ring
 follows the last input, as the picker's rule already says.)
+Back or Escape on the full text returns to 오픈소스 라이선스 at the scroll
+position it had, and the focus goes to the link GPL 전문 보기 under the
+same condition (opened without the pointer and left without it); a
+further Back then follows the rule above with how 오픈소스 라이선스
+itself had been opened. Hiding the window, and the tray's Help or
+Settings, forget both.
 
 **A screen of text taller than its view** has nothing Tab can reach in
 its body, so, when its content is taller than its view (the story always

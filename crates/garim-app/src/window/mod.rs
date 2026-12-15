@@ -4,8 +4,9 @@
 //! and the per-pass logic that feeds it, testable without an event loop:
 //! [`picture`] turns a preview picture into an egui texture, [`pass`]
 //! decides on every pass what may be shown, and [`main_view`] draws it.
-//! Settings, its three information screens and Help replace the main view
-//! in the same window (`settings_view`, `info_view`, `help_view`), and
+//! Settings, its four information screens, the licence's full text and
+//! Help replace the main view in the same window (`settings_view`,
+//! `info_view`, `licences_view`, `licence_text`, `help_view`), and
 //! while first run has a required step, the setup view replaces the
 //! preview and the controls under the main screen's bar (`setup_view`).
 //!
@@ -30,6 +31,8 @@ pub(crate) mod group;
 pub(crate) mod help_view;
 pub(crate) mod icons;
 pub(crate) mod info_view;
+pub(crate) mod licence_text;
+pub(crate) mod licences_view;
 pub mod main_view;
 pub mod pass;
 pub(crate) mod picker_view;

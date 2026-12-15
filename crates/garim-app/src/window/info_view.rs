@@ -35,7 +35,8 @@
 //!   the block from the button to its last line as the view holds, the
 //!   button kept in view.
 //! - A screen whose scroll area holds no Tab stop and whose text is taller
-//!   than its view (가림을 만든 이유; 만든이 on Linux) makes the area one
+//!   than its view (가림을 만든 이유; 만든이 on Linux; 오픈소스 라이선스,
+//!   drawn by `licences_view` through [`screen`]) makes the area one
 //!   Tab stop after the bar's buttons: a scroll-view node named by the
 //!   screen's title, its ring drawn while it has the focus. While it has
 //!   the focus the arrows, Page Up and Down, Space and Shift+Space, Home
@@ -103,13 +104,23 @@ const UPDATE_LATEST_ID: &str = "about-update-latest";
 const UPDATE_FAILED_ID: &str = "about-update-failed";
 const UPDATE_RELEASES_ID: &str = "about-update-releases";
 
-/// What the user asked for on 만든이 or 버전 in one pass.
+/// What the user asked for on 만든이, 버전 or 오픈소스 라이선스 in one
+/// pass. It reaches the app through the one path the pointer guard filters,
+/// so the second click of a double click that opened the screen asks
+/// nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AboutAction {
     /// An address row was activated: hand this address to the system.
     Open(Address),
     /// 지금 확인 was pressed while no check runs.
     CheckForUpdates,
+    /// The link to the licence's full text was activated, by the primary
+    /// pointer button when `by_pointer` (otherwise Enter, Space or an
+    /// accessibility action).
+    OpenLicenceText {
+        /// Whether the primary pointer button activated it.
+        by_pointer: bool,
+    },
 }
 
 /// What the update check's row shows in one pass: the state of this run's
@@ -210,10 +221,13 @@ pub(crate) const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 
 /// `warning`, when given, as a strip at the top that stays put, then
 /// `body` in a scroll area of its own named by `salt`; what `body`
-/// returned. With `region` (the screen's title, given only where the body
-/// holds no Tab stop), the area becomes a Tab stop of its own while its
-/// content is taller than its view ([`region_stop`]).
-fn screen<R>(
+/// returned. With `region` (the screen's title), the area becomes a Tab
+/// stop of its own, after any inside it, while its content is taller than
+/// its view ([`region_stop`]). It is given where the body holds no Tab
+/// stop, and on 오픈소스 라이선스, whose one link would otherwise leave the
+/// list under it out of a keyboard's reach: in this toolkit an arrow on a
+/// focused link moves the focus and scrolls nothing.
+pub(crate) fn screen<R>(
     ui: &mut Ui,
     (salt, region): (&str, Option<&str>),
     warning: Option<&str>,
@@ -687,6 +701,12 @@ pub(crate) fn padded(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui)) {
 /// egui gives a stock label's text as its value, and AccessKit names a
 /// node from its value only for the label role.
 pub(crate) fn header(ui: &mut Ui, label: &str) {
+    header_in(ui, label, None);
+}
+
+/// [`header`], its node tagged with `language` when one is given (a
+/// heading in another language than the window's).
+pub(crate) fn header_in(ui: &mut Ui, label: &str, language: Option<&str>) {
     padded(ui, HEADER, |ui| {
         let width = ui.available_width();
         let wrap = TextWrapMode::Wrap;
@@ -695,7 +715,76 @@ pub(crate) fn header(ui: &mut Ui, label: &str) {
         ui.painter()
             .galley(rect.left_top(), galley, Color32::PLACEHOLDER);
         response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, label));
+        if let Some(language) = language {
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_language(language));
+        }
     });
+}
+
+/// A row that opens another screen inside the window, as Settings'
+/// information rows and the licence screen's link to the full text are:
+/// a link by the WAI-ARIA practices (it opens a screen, it changes no
+/// setting), the list's width and [`size::ROW_MIN`] tall, its widget id
+/// `id`; focusable, a click, Enter or Space activates it once per press
+/// ([`pressed`]), the focus ring shows while it has the focus, and the
+/// keyboard's focus brings it into view. Its name on the left, cut with an
+/// ellipsis when short of room; the chevron at its end; `value`, when
+/// given, before the chevron (`.suffix`) and as the link's description.
+/// `Some(by_pointer)` when it was activated in this pass, `by_pointer`
+/// true when the primary pointer button did it.
+pub(crate) fn chevron_row(ui: &mut Ui, id: Id, name: &str, value: Option<&str>) -> Option<bool> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name));
+    if let Some(value) = value {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description(value));
+    }
+    let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
+    if response.gained_focus() && !pointer {
+        bring_into_view(ui, rect);
+    }
+    let painter = ui.painter();
+    if response.has_focus() {
+        focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
+    }
+    let chevron_centre = pos2(rect.right() - space::X4 - CHEVRON / 2.0, rect.center().y);
+    let colour = palette.fg_neutral.color32();
+    icons::paint(painter, Icon::ChevronRight, chevron_centre, CHEVRON, colour);
+    let suffix_right = chevron_centre.x - CHEVRON / 2.0 - space::X1;
+    let name_end = paint_suffix(ui, rect, suffix_right, value);
+    paint_row_name(ui, rect, name, name_end);
+    pressed(ui, &response).then(|| response.clicked_by(egui::PointerButton::Primary))
+}
+
+/// The chevron's box: the bar's icon box.
+const CHEVRON: f32 = 18.0;
+
+/// Paints `suffix`, when given, in `.suffix`'s style, its right edge at
+/// `right` and centred on `rect`; where the row's name must end.
+fn paint_suffix(ui: &Ui, rect: Rect, right: f32, suffix: Option<&str>) -> f32 {
+    let Some(value) = suffix else {
+        return right - BODY_END;
+    };
+    let cut = TextWrapMode::Truncate;
+    let shown = settings_view::text(ui, value, &tokens::T4_REGULAR, f32::INFINITY, cut, true);
+    let left = right - shown.size().x;
+    let at = pos2(left, rect.center().y - shown.size().y / 2.0);
+    ui.painter().galley(at, shown, Color32::PLACEHOLDER);
+    left - BODY_END
+}
+
+/// Paints `name` at `rect`'s padding, centred on it, cut with an ellipsis
+/// before `end`.
+fn paint_row_name(ui: &Ui, rect: Rect, name: &str, end: f32) {
+    let left = rect.left() + space::X4;
+    let cut = TextWrapMode::Truncate;
+    let label = settings_view::text(ui, name, &tokens::T5_REGULAR, end - left, cut, false);
+    let at = pos2(left, rect.center().y - label.size().y / 2.0);
+    ui.painter().galley(at, label, Color32::PLACEHOLDER);
 }
 
 /// `label` in `token`'s style, wrapped to the list's width, in

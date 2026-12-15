@@ -55,6 +55,71 @@ about-update-releases = 릴리스 페이지 열기
 # draft (licences row): not yet confirmed by the maintainer
 about-licences = 오픈소스 라이선스
 # draft (licences row): not yet confirmed by the maintainer
-about-licences-note = 가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따르고, 라이선스 전문은 가림과 함께 들어 있어요.
+about-licences-note = 가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따라요.
 # The copyright line: the maintainer's own text. The year is part of the text; a later year is added, 2026 stays.
 about-copyright = Copyright © 2026 Netwalk Studio
+
+# The licence screen the row opens. A work's name is its own and the same
+# in every language; the licence names and the attribution lines are
+# quotations kept in the code. The address enters as an argument; no
+# particle follows it directly.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-terms = 가림은 자유 소프트웨어예요. GNU General Public License 버전 3 또는 그 이후 버전에 따라 누구나 나누고 고쳐 쓸 수 있고, 보증은 없어요.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-notice-texts = 아래 구성 요소는 각자의 라이선스를 따라요. 가림의 라이선스 전문은 가림과 함께 들어 있어요. GNU General Public License는 { $address } 에서도 볼 수 있어요.
+# The link to the licence's full text: the maintainer's own words.
+licences-full-text-link = GPL 전문 보기
+# draft (licences screen): not yet confirmed by the maintainer
+licences-heading = 가림에 들어 있는 것
+# A name.
+licences-yunet = YuNet
+# A name.
+licences-face-landmarks = MediaPipe Face Landmarker
+# A name.
+licences-selfie-landscape = MediaPipe Selfie Segmenter (landscape)
+# A name.
+licences-selfie-multiclass = MediaPipe Selfie Multiclass
+# A name.
+licences-onnx-runtime = ONNX Runtime
+# A licence line in words; keep the identifier as it is.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-onnx-runtime-licence = MIT, 포함된 구성 요소의 고지와 함께
+# A name.
+licences-pretendard = Pretendard
+# A name.
+licences-noto-emoji = Noto Emoji
+# A name.
+licences-lucide = Lucide
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-lucide-licence = ISC, Feather에서 온 아이콘은 MIT
+# A name.
+licences-mediapipe = MediaPipe
+# A name.
+licences-seed = SEED Design
+# A name.
+licences-fluent-pseudo = fluent-pseudo
+# A licence line in words; keep the identifiers as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-fluent-pseudo-licence = Apache-2.0 또는 MIT
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs = 배경 사진
+# A licence line in words; keep "CC0 1.0" and "Wikimedia Commons" as they are.
+# draft (licences screen): not yet confirmed by the maintainer
+licences-photographs-licence = CC0 1.0 (Wikimedia Commons에 게시된 대로)
+# A name.
+licences-libdshowcapture = libdshowcapture
+# A name.
+licences-splitmix = splitmix
+# draft (licences screen): not yet confirmed by the maintainer
+licences-splitmix-licence = 퍼블릭 도메인
+# A name.
+licences-inno-setup = Inno Setup
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries = 가림을 만드는 데 쓴 Rust 라이브러리
+# draft (licences screen): not yet confirmed by the maintainer
+licences-rust-libraries-licence = 각자의 라이선스
+
+# The full text's screen: its title is the licence's own name, the same in
+# every language.
+licence-text-title = GNU General Public License
