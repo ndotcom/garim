@@ -1327,22 +1327,42 @@ the macOS bundle's line. 문제 진단 is not in 0.1.0.
    and change, and that it comes with no warranty; then that the parts
    below keep their own licences, that Garim's licence text comes with
    Garim, and the address where the GNU General Public License can be
-   read (shown in full as text; the screen opens nothing). Then the
-   copyright line. Then, under the heading 가림에 들어 있는 것, one
-   entry per bundled part: its name, what it is for in one short
-   sentence, its licence (an identifier, or for a few a short
-   translated line that says more, such as "CC0 1.0, as published on
-   Wikimedia Commons") and, where its licence file gives one, its
-   copyright line, quoted whole; the Rust libraries are one entry that names the
-   generated bundle of their licences. The entries are a fixed list in
-   the program, in step with `THIRD_PARTY.md` and the models' cards; no
-   file is read at run time to draw the screen, and the screen says
-   nothing about where on the disk a part's licence text lies. Entries
-   for parts only one system ships are shown only on that system. The
-   screen is text only: one Tab stop that scrolls by keys, as the first
-   screen. The GNU General Public License's full text is not shown in
-   the window in this slice (the maintainer is asked whether a second
-   row should open it).
+   read (shown in full as text; nothing is opened). Then the copyright
+   line. Then a link row, GPL 전문 보기, which opens the fifth screen
+   below. Then, under the heading 가림에 들어 있는 것, one entry per
+   bundled part: its name, its licence (an identifier, or for a few a
+   short translated line that says more, such as "CC0 1.0, as published
+   on Wikimedia Commons") and, where its licence file gives one, its
+   copyright line; there is no sentence on what a part is for (the
+   maintainer, 2026-12-15: "그냥 라이선스만 넣어 용도까지는 과한
+   내용같아"). YuNet's copyright line is shown without the e-mail address
+   its licence file carries (the maintainer, the same day; the file
+   itself ships whole). The Rust libraries are one entry. The entries
+   are a fixed list in the program, in step with `THIRD_PARTY.md` and
+   the models' cards; no file is read at run time to draw the screen,
+   and the screen says nothing about where on the disk a part's licence
+   text lies. Entries for parts only one system ships are shown only on
+   that system. Because the screen now holds a link, it has two Tab
+   stops: the link, and the stop that scrolls the text by keys (an arrow
+   on a link moves the focus and scrolls nothing in this toolkit; no
+   outside precedent was found for exactly this arrangement).
+5. **GNU General Public License** (the screen GPL 전문 보기 opens; the
+   maintainer, 2026-12-15: "오픈소스 라이선스 페이지 안에 GPL 전문보기
+   넣어서 누르면 전문이 열리게까지"). The repository's `LICENSE`,
+   compiled into the program: nothing is read at run time. It is drawn
+   as flowing paragraphs in the window's typeface, as the FSF's own web
+   edition is, not in the file's fixed lines (the window is 420 points
+   wide and has no monospace face): every word in order, the header's
+   three lines and the sample notices kept as lines, its headings as
+   headings. The text is English in both languages, the only form of
+   the licence that has effect; above it one line in the user's
+   language says so ("GNU General Public License의 원문이에요. 원문은
+   영어예요."). The text cannot be selected or copied: the window's
+   system clipboard is off; the precedents read all leave a licence
+   text selectable, and switching the clipboard on is a change of its
+   own. Back returns to the licence screen at the scroll position it
+   had, and the focus to the link after a keyboard open and a keyboard
+   Back.
 
 **Back, and where the focus goes.** Back from one of the three screens
 returns to Settings at the scroll position it had. The focus returns to
