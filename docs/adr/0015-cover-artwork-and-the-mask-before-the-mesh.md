@@ -274,7 +274,9 @@ has). A user's picture is not: any picture with at least one pixel to
 draw is accepted (the maintainer's choice among three: refuse under a
 line, warn once, or accept and say so). Garim measures the largest
 fully opaque disc centred on the normalised picture, as a share of its
-side; the least of the six bundled ones is the cat's, 0.588. While a
+side; the least of the six bundled ones is the cat's, 300 of its 512
+pixels (0.5859375; `OWN_LINE`), which a test holds equal to the measure
+of the bundled file. While a
 picture under that line covers a face, the status line says
 "내 그림이 얼굴을 다 가리지 못해요". The window derives this from the
 state "a face is covered", the stored choice and the measure taken when
