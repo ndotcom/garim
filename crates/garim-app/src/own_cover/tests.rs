@@ -398,8 +398,11 @@ fn a_jpeg_becomes_an_opaque_square() {
     }
     // The CMYK copy went through a colour profile on its way in, so its
     // green is not the source's: green is the dominant channel at the
-    // centre, ahead of red and of blue by at least `CMYK_MARGIN`.
-    const CMYK_MARGIN: u8 = 40;
+    // centre, ahead of red and of blue by at least `CMYK_MARGIN`. Measured
+    // once (2026-12-15, zune-jpeg 0.5.15): the centre decodes to
+    // (77, 253, 17), green ahead by 176; the margin leaves room for a
+    // decoder's rounding and none for a shifted or missing channel.
+    const CMYK_MARGIN: u8 = 120;
     let square = read_bytes(&fixture("cmyk.jpg")).unwrap();
     let centre = &square.rgba()[4 * (10 * 20 + 10)..];
     let (red, green, blue) = (centre[0], centre[1], centre[2]);

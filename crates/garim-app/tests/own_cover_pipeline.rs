@@ -87,21 +87,19 @@ fn shows(sent: &garim_vcam::fake::Sent, colour: [u8; 4]) -> bool {
 }
 
 /// Face A covered by a blur: covered, no camera pixel in its box, neither
-/// picture anywhere, not the neutral frame, and not one flat colour in
-/// its box (a solid fill would be). That it is the region blur itself,
-/// pixel for pixel, is pinned in `garim-render`
+/// picture anywhere, not the neutral frame. That it is the region blur
+/// itself, pixel for pixel, is pinned in `garim-render`
 /// (`own_with_no_picture_blurs_the_region`); here the loop is checked to
-/// reach it.
+/// reach it, and the tests below check it is not the default emoji. (The
+/// box is not checked for more than one colour: the harness's camera
+/// picture is a two-colour checkerboard, which the region blur turns into
+/// one colour, `[60, 51, 43, 255]`, all over face A's box.)
 fn blurred(sent: &garim_vcam::fake::Sent, n: u32) -> bool {
-    let mut colours = face_box(sent);
-    colours.sort_unstable();
-    colours.dedup();
     sent.policy == PolicyOutput::Covered
         && !is_neutral(sent)
         && bare_pixels(sent, n, face_a()) == 0
         && !shows(sent, A)
         && !shows(sent, B)
-        && colours.len() > 1
 }
 
 /// The pixels of face A's box in `sent`, row by row.
@@ -113,19 +111,26 @@ fn face_box(sent: &garim_vcam::fake::Sent) -> Vec<[u8; 4]> {
         .collect()
 }
 
+/// Face A's box in each of `frames` on a loop of its own over `own`,
+/// started with `user`'s settings naming no pick, the same frames at the
+/// same times.
+fn boxes_of(own: &OwnCovers, user: &UserSettings, frames: &[(u32, u64)]) -> Vec<Vec<[u8; 4]>> {
+    let mut harness = own_loop(own, sent_settings(user, None));
+    frames
+        .iter()
+        .map(|&(n, millis)| face_box(&harness.send(n, millis)))
+        .collect()
+}
+
 /// Face A's box in each of `frames` as a loop with the default emoji
-/// (Grinning) draws it, the same frames at the same times: what a factory
-/// that handed the own choice the default emoji would send.
+/// (Grinning) draws it: what a factory that handed the own choice the
+/// default emoji would send.
 fn grinning_boxes(frames: &[(u32, u64)]) -> Vec<Vec<[u8; 4]>> {
     let user = UserSettings {
         emoji: EmojiChoice::Grinning,
         ..own_user()
     };
-    let mut harness = own_loop(&OwnCovers::default(), sent_settings(&user, None));
-    frames
-        .iter()
-        .map(|&(n, millis)| face_box(&harness.send(n, millis)))
-        .collect()
+    boxes_of(&OwnCovers::default(), &user, frames)
 }
 
 #[test]
@@ -182,8 +187,9 @@ fn with_no_picture_held_the_own_choice_blurs_a_found_face() {
 }
 
 /// After a clear the settings the window sends name no pick, and the
-/// cover they build blurs the face, until the choice changes to a bundled
-/// emoji, which is drawn.
+/// cover they build blurs the face as a loop whose slot never held a
+/// picture does, until the choice changes to a bundled emoji, which is
+/// drawn.
 #[test]
 fn clear_returns_the_face_to_the_blur_until_the_choice_changes() {
     let own = OwnCovers::default();
@@ -194,13 +200,17 @@ fn clear_returns_the_face_to_the_blur_until_the_choice_changes() {
 
     own.clear();
     harness.pipeline().set_settings(sent_settings(&user, None));
-    let grinning = grinning_boxes(&[(1, 0), (2, 33), (3, 66)]);
+    const FRAMES: [(u32, u64); 3] = [(1, 0), (2, 33), (3, 66)];
+    let grinning = grinning_boxes(&FRAMES);
+    let never_held = boxes_of(&OwnCovers::default(), &user, &FRAMES);
     let blur = send_composed(&mut harness, 2, 33);
     assert!(blurred(&blur, 2), "{blur:?}");
     assert_ne!(face_box(&blur), grinning[1], "frame 2: the default emoji");
+    assert_eq!(face_box(&blur), never_held[1], "frame 2");
     let again = send_composed(&mut harness, 3, 66);
     assert!(blurred(&again, 3), "{again:?}");
     assert_ne!(face_box(&again), grinning[2], "frame 3: the default emoji");
+    assert_eq!(face_box(&again), never_held[2], "frame 3");
 
     let cat = UserSettings {
         emoji: EmojiChoice::Cat,
