@@ -12,7 +12,9 @@
 //! terminal Garim was started from ([`attach_parent_console`]; Windows
 //! only), and hearing that the user opened Garim again while it runs
 //! ([`on_reopen`], with [`ask_running_instance_to_show`] the asking side
-//! on Windows; macOS and Windows). For a Garim that restarts itself
+//! on Windows; macOS and Windows), and asking the system's open panel
+//! for the user's own picture ([`pick_picture`], with [`file_panel`]
+//! saying where it exists; macOS and Windows). For a Garim that restarts itself
 //! (macOS; the functions do nothing elsewhere): the marker a successor
 //! was started with ([`restart_marker`]), whether System Settings or the
 //! password dialog is in front ([`frontmost`]), the start of a new
@@ -607,6 +609,144 @@ pub(crate) fn window_animation(on: bool) {
     macos::window_animation(on);
     #[cfg(not(target_os = "macos"))]
     let _ = on;
+}
+
+/// Whether, on `system`, Garim can ask the system's open panel for a
+/// picture ([`pick_picture`]): macOS and Windows. The window shows its
+/// add link only where this is true.
+pub const fn file_panel(system: System) -> bool {
+    matches!(system, System::Macos | System::Windows)
+}
+
+/// The thread-starting function [`pick_picture`] waits on the panel with:
+/// the window's own spawn seam, so every thread it starts goes one way.
+pub type SpawnFn<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// What [`pick_picture`] calls with the chosen file, or `None`.
+pub type PickDone = Box<dyn FnOnce(Option<PathBuf>) + Send>;
+
+/// Opens the system's open panel for one PNG or JPEG file, without
+/// blocking (ADR-0030): the panel is built and shown on the calling thread,
+/// which must be the main thread (on macOS a sheet on `parent`), and a
+/// thread started through `spawn` waits for its answer and calls `done`
+/// with the chosen file's path, or `None` on a cancel. `filter_name` is the
+/// file type's name the panel shows.
+///
+/// `done` is called exactly once in every case: also with `None` when the
+/// waiting thread cannot start, when it panics, and at once on a system
+/// with no panel ([`file_panel`]). If the process ends while the panel is
+/// open, the waiting thread ends with it and `done` is not called.
+///
+/// The path is handed to `done` only: it is never logged, put in a span
+/// or a panic message, or kept here.
+pub fn pick_picture(
+    parent: Option<&eframe::Frame>,
+    filter_name: &str,
+    spawn: SpawnFn<'_>,
+    done: PickDone,
+) {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut dialog =
+            rfd::AsyncFileDialog::new().add_filter(filter_name, &["png", "jpg", "jpeg"]);
+        if let Some(frame) = parent {
+            dialog = dialog.set_parent(frame);
+        }
+        let picked = dialog.pick_file();
+        wait_on_thread(
+            Box::pin(async move { picked.await.map(|file| file.path().to_path_buf()) }),
+            spawn,
+            done,
+        );
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (parent, filter_name, spawn);
+        drop(Answer::new(done));
+    }
+}
+
+/// Holds [`pick_picture`]'s `done` so that it is called once: with the
+/// answer, or with `None` when the holder is dropped unanswered (a thread
+/// that never started, a panic).
+struct Answer(Option<PickDone>);
+
+impl Answer {
+    fn new(done: PickDone) -> Self {
+        Self(Some(done))
+    }
+
+    #[cfg_attr(
+        all(not(any(target_os = "macos", windows)), not(test)),
+        expect(dead_code, reason = "only macOS and Windows have a panel")
+    )]
+    fn give(mut self, picked: Option<PathBuf>) {
+        if let Some(done) = self.0.take() {
+            done(picked);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(None);
+        }
+    }
+}
+
+/// The panel's answer as a future that may be awaited on another thread
+/// (rfd's own example hands it to a thread pool).
+type Picked = std::pin::Pin<Box<dyn std::future::Future<Output = Option<PathBuf>> + Send>>;
+
+/// Starts, through `spawn`, a thread that waits for `picked` and calls
+/// `done` with it. A thread that cannot start answers `None` at once, with
+/// one warning that names the error's kind.
+#[cfg_attr(
+    all(not(any(target_os = "macos", windows)), not(test)),
+    expect(dead_code, reason = "only macOS and Windows have a panel")
+)]
+fn wait_on_thread(picked: Picked, spawn: SpawnFn<'_>, done: PickDone) {
+    let answer = Answer::new(done);
+    let job = Box::new(move || answer.give(block_on(picked)));
+    if let Err(err) = spawn(job) {
+        tracing::warn!(kind = ?err.kind(), "the open panel's waiting thread could not start");
+    }
+}
+
+/// Wakes the thread that waits on the panel by unparking it; a spurious
+/// unpark only makes the loop poll once more.
+#[cfg_attr(
+    all(not(any(target_os = "macos", windows)), not(test)),
+    expect(dead_code, reason = "only macOS and Windows have a panel")
+)]
+struct Unpark(std::thread::Thread);
+
+impl std::task::Wake for Unpark {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Polls `picked` on the calling thread, parking between polls, until it
+/// is ready: a dozen lines in place of an async runtime.
+#[cfg_attr(
+    all(not(any(target_os = "macos", windows)), not(test)),
+    expect(dead_code, reason = "only macOS and Windows have a panel")
+)]
+fn block_on(mut picked: Picked) -> Option<PathBuf> {
+    let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        if let std::task::Poll::Ready(answer) = picked.as_mut().poll(&mut cx) {
+            return answer;
+        }
+        std::thread::park();
+    }
 }
 
 /// Starts the check at start on its own thread (macOS; nothing elsewhere:
@@ -2863,6 +3003,133 @@ mod tests {
         ] {
             assert_eq!(auto_update(system), on, "{system:?}");
         }
+    }
+
+    #[test]
+    fn only_macos_and_windows_have_a_file_panel() {
+        for (system, on) in [
+            (System::Macos, true),
+            (System::Windows, true),
+            (System::Linux, false),
+        ] {
+            assert_eq!(file_panel(system), on, "{system:?}");
+        }
+    }
+
+    /// A future that is pending until another thread gives it its value;
+    /// it says on `polled` each time it stores a waker, so the giver acts
+    /// only after the waiting thread has parked on it at least once.
+    struct Later {
+        slot: std::sync::Arc<std::sync::Mutex<(Option<PathBuf>, Option<std::task::Waker>)>>,
+        polled: std::sync::mpsc::Sender<()>,
+    }
+
+    impl std::future::Future for Later {
+        type Output = Option<PathBuf>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<PathBuf>> {
+            let mut slot = self.slot.lock().unwrap();
+            if let Some(path) = slot.0.take() {
+                return std::task::Poll::Ready(Some(path));
+            }
+            slot.1 = Some(cx.waker().clone());
+            let _ = self.polled.send(());
+            std::task::Poll::Pending
+        }
+    }
+
+    fn real_spawn(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        std::thread::Builder::new().spawn(job).map(|_| ())
+    }
+
+    /// `done` sends what it was given; the channel ends when `done` is gone.
+    fn recorded() -> (PickDone, std::sync::mpsc::Receiver<Option<PathBuf>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Box::new(move |picked| {
+                let _ = tx.send(picked);
+            }),
+            rx,
+        )
+    }
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_waiting_thread_awaits_a_future_completed_later_and_answers_once() {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new((None, None)));
+        let (polled_tx, polled) = std::sync::mpsc::channel();
+        let future = Later {
+            slot: std::sync::Arc::clone(&slot),
+            polled: polled_tx,
+        };
+        let (done, answers) = recorded();
+        wait_on_thread(Box::pin(future), &real_spawn, done);
+        polled.recv_timeout(BOUND).unwrap();
+        let waker = {
+            let mut slot = slot.lock().unwrap();
+            slot.0 = Some(PathBuf::from("picked.png"));
+            slot.1.take().unwrap()
+        };
+        std::thread::Builder::new()
+            .spawn(move || waker.wake())
+            .unwrap();
+        assert_eq!(
+            answers.recv_timeout(BOUND).unwrap(),
+            Some(PathBuf::from("picked.png"))
+        );
+        assert_eq!(
+            answers.recv_timeout(BOUND),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_dropped_done_answers_nothing_chosen() {
+        let (done, answers) = recorded();
+        drop(Answer::new(done));
+        assert_eq!(answers.try_recv(), Ok(None));
+        assert_eq!(
+            answers.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_waiter_that_cannot_start_answers_nothing_chosen_once() {
+        let (done, answers) = recorded();
+        let failing = |_job: Box<dyn FnOnce() + Send>| Err(io::Error::other("no thread"));
+        wait_on_thread(Box::pin(std::future::pending()), &failing, done);
+        assert_eq!(answers.try_recv(), Ok(None));
+        assert_eq!(
+            answers.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_waiter_that_panics_answers_nothing_chosen_once() {
+        let (done, answers) = recorded();
+        let panicking = std::future::poll_fn(|_| -> std::task::Poll<Option<PathBuf>> {
+            panic!("the future failed")
+        });
+        wait_on_thread(Box::pin(panicking), &real_spawn, done);
+        assert_eq!(answers.recv_timeout(BOUND).unwrap(), None);
+        assert_eq!(
+            answers.recv_timeout(BOUND),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn with_no_panel_the_pick_answers_nothing_chosen() {
+        let (done, answers) = recorded();
+        pick_picture(None, "Pictures", &real_spawn, done);
+        assert_eq!(answers.try_recv(), Ok(None));
     }
 
     #[test]

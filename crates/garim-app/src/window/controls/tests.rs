@@ -62,12 +62,29 @@ fn draw_covering(
     pictures: &mut EmojiPictures,
     events: Vec<egui::Event>,
 ) -> (Tree, ControlsOutput, Rect) {
+    draw_own(
+        ctx,
+        (strings, user, covering),
+        has_segmenter,
+        (pictures, &OwnRow::default()),
+        events,
+    )
+}
+
+/// [`draw_covering`] with what the 이모지 row knows of the own picture.
+fn draw_own(
+    ctx: &egui::Context,
+    (strings, user, covering): (&Strings, &UserSettings, Covering),
+    has_segmenter: bool,
+    (pictures, own): (&mut EmojiPictures, &OwnRow),
+    events: Vec<egui::Event>,
+) -> (Tree, ControlsOutput, Rect) {
     let mut output = ControlsOutput::default();
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
         let choices = (user, covering);
-        let scope =
-            ui.scope(|ui| controls(ui, strings, choices, pictures, has_segmenter, false, true));
+        let row = (&mut *pictures, own);
+        let scope = ui.scope(|ui| controls(ui, strings, choices, row, has_segmenter, false, true));
         output = scope.inner;
         rect = scope.response.rect;
     });
@@ -93,7 +110,7 @@ fn click_covering(
             ui,
             strings,
             (user, covering),
-            &mut pictures,
+            (&mut pictures, &OwnRow::default()),
             true,
             false,
             true,
@@ -118,7 +135,8 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let mut chosen = None;
     click(&ctx, at, |ui| {
         let choices = (user, Covering::On);
-        chosen = chosen.or(controls(ui, strings, choices, &mut pictures, true, false, true).chosen);
+        let row = (&mut pictures, &OwnRow::default());
+        chosen = chosen.or(controls(ui, strings, choices, row, true, false, true).chosen);
     });
     chosen
 }
@@ -452,7 +470,7 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
             ui,
             strings,
             (user, Covering::On),
-            &mut pictures,
+            (&mut pictures, &OwnRow::default()),
             true,
             false,
             true,
@@ -934,8 +952,8 @@ fn without_the_model_only_none_can_be_chosen() {
         let mut chosen = None;
         click(&ctx, at, |ui| {
             let choices = (&user, Covering::On);
-            chosen = chosen
-                .or(controls(ui, &strings, choices, &mut pictures, false, false, true).chosen);
+            let row = (&mut pictures, &OwnRow::default());
+            chosen = chosen.or(controls(ui, &strings, choices, row, false, false, true).chosen);
         });
         assert_eq!(chosen, None, "{name}");
     }
@@ -1249,7 +1267,7 @@ fn draw_picking(
                 ui,
                 strings,
                 (user, Covering::On),
-                pictures,
+                (&mut *pictures, &OwnRow::default()),
                 has_segmenter,
                 can_pick,
                 true,
@@ -1354,7 +1372,8 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     let mut opened = false;
     click(&ctx, rect.center(), |ui| {
         let choices = (&user, Covering::On);
-        opened |= controls(ui, &strings, choices, &mut pictures, true, true, true).change_picture;
+        let row = (&mut pictures, &OwnRow::default());
+        opened |= controls(ui, &strings, choices, row, true, true, true).change_picture;
     });
     assert!(opened, "a click did not open");
 
@@ -1504,7 +1523,8 @@ fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
         let choices = (&user, Covering::On);
-        let output = controls(ui, &strings, choices, &mut pictures, true, true, true);
+        let row = (&mut pictures, &OwnRow::default());
+        let output = controls(ui, &strings, choices, row, true, true, true);
         chosen = chosen.or(output.chosen);
     });
     assert_eq!(
@@ -1570,7 +1590,7 @@ fn a_focused_link_draws_its_ring_only_when_told() {
                 ui,
                 &strings,
                 (&user, Covering::On),
-                &mut pictures,
+                (&mut pictures, &OwnRow::default()),
                 true,
                 true,
                 ring,
@@ -2430,9 +2450,553 @@ fn choosing_away_stops_painting_the_link_in_the_same_pass() {
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
         let choices = (&user, Covering::On);
-        let output = controls(ui, &strings, choices, &mut pictures, true, true, true);
+        let row = (&mut pictures, &OwnRow::default());
+        let output = controls(ui, &strings, choices, row, true, true, true);
         chosen = chosen.or(output.chosen);
     });
     assert_eq!(chosen.map(|it| it.background), Some(BackgroundEffect::Blur));
     assert!(painted_texts(&tree, &text).is_empty());
+}
+
+// The user's own picture: the seventh tile and the two links.
+
+const OWN: EmojiChoice = EmojiChoice::Own(OwnPick::STORED);
+
+/// A held picture as [`OwnRow::tile`] carries it: its pick, side and pixels.
+type Tile = (OwnPick, u32, Arc<[u8]>);
+
+/// A held picture of `side` under the pick `pick`: opaque, every pixel
+/// distinct enough to tell a copy from a reordering.
+fn own_tile(pick: u32, side: u32) -> Tile {
+    let pick = OwnPick(std::num::NonZeroU32::new(pick).expect("a pick"));
+    let rgba: Vec<u8> = (0..side * side)
+        .flat_map(|at| [(at % 251) as u8, (at / 7 % 253) as u8, 90, 255])
+        .collect();
+    (pick, side, Arc::from(rgba))
+}
+
+fn own_row(tile: Option<Tile>, panel: bool) -> OwnRow {
+    OwnRow { tile, panel }
+}
+
+fn with_emoji(emoji: EmojiChoice) -> UserSettings {
+    UserSettings {
+        emoji,
+        ..user(CoverStyle::Emoji)
+    }
+}
+
+/// One pass of the controls under 이모지 showing `user` and `own`.
+fn draw_row(
+    ctx: &egui::Context,
+    (strings, user): (&Strings, &UserSettings),
+    (pictures, own): (&mut EmojiPictures, &OwnRow),
+    events: Vec<egui::Event>,
+) -> (Tree, ControlsOutput, Rect) {
+    draw_own(
+        ctx,
+        (strings, user, Covering::On),
+        true,
+        (pictures, own),
+        events,
+    )
+}
+
+fn draw_row_once(strings: &Strings, user: &UserSettings, own: &OwnRow) -> Tree {
+    let mut pictures = EmojiPictures::new();
+    draw_row(&themed(), (strings, user), (&mut pictures, own), vec![]).0
+}
+
+/// The emoji group's items' names, left to right.
+fn emoji_items(tree: &Tree, strings: &Strings) -> Vec<String> {
+    let group = group_named(tree, &strings.label("controls-emoji"));
+    children(tree, group)
+        .into_iter()
+        .filter_map(Node::label)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The links' nodes, left to right.
+fn links(tree: &Tree) -> Vec<&Node> {
+    let mut found: Vec<&Node> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Link)
+        .collect();
+    found.sort_by(|a, b| bounds(a).left().total_cmp(&bounds(b).left()));
+    found
+}
+
+fn link_names(tree: &Tree) -> Vec<&str> {
+    links(tree).into_iter().filter_map(Node::label).collect()
+}
+
+/// The 이모지 label row across the whole slot (the emoji group is narrower
+/// than the slot; the style group's track spans it). The tiles stand
+/// `space::X1` below the group's gap ([`row_items`]), so the line is that
+/// much above where [`label_line`] puts it for a track.
+fn emoji_label_line(tree: &Tree, strings: &Strings) -> Rect {
+    let line = label_line(group_named(tree, &strings.label("controls-emoji")));
+    let right = bounds(groups(tree)[0]).right();
+    Rect::from_min_max(line.min, pos2(right, line.max.y)).translate(vec2(0.0, -space::X1))
+}
+
+#[test]
+fn six_tiles_when_nothing_is_held_and_the_choice_is_bundled() {
+    let strings = english();
+    for panel in [true, false] {
+        let tree = draw_row_once(
+            &strings,
+            &with_emoji(EmojiChoice::Cat),
+            &own_row(None, panel),
+        );
+        let expected = EMOJI_IDS.map(|id| strings.label(id));
+        assert_eq!(emoji_items(&tree, &strings), expected, "{panel}");
+    }
+}
+
+#[test]
+fn seven_tiles_when_a_picture_is_held_the_seventh_drawn_from_its_pixels() {
+    let strings = english();
+    let held = own_tile(2, 6);
+    let tree = draw_row_once(
+        &strings,
+        &with_emoji(EmojiChoice::Cat),
+        &own_row(Some(held.clone()), true),
+    );
+    let names = emoji_items(&tree, &strings);
+    assert_eq!(names.len(), 7);
+    assert_eq!(names[6], "My picture");
+    assert_eq!(names[6], strings.label(OWN_ID));
+    let tile = bounds(item(&tree, "My picture"));
+    assert_eq!(tile.size(), vec2(size::SWATCH, size::SWATCH));
+    let drawn: Vec<&RectShape> = textured(&tree)
+        .into_iter()
+        .filter(|it| it.rect == tile)
+        .collect();
+    let [drawn] = drawn[..] else {
+        panic!("the own tile is drawn {} times", drawn.len())
+    };
+    let texture = drawn.brush.as_ref().expect("a texture").fill_texture_id;
+    let (_, image) = tree
+        .uploads
+        .iter()
+        .find(|(id, _)| *id == texture)
+        .expect("the own picture uploaded");
+    assert_eq!(image.size, [6, 6]);
+    let expected: Vec<Color32> = held
+        .2
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a))
+        .collect();
+    assert_eq!(image.pixels, expected);
+    // Korean names it 내 그림.
+    let korean = Strings::new(Locale::Ko);
+    let tree = draw_row_once(
+        &korean,
+        &with_emoji(EmojiChoice::Cat),
+        &own_row(Some(held), true),
+    );
+    assert_eq!(emoji_items(&tree, &korean)[6], "내 그림");
+}
+
+#[test]
+fn the_empty_tile_stands_for_a_stored_own_choice_with_nothing_held() {
+    let strings = english();
+    let missing = strings.label(OWN_MISSING_ID);
+    assert_eq!(missing, "Your picture can't be found. Choose it again");
+    let start = with_emoji(OWN);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let own = own_row(None, true);
+    let (tree, _, _) = draw_row(&ctx, (&strings, &start), (&mut pictures, &own), vec![]);
+    assert_eq!(emoji_items(&tree, &strings).len(), 7);
+    let node = item(&tree, "My picture");
+    assert_eq!(node.toggled(), Some(Toggled::True));
+    assert_eq!(node.description(), Some(missing.as_str()));
+    let tile = bounds(node);
+    assert!(
+        textured(&tree).iter().all(|it| it.rect != tile),
+        "a picture drawn"
+    );
+    let fill = LIGHT.bg_neutral_weak_alpha.color32();
+    let mut filled = 0;
+    each_shape(&tree, &mut |shape| {
+        if let Shape::Rect(shape) = shape
+            && shape.rect == tile
+            && shape.fill == fill
+        {
+            filled += 1;
+        }
+    });
+    assert_eq!(filled, 1, "the neutral fill");
+    // Another tile chosen: the empty tile is gone with the own choice.
+    let at = bounds(item(&tree, "Cat")).center();
+    let mut chosen = None;
+    click(&ctx, at, |ui| {
+        let row = (&mut pictures, &own);
+        chosen = chosen
+            .or(controls(ui, &strings, (&start, Covering::On), row, true, false, true).chosen);
+    });
+    let chosen = chosen.expect("a choice");
+    assert_eq!(chosen.emoji, EmojiChoice::Cat);
+    let tree = draw_row_once(&strings, &chosen, &own);
+    assert_eq!(emoji_items(&tree, &strings).len(), 6);
+    // A held picture's tile carries no such sentence.
+    let tree = draw_row_once(&strings, &start, &own_row(Some(own_tile(2, 4)), true));
+    assert_eq!(item(&tree, "My picture").description(), None);
+}
+
+#[test]
+fn the_own_choice_marks_the_own_tile_and_no_bundled_one() {
+    let strings = english();
+    for tile in [Some(own_tile(3, 4)), None] {
+        let tree = draw_row_once(&strings, &with_emoji(OWN), &own_row(tile.clone(), false));
+        let group = group_named(&tree, "Emoji");
+        assert_eq!(toggled(&tree, group), ["My picture"], "{}", tile.is_some());
+        let own = bounds(item(&tree, "My picture"));
+        let centre = pos2(
+            own.right() + BADGE_OVERHANG - BADGE / 2.0,
+            own.top() - BADGE_OVERHANG + BADGE / 2.0,
+        );
+        let badges: Vec<Pos2> = circles(&tree)
+            .into_iter()
+            .map(|circle| circle.center)
+            .collect();
+        assert_eq!(badges, [centre, centre], "{}", tile.is_some());
+    }
+}
+
+#[test]
+fn arrows_choose_the_own_tile_as_any_other_and_ask_for_nothing() {
+    use crate::window::test_support::key;
+    use egui::Key;
+    let strings = english();
+    let held = own_row(Some(own_tile(2, 4)), true);
+    for (start, arrow, expected) in [
+        (EmojiChoice::Panda, Key::ArrowRight, OWN),
+        (OWN, Key::ArrowLeft, EmojiChoice::Panda),
+    ] {
+        let user = with_emoji(start);
+        let ctx = themed();
+        let mut pictures = EmojiPictures::new();
+        let mut pass = |events| draw_row(&ctx, (&strings, &user), (&mut pictures, &held), events);
+        tab_until(|events| pass(events).0, "Emoji");
+        let (_, output, _) = pass(key(arrow));
+        assert_eq!(
+            output.chosen.map(|it| it.emoji),
+            Some(expected),
+            "{start:?}"
+        );
+        assert_eq!(output.own, None, "{start:?}");
+    }
+}
+
+#[test]
+fn a_click_on_the_own_tile_chooses_it_and_asks_for_nothing() {
+    let strings = english();
+    let user = with_emoji(EmojiChoice::Dog);
+    let held = own_row(Some(own_tile(2, 4)), true);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let (tree, _, _) = draw_row(&ctx, (&strings, &user), (&mut pictures, &held), vec![]);
+    let at = bounds(item(&tree, "My picture")).center();
+    let mut output = ControlsOutput::default();
+    click(&ctx, at, |ui| {
+        let pass = controls(
+            ui,
+            &strings,
+            (&user, Covering::On),
+            (&mut pictures, &held),
+            true,
+            false,
+            true,
+        );
+        output.chosen = output.chosen.or(pass.chosen);
+        output.own = output.own.or(pass.own);
+    });
+    assert_eq!(output.chosen.map(|it| it.emoji), Some(OWN));
+    assert_eq!(output.own, None);
+}
+
+#[test]
+fn index_six_maps_to_the_own_choice() {
+    for (index, choice) in EMOJI.into_iter().enumerate() {
+        assert_eq!(emoji_choice(index), choice);
+    }
+    assert_eq!(emoji_choice(OWN_INDEX), OWN);
+    assert_eq!(OWN_INDEX, 6);
+}
+
+/// The own links in each state, with a file panel or without: which exist,
+/// their accessible names and the texts painted; never disabled, never a
+/// chevron, the add/change link always under one id.
+#[test]
+fn the_own_links_follow_the_state_and_the_file_panel() {
+    let strings = english();
+    let held = Some(own_tile(2, 4));
+    let cases: [(&str, EmojiChoice, Option<Tile>); 3] = [
+        ("none held", EmojiChoice::Cat, None),
+        ("held", EmojiChoice::Cat, held.clone()),
+        ("own stored and missing", OWN, None),
+    ];
+    for (case, choice, tile) in cases {
+        for panel in [true, false] {
+            let removable = tile.is_some() || choice == OWN;
+            let tree = draw_row_once(&strings, &with_emoji(choice), &own_row(tile.clone(), panel));
+            let (names, texts): (Vec<&str>, Vec<&str>) = match (removable, panel) {
+                (false, true) => (vec!["Add my picture"], vec!["Add my picture"]),
+                (false, false) => (vec![], vec![]),
+                (true, true) => (
+                    vec!["Remove my picture", "Change my picture"],
+                    vec!["Remove", "Change"],
+                ),
+                (true, false) => (vec!["Remove my picture"], vec!["Remove"]),
+            };
+            assert_eq!(link_names(&tree), names, "{case} {panel}");
+            for text in &texts {
+                assert_eq!(
+                    painted_texts(&tree, text).len(),
+                    1,
+                    "{case} {panel}: {text}"
+                );
+            }
+            for node in links(&tree) {
+                assert!(!node.is_disabled(), "{case} {panel}");
+            }
+            let line = emoji_label_line(&tree, &strings);
+            for node in links(&tree) {
+                assert!(line.contains_rect(bounds(node)), "{case} {panel}");
+            }
+            assert_eq!(chevrons_in(&tree, line), 0, "{case} {panel}");
+            if panel {
+                let at = tree
+                    .nodes
+                    .iter()
+                    .position(|node| node.label() == names.last().copied());
+                let at = at.expect("the add/change link");
+                assert_eq!(tree.ids[at], own_add_link().accesskit_id(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_own_links_come_before_the_group_in_the_keyboard_order() {
+    let strings = english();
+    let user = with_emoji(EmojiChoice::Cat);
+    let held = own_row(Some(own_tile(2, 4)), true);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let order =
+        tab_order(|events| draw_row(&ctx, (&strings, &user), (&mut pictures, &held), events).0);
+    let expected = [
+        "Cover style",
+        "Remove my picture",
+        "Change my picture",
+        "Emoji",
+        "Background",
+    ];
+    assert_eq!(order, expected);
+}
+
+#[test]
+fn the_own_links_ask_by_click_and_by_a_first_key_press_only() {
+    let strings = english();
+    let user = with_emoji(EmojiChoice::Cat);
+    let held = own_row(Some(own_tile(2, 4)), true);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let (tree, output, _) = draw_row(&ctx, (&strings, &user), (&mut pictures, &held), vec![]);
+    assert_eq!(output.own, None);
+    for (name, ask) in [
+        ("Remove my picture", OwnAsk::Remove),
+        ("Change my picture", OwnAsk::Pick),
+    ] {
+        let at = bounds(tree.named(name).expect(name)).center();
+        let mut asked = None;
+        click(&ctx, at, |ui| {
+            let row = (&mut pictures, &held);
+            asked =
+                asked.or(controls(ui, &strings, (&user, Covering::On), row, true, false, true).own);
+        });
+        assert_eq!(asked, Some(ask), "{name}");
+    }
+    let mut pass = |events| draw_row(&ctx, (&strings, &user), (&mut pictures, &held), events);
+    for (name, ask) in [
+        ("Remove my picture", OwnAsk::Remove),
+        ("Change my picture", OwnAsk::Pick),
+    ] {
+        tab_until(|events| pass(events).0, name);
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            // egui marks a press as a repeat itself, by whether the key is
+            // still down: so the key is held across the first two passes.
+            let event = |pressed, repeat| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (_, output, _) = pass(vec![event(true, false)]);
+            assert_eq!(output.own, Some(ask), "{name} {key:?}");
+            let (_, output, _) = pass(vec![event(true, true)]);
+            assert_eq!(output.own, None, "{name} {key:?}: a held key's repeat");
+            pass(vec![event(false, false)]);
+        }
+    }
+}
+
+#[test]
+fn the_add_link_alone_asks_for_a_pick() {
+    let strings = english();
+    let user = with_emoji(EmojiChoice::Cat);
+    let own = own_row(None, true);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let (tree, _, _) = draw_row(&ctx, (&strings, &user), (&mut pictures, &own), vec![]);
+    let at = bounds(tree.named("Add my picture").expect("the add link")).center();
+    let mut asked = None;
+    click(&ctx, at, |ui| {
+        let row = (&mut pictures, &own);
+        asked = asked.or(controls(ui, &strings, (&user, Covering::On), row, true, false, true).own);
+    });
+    assert_eq!(asked, Some(OwnAsk::Pick));
+}
+
+/// Both links fit the label row's right half beside the label, apart and
+/// in order, in Korean, English and the pseudo locale; a text cut keeps
+/// its full name on its node.
+#[test]
+fn the_own_links_fit_the_label_row_in_every_language() {
+    for locale in [Locale::Ko, Locale::En, Locale::Pseudo] {
+        let strings = Strings::new(locale);
+        let user = with_emoji(EmojiChoice::Cat);
+        for tile in [None, Some(own_tile(2, 4))] {
+            let tree = draw_row_once(&strings, &user, &own_row(tile.clone(), true));
+            let half = link_rect(emoji_label_line(&tree, &strings));
+            let rects: Vec<Rect> = links(&tree).into_iter().map(bounds).collect();
+            for rect in &rects {
+                assert!(
+                    half.contains_rect(*rect),
+                    "{locale:?}: {rect:?} outside {half:?}"
+                );
+                assert!(rect.width() > 0.0, "{locale:?}");
+            }
+            if let [remove, change] = rects[..] {
+                assert!(
+                    remove.right() + space::X2 <= change.left() + 0.01,
+                    "{locale:?}"
+                );
+                assert!((change.right() - half.right()).abs() < 0.01, "{locale:?}");
+            }
+            let shown = if tile.is_some() {
+                vec![
+                    (OWN_REMOVE_ID, OWN_REMOVE_NAME_ID),
+                    (OWN_CHANGE_ID, OWN_CHANGE_NAME_ID),
+                ]
+            } else {
+                vec![(OWN_ADD_ID, OWN_ADD_ID)]
+            };
+            assert_eq!(
+                link_names(&tree),
+                shown
+                    .iter()
+                    .map(|(_, name)| strings.label(name))
+                    .collect::<Vec<_>>()
+            );
+            for (text, _) in shown {
+                let text = strings.label(text);
+                let painted = painted_texts(&tree, &text);
+                let elided = painted.iter().any(|shape| shape.galley.elided);
+                assert!(
+                    locale == Locale::Pseudo || (painted.len() == 1 && !elided),
+                    "{locale:?}: {text} painted {} times, cut {elided}",
+                    painted.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_background_link_keeps_its_chevron_beside_the_own_links() {
+    let strings = english();
+    let user = UserSettings {
+        background: BackgroundEffect::Picture,
+        ..with_emoji(EmojiChoice::Cat)
+    };
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let own = own_row(Some(own_tile(2, 4)), true);
+    let tree = frame(&ctx, vec![], |ui| {
+        let row = (&mut pictures, &own);
+        controls(ui, &strings, (&user, Covering::On), row, true, true, true);
+    });
+    let background = tree.named("Change image").expect("the 배경 link");
+    assert_eq!(chevrons_in(&tree, bounds(background)), 1);
+    let line = emoji_label_line(&tree, &strings);
+    assert_eq!(links(&tree).len(), 3);
+    assert_eq!(chevrons_in(&tree, line), 0);
+}
+
+#[test]
+fn the_own_texture_is_replaced_when_the_pick_differs_and_dropped_with_the_tile() {
+    let strings = english();
+    let user = with_emoji(EmojiChoice::Cat);
+    let ctx = themed();
+    let mut pictures = EmojiPictures::new();
+    let pass = |tile: Option<Tile>, pictures: &mut EmojiPictures| {
+        let own = own_row(tile, false);
+        let (tree, _, _) = draw_row(&ctx, (&strings, &user), (pictures, &own), vec![]);
+        tree.uploads
+            .iter()
+            .filter(|(_, image)| image.size == [4, 4] || image.size == [5, 5])
+            .count()
+    };
+    assert_eq!(pass(Some(own_tile(2, 4)), &mut pictures), 1);
+    let first = pictures
+        .own
+        .as_ref()
+        .map(|(pick, texture)| (*pick, texture.id()));
+    assert_eq!(
+        pass(Some(own_tile(2, 4)), &mut pictures),
+        0,
+        "the same pick again"
+    );
+    assert_eq!(
+        pictures
+            .own
+            .as_ref()
+            .map(|(pick, texture)| (*pick, texture.id())),
+        first
+    );
+    assert_eq!(pass(Some(own_tile(3, 5)), &mut pictures), 1, "a new pick");
+    let second = pictures
+        .own
+        .as_ref()
+        .map(|(pick, texture)| (*pick, texture.id()));
+    assert_ne!(second, first);
+    assert_eq!(second.map(|(pick, _)| pick.0.get()), Some(3));
+    assert_eq!(pass(None, &mut pictures), 0);
+    assert!(pictures.own.is_none(), "the texture outlived the picture");
+}
+
+#[test]
+fn pixels_that_are_not_the_side_squared_give_no_texture() {
+    assert!(own_image(4, &[0; 4 * 4 * 4]).is_some());
+    assert!(own_image(4, &[0; 4 * 4 * 4 - 1]).is_none());
+    assert!(own_image(0, &[]).is_none());
+    let (pick, _, rgba) = own_tile(2, 4);
+    let strings = english();
+    let tree = draw_row_once(
+        &strings,
+        &with_emoji(OWN),
+        &own_row(Some((pick, 5, rgba)), false),
+    );
+    let tile = bounds(item(&tree, "My picture"));
+    assert!(textured(&tree).iter().all(|it| it.rect != tile));
 }

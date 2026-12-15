@@ -75,6 +75,22 @@ state-strip-background-unavailable-blur = The background effect can't run, so th
 state-strip-background-unavailable-image = The background effect can't run, so only the background image is being sent
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-unavailable-solid = The background effect can't run, so only a solid frame is being sent
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-large = Pictures larger than 15MB can't be used
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-wide = Pictures longer than 4096 pixels on a side can't be used
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-unreadable = This file can't be read as a PNG or JPEG picture
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-empty = There is nothing in this picture to draw
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-kept = Your picture couldn't be kept, so it isn't used
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-removed = The picture's copy could not be removed
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-missing = Your picture can't be found. Choose it again
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-covers-little = Your picture doesn't cover the whole face
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-not-sent = No face found. With the current setting the picture goes out as it is
 # draft (M6): not yet confirmed by the maintainer

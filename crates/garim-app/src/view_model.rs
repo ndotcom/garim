@@ -25,6 +25,7 @@ use garim_render::BackgroundEffect;
 use garim_vcam::{DriverSetup, SessionState, SetupFailure};
 
 use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
+use crate::own_cover::Refused;
 use crate::pipeline::{BackgroundState, Status};
 use crate::platform::Frontmost;
 use crate::settings::MAX_CAMERA_BYTES;
@@ -411,6 +412,14 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-background-unavailable-blur",
     "state-strip-background-unavailable-image",
     "state-strip-background-unavailable-solid",
+    "state-strip-own-too-large",
+    "state-strip-own-too-wide",
+    "state-strip-own-unreadable",
+    "state-strip-own-empty",
+    "state-strip-own-not-kept",
+    "state-strip-own-not-removed",
+    "state-strip-own-missing",
+    "state-strip-own-covers-little",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
     "state-strip-not-covering-sent",
@@ -590,6 +599,85 @@ pub struct Facts {
     /// it, only the strip of the two rows that have no sentence of their
     /// own, face covered and nobody ([`GUIDE_STRIP_ID`]).
     pub guide: bool,
+    /// What the strip says about the user's own picture as the face cover
+    /// (ADR-0030). Set by the window's pass from the stored settings, the
+    /// slot and the last act's answer ([`own_note`]), so `None` under every
+    /// style but 이모지. Read on [`Row::FaceCovered`] (every note) and
+    /// [`Row::NoPerson`] (all but [`OwnNote::CoversLittle`]), after the
+    /// background note and before the guide.
+    pub own_note: Option<OwnNote>,
+}
+
+/// Why a pick of the user's own picture was not taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnFailure {
+    /// The reader refused the file, or it is not a regular file, or it
+    /// could not be opened or read.
+    Refused(Refused),
+    /// The picture was read but its copy could not be kept (a failed save,
+    /// or no settings directory): nothing was installed.
+    NotKept,
+}
+
+/// The strip's sentence about the user's own picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnNote {
+    /// The last pick was not taken; until the next act on the row.
+    Refused(OwnFailure),
+    /// The last remove could not delete the picture's copy, so it would
+    /// load again at the next start.
+    NotRemoved,
+    /// The own picture is chosen and none is held: its face is blurred.
+    Missing,
+    /// The held own picture is chosen and covers less than the face.
+    CoversLittle,
+}
+
+impl OwnNote {
+    /// The Fluent identifier of the strip that says this note; takes no
+    /// argument. Unreadable and not-a-picture share one sentence.
+    pub const fn strip_id(self) -> &'static str {
+        match self {
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooLarge)) => "state-strip-own-too-large",
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooWide)) => "state-strip-own-too-wide",
+            OwnNote::Refused(OwnFailure::Refused(Refused::Unreadable | Refused::NotAPicture)) => {
+                "state-strip-own-unreadable"
+            }
+            OwnNote::Refused(OwnFailure::Refused(Refused::Empty)) => "state-strip-own-empty",
+            OwnNote::Refused(OwnFailure::NotKept) => "state-strip-own-not-kept",
+            OwnNote::NotRemoved => "state-strip-own-not-removed",
+            OwnNote::Missing => "state-strip-own-missing",
+            OwnNote::CoversLittle => "state-strip-own-covers-little",
+        }
+    }
+}
+
+/// The own picture's note for one pass: `None` unless the style is 이모지
+/// (`emoji`). Then, in this order: `answer`, the note of the user's last
+/// act on the row ([`OwnNote::Refused`] or [`OwnNote::NotRemoved`]), which
+/// the window clears at the next pick, remove, tile or style; `Missing`
+/// when the own picture is chosen (`own_chosen`) and none is `held`;
+/// `CoversLittle` when it is chosen and the held picture `covers_little`.
+/// The answer to an act comes first, then a state that blurs the face,
+/// then one that covers less.
+pub const fn own_note(
+    emoji: bool,
+    answer: Option<OwnNote>,
+    own_chosen: bool,
+    held: bool,
+    covers_little: bool,
+) -> Option<OwnNote> {
+    if !emoji {
+        None
+    } else if answer.is_some() {
+        answer
+    } else if own_chosen && !held {
+        Some(OwnNote::Missing)
+    } else if own_chosen && covers_little {
+        Some(OwnNote::CoversLittle)
+    } else {
+        None
+    }
 }
 
 /// Why the picture on screen, under the face-covered row, is not the live
@@ -1473,10 +1561,20 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// comes first on the three rows whose picture it describes,
 /// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
 /// and on no other: a bare-face or not-covering row keeps its warning.
+/// The own picture's note ([`Facts::own_note`]) comes after it and before
+/// the guide, on the face-covered row (every note) and the nobody row (all
+/// but [`OwnNote::CoversLittle`], which is said only while it covers); the
+/// face-lost row keeps its own sentence.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let guide = || {
         (facts.guide && facts.readers != Readers::Reading).then(|| Message::plain(GUIDE_STRIP_ID))
+    };
+    let own = |row| {
+        facts
+            .own_note
+            .filter(|note| row == Row::FaceCovered || *note != OwnNote::CoversLittle)
+            .map(|note| Message::plain(note.strip_id()))
     };
     let background = facts
         .background_note
@@ -1516,8 +1614,9 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::FaceCovered => facts
             .mask_note
             .map(|note| Message::plain(note.strip_id()))
+            .or_else(|| own(row))
             .or_else(guide),
-        Row::NoPerson => guide(),
+        Row::NoPerson => own(row).or_else(guide),
         // `Resting` is the tray's word; the window never shows it.
         Row::GarimCameraMissing | Row::Preparing | Row::Resting => None,
         // Drawn without a live picture by `picture_for`.
@@ -2038,6 +2137,7 @@ mod tests {
             mask_note: None,
             background_note: None,
             guide: false,
+            own_note: None,
         }
     }
 
@@ -2098,6 +2198,11 @@ mod tests {
                 };
                 views.push(window_view(&with, false));
             }
+        }
+        // Each own picture's note on the face-covered row, which says all
+        // of them, for the same checks.
+        for (note, _) in every_own_note() {
+            views.push(window_view(&owned(note, facts()), false));
         }
         views.push(StateView {
             row: Row::Resting,
@@ -4268,6 +4373,8 @@ mod tests {
                 background_note: None,
                 // Changes two rows' strips only; swept on its own.
                 guide: false,
+                // Changes two rows' strips only; swept on its own.
+                own_note: None,
             }
         })
     }
@@ -4579,6 +4686,10 @@ mod tests {
             ..facts()
         };
         returned.add_view(&window_view(&guided, false));
+        // The own picture's notes are set by the window's pass too.
+        for (note, _) in every_own_note() {
+            returned.add_view(&window_view(&owned(note, facts()), false));
+        }
         // The detector's stop changes the stopped row's strip only.
         let on_detector = Facts {
             liveness: Liveness::Stopped,
@@ -5580,6 +5691,7 @@ mod tests {
                 mask_note: None,
                 background_note: None,
                 guide: false,
+                own_note: None,
             }
         })
     }
@@ -6847,12 +6959,21 @@ mod tests {
         assert_background_note_changes_nothing(not_covering);
     }
 
-    /// Each background note leaves each `(row, facts)` view, its warning
-    /// included, as it is without the note.
+    /// Each background note, and each own picture's note, leaves each
+    /// `(row, facts)` view, its warning included, as it is without the note.
     fn assert_background_note_changes_nothing(cases: [(Row, Facts); 3]) {
         for (row, input) in cases {
             let without = view(&input);
             assert_eq!(without.row, row);
+            for (note, _) in every_own_note() {
+                let shown = view(&owned(note, input.clone()));
+                assert_eq!(shown, without, "{row:?} {note:?}");
+                assert_eq!(
+                    shown.bare_output_warning(),
+                    without.bare_output_warning(),
+                    "{row:?} {note:?}"
+                );
+            }
             for (note, _) in BACKGROUND_NOTES {
                 let with = Facts {
                     background_note: Some(note),
@@ -6897,6 +7018,218 @@ mod tests {
             }
         }
         assert!(on_three > 0);
+    }
+
+    // The own picture's notes.
+
+    const OWN_NOTES: [(OwnNote, &str); 8] = [
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooLarge)),
+            "state-strip-own-too-large",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooWide)),
+            "state-strip-own-too-wide",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::Unreadable)),
+            "state-strip-own-unreadable",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::NotAPicture)),
+            "state-strip-own-unreadable",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::Empty)),
+            "state-strip-own-empty",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::NotKept),
+            "state-strip-own-not-kept",
+        ),
+        (OwnNote::NotRemoved, "state-strip-own-not-removed"),
+        (OwnNote::Missing, "state-strip-own-missing"),
+    ];
+
+    const COVERS_LITTLE: (OwnNote, &str) = (OwnNote::CoversLittle, "state-strip-own-covers-little");
+
+    /// Every own note with its strip's identifier: the answers to an act
+    /// and `Missing` ([`OWN_NOTES`]), then `CoversLittle`.
+    fn every_own_note() -> impl Iterator<Item = (OwnNote, &'static str)> {
+        OWN_NOTES.into_iter().chain([COVERS_LITTLE])
+    }
+
+    fn owned(note: OwnNote, facts: Facts) -> Facts {
+        Facts {
+            own_note: Some(note),
+            ..facts
+        }
+    }
+
+    /// The number of `Refused` kinds, pinned by an exhaustive match, so a
+    /// new kind fails here until [`OWN_NOTES`] lists it.
+    fn refused_kinds(kind: Refused) -> usize {
+        match kind {
+            Refused::Unreadable
+            | Refused::TooLarge
+            | Refused::TooWide
+            | Refused::NotAPicture
+            | Refused::Empty => 5,
+        }
+    }
+
+    #[test]
+    fn the_new_strip_ids_are_listed() {
+        let refusals = OWN_NOTES
+            .iter()
+            .filter(|(note, _)| matches!(note, OwnNote::Refused(OwnFailure::Refused(_))))
+            .count();
+        assert_eq!(refusals, refused_kinds(Refused::Empty));
+        for (note, id) in every_own_note() {
+            assert_eq!(note.strip_id(), id, "{note:?}");
+            assert!(id.starts_with("state-strip-own-"), "{id}");
+            assert!(STATE_IDS.contains(&id), "{id}");
+        }
+        let ids: HashSet<_> = every_own_note().map(|(_, id)| id).collect();
+        assert_eq!(ids.len(), 8);
+    }
+
+    #[test]
+    fn covers_little_only_on_face_covered() {
+        let (note, id) = COVERS_LITTLE;
+        let input = owned(note, facts());
+        for row in ROWS {
+            let given = strip_id(row, &input) == Some(id);
+            assert_eq!(given, row == Row::FaceCovered, "{row:?}");
+        }
+        assert_eq!(view(&input).picture, preview(Some(id)));
+    }
+
+    #[test]
+    fn refused_and_missing_on_face_covered_and_no_person() {
+        for (note, id) in OWN_NOTES {
+            let input = owned(note, facts());
+            for row in ROWS {
+                let given = strip_id(row, &input) == Some(id);
+                let expected = matches!(row, Row::FaceCovered | Row::NoPerson);
+                assert_eq!(given, expected, "{row:?} {note:?}");
+            }
+            let nobody = owned(note, showing(PolicyOutput::NoPerson));
+            assert_eq!(view(&nobody).picture, preview(Some(id)), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_face_lost_blurred_row_keeps_its_own_sentence() {
+        for (note, _) in every_own_note() {
+            let input = owned(note, showing(BLUR));
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::FaceNotFoundBlurred);
+            let strip = Some("state-strip-face-lost-blurred");
+            assert_eq!(shown.picture, preview(strip), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_own_note_comes_before_the_guide() {
+        for (note, id) in every_own_note() {
+            let input = owned(note, guided(reader_less(facts())));
+            assert_eq!(strip_id(Row::FaceCovered, &input), Some(id), "{note:?}");
+            let on_nobody = if note == OwnNote::CoversLittle {
+                GUIDE
+            } else {
+                Some(id)
+            };
+            assert_eq!(strip_id(Row::NoPerson, &input), on_nobody, "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_background_note_wins_over_an_own_note() {
+        for (row, input) in background_rows() {
+            for (background, id) in BACKGROUND_NOTES {
+                for (note, _) in every_own_note() {
+                    let with = Facts {
+                        background_note: Some(background),
+                        ..owned(note, input.clone())
+                    };
+                    assert_eq!(view(&with).picture, preview(Some(id)), "{row:?} {note:?}");
+                }
+            }
+        }
+    }
+
+    /// Swept with one note of each rule `preview_strip` applies (said on
+    /// both rows; said on the face-covered row only): all nine over every
+    /// fact take minutes, and the notes of one rule differ only by id.
+    #[test]
+    fn an_own_note_changes_no_other_row_and_nothing_but_the_strip() {
+        let two = [Row::FaceCovered, Row::NoPerson];
+        let mut on_two = 0_u64;
+        for input in every_facts() {
+            let without = view(&input);
+            for (note, id) in [(OwnNote::Missing, "state-strip-own-missing"), COVERS_LITTLE] {
+                let with = view(&owned(note, input.clone()));
+                if two.contains(&without.row) {
+                    let picture = without.picture.clone();
+                    assert_eq!(
+                        StateView {
+                            picture,
+                            ..with.clone()
+                        },
+                        without
+                    );
+                    if with.strip() == Some(&Message::plain(id)) {
+                        on_two += 1;
+                    }
+                } else {
+                    assert_eq!(with, without, "{input:?} {note:?}");
+                }
+            }
+        }
+        assert!(on_two > 0);
+    }
+
+    #[test]
+    fn the_own_notes_follow_their_precedence_and_the_emoji_style() {
+        let refused = OwnNote::Refused(OwnFailure::NotKept);
+        for answer in [Some(refused), Some(OwnNote::NotRemoved)] {
+            for (own, held, little) in [(true, false, false), (true, true, true)] {
+                assert_eq!(own_note(true, answer, own, held, little), answer);
+            }
+        }
+        assert_eq!(
+            own_note(true, None, true, false, false),
+            Some(OwnNote::Missing)
+        );
+        assert_eq!(
+            own_note(true, None, true, true, true),
+            Some(OwnNote::CoversLittle)
+        );
+        assert_eq!(own_note(true, None, true, true, false), None);
+        // A bundled choice: the held picture's measure says nothing.
+        assert_eq!(own_note(true, None, false, true, true), None);
+        assert_eq!(own_note(true, None, false, false, false), None);
+        // Under another style nothing is said, not even an answer.
+        for answer in [None, Some(refused), Some(OwnNote::NotRemoved)] {
+            assert_eq!(own_note(false, answer, true, false, true), None);
+        }
+    }
+
+    /// The byte and side limits the refusal sentences name are the
+    /// reader's own (`MAX_BYTES` as MB, `MAX_SIDE`), in both languages.
+    #[test]
+    fn the_refusal_sentences_name_the_readers_limits() {
+        use crate::i18n::{Locale, Strings};
+        let megabytes = format!("{}MB", crate::own_cover::MAX_BYTES / (1024 * 1024));
+        let side = crate::own_cover::MAX_SIDE.to_string();
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let large = strings.label("state-strip-own-too-large");
+            assert!(large.contains(&megabytes), "{locale:?}: {large}");
+            let wide = strings.label("state-strip-own-too-wide");
+            assert!(wide.contains(&side), "{locale:?}: {wide}");
+        }
     }
 
     // The setup steps (ui-spec 4.1).

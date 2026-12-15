@@ -37,7 +37,7 @@
 //! | `colour` | `white`, `beige`, `pink`, `blue`, `sky`, `black` |
 //! | `mask-shape` | `first`, `second` |
 //! | `mosaic` | `medium`, `fine`, `coarse` |
-//! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
+//! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda`, `own` (the user's own picture; its copy is a file of its own, ADR-0030) |
 //! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
@@ -748,19 +748,18 @@ const fn mosaic_name(mosaic: MosaicSize) -> &'static str {
     }
 }
 
-// The six bundled choices. `Own` is written by name (`own`) and not read
-// back: nothing can choose it, and the window has no sentence for a
-// picture that covers little, so a hand-edited file may not select an
-// unmeasured picture with no status saying so (ADR-0030). `own` reads as
-// the default with a warning: the stated exception to
-// `every_type_lists_all_its_variants`.
-const ALL_EMOJI: [EmojiChoice; 6] = [
+// The six bundled choices and the user's own picture. The own choice is
+// stored by name only (`own`), never the pick or a path: it reads back as
+// `OwnPick::STORED`, and the pipeline's settings name the slot's pick
+// (`pipeline_with`).
+const ALL_EMOJI: [EmojiChoice; 7] = [
     EmojiChoice::Grinning,
     EmojiChoice::Joy,
     EmojiChoice::Sunglasses,
     EmojiChoice::Cat,
     EmojiChoice::Dog,
     EmojiChoice::Panda,
+    EmojiChoice::Own(OwnPick::STORED),
 ];
 
 const fn emoji_name(emoji: EmojiChoice) -> &'static str {

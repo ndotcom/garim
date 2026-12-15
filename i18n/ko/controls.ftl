@@ -42,6 +42,20 @@ controls-emoji-cat = 고양이
 controls-emoji-dog = 강아지
 # draft (A4-5): not yet confirmed by the maintainer
 controls-emoji-panda = 판다
+# draft (own picture): not yet confirmed by the maintainer
+controls-emoji-own = 내 그림
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-add = 내 그림 고르기
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-change = 바꾸기
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-change-name = 내 그림 바꾸기
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-remove = 지우기
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-remove-name = 내 그림 지우기
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-filter = 그림
 # The 배경 row's words and its refusal's sentences are docs/ui-spec.md
 # section 4's.
 controls-background = 배경
