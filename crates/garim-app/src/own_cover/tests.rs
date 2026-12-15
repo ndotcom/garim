@@ -684,3 +684,13 @@ fn a_square_is_made_only_in_its_shape() {
     assert!(Square::new(2, vec![0; 15]).is_none());
     assert!(Square::new(2, vec![0; 17]).is_none());
 }
+
+/// The side is checked before any arithmetic on it, so a side whose
+/// square overflows a 32-bit `usize` is refused, not wrapped or panicked
+/// on. (On a 64-bit machine the arithmetic cannot overflow, so this holds
+/// with either order; it states the contract.)
+#[test]
+fn a_huge_side_is_refused_without_arithmetic() {
+    assert!(Square::new(u32::MAX, Vec::new()).is_none());
+    assert!(Square::new(65_536, Vec::new()).is_none());
+}

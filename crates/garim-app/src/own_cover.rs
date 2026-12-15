@@ -73,9 +73,13 @@ impl Square {
     /// `rgba` as a square of `side`: `None` unless `side` is 1 to 512
     /// (`garim_render::OWN_SIDE`) and `rgba.len() == side * side * 4`.
     pub fn new(side: u32, rgba: Vec<u8>) -> Option<Square> {
+        // The range first: no arithmetic on a side that could overflow a
+        // 32-bit `usize`.
+        if !(1..=garim_render::OWN_SIDE).contains(&side) {
+            return None;
+        }
         let length = usize::try_from(side).ok()?.pow(2).checked_mul(4)?;
-        ((1..=garim_render::OWN_SIDE).contains(&side) && rgba.len() == length)
-            .then_some(Square { side, rgba })
+        (rgba.len() == length).then_some(Square { side, rgba })
     }
 
     /// The side in pixels, 1 to 512.

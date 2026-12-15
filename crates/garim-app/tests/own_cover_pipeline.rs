@@ -86,6 +86,11 @@ fn shows(sent: &garim_vcam::fake::Sent, colour: [u8; 4]) -> bool {
     sent.bytes.as_chunks::<4>().0.contains(&bgra(colour))
 }
 
+/// Face A's box under the region blur, as BGRA: the harness's two-colour
+/// checkerboard camera picture blurred, one colour all over the box
+/// (read from the loop's output on 2026-12-15).
+const BLURRED_CHECKERBOARD: [u8; 4] = [60, 51, 43, 255];
+
 /// Face A covered by a blur: covered, no camera pixel in its box, neither
 /// picture anywhere, not the neutral frame. That it is the region blur
 /// itself, pixel for pixel, is pinned in `garim-render`
@@ -93,7 +98,7 @@ fn shows(sent: &garim_vcam::fake::Sent, colour: [u8; 4]) -> bool {
 /// reach it, and the tests below check it is not the default emoji. (The
 /// box is not checked for more than one colour: the harness's camera
 /// picture is a two-colour checkerboard, which the region blur turns into
-/// one colour, `[60, 51, 43, 255]`, all over face A's box.)
+/// one colour, [`BLURRED_CHECKERBOARD`], all over face A's box.)
 fn blurred(sent: &garim_vcam::fake::Sent, n: u32) -> bool {
     sent.policy == PolicyOutput::Covered
         && !is_neutral(sent)
@@ -183,6 +188,12 @@ fn with_no_picture_held_the_own_choice_blurs_a_found_face() {
         assert!(blurred(&sent, n), "frame {n}: {sent:?}");
         assert_ne!(pixel_at(&sent, FACE_CENTRE), camera_pixel(n, 62, 36));
         assert_ne!(face_box(&sent), emoji, "frame {n}: the default emoji");
+        // Exactly the blur's colour, so a solid fill of another colour fails.
+        assert!(
+            face_box(&sent).iter().all(|&px| px == BLURRED_CHECKERBOARD),
+            "frame {n}: {:?}",
+            face_box(&sent)
+        );
     }
 }
 
