@@ -513,7 +513,7 @@ mod tests {
     }
 
     /// The licence screens' messages in `about.ftl`, each with its mark.
-    const LICENCES_STRINGS: [(&str, Mark); 28] = [
+    const LICENCES_STRINGS: [(&str, Mark); 27] = [
         ("licences-onnx-runtime-licence", Mark::Draft),
         ("licences-lucide-licence", Mark::Draft),
         ("licences-fluent-pseudo-licence", Mark::Draft),
@@ -541,7 +541,6 @@ mod tests {
         ("licences-rust-libraries-licence", Mark::Draft),
         ("licences-full-text-link", Mark::KoreanIsTheMaintainers),
         ("licence-text-title", Mark::Name),
-        ("licence-text-line", Mark::Draft),
     ];
 
     /// The licence screens' message ids.

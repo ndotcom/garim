@@ -137,7 +137,5 @@ licences-rust-libraries = The Rust libraries Garim is built with
 licences-rust-libraries-licence = Their own licences
 
 # The full text's screen: its title is the licence's own name, the same in
-# every language; the line above the text says what follows.
+# every language.
 licence-text-title = GNU General Public License
-# draft (licence text): not yet confirmed by the maintainer
-licence-text-line = The text of the GNU General Public License.

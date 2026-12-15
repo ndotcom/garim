@@ -115,8 +115,11 @@ fn painted(tree: &Tree) -> Vec<(String, egui::Rect)> {
 
 /// The texts read from the drawn screen, joined and collapsed, are the
 /// file's text collapsed the same way: no word is dropped, added, moved or
-/// changed, and no block is left undrawn or cut. All of it is drawn in
-/// one pass, the content no taller than the view.
+/// changed, and no block is left undrawn or cut. The screen begins with
+/// the licence's own first line, and paints one text per drawn line, so
+/// nothing of Garim's own (an empty label included, which the collapsed
+/// comparison would not see) stands among them. All of it is drawn in one
+/// pass, the content no taller than the view.
 #[test]
 fn the_drawn_licence_is_the_files_text() {
     let (tree, height) = drawn(Locale::En);
@@ -129,11 +132,17 @@ fn the_drawn_licence_is_the_files_text() {
         bottom < height,
         "premise: the whole text fits the tall view"
     );
-    let line = Strings::for_system(Locale::En, System::Macos).label(LINE_ID);
-    let (first, rest) = texts.split_first().expect("nothing painted");
-    assert_eq!(first.0, line, "the line above the text comes first");
-    let drawn: Vec<&str> = rest.iter().map(|(text, _)| text.as_str()).collect();
-    assert_eq!(collapsed(&drawn.join(" ")), collapsed(&file()));
+    let file = file();
+    let first_line = file.lines().next().expect("an empty file").trim();
+    assert_eq!(
+        texts.first().map(|(text, _)| text.as_str()),
+        Some(first_line),
+        "the licence's first line comes first"
+    );
+    let lines: usize = blocks().iter().map(|block| block.lines.len()).sum();
+    assert_eq!(texts.len(), lines, "one painted text per drawn line");
+    let drawn: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(collapsed(&drawn.join(" ")), collapsed(&file));
 }
 
 /// Six centred heading lines and eighteen section titles: 24 heading
@@ -168,14 +177,12 @@ fn sections_15_and_16_keep_their_capitals() {
     }
 }
 
-/// In a Korean window every node of the licence's text carries `en`; the
-/// line above it, in Korean, carries none. In an English window nothing
-/// is tagged.
+/// In a Korean window every text node of the screen carries `en`, as all
+/// of them are the licence's. In an English window nothing is tagged.
 #[test]
 fn the_full_text_is_tagged_english_in_a_korean_window() {
     for locale in [Locale::Ko, Locale::En] {
         let (tree, _) = drawn(locale);
-        let line = Strings::for_system(locale, System::Macos).label(LINE_ID);
         let tag = (locale != Locale::En).then_some("en");
         let mut seen = 0;
         for node in &tree.nodes {
@@ -184,8 +191,7 @@ fn the_full_text_is_tagged_english_in_a_korean_window() {
             else {
                 continue;
             };
-            let expected = if text == line { None } else { tag };
-            assert_eq!(node.language(), expected, "{locale:?}: {text}");
+            assert_eq!(node.language(), tag, "{locale:?}: {text}");
             seen += 1;
         }
         assert!(seen > 100, "{locale:?}: {seen} nodes");

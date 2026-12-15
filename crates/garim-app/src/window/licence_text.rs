@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The GNU General Public License's full text, the screen the licence
-//! screen's link opens: one line saying what follows, then every word of
-//! the workspace's `LICENSE`, in order, nothing omitted.
+//! screen's link opens: every word of the workspace's `LICENSE`, in
+//! order, nothing omitted, beginning with its own first line.
 //!
 //! Invariants:
 //! - The text is compiled in and read from nowhere at run time. Its blocks
@@ -11,8 +11,7 @@
 //!   the header block and the sample notices keep their lines. Words,
 //!   their order and their capitals are the file's.
 //! - The text is English in every window language: where the window is not
-//!   in English, every node of it carries `en`; the line above it is in the
-//!   window's language and carries none.
+//!   in English, every node of it carries `en`.
 //! - Nothing here is selectable, as nothing in the window is.
 
 use std::sync::OnceLock;
@@ -29,8 +28,6 @@ const TEXT: &str = include_str!("../../../../LICENSE");
 
 /// The screen's title: the licence's own name, the same in every language.
 pub(crate) const TITLE_ID: &str = "licence-text-title";
-/// The line above the text.
-const LINE_ID: &str = "licence-text-line";
 /// The scroll area's salt.
 const SALT: &str = "garim-info-licence-text";
 
@@ -149,17 +146,13 @@ fn blocks() -> &'static [Block] {
 }
 
 /// Draws the full text into `ui`: `warning`, when given, as a strip at the
-/// top that stays put; then the line saying what follows and the
-/// licence's blocks, a paragraph's gap apart. Text only, so the area is
-/// one Tab stop while it is taller than its view. Asks for nothing; never
-/// fails.
+/// top that stays put; then the licence's blocks, a paragraph's gap
+/// apart. Text only, so the area is one Tab stop while it is taller than
+/// its view. Asks for nothing; never fails.
 pub(crate) fn licence_text(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
     let title = strings.label(TITLE_ID);
     let english = strings.locale() != Locale::En;
     info_view::screen(ui, (SALT, Some(title.as_str())), warning, |ui| {
-        padded(ui, ROW, |ui| {
-            label(ui, &strings.label(LINE_ID), true, false);
-        });
         for block in blocks() {
             draw(ui, block, english);
         }
@@ -178,21 +171,16 @@ fn draw(ui: &mut Ui, block: &Block, english: bool) {
         }
         Kind::Header | Kind::Notice | Kind::Paragraph => padded(ui, ROW, |ui| {
             for line in &block.lines {
-                label(ui, line, false, english);
+                label(ui, line, english);
             }
         }),
     }
 }
 
-/// `text` in `t4-regular`, wrapped to the list's width, muted when
-/// `muted`, its node tagged `en` when `english`; not selectable.
-fn label(ui: &mut Ui, text: &str, muted: bool, english: bool) {
-    let palette = tokens::palette(ui.ctx().theme());
-    let colour = if muted {
-        palette.fg_neutral_muted
-    } else {
-        palette.fg_neutral
-    };
+/// `text` in `t4-regular`, wrapped to the list's width, its node tagged
+/// `en` when `english`; not selectable.
+fn label(ui: &mut Ui, text: &str, english: bool) {
+    let colour = tokens::palette(ui.ctx().theme()).fg_neutral;
     let rich = fonts::rich(text, &tokens::T4_REGULAR).color(colour.color32());
     let response = ui.add(egui::Label::new(rich).wrap().selectable(false));
     if english {

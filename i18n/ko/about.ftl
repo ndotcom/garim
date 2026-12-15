@@ -121,8 +121,5 @@ licences-rust-libraries = 가림을 만드는 데 쓴 Rust 라이브러리
 licences-rust-libraries-licence = 각자의 라이선스
 
 # The full text's screen: its title is the licence's own name, the same in
-# every language; the line above the text says the text is the original,
-# in English.
+# every language.
 licence-text-title = GNU General Public License
-# draft (licence text): not yet confirmed by the maintainer
-licence-text-line = GNU General Public License의 원문이에요. 원문은 영어예요.

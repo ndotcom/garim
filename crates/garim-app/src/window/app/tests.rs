@@ -7333,7 +7333,7 @@ fn copied(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) -> Vec<Strin
 
 /// A drag across each text of the four screens (on the licence screen the
 /// notice, a work's name and an attribution), of the licence's full text
-/// (its line and a heading), and across the licence note and the copyright
+/// (the header's copyright line and a heading), and across the licence note and the copyright
 /// line in Settings, then the copy key, copies nothing.
 #[test]
 fn nothing_on_the_info_screens_can_be_selected_or_copied() {
@@ -7370,7 +7370,8 @@ fn nothing_on_the_info_screens_can_be_selected_or_copied() {
             (
                 Screen::LicenceText,
                 vec![
-                    strings.label("licence-text-line"),
+                    "Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>"
+                        .to_owned(),
                     "0. Definitions.".to_owned(),
                 ],
             ),
@@ -21185,7 +21186,8 @@ fn a_double_click_on_the_licence_row_does_not_open_the_full_text() {
 fn the_full_text_reaches_its_last_line_by_keyboard_alone() {
     let height = tokens::WINDOW_HEIGHT;
     let (ctx, mut app) = on_screen(Screen::LicenceText, System::Windows, Locale::En);
-    let first = app.strings.label("licence-text-line");
+    // The licence's own first line; the bar's title is set in other case.
+    let first = "GNU GENERAL PUBLIC LICENSE";
     // The file's last paragraph, read from a pass tall enough to paint it.
     let last_block = painted_starting(
         &pass_tall(&ctx, &mut app, 60_000.0, Vec::new()),
@@ -21203,7 +21205,7 @@ fn the_full_text_reaches_its_last_line_by_keyboard_alone() {
     assert!(painted_in_view(&tree, &last_block), "End");
     pass_tall(&ctx, &mut app, height, key(Key::Home));
     let tree = pass_tall(&ctx, &mut app, height, Vec::new());
-    assert!(shown_in(&tree, &first, height), "Home");
+    assert!(shown_in(&tree, first, height), "Home");
     assert_eq!(app.screen, Screen::LicenceText);
 }
 
