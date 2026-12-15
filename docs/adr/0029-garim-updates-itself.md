@@ -1333,6 +1333,40 @@ a download is stopped before a restart releases the lock. The sweep
 never lists or touches the update directory's siblings (another
 directory of Garim's, the CoreML cache of ADR-0028, lies beside it).
 
+### Amendment, 2026-12-15: no pressed install without a switched-on camera extension; one line in About
+
+Entered by the coordinator as this ADR's owner, on two questions from
+the UI lane's design of what About shows of an install (slice G8);
+self-approved under the maintainer's delegation of 2026-12-02 and
+reported to them; wording to be reviewed by the maintainer.
+
+1. **Section 7, the camera extension (the paragraph "An update whose
+   camera extension would need the user's approval").** Its last clause
+   said that without a switched-on extension About "waits for a press".
+   It does not: a press installs under the same conditions as an
+   unattended install in this respect. While no switched-on camera
+   extension of Garim's own exists, About offers no install button; it
+   says that a newer version exists and that it can be installed once
+   Garim Camera is switched on (`about-install-camera-off`). Why: the
+   reason of that paragraph holds for a press as well. An install that
+   replaces the app while its extension is not switched on leaves the
+   new extension waiting for the user's approval in System Settings, at
+   a moment the user did not choose and from a start that shows only a
+   window; the set-up screen already leads the user through that
+   approval, and after it the update installs as any other. This makes
+   the pressed install stricter, never looser. The switch off
+   (section 10) changes nothing here: a press offers the install only
+   when the extension is switched on.
+2. **Section 8, what About shows.** "About shows this run's last check,
+   its result and the version found" stays, and an install's states
+   (offered, downloading, ready, installing, failed, not possible on
+   this copy) are shown in the SAME one line under the version, not in
+   a second one: the first state that applies is shown, an install's
+   state before the check's result. One line has one announcement for
+   assistive technology and cannot contradict itself (a second line
+   could say "up to date" beside "installing"). The exact order and
+   texts are `docs/ui-spec.md` 7.1's.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
