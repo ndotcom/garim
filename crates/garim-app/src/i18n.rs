@@ -713,6 +713,11 @@ mod tests {
             if list == ABOUT_IDS {
                 named.extend(licences_ids());
             }
+            // The controls files also hold the open panel's file type name,
+            // which the system's panel shows, not the window.
+            if list == CONTROLS_IDS {
+                named.insert(crate::window::app::OWN_FILTER_ID);
+            }
             assert!(ids_in(source).is_subset(&named), "{name}");
             // The line scan above would miss terms and attributes.
             for line in source.lines() {
@@ -1489,6 +1494,26 @@ mod tests {
                     let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
                     assert_eq!(above, Some(MARK), "{tag} {id} {ending:?}");
                 }
+            }
+        }
+    }
+
+    /// The open panel's file type name for the own picture, a draft in
+    /// both files, marked on the line directly above it, read by lines from
+    /// text with either line ending.
+    #[test]
+    fn the_own_picture_filter_name_is_exact_and_marked() {
+        const MARK: &str = "# draft (own picture): not yet confirmed by the maintainer";
+        let id = crate::window::app::OWN_FILTER_ID;
+        assert_eq!(Strings::new(Locale::Ko).label(id), "그림");
+        assert_eq!(Strings::new(Locale::En).label(id), "Pictures");
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_CONTROLS), ("ko", KO_CONTROLS)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(above, Some(MARK), "{tag} {ending:?}");
             }
         }
     }

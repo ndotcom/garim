@@ -162,6 +162,7 @@ fn open_window(
         .as_ref()
         .ok()
         .map(|artwork| artwork.backgrounds.clone());
+    let own = artwork.as_ref().ok().map(|artwork| artwork.own.clone());
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
     let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
@@ -187,6 +188,7 @@ fn open_window(
         whole_frame_picture: source.has_whole_frame_picture(),
         has_segmenter,
         backgrounds,
+        own,
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
@@ -204,10 +206,11 @@ fn open_window(
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).
         fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
-        // The system's theme and the main screen: the development example
-        // alone sets these otherwise.
+        // The system's theme, the main screen and no refusal said: the
+        // development example alone sets these otherwise.
         forced_theme: None,
         start: garim_app::window::StartScreen::Main,
+        own_refused: None,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -1000,7 +1003,14 @@ mod tests {
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
         ("pipeline/yunet.rs", "kind=?error.kind()", 1),
-        ("window/app.rs", "?kind", 1),
+        // The settings' failed write, and the own picture's copy that could
+        // not be removed.
+        ("window/app.rs", "?kind", 2),
+        // `own_cover::Refused` (fieldless) of a picked picture the window
+        // refused itself, and the `io::ErrorKind` (fieldless) of a reading
+        // thread that could not start and of a copy that could not be kept;
+        // never the picked path.
+        ("window/app/own.rs", "?kind", 3),
         // `own_cover::Refused`: fieldless, in `read`'s and `load`'s
         // refusals; never the file's path, name or size.
         ("own_cover.rs", "?kind", 2),
@@ -1018,6 +1028,9 @@ mod tests {
         ("platform/mod.rs", "?kind", 1),
         // `Address`: fieldless; never the address's text.
         ("platform/mod.rs", "kind=?address", 1),
+        // `io::ErrorKind` (fieldless) of the open panel's waiting thread
+        // that could not start; never the picked path.
+        ("platform/mod.rs", "kind=?err.kind()", 1),
         // `Answer`: fieldless.
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.
@@ -1476,6 +1489,18 @@ mod tests {
                 1,
                 "{ending:?}: {body}"
             );
+            // And the own picture's slot, so a pick lands where the covers
+            // read: taken in the same place, handed beside the pictures.
+            let own = body.find("letown=artwork.as_ref().ok().map(|artwork|artwork.own.clone());");
+            assert!(
+                own.is_some() && decoded < own && own < built,
+                "{ending:?}: {body}"
+            );
+            assert_eq!(
+                body.matches("backgrounds,own,").count(),
+                1,
+                "{ending:?}: {body}"
+            );
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
             // The product opens on the main screen in the system's theme:
@@ -1483,6 +1508,7 @@ mod tests {
             for pinned in [
                 "start:garim_app::window::StartScreen::Main,",
                 "forced_theme:None,",
+                "own_refused:None,",
             ] {
                 let count = body.matches(pinned).count();
                 assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");

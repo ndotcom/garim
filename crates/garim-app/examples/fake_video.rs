@@ -72,7 +72,12 @@
 //! the tray keeps the system's look. `--face square | generated` chooses
 //! what the detector reports (below). `--mask-shape first | second` sets
 //! the stored mask shape, the first or the second of the window's two
-//! (default `first`). Any other
+//! (default `first`). `--own held | little | missing | refused`, beside
+//! `emoji`, stores the user's own picture as the chosen cover and gives the
+//! window a synthetic picture made here (no file is read): `held` one that
+//! covers, `little` one drawn only at its centre (the strip says it covers
+//! little), `missing` none (the strip says it cannot be found), `refused`
+//! one held and the note of a pick refused as too large. Any other
 //! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
@@ -125,20 +130,22 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use garim_app::artwork::Backgrounds;
+use garim_app::artwork::{Backgrounds, OwnCovers, OwnPicture};
 use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::keeper::{CameraChoice, Listing, LoopSource, RetryHandle, Started};
+use garim_app::own_cover::{Refused, Square};
 use garim_app::pipeline::Settings;
 use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
 use garim_app::settings::{ALL_MASK_SHAPES, UserSettings};
 use garim_app::source::Source;
 use garim_app::updater::{FailureKind, UpdateState};
+use garim_app::view_model::OwnFailure;
 use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
 use garim_capture::fake::FakeCapture;
 use garim_capture::{Access, Device, DeviceId};
 use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, StageError};
-use garim_render::{BackgroundEffect, EmojiChoice};
+use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{DriverSetup, ReaderCount, SetupFailure};
 use garim_vision::hooks::{FaceSpec, plausible_face};
 use support::{
@@ -155,7 +162,7 @@ const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
     [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
-    [--cameras long | absent]";
+    [--cameras long | absent] [--own held | little | missing | refused]";
 
 /// What the detector reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +295,58 @@ fn demo_backgrounds() -> Option<Backgrounds> {
     garim_app::artwork::load()
         .ok()
         .map(|artwork| artwork.backgrounds)
+}
+
+/// What `--own` shows of the user's own picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnMode {
+    /// A picture held that covers a face.
+    Held,
+    /// A picture held whose drawn part lies under the line: it covers
+    /// little of a face.
+    Little,
+    /// The own picture chosen with none held.
+    Missing,
+    /// A picture held, and a refused pick's note.
+    Refused,
+}
+
+/// A synthetic square of side 64, made here (no file is read): opaque
+/// blue throughout, or with `little` only its centre 16 by 16 drawn and
+/// the rest transparent.
+fn demo_square(little: bool) -> Option<Square> {
+    const SIDE: u32 = 64;
+    let mut rgba = Vec::new();
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let drawn = !little || ((24..40).contains(&x) && (24..40).contains(&y));
+            rgba.extend(if drawn {
+                [0x2F, 0x6F, 0xD8, 0xFF]
+            } else {
+                [0; 4]
+            });
+        }
+    }
+    Square::new(SIDE, rgba)
+}
+
+/// The window's own picture slot and refused note for `--own`'s `mode`:
+/// none of either without it.
+fn demo_own(mode: Option<OwnMode>) -> (Option<OwnCovers>, Option<OwnFailure>) {
+    let Some(mode) = mode else {
+        return (None, None);
+    };
+    let slot = OwnCovers::default();
+    let square = match mode {
+        OwnMode::Held | OwnMode::Refused => demo_square(false),
+        OwnMode::Little => demo_square(true),
+        OwnMode::Missing => None,
+    };
+    if let Some(picture) = square.as_ref().and_then(OwnPicture::new) {
+        slot.install(picture);
+    }
+    let note = (mode == OwnMode::Refused).then_some(OwnFailure::Refused(Refused::TooLarge));
+    (Some(slot), note)
 }
 
 /// Whether the window is told the background model is usable.
@@ -466,6 +525,8 @@ struct Options {
     /// The theme the window is drawn in; `None` follows the system.
     theme: Option<egui::Theme>,
     face: Face,
+    /// What the window shows of the own picture; `None` leaves it alone.
+    own: Option<OwnMode>,
 }
 
 /// The command line's options, in any order, each at most once; `None`
@@ -474,9 +535,18 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
     let (mut background, mut model) = (None, None);
     let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
-    let mut cameras = None;
+    let (mut cameras, mut own) = (None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--own" if own.is_none() => {
+                own = Some(match arguments.next()?.as_str() {
+                    "held" => OwnMode::Held,
+                    "little" => OwnMode::Little,
+                    "missing" => OwnMode::Missing,
+                    "refused" => OwnMode::Refused,
+                    _ => return None,
+                });
+            }
             "--cameras" if cameras.is_none() => {
                 cameras = Some(match arguments.next()?.as_str() {
                     "long" => Cameras::Long,
@@ -519,7 +589,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                 });
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
-            | "--theme" | "--face" | "--mask-shape" | "--cameras" => return None,
+            | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" => return None,
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
@@ -550,12 +620,23 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     if camera_screen && cameras.is_none() {
         return None;
     }
+    // The own picture's row and notes show only under 이모지, where the
+    // own picture is then the stored choice.
+    if own.is_some() && user.style != CoverStyle::Emoji {
+        return None;
+    }
+    let emoji = if own.is_some() {
+        EmojiChoice::Own(OwnPick::STORED)
+    } else {
+        user.emoji
+    };
     Some(Options {
         cameras,
         user: UserSettings {
             language: language.unwrap_or_default(),
             background,
             mask_shape: mask_shape.unwrap_or(user.mask_shape),
+            emoji,
             ..user
         },
         setup,
@@ -564,6 +645,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         start,
         theme,
         face: face.unwrap_or(Face::Square),
+        own,
     })
 }
 
@@ -720,6 +802,7 @@ fn main() -> ExitCode {
             theme,
             face,
             cameras,
+            own,
             ..
         },
     ) = match parsed {
@@ -771,6 +854,7 @@ fn main() -> ExitCode {
     // As `main` resolves it, so Settings' language row agrees with the text.
     let locale = i18n::resolve(user.language, &system_languages);
     let (access, driver) = seams(setup);
+    let (own, own_refused) = demo_own(own);
     let parts = garim_app::window::Parts {
         strings: Strings::new(locale),
         system_languages,
@@ -789,6 +873,12 @@ fn main() -> ExitCode {
         // Offered so the link, Settings' line and the picker show; a pick
         // is installed here, which the scripted covers never read.
         backgrounds: demo_backgrounds(),
+        // `--own`'s slot and note, for pictures of the row and the strip;
+        // the scripted covers never read the slot. A pick in the window
+        // is read and kept as in the product but, with no save path, is
+        // refused as not kept.
+        own,
+        own_refused,
         // `--model` decides whether the window offers the background
         // effects or refuses them.
         has_segmenter: has_segmenter(model),
@@ -998,6 +1088,62 @@ mod tests {
             }
         }
         assert_eq!(states.len(), 9);
+    }
+
+    #[test]
+    fn the_own_option_names_each_mode_and_chooses_the_own_picture() {
+        assert_eq!(parsed(&["emoji"]).unwrap().own, None);
+        let modes = [
+            ("held", OwnMode::Held),
+            ("little", OwnMode::Little),
+            ("missing", OwnMode::Missing),
+            ("refused", OwnMode::Refused),
+        ];
+        for (name, mode) in modes {
+            let options = parsed(&["--own", name, "emoji"]).unwrap();
+            assert_eq!(options.own, Some(mode), "{name}");
+            let own = EmojiChoice::Own(OwnPick::STORED);
+            assert_eq!(options.user.emoji, own, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_own_option_needs_the_emoji_style_and_a_known_mode() {
+        let refused: [&[&str]; 6] = [
+            &["--own", "held"],
+            &["mask", "--own", "held"],
+            &["emoji", "--own"],
+            &["emoji", "--own", "nope"],
+            &["emoji", "--own", "held", "--own", "little"],
+            &["emoji", "--own", "--model", "present"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn each_own_mode_gives_its_slot_and_note() {
+        let (slot, note) = demo_own(Some(OwnMode::Held));
+        let slot = slot.unwrap();
+        assert!(slot.tile().is_some());
+        assert!(!slot.covers_little());
+        assert_eq!(note, None);
+        let (slot, _) = demo_own(Some(OwnMode::Little));
+        assert!(slot.unwrap().covers_little());
+        let (slot, note) = demo_own(Some(OwnMode::Missing));
+        assert!(slot.unwrap().tile().is_none());
+        assert_eq!(note, None);
+        let (slot, note) = demo_own(Some(OwnMode::Refused));
+        assert!(slot.unwrap().tile().is_some());
+        assert_eq!(note, Some(OwnFailure::Refused(Refused::TooLarge)));
+        let (slot, note) = demo_own(None);
+        assert!(slot.is_none() && note.is_none());
+    }
+
+    #[test]
+    fn the_usage_line_names_the_own_option() {
+        assert!(USAGE.contains("[--own held | little | missing | refused]"));
     }
 
     #[test]

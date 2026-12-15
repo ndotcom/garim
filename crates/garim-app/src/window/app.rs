@@ -111,19 +111,22 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
-use garim_core::{Covering, FrameSize};
-use garim_render::BackgroundEffect;
+use garim_core::{CoverStyle, Covering, FrameSize};
+use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
-use crate::artwork::{self, BackgroundPicture, Backgrounds, Decoded, Installed, PickFailed};
+use crate::artwork::{
+    self, BackgroundPicture, Backgrounds, Decoded, Installed, OwnCovers, PickFailed,
+};
 use crate::i18n::Strings;
 use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
     CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
 };
+use crate::own_cover;
 use crate::platform::{
-    self, Address, Frontmost, Launch, LockWatch, NoTray, ReopenHook, RestartMarker, SettingsLayout,
-    Settled, System, TrayLabels,
+    self, Address, Frontmost, Launch, LockWatch, NoTray, PickDone, ReopenHook, RestartMarker,
+    SettingsLayout, Settled, SpawnFn, System, TrayLabels,
 };
 use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
@@ -133,11 +136,11 @@ use crate::updater::schedule::{CheckSchedule, Gaps};
 use crate::updater::{Asked, SelfVerdict, Trigger, UpdateHandle, UpdateState};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
-    self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, Readers, Restart,
-    RestartFacts, SetupStep, window_view,
+    self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, OwnFailure, OwnNote,
+    Readers, Restart, RestartFacts, SetupStep, window_view,
 };
 use crate::window::chrome::{self, Bar, BarOutput};
-use crate::window::controls::{self, ControlsOutput, EmojiPictures, controls};
+use crate::window::controls::{self, ControlsOutput, EmojiPictures, OwnAsk, OwnRow, controls};
 use crate::window::help_view::{self, help_view};
 use crate::window::info_view::{self, AboutAction, ResultShown, UpdateLook, UpdateNote};
 use crate::window::licence_text;
@@ -328,6 +331,16 @@ pub struct Parts {
     /// window is installed there. `None` when the artwork did not load: no
     /// picture is offered.
     pub backgrounds: Option<Backgrounds>,
+    /// The slot of the user's own picture the source's covers read, shared
+    /// with it (`artwork::BundledArtwork::own`): a picture picked in the
+    /// window is installed there. `None` when the artwork did not load: the
+    /// window then keeps an empty slot of its own (the loop is neutral then
+    /// anyway).
+    pub own: Option<OwnCovers>,
+    /// The note of a refused pick of the own picture the window opens with.
+    /// The product passes `None`; the development example sets it to show
+    /// the sentence without a file.
+    pub own_refused: Option<OwnFailure>,
     /// Whether the background model's file was found usable at start
     /// (`install::has_segmenter`): only then may the 배경 row offer 흐림
     /// and 이미지. `false` refuses them; a stored effect stays in force.
@@ -741,7 +754,15 @@ pub(crate) struct Desktop {
     pub(crate) system: System,
     /// Hands an address to the system's handler ([`platform::open`]).
     pub(crate) open: Box<dyn Fn(Address)>,
+    /// Opens the system's file panel for the user's own picture
+    /// ([`platform::pick_picture`]), on `parent` when given, waiting on a
+    /// thread started through the given spawn function; the answer goes to
+    /// the `done` it is handed, exactly once.
+    pub(crate) pick_picture: PickPicture,
 }
+
+/// [`Desktop::pick_picture`]'s type.
+pub(crate) type PickPicture = Box<dyn Fn(Option<&eframe::Frame>, SpawnFn<'_>, PickDone)>;
 
 /// Opens the window and the tray and runs them until Garim quits. Takes the
 /// settled start environment, which only `platform::settle_start_environment`
@@ -796,9 +817,13 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 let _ = opened.send(());
                 wake();
             }));
+            let filter = parts.strings.label(OWN_FILTER_ID);
             let desktop = Desktop {
                 system: platform::SYSTEM,
                 open: Box::new(platform::open),
+                pick_picture: Box::new(move |parent, spawn, done| {
+                    platform::pick_picture(parent, &filter, spawn, done);
+                }),
             };
             let language = StartLanguage {
                 running: parts.strings.locale(),
@@ -818,6 +843,8 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.guide = GuideState::from(parts.guide);
             app.has_segmenter = parts.has_segmenter;
             app.backgrounds = parts.backgrounds;
+            app.own = parts.own.unwrap_or_default();
+            app.own_answer = parts.own_refused.map(OwnNote::Refused);
             app.pick_wake = Arc::from(waker(&cc.egui_ctx));
             app.access = parts.access;
             app.set_access_wake(waker(&cc.egui_ctx));
@@ -964,7 +991,11 @@ type Decode =
 /// product; a test's may fail).
 type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 
-/// Starts the pick worker's thread under its name.
+/// The name of the file type the open panel offers for the own picture.
+pub(crate) const OWN_FILTER_ID: &str = "controls-own-filter";
+
+/// Starts the pick worker's thread under its name; also every thread of
+/// the user's own picture (the panel's wait, each reading).
 fn spawn_pick_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("garim-picture".to_owned())
@@ -1486,8 +1517,37 @@ struct App {
     /// replaces it before the first pick.
     spawn: Spawn,
     /// Called by that thread after each result; [`run`] gives it the
-    /// window's wake, a no-op until then.
+    /// window's wake, a no-op until then. Also the wake of the own
+    /// picture's panel answer and reading results.
     pick_wake: Wake,
+    /// The slot of the user's own picture: [`Parts::own`], or an empty one
+    /// of the window's own.
+    own: OwnCovers,
+    /// [`Desktop::pick_picture`].
+    pick_picture: PickPicture,
+    /// How a picked file is read ([`own::read_own`] unless a test scripts
+    /// it).
+    read_own: own::ReadOwn,
+    /// The number of the newest act on the own picture's row: a pick, a
+    /// remove or a tile choice bumps it under its lock, and a read lands
+    /// only while its number is still the newest ([`own::land`]).
+    own_newest: Arc<Mutex<u64>>,
+    /// The reading threads' results, and the sender each one is given.
+    own_results: (mpsc::Sender<own::Landed>, mpsc::Receiver<own::Landed>),
+    /// The open panel's answers, and the sender each panel is given.
+    panel_answers: (
+        mpsc::Sender<Option<PathBuf>>,
+        mpsc::Receiver<Option<PathBuf>>,
+    ),
+    /// A panel is open: until its answer arrives a press asks nothing.
+    panel_open: bool,
+    /// The add link was pressed in this pass: the panel is asked at the
+    /// pass's end ([`App::ask_panel`]), where the window is at hand.
+    panel_wanted: bool,
+    /// The note of the user's last act on the row ([`OwnNote::Refused`] or
+    /// [`OwnNote::NotRemoved`]); cleared by the next pick's path, a
+    /// remove, a tile choice or a change of style.
+    own_answer: Option<OwnNote>,
     /// [`Parts::has_segmenter`]; `false` until [`run`] gives it, so an app
     /// nobody told about the model refuses the background effects.
     has_segmenter: bool,
@@ -1765,7 +1825,11 @@ impl App {
         saved: Saved,
         whole_frame_picture: bool,
     ) -> App {
-        let Desktop { system, open } = desktop;
+        let Desktop {
+            system,
+            open,
+            pick_picture,
+        } = desktop;
         let mut preview = Preview::new();
         preview.set_background_sent(view_model::no_matte_output(
             saved.user.background,
@@ -1794,6 +1858,15 @@ impl App {
             decode: Arc::new(artwork::decode_for_pick),
             spawn: spawn_pick_thread,
             pick_wake: Arc::new(|| {}),
+            own: OwnCovers::default(),
+            pick_picture,
+            read_own: Arc::new(own::read_own),
+            own_newest: Arc::default(),
+            own_results: mpsc::channel(),
+            panel_answers: mpsc::channel(),
+            panel_open: false,
+            panel_wanted: false,
+            own_answer: None,
             has_segmenter: false,
             hidden: false,
             quitting: false,
@@ -2031,6 +2104,7 @@ impl App {
     /// its output, then what the user did. Returns the output painted.
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) -> PassOutput {
         self.preview.set_guide(self.guide.shown());
+        self.preview.set_own_note(self.own_note());
         self.preview.set_hold(self.hold());
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
@@ -2079,7 +2153,11 @@ impl App {
         // Before the paint, so the link gains the focus in this very pass.
         self.grant_main_return(ui.ctx(), can_pick, free);
         let ring = self.ring_withheld != Some(controls::background_link());
-        let choices = ((&self.saved.user, self.covering), &mut self.pictures);
+        let own_row = self.own_row();
+        let choices = (
+            (&self.saved.user, self.covering),
+            (&mut self.pictures, &own_row),
+        );
         let flags = (self.has_segmenter, can_pick, ring);
         let (bar, main, output) = paint(ui, self.system, &self.strings, shown, choices, flags);
         if bar.close_clicked {
@@ -2091,6 +2169,9 @@ impl App {
             .map_or(self.saved.user.background, |next| next.background);
         if free {
             self.apply_controls(output, now);
+            if let Some(ask) = output.own {
+                self.take_own_ask(ui, ask, now);
+            }
         }
         if output.change_picture && free && effect == BackgroundEffect::Picture {
             self.set_screen(ui.ctx(), Screen::Picker);
@@ -2153,6 +2234,18 @@ impl App {
         if let Some(covering) = output.covering {
             self.covering = covering;
         }
+        if let Some(next) = output.chosen {
+            let user = &self.saved.user;
+            // A tile choice supersedes a read under way; a change of style
+            // does not (a pick that lands under another style changes
+            // nothing seen). Either clears the last act's note.
+            if next.emoji != user.emoji {
+                self.bump_own();
+            }
+            if next.emoji != user.emoji || next.style != user.style {
+                self.own_answer = None;
+            }
+        }
         let sent = output.chosen.is_some_and(|next| self.choose(next, now));
         if output.covering.is_some() && !sent {
             self.send_settings();
@@ -2160,12 +2253,16 @@ impl App {
     }
 
     /// The pipeline's settings as the window holds them now: the stored
-    /// choices, and the covering switch, which is this run's and is not
-    /// stored.
+    /// choices, the own picture named by the slot's pick (the stored name
+    /// while the slot is empty), and the covering switch, which is this
+    /// run's and is not stored.
     fn pipeline_settings(&self) -> crate::pipeline::Settings {
         crate::pipeline::Settings {
             covering: self.covering,
-            ..self.saved.user.pipeline_with(self.ready, None)
+            ..self
+                .saved
+                .user
+                .pipeline_with(self.ready, self.own.current().map(|(pick, _)| pick))
         }
     }
 
@@ -2294,6 +2391,170 @@ impl App {
         }
     }
 
+    /// What the 이모지 row shows of the own picture in this pass: the slot's
+    /// tile, and the add link where the system has a file panel.
+    fn own_row(&self) -> OwnRow {
+        OwnRow {
+            tile: self.own.tile(),
+            panel: platform::file_panel(self.system),
+            rings: [true; 2],
+        }
+    }
+
+    /// One of the own picture's links asked for `ask` in this pass of `ui`,
+    /// at `now` (the caller checks that no dialog is open): the add link
+    /// asks for the panel at the pass's end unless one is open; 지우기
+    /// removes, and moves the focus when it was not the pointer's (Enter,
+    /// Space or an assistive client's click).
+    fn take_own_ask(&mut self, ui: &Ui, ask: OwnAsk, now: Instant) {
+        match ask {
+            OwnAsk::Pick => self.panel_wanted = !self.panel_open,
+            OwnAsk::Remove => {
+                let by_keyboard = !ui.input(|input| input.pointer.any_click());
+                self.remove_own(ui.ctx(), by_keyboard, now);
+            }
+        }
+    }
+
+    /// At the end of a drawn pass, with the window as `parent` (`None` in
+    /// tests): asks the system's file panel once when this pass's add link
+    /// asked for it. The answer arrives with the window's wake
+    /// ([`App::drain_own`]); the panel is open until then.
+    fn ask_panel(&mut self, parent: Option<&eframe::Frame>) {
+        if !std::mem::take(&mut self.panel_wanted) || self.panel_open {
+            return;
+        }
+        self.panel_open = true;
+        let sender = self.panel_answers.0.clone();
+        let wake = Arc::clone(&self.pick_wake);
+        let done: PickDone = Box::new(move |answer| {
+            // The receiver goes with the app; an answer after that is moot.
+            let _ = sender.send(answer);
+            wake();
+        });
+        (self.pick_picture)(parent, &self.spawn, done);
+    }
+
+    /// Bumps the number of the newest act on the own picture's row, under
+    /// its lock; the new number.
+    fn bump_own(&self) -> u64 {
+        let mut newest = self
+            .own_newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *newest += 1;
+        *newest
+    }
+
+    /// The settings' directory, where the own picture's copy is kept, as
+    /// `main` takes it; `None` without a save path.
+    fn own_dir(&self) -> Option<PathBuf> {
+        let path = self.saved.path.as_deref()?;
+        path.parent().map(Path::to_path_buf)
+    }
+
+    /// Takes the panel's answers (a path starts a read) and the reading
+    /// threads' results at `now`; a result that is not the newest act's is
+    /// dropped.
+    fn drain_own(&mut self, now: Instant) {
+        while let Ok(answer) = self.panel_answers.1.try_recv() {
+            self.panel_open = false;
+            if let Some(path) = answer {
+                self.read_picked(path);
+            }
+        }
+        while let Ok((n, outcome)) = self.own_results.1.try_recv() {
+            let newest = *self
+                .own_newest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if n == newest {
+                self.take_landed(outcome, now);
+            }
+        }
+    }
+
+    /// Starts the read of the picked `path` as the newest act; the last
+    /// act's note goes.
+    fn read_picked(&mut self, path: PathBuf) {
+        let n = self.bump_own();
+        self.own_answer = None;
+        let reading = own::Reading {
+            newest: Arc::clone(&self.own_newest),
+            dir: self.own_dir(),
+            own: self.own.clone(),
+            read: Arc::clone(&self.read_own),
+            results: self.own_results.0.clone(),
+            wake: Arc::clone(&self.pick_wake),
+        };
+        own::start_read(reading, n, path, self.spawn);
+    }
+
+    /// The newest read ended at `now`: a landed picture becomes the stored
+    /// choice and the settings naming its pick are sent, on every landing
+    /// (the slot already holds it); a failure is the row's note.
+    fn take_landed(&mut self, outcome: Result<OwnPick, OwnFailure>, now: Instant) {
+        match outcome {
+            Ok(_) => {
+                let next = UserSettings {
+                    emoji: EmojiChoice::Own(OwnPick::STORED),
+                    ..self.saved.user
+                };
+                if !self.choose(next, now) {
+                    self.send_settings();
+                }
+            }
+            Err(failure) => self.own_answer = Some(OwnNote::Refused(failure)),
+        }
+    }
+
+    /// 지우기 at `now`: under the newest number's lock (so a read under
+    /// way lands nothing, and one landing finishes first) the copy is
+    /// removed and the slot cleared; the choice becomes the row's first
+    /// emoji and is sent. A copy that cannot be removed is warned of by its
+    /// kind and said; the slot and the choice change all the same. Done by
+    /// keyboard, the focus goes to the add link that remains.
+    fn remove_own(&mut self, ctx: &egui::Context, by_keyboard: bool, now: Instant) {
+        let removed = {
+            let mut newest = self
+                .own_newest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *newest += 1;
+            let removed = self.own_dir().map_or(Ok(()), |dir| own_cover::remove(&dir));
+            self.own.clear();
+            removed
+        };
+        self.own_answer = removed.err().map(|error| {
+            let kind = error.kind();
+            tracing::warn!(?kind, "the own picture's copy could not be removed");
+            OwnNote::NotRemoved
+        });
+        let next = UserSettings {
+            emoji: EmojiChoice::Grinning,
+            ..self.saved.user
+        };
+        if !self.choose(next, now) {
+            self.send_settings();
+        }
+        if by_keyboard && platform::file_panel(self.system) {
+            ctx.memory_mut(|memory| memory.request_focus(controls::own_add_link()));
+        }
+    }
+
+    /// The strip's note on the own picture for this pass
+    /// ([`view_model::own_note`]).
+    fn own_note(&self) -> Option<OwnNote> {
+        let user = &self.saved.user;
+        view_model::own_note(
+            user.style == CoverStyle::Emoji,
+            self.own_answer,
+            matches!(user.emoji, EmojiChoice::Own(_)),
+            self.own.tile().is_some(),
+            self.own.covers_little(),
+        )
+    }
+
     /// The user chose the camera `next` at `now`, as [`App::choose`]: the
     /// keeper has it in this pass ([`Keeper::set_camera`]), the file once
     /// it has stood.
@@ -2352,6 +2613,7 @@ impl App {
         self.drain_tray(ctx, now);
         self.drain_opened_again(ctx, close_requested);
         self.drain_picks(now);
+        self.drain_own(now);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease. A launch under way asks
@@ -3936,7 +4198,7 @@ fn paint(
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-    (choices, pictures): ((&UserSettings, Covering), &mut EmojiPictures),
+    (choices, emoji_row): ((&UserSettings, Covering), (&mut EmojiPictures, &OwnRow)),
     (has_segmenter, can_pick, link_ring): (bool, bool, bool),
 ) -> (BarOutput, MainOutput, ControlsOutput) {
     chrome::frame(ui, system);
@@ -3948,7 +4210,7 @@ fn paint(
             ui,
             strings,
             choices,
-            (pictures, &controls::OwnRow::default()),
+            emoji_row,
             has_segmenter,
             can_pick,
             link_ring,
@@ -4258,6 +4520,9 @@ impl eframe::App for App {
         let (bar, left) = chrome::traffic_lights();
         frame.set_traffic_lights_position(ui.ctx(), bar, left);
         self.on_ui(ui, (Instant::now(), SystemTime::now()));
+        // Here, at the pass's end, where the window is at hand as the
+        // panel's parent (ADR-0030).
+        self.ask_panel(Some(frame));
     }
 
     /// What a pass leaves wherever it paints nothing. On macOS the window
@@ -4299,6 +4564,8 @@ impl eframe::App for App {
         }
     }
 }
+
+mod own;
 
 #[cfg(test)]
 mod tests;

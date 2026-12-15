@@ -70,6 +70,8 @@ controls-own-change-name = Change my picture
 controls-own-remove = Remove
 # draft (own picture): not yet confirmed by the maintainer
 controls-own-remove-name = Remove my picture
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-filter = Pictures
 # draft (background): not yet confirmed by the maintainer
 controls-background = Background
 # draft (background): not yet confirmed by the maintainer

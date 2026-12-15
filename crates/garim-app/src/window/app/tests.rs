@@ -154,7 +154,18 @@ fn recording(system: System) -> (Desktop, Asked) {
     let asked = Asked::default();
     let sink = Rc::clone(&asked);
     let open = Box::new(move |address| sink.borrow_mut().push(address));
-    (Desktop { system, open }, asked)
+    // No test opens the real panel; one that asks for it gives its own.
+    let pick_picture = Box::new(
+        |_: Option<&eframe::Frame>, _: SpawnFn<'_>, done: PickDone| {
+            done(None);
+        },
+    );
+    let desktop = Desktop {
+        system,
+        open,
+        pick_picture,
+    };
+    (desktop, asked)
 }
 
 /// Gives `app` a fresh recording opener; what it records.
@@ -920,6 +931,8 @@ fn the_window_installs_the_theme_its_parts_carry() {
             start: StartScreen::Main,
             whole_frame_picture: false,
             backgrounds: None,
+            own: None,
+            own_refused: None,
             has_segmenter: false,
             guide: crate::settings::Guide::Done,
             access: CameraAccess::granted(),
@@ -1143,7 +1156,7 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
                 system,
                 &strings,
                 &shown,
-                ((&user, Covering::On), &mut pictures),
+                ((&user, Covering::On), (&mut pictures, &OwnRow::default())),
                 (false, false, true),
             );
         });
@@ -2198,7 +2211,10 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     let warning = bare.view.bare_output_warning().expect("a bare-face row");
     let warning = app.strings.text(warning);
     let tree = shown_twice(&themed(), |ui| {
-        let choices = ((&app.saved.user, Covering::On), &mut app.pictures);
+        let choices = (
+            (&app.saved.user, Covering::On),
+            (&mut app.pictures, &OwnRow::default()),
+        );
         let flags = (app.has_segmenter, false, true);
         paint(ui, System::Macos, &app.strings, &bare, choices, flags);
         app.refusal_dialog(ui.ctx());
@@ -2319,7 +2335,10 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
                 true,
             );
             let tree = frame(&themed(), Vec::new(), |ui| {
-                let choices = ((&app.saved.user, Covering::On), &mut app.pictures);
+                let choices = (
+                    (&app.saved.user, Covering::On),
+                    (&mut app.pictures, &OwnRow::default()),
+                );
                 let flags = (app.has_segmenter, false, true);
                 paint(ui, system, &app.strings, &feeder, choices, flags);
             });
@@ -3472,7 +3491,7 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
         // bottom margin follows the controls.
         let painted_bottom = std::cell::Cell::new(f32::INFINITY);
         let mut draw = |ui: &mut Ui| {
-            let choices = ((&user, Covering::On), &mut pictures);
+            let choices = ((&user, Covering::On), (&mut pictures, &OwnRow::default()));
             let (_, _, output) = paint(
                 ui,
                 System::Macos,
@@ -8671,7 +8690,7 @@ fn the_running_camera_row_has_no_button() {
             System::Macos,
             &strings,
             &shown,
-            ((&user, Covering::On), &mut pictures),
+            ((&user, Covering::On), (&mut pictures, &OwnRow::default())),
             (false, false, true),
         );
     });
@@ -21628,4 +21647,722 @@ fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
         let shown = painted_in_view(&tree, info_view::RELEASES_SHOWN);
         assert!(shown, "{system:?}: the releases row is out of view");
     }
+}
+
+// The user's own picture: the panel, the read on its thread, the landing
+// under the one lock, 지우기, and the row's note. No test opens the real
+// panel or reads a user's file: the panel is a recorder, the reader a
+// script or the product's on temporary files.
+
+/// Each `done` the recorded panel was handed, to answer when a test says.
+type Panels = Rc<RefCell<Vec<PickDone>>>;
+
+/// Gives `app` a panel that records each ask and answers nothing by
+/// itself; what it records. The parent is always `None` in tests.
+fn panels_on(app: &mut App) -> Panels {
+    let panels = Panels::default();
+    let sink = Rc::clone(&panels);
+    app.pick_picture = Box::new(move |parent, _, done| {
+        assert!(parent.is_none());
+        sink.borrow_mut().push(done);
+    });
+    panels
+}
+
+/// Runs a thread's job on the calling thread, so a read's log lines are
+/// the test's own and its result is there at once.
+fn inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+/// The reading threads [`joinable`] started, for [`join_readers`].
+static READERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Starts a job on a thread of its own that [`join_readers`] waits for.
+fn joinable(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    let handle = std::thread::Builder::new().spawn(job)?;
+    READERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(handle);
+    Ok(())
+}
+
+/// Waits for every thread [`joinable`] started; whether one panicked.
+fn join_readers() -> bool {
+    let handles = std::mem::take(&mut *READERS.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut panicked = false;
+    for handle in handles {
+        panicked |= handle.join().is_err();
+    }
+    panicked
+}
+
+/// An opaque square of side 2, and its picture: a picture that draws.
+fn own_square() -> own_cover::Square {
+    own_cover::Square::new(2, vec![255; 16]).expect("a square")
+}
+
+fn own_picture() -> artwork::OwnPicture {
+    artwork::OwnPicture::new(&own_square()).expect("a picture that draws")
+}
+
+/// The pick the slot holds, if any.
+fn held_pick(app: &App) -> Option<OwnPick> {
+    app.own.tile().map(|(pick, _, _)| pick)
+}
+
+/// A scripted reader: each call counts and returns what `answer` says
+/// for that call's number (1 for the first).
+fn own_reader(
+    app: &mut App,
+    answer: impl Fn(u64) -> Result<(), own_cover::Refused> + Send + Sync + 'static,
+) -> Arc<AtomicU64> {
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    app.read_own = Arc::new(move |_| {
+        let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        answer(number).map(|()| (own_square(), own_picture()))
+    });
+    reads
+}
+
+/// A reader that, for a picked file named as one of `names`, waits for
+/// that name's gate (opened by the test in any order) and then returns a
+/// picture; any other file is a picture at once. Gated by name, not by
+/// the order of the calls, which the reading threads race for.
+fn gated(app: &mut App, names: &[&'static str]) -> Vec<std::sync::mpsc::Sender<()>> {
+    let (senders, receivers): (Vec<_>, Vec<_>) = names
+        .iter()
+        .map(|_| std::sync::mpsc::channel::<()>())
+        .unzip();
+    let names = names.to_vec();
+    let receivers = Mutex::new(receivers.into_iter().map(Some).collect::<Vec<_>>());
+    app.read_own = Arc::new(move |path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let at = names.iter().position(|gated| Some(*gated) == name);
+        let gate = at.and_then(|at| receivers.lock().ok()?.get_mut(at)?.take());
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(GUARD);
+        }
+        Ok((own_square(), own_picture()))
+    });
+    senders
+}
+
+/// An app under 이모지 saving into a scratch directory, with a recorded
+/// panel, threads run inline and a reader that returns a picture.
+struct OwnRig {
+    app: App,
+    ctx: egui::Context,
+    panels: Panels,
+    told: Rc<RefCell<Vec<pipeline::Settings>>>,
+    reads: Arc<AtomicU64>,
+    scratch: Scratch,
+}
+
+fn own_rig() -> OwnRig {
+    let scratch = Scratch::new("own");
+    let mut app = saving(styled(CoverStyle::Emoji), Some(scratch.file()));
+    app.spawn = inline;
+    let panels = panels_on(&mut app);
+    let reads = own_reader(&mut app, |_| Ok(()));
+    let told = told_settings(&mut app);
+    OwnRig {
+        app,
+        ctx: themed(),
+        panels,
+        told,
+        reads,
+        scratch,
+    }
+}
+
+impl OwnRig {
+    /// One drawn pass with `events`, then the panel asked at its end, as
+    /// eframe's `ui` does; its tree.
+    fn pass_with(&mut self, events: Vec<Event>) -> Tree {
+        let tree = frame(&self.ctx, events, |ui| self.app.both(ui));
+        self.app.ask_panel(None);
+        tree
+    }
+
+    /// Clicks the link named by the message `id`, then the pass's end.
+    fn click_link(&mut self, id: &str) {
+        press(&self.ctx, &mut self.app, id);
+        self.app.ask_panel(None);
+    }
+
+    /// The oldest open panel answers `path`, and the app takes what
+    /// arrived.
+    fn answer(&mut self, path: Option<std::path::PathBuf>) {
+        let done = self.panels.borrow_mut().remove(0);
+        done(path);
+        self.app.drain_own(Instant::now());
+    }
+
+    /// The add link pressed and its panel answered with `path`.
+    fn pick(&mut self, path: &str) {
+        self.app.panel_wanted = true;
+        self.app.ask_panel(None);
+        self.answer(Some(self.scratch.0.join(path)));
+    }
+
+    fn copy(&self) -> std::path::PathBuf {
+        self.scratch.0.join("own-cover.png")
+    }
+
+    fn note(&self) -> Option<OwnNote> {
+        self.app.own_note()
+    }
+}
+
+#[test]
+fn a_pick_request_asks_the_panel_once_at_the_end_of_the_pass() {
+    let mut rig = own_rig();
+    rig.pass_with(Vec::new());
+    press(&rig.ctx, &mut rig.app, "controls-own-add");
+    assert_eq!(rig.panels.borrow().len(), 0, "not inside the pass");
+    rig.app.ask_panel(None);
+    assert_eq!(rig.panels.borrow().len(), 1);
+    rig.app.ask_panel(None);
+    rig.pass_with(Vec::new());
+    assert_eq!(rig.panels.borrow().len(), 1, "once");
+}
+
+#[test]
+fn a_second_press_while_the_panel_is_open_asks_nothing() {
+    let mut rig = own_rig();
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-add");
+    rig.click_link("controls-own-add");
+    assert_eq!(rig.panels.borrow().len(), 1);
+    rig.answer(None);
+    rig.click_link("controls-own-add");
+    assert_eq!(
+        rig.panels.borrow().len(),
+        1,
+        "a closed panel may be asked again"
+    );
+}
+
+#[test]
+fn a_cancelled_panel_spawns_nothing_and_calls_no_reader() {
+    let mut rig = own_rig();
+    rig.app.spawn = |_| panic!("nothing is started for a cancel");
+    rig.app.panel_wanted = true;
+    rig.app.ask_panel(None);
+    rig.answer(None);
+    assert!(!rig.app.panel_open);
+    assert_eq!(rig.reads.load(Ordering::SeqCst), 0);
+    assert!(rig.told.borrow().is_empty());
+    assert!(!rig.copy().exists());
+    assert_eq!(held_pick(&rig.app), None);
+}
+
+#[test]
+fn a_good_pick_installs_then_stores_own_then_sends_settings() {
+    let mut rig = own_rig();
+    // Told from inside the send: the slot already holds the pick.
+    let slot = rig.app.own.clone();
+    let list = Rc::clone(&rig.told);
+    rig.app.told_settings = Some(Box::new(move |sent| {
+        let held = slot.current().map(|(pick, _)| pick);
+        assert!(held.is_some(), "sent before the install");
+        assert_eq!(
+            sent.render.emoji,
+            EmojiChoice::Own(held.unwrap_or(OwnPick::STORED))
+        );
+        list.borrow_mut().push(sent);
+    }));
+    rig.pick("picked.png");
+    assert!(held_pick(&rig.app).is_some());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
+    assert_eq!(rig.told.borrow().len(), 1);
+    assert!(rig.copy().is_file());
+    assert_eq!(rig.note(), None);
+}
+
+#[test]
+fn a_second_pick_while_own_is_chosen_sends_settings_again() {
+    let mut rig = own_rig();
+    rig.pick("first.png");
+    let first = held_pick(&rig.app);
+    rig.pick("second.png");
+    let second = held_pick(&rig.app);
+    assert_ne!(first, second);
+    let told = rig.told.borrow();
+    assert_eq!(told.len(), 2);
+    let second = second.unwrap_or(OwnPick::STORED);
+    assert_eq!(told[1].render.emoji, EmojiChoice::Own(second));
+}
+
+#[test]
+fn pipeline_settings_carry_the_slots_pick() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    let pick = rig.app.own.install(own_picture());
+    assert_eq!(
+        rig.app.pipeline_settings().render.emoji,
+        EmojiChoice::Own(pick)
+    );
+}
+
+#[test]
+fn pipeline_settings_with_an_empty_slot_carry_the_stored_pick() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    assert_eq!(
+        rig.app.pipeline_settings().render.emoji,
+        EmojiChoice::Own(OwnPick::STORED)
+    );
+}
+
+/// Every refusal of the reader: nothing written, installed or chosen,
+/// the note set, and no line of the window's own beside the reader's.
+#[test]
+fn a_refusal_from_the_reader_is_warned_once() {
+    use own_cover::Refused;
+    let kinds = [
+        Refused::Unreadable,
+        Refused::TooLarge,
+        Refused::TooWide,
+        Refused::NotAPicture,
+        Refused::Empty,
+    ];
+    for kind in kinds {
+        let mut rig = own_rig();
+        own_reader(&mut rig.app, move |_| {
+            tracing::warn!(?kind, "the reader's own line");
+            Err(kind)
+        });
+        let ((), warnings) = crate::test_log::warnings_during(|| rig.pick("refused.png"));
+        assert_eq!(warnings.len(), 1, "{kind:?}: {warnings:?}");
+        assert!(!rig.copy().exists(), "{kind:?}");
+        assert_eq!(held_pick(&rig.app), None, "{kind:?}");
+        assert_eq!(rig.app.saved.user.emoji, UserSettings::default().emoji);
+        assert!(rig.told.borrow().is_empty(), "{kind:?}");
+        let refused = OwnNote::Refused(OwnFailure::Refused(kind));
+        assert_eq!(rig.note(), Some(refused), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_refusal_of_the_windows_own_is_warned_once() {
+    // A directory picked: the product's reader refuses it unopened.
+    let mut rig = own_rig();
+    rig.app.read_own = Arc::new(own::read_own);
+    let ((), warnings) = crate::test_log::warnings_during(|| rig.pick(""));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("NotAPicture"), "{warnings:?}");
+    let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::NotAPicture));
+    assert_eq!(rig.note(), Some(refused));
+    // A save that fails: a file stands where the settings' directory is.
+    let mut rig = own_rig();
+    let blocked = rig.scratch.0.join("a-file");
+    fs::write(&blocked, b"").expect("a file");
+    rig.app.saved.path = Some(blocked.join("settings.toml"));
+    let ((), warnings) = crate::test_log::warnings_during(|| rig.pick("picked.png"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("could not be kept"), "{warnings:?}");
+    assert_eq!(rig.note(), Some(OwnNote::Refused(OwnFailure::NotKept)));
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(rig.told.borrow().is_empty());
+}
+
+#[test]
+fn no_log_line_holds_the_picked_path() {
+    let mut rig = own_rig();
+    rig.app.read_own = Arc::new(own::read_own);
+    let pictures = rig.scratch.0.join("secret-holiday");
+    own_cover::save(&pictures, &own_square()).expect("a picture file");
+    fs::rename(
+        pictures.join("own-cover.png"),
+        pictures.join("secret-holiday.png"),
+    )
+    .expect("named");
+    let text = crate::test_log::captured(|| {
+        rig.pick("secret-holiday/secret-holiday.png");
+        rig.pick("secret-holiday/missing-holiday.png");
+        rig.pick("secret-holiday");
+    });
+    assert!(held_pick(&rig.app).is_some(), "the good pick landed");
+    assert!(text.contains(" WARN "), "the refusals were logged: {text}");
+    assert!(!text.contains("holiday"), "{text}");
+    let scratch = rig.scratch.0.to_string_lossy().into_owned();
+    assert!(!text.contains(&scratch), "{text}");
+}
+
+#[test]
+fn with_no_settings_directory_a_pick_is_refused_and_nothing_installed() {
+    let mut rig = own_rig();
+    rig.app.saved.path = None;
+    rig.pick("picked.png");
+    assert_eq!(rig.note(), Some(OwnNote::Refused(OwnFailure::NotKept)));
+    assert_eq!(held_pick(&rig.app), None);
+    assert_eq!(rig.app.saved.user.emoji, UserSettings::default().emoji);
+}
+
+#[test]
+fn a_newer_pick_supersedes_an_older_one_still_reading() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["older.png", "newer.png"]);
+    rig.pick("older.png");
+    rig.pick("newer.png");
+    // The older read ends first: it lands nothing, and sends nothing.
+    let _ = gates[0].send(());
+    let _ = gates[1].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(rig.told.borrow().len(), 1, "one landing");
+    let held = held_pick(&rig.app);
+    assert!(held.is_some());
+    let sent = rig.told.borrow()[0].render.emoji;
+    assert_eq!(sent, EmojiChoice::Own(held.unwrap_or(OwnPick::STORED)));
+}
+
+#[test]
+fn a_newer_pick_that_lands_first_leaves_the_older_nothing() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["older.png"]);
+    let woken = wakes_on(&mut rig.app);
+    rig.pick("older.png");
+    rig.pick("newer.png");
+    // Only the newer one's thread can end while the older one waits.
+    let newer_landed = until_landed(&mut rig, &woken);
+    assert_eq!(rig.told.borrow().len(), 1);
+    assert!(newer_landed.is_some());
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(
+        held_pick(&rig.app),
+        newer_landed,
+        "the older installed nothing"
+    );
+    assert_eq!(rig.told.borrow().len(), 1);
+}
+
+/// Gives `app` a wake that the test can wait on; set before the picks, so
+/// the reading threads carry it.
+fn wakes_on(app: &mut App) -> std::sync::mpsc::Receiver<()> {
+    let (wake, woken) = std::sync::mpsc::channel();
+    let wake = Mutex::new(wake);
+    app.pick_wake = Arc::new(move || {
+        let _ = wake.lock().map(|wake| wake.send(()));
+    });
+    woken
+}
+
+/// Takes the app's results on each wake until one landed and was taken;
+/// the pick held then. Each wait is bounded by [`GUARD`].
+fn until_landed(rig: &mut OwnRig, woken: &std::sync::mpsc::Receiver<()>) -> Option<OwnPick> {
+    rig.app.drain_own(Instant::now());
+    while rig.told.borrow().is_empty() && woken.recv_timeout(GUARD).is_ok() {
+        rig.app.drain_own(Instant::now());
+    }
+    held_pick(&rig.app)
+}
+
+#[test]
+fn a_reader_that_never_returns_does_not_stop_later_picks() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["stalled.png"]);
+    let woken = wakes_on(&mut rig.app);
+    rig.pick("stalled.png");
+    rig.pick("later.png");
+    assert!(until_landed(&mut rig, &woken).is_some());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
+    // Let the stalled thread go, so the test leaves nothing behind.
+    drop(gates);
+    assert!(!join_readers());
+}
+
+#[test]
+fn the_read_runs_only_through_the_spawn_seam() {
+    let mut rig = own_rig();
+    rig.app.spawn = |_| Err(io::Error::other("no thread"));
+    rig.pick("picked.png");
+    assert_eq!(rig.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(held_pick(&rig.app), None);
+}
+
+#[test]
+fn a_reading_thread_that_cannot_start_is_refused_as_unreadable() {
+    let mut rig = own_rig();
+    rig.app.spawn = |_| Err(io::Error::other("no thread"));
+    let ((), warnings) = crate::test_log::warnings_during(|| rig.pick("picked.png"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::Unreadable));
+    assert_eq!(rig.note(), Some(refused));
+}
+
+#[test]
+fn a_panic_in_the_reading_thread_is_unreadable_and_leaves_the_app_usable() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    own_reader(&mut rig.app, |number| {
+        assert_ne!(number, 1, "the first read fails");
+        Ok(())
+    });
+    rig.pick("first.png");
+    assert!(join_readers(), "the thread panicked");
+    rig.app.drain_own(Instant::now());
+    let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::Unreadable));
+    assert_eq!(rig.note(), Some(refused));
+    rig.pick("second.png");
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert!(held_pick(&rig.app).is_some());
+    assert_eq!(rig.note(), None);
+}
+
+#[test]
+fn a_panel_waiter_that_cannot_start_clears_the_open_panel() {
+    let mut rig = own_rig();
+    // What `platform::pick_picture` does when its waiting thread cannot
+    // start: `done` answers "nothing chosen" at once.
+    rig.app.pick_picture = Box::new(|_, _, done| done(None));
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-add");
+    rig.app.drain_own(Instant::now());
+    assert!(!rig.app.panel_open);
+    let panels = panels_on(&mut rig.app);
+    rig.click_link("controls-own-add");
+    assert_eq!(panels.borrow().len(), 1, "a press asks again");
+}
+
+#[test]
+fn a_remove_before_the_read_lands_wins_and_nothing_is_saved_or_installed() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["picked.png"]);
+    rig.pick("picked.png");
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(!rig.copy().exists());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+}
+
+#[test]
+fn a_remove_after_the_read_landed_leaves_no_file_and_an_empty_slot() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    rig.pick("picked.png");
+    assert!(!join_readers());
+    assert!(rig.copy().is_file(), "landed before the remove");
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(!rig.copy().exists());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+}
+
+/// `app`'s choice of the bundled tile `emoji`, as the controls report it.
+fn choose_tile(app: &mut App, emoji: EmojiChoice) {
+    let next = UserSettings {
+        emoji,
+        ..app.saved.user
+    };
+    let output = ControlsOutput {
+        chosen: Some(next),
+        ..ControlsOutput::default()
+    };
+    app.apply_controls(output, Instant::now());
+}
+
+#[test]
+fn a_tile_chosen_before_the_read_lands_supersedes_it() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["picked.png"]);
+    rig.pick("picked.png");
+    choose_tile(&mut rig.app, EmojiChoice::Joy);
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(!rig.copy().exists());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
+}
+
+#[test]
+fn a_tile_chosen_after_it_landed_keeps_the_new_picture_unchosen() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    rig.pick("picked.png");
+    assert!(!join_readers());
+    choose_tile(&mut rig.app, EmojiChoice::Joy);
+    rig.app.drain_own(Instant::now());
+    assert!(held_pick(&rig.app).is_some());
+    assert!(rig.copy().is_file());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
+}
+
+#[test]
+fn a_style_change_during_a_read_does_not_drop_the_pick() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["picked.png"]);
+    rig.pick("picked.png");
+    let next = styled(CoverStyle::Mosaic);
+    let output = ControlsOutput {
+        chosen: Some(next),
+        ..ControlsOutput::default()
+    };
+    rig.app.apply_controls(output, Instant::now());
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert!(held_pick(&rig.app).is_some());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
+    assert_eq!(rig.app.saved.user.style, CoverStyle::Mosaic);
+}
+
+#[test]
+fn remove_puts_the_first_emoji_deletes_the_copy_clears_the_slot_and_sends_settings() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-remove-name");
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+    assert!(!rig.copy().exists());
+    assert_eq!(held_pick(&rig.app), None);
+    let last = rig.told.borrow().last().map(|sent| sent.render.emoji);
+    assert_eq!(last, Some(EmojiChoice::Grinning));
+    assert_eq!(rig.note(), None);
+}
+
+#[test]
+fn a_failed_remove_is_warned_and_said() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    // A directory with something in it where the copy is: it cannot be
+    // removed as a file.
+    fs::remove_file(rig.copy()).expect("the copy goes");
+    fs::create_dir_all(rig.copy().join("inside")).expect("a directory");
+    let ((), warnings) = crate::test_log::warnings_during(|| {
+        rig.app.remove_own(&rig.ctx, false, Instant::now());
+    });
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("could not be removed"), "{warnings:?}");
+    assert_eq!(rig.note(), Some(OwnNote::NotRemoved));
+    assert_eq!(
+        held_pick(&rig.app),
+        None,
+        "the slot is cleared all the same"
+    );
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+}
+
+#[test]
+fn nothing_is_asked_of_the_panel_under_the_quit_refusal() {
+    let mut rig = own_rig();
+    let add = rig.app.strings.label("controls-own-add");
+    tab_to(&rig.ctx, &mut rig.app, &add);
+    let text = rig.app.strings.quit_refused(None);
+    rig.app.refusal = Some(Refusal {
+        text,
+        focus_pending: true,
+    });
+    // Enter on the focused link in the pass that opens the dialog, a drawn
+    // pass alone (with no reader, `logic` would close the dialog first):
+    // egui blocks the underlay only from the next pass, and the dialog
+    // takes the focus only once it has been measured, so here the app's
+    // own state must refuse.
+    frame(&rig.ctx, key(Key::Enter), |ui| rig.app.on_ui(ui, now()));
+    rig.app.ask_panel(None);
+    assert!(rig.panels.borrow().is_empty());
+    assert!(!rig.app.panel_open);
+}
+
+#[test]
+fn focus_stays_on_the_add_link_through_a_pick() {
+    let mut rig = own_rig();
+    let add = rig.app.strings.label("controls-own-add");
+    tab_to(&rig.ctx, &mut rig.app, &add);
+    rig.pass_with(key(Key::Enter));
+    rig.answer(Some(rig.scratch.0.join("picked.png")));
+    let tree = rig.pass_with(Vec::new());
+    let change = rig.app.strings.label("controls-own-change-name");
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_eq!(focused, Some(change.as_str()));
+}
+
+#[test]
+fn remove_moves_focus_to_the_add_link() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    let remove = rig.app.strings.label("controls-own-remove-name");
+    tab_to(&rig.ctx, &mut rig.app, &remove);
+    rig.pass_with(key(Key::Enter));
+    let tree = rig.pass_with(Vec::new());
+    let add = rig.app.strings.label("controls-own-add");
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_eq!(focused, Some(add.as_str()));
+}
+
+#[test]
+fn a_refusal_note_stands_until_the_next_act_on_the_row() {
+    let refused = Some(OwnNote::Refused(OwnFailure::Refused(
+        own_cover::Refused::TooLarge,
+    )));
+    let refuse = |rig: &mut OwnRig| {
+        own_reader(&mut rig.app, |_| Err(own_cover::Refused::TooLarge));
+        rig.pick("refused.png");
+        assert_eq!(rig.note(), refused);
+        own_reader(&mut rig.app, |_| Ok(()));
+    };
+    let mut rig = own_rig();
+    refuse(&mut rig);
+    rig.pass_with(Vec::new());
+    assert_eq!(rig.note(), refused, "a pass changes nothing");
+    rig.pick("picked.png");
+    assert_eq!(rig.note(), None, "a pick");
+    refuse(&mut rig);
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    assert_eq!(rig.note(), None, "a remove");
+    refuse(&mut rig);
+    choose_tile(&mut rig.app, EmojiChoice::Cat);
+    assert_eq!(rig.note(), None, "a tile");
+    refuse(&mut rig);
+    let output = ControlsOutput {
+        chosen: Some(UserSettings {
+            style: CoverStyle::Mask,
+            ..rig.app.saved.user
+        }),
+        ..ControlsOutput::default()
+    };
+    rig.app.apply_controls(output, Instant::now());
+    assert_eq!(rig.app.own_answer, None, "a style");
+}
+
+#[test]
+fn with_no_artwork_the_window_has_an_empty_slot_of_its_own() {
+    let mut rig = own_rig();
+    assert_eq!(held_pick(&rig.app), None);
+    rig.pick("picked.png");
+    assert!(held_pick(&rig.app).is_some());
+}
+
+#[test]
+fn a_stored_own_with_no_copy_shows_missing() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    let mut shown = None;
+    frame(&rig.ctx, Vec::new(), |ui| {
+        shown = Some(rig.app.draw(ui, now()))
+    });
+    let facts = shown.map(|shown| shown.facts);
+    assert_eq!(
+        facts.and_then(|facts| facts.own_note),
+        Some(OwnNote::Missing)
+    );
 }

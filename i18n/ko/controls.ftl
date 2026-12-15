@@ -54,6 +54,8 @@ controls-own-change-name = 내 그림 바꾸기
 controls-own-remove = 지우기
 # draft (own picture): not yet confirmed by the maintainer
 controls-own-remove-name = 내 그림 지우기
+# draft (own picture): not yet confirmed by the maintainer
+controls-own-filter = 그림
 # The 배경 row's words and its refusal's sentences are docs/ui-spec.md
 # section 4's.
 controls-background = 배경
