@@ -1840,6 +1840,35 @@ fn a_preparation_that_never_returns_keeps_landscape_and_later_loops_do_not_ask()
     first.preparation.release();
 }
 
+/// A preparation that fails after its loop stopped (here: held, then a
+/// panic once released) is the leftover thread's own: only a running
+/// loop's inference thread stores a fall-back, so it does not keep a
+/// later loop of the same source from asking (ADR-0028): that loop
+/// prepares once, switches, and goes on drawing covered frames.
+#[test]
+fn a_preparation_that_fails_after_its_loop_stopped_does_not_keep_a_later_loop_from_asking() {
+    let source = one_source();
+    let mut first = of_the_source(&source, |_| PrepareStep::HoldThenPanic);
+    for n in 1..=3 {
+        assert!(!is_neutral(&step(&mut first, n)), "{n}");
+        if n == 1 {
+            first.preparation.wait_held(1);
+        }
+    }
+    first.finish();
+    first.preparation.release();
+    // The leftover thread reached its panic.
+    first.preparation.wait_panics(1);
+    let mut later = of_the_source(&source, |_| PrepareStep::Ready);
+    let n = until_status(&mut later, 1, switched);
+    assert_eq!(later.preparation.builds(), 1);
+    for n in n..n + 3 {
+        let sent = step(&mut later, n);
+        assert!(!is_neutral(&sent), "{n}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{n}");
+    }
+}
+
 /// A stop while the preparation is held returns without waiting for it
 /// (a wait would never end: the hold is released only after the stop).
 #[test]

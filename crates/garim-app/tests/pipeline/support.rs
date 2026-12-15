@@ -632,6 +632,9 @@ struct ProbeState {
     /// The frame number of the first scripted segmenter run that was
     /// held, recorded before that frame counts as seen.
     held_frame: Option<u32>,
+    /// Scripted panics that are about to happen
+    /// (`PrepareStep::HoldThenPanic`).
+    panics: u64,
 }
 
 impl Probe {
@@ -867,6 +870,12 @@ impl Probe {
         self.change(|state| {
             state.held_frame.get_or_insert(n);
         });
+    }
+
+    /// Waits until `panics` scripted panics were reached (each counted
+    /// right before it is raised).
+    pub fn wait_panics(&self, panics: u64) {
+        self.wait(|state| state.panics >= panics);
     }
 
     /// Waits until `holds` holds were entered.
@@ -2550,6 +2559,9 @@ pub enum PrepareStep {
     /// Wait until released (one of the preparation probe's holds), then a
     /// segmenter.
     Hold,
+    /// Wait until released as `Hold` does, then panic (counted on the
+    /// preparation's probe first, [`Probe::wait_panics`]).
+    HoldThenPanic,
 }
 
 /// The scripted preparation: each call is counted on `probe` (its builds,
@@ -2578,6 +2590,11 @@ pub fn preparation_factory(
             PrepareStep::Fail => return Err(SEGMENT_FATAL),
             PrepareStep::Panic => panic!("scripted preparation panic"),
             PrepareStep::Hold => probe.hold(),
+            PrepareStep::HoldThenPanic => {
+                probe.hold();
+                probe.change(|state| state.panics += 1);
+                panic!("scripted preparation panic after its hold");
+            }
         }
         // Counted alive where its drop counts it down: the runs' probe.
         runs.change(|state| state.alive += 1);
