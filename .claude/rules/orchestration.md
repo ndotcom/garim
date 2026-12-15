@@ -118,6 +118,16 @@ the lanes, the paths each owns and the session that holds each.
   reported with what it freed. `cargo clean` and a forced recursive
   delete stay blocked by the project's hook, and a hook's or a safety
   check's refusal is never worked around.
+- A worktree that is clean and whose branch has a merged pull request
+  may be removed by any session (maintainer, 2026-12-15: "병합 끝난
+  작업폴더는 그냥 지워"), with plain `git worktree remove <path>` and no
+  force option: git itself refuses one with uncommitted or untracked
+  files, and such a refusal is reported and the worktree left; one that
+  holds ignored files (build output, caches) is looked at first, since
+  git removes those without a word. Never
+  with `rm`, never one a process is using, and a locked worktree is
+  unlocked only by the session that holds it. The branch is not deleted
+  by this. Every other worktree stays its session's to remove.
 - A lane session reports to the coordinator when a pull request
   merges (one paragraph for the roadmap), when it is blocked, and when
   its lane's queue is empty. It does not go idle with work left in its
