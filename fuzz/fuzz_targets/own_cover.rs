@@ -11,6 +11,10 @@
 use libfuzzer_sys::fuzz_target;
 
 #[path = "../../crates/garim-app/src/own_cover.rs"]
+#[expect(
+    dead_code,
+    reason = "the stored copy's half (save, load, remove) is not fuzzed here"
+)]
 mod own_cover;
 
 fuzz_target!(|data: &[u8]| {

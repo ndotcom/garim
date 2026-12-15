@@ -351,5 +351,8 @@ fn remove_left_overs(dir: &Path) {
     }
 }
 
+// The path is named because the fuzz target includes this file by path,
+// and rustfmt would otherwise look for the tests beside that target.
 #[cfg(test)]
+#[path = "own_cover/tests.rs"]
 mod tests;
