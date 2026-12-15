@@ -21079,6 +21079,31 @@ fn help_from_the_full_text_clears_both_levels() {
     assert_eq!(focus_of(&tree), None);
 }
 
+/// 오픈소스 라이선스 by keyboard, the full text by keyboard, then the
+/// window hidden and shown again: hiding cleared both levels, so Back by
+/// keyboard twice focuses neither the link nor Settings' row.
+#[test]
+fn hiding_the_window_on_the_full_text_clears_both_levels() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Keyboard);
+    app.hide(&ctx);
+    assert_eq!(app.opened_by_keyboard, [false; 2], "hidden");
+    app.show_window(&ctx);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::LicenceText);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Licences);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "오픈소스 라이선스");
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "Settings");
+}
+
 /// With the region focused and scrolled to its end, Shift+Tab gives the
 /// link the focus and brings it into view with its ring.
 #[test]
@@ -21194,6 +21219,7 @@ fn painted_starting(tree: &Tree, start: &str) -> String {
     });
     found.unwrap_or_else(|| panic!("nothing painted starts with {start}"))
 }
+
 /// No region stop where the area holds a Tab stop (만든이 on macOS and
 /// Windows, 버전 with its button) or fits its view (버전 without a key,
 /// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).

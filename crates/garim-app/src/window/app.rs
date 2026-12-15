@@ -3164,17 +3164,18 @@ impl App {
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
     ///
-    /// What the user did in the list, and what was asked on 만든이 or 버전,
-    /// is taken only when no dialog was open as the pass began (as in
-    /// `draw`, the app's own state decides: egui blocks the layer under a
-    /// modal only from the pass after the one that first shows it). That
-    /// screen's action is
-    /// taken before the bar's Back ([`App::take_about`]); the list's after
-    /// the dialogs ran, so a confirmation asked for here is first shown in
-    /// the next pass. That screen's action is also dropped in the pass that
-    /// releases a press the pointer guard marked ([`App::pointer_guard`]).
-    /// A return's focus for Settings' row is granted before the paint
-    /// ([`App::grant_info_return`]).
+    /// What the user did in the list, and what was asked on 만든이, 버전 or
+    /// 오픈소스 라이선스, is taken only when no dialog was open as the pass
+    /// began (as in `draw`, the app's own state decides: egui blocks the
+    /// layer under a modal only from the pass after the one that first
+    /// shows it). Those screens' action is taken before the bar's Back
+    /// ([`App::take_about`]); the list's after the dialogs ran, so a
+    /// confirmation asked for here is first shown in the next pass. Those
+    /// screens' action is also dropped in the pass that releases a press
+    /// the pointer guard marked ([`App::pointer_guard`]). A return's focus
+    /// for Settings' row, and for 오픈소스 라이선스' link to the full text,
+    /// is granted before the paint ([`App::grant_info_return`],
+    /// [`App::grant_licence_return`]).
     fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));

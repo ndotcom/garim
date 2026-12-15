@@ -58,6 +58,29 @@ fn the_licences_blocks_are_classed_by_the_rule() {
     assert_eq!(items.count(), 15, "list items");
 }
 
+/// The sample notices are the How-to-Apply appendix's five indented
+/// blocks, in order and nothing else, each first line kept as the file
+/// has it once its four leading spaces are gone.
+#[test]
+fn the_sample_notices_are_the_five_blocks_that_start_so() {
+    let firsts: Vec<&str> = blocks()
+        .iter()
+        .filter(|block| block.kind == Kind::Notice)
+        .map(|block| block.lines[0].as_str())
+        .collect();
+    let starts = [
+        "<one line to give",
+        "This program is free software",
+        "This program is distributed",
+        "You should have received",
+        "<program>  Copyright",
+    ];
+    assert_eq!(firsts.len(), starts.len(), "{firsts:?}");
+    for (first, start) in firsts.iter().zip(starts) {
+        assert!(first.starts_with(start), "{first:?} should start {start:?}");
+    }
+}
+
 /// CRLF line breaks give the same blocks as LF ones.
 #[test]
 fn the_blocks_are_the_same_on_lf_and_crlf() {
@@ -102,7 +125,10 @@ fn the_drawn_licence_is_the_files_text() {
         .iter()
         .map(|(_, rect)| rect.bottom())
         .fold(0.0, f32::max);
-    assert!(bottom < height, "premise: the text is taller than the view");
+    assert!(
+        bottom < height,
+        "premise: the whole text fits the tall view"
+    );
     let line = Strings::for_system(Locale::En, System::Macos).label(LINE_ID);
     let (first, rest) = texts.split_first().expect("nothing painted");
     assert_eq!(first.0, line, "the line above the text comes first");
