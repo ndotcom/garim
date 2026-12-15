@@ -36,7 +36,8 @@ across starts when no settings key may hold a path.
 - A found face is never sent bare by this: no picture held means a blur.
 - The file is untrusted input: bounded bytes, bounded dimensions, checked
   before memory is taken for pixels.
-- No path, name or size of the user's file is stored or logged.
+- No path, name or size of the user's file is stored or logged by Garim
+  (what the system's own panel keeps is said in ADR-0010's amendment).
 - No new IPC on Linux without its own amendment of ADR-0010.
 - The fewest new packages.
 
@@ -67,11 +68,25 @@ Chosen: **1, (a), (i)**.
   (`examples/file_dialog/src/main.rs`), which Garim does not, because
   the window would stand still while the panel is up. On Linux `rfd`
   would speak to the desktop portal's file chooser over the session
-  bus, which ADR-0010 does not allow: there is no panel on Linux, the
-  tile is shown only while a picture is already held, and that changes
-  only by an amendment of ADR-0010. The version and features of `rfd`
-  are entered here by the change that adds it (the window's slice),
-  after the licence auditor has read what it adds to the lock.
+  bus, which ADR-0010 does not allow: there is no panel on Linux: the
+  tile is shown only while a picture is held or the stored choice is
+  the own picture (then empty, with its note), it has no control that
+  adds one, and that changes only by an amendment of ADR-0010. `rfd` is 0.18 (MIT; read
+  at its tag 0.18.0) with `default-features = false` (its default
+  features name the desktop portal and Wayland crates, declared for
+  Linux and the BSDs only; switching them off keeps a Linux build from
+  ever pulling them should the target gate be loosened), in the macOS
+  and Windows target tables of `garim-app` only. It pulls no async
+  runtime; the pull request that adds the line lists what the lock
+  gains, and the licence auditor reads it there. Garim uses the
+  ASYNCHRONOUS form, `AsyncFileDialog`: on macOS creating it on the
+  main thread starts a sheet on Garim's window without blocking; on
+  Windows `rfd` runs the dialog on a thread of its own; the answer is
+  awaited on a small thread and reaches the window as a message. The
+  synchronous call is not used: a window that runs no pass ends its
+  own demand for the camera (the keeper's rule), so a blocking panel
+  would stop the preview's camera about a second after it opened and
+  freeze the status line and the tray while it was up.
 - **The reader.** At most 15 MiB + 1 byte is read; PNG or JPEG by
   signature. `png` 0.18 (already in the lock through eframe; now a
   direct dependency of `garim-app`): the header is read first and a
