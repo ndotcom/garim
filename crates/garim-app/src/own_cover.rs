@@ -114,13 +114,15 @@ pub fn read(file: impl Read) -> Result<Square, Refused> {
 }
 
 fn square_of(bytes: &[u8]) -> Result<Square, Refused> {
-    let (width, height, rgba) = if bytes.starts_with(PNG_SIGNATURE) {
-        png_rgba(bytes)?
-    } else if bytes.starts_with(JPEG_SIGNATURE) {
-        jpeg_rgba(bytes)?
-    } else {
-        return Err(Refused::NotAPicture);
-    };
+    let (width, height, rgba) = decoded(|| {
+        if bytes.starts_with(PNG_SIGNATURE) {
+            png_rgba(bytes)
+        } else if bytes.starts_with(JPEG_SIGNATURE) {
+            jpeg_rgba(bytes)
+        } else {
+            Err(Refused::NotAPicture)
+        }
+    })?;
     let (side, rgba) =
         garim_render::square_rgba(width, height, &rgba).ok_or(Refused::NotAPicture)?;
     let artwork = Artwork::new(side, rgba.clone()).ok_or(Refused::NotAPicture)?;
@@ -299,24 +301,42 @@ fn refused_copy(kind: Refused) -> Option<Square> {
 }
 
 fn stored_square(bytes: &[u8]) -> Result<Square, Refused> {
-    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits::default());
-    let info = decoder
-        .read_header_info()
-        .map_err(|_| Refused::NotAPicture)?;
-    let side = info.width;
-    let as_saved = info.color_type == ColorType::Rgba
-        && info.bit_depth == BitDepth::Eight
-        && info.height == side
-        && !info.interlaced;
-    if !as_saved {
-        return Err(Refused::NotAPicture);
-    }
-    if !(1..=garim_render::OWN_SIDE).contains(&side) {
-        return Err(Refused::TooWide);
-    }
-    decoder.set_transformations(Transformations::IDENTITY);
-    let (_, _, rgba) = first_frame(decoder)?;
+    let (side, rgba) = decoded(|| {
+        let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits::default());
+        let info = decoder
+            .read_header_info()
+            .map_err(|_| Refused::NotAPicture)?;
+        let side = info.width;
+        let as_saved = info.color_type == ColorType::Rgba
+            && info.bit_depth == BitDepth::Eight
+            && info.height == side
+            && !info.interlaced;
+        if !as_saved {
+            return Err(Refused::NotAPicture);
+        }
+        if !(1..=garim_render::OWN_SIDE).contains(&side) {
+            return Err(Refused::TooWide);
+        }
+        decoder.set_transformations(Transformations::IDENTITY);
+        let (_, _, rgba) = first_frame(decoder)?;
+        Ok((side, rgba))
+    })?;
     Square::new(side, rgba).ok_or(Refused::NotAPicture)
+}
+
+/// Runs a third-party decoder on bytes Garim did not make. A panic inside
+/// it is a refusal: the decoders are not ours, and the pinned JPEG decoder
+/// is known to panic on hostile input (zune-jpeg 0.5.15, issue #409 of
+/// its repository; ADR-0030). Only decoder calls and Garim's panic-free
+/// lines around them go in here; the square, its checks and the reduction
+/// stay outside, so a panic of Garim's own still unwinds. The panic's
+/// message goes to standard error through the default hook: a place in
+/// the decoder and buffer lengths, never the file's path, name or pixels.
+/// `AssertUnwindSafe`: the closure borrows the input bytes and owns its
+/// decoder, which is dropped with the unwind and never reused.
+fn decoded<T>(decode: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
+        .unwrap_or(Err(Refused::NotAPicture))
 }
 
 /// Removes the stored copy in `dir`; a missing copy is `Ok`.

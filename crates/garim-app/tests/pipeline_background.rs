@@ -22,7 +22,7 @@ mod support;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use garim_app::pipeline::{BackgroundState, Status};
+use garim_app::pipeline::{BackgroundState, InferenceState, Limits, Status};
 use garim_core::{CoverStyle, FaceLostSetting, PixelRect, PolicyOutput};
 use garim_render::{BackgroundEffect, Bgr};
 use garim_vcam::fake::Sent;
@@ -1772,11 +1772,21 @@ fn a_stop_during_a_held_preparation_does_not_wait_for_it() {
 /// gone.
 #[test]
 fn a_preparation_returning_after_the_stop_is_dropped_while_the_slot_is_open() {
-    // Short limits: the stop waits for the hung matte thread only twice
-    // the capture timeout, well within the preparation's hold.
+    // A short capture timeout: the stop waits for the hung matte thread
+    // only twice that, well within the preparation's hold. A long output
+    // limit: the output thread writes the inference state `Unavailable`
+    // only after a wait for a pair that timed out (`after_wait` at the
+    // limit, or a frame held past `hold_bound`, which is at least the
+    // limit), and its first such wait ends no sooner than `refresh` (9/20
+    // of the limit, here 270 s) after its start; a stop request wakes the
+    // wait and the loop then ends without writing. So nothing overwrites
+    // the `Stopped` this test waits for.
     let mut harness = Setup {
         segment: script(|_| SegmentStep::Hold),
-        limits: WATCHDOG,
+        limits: Limits {
+            capture_timeout: WATCHDOG.capture_timeout,
+            output_limit: Duration::from_secs(600),
+        },
         ..preparing(|_| PrepareStep::Hold)
     }
     .start();
@@ -1786,6 +1796,13 @@ fn a_preparation_returning_after_the_stop_is_dropped_while_the_slot_is_open() {
     harness.deliver(2, 200);
     harness.segmenter.wait_held(1);
     // Stops the loop without releasing the hung run: the slot stays open.
+    // The inference thread's end clears "wanted" and only then reports
+    // `Stopped`, and the stop's own wait (twice the capture timeout) does
+    // not wait for it: a loaded machine could still have it running when
+    // `stop` returns, and the released preparation would then be kept.
+    // So the test waits for `Stopped` before it stops.
+    harness.pipeline().request_stop();
+    harness.wait_status(|status| status.inference == InferenceState::Stopped);
     harness.pipeline.take().unwrap().stop();
     harness.preparation.release();
     harness.preparation.wait_calls(1);
