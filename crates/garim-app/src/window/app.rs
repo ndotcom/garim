@@ -2165,7 +2165,7 @@ impl App {
     fn pipeline_settings(&self) -> crate::pipeline::Settings {
         crate::pipeline::Settings {
             covering: self.covering,
-            ..self.saved.user.pipeline_with(self.ready)
+            ..self.saved.user.pipeline_with(self.ready, None)
         }
     }
 

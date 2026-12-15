@@ -111,7 +111,9 @@ use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
 use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};
-use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MaskKind, MosaicSize, RenderSettings};
+use garim_render::{
+    BackgroundEffect, Bgr, EmojiChoice, MaskKind, MosaicSize, OwnPick, RenderSettings,
+};
 use toml::{Table, Value};
 
 use crate::artwork::BackgroundPicture;
@@ -198,15 +200,27 @@ impl UserSettings {
     /// [`UserSettings::background_picture`] is the one named:
     /// [`UserSettings::pipeline_with`] its id.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
-        self.pipeline_with(whole_frame_picture.then(|| self.background_picture.id()))
+        self.pipeline_with(
+            whole_frame_picture.then(|| self.background_picture.id()),
+            None,
+        )
     }
 
     /// [`UserSettings::pipeline`] with `ready`, the id of the picture the
     /// covers can draw (`None`: none). `RenderSettings::picture` names it
     /// while a picture is in use (the background effect is 이미지), and is
     /// `None` otherwise, so a change of picture while none is drawn leaves the
-    /// settings equal and the loop builds nothing. Never fails.
-    pub fn pipeline_with(&self, ready: Option<NonZeroU8>) -> pipeline::Settings {
+    /// settings equal and the loop builds nothing. `own` is the pick of the
+    /// user's own picture the covers hold (`OwnCovers::current`): when the
+    /// choice is the own picture the render settings name that pick, so a
+    /// new pick is a change of settings and the loop builds a cover that
+    /// holds it; with none held they name `OwnPick::STORED`, and the cover
+    /// blurs the face. Never fails.
+    pub fn pipeline_with(
+        &self,
+        ready: Option<NonZeroU8>,
+        own: Option<OwnPick>,
+    ) -> pipeline::Settings {
         let in_use = self.background == BackgroundEffect::Picture;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
@@ -221,7 +235,10 @@ impl UserSettings {
                 style: self.style,
                 colour: self.colour.bgr(),
                 mosaic: self.mosaic,
-                emoji: self.emoji,
+                emoji: match self.emoji {
+                    EmojiChoice::Own(_) => EmojiChoice::Own(own.unwrap_or(OwnPick::STORED)),
+                    bundled => bundled,
+                },
                 // The cover holds a frame-sized copy only for the freeze.
                 keep_covered: self.face_lost == FaceLost::Freeze,
                 // The health-mask hold (ADR-0004's amendment of 2026-12-05,
@@ -731,6 +748,12 @@ const fn mosaic_name(mosaic: MosaicSize) -> &'static str {
     }
 }
 
+// The six bundled choices. `Own` is written by name (`own`) and not read
+// back: nothing can choose it, and the window has no sentence for a
+// picture that covers little, so a hand-edited file may not select an
+// unmeasured picture with no status saying so (ADR-0030). `own` reads as
+// the default with a warning: the stated exception to
+// `every_type_lists_all_its_variants`.
 const ALL_EMOJI: [EmojiChoice; 6] = [
     EmojiChoice::Grinning,
     EmojiChoice::Joy,

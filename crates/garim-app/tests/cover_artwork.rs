@@ -506,7 +506,7 @@ fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8
 /// one the 이미지 background draws.
 #[test]
 fn the_stored_background_picture_is_the_one_the_background_draws() {
-    let studio = || load_with(BackgroundPicture::Studio);
+    let studio = || load_with(BackgroundPicture::Studio, None);
     assert_eq!(no_matte_background_pixel(studio()), STUDIO_FLOOR);
     assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
 }
@@ -694,7 +694,7 @@ fn image_fill(id: NonZeroU8) -> Settings {
         background: BackgroundEffect::Picture,
         ..UserSettings::default()
     };
-    let settings = user.pipeline_with(Some(id));
+    let settings = user.pipeline_with(Some(id), None);
     assert_eq!(settings.render.picture, Some(id), "premise");
     settings
 }
@@ -806,7 +806,7 @@ fn equal_settings_build_no_new_cover() {
     let user = UserSettings::default();
     let make = cover_factory(Ok(artwork_on(&backgrounds)), size());
     let mut harness = Setup {
-        settings: user.pipeline_with(Some(id(1))),
+        settings: user.pipeline_with(Some(id(1)), None),
         ..Setup::default()
     }
     .start_with_cover(counted(&builds, make));
@@ -824,7 +824,7 @@ fn equal_settings_build_no_new_cover() {
     };
     harness
         .pipeline()
-        .set_settings(picked.pipeline_with(Some(sea.id())));
+        .set_settings(picked.pipeline_with(Some(sea.id()), None));
     for (n, millis) in [(2, 33), (3, 66)] {
         assert!(!is_neutral(&harness.send(n, millis)), "frame {n}");
     }
@@ -942,7 +942,7 @@ fn frozen_with_a_picture(user: UserSettings) -> (Backgrounds, FreezeLoop, Vec<u8
                 Step::Faces(faces)
             }
         }),
-        settings: user.pipeline_with(Some(id(1))),
+        settings: user.pipeline_with(Some(id(1)), None),
         ..Setup::default()
     }
     .start_with_cover(cover_factory(Ok(artwork_on(&backgrounds)), size()));
@@ -971,7 +971,7 @@ fn pick_second(backgrounds: &Backgrounds, harness: &Harness, user: UserSettings)
     };
     harness
         .pipeline()
-        .set_settings(picked.pipeline_with(Some(id(2))));
+        .set_settings(picked.pipeline_with(Some(id(2)), None));
 }
 
 /// With 배경 이미지 the pick changes the render settings: the new cover

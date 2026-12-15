@@ -141,9 +141,21 @@ fn open_window(
     // Asked of the paths before the source takes them: whether the window
     // may offer the background effects.
     let has_segmenter = garim_app::install::has_segmenter(paths.as_ref());
-    // Decoded once, here, with the stored background picture; the source
-    // shares it with every cover it builds.
-    let artwork = garim_app::artwork::load_with(user.background_picture);
+    // Decoded once, here, with the stored background picture and the
+    // stored copy of the user's own picture from the settings' directory;
+    // the source shares them with every cover it builds.
+    let own_dir = save_path.as_deref().and_then(std::path::Path::parent);
+    let artwork = garim_app::artwork::load_with(user.background_picture, own_dir);
+    // The one line for a choice that cannot be drawn (the face is blurred):
+    // `load` says nothing of a missing copy, which is the ordinary state of
+    // a user who never chose a picture.
+    if matches!(user.emoji, garim_render::EmojiChoice::Own(_))
+        && artwork
+            .as_ref()
+            .is_ok_and(|artwork| artwork.own.current().is_none())
+    {
+        tracing::warn!("the own picture is chosen and none is held; a found face is blurred");
+    }
     // The window installs picked pictures in the same slot the source's
     // covers read: taken before the artwork moves into the source.
     let backgrounds = artwork
@@ -989,6 +1001,9 @@ mod tests {
         ("install.rs", "kind=?error.kind()", 1),
         ("pipeline/yunet.rs", "kind=?error.kind()", 1),
         ("window/app.rs", "?kind", 1),
+        // `own_cover::Refused`: fieldless, in `read`'s and `load`'s
+        // refusals; never the file's path, name or size.
+        ("own_cover.rs", "?kind", 2),
         // Three calls: `platform::Failure` (fieldless) once, and
         // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice.
         ("start.rs", "?kind", 3),
@@ -1424,13 +1439,29 @@ mod tests {
             let built = body.find("letsource=garim_app::source::RealSource::new(paths,artwork)");
             assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
             // The settings are read before the artwork is decoded with the
-            // stored picture, and the artwork before the source that is
-            // handed it.
+            // stored picture and the own picture's copy from the settings'
+            // directory, and the artwork before the source that is handed
+            // it.
             let read = body.find("letuser=");
-            let decoded =
-                body.find("letartwork=garim_app::artwork::load_with(user.background_picture);");
-            assert!(read.is_some() && read < decoded, "{ending:?}: {body}");
+            let own_dir =
+                body.find("letown_dir=save_path.as_deref().and_then(std::path::Path::parent);");
+            let decoded = body
+                .find("letartwork=garim_app::artwork::load_with(user.background_picture,own_dir);");
+            assert!(read.is_some() && read < own_dir, "{ending:?}: {body}");
+            assert!(own_dir.is_some() && own_dir < decoded, "{ending:?}: {body}");
             assert!(decoded.is_some() && decoded < built, "{ending:?}: {body}");
+            // One warning when the own picture is chosen and none is held,
+            // asked of the artwork just decoded.
+            let warned = body.find(concat!(
+                "ifmatches!(user.emoji,garim_render::EmojiChoice::Own(_))",
+                "&&artwork.as_ref().is_ok_and(|artwork|artwork.own.current().is_none()){",
+                "tracing::warn!(\"theownpictureischosenandnoneisheld;",
+                "afoundfaceisblurred\");}"
+            ));
+            assert!(
+                warned.is_some() && decoded < warned && warned < built,
+                "{ending:?}: {body}"
+            );
             // The window shares the artwork's pictures: taken after the
             // decode and before the artwork moves into the source.
             let shared = body.find(

@@ -24,6 +24,12 @@ garim-vcam = { path = "../crates/garim-vcam", version = "0.0.0" }
 # versions as garim-app's.
 minisign-verify = "0.3.0"
 toml = "1.2.3"
+# The reader of the user's own picture, compiled by path (ADR-0030), and
+# what it uses; the same versions as garim-app's.
+garim-render = { path = "../crates/garim-render", version = "0.0.0" }
+png = "0.18"
+zune-jpeg = "=0.5.15"
+tracing = "0.1"
 
 [[bin]]
 name = "windows_frames_header"
@@ -42,6 +48,13 @@ bench = false
 [[bin]]
 name = "update_manifest"
 path = "fuzz_targets/update_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "own_cover"
+path = "fuzz_targets/own_cover.rs"
 test = false
 doc = false
 bench = false

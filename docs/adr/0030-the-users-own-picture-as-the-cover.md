@@ -87,7 +87,15 @@ Chosen: **1, (a), (i)**.
   avatars are (Mastodon's `400x400#`, `account/avatar.rb:9-15`; Signal
   Desktop's `cover: true, crop: true` at 512,
   `processImageFile.dom.ts:11-17`). Refused: unreadable, too large, too
-  wide, not a picture, nothing to draw. The reader has a fuzz target.
+  wide, not a picture, nothing to draw. Garim never makes a pixel
+  transparent that the file did not itself mark so (the maintainer,
+  2026-12-15: "투명정보가 있는 이미지가 아닌 한, 투명변환은 하지 마"):
+  no background colour is guessed and removed; a file with no
+  transparency (every JPEG, a PNG without an alpha channel or `tRNS`)
+  becomes a fully opaque picture, and only the transparency a PNG
+  carries is kept. A JPEG is decoded to RGB and Garim sets every pixel
+  opaque itself (the decoder's own path from CMYK to RGBA leaves alpha
+  unset in the pinned version). The reader has a fuzz target.
 - **The copy.** `own-cover.png` in the configuration directory, Garim's
   own pixels (no metadata of the original survives, as Signal Desktop
   re-encodes every attachment), written through a sibling file that is

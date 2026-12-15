@@ -5881,7 +5881,7 @@ fn a_stand_pair_drawn_live_may_be_held() {
 /// settings while the frame keeps the camera picture, whose frame-number
 /// tag these helpers read (the background effect would overwrite it).
 fn picture_named(id: std::num::NonZeroU8) -> Settings {
-    let mut settings = garim_app::settings::UserSettings::default().pipeline_with(Some(id));
+    let mut settings = garim_app::settings::UserSettings::default().pipeline_with(Some(id), None);
     settings.face_lost = FaceLostSetting::WholeFrameCover;
     assert_eq!(
         settings.render.background,

@@ -776,7 +776,7 @@ fn the_cover_option_always_asks_for_the_solid_fill() {
                     ..UserSettings::default()
                 };
                 let case = format!("{style:?} {background:?} {ready:?}");
-                let asked = settings.pipeline_with(ready);
+                let asked = settings.pipeline_with(ready, None);
                 assert_eq!(asked.face_lost, FaceLostSetting::WholeFrameCover, "{case}");
                 let named = background == BackgroundEffect::Picture && ready.is_some();
                 let expected = if named { ready } else { None };
@@ -846,17 +846,21 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
             let expected = if in_use { ready } else { None };
             let case = format!("{background:?} {face_lost:?}");
             assert_eq!(
-                settings.pipeline_with(ready).render.picture,
+                settings.pipeline_with(ready, None).render.picture,
                 expected,
                 "{case}"
             );
-            assert_eq!(settings.pipeline_with(None).render.picture, None, "{case}");
+            assert_eq!(
+                settings.pipeline_with(None, None).render.picture,
+                None,
+                "{case}"
+            );
             let other = UserSettings {
                 background_picture: BackgroundPicture::Hills,
                 ..settings
             };
             assert!(
-                other.pipeline_with(ready) == settings.pipeline_with(ready),
+                other.pipeline_with(ready, None) == settings.pipeline_with(ready, None),
                 "{case}: the stored picture is not what is sent"
             );
         }
@@ -864,7 +868,7 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
 }
 
 /// `pipeline(true)` names the stored picture (the start's ready picture is
-/// the stored one); `pipeline(false)` names none, as `pipeline_with(None)`;
+/// the stored one); `pipeline(false)` names none, as `pipeline_with(None, None)`;
 /// the cover asks for the solid fill under both.
 #[test]
 fn pipeline_true_names_the_chosen_picture() {
@@ -876,9 +880,9 @@ fn pipeline_true_names_the_chosen_picture() {
     };
     assert_eq!(
         settings.pipeline(true),
-        settings.pipeline_with(Some(BackgroundPicture::Lake.id()))
+        settings.pipeline_with(Some(BackgroundPicture::Lake.id()), None)
     );
-    assert_eq!(settings.pipeline(false), settings.pipeline_with(None));
+    assert_eq!(settings.pipeline(false), settings.pipeline_with(None, None));
     assert_eq!(
         settings.pipeline(true).render.picture,
         Some(BackgroundPicture::Lake.id())
@@ -1424,7 +1428,7 @@ fn the_pipeline_gets_the_stored_mask_shape() {
                 ..UserSettings::default()
             };
             for ready in [None, Some(BackgroundPicture::Sea.id())] {
-                let render = settings.pipeline_with(ready).render;
+                let render = settings.pipeline_with(ready, None).render;
                 assert_eq!(render.mask_kind, mask_shape, "{style:?} {ready:?}");
             }
         }
@@ -1716,4 +1720,72 @@ fn an_unknown_key_beside_camera_survives_a_save() {
     let table = table_of(&scratch.file());
     assert_eq!(table["from-a-newer-build"].as_integer(), Some(4));
     assert_eq!(load_camera(&scratch.file()), chosen("b", "Room"));
+}
+
+/// The user's own picture as their choice: one fixed value, whatever was
+/// picked.
+const OWN: EmojiChoice = EmojiChoice::Own(garim_render::OwnPick::STORED);
+
+fn pick(n: u32) -> garim_render::OwnPick {
+    garim_render::OwnPick(std::num::NonZeroU32::new(n).unwrap())
+}
+
+#[test]
+fn the_settings_file_holds_the_name_own_and_no_path() {
+    let scratch = Scratch::new("own-name");
+    let settings = UserSettings {
+        emoji: OWN,
+        ..all_changed()
+    };
+    save(&scratch.file(), &settings).unwrap();
+    let text = fs::read_to_string(scratch.file()).unwrap();
+    assert_eq!(table_of(&scratch.file())["emoji"].as_str(), Some("own"));
+    for line in text.lines() {
+        assert!(!line.contains('/') && !line.contains('\\'), "{line}");
+        assert!(!line.contains("own-cover"), "{line}");
+    }
+}
+
+/// A stated exception to `every_type_lists_all_its_variants`: the name
+/// `own` is written and not read back. Nothing can choose it, and the
+/// window has no sentence for a picture that covers little, so a
+/// hand-edited file may not select an unmeasured picture with no status
+/// saying so (ADR-0030).
+#[test]
+fn the_name_own_reads_as_the_default_with_a_warning_until_the_window_has_it() {
+    let scratch = Scratch::new("own-unread");
+    fs::write(scratch.file(), "emoji = \"own\"\n").unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.emoji, EmojiChoice::Grinning);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("emoji"), "{warnings:?}");
+}
+
+/// A pick is the slot's, not the user's: the settings name the own choice
+/// by one fixed value, and only the pipeline's settings carry the pick.
+#[test]
+fn a_new_pick_changes_no_user_settings() {
+    let user = UserSettings {
+        style: CoverStyle::Emoji,
+        emoji: OWN,
+        ..UserSettings::default()
+    };
+    let (a, b) = (
+        user.pipeline_with(None, Some(pick(2))),
+        user.pipeline_with(None, Some(pick(3))),
+    );
+    assert_eq!(a.render.emoji, EmojiChoice::Own(pick(2)));
+    assert_eq!(b.render.emoji, EmojiChoice::Own(pick(3)));
+    assert_ne!(a, b);
+    assert_eq!(user.emoji, OWN);
+    // With no picture held, and through `pipeline`, the stored value.
+    assert_eq!(user.pipeline_with(None, None).render.emoji, OWN);
+    assert_eq!(user.pipeline(true).render.emoji, OWN);
+    // A bundled choice is sent as it is, whatever is held.
+    let cat = UserSettings {
+        emoji: EmojiChoice::Cat,
+        ..user
+    };
+    let sent = cat.pipeline_with(None, Some(pick(2))).render.emoji;
+    assert_eq!(sent, EmojiChoice::Cat);
 }
