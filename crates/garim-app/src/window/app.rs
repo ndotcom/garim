@@ -111,7 +111,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
-use garim_core::{CoverStyle, Covering, FrameSize};
+use garim_core::CoverStyle;
+use garim_core::{Covering, FrameSize};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{DriverSetup, DriverSetupHandle};
 
